@@ -33,6 +33,7 @@ class FixtureServer(ThreadingHTTPServer):
             "/blue.webm": ("video/webm", (MEDIA / "blue-vp9.webm").read_bytes()),
             "/tone.ogg": ("audio/ogg", (MEDIA / "tone.ogg").read_bytes()),
             "/sticky": (HTML, (HERE / "sticky.html").read_bytes()),
+            "/masthead": (HTML, (HERE / "masthead.html").read_bytes()),
             "/formats": (HTML, (HERE / "formats.html").read_bytes()),
             "/sources": (HTML, (HERE / "sources.html").read_bytes()),
             "/green.mp4": ("video/mp4", (MEDIA / "green-h264-frag.mp4").read_bytes()),
@@ -197,6 +198,7 @@ def check_server(server):
         require(get(A, "/hops/20")[1]["Location"] == f"http://{B}:{server.server_port}/hops/19", "handoffs")
         require(get(A, "/hops/21")[0] == 404, "bounded chain")
         require(b"Test notice" in get(A, "/notice")[2], "delayed overlay")
+        require(b"position: sticky" in get(A, "/masthead")[2], "viewport overlay and sticky header")
         require(get(A, "/green.mp4")[1]["Content-Type"] == "video/mp4", "MP4 media type")
         require(b"canPlayType" in get(A, "/formats")[2], "format queries")
         require(b"green.mp4" in get(A, "/sources")[2], "source selection")

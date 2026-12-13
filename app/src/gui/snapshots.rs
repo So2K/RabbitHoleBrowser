@@ -66,6 +66,8 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         scroll: (0.0, 0.0),
         content: (canvas.width as f32, content_h),
         background: Color::WHITE,
+        #[cfg(target_os = "android")]
+        hold_scroll: false,
         layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
     }
 }

@@ -51,9 +51,26 @@ pub fn chains_to_page(route: TouchRoute, gesture_active: bool) -> bool {
     route != TouchRoute::Popup && gesture_active
 }
 
+/// A flattened Android frame stays at the position it was painted for.
+/// When the two scroll offsets differ by a device pixel a page action
+/// could land on a different link from the one visible on screen.
+pub fn stale_scroll(held: bool, painted: (f32, f32), current: (f32, f32), scale: f32) -> bool {
+    held && (((painted.0 - current.0) * scale).round() != 0.0 || ((painted.1 - current.1) * scale).round() != 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_visibly_stale_flattened_frame_blocks_page_input() {
+        let at = (1.0, 250.0);
+        assert!(!stale_scroll(false, at, (1.0, 320.0), 2.0));
+        assert!(!stale_scroll(true, at, at, 2.0));
+        assert!(!stale_scroll(true, at, (1.1, 250.1), 2.0));
+        assert!(stale_scroll(true, at, (1.0, 249.5), 2.0));
+        assert!(stale_scroll(true, at, (1.5, 250.0), 2.0));
+    }
 
     #[test]
     fn chaining_latches_active_gestures() {

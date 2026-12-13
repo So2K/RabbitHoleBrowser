@@ -93,11 +93,17 @@ frame grants. An in-use grant is retired when the UI releases it. Switching
 back requests a new paint. Android memory warnings can discard background
 tabs, which reload on activation. An explicit service failure waits for
 the user's decision even across backgrounding. The service coalesces its
-own Android memory callbacks on the existing sampler thread. Large fixed
-panels use the single-canvas path. When combined layer pixels exceed 4 MiB,
-the renderer composites at the current scroll position before transmission
-and repaints on subsequent scrolling. The transport checks the metadata
-limit before reserving a shared buffer.
+own Android memory callbacks on the existing sampler thread.
+
+The isolated renderer checks large fixed elements in horizontal strips.
+Transparent rows cost no layer pixels, so a nearly empty full-screen
+container can coexist with a sticky header. Effects that require a full
+backdrop or layers exceeding the combined 4 MiB pixel allowance can use
+a single canvas. This allowance excludes the base canvas and working
+memory. A flattened frame with fixed content stays at its painted scroll
+position until a fresh frame arrives. The UI can keep scrolling and use
+browser controls while it suppresses page taps on stale pixels. The
+transport checks the metadata limit before reserving a shared buffer.
 
 ## Physical checks
 
@@ -186,6 +192,12 @@ adb shell am start -W -n "$activity" -a android.intent.action.VIEW -d http://127
     error, then a blue WebM video with the second button. Repeat that button
     on `/sources#generic`, which omits the first source's MIME type. Record
     the selected file and outcome in the thread control too.
+12. On `/masthead`, scroll in both directions. Check the sticky header
+    and the bottom marker during each drag as well as after release.
+    Repeat on `/masthead#pin` for a fixed header and on `/masthead#shade`
+    for a translucent full-screen overlay. Check that the rows move while
+    the header stays in place. A screen recording can reveal drift between
+    successive paints that individual screenshots miss.
 
 Remove only the mapping created above with `adb reverse --remove tcp:8765`
 and stop the test server. Keep revision, APK and symbol hashes, install

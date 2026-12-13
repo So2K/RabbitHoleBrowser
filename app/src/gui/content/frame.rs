@@ -220,6 +220,10 @@ pub struct Frame {
     pub scale: f32,
     /// Page scroll the frame was painted for (fixed boxes sit there).
     pub scroll: (f32, f32),
+    /// A large overlay was flattened into these pixels. Moving the old
+    /// raster would move the overlay with the document until repaint.
+    #[cfg(target_os = "android")]
+    pub hold_scroll: bool,
     /// Document size (CSS px).
     pub content: (f32, f32),
     /// Page background (fills what the frame does not cover).
@@ -254,6 +258,8 @@ impl Frame {
     /// Scale the frame is shown at and where its canvas' top-left corner
     /// lands in the window (device px).
     fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll } else { scroll };
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
@@ -301,6 +307,8 @@ impl Frame {
     /// Device px of a viewport `vh` CSS px tall at vertical `scroll` that the
     /// frame's canvas does not cover (page edges do not count).
     pub fn missing_px(&self, vh: f32, scroll: f32, scale: f32) -> f32 {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
         let covered_bottom = self.origin.1 + self.canvas.height as f32 / s;
@@ -425,6 +433,8 @@ mod tests {
             scroll: (0.0, 60.0),
             content: (2.0, 1000.0),
             background: Color::WHITE,
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
@@ -448,6 +458,8 @@ mod tests {
             scroll: (0.0, 0.0),
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels

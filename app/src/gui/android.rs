@@ -79,6 +79,8 @@ pub struct TouchState {
     finger: Option<Finger>,
     /// The tap's click is being delivered (its hover is still wanted).
     clicking: bool,
+    /// A page press started on a flattened frame waiting for a repaint.
+    stale_press: bool,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
@@ -150,7 +152,18 @@ impl App {
     /// Page hover follows a finger that is down and not scrolling (and
     /// the click of a tap); scrolling and flings never re-hover.
     pub(crate) fn touch_hover_allowed(&self) -> bool {
-        self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)
+        (self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)) && !self.page_press_blocked()
+    }
+
+    fn pending_scroll_paint(&self) -> bool {
+        self.tab().is_some_and(|tab| tab.frame.as_ref().is_some_and(|frame|
+            touch::stale_scroll(frame.hold_scroll, frame.scroll, tab.scroll, frame.scale)))
+    }
+
+    /// Both ends of a tap must agree with the pixels under the finger.
+    /// A drag, a browser control or a popup can still use the gesture.
+    pub(crate) fn page_press_blocked(&self) -> bool {
+        (self.touch.stale_press && (self.touch.finger.is_some() || self.touch.clicking)) || self.pending_scroll_paint()
     }
 
     /// Clear the page's `:hover` and link hint (the finger lifted or the
@@ -177,6 +190,7 @@ impl App {
                 self.scroll_anim = None;
                 let popup = self.popup_open();
                 let on_page = !popup && self.to_css(pos).is_some();
+                self.touch.stale_press = on_page && self.pending_scroll_paint();
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
                 self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, popup, consumed: false });
                 self.cursor = pos;

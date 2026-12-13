@@ -1814,17 +1814,20 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
             && !no_page_layers();
-        // Android transports the base canvas through shared memory. Full
-        // screen overlays would otherwise need separate black/white rasters
-        // and several copies of the RGBA bands in each IPC message. Use
-        // the existing single-canvas path and repaint at the next scroll.
-        #[cfg(target_os = "android")]
-        let layered = layered && !(crate::lab::isolated() && page.display_list.fixed_bounds.iter().any(|r| {
-            let visible = r.intersect(&Rect::new(0.0, 0.0, vp.width, vp.height));
-            visible.w * visible.h >= vp.width * vp.height * 0.5
-        }));
         let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        // A transparent, viewport-sized container says little about the
+        // ink in it. Stage its fixed runs before splitting the base. This
+        // lets a separate sticky bar keep its motion on a sparse page.
+        #[cfg(target_os = "android")]
+        let mut staged = Vec::new();
+        #[cfg(target_os = "android")]
+        let plan = plan.and_then(|plan| {
+            if crate::lab::isolated() {
+                staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+            }
+            Ok(plan)
+        });
         scrollstats::end(Stat::PlanUs, plan_t);
         if layered {
             let reason = plan.as_ref().err().copied().unwrap_or("promoted");
@@ -2017,7 +2020,15 @@ impl Worker {
                     LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
-                let reuse = self.layer_cache.iter().position(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+                // Consume each budgeted fixed run exactly once, including
+                // cache hits. Never re-rasterize a checked run unbounded.
+                #[cfg(target_os = "android")]
+                let prepared = if kind == LayerKind::Fixed { staged.pop() } else { None };
+                #[cfg(not(target_os = "android"))]
+                let prepared = None;
+                let reuse = prepared.or_else(|| self.layer_cache.iter()
+                    .find(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items))
+                    .map(|c| c.layer.clone()));
                 let moved = || -> Option<Arc<PageLayer>> {
                     // The same run of the previous frame, shifted with the canvas.
                     let (dy, regions) = layer_update?;
@@ -2046,7 +2057,7 @@ impl Worker {
                 if trace_t.is_some() { rabbithole_engine::layout::paint::start_item_profile(); }
                 let mut how = "reuse";
                 let layer = match reuse {
-                    Some(i) => self.layer_cache[i].layer.clone(),
+                    Some(layer) => layer,
                     None if motion == LayerMotion::Fixed => { how = "fixed"; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
                     None => match moved() {
                         Some(layer) => { how = "moved"; layer }
@@ -2083,15 +2094,20 @@ impl Worker {
         // the base cache clean and force repaint when the viewport moves.
         #[cfg(target_os = "android")]
         let (frame_pixels, scroll_dependent) = if crate::lab::isolated()
-            && layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.approx_bytes())) > 4 << 20
+            && layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.approx_bytes())) > MOBILE_LAYER_BYTES
         {
             drop(frame_pixels);
             let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
             layers.clear();
+            // A flattened raster supersedes the individual layers. Do
+            // not keep an over-budget set alive across the next paint.
+            self.layer_cache.clear();
             (Some(Pixels::from_canvas(&mut canvas)), true)
         } else {
             (frame_pixels, scroll_dependent)
         };
+        #[cfg(target_os = "android")]
+        let hold_scroll = crate::lab::isolated() && has_page_fixed && layers.is_empty() && scroll_dependent;
         self.cache = Some(PaintCache { fixed_split, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
@@ -2132,6 +2148,8 @@ impl Worker {
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
         let frame = Frame {
+            #[cfg(target_os = "android")]
+            hold_scroll,
             layers,
             raster_timing: page.raster_video_timing(viewport),
             video,
@@ -3115,6 +3133,83 @@ enum Overlays {
     Scrolling,
     /// Those of viewport-fixed elements.
     Fixed,
+}
+
+#[cfg(any(test, target_os = "android"))]
+const MOBILE_LAYER_BYTES: usize = 4 << 20;
+
+/// Budget the fixed runs of potentially large overlays before painting
+/// the base. Keep the runs in reverse order for popping, including cache hits.
+#[cfg(any(test, target_os = "android"))]
+fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer])
+    -> Result<Vec<Arc<PageLayer>>, &'static str>
+{
+    let vp = view.viewport;
+    let viewport = Rect::new(0.0, 0.0, vp.width, vp.height);
+    if !list.fixed_bounds.iter().any(|r| {
+        let visible = r.intersect(&viewport);
+        visible.w * visible.h >= vp.width * vp.height * 0.5
+    }) {
+        return Ok(Vec::new());
+    }
+    let key = (view.width.max(1), view.height, view.scale, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0));
+    let mut remaining = MOBILE_LAYER_BYTES;
+    let mut staged = Vec::new();
+    for (kind, range) in &plan.layers {
+        if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
+        if *kind != LayerKind::Fixed { continue; }
+        let items = &list.items[range.clone()];
+        let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+        let layer = match reuse {
+            Some(c) => c.layer.clone(),
+            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, remaining).ok_or("large-overlay")?),
+        };
+        remaining = remaining.checked_sub(layer.approx_bytes()).ok_or("large-overlay")?;
+        staged.push(layer);
+    }
+    staged.reverse();
+    Ok(staged)
+}
+
+#[test]
+fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
+    let view = ViewSize::new(1080, 1920, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let full = Rect::new(0.0, 0.0, 540.0, 960.0);
+    let make = |height| DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 260.0, height), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::PopFixed,
+            DisplayItem::Rect { rect: full, color: Color::BLACK, radius: 0.0 },
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 720.0, 200.0, 150.0), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![full, full],
+        ..Default::default()
+    };
+    let sparse = make(32.0);
+    let plan = sparse.layer_plan().unwrap();
+    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[]).unwrap();
+    assert_eq!(staged.len(), 2);
+    let layer = staged.pop().unwrap();
+    assert_eq!(layer.approx_bytes(), 1080 * 64 * 4);
+    let last = staged.pop().unwrap();
+    assert_eq!(last.approx_bytes(), 1080 * 300 * 4);
+    let cached = [CachedLayer {
+        kind: LayerKind::Fixed, motion: LayerMotion::Fixed,
+        key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
+        items: sparse.items[4..].to_vec(), layer: last.clone(),
+    }];
+    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached).unwrap();
+    assert!(Arc::ptr_eq(&reused[0], &last));
+    // Both layers individually fit. Together they would exceed 4 MiB.
+    let larger = make(400.0);
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
+    let opaque = make(960.0);
+    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
 }
 
 /// Does every fixed or page-sticky box of `list` have a layer of its own in

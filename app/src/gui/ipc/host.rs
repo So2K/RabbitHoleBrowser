@@ -1158,17 +1158,21 @@ fn wait_for_exit(process: &Process) {
 }
 
 fn reader_loop(process: Arc<Process>) {
-    let _rejected = loop {
+    #[cfg(target_os = "android")]
+    let mut rejected = false;
+    loop {
         match process.channel.recv() {
             Ok(Some(message)) => {
                 if !handle_message(&process, message) {
+                    #[cfg(target_os = "android")]
+                    { rejected = true; }
                     // A protocol violation: the renderer is not trusted any more.
-                    break true;
+                    break;
                 }
             }
-            Ok(None) | Err(_) => break false,
+            Ok(None) | Err(_) => break,
         }
-    };
+    }
     // No tab joins a dead process (the tabs it has now get the crash below).
     {
         let _tabs = lock(&process.tabs);
@@ -1200,7 +1204,7 @@ fn reader_loop(process: Arc<Process>) {
     #[cfg(target_os = "android")]
     let reason = if lock(&process.sandbox).is_none() {
         super::recovery::START
-    } else if _rejected {
+    } else if rejected {
         super::recovery::PROTOCOL
     } else if crate::lab::preview() {
         super::recovery::exit_label(super::child::exit_reason(process.pid))
@@ -2867,6 +2871,8 @@ pub(crate) mod tests {
             scroll: (0.0, 0.0),
             content: (1.0, 1.0),
             background: Color::WHITE,
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
             scroll_containers: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));

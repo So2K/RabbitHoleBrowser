@@ -755,6 +755,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.origin.encode(w);
     frame.scale.encode(w);
     frame.scroll.encode(w);
+    #[cfg(target_os = "android")]
+    frame.hold_scroll.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
@@ -790,11 +792,15 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let origin = <(f32, f32)>::decode(r)?;
     let scale = f32::decode(r)?;
     let scroll = <(f32, f32)>::decode(r)?;
+    #[cfg(target_os = "android")]
+    let hold_scroll = bool::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
     // Each layer takes at least a tag, a count and (below) nothing more.
     let n = r.len(12)?;
+    #[cfg(target_os = "android")]
+    if hold_scroll && n != 0 { return Err(WireError::Invalid("layers in flattened frame")); }
     let mut layers = Vec::with_capacity(n.min(64));
     for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
     let (width, height) = (r.u32()?, r.u32()?);
@@ -811,7 +817,11 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         }
         canvas
     };
-    Ok(Frame { seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers) })
+    Ok(Frame {
+        #[cfg(target_os = "android")]
+        hold_scroll,
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
+    })
 }
 
 // ------------------------------------------------------------------- video
@@ -1425,6 +1435,8 @@ mod tests {
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
             background: Color::rgba(1, 2, 3, 4),
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
         }
     }
@@ -1478,6 +1490,8 @@ mod tests {
     }
 
     fn frames_equal(a: &Frame, b: &Frame) {
+        #[cfg(target_os = "android")]
+        assert_eq!(a.hold_scroll, b.hold_scroll);
         assert_eq!(a.seq, b.seq);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
@@ -1602,6 +1616,21 @@ mod tests {
         for v in [u32::MAX, u32::MAX, 1, 1] { w.u32(v); }
         w.byte_vec(&[]);
         assert!(from_bytes::<FromContent>(&w.buf).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "android")]
+    fn flattened_frames_cannot_carry_moving_layers() {
+        let mut f = frame();
+        f.hold_scroll = true;
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, false);
+        assert!(decode_frame(&mut Reader::new(&w.buf), Some(f.canvas.clone())).is_err());
+        f.layers.clear();
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, false);
+        let back = decode_frame(&mut Reader::new(&w.buf), Some(f.canvas.clone())).unwrap();
+        frames_equal(&f, &back);
     }
 
     #[test]

@@ -540,6 +540,8 @@ impl App {
         if self.press_page_scrollbar(button, x, y) { return; }
 
         // Page.
+        #[cfg(target_os = "android")]
+        if self.page_press_blocked() { return; }
         self.blur_url_field();
         if matches!(self.ui_focus, UiFocus::Console | UiFocus::Find | UiFocus::Prompt) {
             self.ui_focus = UiFocus::Page;
@@ -1695,6 +1697,8 @@ mod scrollbar_tests {
             tab.frame = Some(Frame {
                 seq: 1, canvas: Arc::new(Pixels::default()), origin: (0.0, 0.0),
                 scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
+                #[cfg(target_os = "android")]
+                hold_scroll: false,
                 background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);

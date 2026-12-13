@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sticky masthead</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; color: #172f2a }
+  header { position: sticky; top: 0; z-index: 3; padding: 14px; background: #125748; color: white }
+  h1 { font-size: 19px; margin: 0 }
+  .panel { position: fixed; inset: 0; pointer-events: none; z-index: 5 }
+  .panel span { position: absolute; bottom: 18px; right: 12px; background: #ffc866; padding: 10px }
+  main { padding: 0 16px }
+  p { min-height: 74px; margin: 0; padding-top: 16px; border-bottom: 2px solid #87bcb1 }
+  p:nth-child(even) { background: #e3f4ea }
+</style>
+<div class="panel" style="z-index:1"></div>
+<header id="pin"><h1>Keep this bar at the top</h1></header>
+<main id="rows"></main>
+<div id="shade" class="panel"><span>Bottom marker</span></div>
+<script>
+if (location.hash === '#shade') {
+    document.getElementById('shade').style.background = 'rgba(15,35,23,.4)';
+}
+if (location.hash === '#pin') {
+    document.getElementById('pin').style.cssText = 'position:fixed;left:0;right:0';
+}
+const rows = document.getElementById('rows');
+for (let i = 1; i <= 80; ++i) {
+    const p = document.createElement('p');
+    p.textContent = 'Row ' + i;
+    rows.appendChild(p);
+}
+</script>
+</html>
