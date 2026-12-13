@@ -18,6 +18,8 @@
 #   RH_ANDROID_LAB    isolated or threads builds a separate test-only
 #                     package with a loopback page and native controls
 #                     (see docs/android-isolation.md)
+#   RH_ANDROID_PREVIEW  isolated or threads builds the full browser with
+#                     a separate profile (cannot be used with RH_ANDROID_LAB)
 #   CARGO_PROFILE     cargo profile (default: release)
 #   CARGO             cargo command (default: cargo; may carry a wrapper
 #                     such as a lock, split on spaces)
@@ -37,14 +39,27 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE="$ROOT/app-android"
 MANIFEST="$HERE/android/AndroidManifest.xml"
 JAVA_SOURCES=("$HERE/java")
+if [ -n "${RH_ANDROID_LAB:-}" ] && [ -n "${RH_ANDROID_PREVIEW:-}" ]; then
+    echo "RH_ANDROID_LAB and RH_ANDROID_PREVIEW cannot be used together" >&2
+    exit 1
+fi
 case "${RH_ANDROID_LAB:-}" in
     "") unset RH_ANDROID_LAB ;;
     isolated|threads)
         export RH_ANDROID_LAB RH_APK_TEST=1
         MANIFEST="$HERE/lab/AndroidManifest.xml"
-        JAVA_SOURCES+=("$HERE/lab/java")
+        JAVA_SOURCES+=("$HERE/isolated/java" "$HERE/lab/java")
         ;;
     *) echo "RH_ANDROID_LAB must be isolated or threads" >&2; exit 1 ;;
+esac
+case "${RH_ANDROID_PREVIEW:-}" in
+    "") unset RH_ANDROID_PREVIEW ;;
+    isolated|threads)
+        export RH_ANDROID_PREVIEW RH_APK_TEST=1
+        MANIFEST="$HERE/preview/AndroidManifest.xml"
+        JAVA_SOURCES+=("$HERE/isolated/java" "$HERE/preview/java")
+        ;;
+    *) echo "RH_ANDROID_PREVIEW must be isolated or threads" >&2; exit 1 ;;
 esac
 TARGET=aarch64-linux-android
 API=26
@@ -82,7 +97,7 @@ if [ "${RH_APK_TEST:-}" = 1 ]; then
     VERSION_CODE=$((VERSION_CODE + 1))
     APK_VERSION_NAME="$VERSION-test.${RABBITHOLE_GIT_REV:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
 fi
-OUT=${1:-"$ROOT/rabbithole-android-$VERSION${RH_ANDROID_LAB:+-lab-$RH_ANDROID_LAB}.apk"}
+OUT=${1:-"$ROOT/rabbithole-android-$VERSION${RH_ANDROID_LAB:+-lab-$RH_ANDROID_LAB}${RH_ANDROID_PREVIEW:+-preview-$RH_ANDROID_PREVIEW}.apk"}
 
 cd "$ROOT"
 if [ -z "${RABBITHOLE_GIT_REV:-}" ]; then

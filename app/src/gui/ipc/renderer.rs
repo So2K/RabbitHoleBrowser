@@ -979,12 +979,18 @@ struct Slot {
     buf: SharedBuffer,
     /// The browser still shows a frame backed by it.
     busy: bool,
+    #[cfg(any(target_os = "android", test))]
+    retire_on_release: bool,
 }
 
 /// The shared buffers of one tab (created by the browser, mapped here).
 #[derive(Default)]
 struct Pool {
     slots: Vec<Slot>,
+    /// Only the tab worker allocates. A trim can arrive on the IPC reader
+    /// while that worker waits for the browser to grant a buffer.
+    #[cfg(any(target_os = "android", test))]
+    trim_during_allocation: bool,
 }
 
 /// A buffer is reused for frames of about its size.
@@ -1005,12 +1011,40 @@ impl Pool {
         self.slots.len() < MAX_BUFFERS
     }
 
+    fn begin_allocation(&mut self) -> bool {
+        #[cfg(any(target_os = "android", test))]
+        { self.trim_during_allocation = false; }
+        self.has_room()
+    }
+
     fn add(&mut self, id: u32, buf: SharedBuffer) {
-        self.slots.push(Slot { id, buf, busy: false });
+        self.slots.push(Slot {
+            id, buf, busy: false,
+            #[cfg(any(target_os = "android", test))]
+            retire_on_release: self.trim_during_allocation,
+        });
+    }
+
+    /// Return idle grants immediately. A frame already being prepared or
+    /// displayed keeps its grant until the browser releases that frame.
+    #[cfg(any(target_os = "android", test))]
+    fn trim_memory(&mut self) -> Vec<u32> {
+        self.trim_during_allocation = true;
+        let mut free = Vec::new();
+        self.slots.retain_mut(|slot| {
+            if slot.busy {
+                slot.retire_on_release = true;
+            } else {
+                free.push(slot.id);
+            }
+            slot.busy
+        });
+        free
     }
 
     /// Copy `pixels` into a free buffer of fitting size and mark it busy.
-    /// Returns the buffer id and its length; None when no buffer is free.
+    /// Android snapshots just the written pixels. Other mapped-buffer
+    /// transports announce the grant length.
     fn put(&mut self, pixels: &[u32]) -> Option<(u32, usize)> {
         let bytes = pixels.len().checked_mul(4)?;
         if bytes == 0 {
@@ -1019,13 +1053,20 @@ impl Pool {
         let slot = self.slots.iter_mut().find(|s| !s.busy && fits(s.buf.len(), bytes))?;
         slot.buf.as_mut_slice_u32()[..pixels.len()].copy_from_slice(pixels);
         slot.busy = true;
-        Some((slot.id, slot.buf.len()))
+        let len = if cfg!(target_os = "android") { bytes } else { slot.buf.len() };
+        Some((slot.id, len))
     }
 
-    fn release(&mut self, id: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
-            slot.busy = false;
+    /// True when the grant was retired and the browser can free it.
+    fn release(&mut self, id: u32) -> bool {
+        let Some(index) = self.slots.iter().position(|s| s.id == id) else { return false };
+        #[cfg(any(target_os = "android", test))]
+        if self.slots[index].retire_on_release {
+            self.slots.swap_remove(index);
+            return true;
         }
+        self.slots[index].busy = false;
+        false
     }
 }
 
@@ -1044,7 +1085,7 @@ fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> O
         if let Some(placed) = pool.put(pixels) {
             return Some(placed);
         }
-        if !pool.has_room() {
+        if !pool.begin_allocation() {
             return None;
         }
     }
@@ -1609,6 +1650,17 @@ impl Proc {
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
         let ctx = lock(&self.tabs).get(&(tab, epoch)).cloned();
         if let Some(ctx) = ctx {
+            #[cfg(target_os = "android")]
+            if matches!(msg, ToContent::TrimMemory)
+                || (crate::lab::preview() && matches!(msg, ToContent::SetActive(false)))
+            {
+                // Queue frees under the pool lock so a new allocation from
+                // the worker cannot overtake the retirement of these grants.
+                let mut pool = lock(&ctx.pool);
+                for buffer in pool.trim_memory() {
+                    self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
+                }
+            }
             let _ = ctx.inbox.send(Inbox::Ui(msg));
         }
     }
@@ -1861,8 +1913,15 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
-                    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+                    #[cfg(any(target_os = "linux", windows))]
                     lock(&ctx.pool).release(buffer);
+                    #[cfg(target_os = "android")]
+                    {
+                        let mut pool = lock(&ctx.pool);
+                        if pool.release(buffer) {
+                            proc.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     ctx.frame_credits.release(buffer);
                 }
@@ -2207,6 +2266,46 @@ mod tests {
         let (big_id, big_len) = pool.put(&big).unwrap();
         assert_eq!((big_id, big_len), (9, 4000));
         assert!(pool.slots.len() <= MAX_BUFFERS);
+    }
+
+    #[test]
+    fn trim_retires_idle_displayed_and_pending_grants() {
+        let mut pool = Pool::default();
+        let pixels = [0u32; 100];
+        pool.add(1, granted(400));
+        assert_eq!(pool.put(&pixels), Some((1, 400)));
+        pool.add(2, granted(400));
+        assert_eq!(pool.put(&pixels), Some((2, 400)));
+
+        assert!(pool.begin_allocation());
+        assert!(!pool.release(2));
+        assert_eq!(pool.trim_memory(), vec![2]);
+        assert!(pool.trim_memory().is_empty());
+        // The outstanding allocation can still deliver its frame.
+        pool.add(3, granted(400));
+        assert_eq!(pool.put(&pixels), Some((3, 400)));
+
+        // A fresh allocation after the trim stays reusable, even while
+        // both pre-trim frames are still waiting for their releases.
+        assert!(pool.begin_allocation());
+        pool.add(4, granted(400));
+        assert_eq!(pool.put(&pixels), Some((4, 400)));
+        assert!(!pool.release(4));
+        assert!(pool.release(1));
+        assert!(pool.release(3));
+        assert!(!pool.release(3));
+        assert_eq!(pool.put(&pixels), Some((4, 400)));
+    }
+
+    #[test]
+    fn smaller_frame_in_a_reused_grant_reports_its_transport_length() {
+        let mut pool = Pool::default();
+        pool.add(1, granted(800));
+        assert_eq!(pool.put(&[1u32; 200]), Some((1, 800)));
+        assert!(!pool.release(1));
+        let len = if cfg!(target_os = "android") { 400 } else { 800 };
+        assert_eq!(pool.put(&[2u32; 100]), Some((1, len)));
+        assert_eq!(pool.slots[0].buf.len(), 800);
     }
 
     /// Prints numbers only: the CPU-side cost of handing one 1080p picture

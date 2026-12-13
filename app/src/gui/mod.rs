@@ -1254,13 +1254,21 @@ impl App {
         if !tab.discarded {
             return;
         }
+        // A failed preview process waits for Reload or a new navigation,
+        // even across backgrounding and tab switches.
+        #[cfg(target_os = "android")]
+        if load && tab.renderer_unavailable { return; }
         let id = tab.id;
         let view = self.view_for(idx);
         let hint = tab.history.get(tab.index).or(tab.current_url.as_ref()).cloned();
+        #[cfg(target_os = "android")]
+        let hint = if tab.renderer_unavailable { tab.current_url.clone() } else { hint };
         let site = self.site_for_new_tab(None, hint.as_ref());
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
+        #[cfg(target_os = "android")]
+        { tab.renderer_unavailable = false; }
         tab.content = Some(handle);
         tab.view = Some(view);
         tab.send(ToContent::SetActive(idx == self.active));
@@ -1472,6 +1480,8 @@ impl App {
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
         tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
+        #[cfg(target_os = "android")]
+        { tab.retry_push = push_history && !tab.nav_not_replayable; }
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1979,7 +1989,11 @@ impl App {
         let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
-            self.navigate_tab(idx, &url, false);
+            #[cfg(target_os = "android")]
+            let push = tab.renderer_unavailable && tab.retry_push;
+            #[cfg(not(target_os = "android"))]
+            let push = false;
+            self.navigate_tab(idx, &url, push);
         }
     }
 
@@ -2198,6 +2212,20 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
+        #[cfg(target_os = "android")]
+        if crate::lab::isolated() {
+            let tab = &self.tabs[idx];
+            match &msg {
+                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
+                    if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
+                }
+                FromContent::Navigate { request, .. } if request.url.scheme == "rabbithole" => {
+                    if tab.content.as_ref().and_then(|c| c.site()) != Some(sites::INTERNAL) { return; }
+                }
+                FromContent::OpenTab(url) if url.scheme == "rabbithole" => return,
+                _ => {}
+            }
+        }
         let active = idx == self.active;
         match msg {
             FromContent::VideoReady => {
@@ -2208,8 +2236,12 @@ impl App {
             }
             FromContent::Frame(frame) => {
                 #[cfg(target_os = "android")]
-                if active && crate::lab::enabled() && self.tabs[idx].frame.is_none() {
-                    log::info!("lab UI received first frame for tab={idx}");
+                if active && self.tabs[idx].frame.is_none() {
+                    if crate::lab::enabled() {
+                        log::info!("lab UI received first frame for tab={idx}");
+                    } else if crate::lab::preview() {
+                        log::info!("preview UI received first frame for tab={idx}");
+                    }
                 }
                 if let Some(content) = &mut self.tabs[idx].content {
                     content.recovery_url = None;
@@ -2449,16 +2481,21 @@ impl App {
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
                 let recovery = tab.content.as_mut().and_then(|c| c.recovery_url.take());
-                // The Android lab has a native recovery panel. Leave the slot
-                // empty until Reload, even when the first bind itself failed.
+                // On Android the browser itself can paint a recovery message.
+                // Never start a renderer just to describe a failed binding.
                 #[cfg(target_os = "android")]
                 let recovery = recovery.or_else(|| crate::lab::isolated().then(|| {
                     let pending = if tab.nav_not_replayable { None } else { tab.loading.as_ref() };
-                    tab.current_url.as_ref().or(pending).cloned().unwrap_or_else(about_url)
+                    pending.or(tab.current_url.as_ref()).cloned().unwrap_or_else(about_url)
                 }));
                 if let Some(url) = recovery {
                     tab.content = None;
                     tab.discarded = true;
+                    #[cfg(target_os = "android")]
+                    {
+                        tab.renderer_unavailable = crate::lab::preview();
+                        tab.retry_push &= tab.loading.as_ref() == Some(&url);
+                    }
                     tab.frame = None;
                     tab.view = None;
                     tab.loading = None;
@@ -2476,7 +2513,7 @@ impl App {
                         self.update_title();
                         self.apply_cursor();
                         #[cfg(target_os = "android")]
-                        self.request_redraw(); // The native panel already explains how to retry.
+                        self.request_redraw();
                         #[cfg(not(target_os = "android"))]
                         self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
                     } else {

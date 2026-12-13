@@ -49,6 +49,13 @@ pub struct Tab {
     /// dropped to free memory): it starts and loads the current history
     /// entry when the tab is activated.
     pub discarded: bool,
+    /// The Android preview must be able to explain a failed launch even
+    /// when no renderer is available to paint a document.
+    #[cfg(target_os = "android")]
+    pub renderer_unavailable: bool,
+    /// Retain the history action of a pending GET across an explicit retry.
+    #[cfg(target_os = "android")]
+    pub retry_push: bool,
     /// Scroll position to restore once a discarded tab has reloaded.
     pub restore_scroll: Option<(f32, f32)>,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
@@ -119,6 +126,10 @@ impl Tab {
             pinned: false,
             content: None,
             discarded: false,
+            #[cfg(target_os = "android")]
+            renderer_unavailable: false,
+            #[cfg(target_os = "android")]
+            retry_push: false,
             restore_scroll: None,
             generated_docs: 0,
             redirect_swapped: false,

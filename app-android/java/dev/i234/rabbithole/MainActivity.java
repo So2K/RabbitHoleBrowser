@@ -501,7 +501,7 @@ public class MainActivity extends NativeActivity {
                 Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 Intent chooser = Intent.createChooser(view, "Open with");
                 // Not offered back to ourselves (API 24+; minSdk is 26).
-                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, MainActivity.class)});
+                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, getClass())});
                 startActivity(chooser);
             } catch (ActivityNotFoundException e) {
                 // No app handles it.
@@ -551,7 +551,7 @@ public class MainActivity extends NativeActivity {
                 }
                 android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(argbPixels, w, h, android.graphics.Bitmap.Config.ARGB_8888);
                 Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                open.setClass(this, MainActivity.class);
+                open.setClass(this, getClass());
                 android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, id)
                     .setShortLabel(label)
                     .setLongLabel(label)

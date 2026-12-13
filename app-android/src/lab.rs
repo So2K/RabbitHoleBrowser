@@ -1,5 +1,5 @@
-//! Test APK only. Launch a real HTTP navigation to an on-device fixture,
-//! without contacting a public site or opening the regular browser profile.
+//! Opt-in Android APK modes. The lab starts an on-device HTTP fixture.
+//! The preview uses the normal browser startup and profile handling.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -11,16 +11,32 @@ use crate::gui::ipc::transport::{Channel, MAX_FDS, MAX_PAYLOAD};
 
 mod http;
 
-const MODE: Option<&str> = option_env!("RH_ANDROID_LAB");
+const LAB_MODE: Option<&str> = option_env!("RH_ANDROID_LAB");
+const PREVIEW_MODE: Option<&str> = option_env!("RH_ANDROID_PREVIEW");
+const _: () = assert!(
+    LAB_MODE.is_none() || PREVIEW_MODE.is_none(),
+    "RH_ANDROID_LAB and RH_ANDROID_PREVIEW are mutually exclusive"
+);
 static URL: OnceLock<String> = OnceLock::new();
 static PORT: OnceLock<u16> = OnceLock::new();
 
 pub fn isolated() -> bool {
-    MODE == Some("isolated")
+    LAB_MODE == Some("isolated") || preview_mode() == Some("isolated")
 }
+
+/// Whether to run the fixture and show the lab controls.
 pub fn enabled() -> bool {
-    isolated() || MODE == Some("threads")
+    matches!(LAB_MODE, Some("isolated" | "threads"))
 }
+
+pub fn preview() -> bool {
+    preview_mode().is_some()
+}
+
+pub(crate) fn preview_mode() -> Option<&'static str> {
+    PREVIEW_MODE.filter(|mode| matches!(*mode, "isolated" | "threads"))
+}
+
 pub fn url() -> Option<&'static str> {
     URL.get().map(String::as_str)
 }
@@ -52,7 +68,7 @@ pub fn initial_urls() -> io::Result<Vec<String>> {
     log::info!(
         "lab app pid={} mode={} network control OK port={} bytes={}",
         std::process::id(),
-        MODE.unwrap_or_default(),
+        LAB_MODE.unwrap_or_default(),
         address.port(),
         http::PAGE.len()
     );

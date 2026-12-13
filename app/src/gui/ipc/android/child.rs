@@ -3,17 +3,18 @@
 //! after Binder identifies its caller. The first protocol reply must be Sandbox.
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use jni::errors::ThrowRuntimeExAndDefault;
-use jni::objects::{JClass, JObject, JString};
+use jni::objects::{JClass, JString};
+use jni::refs::Reference as _;
 use jni::{jni_sig, jni_str, EnvUnowned, JValue};
 
 use super::transport::Channel;
-use crate::gui::{android::with_activity, crash_native, memlog};
+use crate::gui::{android::with_activity, memlog};
 
 pub(super) const SANDBOX: &str = "android:isolatedProcess";
 static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -27,7 +28,14 @@ pub(super) struct Child {
 
 impl Child {
     pub fn bind(end: OwnedFd, channel: &Arc<Channel>) -> io::Result<Self> {
-        let port = crate::lab::port().ok_or_else(|| io::Error::other("isolation controls unavailable"))?;
+        if !crate::lab::isolated() {
+            return Err(io::Error::other("isolated renderer unavailable"));
+        }
+        let port = if crate::lab::preview() {
+            0
+        } else {
+            crate::lab::port().ok_or_else(|| io::Error::other("isolation controls unavailable"))?
+        };
         let id = NEXT
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1).filter(|id| *id <= i32::MAX as u32))
             .map_err(|_| io::Error::other("renderer IDs exhausted"))?;
@@ -104,12 +112,30 @@ pub extern "system" fn Java_dev_i234_rabbithole_IsolatedRenderer_startNative<'l>
     path: JString<'l>,
 ) -> bool {
     env.with_env(|env| -> jni::errors::Result<bool> {
-        if !crate::lab::isolated() || fd < 0 || !(1..=65535).contains(&port) {
+        if !crate::lab::isolated() || fd < 0 || id <= 0 || path.is_null() {
             return Ok(false);
         }
-        let path = crash_native::jstr(env, JObject::from(path));
-        // SAFETY: the Java ParcelFileDescriptor remains live until we return.
-        let Ok(socket) = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned() else { return Ok(false) };
+        let path = path.try_to_string(env)?;
+        let probe = if crate::lab::preview() {
+            if port != 0 || !path.is_empty() {
+                return Ok(false);
+            }
+            None
+        } else {
+            let Ok(port) = u16::try_from(port) else { return Ok(false) };
+            if port == 0 || path.is_empty() {
+                return Ok(false);
+            }
+            Some((path, port))
+        };
+        // SAFETY: this command takes a minimum fd and rejects a closed fd.
+        // Java keeps its ParcelFileDescriptor live until we return.
+        let duplicate = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duplicate < 0 {
+            return Ok(false);
+        }
+        // SAFETY: fcntl returned a new descriptor owned by this call.
+        let socket = unsafe { OwnedFd::from_raw_fd(duplicate) };
         let Ok(channel) = Channel::from_owned_fd(socket) else { return Ok(false) };
         let started = std::thread::Builder::new().name("rh-isolated".into()).stack_size(8 << 20).spawn(move || {
             android_logger::init_once(
@@ -118,9 +144,11 @@ pub extern "system" fn Java_dev_i234_rabbithole_IsolatedRenderer_startNative<'l>
             let code = std::panic::catch_unwind(|| {
                 // SAFETY: getuid has no preconditions.
                 log::info!("isolation id={id} native pid={} uid={}", std::process::id(), unsafe { libc::getuid() });
-                if !crate::lab::check_denials(&path, port as u16) {
-                    log::error!("isolation id={id} permission check failed");
-                    return super::renderer::EXIT_SANDBOX;
+                if let Some((path, port)) = probe {
+                    if !crate::lab::check_denials(&path, port) {
+                        log::error!("isolation id={id} permission check failed");
+                        return super::renderer::EXIT_SANDBOX;
+                    }
                 }
                 memlog::choose_allocator();
                 super::renderer::run(channel)

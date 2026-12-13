@@ -370,7 +370,13 @@ fn install_panic_hook(last_panic: &'static Mutex<Option<String>>) {
             urls: &urls,
             events: &events,
         });
-        log_chunks(&report);
+        // The report contains tab URLs and navigation history. The preview
+        // keeps it inside the private profile for the user's crash viewer.
+        if crate::lab::preview() {
+            log::error!("Browser panic. See the local crash report.");
+        } else {
+            log_chunks(&report);
+        }
         crash::store_panic_report(&thread, &report);
         if let Some(dir) = crash::global_dir() {
             let _ = std::fs::write(dir.panic_last_path(), &report);

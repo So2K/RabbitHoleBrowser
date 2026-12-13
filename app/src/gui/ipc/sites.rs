@@ -42,6 +42,37 @@ pub fn key_for_url(url: &Url) -> String {
     }
 }
 
+/// Explicit Android VIEW navigation must include a web scheme and authority.
+/// Reject ambiguous forms before using the browser's canonical representation.
+#[cfg(any(target_os = "android", test))]
+pub fn preview_web_link(input: &str) -> Option<String> {
+    let (scheme, rest) = input.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with('/') || input.contains('\\')
+        || input.chars().any(|c| c.is_ascii_control() || c == ' ')
+    {
+        return None;
+    }
+    let url = Url::parse_absolute(input)?;
+    (url.is_http() && url.has_host && !url.host.is_empty()).then(|| url.to_string())
+}
+
+/// Same-document history updates bypass a normal navigation. A site key
+/// alone is too broad (subdomains and ports can share one process).
+#[cfg(any(target_os = "android", test))]
+pub fn same_document_url(current: Option<&Url>, next: &Url) -> bool {
+    let Some(current) = current else { return false };
+    if Url::parse_absolute(&next.to_string()).as_ref() != Some(next) {
+        return false;
+    }
+    if !current.is_http() {
+        return current.without_fragment() == next.without_fragment();
+    }
+    next.has_host && !next.opaque_path && !next.host.is_empty()
+        && current.scheme == next.scheme && current.host == next.host && current.port == next.port
+        && current.username == next.username && current.password == next.password
+}
+
 /// Does a navigation to `target` need a new process, and for which key?
 /// `current` is the key the tab's renderer was started for (`None`: a process
 /// without a key, like an opaque one); `loaded` says the tab already showed a
@@ -80,6 +111,36 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn preview_view_links_require_explicit_web_addresses() {
+        assert_eq!(preview_web_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
+        let link = "http://127.0.0.1:8765/test?q=a%20b#x";
+        assert_eq!(preview_web_link(link).as_deref(), Some(link));
+        for raw in ["", "example.test", "https:", "https:///example.test", "https://", "http://?q",
+            "https://ex ample.test", "https://ex\nample.test", "http://a\\b", "file:///test",
+            "about:settings", "rabbithole://internal/", "javascript:void(0)", "data:text/plain,x"] {
+            assert_eq!(preview_web_link(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn same_document_changes_keep_the_committed_origin_and_credentials() {
+        let current = u("https://a.example.test/app");
+        assert!(same_document_url(Some(&current), &u("https://a.example.test/next?q=1#c")));
+        assert!(!same_document_url(None, &current));
+        for other in ["http://a.example.test/", "https://a.example.test:8443/", "https://b.example.test/",
+            "https://user@a.example.test/", "about:settings", "rabbithole://internal/"] {
+            assert!(!same_document_url(Some(&current), &u(other)));
+        }
+        let mut malformed = current.clone();
+        malformed.path = "?not-a-path".to_string();
+        assert!(!same_document_url(Some(&current), &malformed));
+        let internal = u("about:home");
+        assert!(same_document_url(Some(&internal), &u("about:home#features")));
+        assert!(!same_document_url(Some(&internal), &u("about:settings")));
+        assert!(!same_document_url(Some(&u("data:text/plain,x")), &u("data:text/plain,y")));
     }
 
     #[test]

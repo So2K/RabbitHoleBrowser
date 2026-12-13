@@ -118,6 +118,20 @@ impl App {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
+        #[cfg(target_os = "android")]
+        if self.tab().is_some_and(|tab| tab.renderer_unavailable) {
+            // This state has no content process. Use only native chrome and
+            // the normal Reload button, including on the very first launch.
+            let s = chrome.s;
+            let line = 26.0 * s;
+            let top = area.y + area.h * 0.5 - line;
+            let title = Rect::new(area.x, top, area.w, line);
+            let hint = Rect::new(area.x, top + line, area.w, line);
+            self.canvas.push_clip(area);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, "Page process unavailable", title, pal().text);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, "Tap Reload to try again.", hint, pal().text_muted);
+            self.canvas.pop_clip();
+        }
         self.draw_hang_bar();
         self.draw_crash_bar();
         let t = scrollstats::start();

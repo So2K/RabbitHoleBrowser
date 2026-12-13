@@ -1,7 +1,8 @@
 //! Scroll performance measurements, off by default.
 //!
-//! Android: `adb shell setprop debug.rabbithole.scrollstats 1` (re-read every
-//! few seconds, no restart needed). Desktop: `RH_SCROLL_STATS=1`. While
+//! Android browser and preview: `adb shell setprop debug.rabbithole.scrollstats 1`
+//! (re-read every few seconds, no restart needed). Both lab APKs enable the
+//! UI counters automatically. Desktop: `RH_SCROLL_STATS=1`. While
 //! scrolling, one `rh-scroll ...` line per second goes to logcat (tag
 //! RabbitHole) or stderr. When off, every hook is one relaxed atomic load.
 //!
@@ -52,8 +53,8 @@ pub fn refresh() {
 
 #[cfg(target_os = "android")]
 fn read_switch() -> bool {
-    // Identical UI instrumentation for both lab APKs, without changing
-    // device-wide settings or instrumenting the regular browser.
+    // Both lab modes always measure the UI. The browser and preview use
+    // the device property for on-demand measurements.
     crate::lab::enabled() || crate::gui::memlog::system_property("debug.rabbithole.scrollstats") == "1"
 }
 

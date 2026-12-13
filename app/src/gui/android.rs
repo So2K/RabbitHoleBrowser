@@ -503,6 +503,17 @@ pub fn take_pending_back() -> bool {
     PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
 }
 
+/// The lab has a fixed starting page. The preview accepts web links.
+fn external_view_url(input: &str) -> Option<String> {
+    if crate::lab::enabled() || input.is_empty() {
+        return None;
+    }
+    if crate::lab::preview() {
+        return super::ipc::sites::preview_web_link(input);
+    }
+    Some(input.to_string())
+}
+
 /// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
 extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, visible: bool) {
     env.with_env(|_env| -> jni::errors::Result<()> {
@@ -531,7 +542,7 @@ extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) 
 extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, data: JString<'l>) {
     env.with_env(|env| -> jni::errors::Result<()> {
         let url = super::crash_native::jstr(env, JObject::from(data));
-        if !url.is_empty() {
+        if let Some(url) = external_view_url(&url) {
             if let Ok(mut v) = PENDING_URLS.lock() {
                 v.push(url);
             }
@@ -576,8 +587,8 @@ extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Register the natives on the activity's class (the Java class is
-/// `dev.i234.rabbithole.MainActivity`).
+/// Register callbacks on the classes that declare them. Look up app classes
+/// through the activity from the attached Rust thread.
 pub fn register_natives(app: &AndroidApp) {
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
@@ -585,17 +596,26 @@ pub fn register_natives(app: &AndroidApp) {
     let r = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
         let class = env.get_object_class(&activity)?;
-        let class = if crate::lab::enabled() {
-            // The test-only subclass owns the controls. The normal callbacks
-            // are private static methods declared by MainActivity itself.
+        if crate::lab::enabled() {
+            if class.get_name(env)?.try_to_string(env)? != "dev.i234.rabbithole.LabActivity" {
+                return Err(jni::errors::Error::WrongObjectType);
+            }
             let action = unsafe {
                 NativeMethod::from_raw_parts(jni_str!("nativeLabAction"), jni_str!("(I)V"), native_lab_action as *mut c_void)
             };
             unsafe { env.register_native_methods(&class, &[action])?; }
-            env.get_superclass(&class)?.unwrap_or(class)
+        }
+        let main = if crate::lab::enabled() || crate::lab::preview() {
+            // LabActivity and PreviewActivity extend RendererActivity,
+            // which in turn extends MainActivity.
+            let renderer = env.get_superclass(&class)?.ok_or(jni::errors::Error::WrongObjectType)?;
+            env.get_superclass(&renderer)?.ok_or(jni::errors::Error::WrongObjectType)?
         } else {
             class
         };
+        if main.get_name(env)?.try_to_string(env)? != "dev.i234.rabbithole.MainActivity" {
+            return Err(jni::errors::Error::WrongObjectType);
+        }
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
@@ -604,7 +624,7 @@ pub fn register_natives(app: &AndroidApp) {
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
             ]
         };
-        unsafe { env.register_native_methods(&class, &methods) }
+        unsafe { env.register_native_methods(&main, &methods) }
     });
     if let Err(e) = r {
         log::warn!("activity natives not registered: {e}");
@@ -632,10 +652,10 @@ pub fn take_launch_url(app: &AndroidApp) -> Option<String> {
         let data = super::crash_native::jstr(env, data);
         let blank = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
         env.call_method(&activity, jni_str!("setIntent"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::from(&blank)])?;
-        if action != "android.intent.action.VIEW" || data.is_empty() || flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 {
+        if action != "android.intent.action.VIEW" || flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 {
             return Ok(None);
         }
-        Ok(Some(data))
+        Ok(external_view_url(&data))
     });
     match r {
         Ok(url) => url,

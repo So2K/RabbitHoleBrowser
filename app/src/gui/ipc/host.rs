@@ -233,6 +233,9 @@ const DEFAULT_LIMIT: usize = if cfg!(target_os = "android") { 4 } else { 12 };
 
 /// The process model, read once from `RH_PROCESS_MODEL`.
 pub fn process_model() -> ProcessModel {
+    // The per-tab desktop debug override also disables the broker's
+    // site restrictions. Android always enforces the site model.
+    if cfg!(target_os = "android") { return ProcessModel::Site; }
     static MODEL: OnceLock<ProcessModel> = OnceLock::new();
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
@@ -654,7 +657,14 @@ fn host() -> Arc<Host> {
     if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
         return host;
     }
-    HOST.get_or_init(|| Arc::new(Host::new(process_model(), parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())))).clone()
+    HOST.get_or_init(|| {
+        let limit = if cfg!(target_os = "android") {
+            DEFAULT_LIMIT
+        } else {
+            parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())
+        };
+        Arc::new(Host::new(process_model(), limit))
+    }).clone()
 }
 
 /// Does the renderer process `pid` hold several sites on purpose?
@@ -1208,6 +1218,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
             match msg {
+                // Only the browser's context registry can send these
+                // notifications, after checking ownership and lifetime.
+                #[cfg(target_os = "android")]
+                FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
                         #[cfg(target_os = "android")]
@@ -1428,7 +1442,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
         }
         ToBrowser::Download { tab, epoch, request } => {
             if let Some(entry) = process.entry(tab, epoch) {
-                start_download(&entry, tab, epoch, request);
+                start_download(process, &entry, tab, epoch, request);
             }
         }
         ToBrowser::Sandbox { layers } => {
@@ -1582,7 +1596,7 @@ fn sane(frame: &Frame) -> bool {
 
 /// Save a download the renderer asked for, with the browser's own loader and
 /// download settings.
-fn start_download(entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
+fn start_download(_process: &Process, entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
     if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
         return;
     }
@@ -1590,6 +1604,26 @@ fn start_download(entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
     let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: entry.next_download_id.clone() };
     let sink = entry.sink.clone();
     let loader = lock(&entry.loader).clone();
+    // Keep an isolated Android renderer's HTTP downloads subject to the
+    // same request and credential restrictions as its other network traffic.
+    #[cfg(target_os = "android")]
+    let (loader, request) = if request.url.is_http() {
+        let plan = match policy::plan_net(request, &_process.scope()) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                _process.refuse("download", reason.0);
+                return;
+            }
+        };
+        let mut loader = loader;
+        if !plan.credentials {
+            loader.fetcher.cookies = None;
+            loader.fetcher.cookie_broker = None;
+        }
+        (loader, plan.request)
+    } else {
+        (loader, request)
+    };
     loader::spawn_download(loader, request, prefs, move |d| sink(tab, epoch, FromContent::Download(d)));
 }
 
@@ -1921,7 +1955,7 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     // navigation as permission to open the app's private data for content.
     if cfg!(target_os = "android") {
         process.refuse("file read", "no Android file grant");
-        return reply(process, Err(FetchError::Other("File access is disabled in the Android lab".into())));
+        return reply(process, Err(FetchError::Other("Local files are unavailable to isolated Android pages".into())));
     }
     if !policy::allow_file(&process.scope()) {
         process.refuse("file read", "not a file process");

@@ -891,6 +891,13 @@ impl Worker {
                 if active {
                     self.dirty = true;
                 }
+                // The Android browser already owns a snapshot of the last
+                // frame. Keep the document alive, but not a second raster
+                // cache in each hidden process. SetActive(true) repaints.
+                #[cfg(target_os = "android")]
+                if !active && crate::lab::preview() && crate::lab::isolated() {
+                    self.drop_paint_cache();
+                }
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
@@ -1332,6 +1339,13 @@ impl Worker {
         ScriptOutcome { navigation, new_windows, dialogs, scroll_to, ..Default::default() }
     }
 
+    fn drop_paint_cache(&mut self) {
+        self.cache = None;
+        self.layer_cache.clear();
+        self.painted = None;
+        self.dirty = true;
+    }
+
     /// Free what can be rebuilt: paint caches, shared images no page holds,
     /// script garbage, and the allocator's free lists.
     fn trim_memory(&mut self) {
@@ -1340,10 +1354,7 @@ impl Worker {
         rabbithole_js::alloc::quarantine_frees(false);
         self.teardown_more = false;
         self.post_navigation_due = None;
-        self.cache = None;
-        self.layer_cache.clear();
-        self.painted = None;
-        self.dirty = true;
+        self.drop_paint_cache();
         let freed_images = self.engine.loader.trim_image_cache(true);
         self.engine.loader.trim_caches(true);
         self.engine.fonts.trim_memory();

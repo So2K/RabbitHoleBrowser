@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full-browser preview with its own app data and isolated service slots. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.i234.rabbithole.preview">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Public Downloads folder: Android 8-9 only (10+ uses MediaStore, no permission). -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
+    <!-- Download progress notifications (asked at runtime on Android 13+). -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Package visibility (Android 11+): "Open in default browser" asks which
+         app handles web links, which must include other browsers. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="RabbitHole Preview"
+        android:icon="@drawable/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:allowNativeHeapPointerTagging="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <profileable android:shell="true" />
+        <activity
+            android:name="dev.i234.rabbithole.PreviewActivity"
+            android:label="RabbitHole Preview"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale">
+            <meta-data android:name="android.app.lib_name" android:value="rabbithole" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Explicit web links match on Android 13+. Omitting DEFAULT
+                 and BROWSABLE keeps the preview out of browser resolution. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R0" android:process=":renderer0" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R1" android:process=":renderer1" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R2" android:process=":renderer2" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R3" android:process=":renderer3" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R4" android:process=":renderer4" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R5" android:process=":renderer5" android:isolatedProcess="true" android:exported="false" />
+    </application>
+</manifest>

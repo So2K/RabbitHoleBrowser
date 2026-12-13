@@ -156,10 +156,10 @@ iframes (OOPIF), which need cross-process layout of the frame box, input
 routing, and `postMessage` between frame trees. It is a later milestone.
 
 **Process limit.** Each renderer costs memory (see [Measurements](#measurements)).
-`RH_RENDERER_LIMIT` (default 12 on desktop, 4 on Android) caps the number of
-renderers. Beyond it, a new site shares the renderer with the fewest live tabs
+Desktop uses `RH_RENDERER_LIMIT` (default 12). Android fixes the soft limit
+at four. Beyond it, a new site shares the renderer with the fewest live tabs
 (never the internal-pages renderer); sharing is logged and visible in
-`about:processes` (to be added). The Android lab discards background tabs on
+`about:processes` (to be added). Android discards background tabs on
 memory pressure. The last tab leaving a service releases its binding.
 
 ### Process model: implemented now and planned
@@ -262,8 +262,8 @@ When renderer processes are enabled:
   is browser-initiated and requests once. A cross-site redirect to a download
   moves the tab first (the new process then gets the download); the tab then
   shows no document, as for any UI-routed cross-site navigation to a download.
-- **Limit.** `RH_RENDERER_LIMIT` defaults to 12 on desktop and
-  four in the Android lab. When a new process would exceed it, the tab joins
+- **Limit.** `RH_RENDERER_LIMIT` defaults to 12 on desktop. Both isolated
+  Android APKs use four. When a new process would exceed it, the tab joins
   the live web process (not `internal:`, not an opaque one) with the fewest
   tabs, once-per-run log line, and that process is marked shared and keeps the
   set of keys it hosts: later tabs for those keys join it, tabs inside it
@@ -302,7 +302,7 @@ Not implemented yet:
 | Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
-| Android lab | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
+| Android lab and preview | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
 One channel per renderer process. The browser keeps a writer thread (draining
 an mpsc queue) and a reader thread per renderer. Messages are framed as
@@ -955,19 +955,20 @@ waits up to five seconds for renderer exit and AppContainer cleanup.
 <a id="android-later-milestone"></a>
 ### Android (experimental APK)
 
-The [Android renderer lab](android-isolation.md) builds a separate test
-package. Its [manifest](../app-android/lab/AndroidManifest.xml) declares
-six non-exported isolated services. After a Binder identity check, a
+The [Android renderer lab](android-isolation.md) and the
+[browser preview](android-preview.md) are separate test packages. Both
+declare six non-exported isolated services. After a Binder identity check, a
 service loads `librabbithole.so`, takes the socket over JNI and runs
-the same renderer protocol. Startup checks include a private file and
+the same renderer protocol. Only the lab uses a private probe file and
 a loopback server owned by the browser. The browser grants fixed-size
 shared images and takes bounded private snapshots. Every service gets
 its own [thread-local key budget](android-tls-keys.md).
 
 Four site processes is the provisional soft limit. The remaining service
 slots allow for process swaps and asynchronous shutdown. Loss of a
-service leaves a native retry panel. The ordinary Android build still
-uses threads.
+service leaves a native retry panel in the lab. In the preview the browser
+paints a message and waits for Reload or another navigation. The ordinary
+Android build still uses threads.
 
 ## Milestones
 

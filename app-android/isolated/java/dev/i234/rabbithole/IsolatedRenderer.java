@@ -9,6 +9,7 @@ import android.os.Parcel;
 import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.UserHandle;
 import android.util.Log;
 
 import java.io.IOException;
@@ -33,6 +34,7 @@ public abstract class IsolatedRenderer extends Service {
     private static native boolean startNative(int fd, int id, int port, String probe);
     private static final AtomicBoolean started = new AtomicBoolean();
     private volatile int owner = -1;
+    private volatile boolean testBinding;
 
     private static boolean isolated() {
         return Build.VERSION.SDK_INT >= 28 ? Process.isIsolated() : !Process.isApplicationUid(Process.myUid());
@@ -49,11 +51,12 @@ public abstract class IsolatedRenderer extends Service {
             if (code != CONNECT && code != END) return super.onTransact(code, data, response, flags);
             data.enforceInterface(DESCRIPTOR);
             int caller = Binder.getCallingUid();
-            if (!isolated() || caller == Process.myUid() || !Process.isApplicationUid(caller)) {
+            if (!isolated() || caller == Process.myUid() || !Process.isApplicationUid(caller)
+                    || !Process.myUserHandle().equals(UserHandle.getUserHandleForUid(caller))) {
                 throw new SecurityException("Invalid isolated service binding");
             }
             if (code == END) {
-                if (owner == caller) exitService();
+                if (owner == caller && testBinding) exitService();
                 return true;
             }
             if (!started.compareAndSet(false, true)) return false;
@@ -72,6 +75,10 @@ public abstract class IsolatedRenderer extends Service {
                 int port = reply.readInt();
                 String file = reply.readString();
                 try (ParcelFileDescriptor socket = ParcelFileDescriptor.CREATOR.createFromParcel(reply)) {
+                    if (id <= 0 || port < 0 || port > 65535 || file == null || (port == 0) != file.isEmpty()) {
+                        return false;
+                    }
+                    testBinding = port != 0;
                     System.loadLibrary("rabbithole");
                     running = startNative(socket.getFd(), id, port, file);
                     return running;

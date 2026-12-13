@@ -6,6 +6,9 @@ filter and no access to the regular browser's files. It always opens a
 synthetic HTTP page served by the app on the phone. Use a test device and
 keep the lab profile free of personal data.
 
+Use the [Android browser preview](android-preview.md) for ordinary
+navigation with the same isolated renderer transport.
+
 ## Build and run
 
 Use the Android prerequisites in the [build script](../app-android/build-apk.sh)
@@ -22,8 +25,9 @@ shasum -a 256 isolated.apk threads.apk
 ```
 
 Both modes use the test version scheme and the same lab application ID.
-Installing one replaces the other. With `RH_ANDROID_LAB` unset the normal
-APK uses the original manifest and activity. An unknown value stops the build.
+Installing one replaces the other. With both `RH_ANDROID_LAB` and
+`RH_ANDROID_PREVIEW` unset the normal APK uses the original manifest and
+activity. An unknown value stops the build.
 
 Select one authorized test phone with `ANDROID_SERIAL`. Start the log before
 launching the installed APK. Keep the log private.
