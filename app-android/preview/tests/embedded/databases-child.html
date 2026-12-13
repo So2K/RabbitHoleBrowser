@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site B database sentinels</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="peer">
+<h2><span class="badge">B</span> {{LABEL}}</h2>
+{{NAV}}
+<button id="read" type="button">Read both</button>
+<button id="write-idb" type="button">Write IndexedDB</button>
+<button id="write-cache" type="button">Write cache</button>
+<p class="status" id="idb" aria-live="polite">IndexedDB pending</p>
+<p class="status" id="cache" aria-live="polite">Cache Storage pending</p>
+<script>
+const role = '{{ROLE}}';
+const expected = '{{EXPECTED}}';
+const fixture = 'rabbit-hole-preview-embedded-sentinels-v1';
+const cacheKey = '/embedded/databases-cache-key';
+const statusNames = {idb: 'IndexedDB', cache: 'Cache Storage'};
+const active = {idb: false, cache: false};
+const expectedStateByStore = {idb: expected, cache: expected};
+
+function valueFor(api, context) { return fixture + '/' + api + '/' + context; }
+function stateFor(api, value) {
+    if (value === undefined || value === null) return 'empty';
+    if (value === valueFor(api, 'standalone')) return 'standalone';
+    if (value === valueFor(api, 'framed')) return 'framed';
+    return 'unknown';
+}
+
+function database(write) {
+    return new Promise((resolve, reject) => {
+        const open = indexedDB.open(fixture, 1);
+        open.onblocked = open.onerror = () => reject();
+        open.onupgradeneeded = () => open.result.createObjectStore('sentinels');
+        open.onsuccess = () => {
+            const db = open.result;
+            try {
+                const transaction = db.transaction('sentinels', write ? 'readwrite' : 'readonly');
+                const store = transaction.objectStore('sentinels');
+                if (write) store.put(valueFor('idb', role), 'marker');
+                const read = store.get('marker');
+                read.onerror = () => reject();
+                transaction.oncomplete = () => {
+                    db.close();
+                    resolve(read.result);
+                };
+                transaction.onabort = transaction.onerror = () => {
+                    db.close();
+                    reject();
+                };
+            } catch (_) {
+                db.close();
+                reject();
+            }
+        };
+    });
+}
+
+async function cacheStorage(write) {
+    const cache = await caches.open(fixture);
+    if (write) await cache.put(cacheKey, new Response(valueFor('cache', role)));
+    const response = await cache.match(cacheKey);
+    return response ? await response.text() : null;
+}
+
+function run(api, write) {
+    if (active[api]) return;
+    active[api] = true;
+    const line = document.getElementById(api);
+    const operation = write ? 'write' : 'read';
+    const wanted = write ? role : expectedStateByStore[api];
+    line.textContent = statusNames[api] + ' · ' + operation + ' pending';
+    let done = false;
+    function show(state) {
+        if (done) return;
+        done = true;
+        clearTimeout(deadline);
+        active[api] = false;
+        const expectedState = wanted === 'standalone-or-empty' ? state === 'empty' || state === 'standalone' : state === wanted;
+        if (write && expectedState) expectedStateByStore[api] = role;
+        line.textContent = statusNames[api] + ' · ' + state + (expectedState ? ' (expected)' : ' (check)');
+        recordEmbedded('databases-' + role + '-' + api + '-' + operation + '-' + state);
+    }
+    const deadline = setTimeout(() => show('timeout'), 5000);
+    if ((api === 'idb' && typeof indexedDB === 'undefined') || (api === 'cache' && typeof caches === 'undefined')) {
+        show('unavailable');
+        return;
+    }
+    const work = api === 'idb' ? database(write) : cacheStorage(write);
+    work.then(value => show(stateFor(api, value)), () => show('error'));
+}
+
+function readBoth() {
+    run('idb', false);
+    run('cache', false);
+}
+document.getElementById('read').onclick = readBoth;
+document.getElementById('write-idb').onclick = () => run('idb', true);
+document.getElementById('write-cache').onclick = () => run('cache', true);
+readBoth();
+</script>
+</body>
+</html>

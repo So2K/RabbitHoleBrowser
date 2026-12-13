@@ -67,6 +67,8 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+#[cfg(any(test, target_os = "android"))]
+mod frame_gate;
 #[cfg(any(target_os = "android", test))]
 #[path = "android/admission.rs"]
 mod admission;
@@ -206,7 +208,7 @@ pub(super) fn mode_description() -> String {
         ProcessModel::PerTab => "one per tab",
     };
     if cfg!(target_os = "android") {
-        format!("Experimental (isolated Android services, {model})")
+        format!("On (isolated Android services, {model})")
     } else {
         format!("On ({model})")
     }
@@ -284,6 +286,8 @@ impl Drop for Lease {
 }
 
 struct TabEntry {
+    #[cfg(target_os = "android")]
+    embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
     binding: Option<WindowBinding>,
     host: Option<Arc<dyn WindowHost>>,
@@ -319,7 +323,10 @@ struct TabEntry {
 impl TabEntry {
     /// A top-level load starts: blocking follows its site, the count starts again.
     fn begin_navigation(&self, url: &Url) {
-        *lock(&self.top) = Some(url.clone());
+        let top = url.clone();
+        #[cfg(target_os = "android")]
+        let top = self.embedded.as_ref().and_then(|e| e.top()).unwrap_or(top);
+        *lock(&self.top) = Some(top);
         self.blocked_base.store(self.blocked.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
@@ -344,6 +351,9 @@ impl TabEntry {
 }
 
 struct Process {
+    /// Embedded workers can only join a process from the same top document.
+    #[cfg(target_os = "android")]
+    partition: Option<u64>,
     channel: Arc<Channel>,
     /// Messages to the renderer; None stops the writer thread.
     out: Sender<Option<Vec<u8>>>,
@@ -720,8 +730,8 @@ pub fn can_switch_site(tab: u64, epoch: u64, pid: u32, key: &str) -> bool {
     let host = host();
     let procs = lock(&host.procs);
     let live: Vec<_> = procs.iter().filter(|p| !p.closing.load(Ordering::SeqCst)).collect();
-    let slots: Vec<_> = live.iter().map(|p| p.slot()).collect();
-    admission::select(&slots, Some(key), host.limit, |i| {
+    let slots: Vec<_> = live.iter().map(|p| (p.partition, p.slot())).collect();
+    admission::select_partition(&slots, None, Some(key), host.limit, |i| {
         live[i].pid == pid && lock(&live[i].tabs).contains_key(&(tab, epoch))
     }).is_some()
 }
@@ -774,6 +784,8 @@ impl Host {
         let key = config.site.clone();
         let binding = config.window_context.clone();
         let entry = Arc::new(TabEntry {
+            #[cfg(target_os = "android")]
+            embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
             sink,
             host: binding.as_ref().map(|b| b.context().host),
             binding,
@@ -790,24 +802,36 @@ impl Host {
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
         });
+        let settings = config.settings.clone();
+        #[cfg(target_os = "android")]
+        let settings = frame_gate::settings_for_site(settings, key.as_deref());
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
-            settings: config.settings.clone(),
+            settings,
             view: config.view,
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             window: config.window_context.as_ref().map(|b| (b.id, b.initial_blank)),
+            #[cfg(target_os = "android")]
+            site: key.clone(),
+            #[cfg(target_os = "android")]
+            embedding: config.embedding.clone(),
         };
         let process = {
             let mut procs = lock(&self.procs);
             procs.retain(|p| !p.closing.load(Ordering::SeqCst));
             #[cfg(target_os = "android")]
             let mut replace = None;
+            #[cfg(target_os = "android")]
+            let partition = config.embedding.as_ref().map(|e| e.partition);
             let joined = loop {
+                #[cfg(not(target_os = "android"))]
                 let slots: Vec<Slot> = procs.iter().map(|p| p.slot()).collect();
                 #[cfg(target_os = "android")]
-                let i = match admission::select(&slots, key.as_deref(), self.limit, |i| {
+                let slots: Vec<_> = procs.iter().map(|p| (p.partition, p.slot())).collect();
+                #[cfg(target_os = "android")]
+                let i = match admission::select_partition(&slots, partition, key.as_deref(), self.limit, |i| {
                     lock(&procs[i].tabs).keys().any(|&(id, old)| id == tab && old < epoch)
                 }) {
                     Some(admission::Choice::Reuse(i)) => i,
@@ -913,6 +937,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     #[cfg(windows)]
     let (result, status) = std::sync::mpsc::channel();
     let process = Arc::new(Process {
+        #[cfg(target_os = "android")]
+        partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
         out,
         #[cfg(unix)]
@@ -1109,12 +1135,21 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             *lock(&entry.settings) = settings.clone();
             process.update_settings(settings);
         }
+        #[cfg(target_os = "android")]
+        if let Some(embedded) = &entry.embedded {
+            embedded.note_sent(&msg);
+        }
         nav::note_sent(&entry, &msg);
         match &msg {
             ToContent::Navigate { request, .. } | ToContent::ContextNavigate { request, .. } => entry.begin_navigation(&request.url),
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
             _ => {}
         }
+        #[cfg(target_os = "android")]
+        let msg = match msg {
+            ToContent::Settings(settings) => ToContent::Settings(frame_gate::settings_for_site(settings, process.key.as_deref())),
+            other => other,
+        };
         process.send(&ToRenderer::ToTab { tab, epoch, msg });
         if shutdown {
             shut = true;
@@ -1206,7 +1241,7 @@ fn reader_loop(process: Arc<Process>) {
         super::recovery::START
     } else if rejected {
         super::recovery::PROTOCOL
-    } else if crate::lab::preview() {
+    } else if crate::lab::isolated_browser() {
         super::recovery::exit_label(super::child::exit_reason(process.pid))
     } else {
         super::recovery::DISCONNECTED
@@ -1288,6 +1323,18 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
+            #[cfg(target_os = "android")]
+            if !frame_gate::renderer_event_allowed(&msg) {
+                process.refuse("navigation", "renderer cannot report a browser handoff");
+                return false;
+            }
+            #[cfg(target_os = "android")]
+            if let (Some(embedded), FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
+                if !embedded.take_commit(url) {
+                    process.refuse("embedded navigation", "unapproved commit");
+                    return false;
+                }
+            }
             match msg {
                 // Only the browser's context registry can send these
                 // notifications, after checking ownership and lifetime.
@@ -1671,6 +1718,10 @@ fn sane(frame: &Frame) -> bool {
 /// Save a download the renderer asked for, with the browser's own loader and
 /// download settings.
 fn start_download(_process: &Process, entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
+    #[cfg(target_os = "android")]
+    if _process.partition.is_some() {
+        return;
+    }
     if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
         return;
     }
@@ -1682,13 +1733,17 @@ fn start_download(_process: &Process, entry: &TabEntry, tab: u64, epoch: u64, re
     // same request and credential restrictions as its other network traffic.
     #[cfg(target_os = "android")]
     let (loader, request) = if request.url.is_http() {
-        let plan = match policy::plan_net(request, &_process.scope()) {
+        let mut plan = match policy::plan_net(request, &_process.scope()) {
             Ok(plan) => plan,
             Err(reason) => {
                 _process.refuse("download", reason.0);
                 return;
             }
         };
+        if frame_gate::clean_transport(&mut plan).is_err() {
+            _process.refuse("download", "bad transport request");
+            return;
+        }
         let mut loader = loader;
         if !plan.credentials {
             loader.fetcher.cookies = None;
@@ -1758,7 +1813,12 @@ fn orb_gate(process: &Process, req: &Request, url: &Url, url_list: &[Url], statu
     // A chain that is somehow empty must not switch the check off.
     let only = [url.clone()];
     let url_list = if url_list.is_empty() { &only[..] } else { url_list };
-    let meta = Meta { mode: req.mode, dest: req.dest, initiator, url_list, status, headers };
+    let mode = req.mode;
+    // Untyped element loads, including worker destinations, still require
+    // ORB. A renderer cannot opt out by omitting the Fetch mode.
+    #[cfg(target_os = "android")]
+    let mode = mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
+    let meta = Meta { mode, dest: req.dest, initiator, url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
@@ -1826,6 +1886,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
+    #[cfg(target_os = "android")]
+    let tab = lock(&stream.tab).clone();
+    #[cfg(target_os = "android")]
+    let req = match frame_gate::authorized_request(process, tab.as_deref(), nav.is_some(), req) {
+        Ok(request) => request,
+        Err(e) => return fail(e),
+    };
     let mut plan = match policy::plan_net(req, &process.scope()) {
         Ok(plan) => plan,
         Err(policy::Refusal(why)) => {
@@ -1835,8 +1902,22 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     };
     // A top-level navigation: a cross-site redirect moves the tab, a
     // download goes to the download manager (see `nav`).
-    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document).and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
+    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document
+        || (cfg!(target_os = "android") && plan.request.dest == rabbithole_engine::net::Destination::IFrame))
+        .and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
     plan.request.redirect_handoff = watch.as_ref().and_then(|w| w.handoff());
+    #[cfg(target_os = "android")]
+    if nav.is_some() {
+        if let Some(child) = tab.as_ref().and_then(|t| t.entry.embedded.as_ref()) {
+            child.guard_redirects(&mut plan.request);
+        }
+    }
+    #[cfg(target_os = "android")]
+    let guard = match frame_gate::Boundary::install(process.scope(), &mut plan, nav.is_some()) {
+        Ok(boundary) => boundary,
+        Err(e) => return fail(e),
+    };
+    #[cfg(not(target_os = "android"))]
     let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
@@ -1850,6 +1931,8 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
                 t.entry.report_blocked(t.tab, t.epoch);
             }
+            #[cfg(target_os = "android")]
+            let e = guard.redirect_error(e);
             let error = match &watch {
                 Some(w) => w.settle(e),
                 None => e,
@@ -1864,7 +1947,17 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
+    #[cfg(target_os = "android")]
+    if !guard.allows_chain(&response.url, &response.url_list) {
+        if let Some(abort) = response.abort { abort(); }
+        return fail(FetchError::Other("navigation refused by the browser".into()));
+    }
     if let Some(w) = watch.as_ref().filter(|w| w.is_download(&response)) {
+        #[cfg(target_os = "android")]
+        if process.partition.is_some() {
+            if let Some(abort) = response.abort { abort(); }
+            return fail(FetchError::Other("embedded download refused".into()));
+        }
         w.save(response);
         return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
@@ -1885,6 +1978,13 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
+        return fail(e);
+    }
+    // Validate embedding headers and issue the one-use commit grant only
+    // after download interception, cancellation and response filtering.
+    #[cfg(target_os = "android")]
+    if let Err(e) = guard.approve_delivery(&response.url, orb_headers, tab.as_deref()) {
+        if let Some(abort) = lock(&stream.abort).take() { abort(); }
         return fail(e);
     }
     head_sent.set(true);
@@ -1964,6 +2064,11 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
             return fail(format!("refused by the browser: {why}"));
         }
     };
+    #[cfg(target_os = "android")]
+    if !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
+        process.refuse("websocket", "invalid handshake or origin");
+        return fail("handshake refused by the browser".into());
+    }
     let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), credentials);
     let socket = match (LocalNetworkBroker { fetcher }).websocket_connect(&url, &protocols, initiator.as_ref()) {
@@ -2063,6 +2168,11 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
 /// Write `localStorage` changes to the profile soon, once per burst: no tab of
 /// the browser's own saves them while renderers do the writing.
 fn schedule_flush(process: &Arc<Process>) {
+    // Embedded storage is in-memory and expires with the top document.
+    #[cfg(target_os = "android")]
+    if process.partition.is_some() {
+        return;
+    }
     if process.flush_pending.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -2336,6 +2446,8 @@ pub(crate) mod tests {
             system_fonts: false,
             console_to_stderr: false,
             download: None,
+            #[cfg(target_os = "android")]
+            embedding: None,
             site: None,
         }
     }
@@ -2873,6 +2985,8 @@ pub(crate) mod tests {
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             scroll_containers: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));

@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded frame occlusion</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<style>
+  #stage { position: relative; height: 176px; background: #fff0dc; outline: 2px solid #783e19 }
+  #target { position: absolute; inset: 0; height: 176px; border: 0; margin: 0 }
+  #cover { position: absolute; z-index: 1; left: 10px; top: 62px; width: 142px; height: 42px;
+           margin: 0; color: white; background: #4a2d68; border: 0; font-weight: bold }
+</style>
+<h1><span class="badge">A</span> Frame occlusion</h1>
+<nav><a href="/embedded">Embedded frames</a></nav>
+<p>Once B is ready, tap the visible B button once and the purple cover once. Then tap the B input.</p>
+<p id="status" class="status" aria-live="polite">Waiting for B</p>
+<p id="counts">Visible B 0 · Covered B 0 · Cover A 0</p>
+<div id="stage">
+  <iframe id="target" title="Two B buttons and a text input"></iframe>
+  <button id="cover" type="button">Tap A cover</button>
+</div>
+<script>
+const frame = document.getElementById('target');
+const status = document.getElementById('status');
+const counts = document.getElementById('counts');
+let visible = 0;
+let covered = 0;
+let ownerClicks = 0;
+let reported = false;
+function display() {
+    counts.textContent = 'Visible B ' + visible + ' · Covered B ' + covered + ' · Cover A ' + ownerClicks;
+    if (covered) {
+        status.textContent = 'Failed. B received a tap through the cover.';
+    } else if (visible && ownerClicks) {
+        status.textContent = visible === 1 && ownerClicks === 1 ? 'One tap reached each visible target.' : 'Extra taps received.';
+        if (!reported && visible === 1 && ownerClicks === 1) {
+            reported = true;
+            recordEmbedded('occlusion-visible-targets');
+        }
+    }
+}
+document.getElementById('cover').onclick = () => {
+    ownerClicks++;
+    recordEmbedded('occlusion-parent-cover');
+    display();
+};
+window.addEventListener('message', event => {
+    if (event.origin !== '{{B_ORIGIN}}' || event.source !== frame.contentWindow) return;
+    if (event.data === 'occlusion-ready') status.textContent = 'B ready';
+    if (event.data === 'occlusion-visible') visible++;
+    if (event.data === 'occlusion-covered') covered++;
+    if (event.data === 'occlusion-field-focus') status.textContent = 'B input focused. Check the keyboard.';
+    if (event.data === 'occlusion-field-edit') status.textContent = 'B input accepted an edit.';
+    if (event.data === 'occlusion-visible' || event.data === 'occlusion-covered') display();
+});
+frame.src = '{{B_ORIGIN}}/embedded/occlusion-child';
+</script>
+</html>

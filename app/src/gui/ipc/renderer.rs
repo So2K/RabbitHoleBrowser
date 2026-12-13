@@ -663,7 +663,9 @@ impl NetworkBroker for RemoteNetworkBroker {
         lock(&self.net.streams).insert(id, stream.clone());
         // Only the top-level navigation of a tab (set by the load thread for
         // its first request) is a candidate to move or to become a download.
-        let top_level = crate::gui::loader::take_top_level_navigation() && req.dest == rabbithole_engine::net::Destination::Document;
+        let top_level = crate::gui::loader::take_top_level_navigation()
+            && (req.dest == rabbithole_engine::net::Destination::Document
+                || (cfg!(target_os = "android") && req.dest == rabbithole_engine::net::Destination::IFrame));
         match self.tab.filter(|_| top_level) {
             Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
             None => {
@@ -1614,7 +1616,12 @@ impl Proc {
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             download: Some(hook),
+            #[cfg(not(target_os = "android"))]
             site: None,
+            #[cfg(target_os = "android")]
+            site: config.site,
+            #[cfg(target_os = "android")]
+            embedding: config.embedding,
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
@@ -1656,7 +1663,7 @@ impl Proc {
         if let Some(ctx) = ctx {
             #[cfg(target_os = "android")]
             if matches!(msg, ToContent::TrimMemory)
-                || (crate::lab::preview() && matches!(msg, ToContent::SetActive(false)))
+                || (crate::lab::isolated_browser() && matches!(msg, ToContent::SetActive(false)))
             {
                 // Queue frees under the pool lock so a new allocation from
                 // the worker cannot overtake the retirement of these grants.
@@ -1677,6 +1684,10 @@ struct ContentConfigParts {
     system_fonts: bool,
     console_to_stderr: bool,
     window: Option<(u64, bool)>,
+    #[cfg(target_os = "android")]
+    site: Option<String>,
+    #[cfg(target_os = "android")]
+    embedding: Option<super::embedding::Embedding>,
 }
 
 fn frame_metadata(frame: &Frame, video: Option<&VideoInfo>) -> Vec<u8> {
@@ -1848,7 +1859,7 @@ pub fn main() -> ExitCode {
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     #[cfg(target_os = "android")]
-    if crate::lab::preview_mode() == Some("isolated") {
+    if crate::lab::isolated_browser() {
         rabbithole_engine::script::disable_avc_in_isolated_renderer();
     }
     // Renderers keep no disk cache (the browser owns it, and runs every request):
@@ -1925,8 +1936,14 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                     self_check::run(&proc.out);
                 }
             }
-            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
-                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window });
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
+                #[cfg(target_os = "android")] site,
+                #[cfg(target_os = "android")] embedding,
+            } => {
+                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window,
+                    #[cfg(target_os = "android")] site,
+                    #[cfg(target_os = "android")] embedding,
+                });
             }
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {

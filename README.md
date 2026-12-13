@@ -20,10 +20,13 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 
 > **Security notice.** In this development tree the GUI on Linux, macOS and
 > Windows x64 MSVC uses sandboxed renderer processes grouped by site by default.
-> Windows 0.2.67, other Windows targets, Android and launches with `RH_MULTIPROCESS=0` run tabs on threads in the
-> browser process without a renderer sandbox. Cross-site iframes share the
-> parent renderer and the process limit can group different sites. Popups start
-> in the opener’s process. Site isolation is incomplete. Cross-site response
+> The Android build in this tree uses [isolated services](docs/android-frames.md)
+> for tabs and cross-site HTTP(S) frames. Published Android and Windows 0.2.67
+> use content threads. Other Windows targets and desktop launches with
+> `RH_MULTIPROCESS=0` also run tabs without a renderer sandbox.
+> Desktop cross-site frames still share their parent renderer and desktop
+> process limits can group sites. Same-site origins can share a renderer.
+> Site isolation is incomplete. Cross-site response
 > filtering uses a CORB-like approach with partial ORB coverage.
 > See the [process model](docs/multiprocess.md#process-model).
 > Do not use RabbitHole for banking, email, password managers or other
@@ -140,7 +143,7 @@ process failure affects the tabs it hosts. The start-up log and
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
-| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC in this tree (`RH_MULTIPROCESS=0` selects threads). Android uses threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC in this tree (`RH_MULTIPROCESS=0` selects threads). Android uses isolated services by default in this tree | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
@@ -177,15 +180,19 @@ committed records.
 
 ## Known limitations
 
-- Cross-site iframes stay in their parent renderer. Embedded sign-in and
-  widgets that depend on third-party cookies or storage may fail. Some
-  popups and navigations switch renderers only after their first commit.
+- On desktop, cross-site iframes stay in their parent renderer. On
+  [Android](docs/android-frames.md), isolated cross-site frames use
+  temporary storage and can remain blank when capacity runs out.
+  Embedded sign-in and widgets that depend on third-party cookies or
+  storage may fail. Some popups and navigations switch renderers only
+  after their first commit.
   See [multiprocess limitations](docs/multiprocess.md#process-model).
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See
   [docs/webgl.md](docs/webgl.md).
-- Linux has no H.264 decoder. On Windows the sandbox can prevent the system
+- Linux has no H.264 decoder. Isolated Android pages do not use the
+  platform AVC decoder. On Windows the sandbox can prevent the system
   H.264 decoder from loading. HE-AAC plays as its AAC-LC core (no SBR/PS).
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android. On a 4 GB phone with more than a hundred tabs, a

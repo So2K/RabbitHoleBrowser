@@ -23,8 +23,15 @@ public abstract class IsolatedRenderer extends Service {
     public static final class R3 extends IsolatedRenderer {}
     public static final class R4 extends IsolatedRenderer {}
     public static final class R5 extends IsolatedRenderer {}
+    public static final class R6 extends IsolatedRenderer {}
+    public static final class R7 extends IsolatedRenderer {}
+    public static final class R8 extends IsolatedRenderer {}
+    public static final class R9 extends IsolatedRenderer {}
 
-    static final Class<?>[] SLOTS = {R0.class, R1.class, R2.class, R3.class, R4.class, R5.class};
+    static final Class<?>[] SLOTS = {
+        R0.class, R1.class, R2.class, R3.class, R4.class,
+        R5.class, R6.class, R7.class, R8.class, R9.class
+    };
     static final String DESCRIPTOR = "dev.i234.rabbithole.IRenderer";
     static final int CONNECT = IBinder.FIRST_CALL_TRANSACTION;
     static final int SOCKET = CONNECT + 1;
@@ -34,12 +41,19 @@ public abstract class IsolatedRenderer extends Service {
     private static native boolean startNative(int fd, int id, int port, String probe);
     private static native void notifyMemoryPressure();
     private static final AtomicBoolean started = new AtomicBoolean();
-    private volatile int owner = -1;
     private volatile boolean testBinding;
     private volatile boolean nativeRunning;
 
+    static boolean isIsolatedUid(int uid) {
+        if (Build.VERSION.SDK_INT >= 34) return Process.isIsolatedUid(uid);
+        // AOSP UserHandle.PER_USER_RANGE and Process.FIRST/LAST_ISOLATED_UID.
+        // These services use the system zygote's global isolated UID range.
+        int appId = uid % 100000;
+        return appId >= 99000 && appId <= 99999;
+    }
+
     private static boolean isolated() {
-        return Build.VERSION.SDK_INT >= 28 ? Process.isIsolated() : !Process.isApplicationUid(Process.myUid());
+        return Build.VERSION.SDK_INT >= 28 ? Process.isIsolated() : isIsolatedUid(Process.myUid());
     }
 
     private static void exitService() {
@@ -53,16 +67,16 @@ public abstract class IsolatedRenderer extends Service {
             if (code != CONNECT && code != END) return super.onTransact(code, data, response, flags);
             data.enforceInterface(DESCRIPTOR);
             int caller = Binder.getCallingUid();
-            if (!isolated() || caller == Process.myUid() || !Process.isApplicationUid(caller)
+            if (!isolated() || caller != getApplicationInfo().uid || !Process.isApplicationUid(caller)
+                    || caller == Process.myUid()
                     || !Process.myUserHandle().equals(UserHandle.getUserHandleForUid(caller))) {
                 throw new SecurityException("Invalid isolated service binding");
             }
             if (code == END) {
-                if (owner == caller && testBinding) exitService();
+                if (testBinding) exitService();
                 return true;
             }
             if (!started.compareAndSet(false, true)) return false;
-            owner = caller;
             IBinder callback = data.readStrongBinder();
             Parcel request = Parcel.obtain();
             Parcel reply = Parcel.obtain();
@@ -77,10 +91,12 @@ public abstract class IsolatedRenderer extends Service {
                 int port = reply.readInt();
                 String file = reply.readString();
                 try (ParcelFileDescriptor socket = ParcelFileDescriptor.CREATOR.createFromParcel(reply)) {
-                    if (id <= 0 || port < 0 || port > 65535 || file == null || (port == 0) != file.isEmpty()) {
+                    boolean lab = "dev.i234.rabbithole.lab".equals(getPackageName());
+                    if (id <= 0 || port < 0 || port > 65535 || file == null
+                            || (port == 0) != file.isEmpty() || (port != 0) != lab) {
                         return false;
                     }
-                    testBinding = port != 0;
+                    testBinding = lab;
                     System.loadLibrary("rabbithole");
                     running = startNative(socket.getFd(), id, port, file);
                     nativeRunning = running;

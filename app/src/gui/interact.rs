@@ -1699,6 +1699,8 @@ mod scrollbar_tests {
                 scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
                 #[cfg(target_os = "android")]
                 hold_scroll: false,
+                #[cfg(target_os = "android")]
+                remote_revision: 0,
                 background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);

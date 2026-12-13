@@ -43,6 +43,13 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
     }
 }
 
+/// Latch the dominant axis for an embedded scroll. A small off-axis
+/// remainder must not move the enclosing page during a vertical gesture.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn frame_step(vertical: bool, dx: f32, dy: f32) -> (f32, f32) {
+    if vertical { (0.0, dy) } else { (dx, 0.0) }
+}
+
 /// Does a step handed back by the content thread latch the rest of the
 /// gesture to the page? Only while a drag or fling runs (on the page
 /// route a step can only be one still in flight after the latch); a popup
@@ -61,6 +68,12 @@ pub fn stale_scroll(held: bool, painted: (f32, f32), current: (f32, f32), scale:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_drag_does_not_chain_due_to_finger_drift() {
+        assert_eq!(frame_step(true, 3.0, -228.0), (0.0, -228.0));
+        assert_eq!(frame_step(false, -80.0, 0.3), (-80.0, 0.0));
+    }
 
     #[test]
     fn only_a_visibly_stale_flattened_frame_blocks_page_input() {

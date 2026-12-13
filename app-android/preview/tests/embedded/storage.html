@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded state · {{LABEL}}</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="{{STYLE}}">
+<h2><span class="badge">{{SITE}}</span> {{LABEL}}</h2>
+{{STORAGE_NAV}}
+<button id="read" type="button">Read state</button>
+<button id="write" type="button">Write {{CONTEXT}}</button>
+<p id="storage" class="status">Local storage pending</p>
+<p id="script-cookie" class="status">Script cookies pending</p>
+<p id="http-cookie" class="status">Sent cookies pending</p>
+{{STORAGE_FRAME}}
+<script>
+const context = '{{CONTEXT}}';
+const contexts = ['a-top', 'b-top', 'b-frame', 'a-nested'];
+const key = 'rh_embedded_fixture_state';
+const cookieKey = 'rh_embed_js_';
+let reads = 0;
+function display(id, text) { document.getElementById(id).textContent = text; }
+function updateState() {
+    const read = ++reads;
+    try {
+        const value = localStorage.getItem(key);
+        display('storage', 'Local storage · ' + (contexts.includes(value) ? value : value === null ? 'empty' : 'other'));
+    } catch (_) {
+        display('storage', 'Local storage · unavailable');
+    }
+    try {
+        const cookies = document.cookie.split(';').map(value => value.trim());
+        const markers = contexts.filter(value => cookies.includes(cookieKey + value + '=1'));
+        display('script-cookie', 'Script cookies · ' + (markers.join(', ') || 'none'));
+    } catch (_) {
+        display('script-cookie', 'Script cookies · unavailable');
+    }
+    fetch('/embedded/cookies/' + context).then(response => response.text()).then(text => {
+        if (read === reads) display('http-cookie', 'Sent cookies · ' + text);
+    }).catch(() => {
+        if (read === reads) display('http-cookie', 'Sent cookies · request failed');
+    });
+}
+document.getElementById('read').onclick = updateState;
+document.getElementById('write').onclick = () => {
+    try { localStorage.setItem(key, context); } catch (_) {}
+    try { document.cookie = cookieKey + context + '=1; Path=/embedded; SameSite=None; Secure'; } catch (_) {}
+    fetch('/embedded/cookies/set/' + context).then(updateState, updateState);
+};
+const reload = document.getElementById('reload-child');
+if (reload) {
+    let alternate = false;
+    reload.onclick = () => {
+        alternate = !alternate;
+        document.getElementById('storage-child').src = '{{B_ORIGIN}}/embedded/storage-frame' + (alternate ? '-again' : '');
+    };
+}
+updateState();
+</script>
+</body>
+</html>

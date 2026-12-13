@@ -55,6 +55,10 @@ pub enum ToRenderer {
         console_to_stderr: bool,
         /// (browsing context id, initial blank popup) when the tab has a window context.
         window: Option<(u64, bool)>,
+        #[cfg(target_os = "android")]
+        site: Option<String>,
+        #[cfg(target_os = "android")]
+        embedding: Option<super::embedding::Embedding>,
     },
     ToTab { tab: u64, epoch: u64, msg: ToContent },
     /// The browser dropped the frame that used this shared buffer.
@@ -371,7 +375,10 @@ impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
             ToRenderer::Hello { filter_lists, private } => { w.tag(0); filter_lists.encode(w); private.encode(w); }
-            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window } => {
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
+                #[cfg(target_os = "android")] site,
+                #[cfg(target_os = "android")] embedding,
+            } => {
                 w.tag(1);
                 tab.encode(w);
                 epoch.encode(w);
@@ -380,6 +387,11 @@ impl Encode for ToRenderer {
                 system_fonts.encode(w);
                 console_to_stderr.encode(w);
                 window.encode(w);
+                #[cfg(target_os = "android")]
+                {
+                    site.encode(w);
+                    embedding.encode(w);
+                }
             }
             ToRenderer::ToTab { tab, epoch, msg } => { w.tag(2); tab.encode(w); epoch.encode(w); msg.encode(w); }
             ToRenderer::Release { tab, epoch, buffer } => { w.tag(3); tab.encode(w); epoch.encode(w); buffer.encode(w); }
@@ -411,6 +423,10 @@ impl Decode for ToRenderer {
                 system_fonts: bool::decode(r)?,
                 console_to_stderr: bool::decode(r)?,
                 window: Option::<(u64, bool)>::decode(r)?,
+                #[cfg(target_os = "android")]
+                site: Option::<String>::decode(r)?,
+                #[cfg(target_os = "android")]
+                embedding: Option::<super::embedding::Embedding>::decode(r)?,
             },
             2 => ToRenderer::ToTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: ToContent::decode(r)? },
             3 => ToRenderer::Release { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)? },

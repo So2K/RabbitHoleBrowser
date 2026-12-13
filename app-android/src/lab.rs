@@ -1,5 +1,5 @@
-//! Opt-in Android APK modes. The lab starts an on-device HTTP fixture.
-//! The preview uses the normal browser startup and profile handling.
+//! Android APK modes. The lab starts an on-device HTTP fixture.
+//! The browser and preview start with isolated renderers by default.
 
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -21,7 +21,11 @@ static URL: OnceLock<String> = OnceLock::new();
 static PORT: OnceLock<u16> = OnceLock::new();
 
 pub fn isolated() -> bool {
-    LAB_MODE == Some("isolated") || preview_mode() == Some("isolated")
+    LAB_MODE != Some("threads") && PREVIEW_MODE != Some("threads")
+}
+
+pub fn isolated_browser() -> bool {
+    isolated() && !enabled()
 }
 
 /// Whether to run the fixture and show the lab controls.
@@ -82,6 +86,9 @@ pub fn initial_urls() -> io::Result<Vec<String>> {
 /// If the app data directory is hidden, the browser must still read the
 /// same marker both before the handoff and when it receives Sandbox.
 pub fn check_denials(path: &str, port: u16) -> bool {
+    if LAB_MODE != Some("isolated") {
+        return false;
+    }
     fn denied<T>(name: &str, result: io::Result<T>) -> bool {
         match result {
             Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM)) => {

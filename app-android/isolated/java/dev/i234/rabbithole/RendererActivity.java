@@ -2,6 +2,7 @@ package dev.i234.rabbithole;
 
 import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
+import android.app.NativeActivity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -22,9 +23,9 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import static dev.i234.rabbithole.IsolatedRenderer.*;
 
-/** Owns the service bindings for the lab and full-browser preview. */
-public abstract class RendererActivity extends MainActivity {
-    private static final int MAX_CLOSED_RENDERERS = 6;
+/** Owns the browser's isolated renderer service bindings. */
+public abstract class RendererActivity extends NativeActivity {
+    private static final int MAX_CLOSED_RENDERERS = SLOTS.length;
     private final ArrayDeque<RendererIdentity> closedRenderers = new ArrayDeque<>(MAX_CLOSED_RENDERERS);
     private final ConcurrentHashMap<Integer, Link> links = new ConcurrentHashMap<>();
     private final boolean[] occupied = new boolean[SLOTS.length];
@@ -246,9 +247,7 @@ public abstract class RendererActivity extends MainActivity {
             data.enforceInterface(DESCRIPTOR);
             int callerPid = Binder.getCallingPid();
             int callerUid = Binder.getCallingUid();
-            boolean isolated = Build.VERSION.SDK_INT >= 34
-                    ? Process.isIsolatedUid(callerUid) : !Process.isApplicationUid(callerUid);
-            if (socket == null || reply == null || links.get(id) != this || !isolated
+            if (socket == null || reply == null || links.get(id) != this || !isIsolatedUid(callerUid)
                     || callerPid <= 0 || callerPid == Process.myPid() || callerUid == Process.myUid()
                     || !Process.myUserHandle().equals(UserHandle.getUserHandleForUid(callerUid))) {
                 throw new SecurityException("Invalid isolated renderer identity");

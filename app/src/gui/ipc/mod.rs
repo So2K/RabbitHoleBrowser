@@ -14,6 +14,9 @@ pub mod codec;
 pub mod protocol;
 pub mod sites;
 #[cfg(any(test, target_os = "android"))]
+#[path = "android/embedding.rs"]
+pub(crate) mod embedding;
+#[cfg(any(test, target_os = "android"))]
 #[path = "android/recovery.rs"]
 pub(crate) mod recovery;
 

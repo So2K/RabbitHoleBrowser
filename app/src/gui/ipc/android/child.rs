@@ -31,7 +31,7 @@ impl Child {
         if !crate::lab::isolated() {
             return Err(io::Error::other("isolated renderer unavailable"));
         }
-        let port = if crate::lab::preview() {
+        let port = if crate::lab::isolated_browser() {
             0
         } else {
             crate::lab::port().ok_or_else(|| io::Error::other("isolation controls unavailable"))?
@@ -137,7 +137,7 @@ pub extern "system" fn Java_dev_i234_rabbithole_IsolatedRenderer_startNative<'l>
             return Ok(false);
         }
         let path = path.try_to_string(env)?;
-        let probe = if crate::lab::preview() {
+        let probe = if crate::lab::isolated_browser() {
             if port != 0 || !path.is_empty() {
                 return Ok(false);
             }

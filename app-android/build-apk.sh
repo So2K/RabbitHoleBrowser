@@ -15,6 +15,8 @@
 #   KEYSTORE          signing keystore (created as a debug key if missing;
 #                     keep it outside the repository)
 #   KS_PASS           keystore password (default: android, debug only)
+#   Unset both switches below to build the ordinary browser with isolated
+#   renderers and the existing application ID and profile.
 #   RH_ANDROID_LAB    isolated or threads builds a separate test-only
 #                     package with a loopback page and native controls
 #                     (see docs/android-isolation.md)
@@ -38,7 +40,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE="$ROOT/app-android"
 MANIFEST="$HERE/android/AndroidManifest.xml"
-JAVA_SOURCES=("$HERE/java")
+JAVA_SOURCES=("$HERE/java" "$HERE/isolated/java")
 if [ -n "${RH_ANDROID_LAB:-}" ] && [ -n "${RH_ANDROID_PREVIEW:-}" ]; then
     echo "RH_ANDROID_LAB and RH_ANDROID_PREVIEW cannot be used together" >&2
     exit 1
@@ -48,7 +50,7 @@ case "${RH_ANDROID_LAB:-}" in
     isolated|threads)
         export RH_ANDROID_LAB RH_APK_TEST=1
         MANIFEST="$HERE/lab/AndroidManifest.xml"
-        JAVA_SOURCES+=("$HERE/isolated/java" "$HERE/lab/java")
+        JAVA_SOURCES+=("$HERE/lab/java")
         ;;
     *) echo "RH_ANDROID_LAB must be isolated or threads" >&2; exit 1 ;;
 esac
@@ -57,10 +59,12 @@ case "${RH_ANDROID_PREVIEW:-}" in
     isolated|threads)
         export RH_ANDROID_PREVIEW RH_APK_TEST=1
         MANIFEST="$HERE/preview/AndroidManifest.xml"
-        JAVA_SOURCES+=("$HERE/isolated/java" "$HERE/preview/java")
+        JAVA_SOURCES+=("$HERE/preview/java")
         ;;
     *) echo "RH_ANDROID_PREVIEW must be isolated or threads" >&2; exit 1 ;;
 esac
+
+# Target toolchain setup
 TARGET=aarch64-linux-android
 API=26
 TARGET_SDK=34
@@ -113,7 +117,7 @@ else
 fi
 PROFILE_ENV=$(echo "$PROFILE" | tr 'a-z-' 'A-Z_')
 export "CARGO_PROFILE_${PROFILE_ENV}_STRIP=false"
-${CARGO:-cargo} build -p rabbithole-android --target $TARGET --profile "$PROFILE"
+${CARGO:-cargo} build --locked -p rabbithole-android --target $TARGET --profile "$PROFILE"
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 SO="$TARGET_DIR/$TARGET/$PROFILE/librabbithole.so"
 [ -f "$SO" ] || { echo "missing $SO" >&2; exit 1; }
@@ -182,4 +186,4 @@ done
 rm -f "$OUT.idsig"
 echo "APK: $OUT"
 echo "Symbols: $SYMBOLS"
-shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT"
+shasum -a 256 "$SYMBOLS" "$OUT" 2>/dev/null || sha256sum "$SYMBOLS" "$OUT"

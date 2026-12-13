@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded frame policy</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<h1><span class="badge">A</span> Frame policy</h1>
+<nav><a href="/embedded">Embedded frames</a></nav>
+<p>Red content means a policy failed to block the frame.</p>
+<b>CSP frame-ancestors 'none'</b>
+<iframe title="Blocked by CSP" src="{{B_ORIGIN}}/embedded/blocked/csp" style="height:56px"></iframe>
+<b>X-Frame-Options DENY</b>
+<iframe title="Blocked by X-Frame-Options" src="{{B_ORIGIN}}/embedded/blocked/xfo" style="height:56px"></iframe>
+<iframe title="Nested policy checks" src="{{B_ORIGIN}}/embedded/policy-child" style="height:218px"></iframe>
+</html>

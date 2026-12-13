@@ -62,6 +62,8 @@ fn protocol_frame(seq: u64) -> Frame {
         scroll: (0., 0.), content: (0., 0.), background: rabbithole_engine::gfx::Color::WHITE,
         #[cfg(target_os = "android")]
         hold_scroll: false,
+        #[cfg(target_os = "android")]
+        remote_revision: 0,
         layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
     }
 }

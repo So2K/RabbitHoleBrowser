@@ -5,7 +5,6 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Context;
@@ -15,6 +14,7 @@ import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
@@ -24,6 +24,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -32,9 +33,9 @@ import java.util.concurrent.TimeUnit;
  * The browser's activity: a NativeActivity that also forwards links sent
  * by other apps (onNewIntent) and memory pressure (onTrimMemory) to the
  * native library. The natives are registered from Rust at startup
- * (RegisterNatives), so a callback that arrives before that is ignored.
+ * (RegisterNatives). Keep early VIEW links until that handoff.
  */
-public class MainActivity extends NativeActivity {
+public class MainActivity extends RendererActivity {
     private static native void nativeIntent(String url);
 
     private static native void nativeTrim(int level);
@@ -42,6 +43,18 @@ public class MainActivity extends NativeActivity {
     private static native void nativeVisible(boolean visible);
 
     private static native void nativeBack();
+
+    private final ArrayDeque<String> launchLinks = new ArrayDeque<>();
+    private boolean linksReady;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        // NativeActivity needs an explicit component, but no incoming extras
+        // or URI grants are needed to open an ordinary web link.
+        forwardLink(getIntent());
+        setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
+        super.onCreate(state);
+    }
 
     @Override
     protected void onStart() {
@@ -206,21 +219,38 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
-            return;
+        super.onNewIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
+        forwardLink(intent);
+    }
+
+    private void forwardLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())
+                || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        Uri uri = intent.getData();
+        if (uri == null) return;
+        uri = uri.normalizeScheme();
+        String scheme = uri.getScheme();
+        if (!("http".equals(scheme) || "https".equals(scheme)) || !uri.isHierarchical()
+                || uri.getHost() == null || uri.getHost().isEmpty()) return;
+        String link = uri.toString();
+        if (link.length() > 65536) return;
+        synchronized (launchLinks) {
+            if (!linksReady) {
+                if (launchLinks.size() < 16) launchLinks.addLast(link);
+                return;
+            }
         }
-        String data = intent.getDataString();
-        if (data == null || data.isEmpty()) {
-            return;
-        }
-        try {
-            nativeIntent(data);
-            // Handled: a recreated activity must not open it again.
-            setIntent(new Intent());
-        } catch (UnsatisfiedLinkError e) {
-            // The native side is not up yet: it reads getIntent() when it starts.
+        nativeIntent(link);
+    }
+
+    // Called once after RegisterNatives. A link belongs to either this
+    // startup queue or the live JNI callback, even during cold startup.
+    public final String takeLaunchUrl() {
+        synchronized (launchLinks) {
+            String first = launchLinks.pollFirst();
+            while (!launchLinks.isEmpty()) nativeIntent(launchLinks.removeFirst());
+            linksReady = true;
+            return first;
         }
     }
 

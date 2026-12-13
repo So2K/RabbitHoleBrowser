@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded IndexedDB and Cache Storage</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<h1><span class="badge">A</span> Embedded databases</h1>
+<nav>
+  <a href="/embedded">Embedded frames</a>
+  <a href="{{B_ORIGIN}}/embedded/databases-top">Standalone B</a>
+  <a href="{{FRESH_PATH}}">Fresh top A</a>
+</nav>
+<p>Seed both stores in standalone B, then return to A. B here should start empty.</p>
+<button id="reload" type="button">Reload B frame after writes</button>
+<iframe id="database-frame" title="Storage sentinels in embedded B" src="{{B_ORIGIN}}/embedded/databases-frame"
+        style="height:200px"></iframe>
+<script>
+const frame = document.getElementById('database-frame');
+let alternate = false;
+document.getElementById('reload').onclick = () => {
+    alternate = !alternate;
+    frame.src = '{{B_ORIGIN}}/embedded/databases-frame-reloaded' + (alternate ? '' : '-again');
+};
+</script>
+</html>

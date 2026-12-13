@@ -10,6 +10,11 @@
 pub mod android;
 #[cfg(target_os = "android")]
 mod android_present;
+#[cfg(target_os = "android")]
+mod embedded;
+#[cfg(any(test, target_os = "android"))]
+#[path = "embedded/surface.rs"]
+mod frame_surface;
 #[cfg(not(target_os = "android"))]
 mod appicon;
 pub mod bench;
@@ -187,8 +192,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let launch_url = match android::app() {
         Some(a) => {
             android::set_proxy(proxy.clone());
-            android::register_natives(a);
-            android::take_launch_url(a)
+            android::register_natives(a).then(|| android::take_launch_url(a)).flatten()
         }
         None => None,
     };
@@ -501,7 +505,9 @@ impl App {
         }
     }
 
-    fn clear_profile_storage(&self, host: Option<&str>) -> std::io::Result<()> {
+    fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {
+        #[cfg(target_os = "android")]
+        self.clear_embedded_storage(host);
         let cache = self.engine.service_workers.cache_storage();
         let indexed_db = &self.engine.indexed_db;
         let mut local = self.engine.local_storage.lock().map_err(|_| std::io::Error::other("localStorage unavailable"))?;
@@ -599,8 +605,20 @@ impl App {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         if tab.view != Some(view) {
             if idx == self.active { self.scrollbar_drag = None; }
+            #[cfg(target_os = "android")]
+            let reveal = tab.view.filter(|_| idx == self.active && self.ui_focus == UiFocus::Page && !tab.state.scroll_lock_y)
+                .and_then(|old| {
+                    let hit_y = tab.embeds.editor_y(tab.scroll)?;
+                    let y = content::embedded_keyboard_scroll(old, view, tab.scroll.1, hit_y)?;
+                    Some((tab.scroll.0, y))
+                });
             tab.view = Some(view);
             tab.send(ToContent::Resize(view));
+            #[cfg(target_os = "android")]
+            {
+                self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
+                if let Some((x, y)) = reveal { self.set_scroll(x, y); }
+            }
         }
     }
 
@@ -713,6 +731,8 @@ impl App {
             rabbithole_engine::net::blocker::preload();
         }
         self.engine.loader.fetcher.accept_language = self.settings.accept_language.clone();
+        #[cfg(target_os = "android")]
+        self.refresh_embedded_cookies();
         if let Ok(mut jar) = self.cookies.lock() {
             jar.block_third_party = self.settings.block_third_party_cookies;
         }
@@ -803,6 +823,8 @@ impl App {
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
         let config = ContentConfig {
+            #[cfg(target_os = "android")]
+            embedding: None,
             window_context: Some(binding),
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
@@ -831,6 +853,8 @@ impl App {
         handle.recovery_url = Some(url.clone());
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
+        #[cfg(target_os = "android")]
+        { tab.embeds = Default::default(); }
         tab.content = Some(handle);
         if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);
@@ -869,6 +893,8 @@ impl App {
         let active = idx == self.active;
         let tab = &mut self.tabs[idx];
         // The old handle is dropped here, after the new one exists.
+        #[cfg(target_os = "android")]
+        { tab.embeds = Default::default(); }
         tab.content = Some(handle);
         if let Some(frame) = &mut tab.frame { frame.video.clear(); }
         tab.view = Some(view);
@@ -979,7 +1005,9 @@ impl App {
 
     /// Memory held by the UI thread for painted frames and its own canvas.
     fn ui_buffer_bytes(&self) -> (usize, usize) {
-        let frames = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
+        let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
+        #[cfg(target_os = "android")]
+        let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
         (self.canvas.data.capacity() * 4, frames)
     }
 
@@ -1010,6 +1038,8 @@ impl App {
             self.canvas.resize(0, 0);
             self.canvas.data.shrink_to_fit();
             for tab in &mut self.tabs {
+                #[cfg(target_os = "android")]
+                tab.embeds.drop_rasters();
                 if let Some(f) = &mut tab.frame {
                     // The content thread repaints when the tab is shown again.
                     f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
@@ -1269,6 +1299,8 @@ impl App {
         tab.discarded = false;
         #[cfg(target_os = "android")]
         { tab.renderer_error = None; }
+        #[cfg(target_os = "android")]
+        { tab.embeds = Default::default(); }
         tab.content = Some(handle);
         tab.view = Some(view);
         tab.send(ToContent::SetActive(idx == self.active));
@@ -1295,6 +1327,8 @@ impl App {
         // before an earlier restore finished keeps that restore.
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
+        #[cfg(target_os = "android")]
+        { tab.embeds = Default::default(); }
         tab.content = None; // dropping the handle shuts the thread down
         tab.discarded = true;
         tab.frame = None;
@@ -1866,7 +1900,7 @@ impl App {
             }
             ("show", Some(id)) => {
                 #[cfg(target_os = "android")]
-                if !android::show_downloads() {
+                if self.downloads.get(id).is_some() && !android::show_downloads() {
                     self.set_status("No app shows the Downloads folder");
                 }
                 #[cfg(not(target_os = "android"))]
@@ -2267,6 +2301,13 @@ impl App {
     // ------------------------------------------------------ content events
 
     fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
+        // Embedded handles use a disjoint namespace, including after detach.
+        // Consume them before *any* tab or download side effects.
+        #[cfg(target_os = "android")]
+        if embedded::child_id(tab_id) {
+            self.on_embedded(tab_id, epoch, msg);
+            return;
+        }
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
@@ -2308,6 +2349,10 @@ impl App {
         }
         let active = idx == self.active;
         match msg {
+            #[cfg(target_os = "android")]
+            FromContent::RemoteFrames(snapshot) => self.on_remote_frames(idx, tab_id, epoch, snapshot),
+            #[cfg(target_os = "android")]
+            FromContent::RemoteMessage(message) => self.on_remote_message(idx, tab_id, epoch, message),
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -2321,6 +2366,8 @@ impl App {
                         log::info!("lab UI received first frame for tab={idx}");
                     } else if crate::lab::preview() {
                         log::info!("preview UI received first frame for tab={idx}");
+                    } else if crate::lab::isolated_browser() {
+                        log::info!("browser UI received first frame for tab={idx}");
                     }
                 }
                 if let Some(content) = &mut self.tabs[idx].content {
@@ -2425,7 +2472,11 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::State(s) => self.tabs[idx].state = s,
+            FromContent::State(s) => {
+                #[cfg(target_os = "android")]
+                let s = self.tabs[idx].embeds.root_state(s);
+                self.tabs[idx].state = s;
+            }
             FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
@@ -2568,7 +2619,7 @@ impl App {
                 let tab = &mut self.tabs[idx];
                 let recovery = tab.content.as_mut().and_then(|c| c.recovery_url.take());
                 #[cfg(target_os = "android")]
-                if crate::lab::preview() && crate::lab::isolated() {
+                if crate::lab::isolated_browser() {
                     let pending = if tab.nav_not_replayable { None } else { tab.loading.clone() };
                     let push = tab.retry_push && pending.is_some() && recovery.is_none();
                     let retry = recovery.or_else(|| pending.map(|url| tab.initial_get.take().unwrap_or(url)));
@@ -3195,6 +3246,18 @@ impl App {
         event_loop.exit();
     }
 
+    #[cfg(target_os = "android")]
+    fn open_pending_web_links(&mut self) {
+        // Android can dispatch an Intent before the first Resumed event.
+        // Leave it queued until the launch link and session are restored.
+        if self.window.is_none() { return; }
+        for url in android::take_pending_urls() {
+            crash::event(format_args!("intent view"));
+            let target = self.resolve_input(&url);
+            self.new_tab(Some(&target), false);
+        }
+    }
+
     fn open_initial_tabs(&mut self) {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
@@ -3335,6 +3398,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.window = Some(window);
         self.apply_theme();
         self.open_initial_tabs();
+        #[cfg(target_os = "android")]
+        self.open_pending_web_links();
         self.request_redraw();
     }
 
@@ -3383,11 +3448,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Task(f) => f(self),
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]
-                for url in android::take_pending_urls() {
-                    crash::event(format_args!("intent view"));
-                    let target = self.resolve_input(&url);
-                    self.new_tab(Some(&target), false);
-                }
+                self.open_pending_web_links();
             }
             UserEvent::Visibility => {
                 #[cfg(target_os = "android")]

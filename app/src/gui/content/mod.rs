@@ -15,6 +15,8 @@
 
 mod frame;
 mod worker;
+#[cfg(target_os = "android")]
+pub(in crate::gui) use worker::embedded_keyboard_scroll;
 
 #[cfg(test)]
 mod tests;
@@ -127,6 +129,10 @@ pub struct KeyInput {
 /// Messages from the UI thread to a content thread.
 #[derive(Debug, Clone)]
 pub enum ToContent {
+    #[cfg(target_os = "android")]
+    RemoteLoaded { id: u64, navigation: u64 },
+    #[cfg(target_os = "android")]
+    RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
     /// A real top-level proxy command; only its owning context may consume it.
@@ -294,6 +300,10 @@ impl OrientationLock {
 /// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
+    #[cfg(target_os = "android")]
+    RemoteFrames(crate::gui::ipc::embedding::Snapshot),
+    #[cfg(target_os = "android")]
+    RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
     VideoReady,
     /// A new document replaced the old one (first paint follows).
@@ -360,6 +370,8 @@ pub type Sink = Arc<dyn Fn(u64, u64, FromContent) + Send + Sync>;
 /// Everything a content thread needs to start.
 #[derive(Clone)]
 pub struct ContentConfig {
+    #[cfg(target_os = "android")]
+    pub embedding: Option<crate::gui::ipc::embedding::Embedding>,
     pub window_context: Option<WindowBinding>,
     /// Template loader (shares caches and cookies with the UI's).
     pub loader: Loader,

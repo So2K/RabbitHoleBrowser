@@ -18,6 +18,36 @@ pub(super) fn retiring_slot() -> Slot {
     Slot { primary: None, keys: Vec::new(), tabs: 0 }
 }
 
+/// Main documents and embedded documents have independent budgets. Keep
+/// processes from other page partitions in the count, but never let them
+/// supply a site grant. Return indices in the original host list.
+pub(super) fn select_partition(
+    slots: &[(Option<u64>, Slot)],
+    partition: Option<u64>,
+    key: Option<&str>,
+    limit: usize,
+    owns_previous: impl Fn(usize) -> bool,
+) -> Option<Choice> {
+    let mut indices = Vec::new();
+    let mut eligible = Vec::new();
+    for (i, (owner, slot)) in slots.iter().enumerate() {
+        if owner.is_some() != partition.is_some() {
+            continue;
+        }
+        indices.push(i);
+        eligible.push(if *owner == partition {
+            Slot { primary: slot.primary.clone(), keys: slot.keys.clone(), tabs: slot.tabs }
+        } else {
+            retiring_slot()
+        });
+    }
+    select(&eligible, key, limit, |i| owns_previous(indices[i])).map(|decision| match decision {
+        Choice::Reuse(i) => Choice::Reuse(indices[i]),
+        Choice::Replace(i) => Choice::Replace(indices[i]),
+        Choice::New => Choice::New,
+    })
+}
+
 /// The network stack allows 20 requests per chain. A new process starts
 /// its own fetch loop, so cap handoffs in the browser as well.
 pub(crate) fn handoffs(previous: u8, redirected: bool) -> Option<u8> {
@@ -71,6 +101,22 @@ mod tests {
 
     fn slot(site: &str, tabs: usize) -> Slot {
         Slot { primary: Some(site.into()), keys: vec![site.into()], tabs }
+    }
+
+    #[test]
+    fn embedded_sites_never_borrow_a_top_or_another_pages_grant() {
+        let a = "https://a.test";
+        let b = "https://b.test";
+        let slots = [(Some(3), slot(a, 1)), (None, slot(a, 1)), (Some(4), slot(a, 1))];
+        let choose = |partition, key, limit, prev| select_partition(&slots, partition, Some(key), limit, |i| i == prev);
+        assert_eq!(choose(None, a, 1, 0), Some(Choice::Reuse(1)));
+        assert_eq!(choose(None, b, 2, 0), Some(Choice::New));
+        assert_eq!(choose(Some(3), a, 2, 1), Some(Choice::Reuse(0)));
+        assert_eq!(choose(Some(4), a, 2, 1), Some(Choice::Reuse(2)));
+        assert_eq!(choose(Some(5), a, 2, 0), None);
+        assert_eq!(choose(Some(4), b, 2, 0), None);
+        assert_eq!(choose(Some(4), b, 2, 2), Some(Choice::Replace(2)));
+        assert_eq!(choose(None, b, 1, 2), None);
     }
 
     #[test]

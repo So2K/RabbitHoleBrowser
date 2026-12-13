@@ -757,6 +757,8 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.scroll.encode(w);
     #[cfg(target_os = "android")]
     frame.hold_scroll.encode(w);
+    #[cfg(target_os = "android")]
+    frame.remote_revision.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
@@ -794,6 +796,8 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let scroll = <(f32, f32)>::decode(r)?;
     #[cfg(target_os = "android")]
     let hold_scroll = bool::decode(r)?;
+    #[cfg(target_os = "android")]
+    let remote_revision = u64::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
@@ -820,6 +824,8 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     Ok(Frame {
         #[cfg(target_os = "android")]
         hold_scroll,
+        #[cfg(target_os = "android")]
+        remote_revision,
         seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
     })
 }
@@ -1108,6 +1114,10 @@ impl Encode for ToContent {
             ToContent::SaveUrl(url) => { w.tag(36); url.encode(w); }
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
+            #[cfg(target_os = "android")]
+            ToContent::RemoteLoaded { id, navigation } => { w.tag(40); id.encode(w); navigation.encode(w); }
+            #[cfg(target_os = "android")]
+            ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
@@ -1186,6 +1196,13 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
+            #[cfg(target_os = "android")]
+            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)? },
+            #[cfg(target_os = "android")]
+            41 => ToContent::RemoteMessage {
+                message: rabbithole_engine::RemoteMessage::decode(r)?,
+                origin: super::embedding::read_origin(r)?,
+            },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1232,6 +1249,10 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            #[cfg(target_os = "android")]
+            FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
+            #[cfg(target_os = "android")]
+            FromContent::RemoteMessage(message) => { w.tag(36); message.encode(w); }
         }
     }
 }
@@ -1282,6 +1303,10 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            #[cfg(target_os = "android")]
+            35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
+            #[cfg(target_os = "android")]
+            36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             t => return Err(WireError::Tag("FromContent", t)),
         })
     }
@@ -1437,6 +1462,8 @@ mod tests {
             background: Color::rgba(1, 2, 3, 4),
             #[cfg(target_os = "android")]
             hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
         }
     }

@@ -224,6 +224,9 @@ pub struct Frame {
     /// raster would move the overlay with the document until repaint.
     #[cfg(target_os = "android")]
     pub hold_scroll: bool,
+    /// Only composite remote children belonging to this layout snapshot.
+    #[cfg(target_os = "android")]
+    pub remote_revision: u64,
     /// Document size (CSS px).
     pub content: (f32, f32),
     /// Page background (fills what the frame does not cover).
@@ -435,6 +438,8 @@ mod tests {
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
@@ -460,6 +465,8 @@ mod tests {
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
             hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels

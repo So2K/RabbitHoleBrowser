@@ -94,6 +94,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         console_to_stderr: std::env::var_os("RH_BENCH_CONSOLE").is_some(),
         download: None,
         // The process key for the page's site, used by the browser's site policy.
+        #[cfg(target_os = "android")]
+        embedding: None,
         site: Some(super::ipc::sites::key_for_url(&url)),
     };
     let start = Instant::now();

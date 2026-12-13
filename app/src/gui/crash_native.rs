@@ -370,9 +370,8 @@ fn install_panic_hook(last_panic: &'static Mutex<Option<String>>) {
             urls: &urls,
             events: &events,
         });
-        // The report contains tab URLs and navigation history. The preview
-        // keeps it inside the private profile for the user's crash viewer.
-        if crate::lab::preview() {
+        // Keep navigation history inside the profile, out of Android logs.
+        if !crate::lab::enabled() {
             log::error!("Browser panic. See the local crash report.");
         } else {
             log_chunks(&report);

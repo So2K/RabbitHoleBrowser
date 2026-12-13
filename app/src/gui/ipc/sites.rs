@@ -45,7 +45,7 @@ pub fn key_for_url(url: &Url) -> String {
 /// Explicit Android VIEW navigation must include a web scheme and authority.
 /// Reject ambiguous forms before using the browser's canonical representation.
 #[cfg(any(target_os = "android", test))]
-pub fn preview_web_link(input: &str) -> Option<String> {
+pub fn external_web_link(input: &str) -> Option<String> {
     let (scheme, rest) = input.split_once("://")?;
     if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
         || rest.starts_with('/') || input.contains('\\')
@@ -133,13 +133,13 @@ mod tests {
 
     #[test]
     fn preview_view_links_require_explicit_web_addresses() {
-        assert_eq!(preview_web_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
+        assert_eq!(external_web_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
         let link = "http://127.0.0.1:8765/test?q=a%20b#x";
-        assert_eq!(preview_web_link(link).as_deref(), Some(link));
+        assert_eq!(external_web_link(link).as_deref(), Some(link));
         for raw in ["", "example.test", "https:", "https:///example.test", "https://", "http://?q",
             "https://ex ample.test", "https://ex\nample.test", "http://a\\b", "file:///test",
             "about:settings", "rabbithole://internal/", "javascript:void(0)", "data:text/plain,x"] {
-            assert_eq!(preview_web_link(raw), None, "{raw:?}");
+            assert_eq!(external_web_link(raw), None, "{raw:?}");
         }
     }
 

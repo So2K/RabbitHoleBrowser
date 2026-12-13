@@ -1,6 +1,7 @@
 # Android renderer lab
 
-The regular Android package runs content on threads. The lab is a separate
+The regular Android package in this tree uses [isolated services](android-frames.md).
+The lab is a separate
 arm64 test package, `dev.i234.rabbithole.lab`, with its own profile, no VIEW
 filter and no access to the regular browser's files. It always opens a
 synthetic HTTP page served by the app on the phone. Use a test device and
@@ -26,8 +27,8 @@ shasum -a 256 isolated.apk threads.apk
 
 Both modes use the test version scheme and the same lab application ID.
 Installing one replaces the other. With both `RH_ANDROID_LAB` and
-`RH_ANDROID_PREVIEW` unset the normal APK uses the original manifest and
-activity. An unknown value stops the build.
+`RH_ANDROID_PREVIEW` unset the normal APK uses its own manifest and
+activity with isolated renderers enabled. An unknown value stops the build.
 
 Select one authorized test phone with `ANDROID_SERIAL`. Start the log before
 launching the installed APK. Keep the log private.
@@ -68,7 +69,7 @@ buttons. Long-pressing it rotates only this activity.
 
 ## Boundary and lifetime
 
-- Six non-exported services have `android:isolatedProcess="true"` and
+- Ten non-exported services have `android:isolatedProcess="true"` and
   distinct process names. A slot serves a single process generation.
   A binding ID stays stable across the asynchronous launch. It is
   independent of the OS PID.
@@ -77,7 +78,8 @@ buttons. Long-pressing it rotates only this activity.
   service and gives it a one-use callback. The callback validates the
   kernel-supplied Binder PID, UID and Android user before writing the PFD
   into the synchronous reply. On API 34+ the browser checks
-  `Process.isIsolatedUid`. On older versions it excludes application UIDs.
+  `Process.isIsolatedUid`. On older versions it accepts only a per-user
+  system-zygote isolated app ID in 99000–99999.
   The service itself checks `Process.isIsolated` from API 28 and excludes
   application UIDs on 26 and 27. The negative controls are required on all
   versions.
@@ -142,16 +144,16 @@ buttons. Long-pressing it rotates only this activity.
   counts redraws with missing content, a different metric from dropped
   display frames. Renderer-side timings are process-local.
 
-## Limits before a default change
+## Service limits
 
 The [site model](multiprocess.md#process-model) groups tabs by site.
 The provisional four-process limit refuses a new site when no dedicated
 slot is available. See the [replacement and retry checks](android-preview.md).
-There are two additional service slots for transitions. Android
-memory callbacks discard tabs and release services. There is no adaptive
-process limit yet. Cross-site subframes still run in the page process.
+There is a separate budget of four processes for [embedded documents](android-frames.md)
+and two additional service slots for transitions. Android memory callbacks
+discard tabs and release services. There is no adaptive process limit yet.
 The sandbox relies on the OS isolated UID and the existing broker policy.
 No additional syscall filter is installed. Stronger filters would need to
 preserve Binder, ART, the allocator, shared memory and JIT requirements on
-each supported OS. Keep the regular APK on threads pending wider device,
-memory, compatibility, security and desktop regression coverage.
+each supported OS. The lab is the only package with built-in denial probes
+and manual failure controls.

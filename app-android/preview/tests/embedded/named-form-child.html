@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>{{LABEL}}</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="peer">
+<h2><span class="badge">B</span> {{LABEL}}</h2>
+<button id="tap" type="button">Tap B</button>
+<b id="count">0 taps</b>
+<script>
+let taps = 0;
+document.getElementById('tap').onclick = () => {
+    document.getElementById('count').textContent = ++taps + ' taps';
+    recordEmbedded('named-form-{{PHASE}}-tap');
+};
+window.parent.postMessage('named-form-{{PHASE}}-ready', '{{A_ORIGIN}}');
+</script>
+</body>
+</html>

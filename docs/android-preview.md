@@ -2,7 +2,8 @@
 
 This opt-in arm64 APK opens the browser home page and uses its own profile.
 It is an experiment for test devices. Keep personal data and passwords out
-of the profile. The ordinary Android package still uses content threads.
+of the profile. The ordinary Android package uses the same isolated
+renderer path as the isolated preview. See [subframe isolation](android-frames.md).
 The [renderer lab](android-isolation.md) remains available for synthetic
 permission checks and process termination.
 
@@ -22,7 +23,7 @@ shasum -a 256 preview-isolated.apk preview-threads.apk
 
 | Package | Build switch | Launch |
 | --- | --- | --- |
-| `dev.i234.rabbithole` | Neither switch set | Ordinary browser |
+| `dev.i234.rabbithole` | Neither switch set | Ordinary browser, isolated |
 | `dev.i234.rabbithole.lab` | `RH_ANDROID_LAB` | On-device loopback fixture and lab panel |
 | `dev.i234.rabbithole.preview` | `RH_ANDROID_PREVIEW` | RabbitHole Preview, full browser |
 
@@ -43,7 +44,7 @@ In the isolated build the browser owns network access, the profile, downloads,
 storage, cookies, fonts and device audio. Android starts non-exported
 isolated services. Binder checks the calling identities before a one-time
 socket transfer. JNI requires a positive binding ID, zero probe port and
-an empty probe path in the preview. The [lab](android-isolation.md) uses
+an empty probe path in the preview and the ordinary APK. The [lab](android-isolation.md) uses
 a real port and a private marker instead. Both isolated builds require
 the renderer handshake. Socket closure or a refused service leaves the
 browser able to draw its own recovery UI. The preview waits for Reload or
@@ -53,8 +54,9 @@ A pending GET can be retried without resubmitting a form body.
 Android fixes the [site process model](multiprocess.md) with a provisional
 budget of four active site processes, including internal pages. A tab can
 join a service only when its primary site and its single broker grant match.
-Opaque and keyless documents always need a fresh service. Six service
-declarations leave room for replacement and asynchronous shutdown. Only
+Opaque and keyless documents always need a fresh service. Ten service
+declarations leave four slots for embedded sites and two for replacement
+and asynchronous shutdown. Only
 the sole tab of a departing renderer can borrow a spare at capacity. The
 old renderer cannot accept new tabs while that slot drains. Another site
 must wait for a slot. Close the last tab of a different site and retry.
@@ -67,24 +69,23 @@ navigation resets the counter. An explicit GET retry starts at the original
 URL. If a document unexpectedly commits outside its site's renderer after
 a POST or a previous corrective swap, the preview stops it without repeating
 the request. This policy applies to top-level site keys.
-Subdomains and ports can share a site. Cross-site subframes still run in
-the embedding document's process.
+Subdomains and ports can share a site. Cross-site HTTP(S) subframes
+have a separate process pool and ephemeral storage per top document.
 
 The native recovery panel uses fixed labels for failed startup, a reported
 page task failure, rejected IPC or an unexpected disconnect. On Android 11
 and later the browser may get a specific [exit reason](https://developer.android.com/reference/android/app/ApplicationExitInfo)
 from the system. It matches the package, service name, PID, real UID and
-binding time window against one of six recent in-memory identities. No
+binding time window against one of ten recent in-memory identities. No
 history, process descriptions or traces are sent for this check. A missing
 record or a signal alone cannot identify a low-memory kill.
 
-The isolated preview reports AVC (H.264) as unavailable. Its renderer
+The isolated browser and preview report AVC (H.264) as unavailable. Their renderer
 disables the synchronous platform probe before starting any content worker.
 This also prevents opening an AVC decoder directly from a file or an
-untyped source. The browser process, the thread control and the ordinary
-Android build retain platform detection. Decoding stays in the content
-process. A page can offer a supported alternative such as VP9 in WebM.
-This restriction is specific to the preview and does not change permissions.
+untyped source. The browser process and thread controls retain platform
+detection. Decoding stays in the content process. A page can offer a
+supported alternative such as VP9 in WebM. The permission set is unchanged.
 
 Frame transport uses browser-owned shared buffers and bounded snapshots.
 Only valid pixel bytes are copied. The isolated preview keeps the last UI

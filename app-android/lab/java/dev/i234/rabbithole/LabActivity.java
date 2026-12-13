@@ -27,7 +27,7 @@ import java.io.IOException;
 import static dev.i234.rabbithole.IsolatedRenderer.*;
 
 /** Only present in the lab APK. Renderer controls belong to the browser. */
-public final class LabActivity extends RendererActivity {
+public final class LabActivity extends MainActivity {
     private static native void nativeLabAction(int action);
     private PopupWindow controls;
     private final ViewTreeObserver.OnGlobalLayoutListener positionControls = this::positionControls;

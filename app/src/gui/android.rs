@@ -81,6 +81,8 @@ pub struct TouchState {
     clicking: bool,
     /// A page press started on a flattened frame waiting for a repaint.
     stale_press: bool,
+    /// Top document and remote worker/point under the original finger.
+    press_target: Option<(u64, u64, (u64, i32, i32))>,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
@@ -155,6 +157,12 @@ impl App {
         (self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)) && !self.page_press_blocked()
     }
 
+    fn press_target(&self, at: PhysicalPosition<f64>) -> Option<(u64, u64, (u64, i32, i32))> {
+        let tab = self.tab()?;
+        let epoch = tab.content.as_ref().map_or(0, |c| c.epoch);
+        Some((epoch, tab.document, tab.embeds.touch_target(self.to_css(at)?, tab.scroll)?))
+    }
+
     fn pending_scroll_paint(&self) -> bool {
         self.tab().is_some_and(|tab| tab.frame.as_ref().is_some_and(|frame|
             touch::stale_scroll(frame.hold_scroll, frame.scroll, tab.scroll, frame.scale)))
@@ -190,7 +198,8 @@ impl App {
                 self.scroll_anim = None;
                 let popup = self.popup_open();
                 let on_page = !popup && self.to_css(pos).is_some();
-                self.touch.stale_press = on_page && self.pending_scroll_paint();
+                self.touch.press_target = self.press_target(pos);
+                self.touch.stale_press = on_page && (self.pending_scroll_paint() || self.touch.press_target.is_none());
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
                 self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, popup, consumed: false });
                 self.cursor = pos;
@@ -260,6 +269,10 @@ impl App {
                     self.touch.samples.clear();
                     return;
                 }
+                if f.on_page && self.touch.press_target != self.press_target(f.start) {
+                    self.clear_touch_hover();
+                    return;
+                }
                 // A tap: a full left click where the finger went down.
                 crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
                 self.touch.tapped = Some(now);
@@ -291,7 +304,11 @@ impl App {
     fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool, popup: bool, vertical: bool) {
         let css = self.to_css(at);
         let (over_container, wheel_blocking, scroll) = match (css, self.tab()) {
-            (Some(css), Some(tab)) => (tab.frame.as_ref().map(|f| f.scroll_container_at_axis(css, tab.scroll, vertical)).unwrap_or(false), tab.state.wheel_blocking, tab.scroll),
+            (Some(css), Some(tab)) => (
+                tab.embeds.begin_scroll(css, tab.scroll, vertical)
+                    || tab.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(css, tab.scroll, vertical)),
+                tab.state.wheel_blocking, tab.scroll,
+            ),
             (_, tab) => (false, tab.map(|t| t.state.wheel_blocking).unwrap_or(false), (0.0, 0.0)),
         };
         let route = touch_route(popup, over_container);
@@ -390,6 +407,10 @@ impl App {
             if !f.popup && !f.dragging && !f.consumed && now.duration_since(f.down_at) >= LONG_PRESS {
                 f.consumed = true;
                 self.touch.finger = Some(f);
+                if f.on_page && self.touch.press_target != self.press_target(f.start) {
+                    self.clear_touch_hover();
+                    return;
+                }
                 crash::event(format_args!("long press {:.0},{:.0}", f.start.x, f.start.y));
                 self.cursor = f.start;
                 self.handle_cursor_moved();
@@ -517,15 +538,12 @@ pub fn take_pending_back() -> bool {
     PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
 }
 
-/// The lab has a fixed starting page. The preview accepts web links.
+/// External intents cannot select private browser pages or lab controls.
 fn external_view_url(input: &str) -> Option<String> {
     if crate::lab::enabled() || input.is_empty() {
         return None;
     }
-    if crate::lab::preview() {
-        return super::ipc::sites::preview_web_link(input);
-    }
-    Some(input.to_string())
+    super::ipc::sites::external_web_link(input)
 }
 
 /// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
@@ -557,10 +575,14 @@ extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>
     env.with_env(|env| -> jni::errors::Result<()> {
         let url = super::crash_native::jstr(env, JObject::from(data));
         if let Some(url) = external_view_url(&url) {
-            if let Ok(mut v) = PENDING_URLS.lock() {
-                v.push(url);
+            if let Ok(mut links) = PENDING_URLS.lock() {
+                if links.len() < 16 {
+                    let wake_needed = links.is_empty();
+                    links.push(url);
+                    drop(links);
+                    if wake_needed { wake(UserEvent::Intent); }
+                }
             }
-            wake(UserEvent::Intent);
         }
         Ok(())
     })
@@ -603,7 +625,7 @@ extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass
 
 /// Register callbacks on the classes that declare them. Look up app classes
 /// through the activity from the attached Rust thread.
-pub fn register_natives(app: &AndroidApp) {
+pub fn register_natives(app: &AndroidApp) -> bool {
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
@@ -620,10 +642,8 @@ pub fn register_natives(app: &AndroidApp) {
             unsafe { env.register_native_methods(&class, &[action])?; }
         }
         let main = if crate::lab::enabled() || crate::lab::preview() {
-            // LabActivity and PreviewActivity extend RendererActivity,
-            // which in turn extends MainActivity.
-            let renderer = env.get_superclass(&class)?.ok_or(jni::errors::Error::WrongObjectType)?;
-            env.get_superclass(&renderer)?.ok_or(jni::errors::Error::WrongObjectType)?
+            // LabActivity and PreviewActivity both extend MainActivity.
+            env.get_superclass(&class)?.ok_or(jni::errors::Error::WrongObjectType)?
         } else {
             class
         };
@@ -642,34 +662,22 @@ pub fn register_natives(app: &AndroidApp) {
     });
     if let Err(e) = r {
         log::warn!("activity natives not registered: {e}");
+        return false;
     }
+    true
 }
 
-/// The link the activity was started with (a VIEW intent), once: the
-/// intent is cleared so a recreated activity does not open it again.
-/// Not for restarts from the recents list.
+/// Collect the first VIEW link and switch the activity to live delivery.
+/// MainActivity serializes this transition with onNewIntent.
 pub fn take_launch_url(app: &AndroidApp) -> Option<String> {
-    const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: i32 = 0x0010_0000;
     // SAFETY: as in `register_natives`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
     let r = vm.attach_current_thread(|env| -> Result<Option<String>, jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
-        let intent = env.call_method(&activity, jni_str!("getIntent"), jni_sig!("()Landroid/content/Intent;"), &[])?.l()?;
-        if intent.is_null() {
-            return Ok(None);
-        }
-        let flags = env.call_method(&intent, jni_str!("getFlags"), jni_sig!("()I"), &[])?.i()?;
-        let action = env.call_method(&intent, jni_str!("getAction"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-        let action = super::crash_native::jstr(env, action);
-        let data = env.call_method(&intent, jni_str!("getDataString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-        let data = super::crash_native::jstr(env, data);
-        let blank = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
-        env.call_method(&activity, jni_str!("setIntent"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::from(&blank)])?;
-        if action != "android.intent.action.VIEW" || flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 {
-            return Ok(None);
-        }
-        Ok(external_view_url(&data))
+        let data = env.call_method(&activity, jni_str!("takeLaunchUrl"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if data.is_null() { return Ok(None); }
+        Ok(external_view_url(&super::crash_native::jstr(env, data)))
     });
     match r {
         Ok(url) => url,

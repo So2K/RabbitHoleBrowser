@@ -53,6 +53,8 @@ fn config(view: ViewSize) -> ContentConfig {
         system_fonts: false,
         console_to_stderr: false,
         download: None,
+        #[cfg(target_os = "android")]
+        embedding: None,
         site: None,
     }
 }

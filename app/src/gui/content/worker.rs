@@ -232,7 +232,13 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     }
 }
 
+#[cfg(target_os = "android")]
+#[path = "remote.rs"]
+mod remote;
+
 struct Worker {
+    #[cfg(target_os = "android")]
+    remote: remote::State,
     tab_id: u64,
     epoch: u64,
     sink: Sink,
@@ -344,6 +350,8 @@ impl Worker {
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
         let mut w = Worker {
+            #[cfg(target_os = "android")]
+            remote: remote::State::configure(&mut engine, &config),
             tab_id,
             epoch,
             sink,
@@ -815,9 +823,13 @@ impl Worker {
                 self.apply_outcome(out);
                 scrollstats::end(Stat::RenderUs, st);
             }
-            if self.page.is_some() {
-                self.paint();
-            }
+        }
+        // Update owners after layout, including hidden contexts and inactive
+        // tabs. Every raster is stamped with that exact placement revision.
+        #[cfg(target_os = "android")]
+        self.sync_remote_frames();
+        if self.dirty && self.active && self.page.is_some() {
+            self.paint();
         }
     }
 
@@ -826,6 +838,18 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
+            #[cfg(target_os = "android")]
+            ToContent::RemoteLoaded { id, navigation } => {
+                let Some(page) = self.page.as_mut() else { return };
+                let out = self.engine.remote_frame_loaded(page, id, navigation);
+                self.apply_outcome(out);
+            }
+            #[cfg(target_os = "android")]
+            ToContent::RemoteMessage { message, origin } => {
+                let Some(page) = self.page.as_mut() else { return };
+                let out = self.engine.deliver_remote_message(page, message, origin);
+                self.apply_outcome(out);
+            }
             ToContent::ContextNavigate { id, ticket, request, replace, blank, javascript_origin } => {
                 let Some(binding) = self.config.window_context.clone().filter(|binding| binding.id == id) else { return };
                 if !binding.acknowledge(ticket) { return; }
@@ -895,7 +919,7 @@ impl Worker {
                 // frame. Keep the document alive, but not a second raster
                 // cache in each hidden process. SetActive(true) repaints.
                 #[cfg(target_os = "android")]
-                if !active && crate::lab::preview() && crate::lab::isolated() {
+                if !active && crate::lab::isolated_browser() {
                     self.drop_paint_cache();
                 }
             }
@@ -1034,6 +1058,10 @@ impl Worker {
     }
 
     fn apply_settings(&mut self, s: ContentSettings) {
+        #[cfg(target_os = "android")]
+        let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
+            ContentSettings { javascript: false, ..s }
+        } else { s };
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
         self.engine.loader.load_images = s.images;
@@ -1188,6 +1216,18 @@ impl Worker {
         self.awaiting_scripts = false;
         self.running_scripts = None;
         self.load_phase = None;
+        #[cfg(target_os = "android")]
+        if self.config.embedding.is_some() {
+            // The browser checks bounds, ancestry and response headers before
+            // any network bytes are released. No local worker interception.
+            if request.dest != rabbithole_engine::net::Destination::IFrame
+                || self.config.site.as_deref() != Some(&crate::gui::ipc::sites::key_for_url(&request.url)) {
+                self.reject_embedding();
+                return;
+            }
+            self.spawn_navigation_loader(request, None);
+            return;
+        }
         match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
             Ok(Some(navigation)) => { self.service_worker_navigation = Some(navigation); return; }
             Ok(None) => {},
@@ -1239,6 +1279,11 @@ impl Worker {
         }
         match result {
             LoadResult::Loaded(Ok(LoadOutcome::Page(loaded))) => {
+                #[cfg(target_os = "android")]
+                if !self.engine.allows_remote_response(&loaded) {
+                    self.reject_embedding();
+                    return;
+                }
                 let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
@@ -1265,6 +1310,11 @@ impl Worker {
                 self.pending = None;
             }
             LoadResult::Loaded(Err(e)) => {
+                #[cfg(target_os = "android")]
+                if self.config.embedding.is_some() {
+                    self.reject_embedding();
+                    return;
+                }
                 self.navigation_client = None;
                 let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
                 let html = pages::error_page(&url.to_string(), &e);
@@ -1430,6 +1480,7 @@ impl Worker {
         #[cfg(target_os = "android")]
         {
             self.commit_at = Some(Instant::now());
+            self.remote.reset();
         }
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
@@ -2150,6 +2201,8 @@ impl Worker {
         let frame = Frame {
             #[cfg(target_os = "android")]
             hold_scroll,
+            #[cfg(target_os = "android")]
+            remote_revision: self.remote.revision,
             layers,
             raster_timing: page.raster_video_timing(viewport),
             video,
@@ -3251,6 +3304,27 @@ fn keyboard_shrink(old: ViewSize, new: ViewSize) -> bool {
 fn keyboard_scroll_y(rect: Rect, top: f32, height: f32) -> Option<f32> {
     (rect.w > 0.0 && rect.h > 0.0 && rect.y > top && rect.bottom() > top + height)
         .then(|| (rect.bottom() - height + 20.0).min(rect.y))
+}
+
+/// An embedded field may lie inside a frame whose own viewport never
+/// changes. Reveal only the point actually tapped by the user. The
+/// renderer cannot supply a rectangle or ask the browser to scroll.
+#[cfg(any(test, target_os = "android"))]
+pub(in crate::gui) fn embedded_keyboard_scroll(old: ViewSize, view: ViewSize, top: f32, hit_y: f32) -> Option<f32> {
+    if !keyboard_shrink(old, view) || !(0.0..old.viewport.height).contains(&hit_y) { return None; }
+    keyboard_scroll_y(Rect::new(0.0, top + hit_y - 18.0, 1.0, 36.0), top, view.viewport.height)
+}
+
+#[test]
+fn embedded_keyboard_reveals_only_a_previously_visible_point_on_a_height_change() {
+    let full = ViewSize::new(720, 1200, 2.0);
+    let short = ViewSize::new(720, 600, 2.0);
+    assert_eq!(embedded_keyboard_scroll(full, short, 21.0, 369.0), Some(128.0));
+    for hit_y in [0.0, 120.0, 600.0, -4.0, f32::NAN] {
+        assert!(embedded_keyboard_scroll(full, short, 21.0, hit_y).is_none());
+    }
+    assert!(embedded_keyboard_scroll(full, ViewSize::new(1200, 720, 2.0), 0.0, 450.0).is_none());
+    assert!(embedded_keyboard_scroll(full, ViewSize::new(720, 600, 3.0), 0.0, 450.0).is_none());
 }
 
 #[test]

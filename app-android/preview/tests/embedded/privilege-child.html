@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Embedded sandbox sample</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<body class="peer">
+<b id="marker">Static B document</b>
+{{CONTROLS}}
+<script>
+document.getElementById('marker').textContent = 'Scripts ran in {{CASE}} B';
+fetch('/embedded/event/privilege-{{CASE}}-ran');
+const popup = document.getElementById('popup');
+if (popup) {
+    popup.onclick = () => {
+        fetch('/embedded/event/privilege-popup-clicked');
+        window.open('/embedded/privileges/popup', '_blank');
+    };
+}
+</script>
+</body>
+</html>

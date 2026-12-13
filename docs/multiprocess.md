@@ -3,9 +3,10 @@
 The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in this tree. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Other Windows
-targets default to threads. Windows 0.2.67 used threads. The regular Android APK uses threads.
-An [experimental Android package](android-isolation.md) can use isolated
-services. The GUI start-up log and `about:version`
+targets default to threads. Windows and Android 0.2.67 used threads.
+In this tree the regular Android APK starts [isolated services](android-frames.md)
+by default. The Android mode is fixed at build time.
+The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
 See [Milestones](#milestones) and the [process model](#process-model).
@@ -146,19 +147,18 @@ messages from the old one ignored). Swap points:
   can commit there and move to the target renderer only after the commit
   check. The popup and opener talk through the browser-side registry.
 
-**Cross-site iframes.** In milestones 1 and 2 an iframe renders in its
-parent's process, whatever its site (`crates/engine/src/frames.rs` builds the
-child document in the same engine). A compromised renderer can therefore read
-cross-site iframe content (and, with milestone 2, the network broker grants
-the renderer the iframe's origin for requests it makes on the iframe's
-behalf). This is the main remaining isolation gap; the fix is out-of-process
-iframes (OOPIF), which need cross-process layout of the frame box, input
-routing, and `postMessage` between frame trees. It is a later milestone.
+**Cross-site iframes.** Desktop renderers still build iframe documents in
+the parent engine. A compromised desktop renderer can therefore read
+cross-site iframe content. On Android the regular APK routes cross-site
+HTTP(S) frames to a separate pool before parsing them. The browser
+owns layout composition, input routing and delivery of messages between
+processes. See [Android document isolation](android-frames.md) for limits.
 
 **Process limit.** Each renderer costs memory (see [Measurements](#measurements)).
 Desktop uses `RH_RENDERER_LIMIT` (default 12). Beyond it, a new web site
 can share the web renderer with the fewest live tabs. Android uses four
-active site processes and refuses new sites at capacity. Android can
+active top-level site processes and four for embedded sites. It refuses
+new sites at capacity and can
 discard background tabs on memory pressure. The last tab leaving a
 service releases its binding.
 
@@ -209,7 +209,8 @@ When renderer processes are enabled:
   the page they will show, so loading it needs no swap.
 - **Redirects.** A top-level navigation's request reaches the browser as
   `NetStartNav { tab, epoch, .. }` (the load thread marks its first request;
-  iframes, subresources and every other request are plain `NetStart`). The
+  a remote Android frame's root also uses this message with its own
+  browser-issued handle. Local iframes and subresources use `NetStart`). The
   browser's redirect loop offers each hop to `RedirectHandoff`
   (`crates/net/src/fetch.rs`, `host/nav.rs`): when the target's site is not
   one the renderer's process hosts, the loop stops *before* requesting the
@@ -230,8 +231,8 @@ When renderer processes are enabled:
   sent since (`stop`, another navigation, generated pages), so a stale load
   cannot override what the user did meanwhile; the renderer's `tab`/`epoch`
   only select a tab of its own process and the target comes from the browser's
-  own redirect loop. Same-site redirects, iframe redirects (they render in the
-  parent's process until OOPIF, so they never move the tab), redirects in a
+  own redirect loop. An Android frame handoff replaces only that frame.
+  Same-site redirects, desktop iframe redirects, redirects in a
   process that hosts the target (shared by the process limit) and the
   `per-tab` model are followed as before. Redirects followed inside the
   renderer's own code (service worker navigations answer from the worker, not
@@ -279,8 +280,8 @@ Not implemented yet:
 - Moving back-forward history entries between processes keeps working through
   swaps, but scroll and form state of the left document are lost, as for any
   reload.
-- Out-of-process iframes: a later milestone. The network broker and the
-  sandbox exist (see their sections).
+- Desktop out-of-process iframes remain a later milestone. Android's
+  frame policy is described [separately](android-frames.md).
 - The desktop shared-process fallback weakens isolation when more than the
   limit's worth of sites are open.
 - `ui-session` drives the real `App` headlessly, including cross-site swaps
@@ -302,7 +303,7 @@ Not implemented yet:
 | Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
-| Android lab and preview | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
+| Android browser, lab and preview | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
 One channel per renderer process. The browser keeps a writer thread (draining
 an mpsc queue) and a reader thread per renderer. Messages are framed as
@@ -522,10 +523,8 @@ the browser, and the response head and body come back as a stream (32 KiB
 chunks, the existing `ApiBodyStream` demand protocol) over the IPC socket.
 The browser runs the real `Fetcher::run` with:
 
-- an initiator origin check: the renderer may only claim an initiator whose
-  site is its own site key (or, until OOPIF, one of its iframes' sites, which
-  the browser learns from the frame tree the renderer reports; this is the
-  documented gap);
+- an initiator origin check against the site keys the browser assigned
+  to the process. Reporting a frame does not add a site grant.
 - cookies attached and stored in the browser only; `document.cookie` answers
   only for the renderer's sites, without `HttpOnly` cookies;
 - CORS checks in the browser, and Opaque Response Blocking (ORB,
@@ -683,14 +682,20 @@ that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
   CORS and `Sec-Fetch-Site` evaluate it as the foreign site); no initiator (or
   `about:blank`) is attributed to the process's first web site; a process
   without a web site (`internal:`, `file://`, opaque) sends no credentials.
-- WebSocket: the same rule (a foreign initiator keeps its `Origin`, no cookies).
+  On Android, a foreign subresource initiator is replaced by the issuing
+  site for CORS and response filtering, with credentials still omitted.
+  Android also requires navigation responses to stay on an assigned site.
+- A desktop WebSocket handshake with a foreign initiator keeps its
+  `Origin` and omits cookies. Android requires an initiator of the
+  renderer's site and validates subprotocols before connecting.
 - `document.cookie`: only for URLs of the process's sites; otherwise get returns
   `""` and set is ignored. Cookie strings are capped at 16 KiB.
 - Storage: only origins whose site is the process's; otherwise loads are
   empty and writes are ignored (the 5 MiB `localStorage` quota is checked again
   in the browser; keys, values, IndexedDB names and snapshots are bounded).
   An opaque origin has no storage.
-- `file:` reads: only in a `file://` process, files up to 32 MiB.
+- Desktop `file:` reads require a `file://` process and are capped at
+  32 MiB. Android has no local file grants and refuses these reads.
 - `document_changed` (a window's origin): refused unless the origin is opaque or
   of the process's sites.
 - Bounds: URL 64 KiB, 128 headers (name 256 B, value 64 KiB, 256 KiB in total),
@@ -702,7 +707,7 @@ that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
 
 **What this does not give.**
 
-- Cross-site iframes (no OOPIF yet) render in their parent's process, so in
+- On desktop, cross-site iframes render in their parent's process, so in
   multiprocess mode they lose credentials and storage: their own subresource
   requests have a foreign initiator (no cookies), their `document.cookie` is
   empty and their `localStorage`/IndexedDB are empty and not saved. Embedded
@@ -711,14 +716,14 @@ that joined because of `RH_RENDERER_LIMIT`). With the `site` process model:
   carries the parent as initiator, so it follows the normal SameSite rules.
 - In a process shared because of the process limit the sites are not isolated
   from each other (one key set).
-- A compromised renderer can still read whatever its own site's documents,
-  cross-site iframes' pixels and DOM and anything an own-site request returns,
-  and can make requests as its own sites. It can spoof the initiator of a
+- A compromised renderer can read the documents in its own process
+  (including cross-site iframe pixels and DOM on desktop), access
+  responses to its own site's requests and make requests as its own
+  sites. It can spoof the initiator of a
   navigation to one of its own sites (it can already read that site's
   non-`HttpOnly` cookies).
-- A `file://` process can read any file the user can, up to 32 MiB: all local
-  files are one site. The sandbox, not the broker, is what limits other
-  processes' access to the disk.
+- A desktop `file://` process can read any file the user can, up to
+  32 MiB. All local files are one site on desktop.
 - `localStorage` writes by a hostile renderer are bounded per call and by the
   per-origin quota, but there is no cap on the number of origins of its sites
   or on the rate of calls. IndexedDB is bounded by the existing per-origin
@@ -953,25 +958,27 @@ waits up to five seconds for renderer exit and AppContainer cleanup.
 `ui-bench` reports a final sample. Both include shared pages.
 
 <a id="android-later-milestone"></a>
-### Android (experimental APK)
+### Android
 
-The [Android renderer lab](android-isolation.md) and the
-[browser preview](android-preview.md) are separate test packages. Both
-declare six non-exported isolated services. After a Binder identity check, a
+The regular package enables isolated renderers by default. The
+[Android renderer lab](android-isolation.md) and the
+[browser preview](android-preview.md) are separate test packages. Each
+manifest declares ten non-exported isolated services. After a Binder identity check, a
 service loads `librabbithole.so`, takes the socket over JNI and runs
 the same renderer protocol. Only the lab uses a private probe file and
 a loopback server owned by the browser. The browser grants fixed-size
 shared images and takes bounded private snapshots. Every service gets
 its own [thread-local key budget](android-tls-keys.md).
 
-Both isolated Android packages allow four active site processes. They
+Android allows four active top-level site processes and four for
+[embedded documents](android-frames.md). Both pools
 require an exact single-site grant for reuse. A sole tab may borrow a
 transition slot when leaving a dedicated process. A draining binding stays
 unavailable until shutdown. Other new sites must wait for a slot.
 See the [preview checks](android-preview.md). Loss of a
-service leaves a native retry panel in the lab. In the preview the browser
-paints a message and waits for Reload or another navigation. The ordinary
-Android build still uses threads.
+top-level service leaves a native retry panel in the lab. In the preview
+and ordinary browser the UI paints a message and waits for Reload or
+another navigation. A lost embedded service clears the affected frames.
 
 ## Milestones
 
@@ -986,11 +993,12 @@ Android build still uses threads.
    browser; tests that a sandboxed renderer cannot open a file or a socket.
    *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
    WSL2 and macOS on an Apple M5.
-3. **Android**: isolated-process renderer services, memory policy.
+3. **Android** uses isolated services by default in this tree, with a
+   separate embedded process pool and memory pressure handling.
 4. **Windows**: experimental named pipes, restricted token, job object and
    AppContainer. Native tests run on Windows. The performance gate is pending.
-5. **Out-of-process iframes** (removes the credential and storage loss of
-   cross-site iframes described in the strict policy).
+5. **Out-of-process iframes** are implemented for cross-site HTTP(S)
+   frames on Android. Desktop support is pending.
 6. **Default on for Linux and macOS**, with an opt-out for thread mode.
    Cross-platform validation of this change is pending.
 

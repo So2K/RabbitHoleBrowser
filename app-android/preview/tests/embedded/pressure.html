@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded frame pressure</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<style>
+  #slots { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px }
+  #slots iframe { height: 29px; margin: 0; border-width: 1px; background: #f7e6bd }
+</style>
+<h1><span class="badge">A</span> Frame pressure</h1>
+<nav><a href="/embedded">Embedded frames</a></nav>
+<button id="release" type="button">Release all frames</button>
+<p id="counts" class="status" aria-live="polite"></p>
+<p id="verdict" class="status">Collecting load events and B signals for 10 seconds.</p>
+<div id="slots"></div>
+<script>
+const slots = document.getElementById('slots');
+const counts = document.getElementById('counts');
+const verdict = document.getElementById('verdict');
+const control = document.getElementById('release');
+const total = 16;
+const capacity = 10;
+const origin = '{{B_ORIGIN}}';
+let entries = [];
+let timer;
+
+function display() {
+    const loaded = entries.filter(frame => frame.loaded).length;
+    const ready = entries.filter(frame => frame.ready).length;
+    counts.textContent = 'Frames ' + entries.length + ' · load events ' + loaded + ' · B signals ' + ready;
+}
+
+window.addEventListener('message', event => {
+    if (event.origin !== origin || typeof event.data !== 'string' || !event.data.startsWith('pressure-ready-')) return;
+    const number = Number(event.data.slice('pressure-ready-'.length));
+    const frame = entries[number - 1];
+    if (!frame || frame.ready || event.data !== 'pressure-ready-' + number || event.source !== frame.node.contentWindow) return;
+    frame.ready = true;
+    recordEmbedded('pressure-ready-' + number);
+    display();
+});
+
+function summarize() {
+    const loaded = entries.filter(frame => frame.loaded).length;
+    const ready = entries.filter(frame => frame.ready).length;
+    entries.forEach((frame, index) => {
+        if (frame.loaded && !frame.ready) recordEmbedded('pressure-load-without-ready-' + (index + 1));
+    });
+    if (loaded === total && ready > 0 && ready <= capacity) {
+        verdict.textContent = 'Bounded. ' + (total - ready) + ' load events arrived without a B signal.';
+        recordEmbedded('pressure-bounded');
+    } else if (loaded === total && ready === total) {
+        verdict.textContent = 'All 16 frames became ready. Compare the selected renderer mode.';
+        recordEmbedded('pressure-all-ready');
+    } else {
+        verdict.textContent = 'Incomplete or over budget. Compare the counts with the host log.';
+        recordEmbedded('pressure-review');
+    }
+}
+
+function openFrames() {
+    for (let number = 1; number <= total; number++) {
+        const node = document.createElement('iframe');
+        const frame = {node, loaded: false, ready: false};
+        node.title = 'Pressure frame ' + number;
+        node.src = origin + '/embedded/pressure-frame/' + number;
+        node.addEventListener('load', () => {
+            if (frame.loaded || entries[number - 1] !== frame) return;
+            frame.loaded = true;
+            recordEmbedded('pressure-load-' + number);
+            display();
+        });
+        entries.push(frame);
+        slots.appendChild(node);
+    }
+    control.textContent = 'Release all frames';
+    verdict.textContent = 'Collecting load events and B signals for 10 seconds.';
+    display();
+    timer = setTimeout(summarize, 10000);
+}
+
+control.onclick = () => {
+    if (!entries.length) {
+        openFrames();
+        return;
+    }
+    clearTimeout(timer);
+    for (const frame of entries) slots.removeChild(frame.node);
+    entries = [];
+    control.textContent = 'Open 16 frames again';
+    verdict.textContent = 'All frame elements released.';
+    recordEmbedded('pressure-released');
+    display();
+};
+openFrames();
+</script>
+</html>

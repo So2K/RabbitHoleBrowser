@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded frame lifecycle</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<h1><span class="badge">A</span> Frame lifecycle</h1>
+<nav><a href="/embedded">Embedded frames</a></nav>
+<button id="hide" type="button">Hide</button>
+<button id="show" type="button">Show</button>
+<button id="remove" type="button">Remove</button>
+<button id="mount" type="button">Mount</button>
+<button id="replace" type="button">Replace</button>
+<p id="status" class="status">Mounting original frame</p>
+<div id="slot"></div>
+<p>The marker below the frame should move up when the frame is hidden or removed.</p>
+<span class="badge">Below frame</span>
+<script>
+const origin = '{{B_ORIGIN}}';
+const slot = document.getElementById('slot');
+const status = document.getElementById('status');
+let frame = null;
+let generation = 'original';
+let hidden = false;
+function showState(action) {
+    status.textContent = action;
+    recordEmbedded('lifecycle-' + action.toLowerCase());
+}
+function mount() {
+    if (frame) return;
+    frame = document.createElement('iframe');
+    frame.title = 'Lifecycle test frame';
+    frame.style.height = '110px';
+    generation = 'original';
+    hidden = false;
+    frame.src = origin + '/embedded/lifecycle-original';
+    slot.appendChild(frame);
+    showState('Mounted');
+}
+document.getElementById('hide').onclick = () => {
+    if (!frame || hidden) return;
+    hidden = true;
+    frame.style.display = 'none';
+    showState('Hidden');
+};
+document.getElementById('show').onclick = () => {
+    if (!frame || !hidden) return;
+    hidden = false;
+    frame.style.display = 'block';
+    showState('Shown');
+};
+document.getElementById('remove').onclick = () => {
+    if (!frame) return;
+    slot.removeChild(frame);
+    frame = null;
+    showState('Removed');
+};
+document.getElementById('mount').onclick = mount;
+document.getElementById('replace').onclick = () => {
+    if (!frame || generation === 'replacement') return;
+    generation = 'replacement';
+    frame.src = origin + '/embedded/lifecycle-replacement';
+    showState('Replaced');
+};
+window.addEventListener('message', event => {
+    if (event.origin !== origin || !frame || event.source !== frame.contentWindow) return;
+    if (event.data === 'tap-' + generation && !hidden) {
+        status.textContent = 'Tap received from ' + generation;
+        recordEmbedded('lifecycle-tap-' + generation);
+    } else if (event.data === 'tap-original' || event.data === 'tap-replacement') {
+        status.textContent = 'Unexpected tap from ' + event.data.slice(4);
+        recordEmbedded('lifecycle-unexpected-tap');
+    }
+});
+mount();
+</script>
+</html>
