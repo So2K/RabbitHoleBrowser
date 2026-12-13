@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Format queries</title>
+<link rel="stylesheet" href="/checks.css">
+<style>main p { margin: 8px 0; color: #143d34 }</style>
+<header>
+  <h1>Format queries</h1>
+  <p>No media files are loaded. Each time measures one synchronous query on the page.</p>
+</header>
+<main id="results"></main>
+<script>
+const video = document.createElement('video');
+const output = document.getElementById('results');
+const types = [
+    ['MP4', 'video/mp4; codecs="avc1.42E01E"'],
+    ['WebM', 'video/webm; codecs="vp9, opus"'],
+    ['Ogg', 'audio/ogg; codecs="vorbis"']
+];
+function check(label, query) {
+    const start = performance.now();
+    const result = query();
+    const elapsed = (performance.now() - start).toFixed(1);
+    const row = document.createElement('p');
+    row.textContent = label + ' · ' + (result || 'unsupported') + ' · ' + elapsed + ' ms';
+    output.appendChild(row);
+}
+function playback() {
+    for (const [label, type] of types) check(label, () => video.canPlayType(type));
+}
+function streaming() {
+    if (typeof MediaSource === 'undefined') return;
+    for (const [label, type] of types) check('MSE ' + label, () => MediaSource.isTypeSupported(type));
+}
+setTimeout(() => {
+    if (location.hash === '#stream') { streaming(); playback(); }
+    else { playback(); streaming(); }
+    check('MP4 again', () => video.canPlayType(types[0][1]));
+    if (typeof MediaSource !== 'undefined') check('MSE MP4 again', () => MediaSource.isTypeSupported(types[0][1]));
+}, 750);
+</script>
+</html>

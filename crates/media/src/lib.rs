@@ -16,6 +16,8 @@ pub mod video;
 pub mod video_stats;
 #[cfg(target_os = "android")]
 mod android_codec;
+#[cfg(target_os = "android")]
+pub use android_codec::disable_avc_in_isolated_renderer;
 #[cfg(windows)]
 mod mf;
 #[cfg(target_os = "macos")]

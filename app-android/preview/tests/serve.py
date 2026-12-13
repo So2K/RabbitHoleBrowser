@@ -33,6 +33,9 @@ class FixtureServer(ThreadingHTTPServer):
             "/blue.webm": ("video/webm", (MEDIA / "blue-vp9.webm").read_bytes()),
             "/tone.ogg": ("audio/ogg", (MEDIA / "tone.ogg").read_bytes()),
             "/sticky": (HTML, (HERE / "sticky.html").read_bytes()),
+            "/formats": (HTML, (HERE / "formats.html").read_bytes()),
+            "/sources": (HTML, (HERE / "sources.html").read_bytes()),
+            "/green.mp4": ("video/mp4", (MEDIA / "green-h264-frag.mp4").read_bytes()),
             "/select": (HTML, (HERE / "select.html").read_bytes()),
             "/notice": (HTML, (HERE / "notice.html").read_bytes()),
         }
@@ -194,6 +197,9 @@ def check_server(server):
         require(get(A, "/hops/20")[1]["Location"] == f"http://{B}:{server.server_port}/hops/19", "handoffs")
         require(get(A, "/hops/21")[0] == 404, "bounded chain")
         require(b"Test notice" in get(A, "/notice")[2], "delayed overlay")
+        require(get(A, "/green.mp4")[1]["Content-Type"] == "video/mp4", "MP4 media type")
+        require(b"canPlayType" in get(A, "/formats")[2], "format queries")
+        require(b"green.mp4" in get(A, "/sources")[2], "source selection")
         boundary = (LAB / "sites.html").read_bytes().replace(b"127.0.0.2", b"localhost")
         require(b"location.hostname==='localhost'" in boundary, "site B hostname mapping")
         for path in ("/", "/other", "/new"):

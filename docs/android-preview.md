@@ -78,6 +78,14 @@ binding time window against one of six recent in-memory identities. No
 history, process descriptions or traces are sent for this check. A missing
 record or a signal alone cannot identify a low-memory kill.
 
+The isolated preview reports AVC (H.264) as unavailable. Its renderer
+disables the synchronous platform probe before starting any content worker.
+This also prevents opening an AVC decoder directly from a file or an
+untyped source. The browser process, the thread control and the ordinary
+Android build retain platform detection. Decoding stays in the content
+process. A page can offer a supported alternative such as VP9 in WebM.
+This restriction is specific to the preview and does not change permissions.
+
 Frame transport uses browser-owned shared buffers and bounded snapshots.
 Only valid pixel bytes are copied. The isolated preview keeps the last UI
 snapshot while an inactive tab releases its renderer paint cache and spare
@@ -168,6 +176,16 @@ adb shell am start -W -n "$activity" -a android.intent.action.VIEW -d http://127
 9. Open `/notice` and wait for the full-screen panel. Exercise memory
    pressure, then dismiss the overlay. Verify that the underlying page
    updates and that neither the browser nor the page process was replaced.
+10. Open `/formats` and then `/formats#stream` in separate fresh processes.
+    Record the process IDs and both timings for AVC on each page. The first
+    page calls `canPlayType` first. The second calls
+    `MediaSource.isTypeSupported` first. Check VP9 and Ogg separately for
+    each API. Repeat with the thread control on the same device.
+11. Open `/sources`, try the standalone MP4 and check that the timer advances
+    and the input button responds. In the isolated preview expect a media
+    error, then a blue WebM video with the second button. Repeat that button
+    on `/sources#generic`, which omits the first source's MIME type. Record
+    the selected file and outcome in the thread control too.
 
 Remove only the mapping created above with `adb reverse --remove tcp:8765`
 and stop the test server. Keep revision, APK and symbol hashes, install

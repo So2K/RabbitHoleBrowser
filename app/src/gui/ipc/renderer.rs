@@ -1787,10 +1787,10 @@ fn busy_loop(proc: Arc<Proc>) {
 /// Exit code of a renderer that could not enter its sandbox.
 pub const EXIT_SANDBOX: i32 = 4;
 
-/// Everything the renderer will need from the file system, then the OS sandbox
-/// (docs/multiprocess.md, "Sandbox per platform"). Runs right after
-/// `Hello`, before starting the renderer workers. Android has already
-/// entered its isolated service and has no sandbox override.
+/// Warm up on the main thread right after `Hello`. Windows renderers verify
+/// the restrictions applied at process creation. Linux and macOS renderers
+/// enter the sandbox here unless explicitly disabled with `RH_SANDBOX=0`.
+/// On failure the renderer exits before starting a tab.
 fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // System fonts need nothing here: the browser sends its catalog after
     // `Hello` and font files arrive as descriptors when a face is first used.
@@ -1802,8 +1802,8 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
         eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
         EXIT_SANDBOX
     })?;
-    // Only the internal service can enter this path, after the Binder and
-    // OS permission checks and before handing the socket to the renderer.
+    // Android has already entered the isolated service. Only the internal
+    // service can take this path, after the Binder and OS permission checks.
     #[cfg(target_os = "android")]
     let layers = vec![super::child::SANDBOX.to_owned()];
     #[cfg(all(unix, not(target_os = "android")))]
@@ -1847,6 +1847,10 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
+    #[cfg(target_os = "android")]
+    if crate::lab::preview_mode() == Some("isolated") {
+        rabbithole_engine::script::disable_avc_in_isolated_renderer();
+    }
     // Renderers keep no disk cache (the browser owns it, and runs every request):
     // set before any Fetcher or renderer worker exists.
     std::env::set_var("RH_DISK_CACHE", "0");

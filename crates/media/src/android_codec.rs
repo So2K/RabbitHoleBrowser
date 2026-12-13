@@ -7,6 +7,7 @@
 use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, semi_planar_to_rgba_rows, yuv_to_rgba, Matrix, Planes, VideoDecoder, VideoFrame};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_long, c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -132,9 +133,19 @@ fn api() -> Option<&'static Api> {
 const PROBE_SPS: [u8; 23] = [0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x7b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x22, 0x64, 0x80];
 const PROBE_PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
 
+static AVC_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Called once at startup in the isolated Android preview renderer, before
+/// any media user. Never wait for platform AVC services there, including on
+/// the first synchronous capability query. This process cannot opt back in.
+pub fn disable_avc_in_isolated_renderer() {
+    AVC_DISABLED.store(true, Ordering::Release);
+}
+
 /// Can a hardware or software H.264 `AMediaCodec` be created? (Probed once:
 /// create, configure at 640x360, start, stop, delete.)
 pub fn h264_available() -> bool {
+    if AVC_DISABLED.load(Ordering::Acquire) { return false; }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         std::thread::spawn(|| AndroidH264Decoder::open(640, 360, &[PROBE_SPS.to_vec(), PROBE_PPS.to_vec()]).is_some()).join().unwrap_or(false)
@@ -371,6 +382,8 @@ static OVERSIZE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 impl AndroidH264Decoder {
     /// A decoder for the stream described by the container's avcC record.
     pub fn new(avcc: &[u8]) -> Option<AndroidH264Decoder> {
+        // A direct file or an untyped source can skip the capability query.
+        if AVC_DISABLED.load(Ordering::Acquire) { return None; }
         let param_sets = avcc_parameter_sets(avcc);
         let (w, h) = param_sets.iter().find(|p| p.first().is_some_and(|b| b & 0x1f == 7)).and_then(|sps| h264_sps_dimensions(sps)).unwrap_or((1280, 720));
         Self::open(w as usize, h as usize, &param_sets)
