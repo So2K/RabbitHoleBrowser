@@ -1561,6 +1561,15 @@ impl Worker {
         if view == self.view {
             return;
         }
+        #[cfg(target_os = "android")]
+        let before = self.view;
+        #[cfg(target_os = "android")]
+        let field = self.edit.as_ref().map(|edit| edit.node).filter(|&node| {
+            if !self.active || !keyboard_shrink(before, view) { return false; }
+            let Some(page) = self.page.as_ref() else { return false };
+            let visible = Rect::new(self.scroll.0, self.scroll.1, before.viewport.width, before.viewport.height);
+            page.layout.near_scrollports(&page.doc, node, visible, 0.0)
+        });
         let scale_changed = (view.scale - self.view.scale).abs() > 1e-4;
         self.view = view;
         if scale_changed {
@@ -1579,9 +1588,35 @@ impl Worker {
         }
         let (x, y) = self.scroll;
         self.set_scroll(x, y);
+        // Android adjustResize can cover a field that was visible at tap
+        // time. Recheck focus and geometry after the page's resize handlers.
+        #[cfg(target_os = "android")]
+        if let Some(node) = field.filter(|&n| self.edit.as_ref().is_some_and(|e| e.node == n)) {
+            self.reveal_edit_after_resize(node);
+        }
         if !self.find.query.is_empty() {
             self.refresh_find(false);
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn reveal_edit_after_resize(&mut self, node: NodeId) {
+        let Some(page) = self.page.as_ref() else { return };
+        let Some(rect) = page.layout_rect_of(node) else { return };
+        let (x, y) = self.scroll;
+        let Some(target) = keyboard_scroll_y(rect, y, self.view.viewport.height) else { return };
+        if self.engine.viewport_scroll_lock(page).1 { return; }
+        // A document scroll cannot reliably reposition a fixed or sticky
+        // control. Its layout coordinates can differ from its visual ones.
+        let mut ancestor = Some(node);
+        while let Some(n) = ancestor {
+            use rabbithole_engine::style::Position;
+            if page.styles.get(n).is_some_and(|s| matches!(s.position, Position::Fixed | Position::Sticky)) {
+                return;
+            }
+            ancestor = page.doc.flat_parent(n);
+        }
+        self.set_scroll(x, target);
     }
 
     fn max_scroll(&self) -> (f32, f32) {
@@ -3084,6 +3119,37 @@ fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
         let sticky_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Sticky(_) | LayerKind::StickyBackdrop(_)));
         sticky_runs.into_iter().all(|(_, r)| !list.items[r.clone()].iter().any(|i| matches!(i, DisplayItem::PushFixed)))
     }
+}
+
+/// A keyboard reduces the available height at the same width and zoom.
+#[cfg(any(target_os = "android", test))]
+fn keyboard_shrink(old: ViewSize, new: ViewSize) -> bool {
+    old.width == new.width && new.height < old.height && (old.scale - new.scale).abs() <= 1e-4
+}
+
+/// Leave a little room below the input, without scrolling the top of
+/// a tall text area out of view. All three arguments are in CSS pixels.
+#[cfg(any(target_os = "android", test))]
+fn keyboard_scroll_y(rect: Rect, top: f32, height: f32) -> Option<f32> {
+    (rect.w > 0.0 && rect.h > 0.0 && rect.y > top && rect.bottom() > top + height)
+        .then(|| (rect.bottom() - height + 20.0).min(rect.y))
+}
+
+#[test]
+fn keyboard_only_reveals_covered_fields_when_the_view_shrinks() {
+    let full = ViewSize::new(720, 1200, 2.0);
+    let short = ViewSize::new(720, 600, 2.0);
+    assert!(keyboard_shrink(full, short));
+    assert!(!keyboard_shrink(short, full));
+    assert!(!keyboard_shrink(full, ViewSize::new(1200, 720, 2.0)));
+    assert!(!keyboard_shrink(full, ViewSize::new(720, 600, 3.0)));
+    let input = Rect::new(5.0, 500.0, 100.0, 40.0);
+    assert_eq!(keyboard_scroll_y(input, 100.0, full.viewport.height), None);
+    assert_eq!(keyboard_scroll_y(input, 100.0, short.viewport.height), Some(260.0));
+    assert_eq!(keyboard_scroll_y(input, 260.0, short.viewport.height), None);
+    let tall = Rect::new(5.0, 140.0, 100.0, 500.0);
+    assert_eq!(keyboard_scroll_y(tall, 100.0, 300.0), Some(140.0));
+    assert_eq!(keyboard_scroll_y(tall, 140.0, 300.0), None);
 }
 
 /// Is `node` inside a viewport-fixed box (laid out in viewport

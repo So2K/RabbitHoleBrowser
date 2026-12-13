@@ -92,7 +92,11 @@ adb shell am start -W -n "$activity" -a android.intent.action.VIEW -d http://127
    check that no renderer service starts. Keep device logs private.
 2. On `/session` open the other site in a new tab. Use the tab picker to
    activate it. Check the independent counter, redirects, Back, Reload, a
-   temporary note and the synthetic text download. The two origins use
+   temporary note and the synthetic text download. Check that the input
+   stays visible above the software keyboard and that dismissing it keeps
+   the text. An Android height reduction can reveal a previously visible
+   field on a scrollable page. Zoom, rotation, fixed controls and sticky
+   ancestors are excluded. The two origins use
    `127.0.0.1` and `localhost`. The optional `/` and `/other` fixtures exercise
    cookies, local storage, redirects and a popup with no opener.
 3. On `/select` open the long native list and check the initial selection,
