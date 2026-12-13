@@ -2376,12 +2376,16 @@ impl App {
             }
             FromContent::ContextMenu { link, image, has_selection } => {
                 if active {
+                    #[cfg(target_os = "android")]
+                    if !self.accepts_page_popup() { return; }
                     let (x, y) = self.context_pos;
                     self.open_context_menu(link, image, has_selection, x, y);
                 }
             }
             FromContent::SelectDropdown { node, options, rect } => {
                 if active {
+                    #[cfg(target_os = "android")]
+                    if !self.accepts_page_popup() { return; }
                     self.open_select_dropdown(node, options, rect);
                 }
             }
@@ -3212,6 +3216,8 @@ impl ApplicationHandler<UserEvent> for App {
     /// the surface and save state, since the process may be killed.
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.cancel_touch();
         self.surface = None;
         self.enter_background("app suspended, surface lost");
     }
@@ -3350,6 +3356,10 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                #[cfg(target_os = "android")]
+                if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                    self.dismiss_resized_popup();
+                }
                 self.scrollbar_drag = None;
                 self.request_redraw();
             }
@@ -3401,6 +3411,8 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
             WindowEvent::Focused(false) => {
+                #[cfg(target_os = "android")]
+                self.cancel_touch();
                 self.mouse_down = None;
                 self.tab_drag = None;
                 self.scrollbar_drag = None;

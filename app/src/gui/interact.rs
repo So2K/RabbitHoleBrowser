@@ -954,11 +954,13 @@ impl App {
         let win = self.window_size();
         let mut menu = Menu::new(rect.x, rect.bottom(), items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32, chrome.mobile);
         menu.rect.w = menu.rect.w.max(rect.w);
+        if chrome.mobile {
+            menu.rect.w = menu.rect.w.min(win.width as f32);
+            menu.rect.x = menu.rect.x.min(win.width as f32 - menu.rect.w);
+        }
         menu.hover = selected;
         if let Some(sel) = selected {
-            if sel >= menu.max_visible {
-                menu.first_visible = sel + 1 - menu.max_visible;
-            }
+            menu.reveal(sel);
         }
         self.dropdown = Some(menu);
         self.apply_cursor();
