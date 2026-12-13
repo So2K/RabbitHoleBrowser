@@ -15,6 +15,9 @@
 #   KEYSTORE          signing keystore (created as a debug key if missing;
 #                     keep it outside the repository)
 #   KS_PASS           keystore password (default: android, debug only)
+#   RH_ANDROID_LAB    isolated or threads builds a separate test-only
+#                     package with a loopback page and native controls
+#                     (see docs/android-isolation.md)
 #   CARGO_PROFILE     cargo profile (default: release)
 #   CARGO             cargo command (default: cargo; may carry a wrapper
 #                     such as a lock, split on spaces)
@@ -32,6 +35,17 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE="$ROOT/app-android"
+MANIFEST="$HERE/android/AndroidManifest.xml"
+JAVA_SOURCES=("$HERE/java")
+case "${RH_ANDROID_LAB:-}" in
+    "") unset RH_ANDROID_LAB ;;
+    isolated|threads)
+        export RH_ANDROID_LAB RH_APK_TEST=1
+        MANIFEST="$HERE/lab/AndroidManifest.xml"
+        JAVA_SOURCES+=("$HERE/lab/java")
+        ;;
+    *) echo "RH_ANDROID_LAB must be isolated or threads" >&2; exit 1 ;;
+esac
 TARGET=aarch64-linux-android
 API=26
 TARGET_SDK=34
@@ -68,7 +82,7 @@ if [ "${RH_APK_TEST:-}" = 1 ]; then
     VERSION_CODE=$((VERSION_CODE + 1))
     APK_VERSION_NAME="$VERSION-test.${RABBITHOLE_GIT_REV:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
 fi
-OUT=${1:-"$ROOT/rabbithole-android-$VERSION.apk"}
+OUT=${1:-"$ROOT/rabbithole-android-$VERSION${RH_ANDROID_LAB:+-lab-$RH_ANDROID_LAB}.apk"}
 
 cd "$ROOT"
 if [ -z "${RABBITHOLE_GIT_REV:-}" ]; then
@@ -100,14 +114,14 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 "$BUILD_TOOLS/aapt2" compile --dir "$HERE/android/res" -o "$WORK/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$WORK/base.apk" -I "$ANDROID_JAR" \
-    --manifest "$HERE/android/AndroidManifest.xml" \
+    --manifest "$MANIFEST" \
     --min-sdk-version $API --target-sdk-version $TARGET_SDK \
     --version-code $VERSION_CODE --version-name "$APK_VERSION_NAME" \
     "$WORK/res.zip"
 # The activity class: javac, then d8 into classes.dex.
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVAC" --release 8 -Xlint:-options -classpath "$ANDROID_JAR" -d "$WORK/classes" \
-    $(find "$HERE/java" -name '*.java')
+    $(find "${JAVA_SOURCES[@]}" -name '*.java')
 "$BUILD_TOOLS/d8" --min-api $API --lib "$ANDROID_JAR" --output "$WORK/dex" \
     $(find "$WORK/classes" -name '*.class')
 cp "$WORK/dex/classes.dex" "$WORK/apk-classes.dex"

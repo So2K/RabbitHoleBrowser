@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Renderer test · RabbitHole</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:640px;padding:27px 22px 110px;background:#f2f5ef;color:#143d34;font:16px/1.45 sans-serif}
+header,section{display:flex;align-items:center;justify-content:space-between}
+header{margin-bottom:28px;font-size:15px;font-weight:bold}
+header span{font-size:11px;letter-spacing:1.6px}
+article{border-radius:22px;background:#125748;color:white;padding:23px}
+strong{font-size:12px;letter-spacing:1.6px;color:#c0f1ad}
+h1{font-size:31px;line-height:1.12;margin:14px 0 8px;letter-spacing:-.7px}
+p{margin:0;color:#51655c}
+article p{color:#e0eee9;font-size:15px}
+section{padding:14px 2px;border-bottom:1px solid #d6dfd8;font-size:14px}
+section b{font-size:14px}
+nav{display:flex;justify-content:space-between;margin:16px 0 4px;gap:4px}
+nav a{font-size:14px;font-weight:bold;color:#125748;border-radius:8px;padding:10px 12px;background:#dcecdc;text-decoration:none}
+input{display:block;width:100%;margin-top:12px;border:1px solid #91a79b;border-radius:10px;padding:12px;font-size:16px;background:white;color:#143d34}
+@media(max-height:650px){body{padding-top:12px}header{margin-bottom:12px}article{padding:16px}h1{font-size:26px;margin:10px 0 6px}section{padding:8px 0}nav{margin:12px 0 2px}}
+</style>
+<header>RabbitHole <span>ANDROID LAB</span></header>
+<article>
+<svg width="68" height="70" viewBox="0 0 68 70" style="float:right" aria-hidden="true">
+<ellipse cx="46" cy="24" rx="8" ry="23" transform="rotate(22 46 24)" fill="#c0f1ad"/>
+<ellipse cx="23" cy="24" rx="8" ry="23" transform="rotate(-16 23 24)" fill="#c0f1ad"/>
+<ellipse cx="34" cy="48" rx="26" ry="20" fill="#c0f1ad"/>
+<circle cx="23" cy="45" r="3" fill="#125748"/><circle cx="45" cy="45" r="3" fill="#125748"/>
+<path d="M30 50 L38 50 L34 55 Z" fill="#125748"/>
+</svg>
+<strong>LOCAL PAGE</strong>
+<h1 id="heading">Loading…</h1>
+<p>HTML, CSS and JavaScript from a server on this phone.</p>
+</article>
+<nav>
+<a href="/redirect">Sites</a>
+<a href="/popup" target="_blank" rel="noopener">Popup</a>
+<a href="/media">Media</a>
+<a href="/scroll">Scroll</a>
+</nav>
+<section>Document <b>Loopback HTTP</b></section>
+<section>JavaScript <b id="js">Waiting</b></section>
+<section>Cookie round trip <b id="cookie">Waiting</b></section>
+<section>Local storage <b id="storage">Waiting</b></section>
+<input id="typing" aria-label="Keyboard test" placeholder="Type here to test the keyboard">
+<script>
+document.getElementById('typing').addEventListener('focus',function(){
+  const field=this;
+  function reveal(){if (document.activeElement===field) field.scrollIntoView({block:'center'});}
+  setTimeout(reveal,450);
+  setTimeout(reveal,1100);
+});
+document.getElementById('heading').textContent='Page ready';
+document.getElementById('js').textContent='Running';
+try {
+  document.cookie='lab=ok; path=/; SameSite=Strict';
+  document.getElementById('cookie').textContent=document.cookie.indexOf('lab=ok')>=0 && document.cookie.indexOf('peer=ok')<0 && document.cookie.indexOf('serverA=')<0?'Passed':'Failed';
+} catch (_) { document.getElementById('cookie').textContent='Unavailable'; }
+try {
+  if (localStorage.getItem('peer') !== null) throw new Error('Other site visible');
+  const count=Number(localStorage.getItem('loads') || 0)+1;
+  localStorage.setItem('loads',String(count));
+  document.getElementById('storage').textContent='Load '+localStorage.getItem('loads');
+} catch (_) { document.getElementById('storage').textContent='Unavailable'; }
+</script>
+</html>

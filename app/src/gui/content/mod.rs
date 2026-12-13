@@ -414,7 +414,7 @@ pub struct ContentHandle {
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
     window_context: Option<WindowBinding>,
-    /// The renderer process of this tab, when running out of process.
+    /// Host lookup key. On Android this remains a binding id for the tab's lifetime.
     renderer_pid: Option<u32>,
     /// The site key the tab was started with (`ContentConfig::site`).
     site: Option<String>,
@@ -449,7 +449,7 @@ impl ContentHandle {
     /// Start a content thread for a tab in the browser or a renderer process,
     /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
         }
@@ -471,7 +471,7 @@ impl ContentHandle {
     }
 
     /// The tab's content runs in a renderer process.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
         let window_context = config.window_context.clone();
         let site = config.site.clone();
@@ -499,19 +499,27 @@ impl ContentHandle {
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
 
+    #[cfg(target_os = "android")]
+    pub fn binding_id(&self) -> Option<u32> { self.renderer_pid }
+
     /// The renderer process hosting this tab, when it has one.
     #[allow(dead_code)]
-    pub fn renderer_pid(&self) -> Option<u32> { self.renderer_pid }
+    pub fn renderer_pid(&self) -> Option<u32> {
+        #[cfg(target_os = "android")]
+        return self.renderer_pid.and_then(super::ipc::child::os_pid);
+        #[cfg(not(target_os = "android"))]
+        self.renderer_pid
+    }
 
     /// The OS sandbox layers this tab's renderer reported entering (empty: it
     /// runs without a sandbox; None: not reported yet, or no renderer process).
     #[allow(dead_code)]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn sandbox_layers(&self) -> Option<Vec<String>> {
         self.renderer_pid.and_then(super::ipc::host::process_sandbox)
     }
     #[allow(dead_code)]
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn sandbox_layers(&self) -> Option<Vec<String>> { None }
 
     /// The site key this tab's renderer was started for (site process model).
@@ -519,15 +527,15 @@ impl ContentHandle {
 
     /// Does this tab's renderer process already host `key` (it is shared
     /// between sites because of the process limit)?
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn process_hosts(&self, key: &str) -> bool { self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, key)) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn process_hosts(&self, _key: &str) -> bool { false }
 
     /// The tab's renderer process holds several sites on purpose.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn process_shared(&self) -> bool { self.renderer_pid.is_some_and(super::ipc::host::process_shared) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn process_shared(&self) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {

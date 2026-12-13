@@ -24,6 +24,7 @@ mod scripting;
 mod settings;
 
 mod fallback;
+mod lab;
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -72,7 +73,10 @@ fn android_main(app: AndroidApp) {
     gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| gui::run(Vec::new(), gui::GuiOptions::default())));
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
+        gui::run(urls, gui::GuiOptions::default())
+    }));
     let error = match result {
         Ok(Ok(())) => {
             log::info!("RabbitHole exited normally");

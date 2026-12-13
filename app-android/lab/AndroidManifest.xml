@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Standalone test package. No VIEW filters or access to the regular profile. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.i234.rabbithole.lab">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application
+        android:label="RabbitHole Lab"
+        android:icon="@drawable/ic_launcher"
+        android:hasCode="true"
+        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true"
+        android:allowNativeHeapPointerTagging="false"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <activity
+            android:name="dev.i234.rabbithole.LabActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale">
+            <meta-data android:name="android.app.lib_name" android:value="rabbithole" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R0" android:process=":renderer0" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R1" android:process=":renderer1" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R2" android:process=":renderer2" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R3" android:process=":renderer3" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R4" android:process=":renderer4" android:isolatedProcess="true" android:exported="false" />
+        <service android:name="dev.i234.rabbithole.IsolatedRenderer$R5" android:process=":renderer5" android:isolatedProcess="true" android:exported="false" />
+    </application>
+</manifest>

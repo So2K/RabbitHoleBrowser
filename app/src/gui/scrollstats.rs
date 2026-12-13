@@ -52,7 +52,9 @@ pub fn refresh() {
 
 #[cfg(target_os = "android")]
 fn read_switch() -> bool {
-    crate::gui::memlog::system_property("debug.rabbithole.scrollstats") == "1"
+    // Identical UI instrumentation for both lab APKs, without changing
+    // device-wide settings or instrumenting the regular browser.
+    crate::lab::enabled() || crate::gui::memlog::system_property("debug.rabbithole.scrollstats") == "1"
 }
 
 #[cfg(not(target_os = "android"))]

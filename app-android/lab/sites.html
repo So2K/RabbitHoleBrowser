@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site boundary · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<header>
+<strong id="site">SITE BOUNDARY</strong>
+<h1 id="heading">Checking…</h1>
+<p id="message">This page checks cookies and local storage across a redirect.</p>
+</header>
+<section>Other site’s data <b id="other">Waiting</b></section>
+<section>This site’s data <b id="own">Waiting</b></section>
+<section>HTTP-only cookie <b id="http">Waiting</b></section>
+<section>Window opener <b id="opener">Waiting</b></section>
+<a href="/back" id="next">Return to site A</a>
+<script>
+function put(id, text) { document.getElementById(id).textContent=text; }
+const b=location.hostname==='127.0.0.2';
+const popup=location.pathname==='/new';
+put('site', (b?'SITE B':'SITE A')+'  ·  '+location.hostname);
+if (!b) {
+    put('next','Return to the test page');
+    document.getElementById('next').href='/';
+}
+const detached=window.opener===null;
+put('opener',detached?'None':'Present');
+try {
+    const clean=b
+      ? document.cookie.indexOf('lab=ok')<0 && localStorage.getItem('loads')===null
+      : document.cookie.indexOf('peer=ok')<0 && localStorage.getItem('peer')===null;
+    put('other',clean?'Hidden':'Visible');
+    if (b) {
+        document.cookie='peer=ok; path=/; SameSite=Strict';
+        localStorage.setItem('peer','ok');
+    }
+    const own=b
+      ? document.cookie.indexOf('peer=ok')>=0 && localStorage.getItem('peer')==='ok'
+      : document.cookie.indexOf('lab=ok')>=0 && Number(localStorage.getItem('loads'))>0;
+    put('own',own ? (b?'Written':'Restored'):'Failed');
+    const hidden=document.cookie.indexOf('serverA=')<0 && document.cookie.indexOf('serverB=')<0;
+    fetch('/cookie-check').then(r=>r.text()).then(text=>{
+        const http=hidden && text==='ok';
+        put('http',http?'Passed':'Failed');
+        const pass=clean && own && http && (!popup || detached);
+        put('heading',pass?'Checks passed':'Check failed');
+        put('message',popup?'New tab opened from site A.':(b?'Redirected from site A.':'Back on the original site.'));
+        fetch(!pass?'/checks-failed':(popup?'/popup-passed':'/site-passed'));
+    }).catch(()=>put('heading','Network check failed'));
+} catch (_) { put('heading','Storage check failed'); }
+</script>
+</html>

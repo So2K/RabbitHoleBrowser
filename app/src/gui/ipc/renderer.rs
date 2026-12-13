@@ -1,6 +1,6 @@
 //! The renderer process (`rabbithole --renderer`): hosts content workers for
-//! tabs the browser starts in it and talks to the browser over the inherited
-//! channel (fd 3). See docs/multiprocess.md.
+//! tabs the browser starts in it and talks to the browser over a private
+//! channel, supplied by Binder on Android. See docs/multiprocess.md.
 //!
 //! Threads: the main thread reads the channel and starts workers; one writer
 //! thread drains an mpsc queue into the channel (workers never block on the
@@ -20,6 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use super::OwnedFd;
+#[cfg(not(target_os = "android"))]
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -30,6 +31,7 @@ use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, Coo
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
+#[cfg(not(target_os = "android"))]
 use super::child::channel_from_inherited_fd;
 use super::codec::{encode_frame, video_size_ok, VideoInfo};
 use super::policy;
@@ -256,7 +258,7 @@ impl FdLink {
         Some(buffer)
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
         let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
         match SharedBuffer::map_readwrite(fd?, len) {
@@ -1031,7 +1033,7 @@ impl Pool {
 /// the browser creates (one round trip; the pool keeps it for the next
 /// frames). None: paint inline (no buffer free, the browser refused, or it
 /// did not answer).
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
     {
@@ -1141,7 +1143,7 @@ static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct VideoSlot {
     id: u32,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buf: SharedBuffer,
     #[cfg(target_os = "macos")]
     capacity: usize,
@@ -1151,7 +1153,7 @@ struct VideoSlot {
 
 impl VideoSlot {
     fn len(&self) -> usize {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         { self.buf.len() }
         #[cfg(target_os = "macos")]
         { self.capacity }
@@ -1304,7 +1306,7 @@ impl VideoState {
             let Some(link) = FD_LINK.get() else { return };
             #[cfg(target_os = "macos")]
             let Some(id) = link.credit(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
             let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
             st = lock(&self.inner);
             if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
@@ -1314,22 +1316,22 @@ impl VideoState {
                 return;
             }
             VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
+            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", target_os = "android", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
             index = Some(st.slots.len() - 1);
         }
         let Some(index) = index else { return };
         let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         st.record_copy(copy, pic.width, pic.height, "copy_avg_us");
         drop(st);
         #[cfg(target_os = "macos")]
@@ -1484,7 +1486,7 @@ impl Drop for RemoteAudioOutput {
 
 struct TabCtx {
     inbox: Sender<Inbox>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pool: Mutex<Pool>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
@@ -1516,6 +1518,8 @@ impl Proc {
         // copies when a tab enables blocking (no profile file is read).
         rabbithole_engine::net::blocker::set_list_overrides(filter_lists);
         let mut loader = Loader::new();
+        #[cfg(target_os = "android")]
+        crate::gui::memlog::apply_device_limits(&loader);
         // Network, cookies, the HTTP cache and the blocker are the browser's.
         use_browser(&mut loader.fetcher, &self.net, &self.rpc);
         // localStorage and IndexedDB data are the browser's, per origin.
@@ -1569,7 +1573,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1648,12 +1652,12 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
             let meta = frame_metadata(&frame, video.as_ref());
             #[cfg(all(test, unix))]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
             let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
             out.send(&msg);
             #[cfg(target_os = "macos")]
             {
@@ -1663,7 +1667,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
                 let _ = out.0.send(Outbound::Frame { route, canvas: frame.canvas, payload: to_bytes(&msg) });
             }
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
         #[cfg(target_os = "macos")]
         None => {}
@@ -1718,10 +1722,9 @@ fn busy_loop(proc: Arc<Proc>) {
 pub const EXIT_SANDBOX: i32 = 4;
 
 /// Everything the renderer will need from the file system, then the OS sandbox
-/// (docs/multiprocess.md, "Sandbox per platform"). Runs on the main thread
-/// right after `Hello`, before any other thread exists. Err is the exit code:
-/// a renderer that cannot sandbox itself does not run (the browser shows the
-/// crash page); `RH_SANDBOX=0` is the only way to run without.
+/// (docs/multiprocess.md, "Sandbox per platform"). Runs right after
+/// `Hello`, before starting the renderer workers. Android has already
+/// entered its isolated service and has no sandbox override.
 fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // System fonts need nothing here: the browser sends its catalog after
     // `Hello` and font files arrive as descriptors when a face is first used.
@@ -1733,7 +1736,11 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
         eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
         EXIT_SANDBOX
     })?;
-    #[cfg(unix)]
+    // Only the internal service can enter this path, after the Binder and
+    // OS permission checks and before handing the socket to the renderer.
+    #[cfg(target_os = "android")]
+    let layers = vec![super::child::SANDBOX.to_owned()];
+    #[cfg(all(unix, not(target_os = "android")))]
     let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
         Ok(rabbithole_sandbox::Status::Applied { layers }) => {
             layers.into_iter().map(str::to_string).collect()
@@ -1767,19 +1774,23 @@ fn start_threads(proc: &Arc<Proc>, channel: &Arc<Channel>, rx: Receiver<Outbound
 }
 
 /// Entry point of `rabbithole --renderer`.
+#[cfg(not(target_os = "android"))]
 pub fn main() -> ExitCode {
     ExitCode::from(run() as u8)
 }
 
 /// Runs the renderer until the browser closes the channel; the exit code.
-pub fn run() -> i32 {
+pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     // Renderers keep no disk cache (the browser owns it, and runs every request):
-    // set before any Fetcher exists, while this is the only thread.
+    // set before any Fetcher or renderer worker exists.
     std::env::set_var("RH_DISK_CACHE", "0");
     // The renderer protocol carries one video layer per frame: without the
     // video fast path only a lone video becomes a layer and the others are
     // painted into the page, as before every video had its own layer.
     std::env::set_var("RH_MEDIA_FAST", "0");
+    #[cfg(target_os = "android")]
+    let channel = Arc::new(socket);
+    #[cfg(not(target_os = "android"))]
     let channel = match channel_from_inherited_fd() {
         Ok(c) => Arc::new(c),
         Err(e) => {
@@ -1822,6 +1833,13 @@ pub fn run() -> i32 {
                 return 3;
             }
         };
+        #[cfg(target_os = "android")]
+        if pending_threads.is_some() != matches!(&decoded, ToRenderer::Hello { .. })
+            || message.fds.len() > usize::from(matches!(&decoded, ToRenderer::Granted { .. }))
+        {
+            log::error!("Invalid Android renderer handshake or descriptor count");
+            return 3;
+        }
         match decoded {
             ToRenderer::Hello { filter_lists, private } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
@@ -1843,7 +1861,7 @@ pub fn run() -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
-                    #[cfg(any(target_os = "linux", windows))]
+                    #[cfg(any(target_os = "linux", target_os = "android", windows))]
                     lock(&ctx.pool).release(buffer);
                     #[cfg(target_os = "macos")]
                     ctx.frame_credits.release(buffer);

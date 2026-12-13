@@ -31,14 +31,14 @@ pub const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 pub const MAX_FDS: usize = 8;
 const HEADER_LEN: usize = 5;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SEND_FLAGS: libc::c_int = 0;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const RECV_FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const RECV_FLAGS: libc::c_int = 0;
 
 /// One received message.
@@ -50,7 +50,8 @@ pub struct Message {
 }
 
 pub struct Channel {
-    send: Mutex<UnixStream>,
+    send: UnixStream,
+    sending: Mutex<()>,
     recv: Mutex<UnixStream>,
 }
 
@@ -84,7 +85,7 @@ impl Channel {
             }
         }
         let recv = stream.try_clone()?;
-        Ok(Channel { send: Mutex::new(stream), recv: Mutex::new(recv) })
+        Ok(Channel { send: stream, sending: Mutex::new(()), recv: Mutex::new(recv) })
     }
 
     /// Wraps a socket descriptor (for example the inherited child end).
@@ -110,7 +111,9 @@ impl Channel {
     /// Shuts the socket down in both directions: a thread blocked in `recv`
     /// returns `Ok(None)` and the peer sees EOF.
     pub fn shutdown(&self) {
-        let _ = lock(&self.send).shutdown(std::net::Shutdown::Both);
+        // A service may never read Hello. Cancellation must not wait on
+        // a writer blocked in sendmsg with a full socket.
+        let _ = self.send.shutdown(std::net::Shutdown::Both);
     }
 
     /// Sends one message. `fds` (at most [`MAX_FDS`]) are duplicated into the
@@ -125,8 +128,8 @@ impl Channel {
         let mut header = [0u8; HEADER_LEN];
         header[..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
         header[4] = kind;
-        let guard = lock(&self.send);
-        let fd = guard.as_raw_fd();
+        let _guard = lock(&self.sending);
+        let fd = self.send.as_raw_fd();
         let total = HEADER_LEN + payload.len();
 
         // First call: header + payload in one sendmsg, descriptors attached.
@@ -329,7 +332,7 @@ fn recvmsg_into(fd: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result
                 for i in 0..count {
                     let raw = std::ptr::read_unaligned(data.add(i));
                     let owned = OwnedFd::from_raw_fd(raw);
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
                     {
                         libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
                     }
@@ -488,6 +491,28 @@ mod tests {
         assert!(a.send(1, b"x", &many).is_err());
         let big = vec![0u8; MAX_PAYLOAD + 1];
         assert!(a.send(1, &big, &[]).is_err());
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_the_writer() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let (a, b) = Channel::pair().unwrap();
+        let a = Arc::new(a);
+        // Model the writer inside sendmsg when the service has never read
+        // Hello. No timing assumption about the OS socket buffer is needed.
+        let writer = lock(&a.sending);
+        let (sent, done) = mpsc::channel();
+        let cancel = a.clone();
+        let thread = std::thread::spawn(move || {
+            cancel.shutdown();
+            let _ = sent.send(());
+        });
+        let result = done.recv_timeout(Duration::from_secs(3));
+        drop(writer);
+        thread.join().unwrap();
+        result.unwrap();
+        assert!(b.recv().unwrap().is_none());
     }
 
     #[test]

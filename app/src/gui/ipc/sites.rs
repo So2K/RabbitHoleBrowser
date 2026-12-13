@@ -15,9 +15,9 @@ pub const OPAQUE: &str = "opaque:";
 
 /// Are renderer processes enabled and grouped by site?
 pub fn active() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     return super::host::site_mode();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     false
 }
 

@@ -3,7 +3,9 @@
 The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in this tree. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Other Windows
-targets default to threads. Windows 0.2.67 used threads. Android always uses threads. The GUI start-up log and `about:version`
+targets default to threads. Windows 0.2.67 used threads. The regular Android APK uses threads.
+An [experimental Android package](android-isolation.md) can use isolated
+services. The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
 See [Milestones](#milestones) and the [process model](#process-model).
@@ -157,9 +159,8 @@ routing, and `postMessage` between frame trees. It is a later milestone.
 `RH_RENDERER_LIMIT` (default 12 on desktop, 4 on Android) caps the number of
 renderers. Beyond it, a new site shares the renderer with the fewest live tabs
 (never the internal-pages renderer); sharing is logged and visible in
-`about:processes` (to be added). On Android the limit also drops when the
-system reports memory pressure (`ToContent::TrimMemory` already exists): idle
-background renderers are terminated and their tabs reloaded when shown.
+`about:processes` (to be added). The Android lab discards background tabs on
+memory pressure. The last tab leaving a service releases its binding.
 
 ### Process model: implemented now and planned
 
@@ -261,8 +262,8 @@ When renderer processes are enabled:
   is browser-initiated and requests once. A cross-site redirect to a download
   moves the tab first (the new process then gets the download); the tab then
   shows no document, as for any UI-routed cross-site navigation to a download.
-- **Limit.** `RH_RENDERER_LIMIT` (default 12; 4 on Android, which has no
-  renderer processes yet). When a new process would exceed it, the tab joins
+- **Limit.** `RH_RENDERER_LIMIT` defaults to 12 on desktop and
+  four in the Android lab. When a new process would exceed it, the tab joins
   the live web process (not `internal:`, not an opaque one) with the fewest
   tabs, once-per-run log line, and that process is marked shared and keeps the
   set of keys it hosts: later tabs for those keys join it, tabs inside it
@@ -274,8 +275,7 @@ Not implemented yet:
 - Navigations answered by a service worker, and the rare path that reaches a
   commit on another site without a broker redirect, are only caught after the
   commit (the backstop above, one extra request, never for a POST).
-- `about:processes`, memory-pressure based limits, terminating idle
-  background renderers (Android).
+- `about:processes` and adaptive process limits based on memory pressure.
 - Moving back-forward history entries between processes keeps working through
   swaps, but scroll and form state of the left document are lost, as for any
   reload.
@@ -302,7 +302,7 @@ Not implemented yet:
 | Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
-| Android (later) | bound service; `ParcelFileDescriptor` of a socketpair passed over Binder once, then the same stream protocol | `SCM_RIGHTS` on the socket |
+| Android lab | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
 One channel per renderer process. The browser keeps a writer thread (draining
 an mpsc queue) and a reader thread per renderer. Messages are framed as
@@ -952,19 +952,22 @@ waits up to five seconds for renderer exit and AppContainer cleanup.
 `ui-session` samples the working set when printing tabs.
 `ui-bench` reports a final sample. Both include shared pages.
 
-### Android (later milestone)
+<a id="android-later-milestone"></a>
+### Android (experimental APK)
 
-Renderers are `<service android:isolatedProcess="true"
-android:process=":renderer0">` entries in `app-android/android/AndroidManifest.xml`
-(a fixed number of slots, as Chrome does). An isolated process has no
-permissions, no network and no app data directory. The service loads the same
-`librabbithole.so` and calls a renderer entry over JNI with the
-`ParcelFileDescriptor` of the IPC socket it receives through Binder. Memory:
-the phones in use have 3–4 GB; with ~60–120 MB per renderer measured on
-desktop (to be confirmed on the phones), the default limit is 4 renderers, and
-the browser shares renderers before that when `onTrimMemory` reports pressure.
-The thread-local key budget (`docs/android-tls-keys.md`) is per process, so a
-renderer gets its own 128 keys.
+The [Android renderer lab](android-isolation.md) builds a separate test
+package. Its [manifest](../app-android/lab/AndroidManifest.xml) declares
+six non-exported isolated services. After a Binder identity check, a
+service loads `librabbithole.so`, takes the socket over JNI and runs
+the same renderer protocol. Startup checks include a private file and
+a loopback server owned by the browser. The browser grants fixed-size
+shared images and takes bounded private snapshots. Every service gets
+its own [thread-local key budget](android-tls-keys.md).
+
+Four site processes is the provisional soft limit. The remaining service
+slots allow for process swaps and asynchronous shutdown. Loss of a
+service leaves a native retry panel. The ordinary Android build still
+uses threads.
 
 ## Milestones
 

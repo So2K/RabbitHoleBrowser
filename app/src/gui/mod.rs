@@ -210,7 +210,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::configure_profile(&lists_dir);
     // What renderer processes read from the profile.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
     app.lists_dir = lists_dir;
@@ -2207,6 +2207,10 @@ impl App {
                 }
             }
             FromContent::Frame(frame) => {
+                #[cfg(target_os = "android")]
+                if active && crate::lab::enabled() && self.tabs[idx].frame.is_none() {
+                    log::info!("lab UI received first frame for tab={idx}");
+                }
                 if let Some(content) = &mut self.tabs[idx].content {
                     content.recovery_url = None;
                 }
@@ -2440,7 +2444,15 @@ impl App {
                 // error page itself cannot start, wait for a user navigation
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
-                if let Some(url) = tab.content.as_mut().and_then(|c| c.recovery_url.take()) {
+                let recovery = tab.content.as_mut().and_then(|c| c.recovery_url.take());
+                // The Android lab has a native recovery panel. Leave the slot
+                // empty until Reload, even when the first bind itself failed.
+                #[cfg(target_os = "android")]
+                let recovery = recovery.or_else(|| crate::lab::isolated().then(|| {
+                    let pending = if tab.nav_not_replayable { None } else { tab.loading.as_ref() };
+                    tab.current_url.as_ref().or(pending).cloned().unwrap_or_else(about_url)
+                }));
+                if let Some(url) = recovery {
                     tab.content = None;
                     tab.discarded = true;
                     tab.frame = None;
@@ -2459,6 +2471,9 @@ impl App {
                         self.sync_url_field();
                         self.update_title();
                         self.apply_cursor();
+                        #[cfg(target_os = "android")]
+                        self.request_redraw(); // The native panel already explains how to retry.
+                        #[cfg(not(target_os = "android"))]
                         self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
                     } else {
                         self.request_redraw();

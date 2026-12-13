@@ -89,6 +89,8 @@ pub struct TouchState {
     route: TouchRoute,
     /// The soft keyboard is shown.
     keyboard: bool,
+    /// Last lab binding shown by the native controls (id, on the fixture).
+    lab_tab: Option<(i32, bool)>,
     /// A tap happened since the last tick (the keyboard only opens in
     /// response to one).
     tapped: Option<Instant>,
@@ -338,6 +340,23 @@ impl App {
             self.touch.rect = Some(rect);
             self.request_redraw();
         }
+        if crate::lab::enabled() && !self.is_backgrounded() {
+            if let Some(tab) = self.tab() {
+                let id = if crate::lab::isolated() {
+                    tab.content.as_ref().and_then(|c| c.binding_id()).unwrap_or(0) as i32
+                } else {
+                    -1 // Explicit thread control build.
+                };
+                let local = tab.current_url.as_ref().is_some_and(crate::lab::fixture);
+                if self.touch.lab_tab != Some((id, local)) {
+                    self.touch.lab_tab = with_activity(|env, a| {
+                        env.call_method(a, jni_str!("showLabTab"), jni_sig!("(IZ)V"),
+                            &[JValue::Int(id), JValue::Bool(local)])?;
+                        Ok((id, local))
+                    });
+                }
+            }
+        }
         let editing = self.tab().map(|t| t.state.editing).unwrap_or(false);
         let wants = self.ui_focus != UiFocus::Page || editing;
         // The field's focus may arrive from the content thread a little
@@ -477,7 +496,29 @@ extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Register the two natives on the activity's class (the Java class is
+/// Only the lab APK has these native controls. Neither an intent nor web
+/// content can select a target process or invoke this action.
+extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, action: i32) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::Task(Box::new(move |app| {
+            let Some(url) = crate::lab::url() else { return };
+            if action == 1 {
+                app.navigate_tab(app.active, url, false);
+            } else if action == 2 {
+                let Some(tab) = app.tab() else { return };
+                if !tab.current_url.as_ref().is_some_and(crate::lab::fixture) { return; }
+                if let Some(id) = tab.content.as_ref().and_then(|c| c.binding_id()) {
+                    let _ = with_activity(|env, a| {
+                        env.call_method(a, jni_str!("endTestRenderer"), jni_sig!("(I)V"), &[JValue::Int(id as i32)]).map(|_| ())
+                    });
+                }
+            }
+        })));
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Register the natives on the activity's class (the Java class is
 /// `dev.i234.rabbithole.MainActivity`).
 pub fn register_natives(app: &AndroidApp) {
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
@@ -486,6 +527,17 @@ pub fn register_natives(app: &AndroidApp) {
     let r = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
         let class = env.get_object_class(&activity)?;
+        let class = if crate::lab::enabled() {
+            // The test-only subclass owns the controls. The normal callbacks
+            // are private static methods declared by MainActivity itself.
+            let action = unsafe {
+                NativeMethod::from_raw_parts(jni_str!("nativeLabAction"), jni_str!("(I)V"), native_lab_action as *mut c_void)
+            };
+            unsafe { env.register_native_methods(&class, &[action])?; }
+            env.get_superclass(&class)?.unwrap_or(class)
+        } else {
+            class
+        };
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
@@ -551,7 +603,7 @@ pub struct Published {
 }
 
 /// Run `f` with the JNI environment and the activity (None when JNI fails).
-fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> Result<T, jni::errors::Error>) -> Option<T> {
+pub(super) fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> Result<T, jni::errors::Error>) -> Option<T> {
     let app = app()?;
     // SAFETY: as in `register_natives`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
