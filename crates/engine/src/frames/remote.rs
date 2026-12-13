@@ -528,6 +528,13 @@ impl Page {
             let item = hits.scopes.get(index as usize)?;
             match item.scope {
                 HitScope::Clip(bounds) => clip = clip.intersect(&bounds),
+                // Walk from the iframe outwards. Each sticky ancestor
+                // contributes its own translation, in clip order. The
+                // accumulated total would count outer scopes twice.
+                HitScope::Sticky { delta: (x, y), .. } => {
+                    rect = rect.translate(x, y);
+                    clip = clip.translate(x, y);
+                }
                 HitScope::Transform(Some([1.0, 0.0, 0.0, 1.0, x, y])) => {
                     rect = rect.translate(-x, -y);
                     clip = clip.translate(-x, -y);

@@ -214,4 +214,8 @@ to 65,536 Java string units.
     The opaque and attachment slots should stay blank. Only the control
     and restricted script markers and the popup click marker may arrive.
     Expect no popup document, executed attachment or download.
-12. Finish with `adb reverse --remove tcp:8765` and stop the fixture.
+12. On `/embedded/sticky`, tap B, scroll on the outer rows to pin
+    the header and tap B again. The same document should show two taps.
+    A tap just outside the clipped area of B must produce no
+    `sticky-clipped` marker. Return to the top and tap B again.
+13. Finish with `adb reverse --remove tcp:8765` and stop the fixture.

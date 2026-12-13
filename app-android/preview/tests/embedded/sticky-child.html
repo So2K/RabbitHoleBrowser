@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Sticky B</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="peer">
+<button type="button" id="visible">Tap B</button> <b id="count">0 taps</b>
+<button type="button" id="clipped" style="position:absolute;left:198px;top:8px">Clipped</button>
+<script>
+let taps = 0;
+document.getElementById('visible').onclick = () => {
+    document.getElementById('count').textContent = (++taps) + ' taps';
+    recordEmbedded('sticky-visible');
+};
+document.getElementById('clipped').onclick = () => recordEmbedded('sticky-clipped');
+</script>
+</body>
+</html>

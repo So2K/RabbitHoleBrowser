@@ -108,6 +108,39 @@ fn remote_frames_paint_only_the_marker_and_respect_foreground_and_clipping() {
 }
 
 #[test]
+fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          header { position:sticky; top:8px; height:90px }
+          iframe { display:block; width:160px; height:80px }
+        </style>
+        <div style="height:46px"></div>
+        <header><div style="width:120px;height:60px;overflow:hidden">
+          <iframe src="https://child.test/sticky"></iframe>
+        </div></header>
+        <div style="height:1200px"></div>"#, url(OWNER), VIEW);
+    let original = first(&owner, &mut page);
+    let marker = remote_frame_color(original.id);
+    for (scroll, y) in [(0., 46.), (118., 8.), (325., 8.), (12., 34.)] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let frame = page.remote_frames().remove(0);
+        assert_eq!((frame.id, frame.navigation), (original.id, original.navigation));
+        assert_eq!(frame.rect.y - scroll, y);
+        assert_eq!((frame.clip.y - scroll, frame.clip.w, frame.clip.h), (y, 120., 60.));
+        assert!(frame.interactive);
+        let mut canvas = Canvas::new(420, 260);
+        owner.render(&page, &mut canvas, 0., scroll);
+        let at = (y as usize + 20) * 420;
+        assert_eq!(canvas.data[at + 90], marker);
+        assert_ne!(canvas.data[at + 140], marker);
+        assert_ne!(canvas.data[at + 50 * 420 + 90], marker);
+    }
+}
+
+#[test]
 fn remote_frames_keep_srcdoc_and_same_site_local_but_handoff_foreign_redirects() {
     let (mut engine, broker) = isolated(OWNER);
     let mut page = engine.load_html(r#"
