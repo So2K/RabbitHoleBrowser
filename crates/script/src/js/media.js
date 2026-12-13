@@ -274,6 +274,10 @@
   // ------------------------------------------------- load / resource selection
   function abortLoad(el, s) {
     s.gen++;
+    s.selecting = false;
+    s.sources = null;
+    s.fallbackSources = [];
+    s.currentSource = null;
     if (s.id) { N.mediaDestroy(s.id); s.id = 0; }
     if (s.ms) { detachSource(s.ms); s.ms = null; }
     active.delete(el);
@@ -329,10 +333,12 @@
 
   function selectResource(el, s) {
     s.networkState = NETWORK_NO_SOURCE;
+    s.selecting = true;
     const gen = s.gen;
     // Await a stable state.
     queueMicrotask(() => {
       if (s.gen !== gen) return;
+      s.selecting = false;
       let mode = null;
       if (s.srcObject) mode = 'object';
       else if (el.hasAttribute('src')) mode = 'attribute';
@@ -353,11 +359,10 @@
     });
   }
 
-  // The one codec preference in <source> selection: a VP8 / VP9 / AV1 (or
-  // codec-less WebM) candidate is skipped when a later sibling is a typed,
-  // playable H.264 source, so the natively decoded stream is chosen. Never
-  // skips when no such later source exists. Sources without a type keep
-  // document order.
+  // The one codec preference in <source> selection: a VP9 / AV1 (or
+  // codec-less WebM) candidate is deferred for a later natively decoded
+  // H.264 sibling. Keep it available if the preferred source fails to open.
+  // Sources without a type keep document order.
   function preferLaterH264(s, type) {
     if (N.mediaSourceFamily(type) !== 'free') return false;
     for (let i = s.srcIdx; i < s.sources.length; i++) {
@@ -373,15 +378,17 @@
   }
 
   function tryNextSource(el, s) {
-    while (s.sources && s.srcIdx < s.sources.length) {
-      const src = s.sources[s.srcIdx++];
+    while (s.sources && (s.srcIdx < s.sources.length || s.fallbackSources.length)) {
+      const fallback = s.srcIdx >= s.sources.length;
+      const src = fallback ? s.fallbackSources.shift() : s.sources[s.srcIdx++];
+      if (fallback && src.parentNode !== el) continue;
       const raw = src.getAttribute('src');
       const type = src.getAttribute('type');
       const media = src.getAttribute('media');
       if (raw === null || raw === '') { queue(el, () => fire(src, 'error')); continue; }
       if (type && N.mediaCanPlayType(type) === '') { queue(el, () => fire(src, 'error')); continue; }
       if (media && g.matchMedia && !g.matchMedia(media).matches) continue;
-      if (type && preferLaterH264(s, type)) continue;
+      if (!fallback && type && preferLaterH264(s, type)) { s.fallbackSources.push(src); continue; }
       const url = resolveURL(raw);
       if (!url) { queue(el, () => fire(src, 'error')); continue; }
       s.currentSource = src;
@@ -634,8 +641,11 @@
       if (el.hasAttribute('src') || s.networkState !== NETWORK_EMPTY) loadAlgorithm(el);
     } else if (what === 'source') {
       if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
-      else if (s.networkState === NETWORK_NO_SOURCE && !s.id && !s.ms) {
+      // Children inserted before the selection microtask runs are already
+      // in its snapshot. Starting a second fetch here also duplicates errors.
+      else if (s.networkState === NETWORK_NO_SOURCE && !s.selecting && !s.id && !s.ms) {
         s.sources = Array.from(el.children).filter((c) => c.localName === 'source');
+        s.fallbackSources = [];
         s.networkState = NETWORK_LOADING;
         tryNextSource(el, s);
       }

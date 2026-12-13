@@ -4013,13 +4013,16 @@ impl Page {
         self.client_rect_of(node).into_iter().collect()
     }
 
-    /// [`Page::layout_rect_of`] as painted: mapped through the CSS transforms of
-    /// the node and its ancestors (the bounding box of the result).
+    /// The node's layout rectangle with its own and its ancestors' CSS
+    /// transforms and sticky displacements applied, in document coordinates.
     pub fn client_rect_of(&self, node: NodeId) -> Option<Rect> {
         Some(self.client_fragment_rect(node, self.layout_rect_of(node)?))
     }
 
     fn client_fragment_rect(&self, node: NodeId, mut r: Rect) -> Rect {
+        // Only nested sticky boxes allocate this list. Keep translations
+        // separate so each CSS transform still acts at the right level.
+        let mut sticky = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
             let style = self.styles.get(n);
@@ -4036,6 +4039,20 @@ impl Page {
                     let full = rabbithole_style::multiply_matrix(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]);
                     r = rabbithole_gfx::path::transform_rect_bounds(&full, r);
                 }
+            }
+            // The painter wraps each sticky subtree outside its own CSS
+            // transform. Keep the cached layout rectangles in normal flow.
+            if style.is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
+                let (dx, dy) = match sticky.pop() {
+                    Some((id, delta)) if id == n => delta,
+                    _ => {
+                        // The layout and flat trees can differ. Only reuse
+                        // an ancestor's translation if its node matches.
+                        sticky.clear();
+                        self.layout.sticky_offset_with_ancestors(&self.doc, n, self.page_scroll, |id, delta| sticky.push((id, delta)))
+                    }
+                };
+                r = r.translate(dx, dy);
             }
             // Layout stores viewport-fixed boxes in viewport coordinates.
             // Convert back to document space before CSSOM subtracts scroll.

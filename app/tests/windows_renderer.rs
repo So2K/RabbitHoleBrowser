@@ -27,7 +27,58 @@ fn respond(mut stream: TcpStream) {
         request.extend_from_slice(&buf[..n]);
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
-    let (headers, page) = if request.starts_with("get /set ") {
+    if request.starts_with("get /avc-") || request.starts_with("get /vp9-blue ") {
+        let green = include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4");
+        let mut unsupported;
+        let (mime, data): (&str, &[u8]) = if request.starts_with("get /vp9-blue ") {
+            ("video/webm", include_bytes!("../../crates/media/tests/fixtures/blue-vp9.webm"))
+        } else if request.starts_with("get /avc-blue ") {
+            ("video/mp4", include_bytes!("../../crates/media/tests/fixtures/blue-h264-bframes-frag.mp4"))
+        } else if request.starts_with("get /avc-unsupported ") {
+            // Same container, but the configuration claims the unsupported High 10 profile.
+            unsupported = green.to_vec();
+            let start = unsupported.windows(4).position(|v| v == b"avcC").unwrap() + 4;
+            unsupported[start + 1] = 110;
+            ("video/mp4", &unsupported)
+        } else if request.starts_with("get /avc-green ") {
+            ("video/mp4", green)
+        } else {
+            return;
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", data.len());
+        let _ = stream.write_all(data);
+        return;
+    }
+    if request.starts_with("get /entry.js ") || request.starts_with("get /part.js ") {
+        let code = if request.starts_with("get /part.js ") {
+            "export { token } from './entry.js';"
+        } else {
+            r#"export const token = {};
+            window.starts = (window.starts || 0) + 1;
+            if (window.starts === 1) {
+                import('./part.js').then(part => {
+                    window.same = part.token === token;
+                    const script = document.createElement('script');
+                    script.type = 'module';
+                    script.src = './entry.js';
+                    script.onload = () => window.finished = true;
+                    document.head.appendChild(script);
+                });
+            }"#
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{code}", code.len());
+        return;
+    }
+    let (headers, page) = if request.starts_with("get /module-page ") {
+        ("", "<!doctype html><script type=module src='/entry.js'></script><body>module test")
+    } else if request.starts_with("get /scroll ") {
+        ("", "<!doctype html><style>
+          body {margin:0; height:4000px}
+          header {position:sticky; top:clamp(8px,5%,24px); height:50px; background:rgb(0,200,0)}
+          main {margin-top:350px; height:20px; background:rgb(200,0,0)}
+          aside {position:fixed; inset:0; background:rgba(0,0,0,.25); pointer-events:none; z-index:5}
+          </style><header>heading</header><main></main><aside></aside>")
+    } else if request.starts_with("get /set ") {
         ("Set-Cookie: session=broker; Path=/; HttpOnly\r\n", "<title>start</title><body>first")
     } else if request.starts_with("get /read ") && request.lines().any(|l| l.trim() == "cookie: session=broker") {
         ("", "<title>cookie</title><body>second")
@@ -61,6 +112,13 @@ fn with_server(test: impl FnOnce(SocketAddr)) {
 
 struct Scratch(PathBuf);
 
+fn scratch_dir(kind: &str) -> Scratch {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("rh-{kind}-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    Scratch(dir)
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -80,16 +138,21 @@ impl Drop for Browser {
 }
 
 fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) -> String {
+    run_browser_with_avc(args, script, multiprocess, false)
+}
+
+fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool) -> String {
     // Keep the benchmark and UI sessions from competing for resources.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("rh-renderer-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    let scratch = Scratch(dir);
+    let scratch = scratch_dir("renderer");
     let stdout = scratch.0.join("stdout");
     let stderr = scratch.0.join("stderr");
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
+    command.env_remove("RH_H264_LAB");
+    if experiment {
+        command.env("RH_H264_LAB", "1");
+    }
     if let Some(value) = multiprocess {
         command.env("RH_MULTIPROCESS", value);
     } else {
@@ -136,7 +199,10 @@ fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) 
 }
 
 fn session_pids(script: &str) -> Vec<u32> {
-    let report = run_browser(&["ui-session"], Some(script), Some("1"));
+    protected_pids(&run_browser(&["ui-session"], Some(script), Some("1")))
+}
+
+fn protected_pids(report: &str) -> Vec<u32> {
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     let frames = report.lines().find_map(|line| line.strip_prefix("frames received (current epochs): "));
     assert!(frames.and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 0), "{report}");
@@ -177,6 +243,96 @@ tabs"
         ));
         assert_eq!(pids.len(), 2);
         assert_ne!(pids[0], pids[1]);
+    });
+}
+
+#[test]
+fn external_module_runs_once_across_import_and_script_insertion_in_a_renderer() {
+    with_server(|addr| {
+        let url = format!("http://{addr}/module-page");
+        let args = ["ui-bench", &url, "--seconds", "12", "--until", "window.finished===true", "--eval", "[window.starts,window.same].join('|')"];
+        let report = run_browser(&args, None, Some("1"));
+        assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
+        assert!(!report.contains("tab crashed:"), "{report}");
+        assert!(report.contains("until: reached after "), "{report}");
+        assert!(report.contains("eval: '1|true'"), "{report}");
+    });
+}
+
+#[test]
+fn wheel_scroll_reaches_the_renderer_and_preserves_a_sticky_heading() {
+    with_server(|addr| {
+        let shots = scratch_dir("scroll");
+        let script = format!(
+            "open http://{addr}/scroll
+wait-load 20
+tabs
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
+shot start
+wheel 200 300 0 240
+shot down
+wait 0.5
+expect-eval window.scrollY 240
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
+expect-eval document.querySelector('header').offsetTop 264
+shot down-painted
+wheel 200 300 0 -48
+shot up
+wait 0.5
+expect-eval window.scrollY 192
+expect-eval document.querySelector('header').getBoundingClientRect().top 24
+expect-eval document.querySelector('header').offsetTop 216
+shot up-painted
+tabs"
+        );
+        let report = run_browser(&["ui-session", "--shots", shots.0.to_str().unwrap()], Some(&script), Some("1"));
+        let pids = protected_pids(&report);
+        assert_eq!(pids.len(), 2);
+        assert_eq!(pids[0], pids[1]);
+
+        // The viewport is 700 CSS pixels high. Its math inset resolves to
+        // 24px in the renderer and must survive the trip to the browser.
+        // Sample away from text and scrollbars. The fixed overlay darkens
+        // both bands by 25%. Check the immediate scroll and the new frame
+        // without assuming a particular height for the browser chrome.
+        let mut top = None;
+        for (name, scroll) in [("start", 0), ("down", 240), ("down-painted", 240), ("up", 192), ("up-painted", 192)] {
+            let frame = image::open(shots.0.join(format!("{name}.png"))).unwrap().into_rgb8();
+            let band = |color: [u8; 3]| {
+                (0..frame.height())
+                    .filter(|&y| frame.get_pixel(500, y).0.iter().zip(color).all(|(&c, expected)| c.abs_diff(expected) <= 1))
+                    .collect::<Vec<_>>()
+            };
+            let header = band([0, 150, 0]);
+            let marker = band([150, 0, 0]);
+            assert_eq!(header.len(), 50, "{name}");
+            let y = *top.get_or_insert(header[0]);
+            assert_eq!(header, (y..y + 50).collect::<Vec<_>>(), "{name}");
+            // In normal flow the marker starts at 50 + 350. The sticky
+            // translation moves the header alone, leaving the marker there.
+            let content_y = y + (400 - 24) - scroll;
+            assert_eq!(marker, (content_y..content_y + 20).collect::<Vec<_>>(), "{name}");
+        }
+    });
+}
+
+#[test]
+fn session_counts_a_repeated_browser_refusal_once_without_reporting_a_crash() {
+    with_server(|addr| {
+        let script = format!(
+            "open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+eval document.cookie='large='+'x'.repeat(20000);true
+eval document.cookie='large='+'y'.repeat(20000);true
+expect-eval document.cookie.includes('large=') false
+tabs"
+        );
+        let report = run_browser(&["ui-session"], Some(&script), Some("1"));
+        for expected in ["browser refusal log lines: 1", "rejected renderer messages: 0", "crashes: 0"] {
+            assert!(report.lines().any(|line| line == expected), "{report}");
+        }
+        assert!(report.contains(&format!(" sandbox={SANDBOX} ")), "{report}");
     });
 }
 
@@ -416,10 +572,114 @@ expect-eval document.title start
 eval window.video=document.createElement('video')
 expect-eval ['', 'probably'].includes(video.canPlayType('video/mp4; codecs="avc1.42E01E"')) true
 expect-eval video.canPlayType('video/webm; codecs="vp9"') probably
+expect-eval MediaSource.isTypeSupported('video/webm; codecs="vp8"') false
 expect-eval video.canPlayType('video/webm; codecs="av01.0.04M.08"') probably
 expect-eval document.title start
 tabs"#
         ));
         assert_eq!(pids.len(), 1);
+    });
+}
+
+fn check_protected_video(addr: SocketAddr, experiment: bool, setup: &str, condition: &str) {
+    let url = format!("http://{addr}/set");
+    let check = format!(
+        r#"(()=>{{
+            if (document.title !== 'start' || !document.body) return false;
+            if (!window.v) {{
+                window.v = document.createElement('video');
+                v.muted = true;
+                {setup}
+                document.body.appendChild(v);
+                v.play().catch(e => {{ window.rejection = e.name; }});
+                return false;
+            }}
+            let q = v.getVideoPlaybackQuality();
+            return {condition};
+        }})()"#
+    );
+    let probe = "[v.readyState,v.videoWidth,v.videoHeight,v.error&&v.error.code,v.currentTime,v.getVideoPlaybackQuality().totalVideoFrames,v.currentSrc,window.rejection,window.progress].join('|')";
+    let args = ["ui-bench", &url, "--seconds", "12", "--until", &check, "--eval", probe];
+    let mode = if cfg!(all(target_arch = "x86_64", target_env = "msvc")) { None } else { Some("1") };
+    let report = run_browser_with_avc(&args, None, mode, experiment);
+    assert!(report.contains("mode: renderer process, pid "), "{report}");
+    assert!(report.contains(&format!("sandbox: {SANDBOX}")), "{report}");
+    assert!(!report.contains("mode: content thread") && !report.contains("tab crashed:"), "{report}");
+    assert!(report.contains("until: reached after "), "{condition}: {report}");
+}
+
+#[test]
+fn protected_renderer_tries_webm_after_an_unavailable_source() {
+    with_server(|addr| {
+        // Unlabelled first candidate is opened even if the system has no H.264.
+        check_protected_video(addr, false, r#"
+            let first = document.createElement('source');
+            first.src = v.canPlayType('video/mp4; codecs="avc1.42C00A"') ? '/unavailable' : '/avc-green';
+            first.addEventListener('error', () => { window.progress = 'rejected'; });
+            let next = document.createElement('source');
+            next.src = '/vp9-blue';
+            next.type = 'video/webm; codecs="vp9"';
+            v.append(first, next);
+        "#, "window.progress === 'rejected' && !v.error && v.currentSrc.endsWith('/vp9-blue') && v.ended && q.totalVideoFrames > 0");
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_presents_avc_pictures() {
+    with_server(|addr| {
+        for (color, width, height) in [("green", 64, 48), ("blue", 66, 42)] {
+            check_protected_video(addr, true, &format!("v.src = '/avc-{color}';"), &format!(
+                "!v.error && v.videoWidth === {width} && v.videoHeight === {height} && v.ended && v.currentTime > 0.4 && q.totalVideoFrames - q.droppedVideoFrames >= 2"
+            ));
+        }
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_rejects_unsupported_avc_and_selects_the_next_source() {
+    with_server(|addr| {
+        check_protected_video(addr, true, r#"
+            let first = document.createElement('source');
+            first.src = '/avc-unsupported';
+            first.addEventListener('error', () => { window.progress = 'rejected'; });
+            let next = document.createElement('source');
+            next.src = '/avc-green';
+            v.append(first, next);
+        "#, r#"window.progress === 'rejected' && !v.error && v.ended && v.currentSrc.endsWith('/avc-green') && q.totalVideoFrames > 0
+            && v.canPlayType('video/mp4; codecs="avc1.6e001f"') === ''
+            && !MediaSource.isTypeSupported('video/mp4; codecs="avc3.42001e"')
+            && MediaSource.isTypeSupported('video/mp4; codecs="avc1.42C00A"')
+            && MediaSource.isTypeSupported('video/webm; codecs="vp9"')
+            && MediaSource.isTypeSupported('video/webm; codecs="av01.0.04M.08"')"#);
+        check_protected_video(addr, true, "v.src = '/avc-unsupported';",
+            "v.error && v.error.code === 4 && v.readyState === 0 && window.rejection === 'NotSupportedError'");
+    });
+}
+
+#[test]
+#[cfg(feature = "lab-h264")]
+fn protected_renderer_changes_mse_configuration() {
+    with_server(|addr| {
+        check_protected_video(addr, true, r#"
+            let ms = new MediaSource();
+            ms.addEventListener('sourceopen', () => {
+                let b = ms.addSourceBuffer('video/mp4; codecs="avc1.42C00A"');
+                let read = path => fetch(path).then(r => r.arrayBuffer()).then(a => b.appendBuffer(a));
+                b.addEventListener('updateend', () => {
+                    if (!window.progress) {
+                        window.progress = 'green';
+                        b.timestampOffset = b.buffered.end(0);
+                        read('/avc-blue');
+                    } else {
+                        window.progress = 'blue';
+                        ms.endOfStream();
+                    }
+                });
+                read('/avc-green');
+            });
+            v.src = URL.createObjectURL(ms);
+        "#, "window.progress === 'blue' && !v.error && v.ended && v.videoWidth === 66 && v.videoHeight === 42 && q.totalVideoFrames >= 6");
     });
 }

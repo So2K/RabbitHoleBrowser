@@ -247,8 +247,8 @@ pub enum ToBrowser {
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
     /// The sandbox the renderer entered, sent once before it starts any tab:
-    /// the names of the layers that took effect (empty: none, `RH_SANDBOX=0`
-    /// or an unsupported platform).
+    /// the names of the layers that took effect. An empty list means the
+    /// platform is unsupported or `RH_SANDBOX=0` was set on Linux or macOS.
     Sandbox { layers: Vec<String> },
     /// Lines of a test build's self-check, which the browser keeps only in
     /// tests (see `renderer::self_check`).
@@ -447,17 +447,31 @@ impl Decode for ToRenderer {
     }
 }
 
+/// Write a shared frame in one pass. Its metadata includes the rasterized
+/// layer bands, so reserve the length field and fill it in after encoding.
+pub(super) fn write_frame_message(
+    w: &mut Writer, tab: u64, epoch: u64, buffer: u32, buffer_len: u64,
+    write_meta: impl FnOnce(&mut Writer),
+) {
+    w.tag(1);
+    tab.encode(w);
+    epoch.encode(w);
+    buffer.encode(w);
+    buffer_len.encode(w);
+    let offset = w.buf.len();
+    w.len(0);
+    let start = w.buf.len();
+    write_meta(w);
+    let len = (w.buf.len() - start) as u64;
+    w.buf[offset..start].copy_from_slice(&len.to_le_bytes());
+}
+
 impl Encode for ToBrowser {
     fn encode(&self, w: &mut Writer) {
         match self {
             ToBrowser::FromTab { tab, epoch, msg } => { w.tag(0); tab.encode(w); epoch.encode(w); msg.encode(w); }
             ToBrowser::Frame { tab, epoch, buffer, buffer_len, meta } => {
-                w.tag(1);
-                tab.encode(w);
-                epoch.encode(w);
-                buffer.encode(w);
-                buffer_len.encode(w);
-                w.byte_vec(meta);
+                write_frame_message(w, *tab, *epoch, *buffer, *buffer_len, |w| w.bytes(meta));
             }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }

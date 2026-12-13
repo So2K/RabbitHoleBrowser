@@ -680,6 +680,33 @@ fn word_break_and_overflow_wrap() {
 }
 
 #[test]
+fn nested_sticky_scroll_updates_match_a_fresh_display_list_and_hits() {
+    let mut fx = Fixture::new(
+        "<div id=before></div><div id=group><div id=outer><div id=middle><div id=inner></div></div></div></div>",
+        "*{margin:0;padding:0}body{height:2000px}#before,#group{height:200px}
+         #outer,#middle,#inner{position:sticky}#outer{top:50px;height:100px}
+         #middle{top:60px;height:50px}#inner{top:65px;height:20px}",
+    );
+    let mut list = fx.display_list();
+    let inner = fx.doc.element_by_id("inner").unwrap();
+    let shifts = |list: &crate::DisplayList| list.sticky.iter().map(|p| match &list.items[p.item] {
+        DisplayItem::PushTransform(m) => m[5],
+        _ => panic!("missing sticky translation"),
+    }).collect::<Vec<_>>();
+    for (y, expected) in [(145., [0., 5., 5.]), (200., [50., 10., 5.]), (300., [100., 50., 15.]), (0., [0., 0., 0.])] {
+        fx.page_scroll = (0., y);
+        list.update_page_scroll(fx.page_scroll, (800., 600.));
+        let rebuilt = fx.display_list();
+        for candidate in [&list, &rebuilt] {
+            assert_eq!(shifts(candidate), expected, "scroll {y}");
+            let top = 200. - y + expected.iter().sum::<f32>();
+            assert_eq!(candidate.hits.hit_test(20., top + 1., fx.page_scroll), Some(inner));
+            assert_ne!(candidate.hits.hit_test(20., top + 21., fx.page_scroll), Some(inner));
+        }
+    }
+}
+
+#[test]
 fn sticky_box_follows_scroll() {
     let html = "<div style='height:3000px'><div id=s style='position:sticky;top:10px;height:20px'>sticky</div><p>after</p></div>";
     let mut fx = Fixture::new(html, "");
@@ -698,6 +725,80 @@ fn sticky_box_follows_scroll() {
     });
     let expected = 500.0 + 10.0 - s.margin_rect().y;
     assert!(shift.map(|v| (v - expected).abs() < 0.5).unwrap_or(false), "shift {shift:?} expected {expected}");
+}
+
+#[test]
+fn sticky_horizontal_movement_uses_css_margins_in_paint_and_scroll_updates() {
+    let mut fx = Fixture::new(
+        "<section><div></div></section><aside></aside>",
+        "body{margin:0} section{width:900px} aside{width:1800px;height:1px}
+         div{position:sticky;left:8px;width:80px;height:20px;margin-right:10%;background:red}",
+    );
+    fx.page_scroll = (80.0, 0.0);
+    let mut list = fx.display_list();
+    let patch = list.sticky[0];
+    assert_eq!(patch.inset.left, rabbithole_style::Length::Px(8.0));
+    // The width solver has 820px to distribute, but only 90px of it is
+    // a CSS margin. The box can therefore travel 730px before it stops.
+    assert_eq!(patch.margin_rect.w, 170.0);
+    let translation = |list: &crate::DisplayList| match &list.items[patch.item] {
+        DisplayItem::PushTransform(m) => m[4],
+        _ => panic!("missing sticky transform"),
+    };
+    assert_eq!(translation(&list), 88.0);
+    list.update_page_scroll((900.0, 0.0), (800.0, 600.0));
+    assert_eq!(translation(&list), 730.0);
+    list.update_page_scroll((20.0, 0.0), (800.0, 600.0));
+    assert_eq!(translation(&list), 28.0);
+}
+
+#[test]
+fn sticky_horizontal_movement_ignores_free_space_on_the_left_in_rtl() {
+    let fx = Fixture::new(
+        "<section><div></div></section>",
+        "body{margin:0} section{direction:rtl;width:900px}
+         div{position:sticky;right:8px;width:80px;height:20px;margin-left:12px;background:red}",
+    );
+    let patch = fx.display_list().sticky[0];
+    assert_eq!(patch.margin_rect.w, 92.0);
+    let (dx, _) = patch.offset(Rect::new(0.0, 0.0, 800.0, 600.0));
+    assert_eq!(patch.border_rect.right() + dx, 792.0);
+}
+
+#[test]
+fn sticky_scrollport_respects_padding_through_a_clipped_ancestor() {
+    let mut fx = Fixture::new(
+        "<section><article><header></header></article></section>",
+        "body{margin:0} section{overflow:hidden;padding:7px;border:4px solid;width:200px;height:200px}
+         article{overflow:clip;position:relative;width:900px;height:900px}
+         header{position:sticky;z-index:2;left:20px;top:50px;width:60px;height:20px;background:red}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "section")[0].node.unwrap();
+    let header = fx.find(&tree, "header")[0].node.unwrap();
+    fx.scrolls.insert(scroller, (75.0, 100.0));
+    let list = fx.display_list();
+    let patch = list.sticky[0];
+    assert_eq!(patch.port, Some(Rect::new(11.0, 11.0, 200.0, 200.0)));
+    // The box is at (31, 61), beyond the border and padding. Moving the
+    // scroll origin to the article or the clip edge would miss this hit.
+    assert_eq!(list.hits.hit_test(89.0, 79.0, (0.0, 0.0)), Some(header));
+    assert_ne!(list.hits.hit_test(29.0, 59.0, (0.0, 0.0)), Some(header));
+}
+
+#[test]
+fn sticky_inside_a_clip_without_a_scroller_keeps_following_the_page() {
+    let fx = Fixture::new(
+        "<article><header></header></article>",
+        "body{margin:0} article{overflow:clip;height:1100px}
+         header{position:sticky;top:12px;height:20px;background:red}",
+    );
+    let mut list = fx.display_list();
+    assert!(list.sticky[0].port.is_none());
+    let scroll = (0.0, 240.0);
+    list.update_page_scroll(scroll, (800.0, 600.0));
+    let hit = list.hits.hit_test(10.0, 15.0, scroll).unwrap();
+    assert_eq!(fx.doc.tag(hit), Some("header"));
 }
 
 #[test]

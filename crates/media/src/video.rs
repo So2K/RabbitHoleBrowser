@@ -32,6 +32,63 @@ impl std::fmt::Debug for VideoFrame {
     }
 }
 
+#[cfg(all(windows, feature = "lab-h264"))]
+mod avc_lab;
+
+#[cfg(all(windows, feature = "lab-h264"))]
+static RENDERER_LAB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Internal to the Windows renderer startup, after sandbox verification.
+#[cfg(all(windows, feature = "lab-h264"))]
+pub fn enable_renderer_lab() {
+    RENDERER_LAB.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(all(windows, feature = "lab-h264"))]
+fn use_lab() -> bool {
+    RENDERER_LAB.load(std::sync::atomic::Ordering::Acquire) && !crate::mf::h264_available()
+}
+
+/// Keep the full RFC 6381 identifier until the decoder has checked it.
+/// The experimental path only handles avc1 with a subset of AVC profiles.
+pub fn accepts_codec_string(codec: &str, identifier: &str) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return avc_lab::accepts_codec_string(identifier);
+    }
+    let _ = (codec, identifier);
+    true
+}
+
+/// A software-only AVC path must not reorder a page's WebM sources.
+pub fn using_software_avc() -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    { use_lab() }
+    #[cfg(not(all(windows, feature = "lab-h264")))]
+    { false }
+}
+
+/// Check the init segment before recording an unsupported MSE generation.
+pub(crate) fn accepts_init(codec: &str, config: &[u8]) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return avc_lab::supports_config(config);
+    }
+    let _ = (codec, config);
+    true
+}
+
+/// Apply the software decoder limit before copying a demuxed sample into
+/// the queue. Other decoders retain their existing buffering policies.
+pub(crate) fn packet_fits(codec: &str, len: usize) -> bool {
+    #[cfg(all(windows, feature = "lab-h264"))]
+    if codec == "h264" && use_lab() {
+        return len <= avc_lab::PACKET_LIMIT;
+    }
+    let _ = (codec, len);
+    true
+}
+
 /// Can this build decode the picture of `codec` ("av1", "vp9", "h264")?
 /// AV1 (rav1d) and VP9 (rusty_vp9) everywhere; H.264 through the
 /// operating system's decoder (Media Foundation on Windows, VideoToolbox
@@ -47,6 +104,10 @@ pub fn can_decode_video(codec: &str) -> bool {
 /// Is a platform H.264 decoder usable? (Probed once per process.)
 #[cfg(windows)]
 fn h264_available() -> bool {
+    #[cfg(feature = "lab-h264")]
+    if use_lab() {
+        return true;
+    }
     crate::mf::h264_available()
 }
 
@@ -65,16 +126,19 @@ fn h264_available() -> bool {
     false
 }
 
-/// `MediaSource.isTypeSupported` only: hides VP8 / VP9 / AV1 where H.264
+/// `MediaSource.isTypeSupported` only: hides VP9 / AV1 where H.264
 /// decodes natively, so adaptive players pick the hardware stream.
 /// `canPlayType` and `<source>` selection do not use this; they answer by
 /// real decodability (`can_decode_video`). A track already selected keeps
-/// its decoder. `RH_VIDEO_CODECS=all` keeps VP8 / VP9 / AV1 advertised.
+/// its decoder. `RH_VIDEO_CODECS=all` keeps VP9 / AV1 advertised.
 pub fn mse_advertises_codec(codec: &str) -> bool {
     if matches!(codec, "h264" | "vp8" | "vp9" | "av1") {
         use std::sync::OnceLock;
         static ALL: OnceLock<bool> = OnceLock::new();
         let all = *ALL.get_or_init(|| std::env::var("RH_VIDEO_CODECS").as_deref() == Ok("all"));
+        // Software AVC is experimental and must never suppress native WebM choices.
+        #[cfg(all(windows, feature = "lab-h264"))]
+        let all = all || use_lab();
         return advertises(codec, h264_available(), all);
     }
     true
@@ -86,7 +150,8 @@ pub fn mse_advertises_codec(codec: &str) -> bool {
 fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
     match codec {
         "h264" => h264_available,
-        "vp8" | "vp9" | "av1" => allow_all || !h264_available,
+        "vp8" => false,
+        "vp9" | "av1" => allow_all || !h264_available,
         _ => true,
     }
 }
@@ -94,7 +159,7 @@ fn advertises(codec: &str, h264_available: bool, allow_all: bool) -> bool {
 #[cfg(test)]
 #[test]
 fn codec_advertisements_follow_decoder_availability() {
-    for codec in ["vp8", "vp9", "av1"] {
+    for codec in ["vp9", "av1"] {
         assert!(!advertises(codec, true, false));
         assert!(advertises(codec, false, false));
         assert!(advertises(codec, true, true));
@@ -102,6 +167,8 @@ fn codec_advertisements_follow_decoder_availability() {
     assert!(advertises("h264", true, false));
     assert!(!advertises("h264", false, false));
     assert!(!advertises("h264", false, true));
+    assert!(!advertises("vp8", false, false));
+    assert!(!advertises("vp8", true, true));
     assert!(advertises("opus", true, false));
 }
 
@@ -109,6 +176,8 @@ fn codec_advertisements_follow_decoder_availability() {
 /// pictures that came out of it (display order) back.
 pub trait VideoDecoder: Send {
     fn decode(&mut self, data: &[u8], pts: f64) -> Vec<VideoFrame>;
+    /// Distinguish a fatal decode failure from normal frame reordering.
+    fn failed(&self) -> bool { false }
     /// Emit pictures held for reordering at the end of the coded stream.
     fn end_of_stream(&mut self) -> Vec<VideoFrame> { Vec::new() }
     /// Drop decoder state (seek).
@@ -130,6 +199,8 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
     match codec {
         "av1" => Av1Decoder::new().map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         "vp9" => Some(Box::new(Vp9Decoder { dec: rusty_vp9::Vp9Decoder::new() })),
+        #[cfg(all(windows, feature = "lab-h264"))]
+        "h264" if use_lab() => avc_lab::Avc::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(windows)]
         "h264" => crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(target_os = "macos")]
@@ -825,8 +896,6 @@ impl Av1Decoder {
         out
     }
 
-    /// Emit pictures held for reordering at the end of the coded stream.
-    fn end_of_stream(&mut self) -> Vec<VideoFrame> { Vec::new() }
     /// Drop decoder state (seek).
     pub fn flush(&mut self) {
         if let Some(c) = self.ctx {

@@ -222,6 +222,12 @@ impl Shared {
         if st.error.is_none() {
             st.error = Some((code, msg));
         }
+        drop(st);
+        // A terminal decoder error must also stop the demuxer and any
+        // queued audio. Wake a blocked read without holding the status lock.
+        self.stop.store(true, Ordering::SeqCst);
+        self.sink.set_playing(false);
+        self.wake();
     }
 
     /// The media clock.
@@ -244,6 +250,12 @@ pub struct Player {
 
 impl Player {
     pub fn new(source: PlayerSource) -> Player {
+        Self::for_element(source, false)
+    }
+
+    /// An audio element can play just the soundtrack. A video element
+    /// with an unsupported picture track should try its next source.
+    pub fn for_element(source: PlayerSource, video_element: bool) -> Player {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status::default()),
             ctl: Mutex::new(Control { playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
@@ -258,10 +270,10 @@ impl Player {
         let spawned = std::thread::Builder::new().name("rh-media".into()).spawn(move || {
             match source {
                 PlayerSource::Url { url, fetcher } => match RangedSource::open(fetcher, &url) {
-                    Ok(src) => run_file(&s2, src, &url),
+                    Ok(src) => run_file(&s2, src, &url, video_element),
                     Err(e) => s2.fail(ERR_NETWORK, e),
                 },
-                PlayerSource::Bytes { data, mime } => run_file(&s2, RangedSource::from_bytes(data, &mime), ""),
+                PlayerSource::Bytes { data, mime } => run_file(&s2, RangedSource::from_bytes(data, &mime), "", video_element),
                 PlayerSource::Mse(h) => run_mse(&s2, h),
             }
             if let Some(src) = s2.source.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -291,7 +303,10 @@ impl Player {
             let st = self.shared.status();
             (st.seeking, st.duration)
         };
-        let t = if seeking { self.shared.ctl().seek.unwrap_or_else(|| self.shared.time()) } else { self.shared.time() };
+        // The worker may have consumed the target without finishing the seek.
+        // Release the control lock before reading the clock, which takes it too.
+        let target = if seeking { self.shared.ctl().seek } else { None };
+        let t = target.unwrap_or_else(|| self.shared.time());
         let t = t.max(0.0);
         if d.is_finite() {
             t.min(d)
@@ -454,7 +469,7 @@ fn push_pcm(shared: &Shared, pts: f64, mut pcm: Pcm, from: f64) -> bool {
 
 // ------------------------------------------------------------ direct files
 
-fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
+fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: bool) {
     *shared.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(src.clone());
     let mut hint = Hint::new();
     let ct = src.content_type();
@@ -479,10 +494,22 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
     let video_id = video.map(|t| t.id);
     let video_tb = video.and_then(|t| t.time_base);
     let (vcodec, vconfig) = match video.and_then(|t| t.codec_params.as_ref()) {
-        Some(CodecParameters::Video(v)) => (video_codec_name(v.codec), v.extra_data.first().map(|e| e.data.to_vec()).unwrap_or_default()),
+        Some(CodecParameters::Video(v)) => {
+            let codec = video_codec_name(v.codec);
+            let config = v.extra_data.first().map(|e| &e.data[..]).unwrap_or_default();
+            if video_element && !crate::video::accepts_init(&codec, config) {
+                shared.fail(ERR_SRC_NOT_SUPPORTED, "unsupported video configuration".into());
+                return;
+            }
+            (codec, config.to_vec())
+        }
         _ => (String::new(), Vec::new()),
     };
     let vtx = if crate::video::can_decode_video(&vcodec) { spawn_video(shared, None, vcodec.clone(), vconfig) } else { None };
+    if video_element && video.is_some() && vtx.is_none() {
+        shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported video track ({vcodec})"));
+        return;
+    }
     let mut decoder = audio.and_then(|t| t.codec_params.as_ref()?.audio()).and_then(|a| Decoder::new(a).ok());
     let audio_id = audio.map(|t| t.id);
     let time_base = audio.and_then(|t| t.time_base);
@@ -509,6 +536,13 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
             }
         }
     }
+    // A fragmented MP4 can declare a zero duration in its empty init
+    // segment. Measure the end at EOF, using audio when it owns the clock.
+    if duration == 0.0 {
+        duration = f64::NAN;
+    }
+    let infer_video_duration = decoder.is_none() && vtx.is_some() && duration.is_nan();
+    let mut video_end = 0.0f64;
     // Like browsers without a codec: a resource whose tracks cannot be
     // decoded at all (e.g. an H.264-only MP4 where H.264 is unavailable)
     // fails with MEDIA_ERR_SRC_NOT_SUPPORTED, so the element tries its
@@ -584,6 +618,14 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
             }
         }
         if eof && !video_end_sent {
+            if duration.is_nan() {
+                duration = if decoder.is_some() { shared.sink.queued_end().max(last_pos) } else { video_end };
+                let mut st = shared.status();
+                st.duration = duration;
+                if duration > 0.0 {
+                    st.seekable = vec![(0.0, duration)];
+                }
+            }
             if let Some(tx) = &vtx {
                 send_video(shared, tx, VideoInput::End(shared.seek_gen.load(Ordering::SeqCst)));
             }
@@ -614,7 +656,16 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                 failures = 0;
                 if Some(p.track_id) == video_id {
                     if let Some(tx) = &vtx {
+                        if !crate::video::packet_fits(&vcodec, p.data.len()) {
+                            shared.fail(ERR_DECODE, "video sample exceeds the decoder limit".into());
+                            return;
+                        }
                         let pts = video_tb.and_then(|tb| tb.calc_time(p.pts)).map(secs).unwrap_or(0.0);
+                        if infer_video_duration {
+                            let span = video_tb.and_then(|tb| tb.calc_duration(p.dur)).map(secs).unwrap_or(0.0);
+                            // B pictures can be read after a later presentation time.
+                            video_end = video_end.max(pts + span);
+                        }
                         let key = crate::video::is_key(&vcodec, &p.data);
                         send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts: pts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
                     }
@@ -652,11 +703,6 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str) {
                 eof = true;
                 dirty = true;
                 shared.sink.set_eos(true);
-                if duration.is_nan() && decoder.is_some() {
-                    // Learnt at the end of the stream.
-                    duration = shared.sink.queued_end();
-                    shared.status().duration = duration;
-                }
                 if shared.status().seeking {
                     finish_seek(shared);
                 }
@@ -866,11 +912,14 @@ fn run_mse(shared: &Arc<Shared>, mse: MseHandle) {
         if !video_started {
             let decodable = {
                 let m = mse.lock();
-                m.video_track().map(|(i, j)| &m.buffers[i].tracks[j].info).filter(|t| crate::video::can_decode_video(&t.codec)).map(|t| (t.codec.clone(), t.codec_private.clone()))
+                m.video_track().map(|(i, j)| &m.buffers[i].tracks[j].info).map(|t| (t.codec.clone(), t.codec_private.clone()))
             };
             if let Some((codec, config)) = decodable {
+                if !crate::video::can_decode_video(&codec) || spawn_video(shared, Some(mse.clone()), codec, config).is_none() {
+                    shared.fail(ERR_SRC_NOT_SUPPORTED, "unsupported video configuration".into());
+                    return;
+                }
                 video_started = true;
-                spawn_video(shared, Some(mse.clone()), codec, config);
             }
         }
         if !has_audio {
@@ -971,8 +1020,6 @@ fn send_video(shared: &Shared, tx: &std::sync::mpsc::SyncSender<VideoInput>, mut
     }
 }
 
-/// Start the video decoder / renderer thread: fed by the demuxer through
-/// the returned channel (direct files), or reading the MediaSource.
 /// Short codec name of a Symphonia video codec id.
 fn video_codec_name(c: symphonia::core::codecs::video::VideoCodecId) -> String {
     use symphonia::core::codecs::video::well_known::*;
@@ -986,21 +1033,30 @@ fn video_codec_name(c: symphonia::core::codecs::video::VideoCodecId) -> String {
     }
 }
 
+/// Build on the decoder's own thread (COM and other platform decoders).
+/// Wait for a positive reply before publishing metadata for a direct file.
+/// Otherwise the element can commit to an unusable source and stall.
 fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, config: Vec<u8>) -> Option<std::sync::mpsc::SyncSender<VideoInput>> {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<VideoInput>(120);
+    let capacity = if codec == "h264" && crate::video::using_software_avc() { 8 } else { 120 };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<VideoInput>(capacity);
+    let (ready, started) = std::sync::mpsc::sync_channel(0);
     let s2 = shared.clone();
-    let spawned = std::thread::Builder::new().name("rh-video".into()).spawn(move || run_video(&s2, rx, mse, &codec, &config));
-    spawned.ok().map(|_| tx)
+    std::thread::Builder::new().name("rh-video".into()).spawn(move || {
+        let Some(dec) = crate::video::new_decoder(&codec, &config) else { return };
+        if ready.send(()).is_ok() {
+            run_video(&s2, rx, mse, dec, (codec, config));
+        }
+    }).ok()?;
+    started.recv_timeout(Duration::from_secs(10)).ok()?;
+    Some(tx)
 }
 
-fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Option<MseHandle>, codec: &str, config: &[u8]) {
-    let Some(mut dec) = crate::video::new_decoder(codec, config) else { return };
+fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Option<MseHandle>, mut dec: Box<dyn crate::video::VideoDecoder>, mut built: (String, Vec<u8>)) {
     let mut decode_work = Duration::ZERO;
     let mut queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut gen = u64::MAX;
     let mut need_key = true;
     // The decoder's configuration, and the MSE generation it is known to match.
-    let mut built = (codec.to_string(), config.to_vec());
     let mut cur_config = u32::MAX;
     let mut skip_before = 0.0f64;
     // MSE: decode-order position in the track buffer.
@@ -1112,7 +1168,14 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                                 queue.insert(at, f);
                             }
                         }
-                        let Some(d) = crate::video::new_decoder(&cfg.0, &cfg.1) else { return };
+                        if dec.failed() {
+                            shared.fail(ERR_DECODE, "failed to drain the previous video configuration".into());
+                            return;
+                        }
+                        let Some(d) = crate::video::new_decoder(&cfg.0, &cfg.1) else {
+                            shared.fail(ERR_DECODE, "unsupported video configuration change".into());
+                            return;
+                        };
                         dec = d;
                         built = cfg;
                         need_key = true;
@@ -1129,6 +1192,10 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 dec.end_of_stream()
             }
         };
+        if dec.failed() {
+            shared.fail(ERR_DECODE, "video decoder rejected the stream".into());
+            return;
+        }
         if let Some(start) = start {
             decode_work += start.elapsed();
             // Charge buffered packets to the next output batch. Share decoder
@@ -1142,7 +1209,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 let cost = decode_work / frames.len() as u32;
                 for f in &mut frames {
                     if let Some(timing) = &mut f.timing {
-                        timing.decoded(start, codec, f.pts, cost);
+                        timing.decoded(start, &built.0, f.pts, cost);
                     }
                 }
                 decode_work = Duration::ZERO;

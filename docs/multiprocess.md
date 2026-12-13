@@ -1,6 +1,6 @@
 # Multiprocess architecture and sandboxing
 
-The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in this tree. Set `RH_MULTIPROCESS=0`
+The GUI on Linux, macOS and Windows x64 MSVC uses renderer processes by default in 0.2.68. Set `RH_MULTIPROCESS=0`
 for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Other Windows
 targets default to threads. Windows and Android 0.2.67 used threads.
@@ -286,6 +286,10 @@ Not implemented yet:
   limit's worth of sites are open.
 - `ui-session` drives the real `App` headlessly, including cross-site swaps
   and popups. Its session checks do not exercise a native window and compositor.
+  Use `wheel X Y DX DY` for a pixel wheel event at viewport coordinates X and
+  Y. All four values are in CSS pixels. Positive deltas scroll right and down.
+  An immediate `shot NAME` captures the browser before processing more renderer
+  messages. Use `wait` and another `shot` to compare with the next painted frame.
 
 ### Utility processes (later)
 
@@ -353,6 +357,11 @@ three frame buffers per tab. The browser caps a single frame buffer at
   the renderer its descriptor. The browser keeps a read-only mapping and
   presents directly from it. The renderer can send a frame inline when no
   shared buffer is available.
+- On Windows, the browser creates a section, maps it read-only and grants
+  the renderer a handle for writing pixels. The browser copies each
+  shared frame into private storage before presenting it. The renderer
+  can also send a frame inline when no shared buffer is available. See the
+  [Windows process model](#windows-experimental) for the copy budget.
 - On macOS, the browser reserves its own storage before granting a buffer ID.
   The content worker queues its immutable canvas with the credit and frame
   metadata. When all three slots are busy, a canvas of up to 16 MiB can
@@ -371,6 +380,13 @@ buffer can serve another frame of a fitting size. Closing a tab discards its
 incomplete transfers. Layer bands and other bounded frame metadata travel
 with the frame. Video uses the same platform-specific storage transport with
 its own allocation budget.
+
+On Linux and Windows the renderer encodes the shared frame header and
+metadata into one message. If the entire message exceeds the 64 MiB limit
+or the outgoing queue is closed, the renderer returns its slot locally.
+There is no compositor acknowledgement for a discarded message. Sticky
+layers resolve CSS math insets against their viewport before transmission
+because expression indices are local to the renderer.
 
 ### Video and audio across processes
 
@@ -761,8 +777,8 @@ silicon it uses `MAP_JIT` with per-thread `pthread_jit_write_protect_np`.
 
 ## Sandbox per platform
 
-**State (milestone 2, desktop).** On supported targets each renderer process
-enters the OS sandbox in `renderer::run`, on the main thread, right after
+**Linux and macOS.** Each renderer process enters the OS sandbox in
+`renderer::run`, on the main thread, right after
 `Hello` and before any other thread of the process exists and before any tab
 starts: first the warm-up below, then `forbid_direct_network()`, then
 `rabbithole_sandbox::enter_renderer_sandbox()`. The writer and busy threads
@@ -778,10 +794,15 @@ is entered and reports each result; the real-process tests assert that every
 one fails and that a page still loads, runs a JIT-hot loop, stores
 `localStorage` and a cookie and gets a frame, all through the brokers.
 
-Environment: `RH_SANDBOX=0` runs the renderer unsandboxed (logged once by the
-renderer, empty layer list); `RH_SANDBOX_STRICT=1` makes the Linux filter kill
-the process on a syscall outside the allowlist instead of returning `EPERM`.
-Thread mode has no renderer sandbox.
+On Linux and macOS, `RH_SANDBOX=0` disables the renderer sandbox. The renderer
+logs this once and reports an empty layer list. On Linux, `RH_SANDBOX_STRICT=1`
+makes the filter kill the process on a syscall outside the allowlist instead
+of returning `EPERM`.
+
+**Windows.** The browser applies restrictions at process creation and verifies
+them before resuming the renderer. The renderer verifies them again at startup.
+`RH_SANDBOX=0` has no effect on this path. See [Windows](#windows-experimental)
+for the launch checks. Thread mode has no renderer sandbox on any platform.
 
 **Warm-up** (everything that later needs the file system, done before entering):
 
@@ -956,6 +977,9 @@ waits up to 30 seconds for the sandbox report. During normal shutdown it
 waits up to five seconds for renderer exit and AppContainer cleanup.
 `ui-session` samples the working set when printing tabs.
 `ui-bench` reports a final sample. Both include shared pages.
+On Windows, `ui-session` counts browser refusal log lines directly. Each
+renderer contributes at most one line per refusal category. The report
+counts rejected renderer messages and crashes separately.
 
 <a id="android-later-milestone"></a>
 ### Android
@@ -995,8 +1019,11 @@ another navigation. A lost embedded service clears the affected frames.
    WSL2 and macOS on an Apple M5.
 3. **Android** uses isolated services by default in this tree, with a
    separate embedded process pool and memory pressure handling.
-4. **Windows**: experimental named pipes, restricted token, job object and
-   AppContainer. Native tests run on Windows. The performance gate is pending.
+4. **Windows** uses named pipes, a restricted token, a single-process job,
+   LPAC and Win32k lockdown. Enabled by default on x64 MSVC. Native tests
+   cover the security restrictions, navigation and renderer recovery.
+   [Single-machine measurements on 13 December 2026](benchmarks/windows-2026-12-13.md)
+   cover the earlier validation candidate. See the [media limitations](media.md#video).
 5. **Out-of-process iframes** are implemented for cross-site HTTP(S)
    frames on Android. Desktop support is pending.
 6. **Default on for Linux and macOS**, with an opt-out for thread mode.

@@ -43,6 +43,11 @@ matching artifacts. Preparation continues to use the previous published
 unpublished integration snapshots. Passing a validation branch does not publish
 a version or advance `main`. CI retains test logs, the home-page capture and the
 release executable under artifact names containing the exact source revision.
+After the final build step, CI runs `python scripts/check-built-browser.py`
+on each desktop platform. The check compares `--version` and the rendered
+`about:home` version token with Cargo metadata. The validation artifact
+contains `browser.json` with the revision, version, executable name and
+SHA-256 digest. Verify the downloaded executable against this record.
 
 Run relevant regression and integration checks, then check the final version:
 
@@ -105,6 +110,15 @@ Win32k disabled and the browser resolves GUI imports on demand. Check both
 paths. On an interactive desktop, launch the release executable in a clean
 profile without `RH_MULTIPROCESS`, verify the home window and renderer, and
 close the window. A headless invocation misses failures in GUI DLL loading.
+Run `./scripts/check-windows-window.ps1` from PowerShell to check the native
+window, the default renderer and normal shutdown. Use `-Browser` to select
+a downloaded executable. The script runs a byte-verified temporary copy
+in a path with spaces. Check the actual installation directory separately
+if it has custom permissions. Windows x64 CI checks the loaded page title,
+responsiveness and both exit codes with PowerShell and Windows PowerShell.
+An interactive worker also checks visibility.
+On a noninteractive desktop the script locates the window on the browser's
+own threads and reports that visibility remains unverified.
 
 Windows CI selects the static C runtime with
 `RUSTFLAGS=-C target-feature=+crt-static` before restoring the build cache.

@@ -135,7 +135,7 @@ const PROBE_PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
 
 static AVC_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Called once at startup in the isolated Android preview renderer, before
+/// Called once at startup in the isolated Android browser renderer, before
 /// any media user. Never wait for platform AVC services there, including on
 /// the first synchronous capability query. This process cannot opt back in.
 pub fn disable_avc_in_isolated_renderer() {

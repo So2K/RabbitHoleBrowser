@@ -14,6 +14,8 @@ pub(crate) struct MockEnv {
     pub(crate) dirty: u32,
     pub(crate) logs: Vec<(String, String)>,
     pub(crate) fetches: HashMap<String, (u16, String, String)>,
+    /// Opt in to manual completion of background requests in module tests.
+    pub(crate) background_requests: Option<Vec<(Request, std::sync::mpsc::Sender<Result<Response, String>>)>>,
     pub(crate) navigations: Vec<(String, bool)>,
     pub(crate) storage: HashMap<(bool, String), String>,
     pub(crate) rects: HashMap<NodeId, Rect>,
@@ -37,6 +39,7 @@ impl MockEnv {
             dirty: 0,
             logs: Vec::new(),
             fetches: HashMap::new(),
+            background_requests: None,
             navigations: Vec::new(),
             storage: HashMap::new(),
             rects: HashMap::new(),
@@ -122,6 +125,12 @@ impl HostEnv for MockEnv {
             }),
             None => Err(format!("no mock for {key}")),
         }
+    }
+    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        let pending = self.background_requests.as_mut()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        pending.push((req, tx));
+        Some(rx)
     }
     fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
         Some(self.net.as_ref()?.fetch_api_stream_async(req))
@@ -1151,6 +1160,122 @@ fn run_module(env: &mut MockEnv, host: &mut ScriptHost, src: &str) -> (Vec<Strin
     host.run_jobs(env);
     let logs = env.logs[before..].iter().filter(|(l, _)| l == "log").map(|(_, m)| m.clone()).collect();
     (logs, r)
+}
+
+#[test]
+fn external_module_entry_is_shared_by_cycles_dynamic_imports_and_repeated_tags() {
+    let (mut env, mut host) = setup("<body></body>");
+    let entry = "https://example.test/dir/entry.js";
+    // Only the dependencies have responses. Fetching the entry again would fail.
+    for (name, body) in [
+        ("cycle", "import { key } from './entry.js'; export const check = value => value === key;"),
+        ("part", "export { key } from './entry.js';"),
+    ] {
+        env.fetches.insert(format!("https://example.test/dir/{name}.js"), (200, "text/javascript".into(), body.into()));
+    }
+    let source = r#"
+        import { check } from './cycle.js';
+        export const key = {};
+        globalThis.loads = (globalThis.loads || 0) + 1;
+        globalThis.staticMatch = check(key);
+        import('./part.js').then(m => globalThis.dynamicMatch = m.key === key);
+    "#;
+    for _ in 0..2 {
+        host.run_external_module(&mut env, source, entry).unwrap();
+    }
+    let out = run(&mut env, &mut host, "console.log(loads, staticMatch, dynamicMatch)");
+    assert_eq!(out, ["1 true true"]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn module_entry_keys_keep_inline_scripts_queries_and_documents_separate() {
+    for _ in 0..2 {
+        let (mut env, mut host) = setup("<body></body>");
+        for suffix in ["?a", "?b", "?a"] {
+            let url = format!("https://example.test/dir/bundle.js{suffix}");
+            host.run_external_module(&mut env, "globalThis.n = (globalThis.n || 0) + 1;", &url).unwrap();
+        }
+        run_module(&mut env, &mut host, "globalThis.n += 10;").1.unwrap();
+        run_module(&mut env, &mut host, "globalThis.n += 100;").1.unwrap();
+        assert_eq!(run(&mut env, &mut host, "console.log(n)"), ["112"]);
+    }
+}
+
+#[test]
+fn module_entry_cached_from_a_nonce_does_not_authorize_another_importer() {
+    let html = r#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'">
+        <script type="module" src="./entry.js" nonce="ok"></script></head>"#;
+    let (mut env, mut host) = setup(html);
+    let entry = "https://example.test/dir/entry.js";
+    host.note_script_nonce(entry, find(&env, "script"), &env.doc);
+    host.run_external_module(&mut env, "export const key = {};", entry).unwrap();
+    let (_, result) = run_module(&mut env, &mut host, "import './entry.js';");
+    assert!(result.unwrap_err().contains("Content Security Policy"));
+}
+
+#[test]
+fn blob_module_policy_applies_to_script_elements_imports_and_worklets() {
+    for (policy, expected) in [("'self'", "0 error blocked blocked"), ("blob:", "1 load loaded loaded")] {
+        let html = format!(r#"<head><meta http-equiv="Content-Security-Policy" content="script-src {policy}"></head><body></body>"#);
+        let (mut env, mut host) = setup(&html);
+        run(&mut env, &mut host, r#"
+            globalThis.loads = 0;
+            const url = URL.createObjectURL(new Blob(['globalThis.loads += 1;'], {type: 'text/javascript'}));
+            const script = document.createElement('script');
+            script.type = 'module';
+            script.src = url;
+            script.onload = () => globalThis.tagResult = 'load';
+            script.onerror = () => globalThis.tagResult = 'error';
+            document.body.appendChild(script);
+            import(url).then(() => globalThis.importResult = 'loaded', () => globalThis.importResult = 'blocked');
+            CSS.paintWorklet.addModule(url).then(() => globalThis.workletResult = 'loaded', () => globalThis.workletResult = 'blocked');
+        "#);
+        drain_timers(&mut env, &mut host, 1100.0);
+        assert_eq!(run(&mut env, &mut host, "console.log(loads, tagResult, importResult, workletResult)"), [expected], "{policy}");
+    }
+}
+
+#[test]
+fn blob_module_cached_from_a_nonce_checks_the_next_importer() {
+    let html = r#"<head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-ok'"></head><body></body>"#;
+    let (mut env, mut host) = setup(html);
+    let out = run(&mut env, &mut host, r#"
+        const url = URL.createObjectURL(new Blob(['globalThis.loaded = true;'], {type: 'text/javascript'}));
+        const script = document.createElement('script');
+        script.type = 'module';
+        script.setAttribute('nonce', 'ok');
+        script.src = url;
+        document.body.appendChild(script);
+        console.log(url);
+    "#);
+    assert_eq!(run(&mut env, &mut host, "console.log(globalThis.loaded)"), ["true"]);
+    let (_, result) = run_module(&mut env, &mut host, &format!("import '{}';", out[0]));
+    assert!(result.unwrap_err().contains("Content Security Policy"));
+}
+
+#[test]
+fn blob_module_elements_check_integrity_and_mime_before_caching() {
+    // A local script with no declared type keeps the existing local URL behavior.
+    for (mime, integrity, expected) in [
+        ("", "", "1 load"),
+        ("text/plain", "", "0 error"),
+        ("text/javascript", "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "0 error"),
+        ("text/javascript", "sha256-JtiA8lrcW1ofF/5iSz33+j3/INucoJHQ9AkD4gbW3hI=", "1 load"),
+    ] {
+        let (mut env, mut host) = setup("<body></body>");
+        let out = run(&mut env, &mut host, &format!(r#"
+            globalThis.loads = 0;
+            const script = document.createElement('script');
+            script.type = 'module';
+            script.src = URL.createObjectURL(new Blob(['globalThis.loads += 1;'], {{type: '{mime}'}}));
+            script.setAttribute('integrity', '{integrity}');
+            script.onload = () => console.log(loads, 'load');
+            script.onerror = () => console.log(loads, 'error');
+            document.body.appendChild(script);
+        "#));
+        assert_eq!(out, [expected], "{mime} {integrity}");
+    }
 }
 
 #[test]

@@ -61,6 +61,34 @@ fn pause_freezes_time_and_rate_speeds_up() {
     assert!((p.status().time - t).abs() < 1e-9);
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn fragmented_video_without_header_duration_uses_packet_end() {
+    null_env();
+    if !crate::video::can_decode_video("h264") {
+        return;
+    }
+    let data = include_bytes!("../../tests/fixtures/green-h264-frag.mp4").to_vec();
+    let p = Player::new(PlayerSource::Bytes { data, mime: "video/mp4".into() });
+    let st = wait_for(&p, 10.0, "fragment duration", |s| s.duration.is_finite() || s.error.is_some());
+    assert!(st.error.is_none() && st.has_video && !st.has_audio, "{st:?}");
+    assert!((st.duration - 0.5).abs() < 0.001, "{st:?}");
+    assert_eq!(st.seekable, vec![(0.0, st.duration)]);
+    p.play();
+    let st = wait_for(&p, 10.0, "fragment playback", |s| s.ended || s.error.is_some());
+    assert!(st.error.is_none() && (st.time - 0.5).abs() < 0.001, "{st:?}");
+}
+
+#[test]
+fn fragmented_audio_uses_packet_end_instead_of_zero_duration() {
+    null_env();
+    let data = include_bytes!("../../tests/fixtures/tone-frag.m4a").to_vec();
+    let p = Player::new(PlayerSource::Bytes { data, mime: "audio/mp4".into() });
+    let st = wait_for(&p, 10.0, "fragment duration", |s| s.duration.is_finite() || s.error.is_some());
+    assert!(st.error.is_none() && st.has_audio && st.duration > 0.1, "{st:?}");
+    assert_eq!(st.seekable, vec![(0.0, st.duration)]);
+}
+
 #[test]
 fn unsupported_bytes_report_error() {
     null_env();

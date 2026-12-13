@@ -636,12 +636,29 @@ impl LayoutBox {
         )
     }
 
+    /// Anonymous blocks and unpositioned table rows and row groups pass
+    /// through the containing block for sticky boxes in normal flow.
+    pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
+        let table_part = self.formatting == Formatting::TableRow
+            || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
+        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) { inherited } else { self.content_rect }
+    }
+
     /// The margin box a sticky box keeps within its containing block:
     /// auto margins (resolved to absorb free space) count as zero.
     pub fn sticky_margin_rect(&self) -> Rect {
+        self.sticky_margin_rect_for(self.margin_rect().w)
+    }
+
+    pub(crate) fn sticky_margin_rect_for(&self, cb_width: f32) -> Rect {
         let m = &self.style.margin;
-        let side = |l: &rabbithole_style::Length, used: f32| if l.is_auto() { 0.0 } else { used };
-        let (t, r, b, l) = (side(&m.top, self.margin.top), side(&m.right, self.margin.right), side(&m.bottom, self.margin.bottom), side(&m.left, self.margin.left));
+        // Block width resolution can assign the unused space to the end
+        // margin (the left one in RTL). That space is available for sticky
+        // movement. Only the CSS margins constrain the sticky position.
+        let l = m.left.resolve_or_zero(cb_width);
+        let r = m.right.resolve_or_zero(cb_width);
+        let t = if m.top.is_auto() { 0.0 } else { self.margin.top };
+        let b = if m.bottom.is_auto() { 0.0 } else { self.margin.bottom };
         Rect::new(self.rect.x - l, self.rect.y - t, self.rect.w + l + r, self.rect.h + t + b)
     }
 
@@ -830,7 +847,7 @@ impl LayoutBox {
         if self.style.position != Position::Sticky {
             return (0.0, 0.0);
         }
-        sticky_offset_for(&self.style.inset, self.rect, self.sticky_margin_rect(), scrollport, cb)
+        sticky_offset_for(&self.style.inset, self.rect, self.sticky_margin_rect_for(cb.w), scrollport, cb)
     }
 }
 
@@ -1489,6 +1506,99 @@ impl LayoutTree {
         Some(physical_rect(coordinates, Rect::new(first.x, first.y, p.border.w, p.border.h)))
     }
 
+    /// Recover the position relative to the offset parent's padding edge.
+    /// Its own movement cancels, but scrolling its contents moves only the
+    /// descendant. Ignore CSS transforms throughout this calculation.
+    pub fn offset_adjustment(&self, doc: &rabbithole_dom::Document, styles: &rabbithole_style::StyledTree, node: NodeId, parent: Option<NodeId>, scroll: (f32, f32)) -> (f32, f32) {
+        let (mut dx, mut dy) = (0.0, 0.0);
+        let mut current = Some(node);
+        let mut escaping = None;
+        while let Some(n) = current {
+            current = doc.flat_parent(n);
+            let Some(style) = styles.get(n) else { continue };
+            if n != node {
+                // Out-of-flow boxes escape scroll containers between the
+                // box and its containing block (see block::scroll_contents).
+                if escaping.is_some_and(|position| match position {
+                    Position::Fixed => style.establishes_fixed_containing_block(),
+                    _ => crate::block::contains_absolutes(style),
+                }) {
+                    escaping = None;
+                }
+                if escaping.is_none() && (style.overflow_x.clips() || style.overflow_y.clips()) {
+                    if let Some((b, coordinates)) = self.box_and_coordinates(doc, n) {
+                        let (x, y) = physical_vector(coordinates, b.scroll_offset);
+                        dx += x;
+                        dy += y;
+                    }
+                }
+                if Some(n) == parent {
+                    break;
+                }
+            }
+            if escaping.is_none() && style.position == Position::Sticky {
+                let (x, y) = self.sticky_offset_in_document(doc, n, scroll);
+                dx += x;
+                dy += y;
+            }
+            if doc.top_layer.contains(&n) {
+                break;
+            }
+            if escaping.is_none() && matches!(style.position, Position::Absolute | Position::Fixed) {
+                escaping = Some(style.position);
+            }
+        }
+        (dx, dy)
+    }
+
+    /// Displacement of this sticky box in physical document coordinates.
+    /// A CSSOM read can follow layout before a display list has been built.
+    pub fn sticky_offset_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32)) -> (f32, f32) {
+        self.sticky_offset_with_ancestors(doc, node, scroll, |_, _| {})
+    }
+
+    /// Return the box's own translation and report the sticky ancestor
+    /// translations encountered on the same path, outermost first.
+    pub fn sticky_offset_with_ancestors(
+        &self, doc: &rabbithole_dom::Document, node: NodeId, scroll: (f32, f32),
+        mut visit: impl FnMut(NodeId, (f32, f32)),
+    ) -> (f32, f32) {
+        let Some(path) = guided_path(&self.root, doc, node) else { return (0.0, 0.0) };
+        let viewport = Rect::new(scroll.0, scroll.1, self.viewport.0, self.viewport.1);
+        let mut port = viewport;
+        let mut cb = Rect::default();
+        let mut coordinates = None;
+        let mut b = &self.root;
+        for index in path {
+            // An inner sticky offset is relative to its already displaced
+            // ancestor. An intervening scrollport sets its own origin below.
+            if b.style.position == Position::Sticky {
+                let (x, y) = b.sticky_offset(port, cb);
+                if let Some(id) = b.node {
+                    visit(id, physical_vector(coordinates, (x, y)));
+                }
+                port = port.translate(-x, -y);
+            }
+            cb = b.flow_containing_block(cb);
+            // Scrolling an element already translated its contents in layout.
+            // Measure insets inside the scroller's padding. Paint clips
+            // without a scroll container do not replace the scrollport.
+            if b.scroll_container && !std::ptr::eq(b, &self.root) {
+                port = b.content_rect;
+            }
+            coordinates = b.child_coordinates(coordinates);
+            b = &b.children[index];
+            if b.is_top_layer_root() {
+                coordinates = None;
+                port = viewport;
+            }
+            if b.fixed && b.flow == Flow::Absolute {
+                port = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+            }
+        }
+        physical_vector(coordinates, b.sticky_offset(port, cb))
+    }
+
     /// The used motion-path transform, including the element's other CSS
     /// transforms, expressed in physical document coordinates.
     pub fn motion_matrix_in_document(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Matrix> {
@@ -1791,6 +1901,14 @@ impl Hit {
 pub fn layout_document(ctx: &LayoutContext) -> LayoutTree {
     let mut layouter = crate::block::Layouter::new(ctx);
     layouter.layout_document()
+}
+
+// Only the linear part of the writing-mode mapping applies to a displacement.
+fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
+    match coordinates {
+        Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
+        None => (dx, dy),
+    }
 }
 
 pub(crate) fn physical_rect(coordinates: Option<Matrix>, rect: Rect) -> Rect {

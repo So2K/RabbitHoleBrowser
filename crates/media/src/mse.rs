@@ -263,6 +263,9 @@ impl SourceBufferState {
         for ev in events {
             match ev {
                 ParseEvent::Init { tracks, duration } => {
+                    if tracks.iter().any(|t| t.kind == TrackKind::Video && !crate::video::accepts_init(&t.codec, &t.codec_private)) {
+                        return Err("unsupported video configuration".into());
+                    }
                     if self.got_init {
                         // Later init segments: keep buffers, refresh info
                         // (codec configuration may change).
@@ -287,6 +290,11 @@ impl SourceBufferState {
                     res.inits.push((tracks, duration));
                 }
                 ParseEvent::Frame(f) => {
+                    if let Some(tb) = self.tracks.iter().find(|t| t.info.id == f.track) {
+                        if !crate::video::packet_fits(&tb.info.codec, f.data.len()) {
+                            return Err("video sample exceeds the decoder limit".into());
+                        }
+                    }
                     if self.process_frame(f) {
                         res.frames += 1;
                     }
@@ -541,9 +549,7 @@ impl MseInner {
 
 /// Is this MIME type (with codecs) supported by `MediaSource.isTypeSupported`?
 /// Video codecs are accepted only when `video::mse_advertises_codec` allows them:
-/// H.264 needs a platform decoder (otherwise it is refused, and sites fall
-/// back to another codec). A track already selected without a decoder is
-/// still demuxed: the audio plays and the video shows the poster.
+/// A decoder must exist even when the caller requests all software codecs.
 pub fn is_type_supported(mime: &str) -> bool {
     let (base, codecs) = split_mime(mime);
     let audio_codecs: &[&str] = match base.as_str() {
@@ -555,7 +561,8 @@ pub fn is_type_supported(mime: &str) -> bool {
     let video_codecs: &[&str] = if base.ends_with("webm") { &["vp9", "vp8", "av1"] } else { &["h264", "av1", "vp9"] };
     for c in &codecs {
         let name = demux::codec_from_rfc6381(c);
-        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name) && crate::video::mse_advertises_codec(name));
+        let ok = audio_codecs.contains(&name) || (video_ok && video_codecs.contains(&name)
+            && crate::video::mse_advertises_codec(name) && crate::video::accepts_codec_string(name, c));
         if !ok {
             return false;
         }
@@ -655,6 +662,8 @@ mod tests {
         assert!(is_type_supported("audio/webm; codecs=\"opus\""));
         assert!(is_type_supported("audio/mp4; codecs=\"mp4a.40.2\""));
         assert_eq!(is_type_supported("video/webm; codecs=\"vp9\""), crate::video::mse_advertises_codec("vp9"));
+        assert!(!is_type_supported("video/webm; codecs=\"vp8\""));
+        assert!(!is_type_supported("video/webm; codecs=\"vp08.00.10.08, opus\""));
         assert_eq!(is_type_supported("video/mp4; codecs=\"avc1.4d401f, mp4a.40.2\""), crate::video::mse_advertises_codec("h264"));
         assert!(!is_type_supported("audio/webm; codecs=\"aac\""));
         assert!(!is_type_supported("video/x-flv"));
