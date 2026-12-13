@@ -50,11 +50,33 @@ browser able to draw its own recovery UI. The preview waits for Reload or
 a new navigation and never silently falls back to a content thread.
 A pending GET can be retried without resubmitting a form body.
 
-Android fixes the [site process model](multiprocess.md) and its soft limit of
-four renderers. Six service declarations leave room for swaps and asynchronous
-teardown. Sites can still share a renderer at the limit. Cross-site subframes
-share the embedding document's process. This experiment provides an OS
-boundary around content, with work still needed on separation between sites.
+Android fixes the [site process model](multiprocess.md) with a provisional
+budget of four active site processes, including internal pages. A tab can
+join a service only when its primary site and its single broker grant match.
+Opaque and keyless documents always need a fresh service. Six service
+declarations leave room for replacement and asynchronous shutdown. Only
+the sole tab of a departing renderer can borrow a spare at capacity. The
+old renderer cannot accept new tabs while that slot drains. Another site
+must wait for a slot. Close the last tab of a different site and retry.
+An existing form stays in place on refusal and requires an explicit submit.
+
+The browser routes named top-level targets before fetching a different
+site. A browser-owned counter permits at most 19 cross-site handoffs after
+the initial request, in addition to the per-fetch redirect checks. A fresh
+navigation resets the counter. An explicit GET retry starts at the original
+URL. If a document unexpectedly commits outside its site's renderer after
+a POST or a previous corrective swap, the preview stops it without repeating
+the request. This policy applies to top-level site keys.
+Subdomains and ports can share a site. Cross-site subframes still run in
+the embedding document's process.
+
+The native recovery panel uses fixed labels for failed startup, a reported
+page task failure, rejected IPC or an unexpected disconnect. On Android 11
+and later the browser may get a specific [exit reason](https://developer.android.com/reference/android/app/ApplicationExitInfo)
+from the system. It matches the package, service name, PID, real UID and
+binding time window against one of six recent in-memory identities. No
+history, process descriptions or traces are sent for this check. A missing
+record or a signal alone cannot identify a low-memory kill.
 
 Frame transport uses browser-owned shared buffers and bounded snapshots.
 Only valid pixel bytes are copied. The isolated preview keeps the last UI
@@ -62,7 +84,12 @@ snapshot while an inactive tab releases its renderer paint cache and spare
 frame grants. An in-use grant is retired when the UI releases it. Switching
 back requests a new paint. Android memory warnings can discard background
 tabs, which reload on activation. An explicit service failure waits for
-the user's decision even across backgrounding.
+the user's decision even across backgrounding. The service coalesces its
+own Android memory callbacks on the existing sampler thread. Large fixed
+panels use the single-canvas path. When combined layer pixels exceed 4 MiB,
+the renderer composites at the current scroll position before transmission
+and repaints on subsequent scrolling. The transport checks the metadata
+limit before reserving a shared buffer.
 
 ## Physical checks
 
@@ -124,6 +151,23 @@ adb shell am start -W -n "$activity" -a android.intent.action.VIEW -d http://127
    must display the retry message with no content service, keep it across
    a background cycle and open the requested page through the next slot
    after Reload. Reinstall the unchanged signed preview for normal use.
+7. Open the home page, two approved HTTPS test sites and Site A
+   (`http://127.0.0.1:8765/session`) in separate tabs. Open Site B
+   (`http://localhost:8765/session`) as a fifth site. Verify the capacity
+   message and unchanged service identities. Close the only tab of another
+   site and reload B. A new service must start. At capacity, a navigation
+   away from a sole tab can also replace its own process.
+8. With A shared by two tabs and B absent at capacity, open `/isolation`
+   on A. Select the local checkbox and submit once. Verify the choice
+   remains checked. Free a site, return to A, submit explicitly and check
+   that B reports the sample POST. Repeat with spare capacity using the
+   307 and 303 buttons. Expect a POST on B and a GET on B respectively.
+   The named-window buttons must reuse one child tab across B and A.
+   In a fresh profile compare `/hops/2` and `/hops/20`. Only the short
+   chain should reach the session page.
+9. Open `/notice` and wait for the full-screen panel. Exercise memory
+   pressure, then dismiss the overlay. Verify that the underlying page
+   updates and that neither the browser nor the page process was replaced.
 
 Remove only the mapping created above with `adb reverse --remove tcp:8765`
 and stop the test server. Keep revision, APK and symbol hashes, install

@@ -13,6 +13,9 @@ pub mod wire;
 pub mod codec;
 pub mod protocol;
 pub mod sites;
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/recovery.rs"]
+pub(crate) mod recovery;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and

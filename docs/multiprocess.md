@@ -156,11 +156,11 @@ iframes (OOPIF), which need cross-process layout of the frame box, input
 routing, and `postMessage` between frame trees. It is a later milestone.
 
 **Process limit.** Each renderer costs memory (see [Measurements](#measurements)).
-Desktop uses `RH_RENDERER_LIMIT` (default 12). Android fixes the soft limit
-at four. Beyond it, a new site shares the renderer with the fewest live tabs
-(never the internal-pages renderer); sharing is logged and visible in
-`about:processes` (to be added). Android discards background tabs on
-memory pressure. The last tab leaving a service releases its binding.
+Desktop uses `RH_RENDERER_LIMIT` (default 12). Beyond it, a new web site
+can share the web renderer with the fewest live tabs. Android uses four
+active site processes and refuses new sites at capacity. Android can
+discard background tabs on memory pressure. The last tab leaving a
+service releases its binding.
 
 ### Process model: implemented now and planned
 
@@ -262,8 +262,8 @@ When renderer processes are enabled:
   is browser-initiated and requests once. A cross-site redirect to a download
   moves the tab first (the new process then gets the download); the tab then
   shows no document, as for any UI-routed cross-site navigation to a download.
-- **Limit.** `RH_RENDERER_LIMIT` defaults to 12 on desktop. Both isolated
-  Android APKs use four. When a new process would exceed it, the tab joins
+- **Desktop limit.** `RH_RENDERER_LIMIT` defaults to 12. When a new web
+  process would exceed it, the tab joins
   the live web process (not `internal:`, not an opaque one) with the fewest
   tabs, once-per-run log line, and that process is marked shared and keeps the
   set of keys it hosts: later tabs for those keys join it, tabs inside it
@@ -281,7 +281,7 @@ Not implemented yet:
   reload.
 - Out-of-process iframes: a later milestone. The network broker and the
   sandbox exist (see their sections).
-- The shared-process fallback weakens isolation by design when more than the
+- The desktop shared-process fallback weakens isolation when more than the
   limit's worth of sites are open.
 - `ui-session` drives the real `App` headlessly, including cross-site swaps
   and popups. Its session checks do not exercise a native window and compositor.
@@ -964,8 +964,11 @@ a loopback server owned by the browser. The browser grants fixed-size
 shared images and takes bounded private snapshots. Every service gets
 its own [thread-local key budget](android-tls-keys.md).
 
-Four site processes is the provisional soft limit. The remaining service
-slots allow for process swaps and asynchronous shutdown. Loss of a
+Both isolated Android packages allow four active site processes. They
+require an exact single-site grant for reuse. A sole tab may borrow a
+transition slot when leaving a dedicated process. A draining binding stays
+unavailable until shutdown. Other new sites must wait for a slot.
+See the [preview checks](android-preview.md). Loss of a
 service leaves a native retry panel in the lab. In the preview the browser
 paints a message and waits for Reload or another navigation. The ordinary
 Android build still uses threads.

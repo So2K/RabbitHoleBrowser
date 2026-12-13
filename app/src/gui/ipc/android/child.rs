@@ -100,6 +100,27 @@ pub(crate) fn os_pid(id: u32) -> Option<u32> {
     (pid > 0).then_some(pid as u32)
 }
 
+/// Run only on a disconnected channel's reader thread. Android can record
+/// the exit just after Binder notifies the activity. The activity matches
+/// the binding generation and returns fixed categories. Never infer memory
+/// pressure from a signal, a service disconnect, or the absence of a record.
+pub(super) fn exit_reason(id: u32) -> i32 {
+    for delay in [0, 100, 250] {
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+        let Some(reason) = with_activity(|env, activity| {
+            env.call_method(activity, jni_str!("rendererExitReason"), jni_sig!("(I)I"), &[JValue::Int(id as i32)])?.i()
+        }) else {
+            break;
+        };
+        if reason != 0 {
+            return reason;
+        }
+    }
+    0
+}
+
 /// Called on a Binder thread in the isolated service. Java retains ownership
 /// of the received PFD and closes it on every return path.
 #[no_mangle]

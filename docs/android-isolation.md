@@ -144,9 +144,10 @@ buttons. Long-pressing it rotates only this activity.
 
 ## Limits before a default change
 
-The [site model](multiprocess.md#process-model) groups tabs by site and
-can share a web process across sites at the provisional four-process
-limit. There are two additional service slots for transitions. Android
+The [site model](multiprocess.md#process-model) groups tabs by site.
+The provisional four-process limit refuses a new site when no dedicated
+slot is available. See the [replacement and retry checks](android-preview.md).
+There are two additional service slots for transitions. Android
 memory callbacks discard tabs and release services. There is no adaptive
 process limit yet. Cross-site subframes still run in the page process.
 The sandbox relies on the OS isolated UID and the existing broker policy.

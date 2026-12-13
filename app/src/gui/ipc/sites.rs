@@ -105,12 +105,30 @@ pub fn commit_swap(current: Option<&str>, shared: bool, committed: &Url, generat
     (Some(want.as_str()) != current).then_some(want)
 }
 
+/// An unexpected, cross-site top-level commit cannot be replayed after a
+/// form submission or a previous corrective swap. Stop that document.
+#[cfg(any(test, target_os = "android"))]
+pub fn refuse_commit(current: Option<&str>, url: &Url, generated: bool, sent_body: bool, swapped: bool) -> bool {
+    (sent_body || swapped) && commit_swap(current, false, url, generated, false).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn u(s: &str) -> Url {
         Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn unexpected_commit_never_replays_a_form_or_loops_between_sites() {
+        let current = Some("https://a.test");
+        let other = u("https://b.test/path");
+        assert!(refuse_commit(current, &other, false, true, false));
+        assert!(refuse_commit(current, &other, false, false, true));
+        assert!(!refuse_commit(current, &other, false, false, false));
+        assert!(!refuse_commit(current, &other, true, true, true));
+        assert!(!refuse_commit(current, &u("https://a.test/ok"), false, true, true));
     }
 
     #[test]

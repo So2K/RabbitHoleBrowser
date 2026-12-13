@@ -52,7 +52,13 @@ pub struct Tab {
     /// The Android preview must be able to explain a failed launch even
     /// when no renderer is available to paint a document.
     #[cfg(target_os = "android")]
-    pub renderer_unavailable: bool,
+    pub renderer_error: Option<super::ipc::recovery::Notice>,
+    /// Browser-owned budget across renderer epochs during a redirect chain.
+    #[cfg(target_os = "android")]
+    pub handoffs: u8,
+    /// Keep a GET retry at the start of the chain, even at the handoff limit.
+    #[cfg(target_os = "android")]
+    pub initial_get: Option<Url>,
     /// Retain the history action of a pending GET across an explicit retry.
     #[cfg(target_os = "android")]
     pub retry_push: bool,
@@ -127,7 +133,11 @@ impl Tab {
             content: None,
             discarded: false,
             #[cfg(target_os = "android")]
-            renderer_unavailable: false,
+            renderer_error: None,
+            #[cfg(target_os = "android")]
+            handoffs: 0,
+            #[cfg(target_os = "android")]
+            initial_get: None,
             #[cfg(target_os = "android")]
             retry_push: false,
             restore_scroll: None,

@@ -5,7 +5,8 @@
 //!
 //! Process model (`RH_PROCESS_MODEL`): `site` (the default) puts the tabs of
 //! one site key (`ContentConfig::site`, see `sites`) in one renderer process,
-//! up to `RH_RENDERER_LIMIT` processes; `per-tab` starts one process per tab.
+//! up to the desktop sharing limit. Android keeps four site processes and
+//! never widens the grant at capacity. Desktop `per-tab` starts one per tab.
 //! A process stays while any of its tabs lives. Closing one tab of a process
 //! that hosts others only ends that tab: the renderer keeps running, and a hung
 //! tab is abandoned (its thread runs on until the process ends), like thread
@@ -66,6 +67,11 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
+#[cfg(any(target_os = "android", test))]
+#[path = "android/admission.rs"]
+mod admission;
+#[cfg(target_os = "android")]
+pub(crate) use admission::handoffs;
 
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
@@ -351,6 +357,9 @@ struct Process {
     shutting_down: AtomicBool,
     #[cfg(target_os = "android")]
     first_frame: AtomicBool,
+    /// Still counted until Shutdown, but no new tab can join this binding.
+    #[cfg(target_os = "android")]
+    retiring: AtomicBool,
     /// The child was reaped.
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
@@ -561,6 +570,10 @@ impl Process {
     }
 
     fn slot(&self) -> Slot {
+        #[cfg(target_os = "android")]
+        if self.retiring.load(Ordering::SeqCst) {
+            return admission::retiring_slot();
+        }
         Slot { primary: self.key.clone(), keys: lock(&self.keys).clone(), tabs: lock(&self.tabs).len() }
     }
 
@@ -592,6 +605,7 @@ pub(crate) enum Choice {
 /// Per-tab mode, opaque documents and keyless tabs always get a new process.
 /// Internal pages can reuse their dedicated process. At the limit only a new
 /// web site can join the live web process with the fewest tabs.
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, limit: usize) -> Choice {
     if model == ProcessModel::PerTab {
         return Choice::New;
@@ -645,6 +659,7 @@ pub(crate) struct Host {
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
+#[cfg(not(target_os = "android"))]
 static LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
@@ -695,6 +710,20 @@ pub fn process_video_pictures(pid: u32) -> usize {
 /// Does the renderer process `pid` host `key` (a shared process that took it)?
 pub fn process_hosts(pid: u32, key: &str) -> bool {
     !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
+}
+
+/// Check before rebinding a live browsing context. In particular, keep the
+/// original form intact if a new site cannot be given its own process.
+/// Host::start makes the authoritative decision under the process lock.
+#[cfg(target_os = "android")]
+pub fn can_switch_site(tab: u64, epoch: u64, pid: u32, key: &str) -> bool {
+    let host = host();
+    let procs = lock(&host.procs);
+    let live: Vec<_> = procs.iter().filter(|p| !p.closing.load(Ordering::SeqCst)).collect();
+    let slots: Vec<_> = live.iter().map(|p| p.slot()).collect();
+    admission::select(&slots, Some(key), host.limit, |i| {
+        live[i].pid == pid && lock(&live[i].tabs).contains_key(&(tab, epoch))
+    }).is_some()
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key
@@ -773,8 +802,23 @@ impl Host {
         let process = {
             let mut procs = lock(&self.procs);
             procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+            #[cfg(target_os = "android")]
+            let mut replace = None;
             let joined = loop {
                 let slots: Vec<Slot> = procs.iter().map(|p| p.slot()).collect();
+                #[cfg(target_os = "android")]
+                let i = match admission::select(&slots, key.as_deref(), self.limit, |i| {
+                    lock(&procs[i].tabs).keys().any(|&(id, old)| id == tab && old < epoch)
+                }) {
+                    Some(admission::Choice::Reuse(i)) => i,
+                    Some(admission::Choice::New) => break None,
+                    Some(admission::Choice::Replace(i)) => {
+                        replace = Some(i);
+                        break None;
+                    }
+                    None => return Err(io::Error::new(io::ErrorKind::WouldBlock, super::recovery::FULL)),
+                };
+                #[cfg(not(target_os = "android"))]
                 let (i, fallback) = match choose(&slots, key.as_deref(), self.model, self.limit) {
                     Choice::New => break None,
                     Choice::Reuse(i) => (i, false),
@@ -785,6 +829,7 @@ impl Host {
                     procs.remove(i);
                     continue;
                 }
+                #[cfg(not(target_os = "android"))]
                 if fallback {
                     if !LIMIT_LOGGED.swap(true, Ordering::Relaxed) {
                         eprintln!("rabbithole: renderer process limit ({}) reached: sites now share processes", self.limit);
@@ -800,6 +845,10 @@ impl Host {
                 Some(p) => p,
                 None => {
                     let p = spawn_process(&config, key.clone(), self.model == ProcessModel::Site, tab, epoch, entry.clone())?;
+                    #[cfg(target_os = "android")]
+                    if let Some(i) = replace {
+                        procs[i].retiring.store(true, Ordering::SeqCst);
+                    }
                     #[cfg(windows)]
                     {
                         let mut pending = lock(&self.pending);
@@ -875,6 +924,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         shutting_down: AtomicBool::new(false),
         #[cfg(target_os = "android")]
         first_frame: AtomicBool::new(false),
+        #[cfg(target_os = "android")]
+        retiring: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
@@ -1041,6 +1092,18 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
     let mut shut = false;
     while let Ok(inbox) = rx.recv() {
         let Inbox::Ui(msg) = inbox else { continue };
+        #[cfg(target_os = "android")]
+        let msg = match msg {
+            ToContent::ContextNavigate { id, ticket, request, replace, .. }
+                if admission::route_context(process.key.as_deref(), &request.url) =>
+            {
+                if entry.binding.as_ref().is_some_and(|b| b.id == id && b.acknowledge(ticket)) {
+                    (entry.sink)(tab, epoch, FromContent::Navigate { request, push_history: !replace });
+                }
+                continue;
+            }
+            other => other,
+        };
         let shutdown = matches!(msg, ToContent::Shutdown);
         if let ToContent::Settings(settings) = &msg {
             *lock(&entry.settings) = settings.clone();
@@ -1095,17 +1158,17 @@ fn wait_for_exit(process: &Process) {
 }
 
 fn reader_loop(process: Arc<Process>) {
-    loop {
+    let _rejected = loop {
         match process.channel.recv() {
             Ok(Some(message)) => {
                 if !handle_message(&process, message) {
                     // A protocol violation: the renderer is not trusted any more.
-                    break;
+                    break true;
                 }
             }
-            Ok(None) | Err(_) => break,
+            Ok(None) | Err(_) => break false,
         }
-    }
+    };
     // No tab joins a dead process (the tabs it has now get the crash below).
     {
         let _tabs = lock(&process.tabs);
@@ -1136,10 +1199,14 @@ fn reader_loop(process: Arc<Process>) {
     }
     #[cfg(target_os = "android")]
     let reason = if lock(&process.sandbox).is_none() {
-        "Android isolation failed before the renderer was ready".to_string()
+        super::recovery::START
+    } else if _rejected {
+        super::recovery::PROTOCOL
+    } else if crate::lab::preview() {
+        super::recovery::exit_label(super::child::exit_reason(process.pid))
     } else {
-        "Isolated Android renderer stopped".to_string()
-    };
+        super::recovery::DISCONNECTED
+    }.to_owned();
     #[cfg(not(target_os = "android"))]
     let reason = match status {
         Some(status) => format!("renderer process {}", describe_exit(status)),
@@ -1239,6 +1306,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
                 FromContent::Crashed(text) => {
                     if !entry.crashed.swap(true, Ordering::SeqCst) {
+                        // Worker input must not select a system diagnosis.
+                        #[cfg(target_os = "android")]
+                        let text = { drop(text); super::recovery::WORKER.to_owned() };
                         (entry.sink)(tab, epoch, FromContent::Crashed(text));
                     }
                 }

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Test notice</title>
+<link rel="stylesheet" href="/checks.css">
+<style>
+  #shade { position: fixed; inset: 0; background: rgba(15,35,23,.78); z-index: 3 }
+  #box { position: fixed; left: 6%; right: 6%; top: 24%; padding: 20px; background: white; z-index: 4 }
+  #box p { color: #23352a }
+  main { height: 160vh; line-height: 2; background: repeating-linear-gradient(#def 0 24px, white 24px 48px) }
+</style>
+<header><h1>Local page</h1><p id="state">Waiting for the notice</p></header>
+<main>Content behind the notice</main>
+<div id="overlay" style="display:none">
+  <div id="shade"></div>
+  <section id="box">
+    <h2>Test notice</h2>
+    <p>This panel covers a local page. No choice is recorded.</p>
+    <button id="close" type="button">Dismiss test notice</button>
+  </section>
+</div>
+<script>
+const overlay = document.getElementById("overlay");
+setTimeout(function () { overlay.style.display = "block"; }, 1600);
+document.getElementById("close").onclick = function () {
+  overlay.style.display = "none";
+  document.getElementById("state").textContent = "Notice dismissed";
+};
+</script>

@@ -32,9 +32,11 @@ public abstract class IsolatedRenderer extends Service {
     static final String TAG = "RHIsolation";
 
     private static native boolean startNative(int fd, int id, int port, String probe);
+    private static native void notifyMemoryPressure();
     private static final AtomicBoolean started = new AtomicBoolean();
     private volatile int owner = -1;
     private volatile boolean testBinding;
+    private volatile boolean nativeRunning;
 
     private static boolean isolated() {
         return Build.VERSION.SDK_INT >= 28 ? Process.isIsolated() : !Process.isApplicationUid(Process.myUid());
@@ -81,6 +83,7 @@ public abstract class IsolatedRenderer extends Service {
                     testBinding = port != 0;
                     System.loadLibrary("rabbithole");
                     running = startNative(socket.getFd(), id, port, file);
+                    nativeRunning = running;
                     return running;
                 }
             } catch (IOException | RuntimeException | LinkageError e) {
@@ -98,7 +101,21 @@ public abstract class IsolatedRenderer extends Service {
         return isolated() ? binder : null;
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (nativeRunning && (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL
+                || level >= TRIM_MEMORY_BACKGROUND)) {
+            notifyMemoryPressure();
+        }
+    }
+
+    @Override public void onLowMemory() {
+        super.onLowMemory();
+        if (nativeRunning) notifyMemoryPressure();
+    }
+
     @Override public boolean onUnbind(Intent intent) {
+        nativeRunning = false;
         exitService();
         return false;
     }

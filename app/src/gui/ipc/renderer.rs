@@ -46,6 +46,10 @@ use super::wire::{from_bytes, to_bytes, Encode, Writer};
 use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
 use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
 
+#[cfg(target_os = "android")]
+#[path = "android/pressure.rs"]
+mod pressure;
+
 /// Most shared buffers per tab.
 const MAX_BUFFERS: usize = 3;
 /// How long a worker waits for the browser to answer a call.
@@ -1692,10 +1696,11 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // One layer at most (see `run`); the engine paints any other video.
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let meta = {
         let meta = frame_metadata(&frame, video.as_ref());
-        // Frame wire header: tag, tab, epoch, buffer, length, meta-vector length.
+        // Check before taking a grant. A discarded message cannot return
+        // its credit to the pool. The header includes the vector length.
         const FRAME_HEADER: usize = 4 + 8 + 8 + 4 + 8 + 8;
         if meta.len() > super::transport::MAX_PAYLOAD - FRAME_HEADER { return; }
         meta
@@ -1704,7 +1709,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
-            #[cfg(any(target_os = "linux", target_os = "android", windows))]
+            #[cfg(any(target_os = "linux", windows))]
             let meta = frame_metadata(&frame, video.as_ref());
             #[cfg(all(test, unix))]
             let (buffer, buffer_len) = attack::on_frame(tab, buffer, buffer_len);
@@ -1757,9 +1762,18 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
 
 /// Reports busy transitions of every tab, sampled.
 fn busy_loop(proc: Arc<Proc>) {
+    #[cfg(target_os = "android")]
+    let mut last_trim = None;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         let tabs: Vec<_> = lock(&proc.tabs).iter().map(|(k, v)| (*k, v.clone())).collect();
+        #[cfg(target_os = "android")]
+        if !tabs.is_empty() && pressure::take(&mut last_trim) {
+            log::info!("isolated service memory warning");
+            for ((tab, epoch), _) in &tabs {
+                proc.to_tab(*tab, *epoch, ToContent::TrimMemory);
+            }
+        }
         for ((tab, epoch), ctx) in tabs {
             let now = ctx.busy.load(Ordering::Relaxed);
             if ctx.last_busy.swap(now, Ordering::Relaxed) != now {

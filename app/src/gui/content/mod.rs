@@ -490,7 +490,15 @@ impl ContentHandle {
             Err(e) => {
                 eprintln!("rabbithole: could not start the renderer process: {e}");
                 if let Some(binding) = &window_context { binding.renderer_gone(); }
-                sink(tab_id, epoch, FromContent::Crashed(format!("Could not start the renderer process: {e}")));
+                #[cfg(target_os = "android")]
+                let reason = if e.kind() == std::io::ErrorKind::WouldBlock && e.to_string() == super::ipc::recovery::FULL {
+                    super::ipc::recovery::FULL.to_owned()
+                } else {
+                    super::ipc::recovery::START.to_owned()
+                };
+                #[cfg(not(target_os = "android"))]
+                let reason = format!("Could not start the renderer process: {e}");
+                sink(tab_id, epoch, FromContent::Crashed(reason));
                 None
             }
         };

@@ -1257,18 +1257,18 @@ impl App {
         // A failed preview process waits for Reload or a new navigation,
         // even across backgrounding and tab switches.
         #[cfg(target_os = "android")]
-        if load && tab.renderer_unavailable { return; }
+        if load && tab.renderer_error.is_some() { return; }
         let id = tab.id;
         let view = self.view_for(idx);
         let hint = tab.history.get(tab.index).or(tab.current_url.as_ref()).cloned();
         #[cfg(target_os = "android")]
-        let hint = if tab.renderer_unavailable { tab.current_url.clone() } else { hint };
+        let hint = if tab.renderer_error.is_some() { tab.current_url.clone() } else { hint };
         let site = self.site_for_new_tab(None, hint.as_ref());
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
         #[cfg(target_os = "android")]
-        { tab.renderer_unavailable = false; }
+        { tab.renderer_error = None; }
         tab.content = Some(handle);
         tab.view = Some(view);
         tab.send(ToContent::SetActive(idx == self.active));
@@ -1439,6 +1439,37 @@ impl App {
         self.navigate_request(idx, Request::get(parsed), push_history);
     }
 
+    /// Retire the rejected binding without committing its URL or replaying
+    /// a body. Reload may explicitly start a previously requested GET.
+    #[cfg(target_os = "android")]
+    fn stop_site_navigation(&mut self, idx: usize, reason: &str, retry: Option<Url>, push_history: bool) {
+        let tab = &mut self.tabs[idx];
+        tab.content = None;
+        tab.discarded = true;
+        tab.frame = None;
+        tab.view = None;
+        tab.loading = None;
+        tab.load_started = None;
+        tab.load_phase = None;
+        tab.hang_dismissed = None;
+        tab.generated_docs = 0;
+        tab.initial_get = None;
+        tab.reset_page_state();
+        let notice = ipc::recovery::Notice::from_reason(reason);
+        tab.renderer_error = Some(notice);
+        tab.title = notice.title.to_owned();
+        tab.retry_push = retry.is_some() && push_history;
+        tab.current_url = Some(retry.or_else(|| tab.current_url.take()).unwrap_or_else(about_url));
+        if idx == self.active {
+            self.scroll_anim = None;
+            self.scrollbar_drag = None;
+            self.sync_url_field();
+            self.update_title();
+            self.apply_cursor();
+        }
+        self.request_redraw();
+    }
+
     /// Navigate a tab with an arbitrary request (form submissions use
     /// POST). Internal schemes are handled here; documents load on the
     /// tab's content thread.
@@ -1474,6 +1505,45 @@ impl App {
         if sites::active() {
             let tab = &self.tabs[idx];
             let swap = tab.content.as_ref().and_then(|c| sites::navigation_swap(c.site(), &url, tab.current_url.is_some()));
+            #[cfg(target_os = "android")]
+            {
+                let redirect = req.navigation_redirect.is_some();
+                let handoffs = ipc::host::handoffs(tab.handoffs, redirect);
+                let full = swap.as_deref().zip(tab.content.as_ref()).is_some_and(|(key, c)| {
+                    c.binding_id().is_some_and(|pid| !ipc::host::can_switch_site(tab.id, c.epoch, pid, key))
+                });
+                if full || handoffs.is_none() {
+                    let reason = if full { ipc::recovery::FULL } else { ipc::recovery::REDIRECTS };
+                    // Keep the live document and unsubmitted form. A blank
+                    // popup or old snapshot after a handoff needs native UI.
+                    let live = tab.current_url.as_ref().is_some_and(|u| {
+                        u.is_http() && tab.content.as_ref().is_some_and(|c| c.process_hosts(&sites::key_for_url(u)))
+                    });
+                    if !live {
+                        let retry = if redirect { tab.initial_get.clone() } else { (req.method == "GET").then_some(url) };
+                        self.stop_site_navigation(idx, reason, retry, push_history);
+                    } else {
+                        // A broker redirect has already stopped its old fetch.
+                        if redirect {
+                            let tab = &mut self.tabs[idx];
+                            tab.loading = None;
+                            tab.load_started = None;
+                            tab.load_phase = None;
+                            tab.initial_get = None;
+                        }
+                        if idx == self.active {
+                            self.sync_url_field();
+                            self.set_status(if full { ipc::recovery::FREE_SITE } else { reason });
+                        }
+                    }
+                    return;
+                }
+                let tab = &mut self.tabs[idx];
+                tab.handoffs = handoffs.unwrap_or_default();
+                if !redirect {
+                    tab.initial_get = (req.method == "GET" && url.is_http()).then(|| url.clone());
+                }
+            }
             self.ensure_process(idx, swap);
         }
         let tab = &mut self.tabs[idx];
@@ -1866,6 +1936,11 @@ impl App {
         let generated = tab.generated_docs > 0;
         tab.generated_docs = tab.generated_docs.saturating_sub(1);
         let Some(content) = tab.content.as_ref() else { return false };
+        #[cfg(target_os = "android")]
+        if sites::refuse_commit(content.site(), url, generated, tab.nav_not_replayable, tab.redirect_swapped) {
+            self.stop_site_navigation(idx, ipc::recovery::SITE, None, false);
+            return true;
+        }
         let key = sites::commit_swap(content.site(), content.process_shared(), url, generated, tab.redirect_swapped);
         let Some(key) = key.filter(|k| !content.process_hosts(k)) else {
             tab.redirect_swapped = false;
@@ -1896,6 +1971,11 @@ impl App {
         {
             let tab = &mut self.tabs[idx];
             tab.reset_page_state();
+            #[cfg(target_os = "android")]
+            {
+                tab.handoffs = 0;
+                tab.initial_get = None;
+            }
             if let Some(frame) = &mut tab.frame { frame.video.clear(); }
             // A consent click that navigated (consent pages) keeps its
             // indicator on the page it led to.
@@ -1990,7 +2070,7 @@ impl App {
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
             #[cfg(target_os = "android")]
-            let push = tab.renderer_unavailable && tab.retry_push;
+            let push = tab.renderer_error.is_some() && tab.retry_push;
             #[cfg(not(target_os = "android"))]
             let push = false;
             self.navigate_tab(idx, &url, push);
@@ -2474,13 +2554,27 @@ impl App {
             FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
             FromContent::Consent(ev) => self.on_consent(idx, ev),
             FromContent::Crashed(reason) => {
-                crash::event(format_args!("tab crash tab={idx}: {reason}"));
-                crash::save_tab_crash(&reason);
+                #[cfg(target_os = "android")]
+                let report = reason != ipc::recovery::FULL;
+                #[cfg(not(target_os = "android"))]
+                let report = true;
+                if report {
+                    crash::event(format_args!("tab crash tab={idx}: {reason}"));
+                    crash::save_tab_crash(&reason);
+                }
                 // A failed launch queues another crash synchronously. If the
                 // error page itself cannot start, wait for a user navigation
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
                 let recovery = tab.content.as_mut().and_then(|c| c.recovery_url.take());
+                #[cfg(target_os = "android")]
+                if crate::lab::preview() && crate::lab::isolated() {
+                    let pending = if tab.nav_not_replayable { None } else { tab.loading.clone() };
+                    let push = tab.retry_push && pending.is_some() && recovery.is_none();
+                    let retry = recovery.or_else(|| pending.map(|url| tab.initial_get.take().unwrap_or(url)));
+                    self.stop_site_navigation(idx, &reason, retry, push);
+                    return;
+                }
                 // On Android the browser itself can paint a recovery message.
                 // Never start a renderer just to describe a failed binding.
                 #[cfg(target_os = "android")]
@@ -2491,11 +2585,6 @@ impl App {
                 if let Some(url) = recovery {
                     tab.content = None;
                     tab.discarded = true;
-                    #[cfg(target_os = "android")]
-                    {
-                        tab.renderer_unavailable = crate::lab::preview();
-                        tab.retry_push &= tab.loading.as_ref() == Some(&url);
-                    }
                     tab.frame = None;
                     tab.view = None;
                     tab.loading = None;

@@ -1814,6 +1814,15 @@ impl Worker {
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
             && !no_page_layers();
+        // Android transports the base canvas through shared memory. Full
+        // screen overlays would otherwise need separate black/white rasters
+        // and several copies of the RGBA bands in each IPC message. Use
+        // the existing single-canvas path and repaint at the next scroll.
+        #[cfg(target_os = "android")]
+        let layered = layered && !(crate::lab::isolated() && page.display_list.fixed_bounds.iter().any(|r| {
+            let visible = r.intersect(&Rect::new(0.0, 0.0, vp.width, vp.height));
+            visible.w * visible.h >= vp.width * vp.height * 0.5
+        }));
         let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
         scrollstats::end(Stat::PlanUs, plan_t);
@@ -2069,6 +2078,20 @@ impl Worker {
                 if !overlays.is_empty() { layers.push(Arc::new(overlays)); }
             }
         }
+        // Several smaller layers can also exceed a mobile frame budget.
+        // Flatten them at the painted scroll offset before encoding. Leave
+        // the base cache clean and force repaint when the viewport moves.
+        #[cfg(target_os = "android")]
+        let (frame_pixels, scroll_dependent) = if crate::lab::isolated()
+            && layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.approx_bytes())) > 4 << 20
+        {
+            drop(frame_pixels);
+            let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
+            layers.clear();
+            (Some(Pixels::from_canvas(&mut canvas)), true)
+        } else {
+            (frame_pixels, scroll_dependent)
+        };
         self.cache = Some(PaintCache { fixed_split, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");

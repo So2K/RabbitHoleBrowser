@@ -34,6 +34,7 @@ class FixtureServer(ThreadingHTTPServer):
             "/tone.ogg": ("audio/ogg", (MEDIA / "tone.ogg").read_bytes()),
             "/sticky": (HTML, (HERE / "sticky.html").read_bytes()),
             "/select": (HTML, (HERE / "select.html").read_bytes()),
+            "/notice": (HTML, (HERE / "notice.html").read_bytes()),
         }
         self.boundary = boundary
         self.home = (LAB / "page.html").read_bytes().replace(
@@ -43,6 +44,8 @@ class FixtureServer(ThreadingHTTPServer):
             B: session.replace(b"{{site}}", b"B"),
         }
         super().__init__((A, port), FixtureHandler)
+        self.isolation = (HERE / "isolation.html").read_bytes().replace(
+            b"{{peer}}", f"http://{B}:{self.server_port}".encode("ascii"))
 
     def handle_error(self, request, client_address):
         # Browser cancellation and malformed traffic must not produce request logs.
@@ -73,9 +76,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def redirect(self, host, path):
+    def redirect(self, host, path, status=302):
         location = f"http://{host}:{self.server.server_port}{path}"
-        self.respond(302, headers=(("Location", location),))
+        self.respond(status, headers=(("Location", location),))
 
     def cookie_ok(self, peer):
         cookies = {
@@ -88,11 +91,33 @@ class FixtureHandler(BaseHTTPRequestHandler):
         own, other = (b, a) if peer else (a, b)
         return own <= cookies and cookies.isdisjoint(other)
 
-    def do_GET(self):
+    def site(self):
         hosts = self.headers.get_all("Host", [])
         authority = hosts[0].lower() if len(hosts) == 1 else ""
         host, separator, port = authority.partition(":")
         if host not in (A, B) or (separator and port != str(self.server.server_port)):
+            return None
+        return host
+
+    def do_POST(self):
+        body = b"sample=one"
+        forward = self.site() == A and self.path in ("/keep-post", "/become-get")
+        if not forward and (self.site() != B or self.path != "/submitted"):
+            self.respond(404)
+        elif self.headers.get_all("Content-Length") != [str(len(body))] or self.rfile.read(len(body)) != body:
+            self.respond(400)
+        elif self.path == "/keep-post":
+            self.redirect(B, "/submitted", 307)
+        elif self.path == "/become-get":
+            self.redirect(B, "/session-land", 303)
+        else:
+            self.respond(200, HTML, b'<!doctype html><meta name="viewport" content="width=device-width">'
+                         b'<link rel="stylesheet" href="/checks.css"><header><h1>Site B</h1>'
+                         b'<p>Sample POST received</p></header>')
+
+    def do_GET(self):
+        host = self.site()
+        if host is None:
             self.respond(404)
             return
 
@@ -104,6 +129,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.respond(200, HTML, self.server.boundary, (("Set-Cookie", site_cookie("B")),))
         elif path == "/return" and not peer:
             self.respond(200, HTML, self.server.boundary)
+        elif path == "/isolation" and not peer:
+            self.respond(200, HTML, self.server.isolation)
+        elif path in (f"/hops/{n}" for n in range(1, 21)):
+            steps = int(path.rsplit("/", 1)[1])
+            self.redirect(A if peer else B, f"/hops/{steps - 1}" if steps > 1 else "/session-land")
         elif not peer and path in ("/redirect", "/popup"):
             self.redirect(B, "/other" if path == "/redirect" else "/new")
         elif peer and path == "/back":
@@ -130,13 +160,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
 
 
 def check_server(server):
-    def get(host, path, cookie=None, method="GET"):
+    def get(host, path, cookie=None, method="GET", body=None):
         connection = HTTPConnection(A, server.server_port, timeout=4)
         headers = {"Host": f"{host}:{server.server_port}"}
         if cookie is not None:
             headers["Cookie"] = cookie
         try:
-            connection.request(method, path, headers=headers)
+            connection.request(method, path, headers=headers, body=body)
             response = connection.getresponse()
             return response.status, response.headers, response.read()
         finally:
@@ -154,6 +184,16 @@ def check_server(server):
         require(status == 200 and b"a local test server" in body and b"/redirect" in body, "site A home")
         require(headers.get("Set-Cookie") == site_cookie("A"), "site A HTTP-only cookie")
         require(headers.get("Cache-Control") == "no-store", "no-store responses")
+        require(get(A, "/isolation")[2].count(f"http://{B}:{server.server_port}/".encode()) == 2, "site B targets")
+        require(get(B, "/submitted", method="POST", body=b"sample=one")[0] == 200, "site B receives sample")
+        require(get(B, "/submitted", method="POST", body=b"sample=two")[0] == 400, "reject different body")
+        require(get(A, "/submitted", method="POST", body=b"sample=one")[0] == 404, "site A never handles POST")
+        require(get(B, "/submitted")[0] == 404, "GET cannot submit the form")
+        require(get(A, "/keep-post", method="POST", body=b"sample=one")[0] == 307, "preserve POST")
+        require(get(A, "/become-get", method="POST", body=b"sample=one")[0] == 303, "replace POST")
+        require(get(A, "/hops/20")[1]["Location"] == f"http://{B}:{server.server_port}/hops/19", "handoffs")
+        require(get(A, "/hops/21")[0] == 404, "bounded chain")
+        require(b"Test notice" in get(A, "/notice")[2], "delayed overlay")
         boundary = (LAB / "sites.html").read_bytes().replace(b"127.0.0.2", b"localhost")
         require(b"location.hostname==='localhost'" in boundary, "site B hostname mapping")
         for path in ("/", "/other", "/new"):

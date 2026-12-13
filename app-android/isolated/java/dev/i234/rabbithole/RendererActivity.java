@@ -1,5 +1,7 @@
 package dev.i234.rabbithole;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -15,12 +17,15 @@ import android.os.UserHandle;
 import android.util.Log;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static dev.i234.rabbithole.IsolatedRenderer.*;
 
 /** Owns the service bindings for the lab and full-browser preview. */
 public abstract class RendererActivity extends MainActivity {
+    private static final int MAX_CLOSED_RENDERERS = 6;
+    private final ArrayDeque<RendererIdentity> closedRenderers = new ArrayDeque<>(MAX_CLOSED_RENDERERS);
     private final ConcurrentHashMap<Integer, Link> links = new ConcurrentHashMap<>();
     private final boolean[] occupied = new boolean[SLOTS.length];
     private int nextSlot;
@@ -46,6 +51,68 @@ public abstract class RendererActivity extends MainActivity {
     public final int rendererPid(int id) {
         Link link = links.get(id);
         return link == null ? 0 : link.pid;
+    }
+
+    /** Called off the UI thread after an unexpected disconnect. */
+    public final int rendererExitReason(int id) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 0;
+        RendererIdentity renderer = null;
+        synchronized (closedRenderers) {
+            for (RendererIdentity closed : closedRenderers) {
+                if (closed.id == id) {
+                    renderer = closed;
+                    break;
+                }
+            }
+        }
+        return renderer == null ? 0 : Api30.exitReason(this, renderer);
+    }
+
+    /** Binder-authenticated identity, without a reference to the closed connection. */
+    private static final class RendererIdentity {
+        final int id, pid, uid, slot;
+        final long startedAt, closedAt;
+
+        RendererIdentity(int id, int pid, int uid, int slot, long startedAt, long closedAt) {
+            this.id = id;
+            this.pid = pid;
+            this.uid = uid;
+            this.slot = slot;
+            this.startedAt = startedAt;
+            this.closedAt = closedAt;
+        }
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.R)
+    private static final class Api30 {
+        static int exitReason(Context context, RendererIdentity renderer) {
+            try {
+                ActivityManager manager = context.getSystemService(ActivityManager.class);
+                if (manager == null) return 0;
+                String packageName = context.getPackageName();
+                String processName = packageName + ":renderer" + renderer.slot;
+                String serviceName = processName + ":" + SLOTS[renderer.slot].getName();
+                for (ApplicationExitInfo info : manager.getHistoricalProcessExitReasons(packageName, renderer.pid, 3)) {
+                    long timestamp = info.getTimestamp();
+                    // Android may record the exit shortly after the connection closes.
+                    if (timestamp < renderer.startedAt || timestamp > renderer.closedAt + 1000
+                            || info.getPid() != renderer.pid || info.getRealUid() != renderer.uid
+                            || !(processName.equals(info.getProcessName()) || serviceName.equals(info.getProcessName()))) {
+                        continue;
+                    }
+                    switch (info.getReason()) {
+                        case ApplicationExitInfo.REASON_LOW_MEMORY: return 1;
+                        case ApplicationExitInfo.REASON_CRASH_NATIVE: return 2;
+                        case ApplicationExitInfo.REASON_CRASH: return 3;
+                        case ApplicationExitInfo.REASON_ANR: return 4;
+                        default: return 0;
+                    }
+                }
+            } catch (RuntimeException e) {
+                // Exit records are best effort and may be unavailable on this device.
+            }
+            return 0;
+        }
     }
 
     public final boolean rendererReady(int id) {
@@ -100,6 +167,7 @@ public abstract class RendererActivity extends MainActivity {
         private volatile String probePath;
         private ParcelFileDescriptor socket;
         private boolean transferred;
+        private long startedAt;
 
         Link(int id, ParcelFileDescriptor socket, int port) {
             this.id = id;
@@ -187,6 +255,7 @@ public abstract class RendererActivity extends MainActivity {
             }
             uid = callerUid;
             pid = callerPid;
+            startedAt = System.currentTimeMillis();
             Log.i(TAG, "Binder id=" + id + " slot=" + slot + " app pid=" + Process.myPid()
                     + " uid=" + Process.myUid() + " renderer pid=" + pid + " uid=" + uid);
             try {
@@ -216,12 +285,24 @@ public abstract class RendererActivity extends MainActivity {
             socket = null;
         }
 
+        private synchronized void rememberClosedRenderer() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !transferred) return;
+            long closedAt = System.currentTimeMillis();
+            if (closedAt < startedAt) return;
+            RendererIdentity renderer = new RendererIdentity(id, pid, uid, slot, startedAt, closedAt);
+            synchronized (closedRenderers) {
+                if (closedRenderers.size() == MAX_CLOSED_RENDERERS) closedRenderers.removeFirst();
+                closedRenderers.addLast(renderer);
+            }
+        }
+
         @Override public void onServiceDisconnected(ComponentName name) { close(); }
         @Override public void onBindingDied(ComponentName name) { close(); }
         @Override public void onNullBinding(ComponentName name) { close(); }
 
         void close() {
             if (!links.remove(id, this)) return;
+            rememberClosedRenderer();
             closeSocket();
             if (slot >= 0) occupied[slot] = false;
             if (bound) {
