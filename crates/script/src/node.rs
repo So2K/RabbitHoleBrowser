@@ -7,6 +7,7 @@ use crate::host::*;
 use rabbithole_css::{selector::{SelectorMatcher, SelectorParser}, Selector, Tokenizer};
 use rabbithole_dom::{CustomElementRegistry, Document, Namespace, NodeData, NodeId};
 use rabbithole_js::{JsResult, JsStr, ObjectId, Realm, Value, ENUMERABLE, HIDDEN};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub const ELEMENT_NODE: f64 = 1.0;
@@ -83,7 +84,34 @@ fn node_list_from_values(realm: &mut Realm, values: Vec<Value>) -> Value {
     Value::Object(arr)
 }
 
-struct HtmlCollectionLength(usize);
+/// What a live HTMLCollection recomputes itself from.
+pub(crate) enum CollectionQuery {
+    /// "list of elements with class names" (all of them, in any order).
+    ClassNames(Vec<String>),
+    /// "list of elements with qualified name".
+    TagName(String),
+    /// "list of elements with namespace and local name".
+    TagNameNs(Option<String>, String),
+    /// `Element.children`.
+    Children,
+}
+
+/// A live collection: the query, its root and the DOM state it was last
+/// evaluated at.
+struct LiveCollection {
+    root: NodeRef,
+    query: CollectionQuery,
+    /// (document epoch, parser snapshot cursor) of the last evaluation.
+    stamp: Cell<(u64, Option<NodeId>)>,
+    /// Named own properties (id / name values) currently defined.
+    names: RefCell<Vec<String>>,
+}
+
+/// Host data of an HTMLCollection object.
+struct HtmlCollectionState {
+    len: Cell<usize>,
+    live: Option<LiveCollection>,
+}
 
 /// `length` of NodeList / HTMLCollection. Array-backed lists and the
 /// ordinary objects used by native HTMLCollection share this accessor.
@@ -94,21 +122,110 @@ fn collection_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
     if let rabbithole_js::ObjectKind::Array { length, .. } = realm.obj(object).kind {
         return Ok(Value::Number(length as f64));
     }
-    if let Some(length) = realm.host_data::<HtmlCollectionLength>(object) {
-        return Ok(Value::Number(length.0 as f64));
+    refresh_collection(realm, object);
+    if let Some(state) = realm.host_data::<HtmlCollectionState>(object) {
+        return Ok(Value::Number(state.len.get() as f64));
     }
     Err(realm.throw_type_error("Illegal invocation"))
 }
 
-pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
-    let values: Vec<Value> = nodes.iter().map(|n| wrap(realm, *n)).collect();
-    let p = proto("HTMLCollection");
-    // An HTMLCollection is a platform object with a prototype accessor,
-    // so its length is not subject to Array's non-configurable own slot.
-    let collection = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(collection, Box::new(HtmlCollectionLength(values.len())));
+fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
+    let root = live.root;
+    match &live.query {
+        CollectionQuery::Children => {
+            let mut kids = element_children_of(root);
+            if let Some(position) = parser_snapshot_position(root.doc) {
+                kids.retain(|child| parser_node_is_visible(Some(position), child.node));
+            }
+            kids
+        }
+        CollectionQuery::ClassNames(classes) => with_doc(root.doc, |doc| {
+            // Document-wide lookups of a rare class go through the class index.
+            if root.node == Document::ROOT && !classes.is_empty() {
+                if let Some(c) = doc.class_candidates(&classes[0]) {
+                    let mut c = c.to_vec();
+                    c.retain(|&d| doc.element(d).map(|e| classes.iter().all(|k| e.has_class(k))).unwrap_or(false));
+                    doc.retain_descendants_in_order(Document::ROOT, &mut c);
+                    return c.into_iter().map(|d| NodeRef { doc: root.doc, node: d }).collect();
+                }
+            }
+            doc.descendants(root.node)
+                .skip(1)
+                .filter(|&d| doc.element(d).map(|e| !classes.is_empty() && classes.iter().all(|c| e.has_class(c))).unwrap_or(false))
+                .map(|d| NodeRef { doc: root.doc, node: d })
+                .collect::<Vec<_>>()
+        }),
+        CollectionQuery::TagName(name) => {
+            // DOM "list of elements with qualified name": in an HTML document,
+            // HTML elements match the lower-cased name and other elements the
+            // name as given.
+            let lower = name.to_ascii_lowercase();
+            with_doc(root.doc, |doc| {
+                let html_doc = doc.is_html;
+                doc.descendants(root.node)
+                    .skip(1)
+                    .filter(|&d| {
+                        let Some(e) = doc.element(d) else { return false };
+                        if e.tag.starts_with('#') {
+                            return false;
+                        }
+                        if name == "*" {
+                            return true;
+                        }
+                        let matches = |q: &str| match &e.prefix {
+                            Some(p) => q.len() == p.len() + 1 + e.tag.len() && q.starts_with(p.as_str()) && q.as_bytes()[p.len()] == b':' && q.ends_with(e.tag.as_str()),
+                            None => q == e.tag,
+                        };
+                        if html_doc && e.ns == rabbithole_dom::Namespace::Html {
+                            matches(&lower)
+                        } else {
+                            matches(name)
+                        }
+                    })
+                    .map(|d| NodeRef { doc: root.doc, node: d })
+                    .collect::<Vec<_>>()
+            })
+        }
+        CollectionQuery::TagNameNs(ns, local) => with_doc(root.doc, |doc| {
+            doc.descendants(root.node)
+                .skip(1)
+                .filter(|&d| {
+                    let Some(e) = doc.element(d) else { return false };
+                    if e.tag.starts_with('#') {
+                        return false;
+                    }
+                    let ns_ok = ns.as_deref() == Some("*") || e.ns.uri() == ns.as_deref();
+                    ns_ok && (local == "*" || e.tag == *local)
+                })
+                .map(|d| NodeRef { doc: root.doc, node: d })
+                .collect::<Vec<_>>()
+        }),
+    }
+}
+
+fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
+    let epoch = with_doc(live.root.doc, |doc| doc.epoch());
+    // Only `children` hides nodes the parser has not yet reached.
+    let cursor = match live.query {
+        CollectionQuery::Children => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
+        _ => None,
+    };
+    (epoch, cursor)
+}
+
+/// Write `nodes` into `collection` as indexed and named own properties,
+/// replacing the `old_len` indices and `old_names` of the previous state.
+fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String]) -> Vec<String> {
+    for name in old_names {
+        let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::str(name));
+    }
+    for index in nodes.len()..old_len {
+        let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::index(index as u32));
+    }
+    let mut named = Vec::new();
     // Named access by id / name.
-    for (index, (n, v)) in nodes.iter().zip(values.iter()).enumerate() {
+    for (index, n) in nodes.iter().enumerate() {
+        let v = wrap(realm, *n);
         let key = rabbithole_js::PropertyKey::index(index as u32);
         realm.define_property(collection, key, v.clone(), rabbithole_js::ALL);
         let names = with_doc(n.doc, |doc| {
@@ -125,8 +242,60 @@ pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
             if !name.is_empty() && name != "length" && name.parse::<u32>().is_err()
                 && !realm.obj(collection).props.contains(&rabbithole_js::PropertyKey::str(&name)) {
                 realm.define_property(collection, name.as_str(), v.clone(), HIDDEN);
+                named.push(name);
             }
         }
+    }
+    named
+}
+
+/// Bring a live collection up to date with the DOM. A no-op for static
+/// collections, and for live ones whose document did not change since the
+/// last evaluation (one epoch comparison).
+///
+/// Indexed and named own properties are plain data properties rewritten
+/// here, so `collection[i]` / `collection.name` read without going through
+/// `length`, `item()`, `namedItem()` or iteration see the state of the last
+/// refresh; the DOM operations that need the current list refresh first.
+pub(crate) fn refresh_collection(realm: &mut Realm, collection: ObjectId) {
+    let Some(state) = realm.host_data::<HtmlCollectionState>(collection) else { return };
+    let Some(live) = &state.live else { return };
+    let stamp = collection_stamp(live);
+    if live.stamp.get() == stamp {
+        return;
+    }
+    let nodes = collection_nodes(live);
+    let old_len = state.len.get();
+    let old_names = live.names.replace(Vec::new());
+    let named = fill_collection(realm, collection, &nodes, old_len, &old_names);
+    let state = realm.host_data::<HtmlCollectionState>(collection).expect("collection state");
+    let live = state.live.as_ref().expect("live collection");
+    state.len.set(nodes.len());
+    live.stamp.set(stamp);
+    *live.names.borrow_mut() = named;
+}
+
+pub(crate) fn html_collection(realm: &mut Realm, nodes: Vec<NodeRef>) -> Value {
+    new_collection(realm, &nodes, None)
+}
+
+/// A live HTMLCollection over `query` evaluated from `root`.
+pub(crate) fn live_html_collection(realm: &mut Realm, root: NodeRef, query: CollectionQuery) -> Value {
+    let live = LiveCollection { root, query, stamp: Cell::new((0, None)), names: RefCell::new(Vec::new()) };
+    let nodes = collection_nodes(&live);
+    live.stamp.set(collection_stamp(&live));
+    new_collection(realm, &nodes, Some(live))
+}
+
+fn new_collection(realm: &mut Realm, nodes: &[NodeRef], live: Option<LiveCollection>) -> Value {
+    let p = proto("HTMLCollection");
+    // An HTMLCollection is a platform object with a prototype accessor,
+    // so its length is not subject to Array's non-configurable own slot.
+    let collection = realm.new_object_with_proto(Some(p));
+    realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }));
+    let named = fill_collection(realm, collection, nodes, 0, &[]);
+    if let Some(live) = realm.host_data::<HtmlCollectionState>(collection).and_then(|s| s.live.as_ref()) {
+        *live.names.borrow_mut() = named;
     }
     Value::Object(collection)
 }
@@ -1752,11 +1921,7 @@ fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 
 fn n_children(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "children")?;
-    let mut kids = element_children_of(n);
-    if let Some(position) = parser_snapshot_position(n.doc) {
-        kids.retain(|child| parser_node_is_visible(Some(position), child.node));
-    }
-    Ok(html_collection(realm, kids))
+    Ok(live_html_collection(realm, n, CollectionQuery::Children))
 }
 
 fn relative_node(
@@ -2373,37 +2538,8 @@ fn n_query_selector_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
 
 fn n_get_elements_by_tag_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "getElementsByTagName")?;
-    // DOM "list of elements with qualified name": in an HTML document, HTML
-    // elements match the lower-cased name and other elements the name as
-    // given.
     let name = arg_str(realm, args, 0)?;
-    let lower = name.to_ascii_lowercase();
-    let found = with_doc(n.doc, |doc| {
-        let html_doc = doc.is_html;
-        doc.descendants(n.node)
-            .skip(1)
-            .filter(|&d| {
-                let Some(e) = doc.element(d) else { return false };
-                if e.tag.starts_with('#') {
-                    return false;
-                }
-                if name == "*" {
-                    return true;
-                }
-                let matches = |q: &str| match &e.prefix {
-                    Some(p) => q.len() == p.len() + 1 + e.tag.len() && q.starts_with(p.as_str()) && q.as_bytes()[p.len()] == b':' && q.ends_with(e.tag.as_str()),
-                    None => q == e.tag,
-                };
-                if html_doc && e.ns == rabbithole_dom::Namespace::Html {
-                    matches(&lower)
-                } else {
-                    matches(&name)
-                }
-            })
-            .map(|d| NodeRef { doc: n.doc, node: d })
-            .collect::<Vec<_>>()
-    });
-    Ok(html_collection(realm, found))
+    Ok(live_html_collection(realm, n, CollectionQuery::TagName(name)))
 }
 
 /// DOM "list of elements with namespace and local name": `*` matches any
@@ -2418,43 +2554,13 @@ fn n_get_elements_by_tag_name_ns(realm: &mut Realm, this: Value, args: &[Value])
         _ => Some(arg_str(realm, args, 0)?).filter(|s| !s.is_empty()),
     };
     let local = arg_str(realm, args, 1)?;
-    let found = with_doc(n.doc, |doc| {
-        doc.descendants(n.node)
-            .skip(1)
-            .filter(|&d| {
-                let Some(e) = doc.element(d) else { return false };
-                if e.tag.starts_with('#') {
-                    return false;
-                }
-                let ns_ok = ns.as_deref() == Some("*") || e.ns.uri() == ns.as_deref();
-                ns_ok && (local == "*" || e.tag == local)
-            })
-            .map(|d| NodeRef { doc: n.doc, node: d })
-            .collect::<Vec<_>>()
-    });
-    Ok(html_collection(realm, found))
+    Ok(live_html_collection(realm, n, CollectionQuery::TagNameNs(ns, local)))
 }
 
 fn n_get_elements_by_class_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "getElementsByClassName")?;
     let classes: Vec<String> = arg_str(realm, args, 0)?.split_ascii_whitespace().map(|s| s.to_string()).collect();
-    let found = with_doc(n.doc, |doc| {
-        // Document-wide lookups of a rare class go through the class index.
-        if n.node == Document::ROOT && !classes.is_empty() {
-            if let Some(c) = doc.class_candidates(&classes[0]) {
-                let mut c = c.to_vec();
-                c.retain(|&d| doc.element(d).map(|e| classes.iter().all(|k| e.has_class(k))).unwrap_or(false));
-                doc.retain_descendants_in_order(Document::ROOT, &mut c);
-                return c.into_iter().map(|d| NodeRef { doc: n.doc, node: d }).collect();
-            }
-        }
-        doc.descendants(n.node)
-            .skip(1)
-            .filter(|&d| doc.element(d).map(|e| !classes.is_empty() && classes.iter().all(|c| e.has_class(c))).unwrap_or(false))
-            .map(|d| NodeRef { doc: n.doc, node: d })
-            .collect::<Vec<_>>()
-    });
-    Ok(html_collection(realm, found))
+    Ok(live_html_collection(realm, n, CollectionQuery::ClassNames(classes)))
 }
 
 // CharacterData
@@ -2667,6 +2773,9 @@ fn fragment_get_element_by_id(realm: &mut Realm, this: Value, args: &[Value]) ->
 }
 
 pub(crate) fn define_hidden_method_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(object) = this.as_object() {
+        refresh_collection(realm, object);
+    }
     let i = realm.to_number(arg(args, 0))?;
     if i < 0.0 || i.is_nan() {
         return Ok(Value::Null);
@@ -2676,6 +2785,9 @@ pub(crate) fn define_hidden_method_item(realm: &mut Realm, this: Value, args: &[
 }
 
 fn collection_named_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(object) = this.as_object() {
+        refresh_collection(realm, object);
+    }
     let name = arg_str(realm, args, 0)?;
     let v = realm.get(this, rabbithole_js::PropertyKey::str(&name))?;
     Ok(if v.is_undefined() { Value::Null } else { v })
@@ -2931,4 +3043,150 @@ pub(crate) fn install_get_elements_by(realm: &mut Realm, p: ObjectId) {
     realm.define_method(p, "getElementsByTagName", 1, n_get_elements_by_tag_name);
     realm.define_method(p, "getElementsByTagNameNS", 2, n_get_elements_by_tag_name_ns);
     realm.define_method(p, "getElementsByClassName", 1, n_get_elements_by_class_name);
+}
+
+#[cfg(test)]
+mod live_collection_tests {
+    use crate::tests::{run, setup};
+
+    fn check(html: &str, script: &str, expected: &[&str]) {
+        let (mut env, mut host) = setup(html);
+        let out = run(&mut env, &mut host, script);
+        assert_eq!(out, expected);
+        assert!(env.errors().is_empty(), "{:?}", env.errors());
+    }
+
+    #[test]
+    fn class_name_collection_follows_removal_insertion_and_class_changes() {
+        check("", r#"
+            const d = document.createElement('div'); document.body.appendChild(d);
+            d.innerHTML = '<p class=x></p><p class=x></p>';
+            const c = d.getElementsByClassName('x');
+            console.log(c.length);
+            d.removeChild(d.firstChild);
+            console.log(c.length);
+            d.appendChild(document.createElement('p')).className = 'x y';
+            console.log(c.length, c[1].className);
+            c[0].className = '';
+            console.log(c.length, c.item(0).className, c.item(5));
+            c[0].classList.remove('x');
+            console.log(c.length);
+            d.firstChild.classList.add('x');
+            console.log(c.length);
+            d.innerHTML = '<i class=x></i><b class="x"></b><b></b>';
+            console.log(c.length, c[0].tagName, c[1].tagName);
+            d.innerHTML = '';
+            console.log(c.length, c.item(0), c[0]);
+        "#, &["2", "1", "2 x y", "1 x y null", "0", "1", "2 I B", "0 null undefined"]);
+    }
+
+    #[test]
+    fn removal_loop_terminates() {
+        check("", r#"
+            const d = document.createElement('div'); document.body.appendChild(d);
+            d.innerHTML = '<p class=x></p>'.repeat(50);
+            const c = d.getElementsByClassName('x');
+            let n = 0;
+            while (c.length) { c[0].remove(); n++; }
+            console.log(n, d.childNodes.length);
+            document.body.innerHTML = '<p class=x></p><p class=x></p><p class=x></p>';
+            let m = 0;
+            for (let b = document.getElementsByClassName('x'); b.length > 0;) { b[0].remove(); m++; }
+            console.log(m);
+        "#, &["50 0", "3"]);
+    }
+
+    #[test]
+    fn detached_roots_and_template_content() {
+        check("", r#"
+            const root = document.createElement('div');
+            const c = root.getElementsByTagName('span');
+            console.log(c.length);
+            root.innerHTML = '<span></span><div><span></span></div>';
+            console.log(c.length);
+            root.firstChild.remove();
+            console.log(c.length);
+            const t = document.createElement('template');
+            t.innerHTML = '<div><span class=k></span></div>';
+            const tr = t.content.firstChild;
+            const tc = tr.getElementsByClassName('k');
+            console.log(tc.length);
+            tr.firstChild.remove();
+            console.log(tc.length);
+            tr.appendChild(document.createElement('b')).className = 'k';
+            console.log(tc.length);
+            const other = document.implementation.createHTMLDocument('x');
+            const oc = other.getElementsByTagName('em');
+            other.body.appendChild(other.createElement('em'));
+            console.log(oc.length);
+            other.body.innerHTML = '';
+            console.log(oc.length);
+        "#, &["0", "2", "1", "1", "0", "1", "1", "0"]);
+    }
+
+    #[test]
+    fn tag_name_and_namespace_variants_are_live() {
+        check("", r#"
+            const d = document.createElement('div'); document.body.appendChild(d);
+            const byTag = d.getElementsByTagName('A');
+            const all = d.getElementsByTagName('*');
+            const bySvg = d.getElementsByTagNameNS('http://www.w3.org/2000/svg', 'circle');
+            const docTag = document.getElementsByTagName('a');
+            console.log(byTag.length, all.length, bySvg.length, docTag.length);
+            d.innerHTML = '<a></a><svg><circle></circle></svg>';
+            console.log(byTag.length, all.length, bySvg.length, docTag.length);
+            d.querySelector('circle').remove();
+            d.firstChild.remove();
+            console.log(byTag.length, all.length, bySvg.length, docTag.length);
+        "#, &["0 0 0 0", "1 3 1 1", "0 1 0 0"]);
+    }
+
+    #[test]
+    fn item_named_item_iteration_and_children_are_live() {
+        check("", r#"
+            const d = document.createElement('div'); document.body.appendChild(d);
+            d.innerHTML = '<p id=a class=x></p><p name=b class=x></p>';
+            const c = d.getElementsByClassName('x');
+            console.log(c.namedItem('a') === d.firstChild, c.namedItem('b') === d.lastChild, c.a === d.firstChild);
+            d.firstChild.remove();
+            console.log(c.namedItem('a'), c.namedItem('b') === d.firstChild);
+            d.insertAdjacentHTML('beforeend', '<p class=x id=z></p>');
+            console.log([...c].map(e => e.id || e.getAttribute('name')).join());
+            const ids = [];
+            for (const e of c) ids.push(e.id || 'n');
+            console.log(ids.join(), Array.from(c).length);
+            c.forEach((e, i) => { if (i === 0) e.remove(); });
+            console.log(c.item(0).id, c.length);
+            const kids = d.children;
+            console.log(kids.length);
+            d.appendChild(document.createElement('i'));
+            console.log(kids.length, kids.item(kids.length - 1).tagName);
+            d.textContent = '';
+            console.log(kids.length, d.children === d.children);
+        "#, &["true true true", "null true", "b,z", "n,z 2", "z 1", "1", "2 I", "0 false"]);
+    }
+
+    /// Micro-benchmark, run by hand: `cargo test --release -p rabbithole-script bench_live_collections -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_live_collections() {
+        let (mut env, mut host) = setup("<div></div><div></div><div></div><div></div><div></div><span></span>");
+        let out = run(&mut env, &mut host, r#"
+            let t = Date.now(), x = 0;
+            for (let i = 0; i < 100000; i++) { const c = document.getElementsByTagName('div'); x += c.length; x += c[0] ? 1 : 0; }
+            console.log('no-mutation ms', Date.now() - t);
+            const holder = document.createElement('div'); document.body.appendChild(holder);
+            t = Date.now();
+            for (let i = 0; i < 100000; i++) { holder.setAttribute('data-i', i); const c = document.getElementsByTagName('div'); x += c.length; x += c[0] ? 1 : 0; }
+            console.log('mutation ms', Date.now() - t);
+            const held = document.getElementsByTagName('div');
+            t = Date.now();
+            for (let i = 0; i < 100000; i++) { holder.setAttribute('data-i', i); x += held.length; }
+            console.log('held+mutation ms', Date.now() - t);
+            t = Date.now();
+            for (let i = 0; i < 100000; i++) { x += held.length; }
+            console.log('held no-mutation ms', Date.now() - t);
+        "#);
+        println!("{out:?}");
+    }
 }
