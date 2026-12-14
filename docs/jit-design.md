@@ -332,7 +332,11 @@ llaman (`ensure_compiled` → `compile_lazy`; el resultado se comparte en
   usando `frame.pc - 1`, restaura la cadena de scopes, deja la excepción en el
   slot `nregs + stack_depth` y salta al `target`; si no hay manejador, saca el
   frame y sigue con el llamador; al llegar a un frame `entry` devuelve `Err` al
-  código Rust que hizo la llamada. Un timeout del watchdog (`terminating`) no
+  código Rust que hizo la llamada. El primer vencimiento del
+  presupuesto de una tarea es una excepción `Error("Script execution timed
+  out")` corriente, capturable (también desde código nativo: el error vuelve
+  por `tick_slow_jit`/`safepoint` al desenrollado). Si la tarea sigue activa
+  tras el periodo de gracia, el corte duro (`terminating`, `RangeError`) no
   es capturable.
 - `finally` se compila **inline** en cada salida (return/break/continue/caída)
   más un manejador catch-all que relanza. No hay instrucciones especiales de

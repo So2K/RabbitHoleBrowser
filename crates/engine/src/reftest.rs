@@ -232,8 +232,8 @@ fn finish_render(engine: &Engine, page: &mut crate::Page, max_wait: Duration) ->
 }
 
 fn check_watchdog(page: &crate::Page) -> Result<(), String> {
-    if page.script.watchdog_abort_count() > 0 {
-        Err("script watchdog aborted before the reftest snapshot".into())
+    if page.script.watchdog_expiry_count() > 0 {
+        Err("script watchdog expired before the reftest snapshot".into())
     } else {
         Ok(())
     }
@@ -251,7 +251,7 @@ fn dispatch_rendered(engine: &Engine, page: &mut crate::Page, deadline: Instant)
         host.realm().begin_task();
         host.realm().set_deadline(Some(deadline.min(Instant::now() + task_budget)));
         let result = host.eval_for_console(&mut env, "document.documentElement.dispatchEvent(new Event('TestRendered', {bubbles:true}))");
-        if host.watchdog_abort_count() == 0 {
+        if host.watchdog_expiry_count() == 0 {
             // Complete this dispatch's microtask checkpoint before any rAF.
             // run_jobs normally starts fresh tasks; keep this checkpoint on
             // one explicit deadline, then restore the page's original budget.

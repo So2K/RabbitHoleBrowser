@@ -1676,14 +1676,23 @@ impl Realm {
 
     /// The watchdog part of a safe point, for hosts running long work on
     /// behalf of a script outside the interpreter loop (WebAssembly loops
-    /// poll it): past the deadline, an uncatchable "Script execution timed
-    /// out" error to propagate.
+    /// poll it). Past the deadline: when the task has a grace period pending
+    /// (see [`Realm::set_watchdog_grace`]) the first expiry returns an
+    /// ordinary catchable `Error("Script execution timed out")` and moves the
+    /// deadline to now + grace; otherwise, and when the grace period runs out,
+    /// an uncatchable `RangeError` with the same message (and `terminating`).
     pub fn check_watchdog(&mut self) -> JsResult<()> {
         if self.heap.live_count > self.heap_limit {
             return Err(self.out_of_memory());
         }
         if self.wall_deadline().is_some_and(|d| std::time::Instant::now() >= d) {
-            if !self.terminating { self.watchdog_aborts = self.watchdog_aborts.saturating_add(1); }
+            if !self.terminating {
+                if !self.expired_this_task {
+                    self.expired_this_task = true;
+                    self.watchdog_expiries = self.watchdog_expiries.saturating_add(1);
+                }
+                self.watchdog_aborts = self.watchdog_aborts.saturating_add(1);
+            }
             self.terminating = true;
             return Err(self.new_error("RangeError", "Script execution timed out"));
         }
@@ -1693,6 +1702,17 @@ impl Realm {
                     return Ok(());
                 }
                 if !self.terminating {
+                    if let Some(g) = self.grace_pending.take() {
+                        self.deadline = Some(self.watch_now() + g);
+                        crate::regex::set_deadline(Some(std::time::Instant::now() + g));
+                        self.expired_this_task = true;
+                        self.watchdog_expiries = self.watchdog_expiries.saturating_add(1);
+                        return Err(self.new_error("Error", "Script execution timed out"));
+                    }
+                    if !self.expired_this_task {
+                        self.expired_this_task = true;
+                        self.watchdog_expiries = self.watchdog_expiries.saturating_add(1);
+                    }
                     self.watchdog_aborts = self.watchdog_aborts.saturating_add(1);
                 }
                 self.terminating = true;

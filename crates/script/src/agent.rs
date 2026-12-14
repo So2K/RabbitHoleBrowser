@@ -57,6 +57,7 @@ impl Agent {
     pub fn new_for_page() -> Agent {
         let mut realm = Realm::new();
         realm.set_task_budget(Some(crate::task_budget()));
+        realm.set_watchdog_grace(Some(crate::task_grace()));
         Agent::new(realm)
     }
 
