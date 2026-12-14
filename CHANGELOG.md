@@ -6,6 +6,40 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.71
+
+Android no longer discards background tabs when the app is hidden; only
+memory pressure reported by the system does. Paused MSE video shows its
+first picture and the picture at a paused seek target.
+
+A script task that exceeds its time budget (now 30 s, previously 5 s) first
+receives a catchable `Error("Script execution timed out")`, so `catch` and
+`finally` run. A task that keeps running 5 s after that error is stopped as
+before.
+
+Dynamic scripts with `async = false` run in insertion order, and new
+script elements report `async` as true. `fetch()` and `new Request()` read
+a Request's internal state instead of properties defined on the instance.
+`getElementsByClassName`, `getElementsByTagName(NS)` and `children` are live
+collections. Window proxies passed between same-origin frames without a
+shared realm keep their identity instead of failing to clone.
+`unhandledrejection` and `rejectionhandled` events are dispatched. Script
+`fetch`, XHR and EventSource requests wait up to 300 s between reads, so
+long-poll connections are no longer cut after 15 s; navigations keep the
+15 s limit.
+
+CSS layout gains 166 WPT reftests on the 0.2.70 corpus run recorded in
+[the CSS-070 record](docs/benchmarks/wpt-css-2026-12-14-css-070.md):
+inline spacing and wrapping, `text-indent`, `text-overflow`, the `font`
+shorthand with CSS-wide keywords, float clearance, replaced min/max sizes,
+`fit-content()`, `stretch`, quirks-mode percentage heights, percentage
+padding in margin collapsing, aspect-ratio items and form controls in flex
+and grid, and `line-clamp`. Invalid font, list-style and line-height values
+are dropped.
+
+Agent screenshots fetch images, backgrounds and web fonts that were skipped
+during load, and agent typing reaches the focused child frame.
+
 ## 0.2.70
 
 The regular Android build now runs web content in Android
