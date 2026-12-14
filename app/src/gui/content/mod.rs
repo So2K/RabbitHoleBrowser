@@ -25,6 +25,8 @@ pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVide
 
 #[cfg(any(test, target_os = "android"))]
 pub(super) use frame::MobileLayerBudget;
+#[cfg(test)]
+pub(crate) use frame::MOBILE_LAYER_BYTES;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

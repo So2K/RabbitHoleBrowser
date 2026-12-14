@@ -103,7 +103,7 @@ container can coexist with a sticky header. When every pixel in a fixed
 band matches, the renderer can send its premultiplied colour and bounds.
 The browser blends it directly into the clipped page area. It checks row
 order, disjointness and dimensions before accepting compact layers.
-The combined overlay storage limit is 4 MiB, excluding the base canvas
+The combined overlay storage limit is 8 MiB, excluding the base canvas
 and working memory. Across a frame, at most 64 compact bands can cover
 4,194,304 pixels in total. Raster layers have a separate limit of 16,384
 bands. Before the limit applies, rows of content painted above sticky

@@ -154,9 +154,11 @@ mod tests {
 
     #[test]
     fn charge_cached_raster_and_solid_storage_together() {
-        let raster = RasterForeground::from_parts(1024, vec![0xff44_7766; 1024 * 1024]).unwrap();
+        // Exactly the 8 MiB budget, then one more band just above it.
+        assert_eq!(crate::gui::content::MOBILE_LAYER_BYTES, 2048 * 1024 * 4);
+        let raster = RasterForeground::from_parts(2048, vec![0xff44_7766; 2048 * 1024]).unwrap();
         let exact = Arc::new(PageLayer::from_bands(LayerMotion::Fixed,
-            vec![(Rect::new(0., 0., 1024., 1024.), raster)]).unwrap());
+            vec![(Rect::new(0., 0., 2048., 1024.), raster)]).unwrap());
         assert!(read(&encode(false, &[exact.clone()])).is_ok());
         let full = encode(false, &[exact.clone(), Arc::new(layer())]);
         assert!(matches!(read(&full), Err(WireError::Length(300))));

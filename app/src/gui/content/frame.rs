@@ -200,6 +200,11 @@ impl Pixels {
     }
 }
 
+/// Raster bytes of all overlay layers of one Android frame (8 MiB: a
+/// sticky advert box and a fixed banner fit beside each other).
+#[cfg(any(test, target_os = "android"))]
+pub(crate) const MOBILE_LAYER_BYTES: usize = 8 << 20;
+
 /// The same overlay storage and compositing limits apply during initial
 /// staging, when combining cached and new layers, and in the browser.
 #[cfg(any(test, target_os = "android"))]
@@ -214,7 +219,7 @@ impl MobileLayerBudget {
     pub(crate) fn new() -> Self {
         // Even many single-pixel runs must fit an independent limit on
         // per-band allocations and dispatches across the whole frame.
-        Self { remaining: 4 << 20, bands: 16384, work: Default::default() }
+        Self { remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
     }
 
     pub(crate) fn remaining(&self) -> usize { self.remaining }
