@@ -81,12 +81,17 @@ binding time window against one of ten recent in-memory identities. No
 history, process descriptions or traces are sent for this check. A missing
 record or a signal alone cannot identify a low-memory kill.
 
-The isolated browser and preview report AVC (H.264) as unavailable. Their renderer
-disables the synchronous platform probe before starting any content worker.
-This also prevents opening an AVC decoder directly from a file or an
-untyped source. The browser process and thread controls retain platform
-detection. Decoding stays in the content process. A page can offer a
-supported alternative such as VP9 in WebM. The permission set is unchanged.
+In the isolated browser and preview the browser process decodes AVC
+(H.264) for the renderer. The renderer never opens a platform codec or
+queries one: it reports AVC from the probe the browser ran once and passed
+at start-up, demuxes MP4 and MSE itself and sends access units to the
+browser, which answers with decoded pictures. The browser bounds message
+sizes, decoders per process and in all, and binds each decoder to its tab.
+It frees a decoder when the tab closes, navigates to another process or its
+renderer ends. See "H.264 across processes" in
+[the multiprocess notes](multiprocess.md). The thread control decodes in
+the application process as before. AAC is decoded by Symphonia in the
+renderer; the platform AAC fallback is not used there. The permission set is unchanged.
 
 Frame transport uses browser-owned shared buffers and bounded snapshots.
 Only valid pixel bytes are copied. The isolated preview keeps the last UI
@@ -200,10 +205,12 @@ adb shell am start -W -n "$activity" -a android.intent.action.VIEW -d http://127
     `MediaSource.isTypeSupported` first. Check VP9 and Ogg separately for
     each API. Repeat with the thread control on the same device.
 11. Open `/sources`, try the standalone MP4 and check that the timer advances
-    and the input button responds. In the isolated preview expect a media
-    error, then a blue WebM video with the second button. Repeat that button
-    on `/sources#generic`, which omits the first source's MIME type. Record
-    the selected file and outcome in the thread control too.
+    and the input button responds. Where the browser's probe found an AVC
+    decoder, both buttons select and play the green MP4 in both modes. On a
+    device without one, expect a media error, then a blue WebM video with
+    the second button. Repeat that button on `/sources#generic`, which omits
+    the first source's MIME type. Record the selected file and outcome in
+    the thread control too.
 12. On `/masthead`, scroll in both directions. Check the sticky header
     and the bottom marker during each drag as well as after release.
     Repeat on `/masthead#pin` for a fixed header and on `/masthead#shade`

@@ -168,9 +168,11 @@ the current composition. Hiding or detaching the frame revokes focus.
   blob documents are refused until an independent opaque context exists.
   Cross-process frame navigation does not intercept requests with a
   local service worker. This can break widgets, media and sign-in flows.
-- The isolated renderer does not probe the platform AVC decoder. The
-  application process and the thread comparison build retain detection.
-  See [media checks](android-preview.md).
+- The isolated renderer does not probe or open the platform AVC decoder.
+  The browser decodes H.264 for it and returns compact YUV pictures; the
+  renderer converts them and sends RGBA through its video grants as for any
+  other codec. See [media checks](android-preview.md) and "H.264 across
+  processes" in [the multiprocess notes](multiprocess.md).
 - Android OS isolation and broker checks reduce the privileges of a page.
   This development browser has partial web platform and response filtering
   coverage. Avoid sensitive accounts.

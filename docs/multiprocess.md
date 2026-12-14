@@ -452,6 +452,48 @@ only a renderer sets it, so thread mode is unchanged.
 - The forced `RH_AUDIO=null` of sandboxed renderers is gone: the renderer
   never opens a device (CoreAudio crashed under Seatbelt), only the browser does.
 
+**H.264 across processes (Android isolated renderer).** The isolated
+service has no platform codec, hardware access or extra permission, so the
+browser decodes H.264 for it, in the way Chrome brokers MediaCodec. The
+renderer keeps demuxing (MP4 and MSE), A/V sync, seeking and the video layer
+path; only the decoder object differs (`app/src/gui/ipc/android/avc.rs`,
+`crates/media/src/android_avc.rs`, messages in `protocol/avc.rs`).
+
+- The browser probes `AMediaCodec` once, on a thread started with the host,
+  and passes the result in `Hello { avc }`. The renderer answers
+  `canPlayType` and `MediaSource.isTypeSupported` from it and never queries
+  the platform itself.
+- A player's decoder sends `AvcRequest::Open { tab, epoch, decoder, config }`
+  (the avcC record), then one `Decode { seq, pts_us, data }` per access unit
+  and waits for `AvcReply::Pictures` with the same `seq`; `End` drains the
+  reordered pictures, `Flush` follows a seek and `Close` ends the decoder.
+  The tab comes from the content thread that created the player.
+- The browser runs one thread per decoder with the same `AMediaCodec` code as
+  thread mode, asking for NV12 or I420 output, and returns only the visible
+  rectangle as compact 4:2:0 (1.5 bytes per pixel, at most 8 pictures and
+  40 MiB per answer). The renderer converts it to RGBA and hands the frames to
+  its player, which shares them with the UI like any decoded picture.
+- Everything from the renderer is untrusted. Decoding caps a configuration
+  at 64 KiB and an access unit at 4 MiB. The browser accepts a coded size up
+  to 4096 per side and 4096 × 2304 pixels, at most 4 decoders and two 2160p
+  streams of pixels per process, 8 platform decoders in all, 4 queued
+  requests per decoder and 32 access units the codec has not taken; a
+  replay history keeps at most 8 MiB and a decoder holds at most 16
+  pictures (48 MiB) between answers. Exceeding a budget is a refusal
+  (`Opened { ok: false }`, or `failed` in the answer). Reusing a decoder
+  number, a request for a decoder of another tab or epoch, or more queued
+  work than a waiting renderer produces is a protocol violation and ends the
+  process.
+- Decoders belong to one process and one tab, and are never shared. They end
+  on `Close`, when their tab leaves the process (tab closed or navigated to
+  another process) and when the renderer exits or crashes; the thread then
+  stops and deletes the codec.
+- Audio is unchanged: the renderer decodes AAC-LC and the LC core of HE-AAC
+  with Symphonia and sends PCM. It no longer tries the `AMediaCodec` AAC
+  fallback, so an AAC stream Symphonia refuses is unsupported there.
+- A timeout (8 s to open, 5 s per access unit) marks the decoder failed and
+  the element reports a decode error.
+
 **Remaining gaps of video and audio.**
 
 - Every picture crosses the process boundary as CPU pixel data. When the

@@ -10,16 +10,19 @@ use the operating system for H.264 and ship without an H.264 decoder.
 | AV1 | rav1d (software) | rav1d | rav1d | rav1d |
 | VP9 | rusty_vp9 (software) | rusty_vp9 | rusty_vp9 | rusty_vp9 |
 | VP8 | no | no | no | no |
-| H.264 | Media Foundation decoder MFT (hardware where the driver offers it) | VideoToolbox | NDK `AMediaCodec` in the thread control, disabled in isolated browser pages | no |
+| H.264 | Media Foundation decoder MFT (hardware where the driver offers it) | VideoToolbox | NDK `AMediaCodec`: in the content thread (thread control), in the browser process for isolated pages | no |
 
 - H.264 is reported by `canPlayType` and `MediaSource.isTypeSupported` only
   when the platform decoder could be created at run time (a probe runs once
   per process). Without it, `avc1` is answered as unsupported.
-- In the regular Android APK and isolated Preview in this tree, the
-  renderer skips the synchronous platform AVC probe and reports no AVC
-  support. This keeps hardware discovery out of the isolated service.
-  The application process and the thread comparison build retain the
-  normal check. See [the Android checks](android-preview.md).
+- In the regular Android APK and isolated Preview the renderer never probes
+  or opens `AMediaCodec`. The browser process probes once and passes the
+  result at start-up; the renderer answers `canPlayType` and
+  `isTypeSupported` from it. It demuxes as before and sends each access
+  unit to the browser, which decodes it and returns the visible picture as
+  compact YUV for the renderer to convert (see "H.264 across processes" in
+  [the multiprocess notes](multiprocess.md)). The thread control keeps the
+  in-process decoder. See [the Android checks](android-preview.md).
 - In the Windows multiprocess build, Win32k lockdown can prevent OLE32 or
   Media Foundation from loading inside the renderer. The H.264 probe and
   platform AAC fallback then report no decoder. VP9, AV1 and the software
@@ -147,6 +150,10 @@ before considering general use. Keep the production sandbox intact.
   `AMediaCodec`). It is used only for AAC streams Symphonia refuses. HE-AAC
   streams are accepted by Symphonia, so in practice they play as the AAC-LC
   core on every platform.
+- The isolated Android renderer does not open the `AMediaCodec` fallback:
+  AAC-LC and the LC core of HE-AAC play through Symphonia there, as in the
+  thread control. An AAC stream Symphonia refuses is unsupported in that
+  renderer.
 
 ## Audio output
 
