@@ -179,23 +179,38 @@ const JS_APIS: &[(&str, &str)] = &[
 /// Default watchdog budget of one task (a timer callback, event listener,
 /// animation frame callback, message or microtask checkpoint; see
 /// [`task_budget`]).
-pub const TASK_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+pub const TASK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Watchdog budget of one task: [`TASK_BUDGET`], or `RH_TASK_BUDGET_MS`.
-/// Time spent in forced style/layout and synchronous loads does not count
-/// (see [`rabbithole_js::exclude_from_watchdog`]). A task past it is
-/// stopped with an uncatchable "Script execution timed out" error; the
-/// other tasks go on. Every realm (each frame has its own) applies it.
+/// Default grace period after a task's budget expires (see [`task_grace`]).
+pub const TASK_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Watchdog budget of one task: [`TASK_BUDGET`] (30 s of script CPU time),
+/// or `RH_TASK_BUDGET_MS`. Time spent in forced style/layout and
+/// synchronous loads does not count (see
+/// [`rabbithole_js::exclude_from_watchdog`]). The first time a task passes
+/// it, an ordinary catchable `Error("Script execution timed out")` is
+/// thrown in it (`catch` and `finally` run, promises reject normally); a
+/// task still running `min(task_grace(), its budget)` later is stopped with
+/// an uncatchable `RangeError` with the same message. The other tasks go
+/// on. Every realm (each frame has its own) applies it.
 pub fn task_budget() -> std::time::Duration {
     static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *BUDGET.get_or_init(|| std::env::var("RH_TASK_BUDGET_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis).unwrap_or(TASK_BUDGET))
 }
 
+/// Grace period between the catchable first timeout error of a task and its
+/// uncatchable hard stop: [`TASK_GRACE`], or `RH_TASK_GRACE_MS`. A task gets
+/// at most as much grace as its own budget.
+pub fn task_grace() -> std::time::Duration {
+    static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *GRACE.get_or_init(|| std::env::var("RH_TASK_GRACE_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis).unwrap_or(TASK_GRACE))
+}
+
 /// Budget of running a script of `bytes` bytes: a task budget plus 2 s per
 /// MB of source (compiling a multi-MB bundle alone takes seconds), at most
-/// 30 s.
+/// 60 s (or the task budget, when that is larger).
 pub fn script_budget(bytes: usize) -> std::time::Duration {
-    (task_budget() + std::time::Duration::from_millis(2000 * bytes as u64 / (1024 * 1024))).min(std::time::Duration::from_secs(30).max(task_budget()))
+    (task_budget() + std::time::Duration::from_millis(2000 * bytes as u64 / (1024 * 1024))).min(std::time::Duration::from_secs(60).max(task_budget()))
 }
 
 /// How long one [`ScriptHost::run_timers`] call keeps running due timers
@@ -1160,8 +1175,11 @@ impl ScriptHost {
     /// whether anything ran.
     ///
     /// Every callback is a task with its own watchdog budget
-    /// ([`TASK_BUDGET`]), followed by a microtask checkpoint with its own
-    /// budget: a callback that runs out of time is stopped alone. After
+    /// ([`TASK_BUDGET`], 30 s), followed by a microtask checkpoint with its
+    /// own budget: a callback that runs out of time gets a catchable
+    /// `Error("Script execution timed out")` and, if it is still running
+    /// after the grace period (`min(`[`TASK_GRACE`]`, budget)`), an
+    /// uncatchable hard stop; either way it is stopped alone. After
     /// [`TICK_SLICE`] of timer work the call yields; timers still due stay
     /// due and run on the next call.
     pub fn run_timers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
@@ -1534,6 +1552,13 @@ impl ScriptHost {
     /// The count survives per-task deadline resets.
     pub fn watchdog_abort_count(&self) -> u64 {
         self.agent.realm_mut().watchdog_abort_count()
+    }
+
+    /// Tasks in this host that exceeded their watchdog budget, whether the
+    /// first expiry was caught by the script or not. Never less than
+    /// [`ScriptHost::watchdog_abort_count`].
+    pub fn watchdog_expiry_count(&self) -> u64 {
+        self.agent.realm_mut().watchdog_expiry_count()
     }
 }
 

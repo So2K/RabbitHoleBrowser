@@ -213,6 +213,13 @@ committed records.
   H.264 decoder from loading. In that case the standard build can play
   VP9 or AV1 alternatives when provided. The [software AVC experiment](docs/media.md#windows-avc-experiment)
   is excluded from distribution builds. HE-AAC plays as its AAC-LC core (no SBR/PS).
+- A script task (timer, listener, microtask checkpoint, script) has a budget
+  of 30 s of script CPU time, not counting forced layout or synchronous
+  loads. When it is exceeded the task receives an ordinary, catchable
+  `Error("Script execution timed out")`; if it is still running 5 s later (or
+  its budget, if shorter) it is stopped without running `catch` or `finally`.
+  `RH_TASK_BUDGET_MS` and `RH_TASK_GRACE_MS` change both values. There is no
+  "page unresponsive" prompt yet.
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android. On a 4 GB phone with more than a hundred tabs, a
   heavy page can stay blank for minutes while the app is short of memory.

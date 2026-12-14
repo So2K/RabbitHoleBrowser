@@ -363,8 +363,11 @@ pub struct Realm {
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
     pub(crate) gcx: GcPacing,
-    /// When set, running JavaScript past this instant is interrupted with an
-    /// uncatchable "Script execution timed out" error (watchdog).
+    /// When set, running JavaScript past this instant is interrupted by the
+    /// watchdog: with a catchable `Error("Script execution timed out")` the
+    /// first time when a grace period is pending (see
+    /// [`Realm::set_watchdog_grace`]), otherwise (and after the grace period
+    /// has run out) with an uncatchable `RangeError` with the same message.
     pub deadline: Option<std::time::Instant>,
     /// (wall clock, thread CPU time) when the deadline was set (see
     /// [`Realm::watch_now`]).
@@ -372,8 +375,20 @@ pub struct Realm {
     /// Watchdog budget of one task (see [`Realm::begin_task`]); `None`
     /// leaves the deadline to explicit [`Realm::set_deadline`] calls.
     pub task_budget: Option<std::time::Duration>,
-    /// A timeout is unwinding: `catch`/`finally` handlers are skipped.
+    /// A hard timeout is unwinding: `catch`/`finally` handlers are skipped.
+    /// Not set by the catchable first expiry of a task (see
+    /// [`Realm::check_watchdog`]).
     pub(crate) terminating: bool,
+    /// Grace period given to a task after its budget expires once (see
+    /// [`Realm::set_watchdog_grace`]); `None` makes the first expiry hard.
+    pub(crate) watchdog_grace: Option<std::time::Duration>,
+    /// Grace still to be granted to the running task: set by
+    /// [`Realm::begin_task_with`] (clamped to the task's budget), consumed
+    /// by the first expiry, cleared by [`Realm::set_deadline`].
+    pub(crate) grace_pending: Option<std::time::Duration>,
+    /// The running task already hit its budget (soft or hard); reset with
+    /// the deadline.
+    pub(crate) expired_this_task: bool,
     pub gc_enabled: bool,
     pub unhandled_rejections: Vec<Value>,
     /// Maximum JS frames (Chrome allows roughly 10-13k simple frames).
@@ -468,6 +483,9 @@ pub struct Realm {
     /// Actual deadline aborts, retained across task/deadline resets. Unlike
     /// `terminating`, this does not also describe memory-limit failures.
     pub(crate) watchdog_aborts: u64,
+    /// Tasks that exceeded their budget (caught or not), retained across
+    /// task/deadline resets.
+    pub(crate) watchdog_expiries: u64,
 }
 
 /// Opaque saved state for a bounded, idle host entry. Abort accounting is
@@ -477,6 +495,8 @@ pub struct WatchdogState {
     origin: Option<(std::time::Instant, std::time::Duration)>,
     budget: Option<std::time::Duration>,
     terminating: bool,
+    grace_pending: Option<std::time::Duration>,
+    expired_this_task: bool,
     credit: std::time::Duration,
     regex: (Option<std::time::Instant>, bool),
     wall: Option<std::time::Instant>,
@@ -711,6 +731,10 @@ impl Realm {
             entry_realm: 0,
             realms: Vec::new(),
             watchdog_aborts: 0,
+            watchdog_expiries: 0,
+            watchdog_grace: None,
+            grace_pending: None,
+            expired_this_task: false,
         };
         realm.install_builtins();
         realm.gc_bytes_base = crate::alloc::thread_bytes_in_use();
@@ -1514,6 +1538,8 @@ impl Realm {
         self.deadline = deadline;
         self.watch_origin = thread_cpu_time().map(|c| (std::time::Instant::now(), c));
         self.terminating = false;
+        self.grace_pending = None;
+        self.expired_this_task = false;
         crate::regex::set_deadline(deadline);
         WATCHDOG_CREDIT.with(|c| c.set(std::time::Duration::ZERO));
     }
@@ -1529,7 +1555,8 @@ impl Realm {
     /// Save all watchdog clocks/flags before a host-owned bounded entry.
     pub fn save_watchdog(&self) -> WatchdogState {
         WatchdogState { deadline: self.deadline, origin: self.watch_origin, budget: self.task_budget,
-            terminating: self.terminating, credit: WATCHDOG_CREDIT.with(|c| c.get()),
+            terminating: self.terminating, grace_pending: self.grace_pending,
+            expired_this_task: self.expired_this_task, credit: WATCHDOG_CREDIT.with(|c| c.get()),
             regex: crate::regex::watchdog_state(), wall: wall_deadline() }
     }
 
@@ -1538,6 +1565,8 @@ impl Realm {
         self.watch_origin = state.origin;
         self.task_budget = state.budget;
         self.terminating = state.terminating;
+        self.grace_pending = state.grace_pending;
+        self.expired_this_task = state.expired_this_task;
         WATCHDOG_CREDIT.with(|c| c.set(state.credit));
         crate::regex::restore_watchdog_state(state.regex);
         WALL_DEADLINE.with(|c| c.set(state.wall));
@@ -1557,13 +1586,26 @@ impl Realm {
         self.task_budget = budget;
     }
 
+    /// Grace period tasks started by [`Realm::begin_task`] get after their
+    /// budget expires for the first time. That first expiry throws an
+    /// ordinary, catchable `Error("Script execution timed out")` and moves
+    /// the deadline `grace` (at most the task's budget) ahead; a task still
+    /// running when that passes is stopped with the uncatchable hard abort.
+    /// `None` (the default) keeps the legacy behaviour: the first expiry is
+    /// the hard abort. Deadlines set directly with [`Realm::set_deadline`]
+    /// are always hard.
+    pub fn set_watchdog_grace(&mut self, grace: Option<std::time::Duration>) {
+        self.watchdog_grace = grace;
+    }
+
     /// A new task starts (timer callback, event listener, microtask
     /// checkpoint, script): when no JavaScript is on the stack and a task
     /// budget is set, the watchdog deadline restarts at now + budget and a
     /// previous timeout stops unwinding. Nested calls (a listener run by
     /// `el.click()` inside a timer) keep the enclosing task's deadline, so a
-    /// runaway script cannot extend its own budget. Returns whether a new
-    /// deadline was set.
+    /// runaway script cannot extend its own budget. Also arms the task's
+    /// grace period (see [`Realm::set_watchdog_grace`]). Returns whether a
+    /// new deadline was set.
     pub fn begin_task(&mut self) -> bool {
         match self.task_budget {
             Some(budget) => self.begin_task_with(budget),
@@ -1579,6 +1621,7 @@ impl Realm {
         }
         task_debug(self.deadline, budget);
         self.set_deadline(Some(std::time::Instant::now() + budget));
+        self.grace_pending = self.watchdog_grace.map(|g| g.min(budget));
         true
     }
 
@@ -1612,7 +1655,15 @@ impl Realm {
         self.terminating
     }
 
-    /// Number of tasks stopped by the execution watchdog. Observing an
+    /// Number of tasks that exceeded their watchdog budget, whether the
+    /// first expiry was caught (soft error, grace period) or the task was
+    /// stopped at once. At least [`Realm::watchdog_abort_count`].
+    pub fn watchdog_expiry_count(&self) -> u64 {
+        self.watchdog_expiries
+    }
+
+    /// Number of tasks hard-stopped (uncatchably) by the execution
+    /// watchdog. Observing an
     /// already-aborted task does not increment it; starting a new task
     /// does not erase earlier aborts.
     pub fn watchdog_abort_count(&self) -> u64 {

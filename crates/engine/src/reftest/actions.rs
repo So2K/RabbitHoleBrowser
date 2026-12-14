@@ -23,9 +23,9 @@ fn checkpoint(engine: &Engine, page: &mut Page, source: &str, deadline: Instant,
         // Poll drains first: no queued JS may move an Element after its
         // rectangle is read but before Rust dispatches the corresponding input.
         if poll { host.run_jobs(&mut env); }
-        let result = if host.watchdog_abort_count() == 0 { host.eval_for_console(&mut env, source) }
+        let result = if host.watchdog_expiry_count() == 0 { host.eval_for_console(&mut env, source) }
             else { "checkpoint watchdog aborted".to_string() };
-        if !poll && host.watchdog_abort_count() == 0 { host.run_jobs(&mut env); }
+        if !poll && host.watchdog_expiry_count() == 0 { host.run_jobs(&mut env); }
         host.realm().set_task_budget(budget);
         host.realm().set_deadline(None);
         result
@@ -200,7 +200,7 @@ pub(super) fn finish(engine: &Engine, page: &mut Page, max_wait: Duration) -> Re
         }
         pump(engine, page, deadline)
     })();
-    if result.is_err() && Instant::now() < deadline && page.script.watchdog_abort_count() == 0 {
+    if result.is_err() && Instant::now() < deadline && page.script.watchdog_expiry_count() == 0 {
         // No recovery input, button releases or move-away: the failed page is
         // discarded. Its queue receives rejection before the harness returns.
         let _ = checkpoint(engine, page, &format!("{BRIDGE} ? {BRIDGE}.cancel('Harness cancelled actions') : 'cancelled'"), deadline, false);

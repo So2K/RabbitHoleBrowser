@@ -1019,3 +1019,40 @@ delete Object.prototype.a;
 out.join()
 "#, "1xstring,psundefinedstring,undefinedundefinedstring,gundefinedstring,undefinedundefinedstring,undefinedundefinedstring,3ystring,1x,changedOP,ownOP,gOP,undefinedOP,undefinedOP,3y");
 }
+
+/// The first watchdog expiry of a task is an ordinary exception: natively
+/// running code reaches the `catch` and `finally` of its own try statement,
+/// and a loop that swallows it is stopped hard after the grace period.
+#[test]
+fn soft_watchdog_error_is_catchable_in_native_code() {
+    let ms = std::time::Duration::from_millis;
+    for threshold in [0, 2] {
+        let mut realm = Realm::new();
+        realm.set_jit(true, threshold);
+        realm.set_task_budget(Some(ms(100)));
+        realm.set_watchdog_grace(Some(ms(100)));
+        realm.eval("globalThis.log = []; function catching() { try { while (true) {} } catch (e) { log.push(e.name + ':' + e.message, e instanceof Error, !(e instanceof RangeError)); } finally { log.push('finally'); } return 'done'; } \
+                    function swallowing() { for (;;) { try { while (true) {} } catch (e) { log.push('swallowed'); } } }", "soft-prepare.js").unwrap();
+        let before = realm.jit_entries();
+        assert!(realm.begin_task());
+        let v = realm.eval("catching()", "soft.js").expect("soft error is caught");
+        assert_eq!(realm.to_rust_string(v).unwrap(), "done");
+        assert!(!realm.timed_out());
+        assert_eq!((realm.watchdog_expiry_count(), realm.watchdog_abort_count()), (1, 0));
+        let v = realm.eval("log.join('|')", "soft.js").unwrap();
+        assert_eq!(realm.to_rust_string(v).unwrap(), "Error:Script execution timed out|true|true|finally");
+        if rabbithole_jit::supported() { assert!(realm.jit_entries() > before, "threshold {threshold} ran natively"); }
+
+        realm.eval("log.length = 0", "soft.js").unwrap();
+        assert!(realm.begin_task());
+        let t = std::time::Instant::now();
+        let r = realm.eval("swallowing()", "hard.js");
+        assert!(r.is_err() && realm.timed_out(), "threshold {threshold}");
+        assert!(t.elapsed() >= ms(150) && t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!((realm.watchdog_expiry_count(), realm.watchdog_abort_count()), (2, 1));
+        assert!(realm.begin_task());
+        let v = realm.eval("log.join('|')", "soft.js").unwrap();
+        assert!(!realm.to_rust_string(v).unwrap().contains("finally"));
+        realm.set_deadline(None);
+    }
+}

@@ -84,7 +84,9 @@ cleanup click, release or hover reset can hide a browser bug.
 
 Poll/ack use bounded script checkpoints rather than the developer console's
 10-second evaluation helper. Event/timer callbacks retain normal engine
-watchdogs; aborts remain ERRORs. No global Realm deadline ceiling is introduced:
+watchdogs (30 s budget per task; the first expiry is a catchable error, a hard
+stop follows after the grace period); any expiry, caught or not, remains an
+ERROR. No global Realm deadline ceiling is introduced:
 callbacks may start separate normal task budgets, and existing watchdog credit
 for synchronous native work remains. Outer worker timeouts remain authoritative
 for a stuck process. This does not claim one hard absolute JS deadline spanning

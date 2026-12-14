@@ -166,6 +166,13 @@ impl ScriptState {
     pub fn watchdog_abort_count(&self) -> u64 {
         self.host.as_ref().map_or(0, ScriptHost::watchdog_abort_count)
     }
+
+    /// Tasks in this page's main script realm that exceeded their watchdog
+    /// budget, including those whose first (catchable) timeout error was
+    /// handled by the page. Never less than [`Self::watchdog_abort_count`].
+    pub fn watchdog_expiry_count(&self) -> u64 {
+        self.host.as_ref().map_or(0, ScriptHost::watchdog_expiry_count)
+    }
 }
 
 struct AsyncScriptFetch {
@@ -2308,7 +2315,7 @@ impl Engine {
             return ScriptOutcome::default();
         };
         let is_frame = page.frame_depth > 0;
-        let aborts = if is_frame { host.watchdog_abort_count() } else { 0 };
+        let expiries = if is_frame { host.watchdog_expiry_count() } else { 0 };
         let saved_budget = page.script.hog.task_budget().and_then(|budget| {
             let realm = host.realm();
             let previous = realm.task_budget?;
@@ -2340,7 +2347,7 @@ impl Engine {
         }
         if is_frame {
             let finished = std::time::Instant::now();
-            let aborted = host.watchdog_abort_count() > aborts;
+            let aborted = host.watchdog_expiry_count() > expiries;
             let now_ms = finished.saturating_duration_since(self.start).as_secs_f64() * 1000.0;
             page.script.hog.record(finished.saturating_duration_since(started), aborted, now_ms);
         }

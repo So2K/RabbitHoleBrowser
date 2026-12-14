@@ -1600,13 +1600,87 @@ fn runaway_timer_is_stopped_alone() {
         setTimeout(() => log.push('a'), 0);
         setTimeout(() => { while (true) {} }, 0);
         setTimeout(() => { Promise.resolve().then(() => log.push('micro')); log.push('c'); }, 0);
-        setTimeout(() => { try { while (true) {} } finally { log.push('finally must not run'); } }, 0);
+        setTimeout(() => { try { while (true) {} } finally { log.push('finally runs'); } }, 0);
         setTimeout(() => log.push('d'), 0);
+    "#);
+    let t = std::time::Instant::now();
+    drain_timers(&mut env, &mut host, 2000.0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    // The first expiry is an ordinary exception: `finally` runs; uncaught,
+    // it ends that timer's task only.
+    assert_eq!(out[0], "a,c,micro,finally runs,d");
+    assert_eq!(timeouts(&env), 2, "{:?}", env.errors());
+    assert_eq!(host.watchdog_expiry_count(), 2);
+    assert_eq!(host.watchdog_abort_count(), 0);
+}
+
+#[test]
+fn timer_may_catch_the_timeout_and_carry_on() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.realm().set_task_budget(Some(std::time::Duration::from_millis(100)));
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        setTimeout(() => { try { while (true) {} } catch (e) { log.push('caught ' + e.name); } finally { log.push('finally'); } log.push('went on'); }, 0);
+        setTimeout(() => log.push('next'), 0);
     "#);
     drain_timers(&mut env, &mut host, 2000.0);
     let out = run(&mut env, &mut host, "console.log(log.join(','))");
-    assert_eq!(out[0], "a,c,micro,d");
-    assert_eq!(timeouts(&env), 2, "{:?}", env.errors());
+    assert_eq!(out[0], "caught Error,finally,went on,next");
+    assert_eq!(timeouts(&env), 0, "{:?}", env.errors());
+    assert_eq!((host.watchdog_expiry_count(), host.watchdog_abort_count()), (1, 0));
+}
+
+#[test]
+fn each_timer_gets_its_own_budget_and_soft_error() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.realm().set_task_budget(Some(std::time::Duration::from_millis(100)));
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        for (let i = 0; i < 2; i++) setTimeout(() => { try { while (true) {} } catch (e) { log.push('caught' + i); } }, 0);
+    "#);
+    drain_timers(&mut env, &mut host, 2000.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "caught0,caught1");
+    assert_eq!((host.watchdog_expiry_count(), host.watchdog_abort_count()), (2, 0));
+}
+
+#[test]
+fn page_swallowing_the_timeout_is_hard_stopped_after_the_grace_period() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.realm().set_task_budget(Some(std::time::Duration::from_millis(100)));
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        setTimeout(() => { try { for (;;) { try { while (true) {} } catch (e) {} } } finally { log.push('finally must not run'); } }, 0);
+        setTimeout(() => log.push('after'), 0);
+    "#);
+    let t = std::time::Instant::now();
+    drain_timers(&mut env, &mut host, 2000.0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "after");
+    assert_eq!(timeouts(&env), 1, "{:?}", env.errors());
+    assert_eq!((host.watchdog_expiry_count(), host.watchdog_abort_count()), (1, 1));
+}
+
+#[test]
+fn swallowing_microtask_loop_is_bounded() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.realm().set_task_budget(Some(std::time::Duration::from_millis(100)));
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        function loop() { try { for (;;) {} } catch (e) {} Promise.resolve().then(loop); }
+        setTimeout(() => { loop(); }, 0);
+        setTimeout(() => log.push('after'), 0);
+    "#);
+    let t = std::time::Instant::now();
+    drain_timers(&mut env, &mut host, 2000.0);
+    assert!(t.elapsed() < std::time::Duration::from_secs(8), "{:?}", t.elapsed());
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "after");
+    assert!(host.watchdog_expiry_count() >= 1);
+    assert!(host.watchdog_expiry_count() >= host.watchdog_abort_count());
+    assert!(host.watchdog_abort_count() >= 1, "the swallowing loop was hard-stopped");
 }
 
 #[test]

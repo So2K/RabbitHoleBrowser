@@ -2296,3 +2296,131 @@ fn accessor_properties_never_expose_the_getter_as_a_value() {
     t("function h() { return (() => arguments.length)(); } let s = 0; for (let i = 0; i < 3000; i++) s += h(1, 2); s", "6000");
     t("class A { x = 4; } class B extends A { y = 5; } const b = new B(); [b.x, b.y].join()", "4,5");
 }
+
+fn ms(n: u64) -> std::time::Duration { std::time::Duration::from_millis(n) }
+
+fn graceful_realm(budget: u64, grace: u64) -> crate::Realm {
+    let mut realm = crate::Realm::new();
+    realm.set_task_budget(Some(ms(budget)));
+    realm.set_watchdog_grace(Some(ms(grace)));
+    realm
+}
+
+fn eval_string(realm: &mut crate::Realm, src: &str) -> String {
+    let v = realm.eval(src, "t.js").unwrap();
+    realm.to_rust_string(v).unwrap()
+}
+
+#[test]
+fn first_expiry_is_a_catchable_plain_error() {
+    let mut realm = graceful_realm(100, 300);
+    realm.eval("globalThis.log = [];", "t.js").unwrap();
+    assert!(realm.begin_task());
+    let t = std::time::Instant::now();
+    let r = realm.eval("try { while (true) {} } catch (e) { log.push(e.name + ':' + e.message, e instanceof Error, !(e instanceof RangeError)); } finally { log.push('finally'); }", "t.js");
+    assert!(r.is_ok());
+    assert!(t.elapsed() >= ms(40) && t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    assert!(!realm.timed_out());
+    assert_eq!(realm.watchdog_expiry_count(), 1);
+    assert_eq!(realm.watchdog_abort_count(), 0);
+    assert_eq!(eval_string(&mut realm, "log.join('|')"), "Error:Script execution timed out|true|true|finally");
+    // Ordinary code runs on within the grace period, and regexes work.
+    assert_eq!(eval_string(&mut realm, "/a+b/.test('xaab') + ':' + [1, 2, 3].map(x => x * 2).join()"), "true:2,4,6");
+    realm.set_deadline(None);
+}
+
+#[test]
+fn swallowed_first_expiry_is_hard_stopped_after_the_grace_period() {
+    let mut realm = graceful_realm(100, 100);
+    realm.eval("globalThis.log = [];", "t.js").unwrap();
+    assert!(realm.begin_task());
+    let t = std::time::Instant::now();
+    let r = realm.eval("try { for (;;) { try { while (true) {} } catch (e) { log.push('caught'); } } } finally { log.push('finally'); }", "t.js");
+    assert!(r.is_err());
+    assert!(realm.timed_out());
+    assert!(t.elapsed() >= ms(150) && t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    assert_eq!(realm.watchdog_expiry_count(), 1);
+    assert_eq!(realm.watchdog_abort_count(), 1);
+    // The hard stop skips handlers: `finally` did not run.
+    assert!(realm.begin_task());
+    assert_eq!(eval_string(&mut realm, "log.join('|')").contains("finally"), false);
+    realm.set_deadline(None);
+}
+
+#[test]
+fn every_task_gets_its_own_soft_error() {
+    let mut realm = graceful_realm(40, 300);
+    realm.eval("globalThis.n = 0;", "t.js").unwrap();
+    for i in 1..=2u64 {
+        assert!(realm.begin_task());
+        assert_eq!(eval_string(&mut realm, "try { for (;;) {} } catch (e) { n++; } n"), i.to_string());
+        assert_eq!(realm.watchdog_expiry_count(), i);
+    }
+    assert_eq!(realm.watchdog_abort_count(), 0);
+    realm.set_deadline(None);
+}
+
+#[test]
+fn grace_is_clamped_to_the_task_budget() {
+    let mut realm = graceful_realm(40, 60_000);
+    assert!(realm.begin_task());
+    let t = std::time::Instant::now();
+    let r = realm.eval("for (;;) { try { for (;;) {} } catch (e) {} }", "t.js");
+    assert!(r.is_err() && realm.timed_out());
+    assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    realm.set_deadline(None);
+    // begin_task_with: the grace follows that task's own budget.
+    assert!(realm.begin_task_with(ms(30)));
+    let t = std::time::Instant::now();
+    assert!(realm.eval("for (;;) { try { for (;;) {} } catch (e) {} }", "t.js").is_err());
+    assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    realm.set_deadline(None);
+}
+
+#[test]
+fn direct_deadlines_and_missing_grace_stay_hard() {
+    // Grace configured, but the deadline is set directly.
+    let mut realm = graceful_realm(1000, 300);
+    realm.set_deadline(Some(std::time::Instant::now() + ms(40)));
+    assert!(realm.eval("try { for (;;) {} } catch (e) {}", "t.js").is_err());
+    assert!(realm.timed_out());
+    assert_eq!((realm.watchdog_expiry_count(), realm.watchdog_abort_count()), (1, 1));
+    // begin_task without a grace.
+    let mut realm = crate::Realm::new();
+    realm.set_task_budget(Some(ms(40)));
+    assert!(realm.begin_task());
+    assert!(realm.eval("try { for (;;) {} } catch (e) {}", "t.js").is_err());
+    assert!(realm.timed_out());
+    assert_eq!((realm.watchdog_expiry_count(), realm.watchdog_abort_count()), (1, 1));
+    realm.set_deadline(None);
+}
+
+#[test]
+fn save_and_restore_watchdog_keeps_the_grace_state() {
+    let mut realm = graceful_realm(40, 300);
+    assert!(realm.begin_task());
+    let saved = realm.save_watchdog();
+    // A host-bounded entry replaces the task state with a direct deadline (hard).
+    realm.set_deadline(Some(std::time::Instant::now() + ms(20)));
+    assert!(realm.eval("try { for (;;) {} } catch (e) {}", "t.js").is_err());
+    assert!(realm.timed_out());
+    realm.restore_watchdog(saved);
+    assert!(!realm.timed_out());
+    // The caller's task still has its grace pending: soft first expiry.
+    assert_eq!(eval_string(&mut realm, "try { for (;;) {} } catch (e) { e.name }"), "Error");
+    assert_eq!(realm.watchdog_abort_count(), 1);
+    assert_eq!(realm.watchdog_expiry_count(), 2);
+    realm.set_deadline(None);
+}
+
+#[test]
+fn soft_expiry_rejects_promises_and_closes_iterators_normally() {
+    let mut realm = graceful_realm(40, 400);
+    realm.eval("globalThis.log = []; globalThis.closed = false;", "t.js").unwrap();
+    assert!(realm.begin_task());
+    realm.eval("function* g() { try { yield 1; yield 2; } finally { closed = true; } } (async () => { try { for (const x of g()) { for (;;) {} } } catch (e) { log.push(e.message); } })();", "t.js").unwrap();
+    realm.run_jobs();
+    assert_eq!(eval_string(&mut realm, "closed + ':' + log.join()"), "true:Script execution timed out");
+    assert!(!realm.timed_out());
+    realm.set_deadline(None);
+}
