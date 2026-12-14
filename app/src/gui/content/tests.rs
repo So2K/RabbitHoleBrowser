@@ -733,6 +733,9 @@ fn fixed_header_stays_in_place_before_the_scroll_repaint() {
     }
     let speculative = present(&first, 90.0);
     h.send(ToContent::Scroll { x: 0.0, y: 90.0 });
+    // The first canvas still covers this scroll with its margin. An
+    // invisible style change asks for the repaint to compare with.
+    h.send(ToContent::Eval("document.querySelector('div').style.outline='0px solid white'".into()));
     let (_, FromContent::Frame(next)) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == 90.0)).unwrap() else { unreachable!() };
 
     assert_eq!(mismatches(&speculative, &present(&next, 90.0)), 0);
@@ -976,6 +979,8 @@ fn focus_ring_of_a_fixed_element_stays_with_it() {
     load(&h, html);
     wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap();
     h.send(ToContent::Scroll { x: 0.0, y: 200.0 });
+    // (The first canvas covers this scroll: repaint for an invisible change.)
+    h.send(ToContent::Eval("document.querySelector('main').style.outline='0px solid white'".into()));
     let before = frame_at(&rx, 200.0);
     h.send(ToContent::Eval("document.getElementById('b').focus()".into()));
     let focused = match wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.layers.len() == 2)) {
