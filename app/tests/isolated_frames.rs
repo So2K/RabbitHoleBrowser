@@ -973,16 +973,21 @@ expect-frames 2"#;
 #[test]
 fn desktop_visible_passive_frames_do_not_deliver_clicks_through_to_the_owner() {
     // At scroll zero, swapping fixed and absolute changes only the anchor.
-    // Count *all* owner clicks to detect a click leaking through the child.
+    // A computed style can arrive before the next browser paint. Present
+    // each new owner snapshot before targeting it, including the wheel on
+    // the background. A stale ownership map intentionally blocks input.
+    // Count all owner clicks to detect a click leaking through the child.
     let script = r#"open $A/layer-owner
 wait-load 20
 expect-frames 2
 eval document.addEventListener('click', e => { if (e.target.id !== 'cover') window.actions += 'B'; }); true
+shot initial
 click 190 130
 wait-eval window.actions F
 eval document.getElementById('fixed').style.position = 'absolute'
 wait-eval getComputedStyle(document.getElementById('fixed')).position absolute
 expect-eval window.scrollY 0
+shot stationary
 wheel 990 440 0 54
 shot moving
 wait-eval window.scrollY 54
@@ -1024,6 +1029,7 @@ expect-frames 2"#;
         let owner = [0x24, 0x68, 0xac];
         let child = [0xcc, 0x88, 0x11];
         for (name, upper, lower) in [
+            ("initial", owner, child), ("stationary", owner, child),
             ("moving", child, owner), ("passive", owner, child), ("active", owner, child),
             ("hidden", owner, owner), ("restored", owner, child),
         ] {
