@@ -887,3 +887,13 @@ fn float_with_definite_height_wraps_a_percent_height_replaced_ratio() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "f").w, 100.0, t);
 }
+
+#[test]
+fn replaced_min_width_and_max_height_violations_follow_the_css21_table() {
+    // 100x50 natural size, min-width 150 and max-height 30: both limits
+    // win (w < min-width, h > max-height).
+    let fx = Fx::new("<canvas id=c width=100 height=50 style='min-width:150px;max-height:30px'></canvas>", RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").w, 150.0, t);
+    assert_px!(fx.rect(&t, "c").h, 30.0, t);
+}

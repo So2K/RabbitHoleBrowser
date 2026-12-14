@@ -2394,6 +2394,38 @@ impl<'a> Layouter<'a> {
                 h = clamp_h(h);
                 w = clamp_w(ratio.map(|r| h * r).unwrap_or(iw));
             }
+            (None, None) if ratio.is_some() && w > 0.0 && h > 0.0 => {
+                // CSS 2.1 §10.4 table: the min/max violations of a replaced
+                // element with an intrinsic ratio (min wins over max).
+                let (min_wv, min_hv) = (min_w.unwrap_or(0.0), min_h.unwrap_or(0.0));
+                let max_wv = max_w.map_or(f32::INFINITY, |m| m.max(min_wv));
+                let max_hv = max_h.map_or(f32::INFINITY, |m| m.max(min_hv));
+                let (w0, h0) = (w, h);
+                let (wv_hi, wv_lo, hv_hi, hv_lo) = (w0 > max_wv, w0 < min_wv, h0 > max_hv, h0 < min_hv);
+                (w, h) = match (wv_hi, wv_lo, hv_hi, hv_lo) {
+                    (false, false, false, false) => (w0, h0),
+                    (true, _, false, false) => (max_wv, (max_wv * h0 / w0).max(min_hv)),
+                    (_, true, false, false) => (min_wv, (min_wv * h0 / w0).min(max_hv)),
+                    (false, false, true, _) => ((max_hv * w0 / h0).max(min_wv), max_hv),
+                    (false, false, _, true) => ((min_hv * w0 / h0).min(max_wv), min_hv),
+                    (true, _, true, _) => {
+                        if max_wv / w0 <= max_hv / h0 {
+                            (max_wv, (max_wv * h0 / w0).max(min_hv))
+                        } else {
+                            ((max_hv * w0 / h0).max(min_wv), max_hv)
+                        }
+                    }
+                    (_, true, _, true) => {
+                        if min_wv / w0 <= min_hv / h0 {
+                            ((min_hv * w0 / h0).min(max_wv), min_hv)
+                        } else {
+                            (min_wv, (min_wv * h0 / w0).min(max_hv))
+                        }
+                    }
+                    (_, true, true, _) => (min_wv, max_hv),
+                    (true, _, _, true) => (max_wv, min_hv),
+                };
+            }
             (None, None) => {
                 // CSS 2.1 §10.4 (a size of 0 takes the other axis from the ratio).
                 if let Some(max) = max_w {
