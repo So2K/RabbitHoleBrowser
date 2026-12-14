@@ -106,8 +106,13 @@ order, disjointness and dimensions before accepting compact layers.
 The combined overlay storage limit is 4 MiB, excluding the base canvas
 and working memory. Across a frame, at most 64 compact bands can cover
 4,194,304 pixels in total. Raster layers have a separate limit of 16,384
-bands. Effects that require a full backdrop or layers beyond the limits
-can use a single canvas. A flattened frame with fixed content stays at
+bands. Before the limit applies, rows of content painted above sticky
+boxes join the base canvas wherever no fixed or sticky layer below them
+can reach at any scroll. A sticky layer reaches its ink rows moved within
+its containing block. Raster bands that still exceed the limit are cut
+to their columns with ink. Effects that require a full backdrop or layers
+beyond the limits can use a single canvas. The renderer keeps up to
+64 MiB of layer rasters for the next paint. A flattened frame with fixed content stays at
 its painted scroll position until a fresh frame arrives. The UI can keep scrolling and use
 browser controls while it suppresses page taps on stale pixels. The
 transport checks the metadata limit before reserving a shared buffer.
