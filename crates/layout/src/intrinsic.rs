@@ -160,7 +160,17 @@ impl<'a> Layouter<'a> {
             // An intrinsic minimum width contributes the contents' sizes
             // (`fit-content` as min-content / max-content).
             let kw_min = style.min_width.is_intrinsic() || rabbithole_style::is_fit_content_fn(style.min_width);
-            if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            let fit_max = fit_content_fixed(style.max_width);
+            if fit_max.is_some() && !kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+                // `max-width: fit-content(..)` clamps to the contents' range;
+                // a percentage argument is cyclic and acts as max-content.
+                let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+                let m = match fit_max {
+                    Some(Some(a)) => cmax.min(adj(a).max(cmin)),
+                    _ => cmax,
+                };
+                (w.min(m), w.min(m))
+            } else if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
                 let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
                 let (lo, hi) = match style.min_width {
                     Length::MinContent => (cmin, cmin),
@@ -203,6 +213,12 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
+        } else if let (Some(Some(a)), true) = (fit_content_fixed(style.width), b.kind != BoxKind::Image) {
+            // `width: fit-content(<length>)` contributes its clamped size
+            // (a percentage argument is cyclic: the width acts as auto).
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let w = cmax.min(adj(a).max(cmin));
+            (w, w)
         } else if let (Some(ratio), true) = (style.aspect_ratio.filter(|r| *r > 0.0), style.width.is_auto() && b.kind != BoxKind::Image) {
             // A definite height (clamped by min/max-height) transfers
             // through `aspect-ratio`; the contents still set a minimum.
@@ -559,4 +575,12 @@ impl<'a> Layouter<'a> {
 pub(crate) fn size_containment_applies(style: &rabbithole_style::ComputedStyle) -> bool {
     use rabbithole_style::Display as D;
     !matches!(style.display, D::Inline | D::Table | D::InlineTable | D::TableCell | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup)
+}
+
+/// `fit-content(<length-percentage>)`: `Some(Some(px))` for a fixed argument,
+/// `Some(None)` for one that depends on a percentage, `None` otherwise.
+fn fit_content_fixed(l: Length) -> Option<Option<f32>> {
+    let arg = rabbithole_style::fit_content_arg(l)?;
+    let (a, b) = (arg.eval(0.0), arg.eval(1000.0));
+    Some(if a == b { Some(a.max(0.0)) } else { None })
 }

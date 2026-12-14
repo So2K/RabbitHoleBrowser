@@ -889,6 +889,17 @@ fn float_with_definite_height_wraps_a_percent_height_replaced_ratio() {
 }
 
 #[test]
+fn fit_content_length_width_contributes_its_clamped_size() {
+    // `fit-content(100px)` over two 60px atoms: clamp(60, 100, 120) = 100.
+    let fx = Fx::new(
+        "<div id=o style='float:left;width:min-content'><div style='width:fit-content(100px)'><span style='display:inline-block;width:60px'></span> <span style='display:inline-block;width:60px'></span></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "o").w, 100.0, t);
+}
+
+#[test]
 fn replaced_min_width_and_max_height_violations_follow_the_css21_table() {
     // 100x50 natural size, min-width 150 and max-height 30: both limits
     // win (w < min-width, h > max-height).
