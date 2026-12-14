@@ -59,6 +59,9 @@ pub(crate) struct ClampState {
     /// Record line bottoms (first pass of `line-clamp: auto`).
     pub record: bool,
     pub bottoms: Vec<f32>,
+    /// `line-clamp: auto`: independent formatting contexts in the clamped
+    /// flow are clamp points of their own (one unit each).
+    pub auto: bool,
 }
 
 impl ClampState {
@@ -1528,6 +1531,8 @@ impl<'a> Layouter<'a> {
     fn layout_clamped(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
         let saved = self.clamp.take();
         let floats = bfc.snapshot();
+        // A line-clamp container contains its children's margins.
+        let (top_collapsible, bottom_collapsible) = (false, false);
         let mut max_lines = b.style.line_clamp.unwrap_or(0) as usize;
         if b.style.line_clamp_auto {
             // Clamp after the last line that fits in the (max-)height.
@@ -1536,7 +1541,7 @@ impl<'a> Layouter<'a> {
             let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
             let max = self.clamp_height(&style, f32::INFINITY, cb.height, pb_v);
             let limit = self.resolve_height(&style, cb.height, pb_v).map_or(max, |h| h.min(max));
-            self.clamp = Some(ClampState { remaining: usize::MAX, record: true, ..Default::default() });
+            self.clamp = Some(ClampState { remaining: usize::MAX, record: true, auto: true, ..Default::default() });
             let h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
             let state = self.clamp.take().unwrap_or_default();
             let fit = state.bottoms.iter().take_while(|&&y| y <= b.content_rect.y + limit + 0.01).count();
@@ -1547,14 +1552,14 @@ impl<'a> Layouter<'a> {
             bfc.restore(floats.clone());
             max_lines = fit;
         }
-        self.clamp = Some(ClampState::lines(max_lines));
+        self.clamp = Some(ClampState { auto: b.style.line_clamp_auto, ..ClampState::lines(max_lines) });
         let mut h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
         let mut state = self.clamp.take().unwrap_or_default();
         if state.final_hit && state.content_after && b.style.block_ellipsis.is_some() {
             // The clamp line ended its paragraph but more content follows:
             // lay out again with the ellipsis on that line.
             bfc.restore(floats);
-            self.clamp = Some(ClampState { ellipsize_last: true, ..ClampState::lines(max_lines) });
+            self.clamp = Some(ClampState { ellipsize_last: true, auto: b.style.line_clamp_auto, ..ClampState::lines(max_lines) });
             h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
             state = self.clamp.take().unwrap_or_default();
         }
@@ -1705,8 +1710,32 @@ impl<'a> Layouter<'a> {
                         top = cy.max(content_y);
                         clearance = true;
                     }
+                    let recorded = self.clamp.as_ref().filter(|c| c.record).map(|c| c.bottoms.len());
                     self.layout_block(&mut b.children[i], cb, top, bfc, WidthMode::Fill);
                     let child = &b.children[i];
+                    if let (Some(from), Some(c)) = (recorded, self.clamp.as_mut()) {
+                        // Clamping inside this box ends it there, with its
+                        // end padding, border and margin.
+                        let end = (child.rect.bottom() - child.content_rect.bottom()).max(0.0) + child.margin.bottom;
+                        for y in c.bottoms.iter_mut().skip(from) {
+                            *y += end;
+                        }
+                    }
+                    if child.bfc_root && child.formatting != Formatting::None {
+                        if let Some(c) = self.clamp.as_mut().filter(|c| c.auto) {
+                            // A clamp point between the lines around it: it
+                            // counts as one unit, and clamping after it
+                            // needs no ellipsis.
+                            if c.record {
+                                c.bottoms.push(child.rect.bottom() + child.margin.bottom);
+                            } else {
+                                c.remaining = c.remaining.saturating_sub(1);
+                                if c.remaining == 0 {
+                                    c.bottom = Some(child.rect.bottom());
+                                }
+                            }
+                        }
+                    }
                     if empty && !clearance && child.rect.h <= 0.001 {
                         // Margins collapse through the empty box.
                         adj.merge(self.adjoining_floats(child, cb.width));

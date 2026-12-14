@@ -1434,6 +1434,23 @@ fn absolute_static_blocks_use_the_right_edge_of_a_rtl_parent() {
 }
 
 #[test]
+fn line_clamp_auto_counts_end_padding_and_independent_boxes() {
+    // The clamp point inside a padded child leaves room for its end padding.
+    let html = "<div id=c><p>Line 1\nLine 2\nLine 3\nLine 4\nLine 5</p></div>";
+    let css = "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif} p{margin:0; padding:15px; white-space:pre}";
+    let fx = Fixture::new(html, css);
+    let t = fx.layout();
+    assert_eq!(fx.find(&t, "p")[0].lines.len(), 3, "30px of padding plus 3 lines fit in 128px");
+    // An independent formatting context is one clamp point, with no ellipsis.
+    let html = "<div id=c><p>Line 1\nLine 2</p><section>Line 3\nLine 4</section><i>Line 5</i></div>";
+    let css = "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif; white-space:pre} p,i{margin:0;display:block} section{display:flow-root}";
+    let fx = Fixture::new(html, css);
+    let t = fx.layout();
+    assert!(!text_of(&fx.find(&t, "p")[0]).contains('\u{2026}'));
+    assert!(fx.find(&t, "i")[0].clamped, "what follows the flow-root clamp point is hidden");
+}
+
+#[test]
 fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
     let html = "<div id=c><p>Line 1\nLine 2\nLine 3\nLine 4</p><section>Line 5</section></div>";
     let css = "body{margin:0} #c{line-clamp:auto; max-height:64px; font:16px/32px serif} p{margin:0; white-space:pre} section{background:red}";
