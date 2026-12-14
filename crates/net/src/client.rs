@@ -140,6 +140,45 @@ impl CancelToken {
     }
 }
 
+/// Waits for the first byte of a cancellable request's response in short
+/// slices, checking `token` between them: shutting the socket down from
+/// another thread does not wake a blocked read on every platform (Windows).
+/// Returns at once when the response already started (buffered bytes) and
+/// leaves the socket's read timeout at `limit`.
+fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, limit: Duration) -> io::Result<()> {
+    const SLICE: Duration = Duration::from_millis(50);
+    if !io.buffer().is_empty() {
+        return Ok(());
+    }
+    if let Stream::Tls(t) = io.get_mut() {
+        // Decrypted bytes the socket no longer shows.
+        if !t.conn.process_new_packets().is_ok_and(|state| state.plaintext_bytes_to_read() == 0) {
+            return Ok(());
+        }
+    }
+    let tcp = io.get_ref().tcp();
+    let started = Instant::now();
+    let mut probe = [0u8; 1];
+    let result = loop {
+        if token.is_cancelled() {
+            break Err(io::Error::other("request cancelled"));
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break Err(io::Error::new(io::ErrorKind::TimedOut, "no response"));
+        }
+        let _ = tcp.set_read_timeout(Some(left.min(SLICE)));
+        match tcp.peek(&mut probe) {
+            // Data or end of stream: the head read takes it from here.
+            Ok(_) => break Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = tcp.set_read_timeout(Some(limit));
+    result
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Timeout,
@@ -568,7 +607,13 @@ impl Client {
             }
         }
         let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| p.auth) } else { None };
-        let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref()).and_then(|_| h1::read_head_byte_strings(&mut conn.io));
+        let read_timeout = req.read_timeout.unwrap_or(timeout);
+        let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref())
+            .and_then(|_| match req.cancel {
+                Some(token) => await_response_start(&mut conn.io, token, read_timeout),
+                None => Ok(()),
+            })
+            .and_then(|_| h1::read_head_byte_strings(&mut conn.io));
         let head = match head {
             Ok(Some(h)) => h,
             Ok(None) | Err(_) if was_reused => {
