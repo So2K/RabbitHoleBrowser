@@ -1625,6 +1625,11 @@ fn apply_declarations(
     style.author_widget_style = local.iter().any(|m| {
         !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
     });
+    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
+        // The last declaration of the size decides who sets it.
+        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
+        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+    }
 
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
@@ -1676,7 +1681,12 @@ fn apply_declarations(
                 size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
             }
             "font" => {
-                if let Some(parsed) = parse_font_shorthand(value) {
+                if wide_keyword(value).is_some() {
+                    // `font: inherit` sets the size too (in order with the
+                    // other declarations of it).
+                    size_declared = true;
+                    size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
+                } else if let Some(parsed) = parse_font_shorthand(value) {
                     if let Some(size) = parsed.size {
                         size_declared = true;
                         size_keyword = apply_font_size(&size, &mut style, parent, &parent_ctx);
@@ -3795,6 +3805,10 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
         style.font_size = px;
         return Some(px);
     }
+    // Negative plain values are invalid (only calc() clamps).
+    if matches!(comps[0], [Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
+        return None;
+    }
     if let Some(lv) = values::parse_length(comps[0]) {
         match lv.resolve(ctx) {
             Length::Px(v) => style.font_size = v.max(0.0),
@@ -4075,6 +4089,12 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
 }
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
+    // A plain number outside 1..=1000 is invalid (only calc() clamps).
+    if let [Token::Number(n)] = c {
+        if !(1.0..=1000.0).contains(n) {
+            return None;
+        }
+    }
     if let Some(n) = values::number(c) {
         return Some((n.round() as i32).clamp(1, 1000) as u16);
     }
@@ -4106,6 +4126,10 @@ fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
 fn line_height_of(c: &[Token], font_size: f32, ctx: &LengthContext) -> Option<Option<f32>> {
     if values::is_ident(c, "normal") {
         return Some(None);
+    }
+    // Negative plain values are invalid (only calc() clamps).
+    if matches!(c, [Token::Number(n) | Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
+        return None;
     }
     if let Some(n) = values::number(c) {
         return Some(Some((n * font_size).max(0.0)));
@@ -4556,7 +4580,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             fresh.transform_specified = true;
             *style = fresh;
         } else {
+            // (The size was settled in pass 1, in cascade order.)
+            let size = (name == "font").then(|| (style.font_size, style.font_size_keyword));
             copy_property(name, from, style);
+            if let Some((px, keyword)) = size {
+                style.font_size = px;
+                style.font_size_keyword = keyword;
+            }
             for &side in border_color_sides(name) {
                 track_current_color(style, parent, BORDER_COLORS[side], value);
             }
@@ -5160,17 +5190,28 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 if let Some(kw) = values::ident(c) {
                     match kw.as_str() {
                         "none" => none_seen += 1,
-                        "inside" => pos = Some(ListStylePosition::Inside),
-                        "outside" => pos = Some(ListStylePosition::Outside),
-                        k => match list_style_type(k) {
-                            Some(t) => ty = Some(t),
+                        "inside" | "outside" => {
+                            if pos.is_some() {
+                                return;
+                            }
+                            pos = Some(if kw == "inside" { ListStylePosition::Inside } else { ListStylePosition::Outside });
+                        }
+                        k => {
+                            if ty.is_some() {
+                                return;
+                            }
                             // Any other identifier names a counter style (decimal fallback).
-                            None => ty = Some(ListStyleType::Decimal),
-                        },
+                            ty = Some(list_style_type(k).unwrap_or(ListStyleType::Decimal));
+                        }
                     }
-                } else if url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none() {
+                } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
                     return;
                 }
+            }
+            // Each `none` fills the type or the image: at most two components
+            // among them, so a third is invalid.
+            if none_seen + usize::from(ty.is_some()) + usize::from(image.is_some()) > 2 {
+                return;
             }
             // `none` sets the type when an image is given, else the type
             // when another `none` or the type is missing.
@@ -5547,6 +5588,10 @@ pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
         "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
         "lower-roman" => ListStyleType::LowerRoman,
         "upper-roman" => ListStyleType::UpperRoman,
+        "lower-greek" => ListStyleType::LowerGreek,
+        "armenian" | "upper-armenian" => ListStyleType::Armenian,
+        "lower-armenian" => ListStyleType::LowerArmenian,
+        "georgian" => ListStyleType::Georgian,
         "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
         _ => return None,
     })
@@ -5832,6 +5877,17 @@ mod tests {
         assert_eq!(span.color, Color::rgb(0, 0, 255));
         assert_eq!(span.display, Display::Block);
         assert_eq!(span.display_before_blockification, Display::Inline);
+    }
+
+    #[test]
+    fn font_inherit_does_not_override_a_more_specific_font_size() {
+        let (doc, t) = styled(
+            "<div class=x><p class=a>x</p></div>",
+            ".x * { font: inherit } p.a { font: 40px serif } div { font-size: 30px }",
+        );
+        assert_eq!(style_of(&doc, &t, "p").font_size, 40.0);
+        let (doc, t) = styled("<div><p>x</p></div>", "div { font-size: 30px } p { font: inherit }");
+        assert_eq!(style_of(&doc, &t, "p").font_size, 30.0);
     }
 
     #[test]

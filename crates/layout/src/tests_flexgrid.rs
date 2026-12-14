@@ -1124,7 +1124,9 @@ fn stretch_height_fills_the_containing_block() {
     let css = "#c { height: 200px } #a { height: stretch; margin: 10px 0; padding: 5px 0 }";
     let fx = Fx::new(html, css);
     let t = fx.layout();
-    assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
+    // In block flow the block-axis margins are ignored for the sizing (CSS
+    // Sizing 4): the border box fills the 200px.
+    assert_near!(fx.by_id(&t, "a").rect.h, 200.0);
 }
 
 #[test]
@@ -1149,4 +1151,30 @@ fn grid_auto_repeat_counts_a_percentage_minimum_of_the_containing_block() {
     );
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "g").rect.w, 100.0);
+}
+
+#[test]
+fn grid_item_with_aspect_ratio_does_not_stretch_into_its_area() {
+    // `normal` alignment: a definite height transfers to the width, and an
+    // automatic height follows the stretched width instead of the row.
+    let fx = Fx::new(
+        "<div id=g><div id=a style='height:100px;aspect-ratio:1'></div></div><div id=h><div id=b style='aspect-ratio:1'></div></div>",
+        "body { margin: 0 } #g { display: grid; grid-template-columns: 200px } #h { display: grid; grid-template: 50px / 100px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.h, 100.0);
+}
+
+#[test]
+fn flex_container_with_aspect_ratio_grows_to_its_items() {
+    // The automatic minimum height is the contents': a 2:1 box 100px wide
+    // holding a 100px tall item is 100px tall, not 50px.
+    let fx = Fx::new(
+        "<div id=f><div style='width:100%;height:100px'></div></div>",
+        "body { margin: 0 } #f { display: flex; width: 100px; aspect-ratio: 2 / 1 }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
 }

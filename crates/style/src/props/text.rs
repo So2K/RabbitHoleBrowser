@@ -14,6 +14,19 @@ pub fn monospace_only(comps: &[&[Token]]) -> bool {
     fams.len() == 1 && matches!(fams[0].as_slice(), [[Token::Ident(s)]] if s.eq_ignore_ascii_case("monospace"))
 }
 
+/// Does the comma-separated list match `<family-name>#`? Each entry is a
+/// single string or a sequence of identifiers; anything else (functions,
+/// blocks, numbers, delimiters, empty entries) invalidates the declaration.
+pub fn valid_family_list(comps: &[&[Token]]) -> bool {
+    values::split_commas(comps).iter().all(|fam| {
+        match fam.as_slice() {
+            [] => false,
+            [[Token::String(_)]] => true,
+            parts => parts.iter().all(|c| matches!(c, [Token::Ident(_)])),
+        }
+    })
+}
+
 pub fn family_names(comps: &[&[Token]]) -> Vec<String> {
     let mut out = Vec::new();
     for fam in values::split_commas(comps) {
@@ -382,7 +395,8 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     if ellipsis.is_some() {
                         return true;
                     }
-                    ellipsis = Some(Some(Rc::from(s.as_str())));
+                    // The empty string is the same as `no-ellipsis`.
+                    ellipsis = Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
                 } else if values::is_ident(c, "no-ellipsis") {
                     if ellipsis.is_some() {
                         return true;
@@ -418,6 +432,9 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             style.block_ellipsis = ellipsis.unwrap_or_else(|| Some(default_block_ellipsis()));
         }
         "font-family" => {
+            if !valid_family_list(comps) {
+                return true;
+            }
             style.font_monospace_only = monospace_only(comps);
             style.font_family_list = family_names(comps);
             if let Some(f) = crate::cascade::family_of(comps) {

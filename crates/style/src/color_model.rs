@@ -793,7 +793,7 @@ impl Spec {
                     }
                 }
             }
-            [Token::Hash(h)] => crate::values::hex_color(h).map(|c| Spec::Fixed(None, c)),
+            [Token::Hash(h) | Token::HashUnrestricted(h)] => crate::values::hex_color(h).map(|c| Spec::Fixed(None, c)),
             [Token::Function(f), rest @ ..] => {
                 let name = f.to_ascii_lowercase();
                 let relative = rest.iter().find(|t| !matches!(t, Token::Whitespace))

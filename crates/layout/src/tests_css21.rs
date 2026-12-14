@@ -84,7 +84,7 @@ fn sibling_margins_collapse_with_mixed_signs() {
 #[test]
 fn empty_block_collapses_through_with_children() {
     let fx = Fx::new(
-        "<div id=a style='height:10px;margin-bottom:48px'></div><div class=empty><div></div></div><div id=b style='height:10px;margin-top:20px'></div>",
+        "<!DOCTYPE html><div id=a style='height:10px;margin-bottom:48px'></div><div class=empty><div></div></div><div id=b style='height:10px;margin-top:20px'></div>",
         &format!("{RESET} .empty {{ margin: 75px; height: 10%; }} .empty div {{ margin: 0 24px -72px 48px; }}"),
     );
     let t = fx.layout();
@@ -95,7 +95,7 @@ fn empty_block_collapses_through_with_children() {
 #[test]
 fn percentage_height_in_auto_parent_is_auto() {
     let fx = Fx::new(
-        "<div id=p><div id=c style='height:50%'><div style='height:30px'></div></div></div>",
+        "<!DOCTYPE html><div id=p><div id=c style='height:50%'><div style='height:30px'></div></div></div>",
         RESET,
     );
     let t = fx.layout();
@@ -159,7 +159,7 @@ fn negative_clearance_acid2_smile() {
          .smile {{ margin: 5em 3em; clear: both; }} .smile div {{ margin-top: 0.25em; height: 2em }}"
     );
     let fx = Fx::new(
-        "<div style='border-top:12px solid'><div class=forehead id=f></div><div class=nose id=n></div><div class=empty><div></div></div><div class=smile id=s><div id=sd></div></div></div>",
+        "<!DOCTYPE html><div style='border-top:12px solid'><div class=forehead id=f></div><div class=nose id=n></div><div class=empty><div></div></div><div class=smile id=s><div id=sd></div></div></div>",
         &css,
     );
     let t = fx.layout();
@@ -658,6 +658,24 @@ fn empty_list_item_is_one_marker_line_tall() {
 }
 
 #[test]
+fn empty_list_item_marker_sits_beside_a_float() {
+    let fx = Fx::new(
+        "<div style='float: left; width: 100px; height: 100px'></div><div id=a style='display: list-item; list-style: square'></div>",
+        "body { margin: 0 }",
+    );
+    let t = fx.layout();
+    fn find(b: &LayoutBox, n: usize) -> Option<&LayoutBox> {
+        if b.node == Some(n) && b.kind == BoxKind::Block {
+            return Some(b);
+        }
+        b.children.iter().find_map(|c| find(c, n))
+    }
+    let a = find(&t.root, fx.doc.element_by_id("a").unwrap()).expect("box");
+    let m = a.marker.as_ref().expect("marker");
+    assert!(m.x + m.width <= 100.0 && m.x + m.width > 80.0, "{} {}", m.x, m.width);
+}
+
+#[test]
 fn calc_margins_resolve_against_zero_in_content_sizes() {
     let fx = Fx::new("<div id=a><div style='margin-left: calc(10% + 100px)'></div></div>", "body { margin: 0 } #a { width: min-content; height: 10px }");
     let t = fx.layout();
@@ -827,4 +845,122 @@ fn collapsed_flex_items_are_struts() {
     let t = fx.layout();
     assert!(close(fx.rect(&t, "b").x, 30.0), "{}", t.dump());
     assert!(close(fx.rect(&t, "f").h, 40.0), "{}", t.dump());
+}
+
+#[test]
+fn clearance_separates_margin_from_adjoining_float() {
+    // The cleared box's large margin must not pull the adjoining float down.
+    let fx = Fx::new(
+        "<div id=w><div><div id=f style='float:left;width:100px;height:50px'></div><div id=c style='margin-top:400px;clear:left;height:50px'></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").y, 0.0, t);
+    assert_px!(fx.rect(&t, "c").y, 50.0, t);
+}
+
+#[test]
+fn new_context_not_fitting_beside_float_separates_margin() {
+    let fx = Fx::new(
+        "<div id=w style='width:200px;overflow:hidden'><div><div><div id=f style='float:left;width:200px;height:150px'></div></div>\
+         <div id=c style='margin-top:500px;overflow:hidden;width:200px;height:10px'></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").y, 0.0, t);
+    assert_px!(fx.rect(&t, "c").y, 150.0, t);
+}
+
+#[test]
+fn text_fields_stretch_in_column_flex_and_grid_unless_sized_by_the_author() {
+    let fx = Fx::new(
+        "<div id=f><input id=a><input id=b style='width:50px;box-sizing:border-box'><textarea id=c></textarea></div><div id=g><input id=d></div>",
+        "body { margin: 0 } #f { display: flex; flex-direction: column; width: 300px } #g { display: grid; width: 300px }",
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 300.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").w, 50.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "c").w, 300.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "d").w, 300.0), "{}", t.dump());
+}
+
+#[test]
+fn absolute_box_in_empty_relative_inline_starts_at_its_static_position() {
+    let fx = Fx::new(
+        "<div style='margin-top:40px'><span style='position:relative'><span id=c style='position:absolute;top:0;left:0;width:50px;height:50px'></span></span></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").y, 40.0, t);
+}
+
+#[test]
+fn float_with_definite_height_wraps_a_percent_height_replaced_ratio() {
+    // The image's `height: 100%` contributes through the auto-height block
+    // as 100px, so the shrink-to-fit float is 100px wide (CSS Sizing 3 §5.2.1).
+    let fx = Fx::new(
+        "<div id=f style='float:left;height:100px'><div><canvas width=10 height=10 style='height:100%'></canvas></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").w, 100.0, t);
+}
+
+#[test]
+fn fit_content_length_width_contributes_its_clamped_size() {
+    // `fit-content(100px)` over two 60px atoms: clamp(60, 100, 120) = 100.
+    let fx = Fx::new(
+        "<div id=o style='float:left;width:min-content'><div style='width:fit-content(100px)'><span style='display:inline-block;width:60px'></span> <span style='display:inline-block;width:60px'></span></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "o").w, 100.0, t);
+}
+
+#[test]
+fn replaced_min_width_and_max_height_violations_follow_the_css21_table() {
+    // 100x50 natural size, min-width 150 and max-height 30: both limits
+    // win (w < min-width, h > max-height).
+    let fx = Fx::new("<canvas id=c width=100 height=50 style='min-width:150px;max-height:30px'></canvas>", RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").w, 150.0, t);
+    assert_px!(fx.rect(&t, "c").h, 30.0, t);
+}
+
+#[test]
+fn quirks_percentage_height_resolves_through_auto_height_blocks() {
+    // No doctype: the image's `height: 100%` skips the auto-height float and
+    // block and resolves against the 100px container.
+    let fx = Fx::new(
+        "<div style='height:100px'><div style='float:left'><div><canvas id=c width=10 height=10 style='height:100%'></canvas></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").h, 100.0, t);
+    // Standards mode keeps the percentage indefinite (auto height).
+    let fx = Fx::new(
+        "<!DOCTYPE html><div style='height:100px'><div style='float:left'><div><canvas id=c width=10 height=10 style='height:100%'></canvas></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").h, 10.0, t);
+}
+
+#[test]
+fn quirks_body_fills_the_viewport() {
+    let fx = Fx::new("<body style='margin:10px'><div id=d style='height:50%'></div></body>", RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "d").h, 290.0, t);
+}
+
+#[test]
+fn percentage_padding_of_zero_width_does_not_stop_margin_collapsing() {
+    // The stretched box is 0px wide, so its child's `padding-top: 100%` is
+    // zero and the child's margins collapse through it.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div style='height:10px'></div><div id=a style='width:100px'><div style='width:stretch;padding-left:150px'><div style='padding-top:100%;margin-bottom:30px'></div></div></div><div id=b style='height:10px'></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "b").y, 40.0, t);
 }

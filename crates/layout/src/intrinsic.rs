@@ -119,10 +119,23 @@ impl<'a> Layouter<'a> {
         let outer_h = self.intrinsic_cb_h;
         let pb_v = crate::block::vertical_extras(&style);
         let adj_v = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v.max(0.0) };
+        // A replaced box's percentage height contributes through auto-height
+        // blocks as if against the nearest definite height (the tests of
+        // CSS Sizing 3 §5.2.1 shrink-wrap such a float to its ratio width).
+        let in_float = self.intrinsic_in_float || b.flow.is_float();
+        let passes_height = in_float || self.quirks;
+        let passthrough = forced_h.is_none()
+            && passes_height
+            && style.aspect_ratio.is_none()
+            && outer_h.is_some()
+            && style.height.is_auto()
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            && !b.wm_wrapper;
         let own_h = forced_h.or_else(|| match style.height {
             // (Anonymous blocks are skipped: their contents resolve
             // against the containing block.)
-            _ if b.kind == BoxKind::AnonymousBlock => outer_h,
+            _ if b.kind == BoxKind::AnonymousBlock || passthrough => outer_h,
             Length::Px(v) => Some(adj_v(v)),
             l if l.has_percent() => l.resolve_definite(outer_h).map(adj_v),
             _ => None,
@@ -130,6 +143,7 @@ impl<'a> Layouter<'a> {
         // Whether this result depends on the containing block's height.
         let mut reads_outer = forced_h.is_some() || repeat_pct || flex_limit_pct;
         let saved_cb = std::mem::replace(&mut self.intrinsic_cb_h, own_h);
+        let saved_in_float = std::mem::replace(&mut self.intrinsic_in_float, in_float);
         let saved_used = std::mem::replace(&mut self.intrinsic_cb_used, false);
         let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
         let mut result = if b.formatting == Formatting::Table {
@@ -147,7 +161,17 @@ impl<'a> Layouter<'a> {
             // An intrinsic minimum width contributes the contents' sizes
             // (`fit-content` as min-content / max-content).
             let kw_min = style.min_width.is_intrinsic() || rabbithole_style::is_fit_content_fn(style.min_width);
-            if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            let fit_max = fit_content_fixed(style.max_width);
+            if fit_max.is_some() && !kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+                // `max-width: fit-content(..)` clamps to the contents' range;
+                // a percentage argument is cyclic and acts as max-content.
+                let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+                let m = match fit_max {
+                    Some(Some(a)) => cmax.min(adj(a).max(cmin)),
+                    _ => cmax,
+                };
+                (w.min(m), w.min(m))
+            } else if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
                 let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
                 let (lo, hi) = match style.min_width {
                     Length::MinContent => (cmin, cmin),
@@ -190,6 +214,12 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
+        } else if let (Some(Some(a)), true) = (fit_content_fixed(style.width), b.kind != BoxKind::Image) {
+            // `width: fit-content(<length>)` contributes its clamped size
+            // (a percentage argument is cyclic: the width acts as auto).
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let w = cmax.min(adj(a).max(cmin));
+            (w, w)
         } else if let (Some(ratio), true) = (style.aspect_ratio.filter(|r| *r > 0.0), style.width.is_auto() && b.kind != BoxKind::Image) {
             // A definite height (clamped by min/max-height) transfers
             // through `aspect-ratio`; the contents still set a minimum.
@@ -213,13 +243,14 @@ impl<'a> Layouter<'a> {
             self.intrinsic_contents(b, outer_h)
         };
         let children_read = self.intrinsic_cb_used;
+        self.intrinsic_in_float = saved_in_float;
         self.intrinsic_cb_h = saved_cb;
         if let Some(r) = saved_repeat {
             self.repeat_cb = r;
         }
         // Contents that read this box's height depend on the outer height
         // only through a percentage height.
-        reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock);
+        reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock || passthrough);
         self.intrinsic_cb_used = saved_used || reads_outer;
         // A table's own available width does not belong in its intrinsic
         // contribution to other formatting contexts.
@@ -389,13 +420,21 @@ impl<'a> Layouter<'a> {
                     } else {
                         width
                     };
-                    if *break_before && wraps && !lead {
+                    // With `overflow-wrap: anywhere` / `word-break: break-word`
+                    // the edge of an inline element between two grapheme
+                    // clusters is a break opportunity too.
+                    let brk = *break_before
+                        || wraps
+                            && (st.overflow_wrap == rabbithole_style::OverflowWrap::Anywhere || st.word_break == rabbithole_style::WordBreak::BreakWord)
+                            && !lead
+                            && text.chars().next().is_some_and(|c| !matches!(crate::linebreak::class(c), crate::linebreak::Lb::CM | crate::linebreak::Lb::ZWJ));
+                    if brk && wraps && !lead {
                         min = min.max(run - trail - space_trail);
                         run = soft_indent;
                     }
                     // The spaces before a word starting a min-content line
                     // are not part of it (they ended the previous one).
-                    let run_space = if run == soft_indent && *break_before && wraps { 0.0 } else { pending_space };
+                    let run_space = if run == soft_indent && brk && wraps { 0.0 } else { pending_space };
                     lead = false;
                     if st.white_space == rabbithole_style::WhiteSpace::PreWrap && text.bytes().all(|b| b == b' ' || b == b'\t') {
                         space_trail += width;
@@ -431,7 +470,7 @@ impl<'a> Layouter<'a> {
                             } else if it.peek().is_some_and(|n| matches!(crate::linebreak::class(n.1), crate::linebreak::Lb::CM | crate::linebreak::Lb::ZWJ)) {
                                 continue;
                             }
-                            let cw = self.measurer.width(font, st.font_size, &text[start..end]) + st.letter_spacing * text[start..end].chars().count() as f32;
+                            let cw = self.measurer.width(font, st.font_size, &text[start..end]) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&text[start..end]) as f32;
                             if first {
                                 run += run_space + cw;
                                 first = false;
@@ -452,7 +491,7 @@ impl<'a> Layouter<'a> {
                     trail = if cstyle.line_height_tight { 0.0 } else { st.letter_spacing.max(0.0) } + if text.chars().next_back().is_some_and(crate::linebreak::is_space_separator) && st.white_space != rabbithole_style::WhiteSpace::BreakSpaces {
                         let font = self.font_for(st);
                         let sep: String = text.chars().rev().take_while(|c| crate::linebreak::is_space_separator(*c)).collect();
-                        (self.measurer.width(font, st.font_size, &sep) + st.letter_spacing * sep.chars().count() as f32).min(*width)
+                        (self.measurer.width(font, st.font_size, &sep) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&sep) as f32).min(*width)
                     } else {
                         0.0
                     };
@@ -465,7 +504,7 @@ impl<'a> Layouter<'a> {
                         run = soft_indent;
                     }
                     if line > 0.0 && !lead {
-                        pending_space = *width;
+                        pending_space += *width;
                     }
                 }
                 Piece::Open(i) | Piece::Close(i) => {
@@ -537,4 +576,12 @@ impl<'a> Layouter<'a> {
 pub(crate) fn size_containment_applies(style: &rabbithole_style::ComputedStyle) -> bool {
     use rabbithole_style::Display as D;
     !matches!(style.display, D::Inline | D::Table | D::InlineTable | D::TableCell | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup)
+}
+
+/// `fit-content(<length-percentage>)`: `Some(Some(px))` for a fixed argument,
+/// `Some(None)` for one that depends on a percentage, `None` otherwise.
+fn fit_content_fixed(l: Length) -> Option<Option<f32>> {
+    let arg = rabbithole_style::fit_content_arg(l)?;
+    let (a, b) = (arg.eval(0.0), arg.eval(1000.0));
+    Some(if a == b { Some(a.max(0.0)) } else { None })
 }

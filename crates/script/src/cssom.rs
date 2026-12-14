@@ -32,7 +32,7 @@ pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
                 out.push('@');
                 out.push_str(s);
             }
-            Token::Hash(s) => {
+            Token::Hash(s) | Token::HashUnrestricted(s) => {
                 out.push('#');
                 out.push_str(s);
             }
@@ -1806,10 +1806,10 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         "transform" => !s.transform.is_empty(),
         "transform-origin" => pct(&s.transform_origin.0) || pct(&s.transform_origin.1),
         "perspective-origin" => s.transform3d.as_ref().is_some_and(|t| pct(&t.perspective_origin.0) || pct(&t.perspective_origin.1)),
-        "margin-top" => pct(&s.margin.top),
-        "margin-right" => pct(&s.margin.right),
-        "margin-bottom" => pct(&s.margin.bottom),
-        "margin-left" => pct(&s.margin.left),
+        "margin-top" => pct(&s.margin.top) || s.margin.top.is_auto(),
+        "margin-right" => pct(&s.margin.right) || s.margin.right.is_auto(),
+        "margin-bottom" => pct(&s.margin.bottom) || s.margin.bottom.is_auto(),
+        "margin-left" => pct(&s.margin.left) || s.margin.left.is_auto(),
         "padding" => !matches!(s.display, Display::None | Display::Contents) && padding_lengths(&s).into_iter().any(pct),
         "padding-top" => pct(&s.padding.top),
         "padding-right" => pct(&s.padding.right),
@@ -2188,6 +2188,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 Decimal => "decimal", DecimalLeadingZero => "decimal-leading-zero",
                 LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha",
                 LowerRoman => "lower-roman", UpperRoman => "upper-roman",
+                LowerGreek => "lower-greek", Armenian => "armenian", LowerArmenian => "lower-armenian", Georgian => "georgian",
             }.into()
         }
         "text-align" => match s.text_align {

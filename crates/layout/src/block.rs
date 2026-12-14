@@ -11,7 +11,7 @@ use rabbithole_style::{BoxSizing, Clear, ComputedStyle, Edges, ItemAlign, Length
 use std::collections::HashMap;
 
 // `LayoutBox::control` values.
-const CONTROL_NONE: u8 = 1;
+pub(crate) const CONTROL_NONE: u8 = 1;
 const CONTROL_TEXTAREA: u8 = 2;
 const CONTROL_INPUT: u8 = 3;
 const CONTROL_SELECT: u8 = 4;
@@ -59,6 +59,9 @@ pub(crate) struct ClampState {
     /// Record line bottoms (first pass of `line-clamp: auto`).
     pub record: bool,
     pub bottoms: Vec<f32>,
+    /// `line-clamp: auto`: independent formatting contexts in the clamped
+    /// flow are clamp points of their own (one unit each).
+    pub auto: bool,
 }
 
 impl ClampState {
@@ -79,6 +82,9 @@ pub(crate) struct Layouter<'a> {
     /// content-box height as the box's definite height (stretched flex
     /// items, grid items, definite flex main sizes in column flex).
     pub forced_content_height: Option<f32>,
+    /// The boxes being laid out are in-flow children of a block container
+    /// (a `stretch` height then ignores their block-axis margins).
+    pub stretch_ignores_margins: bool,
     /// Flex hook: the content-box (min, max) heights of the flex container
     /// whose contents are about to be laid out with an indefinite height
     /// (single-line cross-size clamping, column main size).
@@ -117,6 +123,11 @@ pub(crate) struct Layouter<'a> {
     /// Intrinsic sizing: a measured box read `intrinsic_cb_h` (or a forced
     /// height); such results are not cached.
     pub(crate) intrinsic_cb_used: bool,
+    /// Measuring the contents of a float (see `passthrough` in `intrinsic`).
+    pub(crate) intrinsic_in_float: bool,
+    /// The document is in quirks mode (percentage height calculation quirk,
+    /// `html` and `body` filling the viewport).
+    pub(crate) quirks: bool,
     /// Intrinsic sizing: the stretched definite height of the next box
     /// measured (a flex item in a container with a definite height).
     pub(crate) intrinsic_forced_h: Option<f32>,
@@ -217,9 +228,10 @@ fn sizing_keyword(l: Length) -> bool {
 }
 
 /// The content height of a `stretch` box in a containing block of
-/// content height `cb_h`: its margin box fills it.
-fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32) -> f32 {
-    let m = style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0);
+/// content height `cb_h`: its margin box fills it, except in block flow,
+/// where the block-axis margins are ignored for the sizing (CSS Sizing 4).
+fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: bool) -> f32 {
+    let m = if ignore_margins { 0.0 } else { style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0) };
     (cb_h - m - pb_v).max(0.0)
 }
 
@@ -408,6 +420,37 @@ impl Margins {
     }
 }
 
+/// Floats whose position still depends on the margins adjoining them (no
+/// in-flow content separates them from the current position).
+#[derive(Debug, Clone, Copy, Default)]
+struct AdjFloats {
+    /// 1: left floats, 2: right floats.
+    sides: u8,
+    /// Sum of the floats' known margin-box widths.
+    width: f32,
+    /// Lowest margin-box bottom.
+    bottom: f32,
+}
+
+impl AdjFloats {
+    fn add(&mut self, f: &LayoutBox, cbw: f32) {
+        self.sides |= if f.flow == Flow::FloatLeft { 1 } else { 2 };
+        let s = &f.style;
+        if let Some(w) = s.width.resolve(cbw) {
+            let m = resolve_edges(&s.margin, cbw);
+            let w = if s.box_sizing == BoxSizing::BorderBox { w } else { w + horizontal_extras(s, cbw) };
+            self.width += w + m.left + m.right;
+        }
+        self.bottom = self.bottom.max(f.rect.bottom() + f.margin.bottom);
+    }
+
+    fn merge(&mut self, o: AdjFloats) {
+        self.sides |= o.sides;
+        self.width += o.width;
+        self.bottom = self.bottom.max(o.bottom);
+    }
+}
+
 /// Does a length used for `height`/`min-height` resolve to zero or auto
 /// (percentages against an indefinite containing block are auto)?
 fn zero_or_auto_height(l: Length, cb_h: Option<f32>) -> bool {
@@ -495,6 +538,7 @@ impl<'a> Layouter<'a> {
             ctx,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
+            stretch_ignores_margins: false,
             flex_limits: None,
             forced_height_indefinite: false,
             ortho_scroller: None,
@@ -506,6 +550,8 @@ impl<'a> Layouter<'a> {
             repeat_cb: (None, None),
             width_intrinsic: None,
             intrinsic_cb_used: false,
+            intrinsic_in_float: false,
+            quirks: ctx.doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks,
             intrinsic_forced_h: None,
             float_band: None,
             refitting: false,
@@ -549,7 +595,7 @@ impl<'a> Layouter<'a> {
     /// the box: layout asks for every box, and the element's tag is
     /// usually not in the cache.
     #[inline]
-    fn control_kind(&self, b: &LayoutBox) -> u8 {
+    pub(crate) fn control_kind(&self, b: &LayoutBox) -> u8 {
         match b.control.get() {
             0 => {
                 let k = match b.node.and_then(|n| self.ctx.doc.tag(n)) {
@@ -706,7 +752,29 @@ impl<'a> Layouter<'a> {
     /// margins ahead of layout (approximate: ignores floats and shrink-to-fit).
     fn inner_width_estimate(&self, b: &LayoutBox, cbw: f32) -> f32 {
         let inner_w = (cbw - horizontal_extras(&b.style, cbw) - b.style.margin.left.resolve_or_zero(cbw) - b.style.margin.right.resolve_or_zero(cbw)).max(0.0);
+        if rabbithole_style::is_stretch(b.style.width) {
+            return inner_w;
+        }
+        if matches!(b.style.width, Length::FitContent | Length::MinContent | Length::MaxContent) && Self::has_no_intrinsic_width(b) {
+            return 0.0;
+        }
         b.style.width.resolve(cbw).unwrap_or(inner_w)
+    }
+
+    /// Does `b` hold nothing that gives it an intrinsic width (only empty
+    /// blocks without a definite width, and no line content)?
+    fn has_no_intrinsic_width(b: &LayoutBox) -> bool {
+        match b.formatting {
+            Formatting::Inline => inline_content_is_empty(b),
+            Formatting::Block => b.children.iter().all(|c| {
+                c.is_in_flow()
+                    && matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+                    && matches!(c.style.width, Length::Auto | Length::Percent(_))
+                    && (c.style.min_width.is_auto() || matches!(c.style.min_width, Length::Px(v) if v == 0.0))
+                    && Self::has_no_intrinsic_width(c)
+            }),
+            _ => false,
+        }
     }
 
     /// Definite content height of `b` for its children's percentages.
@@ -735,7 +803,7 @@ impl<'a> Layouter<'a> {
 
         let top = Margins::of(b.style.margin.top.resolve_or_zero(cbw));
         let through_margins = || top.add(b.style.margin.bottom.resolve_or_zero(cbw));
-        let mut through = self.can_collapse_through(b, cb_h);
+        let mut through = self.can_collapse_through(b, cbw, cb_h);
         if b.formatting != Formatting::Block {
             let through = through && b.formatting == Formatting::Inline && inline_content_is_empty(b);
             return (if through { through_margins() } else { top }, through);
@@ -749,12 +817,30 @@ impl<'a> Layouter<'a> {
         let inner_h = self.inner_height_estimate(b, cb_h);
         let mut empty_children = Margins::default();
         let mut leading_margins = Margins::default();
-        for child in b.children.iter().filter(|child| child.is_in_flow()) {
+        let mut adj = AdjFloats::default();
+        for child in b.children.iter() {
+            if matches!(child.flow, Flow::FloatLeft | Flow::FloatRight) {
+                adj.add(child, inner_w);
+                continue;
+            }
+            if !child.is_in_flow() {
+                continue;
+            }
             leading &= Self::can_adjoin_block_top(child);
             if !through && !leading {
                 break;
             }
+            if self.separated_from_floats(child, inner_w, adj) {
+                // Its margin stays below the floats instead of collapsing
+                // with the margins they adjoin.
+                through = false;
+                leading = false;
+                break;
+            }
             let (margin, empty) = self.measure_top_margins(child, inner_w, inner_h);
+            if empty {
+                adj.merge(self.adjoining_floats(child, inner_w));
+            }
             if through && empty {
                 empty_children = empty_children.join(margin);
             }
@@ -774,6 +860,49 @@ impl<'a> Layouter<'a> {
             (if trimmed { outer } else { outer.join(empty_children) }, true)
         } else {
             (top.join(leading_margins), false)
+        }
+    }
+
+    /// The floats inside the empty block `b` that adjoin its margins.
+    fn adjoining_floats(&self, b: &LayoutBox, cbw: f32) -> AdjFloats {
+        let mut adj = AdjFloats::default();
+        for c in &b.children {
+            match c.flow {
+                Flow::FloatLeft | Flow::FloatRight => adj.add(c, cbw),
+                Flow::InFlow if Self::can_adjoin_block_top(c) => adj.merge(self.adjoining_floats(c, cbw)),
+                _ => {}
+            }
+        }
+        adj
+    }
+
+    /// Must `child` be separated from the floats `adj` adjoining its top
+    /// margin, so that its margin does not pull them down? That is so when
+    /// it clears them (CSS 2.1 §9.5.2 clearance) or is a new formatting
+    /// context with a margin that cannot fit beside them.
+    fn separated_from_floats(&self, child: &LayoutBox, cbw: f32, adj: AdjFloats) -> bool {
+        if adj.sides == 0 || !child.is_in_flow() || !Self::can_adjoin_block_top(child) {
+            return false;
+        }
+        if Self::clears_sides(child.style.clear, adj.sides) {
+            return true;
+        }
+        if !child.bfc_root || child.style.margin.top.resolve_or_zero(cbw) == 0.0 {
+            return false;
+        }
+        let s = &child.style;
+        let Some(w) = s.width.resolve(cbw) else { return false };
+        let m = resolve_edges(&s.margin, cbw);
+        let w = if s.box_sizing == BoxSizing::BorderBox { w } else { w + horizontal_extras(s, cbw) };
+        w + m.left + m.right + adj.width > cbw + 0.01
+    }
+
+    fn clears_sides(clear: Clear, sides: u8) -> bool {
+        match clear {
+            Clear::None => false,
+            Clear::Left => sides & 1 != 0,
+            Clear::Right => sides & 2 != 0,
+            Clear::Both => sides != 0,
         }
     }
 
@@ -806,28 +935,31 @@ impl<'a> Layouter<'a> {
         m
     }
 
-    fn can_collapse_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
+    fn can_collapse_through(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> bool {
         if !b.flow.is_in_flow() || b.bfc_root || !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
             return false;
         }
         let s = &b.style;
         zero_or_auto_height(s.height, cb_h) && zero_or_auto_height(s.min_height, cb_h)
             && !(s.border_width.top > 0.0 || s.border_width.bottom > 0.0)
-            && is_zero_len(s.padding.top) && is_zero_len(s.padding.bottom)
+            // (A percentage resolves against the containing block's width,
+            // so it is zero when that is.)
+            && s.padding.top.resolve_or_zero(cbw) == 0.0 && s.padding.bottom.resolve_or_zero(cbw) == 0.0
     }
 
     /// Is `b` an empty block whose top and bottom margins are adjoining
     /// (zero/auto height, zero min-height, no borders/padding vertically,
     /// no line boxes and only such children; not a BFC root)?
-    pub(crate) fn collapses_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
-        if !self.can_collapse_through(b, cb_h) {
+    pub(crate) fn collapses_through(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> bool {
+        if !self.can_collapse_through(b, cbw, cb_h) {
             return false;
         }
         match b.formatting {
             Formatting::Inline => inline_content_is_empty(b),
             Formatting::Block => {
                 let inner_h = self.inner_height_estimate(b, cb_h);
-                b.children.iter().filter(|c| c.is_in_flow()).all(|c| self.collapses_through(c, inner_h))
+                let inner_w = self.inner_width_estimate(b, cbw);
+                b.children.iter().filter(|c| c.is_in_flow()).all(|c| self.collapses_through(c, inner_w, inner_h))
             }
             _ => false,
         }
@@ -1001,12 +1133,42 @@ impl<'a> Layouter<'a> {
             && cb.height.is_some()
             && matches!(b.formatting, Formatting::Block | Formatting::Inline)
             && b.children.iter().any(|c| c.style.height.has_percent() || c.style.min_height.has_percent() || c.style.max_height.has_percent());
+        // Quirks mode: the `html` and `body` elements with an automatic height
+        // fill the viewport (HTML quirks §3.x), their contents resolving
+        // percentage heights against that; other automatic-height blocks
+        // let percentage heights through to the nearest definite height
+        // (the percentage height calculation quirk).
+        let quirk_fill = if self.quirks
+            && explicit_h.is_none()
+            && forced_h.is_none()
+            && b.kind == BoxKind::Block
+            && b.flow.is_in_flow()
+            && b.formatting == Formatting::Block
+            && style.height.is_auto()
+            && self.is_root_or_body(b)
+        {
+            cb.height.map(|h| (h - mt - mb - pb_v).max(0.0))
+        } else {
+            None
+        };
+        let quirk_pass = self.quirks
+            && quirk_fill.is_none()
+            && cb.height.is_some()
+            && explicit_h.is_none()
+            && forced_h.is_none()
+            && !b.wm_wrapper
+            && b.flow != Flow::Absolute
+            && style.height.is_auto()
+            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock);
         let inner_cb = Cb {
             x: b.content_rect.x,
             width: content_w,
             height: if forced_indefinite {
                 None
-            } else if explicit_h.is_none() && anonymous {
+            } else if quirk_fill.is_some() {
+                quirk_fill
+            } else if explicit_h.is_none() && (anonymous || quirk_pass) {
                 cb.height
             } else {
                 explicit_h
@@ -1161,7 +1323,16 @@ impl<'a> Layouter<'a> {
             && style.aspect_ratio.is_some_and(|ratio| ratio > 0.0)
             && !matches!(style.overflow_y, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
         {
-            let minimum = if style.contain_size || style.container_size { self.contain_intrinsic(b, &style, false).unwrap_or(0.0) } else { content_h };
+            let minimum = if style.contain_size || style.container_size {
+                self.contain_intrinsic(b, &style, false).unwrap_or(0.0)
+            } else if b.formatting == Formatting::Flex && !style.writing_mode.is_vertical() && matches!(style.flex_direction, rabbithole_style::FlexDirection::Row | rabbithole_style::FlexDirection::RowReverse) {
+                // The ratio's height was definite for the lines (they were
+                // stretched to it): the items' own cross sizes show the
+                // contents' extent.
+                b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).fold(content_h, f32::max)
+            } else {
+                content_h
+            };
             h = h.max(minimum);
         }
         if explicit_h.is_none() {
@@ -1201,6 +1372,9 @@ impl<'a> Layouter<'a> {
                 h = h.max(auto);
             }
         }
+        if let Some(fill) = quirk_fill {
+            h = h.max(fill);
+        }
         h = self.clamp_height(&style, h, cb.height, pb_v);
         b.rect.h = h + pb_v;
         b.content_rect.h = h;
@@ -1222,7 +1396,7 @@ impl<'a> Layouter<'a> {
             b.bottom_margins = Margins::of(mb).pair();
         }
 
-        self.place_marker(b);
+        self.place_marker(b, bfc);
 
         // The baseline only serves inline-level (atomic) boxes; block-level
         // boxes export theirs through `first/last_baseline` when asked.
@@ -1424,6 +1598,8 @@ impl<'a> Layouter<'a> {
     fn layout_clamped(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
         let saved = self.clamp.take();
         let floats = bfc.snapshot();
+        // A line-clamp container contains its children's margins.
+        let (top_collapsible, bottom_collapsible) = (false, false);
         let mut max_lines = b.style.line_clamp.unwrap_or(0) as usize;
         if b.style.line_clamp_auto {
             // Clamp after the last line that fits in the (max-)height.
@@ -1432,7 +1608,7 @@ impl<'a> Layouter<'a> {
             let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
             let max = self.clamp_height(&style, f32::INFINITY, cb.height, pb_v);
             let limit = self.resolve_height(&style, cb.height, pb_v).map_or(max, |h| h.min(max));
-            self.clamp = Some(ClampState { remaining: usize::MAX, record: true, ..Default::default() });
+            self.clamp = Some(ClampState { remaining: usize::MAX, record: true, auto: true, ..Default::default() });
             let h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
             let state = self.clamp.take().unwrap_or_default();
             let fit = state.bottoms.iter().take_while(|&&y| y <= b.content_rect.y + limit + 0.01).count();
@@ -1443,14 +1619,14 @@ impl<'a> Layouter<'a> {
             bfc.restore(floats.clone());
             max_lines = fit;
         }
-        self.clamp = Some(ClampState::lines(max_lines));
+        self.clamp = Some(ClampState { auto: b.style.line_clamp_auto, ..ClampState::lines(max_lines) });
         let mut h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
         let mut state = self.clamp.take().unwrap_or_default();
         if state.final_hit && state.content_after && b.style.block_ellipsis.is_some() {
             // The clamp line ended its paragraph but more content follows:
             // lay out again with the ellipsis on that line.
             bfc.restore(floats);
-            self.clamp = Some(ClampState { ellipsize_last: true, ..ClampState::lines(max_lines) });
+            self.clamp = Some(ClampState { ellipsize_last: true, auto: b.style.line_clamp_auto, ..ClampState::lines(max_lines) });
             h = self.layout_contents_inner(b, cb, bfc, top_collapsible, bottom_collapsible);
             state = self.clamp.take().unwrap_or_default();
         }
@@ -1468,6 +1644,13 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_contents_inner(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
+        let saved = std::mem::replace(&mut self.stretch_ignores_margins, b.formatting == Formatting::Block);
+        let h = self.layout_contents_dispatch(b, cb, bfc, top_collapsible, bottom_collapsible);
+        self.stretch_ignores_margins = saved;
+        h
+    }
+
+    fn layout_contents_dispatch(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
         match b.formatting {
             Formatting::Inline => self.layout_inline(b, cb, bfc),
             Formatting::Block => self.layout_block_children(b, cb, bfc, top_collapsible, bottom_collapsible),
@@ -1517,6 +1700,9 @@ impl<'a> Layouter<'a> {
         let trim_end = b.style.margin_trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0;
         let mut trailing_empty: Vec<usize> = Vec::new();
         let mut leading = true;
+        // Floats placed since the last in-flow content: their position
+        // depends on the margins adjoining them.
+        let mut adj = AdjFloats::default();
         for i in 0..b.children.len() {
             match b.children[i].flow {
                 Flow::Absolute => {
@@ -1555,12 +1741,13 @@ impl<'a> Layouter<'a> {
                         self.layout_float(&mut b.children[i], cb, cursor + off, &mut scratch);
                     } else {
                         self.layout_float(&mut b.children[i], cb, cursor + off, bfc);
+                        adj.add(&b.children[i], cb.width);
                     }
                 }
                 Flow::InFlow if self.clamp.as_ref().is_some_and(|c| c.hit()) => {
                     // After the clamp point: laid out (for scripts) but
                     // hidden, and not part of the box's height.
-                    if !self.collapses_through(&b.children[i], cb.height) {
+                    if !self.collapses_through(&b.children[i], cb.width, cb.height) {
                         if let Some(c) = self.clamp.as_mut() {
                             c.content_after = true;
                         }
@@ -1572,7 +1759,7 @@ impl<'a> Layouter<'a> {
                     b.children[i].clamped = false;
                     let child = &b.children[i];
                     let (child_top, empty) = if trim_start && leading {
-                        (Margins::default(), self.collapses_through(child, cb.height))
+                        (Margins::default(), self.collapses_through(child, cb.width, cb.height))
                     } else {
                         self.measure_top_margins(child, cb.width, cb.height)
                     };
@@ -1590,10 +1777,42 @@ impl<'a> Layouter<'a> {
                             clearance = true;
                         }
                     }
+                    if at_top && self.separated_from_floats(child, cb.width, adj) {
+                        // The floats adjoin the margins above this box: it
+                        // goes below them whatever its margin is.
+                        let cy = if Self::clears_sides(clear, adj.sides) { bfc.clear_y(clear).max(adj.bottom) } else { adj.bottom };
+                        top = cy.max(content_y);
+                        clearance = true;
+                    }
+                    let recorded = self.clamp.as_ref().filter(|c| c.record).map(|c| c.bottoms.len());
                     self.layout_block(&mut b.children[i], cb, top, bfc, WidthMode::Fill);
                     let child = &b.children[i];
+                    if let (Some(from), Some(c)) = (recorded, self.clamp.as_mut()) {
+                        // Clamping inside this box ends it there, with its
+                        // end padding, border and margin.
+                        let end = (child.rect.bottom() - child.content_rect.bottom()).max(0.0) + child.margin.bottom;
+                        for y in c.bottoms.iter_mut().skip(from) {
+                            *y += end;
+                        }
+                    }
+                    if child.bfc_root && child.formatting != Formatting::None {
+                        if let Some(c) = self.clamp.as_mut().filter(|c| c.auto) {
+                            // A clamp point between the lines around it: it
+                            // counts as one unit, and clamping after it
+                            // needs no ellipsis.
+                            if c.record {
+                                c.bottoms.push(child.rect.bottom() + child.margin.bottom);
+                            } else {
+                                c.remaining = c.remaining.saturating_sub(1);
+                                if c.remaining == 0 {
+                                    c.bottom = Some(child.rect.bottom());
+                                }
+                            }
+                        }
+                    }
                     if empty && !clearance && child.rect.h <= 0.001 {
                         // Margins collapse through the empty box.
+                        adj.merge(self.adjoining_floats(child, cb.width));
                         if !at_top {
                             pending = pending.join(child_top);
                         }
@@ -1602,6 +1821,7 @@ impl<'a> Layouter<'a> {
                         }
                     } else {
                         trailing_empty.clear();
+                        adj = AdjFloats::default();
                         at_top = false;
                         leading = false;
                         cursor = child.rect.bottom();
@@ -1988,7 +2208,7 @@ impl<'a> Layouter<'a> {
         match style.height {
             Length::Px(v) => Some(adj(v.max(0.0))),
             Length::Percent(p) => cb_h.map(|h| adj(h * p / 100.0)),
-            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(|h| stretch_height(style, h, pb_v)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(|h| stretch_height(style, h, pb_v, self.stretch_ignores_margins)),
             l @ (Length::Calc(..) | Length::Math(_)) => cb_h.map(|h| adj(l.resolve_or_zero(h).max(0.0))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         }
@@ -2006,7 +2226,7 @@ impl<'a> Layouter<'a> {
     #[inline(never)]
     fn height_limits_general(&self, style: &ComputedStyle, cb_h: Option<f32>, pb_v: f32) -> (f32, f32) {
         let adj = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v.max(0.0) };
-        let limit = |l: Length| if rabbithole_style::is_stretch(l) { cb_h.map(|h| stretch_height(style, h, pb_v)) } else { l.resolve_definite(cb_h).map(adj) };
+        let limit = |l: Length| if rabbithole_style::is_stretch(l) { cb_h.map(|h| stretch_height(style, h, pb_v, self.stretch_ignores_margins)) } else { l.resolve_definite(cb_h).map(adj) };
         let max = limit(style.max_height).unwrap_or(f32::INFINITY);
         let min = limit(style.min_height).unwrap_or(0.0);
         (min, max.max(min))
@@ -2130,7 +2350,7 @@ impl<'a> Layouter<'a> {
         let base_w = cbw.unwrap_or(0.0);
         let stretch_w = |c: f32| (c - style.margin.left.resolve_or_zero(base_w) - style.margin.right.resolve_or_zero(base_w) - pb_h).max(0.0);
         let pb_v_full = style.padding.top.resolve_or_zero(base_w) + style.padding.bottom.resolve_or_zero(base_w) + style.border_width.top + style.border_width.bottom;
-        let stretch_h = |c: f32| stretch_height(style, c, pb_v_full);
+        let stretch_h = |c: f32| stretch_height(style, c, pb_v_full, self.stretch_ignores_margins);
         // `width`/`height` attributes arrive as presentational hints in the
         // computed style; an explicit `auto` (e.g. `height: auto`) must
         // keep the ratio instead of falling back to the attribute.
@@ -2247,6 +2467,38 @@ impl<'a> Layouter<'a> {
             (None, Some(_)) => {
                 h = clamp_h(h);
                 w = clamp_w(ratio.map(|r| h * r).unwrap_or(iw));
+            }
+            (None, None) if ratio.is_some() && w > 0.0 && h > 0.0 => {
+                // CSS 2.1 §10.4 table: the min/max violations of a replaced
+                // element with an intrinsic ratio (min wins over max).
+                let (min_wv, min_hv) = (min_w.unwrap_or(0.0), min_h.unwrap_or(0.0));
+                let max_wv = max_w.map_or(f32::INFINITY, |m| m.max(min_wv));
+                let max_hv = max_h.map_or(f32::INFINITY, |m| m.max(min_hv));
+                let (w0, h0) = (w, h);
+                let (wv_hi, wv_lo, hv_hi, hv_lo) = (w0 > max_wv, w0 < min_wv, h0 > max_hv, h0 < min_hv);
+                (w, h) = match (wv_hi, wv_lo, hv_hi, hv_lo) {
+                    (false, false, false, false) => (w0, h0),
+                    (true, _, false, false) => (max_wv, (max_wv * h0 / w0).max(min_hv)),
+                    (_, true, false, false) => (min_wv, (min_wv * h0 / w0).min(max_hv)),
+                    (false, false, true, _) => ((max_hv * w0 / h0).max(min_wv), max_hv),
+                    (false, false, _, true) => ((min_hv * w0 / h0).min(max_wv), min_hv),
+                    (true, _, true, _) => {
+                        if max_wv / w0 <= max_hv / h0 {
+                            (max_wv, (max_wv * h0 / w0).max(min_hv))
+                        } else {
+                            ((max_hv * w0 / h0).max(min_wv), max_hv)
+                        }
+                    }
+                    (_, true, _, true) => {
+                        if min_wv / w0 <= min_hv / h0 {
+                            ((min_hv * w0 / h0).min(max_wv), min_hv)
+                        } else {
+                            (min_wv, (min_wv * h0 / w0).min(max_hv))
+                        }
+                    }
+                    (_, true, true, _) => (min_wv, max_hv),
+                    (true, _, _, true) => (max_wv, min_hv),
+                };
             }
             (None, None) => {
                 // CSS 2.1 §10.4 (a size of 0 takes the other axis from the ratio).
@@ -2439,10 +2691,23 @@ impl<'a> Layouter<'a> {
         for i in 0..b.children.len() {
             let fixed = b.children[i].style.position == Position::Fixed;
             if b.children[i].flow == Flow::Absolute && (mode != PositionedDescendants::FixedOnly || fixed) {
+                let static_pos = b.children[i].static_pos;
                 let area = b.children[i].abs_node().and_then(|n| {
                     if mode == PositionedDescendants::FixedOnly { return None; }
+                    // An inline containing block without any fragment (no
+                    // content on any line) is an empty box where the
+                    // absolute box would have been placed statically.
+                    let empty_inline = |this: &Self, ancestors: &mut HashMap<rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>>| {
+                        let parent = if b.children[i].pseudo.is_some() { Some(n) } else { this.ctx.doc.flat_parent(n) };
+                        let a = parent.and_then(|p| this.positioned_ancestor(p, ancestors))?;
+                        // Transform-like properties do not apply to non-atomic inlines, so
+                        // only positioning or a filter makes one a containing block.
+                        let inline = this.ctx.styles.get(a).is_some_and(|s| s.display == rabbithole_style::Display::Inline
+                            && (s.position != Position::Static || !s.filters.is_empty() || !s.backdrop_filters.is_empty()));
+                        (inline && !this.abs_cb.contains_key(&n)).then(|| Rect::new(static_pos.0, static_pos.1, 0.0, 0.0))
+                    };
                     if inline_cbs.is_empty() {
-                        return self.abs_cb.get(&n).copied();
+                        return self.abs_cb.get(&n).copied().or_else(|| empty_inline(self, ancestors));
                     }
                     // Inline elements have no LayoutBox after flattening.
                     // Their first/last fragments still establish the nearest
@@ -2452,6 +2717,7 @@ impl<'a> Layouter<'a> {
                     parent.and_then(|p| self.positioned_ancestor(p, ancestors))
                         .and_then(|a| inline_cbs.get(&a).copied())
                         .or_else(|| self.abs_cb.get(&n).copied())
+                        .or_else(|| empty_inline(self, ancestors))
                 });
                 let block_level = matches!(b.formatting, Formatting::Block | Formatting::Inline) && !b.children[i].style.display_before_blockification.is_inline_level();
                 // (Inline-level static positions of right-to-left lines are
@@ -2565,8 +2831,13 @@ impl<'a> Layouter<'a> {
                 // With both insets auto the box starts at its static
                 // position (CSS 2.1 §10.3.7); one left of the containing
                 // block (a grid area) widens the space up to its right edge.
-                let before = if l.is_none() && r.is_none() && c.static_align.is_none() && !static_right { (c.static_pos.0 + ml - cb.x).min(0.0) } else { 0.0 };
-                let used = l.or(r).unwrap_or(before);
+                let before = if l.is_none() && r.is_none() && c.static_align.is_none() && !static_right {
+                    // (A `stretch` width fills the space after the static position.)
+                    if rabbithole_style::is_stretch(style.width) { (c.static_pos.0 - cb.x).max(0.0) } else { (c.static_pos.0 + ml - cb.x).min(0.0) }
+                } else {
+                    0.0
+                };
+                let used = if rabbithole_style::is_stretch(style.width) { l.unwrap_or(before) + r.unwrap_or(0.0) } else { l.or(r).unwrap_or(before) };
                 // A specified width resolves against the whole containing
                 // block; only shrink-to-fit uses the space past an inset.
                 // (`stretch` and other math sizes keep the inset-modified space.)
@@ -2575,7 +2846,7 @@ impl<'a> Layouter<'a> {
                 let specified = (matches!(style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..))
                     && !matches!(style.min_width, Length::Math(_)) && !matches!(style.max_width, Length::Math(_))
                     && c.kind != BoxKind::Image && ratio.is_none() && !table)
-                    || c.kind == BoxKind::Image;
+                    || (c.kind == BoxKind::Image && !rabbithole_style::is_stretch(style.width));
                 (WidthMode::ShrinkToFit, if specified { cb.w } else { (cb.w - used).max(0.0) })
             }
         };
@@ -2631,10 +2902,17 @@ impl<'a> Layouter<'a> {
             && !style.margin.bottom.is_auto()
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
+        // A replaced box's `stretch` height fills the inset-modified block.
+        let inner_h = if c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height) && anchored.is_none() {
+            let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
+            cb.h - start - btm.unwrap_or(0.0)
+        } else {
+            cb.h
+        };
         let inner_cb = Cb {
             x: cb.x,
             width: avail,
-            height: Some(cb.h),
+            height: Some(inner_h),
         };
         // `top` and `bottom` with an auto height: the box fills the space
         // between them (CSS 2.1 §10.6.4; overlays, outlines, `inset: 0`).
@@ -2654,7 +2932,10 @@ impl<'a> Layouter<'a> {
             self.forced_content_height = Some((cb.h - start - btm.unwrap_or(0.0) - mt - mb - pb_v).max(0.0));
         }
         let mut bfc = Bfc::new();
+        // (An absolutely positioned box's `stretch` height keeps its margins.)
+        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, false);
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
         // With both insets and a definite size, auto margins share the
         // remaining space (CSS 2.1 §10.3.7 / §10.6.4: centering with
@@ -2861,12 +3142,12 @@ impl<'a> Layouter<'a> {
     }
 
     /// Position an outside list marker next to the first line.
-    fn place_marker(&mut self, b: &mut LayoutBox) {
+    fn place_marker(&mut self, b: &mut LayoutBox, bfc: &Bfc) {
         // The marker of a previous layout must not place this one (the
         // first baseline of a box without lines is its marker's).
         b.marker = None;
         if let Some(img) = b.marker_image.clone() {
-            return self.place_image_marker(b, img);
+            return self.place_image_marker(b, img, bfc);
         }
         let text = match &b.marker_text {
             Some(t) => t.clone(),
@@ -2890,7 +3171,9 @@ impl<'a> Layouter<'a> {
         });
         let gap = size * 0.45;
         // Next to the first line (which may have been pushed by a float).
-        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x);
+        // (An indented first line carries its marker along.)
+        let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or_else(|| marker_line_x(b, bfc, size)) + indent;
         b.marker = Some(Marker {
             text,
             font,
@@ -2906,7 +3189,7 @@ impl<'a> Layouter<'a> {
 
     /// An outside `list-style-image` marker: the image at its natural size
     /// before the first line, its bottom on the first baseline.
-    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>) {
+    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>, bfc: &Bfc) {
         let style = b.style.clone();
         let font = self.font_for(&style);
         let size = style.font_size;
@@ -2917,9 +3200,18 @@ impl<'a> Layouter<'a> {
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
         let gap = size * 0.45;
-        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x);
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or_else(|| marker_line_x(b, bfc, size));
         b.marker = Some(Marker { text: std::rc::Rc::from(""), font, size, color: style.color, x: line_x - w - gap, baseline, width: w, image: Some(img), height: h });
     }
+}
+
+/// Where the line of a list item without lines starts: its marker still
+/// makes one line, which floats beside the item shorten.
+fn marker_line_x(b: &LayoutBox, bfc: &Bfc, size: f32) -> f32 {
+    if bfc.is_empty() {
+        return b.content_rect.x;
+    }
+    bfc.inline_available(b.content_rect.y, b.style.line_height.unwrap_or(size).max(1.0), b.content_rect.x, b.content_rect.w).0
 }
 
 /// Does an element whose inline fragments are flattened into lines contain

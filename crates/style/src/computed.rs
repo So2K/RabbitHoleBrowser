@@ -556,6 +556,10 @@ pub enum ListStyleType {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    LowerGreek,
+    Armenian,
+    LowerArmenian,
+    Georgian,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2686,6 +2690,10 @@ pub struct ComputedStyle {
     /// "appearance-disabling properties"), even when the values equal the
     /// UA's.
     pub author_widget_style: bool,
+    /// A text field, textarea, checkbox or radio whose `width` (bit 0) or
+    /// `height` (bit 1) comes from the UA stylesheet only: browsers size
+    /// these intrinsically, so a stretching grid or flex item overrides it.
+    pub ua_default_size: u8,
     /// `interpolate-size: allow-keywords` (inherited): sizing keywords
     /// interpolate as `calc-size(<keyword>, size)`.
     pub interpolate_size_keywords: bool,
@@ -2968,6 +2976,7 @@ impl ComputedStyle {
             resize: Resize::None,
             appearance: Appearance::Auto,
             author_widget_style: false,
+            ua_default_size: 0,
             interpolate_size_keywords: false,
             transitions: Vec::new(),
             animations: Vec::new(),

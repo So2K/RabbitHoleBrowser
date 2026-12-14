@@ -289,6 +289,12 @@ fn attaches_to_previous(c: char) -> bool {
     )
 }
 
+/// Does `c` continue the grapheme cluster of the character before it
+/// (combining marks, ZWJ, emoji modifiers, the Thai and Lao sara am)?
+fn extends_cluster(c: char) -> bool {
+    attaches_to_previous(c) || matches!(c as u32, 0x0E33 | 0x0EB3 | 0x200D | 0x1F3FB..=0x1F3FF) || matches!(lb::class(c), lb::Lb::CM | lb::Lb::ZWJ)
+}
+
 /// `text-autospace` applies between `a` and `b`: an ideograph next to a
 /// letter or digit of another script.
 fn autospace_between(a: char, b: char) -> bool {
@@ -546,6 +552,10 @@ impl<'a> Layouter<'a> {
         let mut space_opp: Option<Option<char>> = None;
         let mut points = Vec::new();
         let mut after_atomic = false;
+        // After an atomic inline: the depth of its parent and whether that
+        // parent wraps (it owns a break before the next character when it
+        // is the common ancestor).
+        let mut atomic_ctx: Option<(Option<usize>, bool)> = None;
         let mut segs = Vec::new();
         // `hyphens: auto`: the texts with soft hyphens at the hyphenation
         // points of their English words (which may span inline elements).
@@ -609,6 +619,12 @@ impl<'a> Layouter<'a> {
                                 }
                                 if std::mem::take(&mut after_atomic) && w.chars().next().is_some_and(glues_atomic) {
                                     prev_break_opp = false;
+                                }
+                                if let Some((parent, parent_wraps)) = atomic_ctx.take() {
+                                    // (The parent is still open: it is the common ancestor.)
+                                    if !parent_wraps && parent.is_some() && stack.contains(&parent.unwrap_or(0)) {
+                                        prev_break_opp = false;
+                                    }
                                 }
                                 let prev_before = prev_char;
                                 prev_char = w.chars().rev().find(|&c| !attaches_to_previous(c)).or(w.chars().last());
@@ -675,12 +691,15 @@ impl<'a> Layouter<'a> {
                                     } else if joined {
                                         prefix.push_str(&part);
                                         let pw = self.measurer.width(font, size, &prefix);
-                                        let w = pw - prefix_w + ls * part.chars().count() as f32;
+                                        let w = pw - prefix_w + ls * rabbithole_gfx::font::letter_spaced_chars(&part) as f32;
                                         prefix_w = pw;
                                         w
                                     } else {
-                                        self.measurer.width(font, size, &part) + ls * part.chars().count() as f32
+                                        self.measurer.width(font, size, &part) + ls * rabbithole_gfx::font::letter_spaced_chars(&part) as f32
                                     };
+                                    // Word-spacing also adds to the non-collapsible
+                                    // separators (no-break spaces, preserved spaces).
+                                    let width = if style.word_spacing != 0.0 { width + style.word_spacing * part.chars().filter(|c| crate::tree::is_word_separator(*c)).count() as f32 } else { width };
                                     // A break opportunity before a word comes from the
                                     // preceding whitespace (owned by whatever element
                                     // produced it); `nowrap` on this word only forbids
@@ -702,15 +721,24 @@ impl<'a> Layouter<'a> {
                                 }
                             }
                             Seg::Space => {
-                                let width = self.measurer.space_width(font, size) + style.word_spacing;
+                                let width = self.measurer.space_width(font, size) + style.word_spacing + ls;
                                 pieces.push(Piece::Space { width, item: i });
+                                atomic_ctx = None;
                                 prev_break_opp = wraps;
                                 if wraps {
                                     space_opp = Some(last_char);
                                 }
                                 prev_char = Some(' ');
                             }
+                            Seg::CollapsedSpace => {
+                                atomic_ctx = None;
+                                if wraps {
+                                    prev_break_opp = true;
+                                    space_opp = Some(last_char);
+                                }
+                            }
                             Seg::Opportunity => {
+                                atomic_ctx = None;
                                 prev_break_opp = wraps;
                                 prev_char = None;
                                 space_opp = None;
@@ -757,6 +785,7 @@ impl<'a> Layouter<'a> {
                     pieces.push(Piece::Atomic(*c, before));
                     prev_break_opp = container_wraps;
                     after_atomic = true;
+                    atomic_ctx = Some((stack.last().copied(), stack.last().map_or(container_wraps, |&o| item_style(items, container, o).white_space.wraps())));
                     // An atomic box interrupts the whitespace sequence, so a
                     // following space is not collapsed away.
                     col.prev_space = false;
@@ -770,6 +799,7 @@ impl<'a> Layouter<'a> {
                     });
                     col.prev_space = true;
                     prev_break_opp = true;
+                    atomic_ctx = None;
                     space_opp = None;
                     last_char = None;
                 }
@@ -1042,6 +1072,10 @@ struct Line {
     x: f32,
     frags: Vec<PF>,
     bg: Vec<BgFrag>,
+    /// Inline elements ended on the line without a box to paint whose
+    /// line height differs from the block's: empty or not, they still
+    /// contribute their strut (CSS 2.1 §10.8.1).
+    struts: Vec<usize>,
     pending_space: Option<(f32, usize)>,
     /// `text-autospace` space before the next word: added when that word
     /// is placed on this line (none at a line end).
@@ -1274,6 +1308,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.x = l + if self.indented() { self.indent } else { 0.0 };
         self.cur.frags.clear();
         self.cur.bg.clear();
+        self.cur.struts.clear();
         self.cur.pending_space = None;
         self.cur.pending_gap = 0.0;
         self.cur.has_content = false;
@@ -1342,7 +1377,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     break_before,
                 } => self.place_word(text.clone(), *width, *item, *break_before),
                 Piece::Space { width, item } => {
-                    if self.cur.has_content && self.cur.pending_space.is_none() {
+                    if self.cur.has_content {
+                        // Spaces only follow one another around a
+                        // zero-width space, which does not collapse them.
+                        if self.cur.pending_space.is_some() {
+                            self.consume_pending_space();
+                        }
                         self.cur.pending_space = Some((*width, *item));
                     }
                 }
@@ -1435,6 +1475,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if (end != self.cur.x || mr != 0.0) && o.started_here {
             self.cur.boxed = true;
         }
+        if o.started_here && style.vertical_align == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
+            self.cur.struts.push(i);
+        }
         if needs_bg(&style) {
             let tail_space = end == self.cur.x && mr == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
             self.cur.bg.push(BgFrag {
@@ -1498,7 +1541,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             // (The letter-spacing after the word is dropped at a line end.)
             let trailing_ls = if self.cstyle.line_height_tight { 0.0 } else { self.style(item).letter_spacing.max(0.0) };
-            let fits = self.cur.x + self.pending_w() + width - trailing_ls <= self.cur.right + 0.01;
+            // Other space separators (U+3000...) at the end of a line hang
+            // as well, whatever `white-space` says (but `break-spaces`).
+            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces {
+                let st = self.style(item).clone();
+                let font = self.lay.font_for(&st);
+                let sep: String = text.chars().rev().take_while(|c| lb::is_space_separator(*c)).collect();
+                (self.lay.measurer.width(font, st.font_size, &sep) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&sep) as f32).min(width)
+            } else {
+                0.0
+            };
+            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
             let hangs = wraps && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
@@ -1571,7 +1624,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             self.finish_line(false);
             let style = self.style(item).clone();
             let font = self.lay.font_for(&style);
-            width = self.lay.measurer.width(font, style.font_size, &tail) + style.letter_spacing * tail.chars().count() as f32;
+            width = self.lay.measurer.width(font, style.font_size, &tail) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&tail) as f32;
             text = tail;
             is_tail = true;
             break_before = false;
@@ -1584,7 +1637,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     fn text_width(&mut self, text: &str, item: usize) -> f32 {
         let style = self.style(item).clone();
         let font = self.lay.font_for(&style);
-        self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * text.chars().count() as f32
+        self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(text) as f32
     }
 
     /// Content glued to the end of the line does not fit: when the line
@@ -1637,7 +1690,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut next_point = 0;
         for (i, ch) in text.char_indices() {
             let end = i + ch.len_utf8();
-            count += 1;
+            if !rabbithole_gfx::font::is_zero_width(ch) {
+                count += 1;
+            }
             if opportunities {
                 if points.get(next_point) != Some(&end) {
                     continue;
@@ -1651,8 +1706,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
                 break;
             }
+            // Only whole grapheme clusters are kept.
+            if text[end..].chars().next().is_some_and(extends_cluster) || ch == '\u{200D}' {
+                continue;
+            }
             let w = self.lay.measurer.width(font, size, &text[..end]) + ls * count as f32;
-            if w <= avail + 0.01 || (force && count == 1) {
+            if w <= avail + 0.01 || (force && best_end == 0) {
                 best_end = end;
                 best_w = w;
             } else {
@@ -1981,7 +2040,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     // It is drawn on its own: measure it so.
                     let style = item_style(self.items, self.cstyle, *item).clone();
                     let font = self.lay.font_for(&style);
-                    let painted = self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * (text.chars().count() - 1) as f32;
+                    let painted = self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(text).saturating_sub(1) as f32;
                     delta = painted - *w;
                     *w = painted;
                 }
@@ -2020,7 +2079,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         };
         text.pop();
         text.push_str(&hyphen);
-        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * hyphen.chars().count() as f32 };
+        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
         *w += hw;
         self.cur.x += hw;
     }
@@ -2047,6 +2106,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 self.cur.x -= sw;
             }
         }
+    }
+
+    /// Whether the atomic inline `c` is a form control or replaced image.
+    fn keeps_at_clamp(&self, c: usize) -> bool {
+        let b = &self.children[c];
+        b.kind == crate::tree::BoxKind::Image || self.lay.control_kind(b) != crate::block::CONTROL_NONE
     }
 
     /// Truncate the current line to make room for its overflow marker
@@ -2080,7 +2145,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             cstyle.block_ellipsis.as_deref().unwrap_or("\u{2026}").to_string()
         };
         let ell = marker.as_str();
-        let ell_w = self.lay.measurer.width(font, size, ell) + cstyle.letter_spacing * ell.chars().count() as f32;
+        let ell_w = self.lay.measurer.width(font, size, ell) + cstyle.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(ell) as f32;
         let limit = self.cur.right - ell_w;
         // Drop / trim fragments from the end until the text fits.
         while let Some(last) = self.cur.frags.last() {
@@ -2089,6 +2154,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             let (x, item, text) = match &last.kind {
                 PFKind::Text { text, item } => (last.x, *item, text.clone()),
+                // The first atomic inline of a line is clipped, never
+                // replaced by the marker (CSS Overflow 3 §text-overflow).
+                // Form controls and replaced boxes at the clamp point stay
+                // visible; the marker follows them. An empty-line inline
+                // block is displaced by the block ellipsis.
+                PFKind::Box(c) if self.cur.frags.len() == 1 && (!clamp || self.keeps_at_clamp(*c)) => break,
                 PFKind::Box(_) => {
                     self.cur.frags.pop();
                     continue;
@@ -2098,12 +2169,39 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if clamp {
                 // The block ellipsis goes after the last soft wrap
                 // opportunity that leaves room for it (CSS Overflow 4 §4.3).
-                let only = self.cur.frags.len() == 1;
                 let mut fitted: Option<(String, f32)> = None;
                 let t = text.trim_end();
                 // Prefix widths grow with the prefix: binary search the
                 // last break (space) whose head fits.
-                let breaks: Vec<usize> = t.char_indices().filter(|&(i, ch)| ch == ' ' && !t[..i].trim_end().is_empty()).map(|(i, _)| i).collect();
+                // Text that does not wrap (`nowrap`, `pre`) has no soft
+                // wrap opportunities to place the ellipsis at.
+                let wraps = item_style(self.items, self.cstyle, item).white_space.wraps();
+                // Every soft wrap opportunity counts (UAX #14: spaces,
+                // hyphens, between ideographs, ZWSP ...).
+                let breaks: Vec<usize> = if wraps {
+                    let st = self.style(item).clone();
+                    let rules = line_rules(&st);
+                    let (mut pts, mut inner) = (Vec::new(), Vec::new());
+                    let mut start = 0;
+                    for (i, ch) in t.char_indices().chain(std::iter::once((t.len(), ' '))) {
+                        if ch != ' ' {
+                            continue;
+                        }
+                        // Opportunities inside the word before this space.
+                        lb::split_points(&rules, &t[start..i], &mut inner);
+                        pts.extend(inner.iter().map(|p| start + p));
+                        if i < t.len() {
+                            pts.push(i);
+                        }
+                        start = i + 1;
+                    }
+                    pts.retain(|&p| p > 0 && p < t.len() && t.is_char_boundary(p) && !t[..p].trim_end().is_empty());
+                    pts.sort_unstable();
+                    pts.dedup();
+                    pts
+                } else {
+                    Vec::new()
+                };
                 let (mut lo, mut hi) = (0usize, breaks.len());
                 while lo < hi {
                     let mid = (lo + hi) / 2;
@@ -2126,11 +2224,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         }
                         break;
                     }
-                    None if !only => {
+                    // No opportunity leaves room: the content is displaced
+                    // entirely, leaving just the ellipsis.
+                    None => {
                         self.cur.frags.pop();
                         continue;
                     }
-                    None => {}
                 }
             }
             // CSS Overflow keeps the first character on the line, clipping
@@ -2409,7 +2508,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 } else if b >= cs.len() {
                     (f.x + f.w - x).max(0.0)
                 } else {
-                    self.lay.measurer.width(font, style.font_size, piece) + ls * piece.chars().count() as f32
+                    self.lay.measurer.width(font, style.font_size, piece) + ls * rabbithole_gfx::font::letter_spaced_chars(piece) as f32
                 };
                 let level = lv[a];
                 // The run's direction for the shaper: an RLO prefix shapes
@@ -2693,7 +2792,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         let w = if end == text.len() {
                             (f.x + f.w - x).max(0.0)
                         } else {
-                            self.lay.measurer.width(font, style.font_size, piece) + ls * piece.chars().count() as f32
+                            self.lay.measurer.width(font, style.font_size, piece) + ls * rabbithole_gfx::font::letter_spaced_chars(piece) as f32
                         };
                         out.push(PF { x: x + shift, w, kind: PFKind::Text { text: piece.to_string(), item } });
                         x += w;
@@ -2909,6 +3008,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut a = self.strut.above;
         let mut d = self.strut.below;
         let mut extra_h: f32 = 0.0;
+        // Whether the tallest `top` / `bottom` aligned box is a `bottom` one.
+        let mut extra_bottom = false;
         // (Consecutive fragments of one text item share their metrics:
         // justified lines have one per word.)
         let mut last_text: Option<(usize, FM)> = None;
@@ -3045,10 +3146,18 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if fm.mode == 0 {
                 a = a.max(fm.above);
                 d = d.max(fm.below);
-            } else if let PFKind::Box(c) = &f.kind {
-                extra_h = extra_h.max(self.children[*c].margin_rect().h);
-            } else if fm.tm.is_some() {
-                extra_h = extra_h.max(fm.above + fm.below);
+            } else {
+                let e = if let PFKind::Box(c) = &f.kind {
+                    self.children[*c].margin_rect().h
+                } else if fm.tm.is_some() {
+                    fm.above + fm.below
+                } else {
+                    0.0
+                };
+                if e > extra_h {
+                    extra_h = e;
+                    extra_bottom = fm.mode == 2;
+                }
             }
             fms.push(fm);
         }
@@ -3064,9 +3173,18 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             a = a.max(tm.above - c);
             d = d.max(tm.below + c);
         }
+        for &i in &self.cur.struts {
+            let style = self.style(i).clone();
+            let tm = self.lay.text_metrics(&style);
+            let c = central_shift(&tm);
+            a = a.max(tm.above - c);
+            d = d.max(tm.below + c);
+        }
         let h = (a + d).max(extra_h).max(0.0);
         let y = self.cur.y;
-        let baseline = y + a;
+        // A `bottom` aligned box taller than the rest of the line extends
+        // it upwards: the line's own content stays at the bottom.
+        let baseline = y + a + if extra_bottom && extra_h > a + d { extra_h - (a + d) } else { 0.0 };
 
         // Horizontal alignment. Preserved spaces at the end of a `pre-wrap`
         // line, and other space separators (U+3000...) at the end of any

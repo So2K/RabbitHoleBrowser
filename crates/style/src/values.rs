@@ -1434,7 +1434,7 @@ pub fn parse_color_component(c: &[Token]) -> Option<ColorValue> {
                 _ => named_color(&l).or_else(|| crate::color_spaces::system_color_for_scheme(&l, scheme_dark())).map(ColorValue::Color),
             }
         }
-        [Token::Hash(h)] => hex_color(h).map(ColorValue::Color),
+        [Token::Hash(h) | Token::HashUnrestricted(h)] => hex_color(h).map(ColorValue::Color),
         [Token::Function(f), rest @ ..] => {
             let lf = f.to_ascii_lowercase();
             // Relative color syntax: `<fn>(from <color> ...)`.

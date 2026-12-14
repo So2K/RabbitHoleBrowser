@@ -283,13 +283,20 @@ fn mirror_bracket(c: char) -> char {
     }
 }
 
-fn is_zero_width(ch: char) -> bool {
+pub fn is_zero_width(ch: char) -> bool {
     matches!(
         ch,
         '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{00AD}' | '\u{2060}' | '\u{200E}' | '\u{200F}'
-            | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2061}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
     ) // Other control characters are visible (CSS Text 3 §4.1.1).
         || matches!(ch, '\n' | '\r' | '\u{0C}' | '\0')
+}
+
+/// Number of characters of `text` that take `letter-spacing`: the
+/// zero-width formatting characters (ZWSP, joiners, bidi controls ...) take
+/// none. Layout and painting both use this count.
+pub fn letter_spaced_chars(text: &str) -> usize {
+    text.chars().filter(|&c| !is_zero_width(c)).count()
 }
 
 pub(crate) fn fontdue_settings() -> fontdue::FontSettings {
@@ -1033,7 +1040,7 @@ impl FontContext {
                         x += k;
                     }
                 }
-                let adv = face.metrics.metrics_indexed(glyph, size).advance_width + letter_spacing;
+                let adv = face.metrics.metrics_indexed(glyph, size).advance_width + if is_zero_width(ch) { 0.0 } else { letter_spacing };
                 out.push(ShapedGlyph { font: FontId(face_idx), glyph, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: start + bi });
                 x += adv;
                 prev = Some(glyph);

@@ -319,7 +319,7 @@ impl Component {
             "string" => matches!(value, [Token::String(_)]),
             "url" | "image" => matches!(value, [Token::Url(_)]),
             "custom-ident" => matches!(value, [Token::Ident(n)] if !n.eq_ignore_ascii_case("default") && wide_keyword(value).is_none()),
-            "color" => matches!(value, [Token::Hash(hex)] if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            "color" => matches!(value, [Token::Hash(hex) | Token::HashUnrestricted(hex)] if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
                 || matches!(value, [Token::Ident(_)] if wide_keyword(value).is_none()),
             _ => false,
         }

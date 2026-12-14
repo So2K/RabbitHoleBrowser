@@ -658,6 +658,40 @@ fn line_clamp_two_lines() {
 }
 
 #[test]
+fn line_clamp_ellipsis_uses_every_wrap_opportunity() {
+    // Hyphenated token on the clamp line: the ellipsis goes after a hyphen.
+    let tok = "first line text<br>alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda";
+    let html = format!("<div style='width:200px;line-clamp:2;block-ellipsis:auto'>{tok}<br>third</div>");
+    let fx = Fixture::new(&html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    assert_eq!(d.lines.len(), 2, "{}", d.lines.len());
+    let last: String = d.lines[1].fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.starts_with("alpha-"), "{last:?}");
+    // CJK text has no spaces: the ellipsis follows the last ideograph that fits.
+    let cjk = "\u{65e5}\u{672c}\u{8a9e}".repeat(30);
+    let html = format!("<div style='width:200px;line-clamp:2;block-ellipsis:auto'>{cjk}</div>");
+    let fx = Fixture::new(&html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    let last: String = d.lines.last().unwrap().fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.chars().count() > 1, "{last:?}");
+}
+
+#[test]
+fn webkit_line_clamp_ellipsis_follows_a_hyphen_in_a_long_token() {
+    let html = "<div style='width:200px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>first line<br>unbreakable-token-in-a-title-that-is-longer-than-the-box<br>third</div>";
+    let fx = Fixture::new(html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    if d.style.line_clamp.is_none() {
+        return;
+    }
+    let last: String = d.lines.last().unwrap().fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.chars().count() > 3, "{last:?}");
+}
+
+#[test]
 fn word_break_and_overflow_wrap() {
     let long = "Pneumonoultramicroscopicsilicovolcanoconiosis".repeat(2);
     let html = format!(
@@ -1434,6 +1468,23 @@ fn absolute_static_blocks_use_the_right_edge_of_a_rtl_parent() {
 }
 
 #[test]
+fn line_clamp_auto_counts_end_padding_and_independent_boxes() {
+    // The clamp point inside a padded child leaves room for its end padding.
+    let html = "<div id=c><p>Line 1\nLine 2\nLine 3\nLine 4\nLine 5</p></div>";
+    let css = "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif} p{margin:0; padding:15px; white-space:pre}";
+    let fx = Fixture::new(html, css);
+    let t = fx.layout();
+    assert_eq!(fx.find(&t, "p")[0].lines.len(), 3, "30px of padding plus 3 lines fit in 128px");
+    // An independent formatting context is one clamp point, with no ellipsis.
+    let html = "<div id=c><p>Line 1\nLine 2</p><section>Line 3\nLine 4</section><i>Line 5</i></div>";
+    let css = "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif; white-space:pre} p,i{margin:0;display:block} section{display:flow-root}";
+    let fx = Fixture::new(html, css);
+    let t = fx.layout();
+    assert!(!text_of(&fx.find(&t, "p")[0]).contains('\u{2026}'));
+    assert!(fx.find(&t, "i")[0].clamped, "what follows the flow-root clamp point is hidden");
+}
+
+#[test]
 fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
     let html = "<div id=c><p>Line 1\nLine 2\nLine 3\nLine 4</p><section>Line 5</section></div>";
     let css = "body{margin:0} #c{line-clamp:auto; max-height:64px; font:16px/32px serif} p{margin:0; white-space:pre} section{background:red}";
@@ -1452,6 +1503,11 @@ fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
     assert_eq!(d.lines.len(), 1);
     let line = text_of(d);
     assert!(line.ends_with(" bbbb cccc\u{2026}") || line.ends_with("cccc\u{2026}"), "{line:?}");
+    // A line without a soft wrap opportunity that leaves room is displaced.
+    let fx = Fixture::new("<div>aaaa bbbb ccccccccccccccccccccc dddd</div>", "div{line-clamp:2; width:20ch; font:16px monospace}");
+    let t = fx.layout();
+    let line = text_of(&fx.find(&t, "div")[0]);
+    assert!(line.ends_with("\u{2026}") && !line.contains("ccc"), "{line:?}");
 }
 
 #[test]
