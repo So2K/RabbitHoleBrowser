@@ -261,6 +261,16 @@ fn font_family_list_order() {
 }
 
 #[test]
+fn invalid_font_family_declarations_are_dropped() {
+    for bad in ["foo(bar), Arial", "Arial, foo(bar)foo", "\"A\" B", "Arial,, Georgia", "Arial, 12px"] {
+        let s = one(&format!("font-family: Roboto; font-family: {bad}"));
+        assert_eq!(s.font_family_list, vec!["Roboto".to_string()], "{bad}");
+    }
+    let s = one("font-family: \"\\\"\", '\\'', Georgia");
+    assert_eq!(s.font_family_list.len(), 3);
+}
+
+#[test]
 fn sizing_keywords_and_replaced() {
     let s = one("width: min-content; min-height: max-content; max-width: fit-content(200px); object-fit: cover; object-position: 20% bottom; aspect-ratio: 16 / 9");
     assert_eq!(s.width, Length::MinContent);
