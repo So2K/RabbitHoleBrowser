@@ -1158,3 +1158,48 @@ fn screenshot_fetches_skipped_images_backgrounds_and_fonts() {
     let seen = srv.requests();
     assert!(seen.iter().any(|(p, _)| p == "/icons.ttf") && seen.iter().any(|(p, _)| p == "/pic.png"));
 }
+
+const EDITOR_PAGE: &str = r##"<!doctype html><html><body>
+<div id="page" style="width:300px;height:100px" tabindex="-1">page</div>
+<iframe id="t" style="position:absolute;top:-1000px;width:10px;height:10px"></iframe>
+<input id="plain">
+<script>
+const f=document.getElementById('t');
+const d=f.contentDocument;
+d.open();d.write('<html><body contenteditable="true"></body></html>');d.close();
+window.got=[];
+for (const t of ['keydown','keypress','beforeinput','input','keyup']) d.addEventListener(t,e=>{got.push(e.type+':'+(e.key||e.data||e.inputType||''))},true);
+document.getElementById('page').addEventListener('mousedown',e=>{e.preventDefault();d.body.focus();});
+d.body.focus();
+</script></body></html>"##;
+
+fn editor_state(a: &mut Agent) -> Value {
+    let o = ok(a, "debug", json!({ "eval": "JSON.stringify({got:window.got, body:document.getElementById('t').contentDocument.body.innerHTML})" }));
+    let start = o.find('{').unwrap_or_else(|| panic!("{o}"));
+    let end = o.rfind('}').unwrap();
+    let raw = o[start..=end].replace("\\\"", "\"");
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{e}: {o}"))
+}
+
+/// Keyboard input without a selector reaches the focused element of a
+/// focused same-origin child document (hidden editing iframe pattern).
+#[test]
+fn type_without_selector_reaches_focused_iframe_document() {
+    let srv = serve(Box::new(|p| if p == "/" { html(EDITOR_PAGE) } else { None }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({ "url": srv.url("/") }));
+    ok(&mut a, "click", json!({ "selector": "#page" }));
+    ok(&mut a, "type", json!({ "text": "ab" }));
+    let s = editor_state(&mut a);
+    let got: Vec<String> = s["got"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let expect = ["keydown:a", "keypress:a", "beforeinput:a", "input:a", "keyup:a", "keydown:b", "keypress:b", "beforeinput:b", "input:b", "keyup:b"];
+    assert_eq!(got, expect, "{s}");
+    assert_eq!(s["body"], "ab", "{s}");
+    ok(&mut a, "type", json!({ "key": "Backspace" }));
+    let s = editor_state(&mut a);
+    assert_eq!(s["body"], "a", "{s}");
+    // A normal top-level field still takes text with a selector.
+    ok(&mut a, "type", json!({ "selector": "#plain", "text": "xy" }));
+    let v = ok(&mut a, "debug", json!({ "eval": "document.getElementById('plain').value" }));
+    assert!(v.contains("xy"), "{v}");
+}

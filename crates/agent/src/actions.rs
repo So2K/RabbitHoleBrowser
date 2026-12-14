@@ -251,6 +251,32 @@ pub fn type_text(engine: &Engine, page: &mut Page, node: NodeId, text: &str, cle
     Ok(out)
 }
 
+/// Type text through the engine's keyboard routing (focus chain into the
+/// focused child frame): keydown/keypress, default action, keyup per char.
+pub fn type_into_focused_frame(engine: &Engine, page: &mut Page, text: &str) -> ScriptOutcome {
+    let mut out = ScriptOutcome::default();
+    for ch in text.chars() {
+        let s = ch.to_string();
+        let (key, code) = if ch == '\n' { ("Enter".to_string(), "Enter".to_string()) } else { key_code(&s) };
+        out.merge(press_and_release(engine, page, &key, &code));
+    }
+    out
+}
+
+/// One key press and release through the engine's keyboard routing.
+pub fn press_key_in_focused_frame(engine: &Engine, page: &mut Page, key: &str) -> ScriptOutcome {
+    let (key, code) = key_code(key);
+    press_and_release(engine, page, &key, &code)
+}
+
+fn press_and_release(engine: &Engine, page: &mut Page, key: &str, code: &str) -> ScriptOutcome {
+    let m = Modifiers::default();
+    let mut out = engine.key_input(page, key, code, true, m);
+    out.merge(engine.key_input(page, key, code, false, m));
+    out.relayout = true;
+    out
+}
+
 fn set_editable_text(page: &mut Page, node: NodeId, text: &str) {
     page.doc.clear_children(node);
     let t = page.doc.create_text(text);
