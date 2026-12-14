@@ -404,6 +404,9 @@ pub struct Request {
     /// they are (same as `redirect = Manual`).
     pub follow_redirects: bool,
     pub dest: Destination,
+    /// Canonical fallback for a classic script element. Local metadata
+    /// only: never sent to an HTTP server or stored in a response.
+    pub script_encoding: Option<&'static str>,
     /// Fetch-standard mode. `None` = a browser-internal load (no CORS
     /// enforcement, full response); `Some(..)` = script semantics (see
     /// `Fetcher::fetch_api`).
@@ -432,6 +435,7 @@ impl Request {
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
+            script_encoding: None,
             mode: None,
             credentials: CredentialsMode::Include,
             redirect: RedirectMode::Follow,
@@ -464,6 +468,13 @@ impl Request {
     }
     pub fn with_dest(mut self, d: Destination) -> Request {
         self.dest = d;
+        if d != Destination::Script {
+            self.script_encoding = None;
+        }
+        self
+    }
+    pub fn with_script_encoding(mut self, label: Option<&str>) -> Request {
+        self.script_encoding = if self.dest == Destination::Script { label.and_then(crate::script_encoding) } else { None };
         self
     }
     pub fn with_referer(mut self, r: Url) -> Request {
@@ -733,6 +744,7 @@ pub struct NetContext {
     pub client: Arc<Client>,
     pub cache: Option<Arc<HttpCache>>,
     pub preflight: PreflightCache,
+    orb_media: crate::orb::MediaRanges<()>,
     /// Parsed robots.txt per origin (bot profile).
     pub robots: crate::robots::RobotsCache,
     revalidating: Mutex<HashSet<String>>,
@@ -747,7 +759,7 @@ impl std::fmt::Debug for NetContext {
 impl NetContext {
     /// A fresh context with the given cache.
     pub fn new(cache: Option<Arc<HttpCache>>) -> NetContext {
-        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
+        NetContext { client: Arc::new(Client::new(6)), cache, preflight: PreflightCache::default(), orb_media: Default::default(), robots: Default::default(), revalidating: Mutex::new(HashSet::new()) }
     }
 
     /// The process-wide default context: memory cache (64 MB) backed by
@@ -1756,10 +1768,24 @@ impl Fetcher {
         Ok(())
     }
 
-    /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
-    /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules.
+    /// Only the cancellable Fetch API transport drains an opaque body. Never
+    /// hand a reader of its bytes to a synchronous caller such as request_stream.
     fn run(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
+        let mut out = self.run_for_orb(req, cancellable)?;
+        if out.kind == ResponseType::OpaqueRedirect || (out.kind == ResponseType::Opaque && !(cancellable && out.body_abort.is_some())) {
+            out.body = Box::new(std::io::empty());
+        }
+        Ok(out)
+    }
+
+    /// The redirect loop with cookies, referrer policy, Sec-Fetch-* and
+    /// (for `req.mode = Some(..)`) the Fetch standard's CORS rules. Preserve
+    /// the actual opaque body until ORB can inspect it, here or in the broker.
+    fn run_for_orb(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         let mut out = self.run_hops(req, cancellable)?;
+        if matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
+            out.content_length = None;
+        }
         if self.orb && self.network_broker.is_none() {
             let initiator = req.initiator.as_ref().or(req.referer.as_ref());
             let (status, headers) = match &out.raw_head {
@@ -1767,7 +1793,7 @@ impl Fetcher {
                 None => (out.status, out.headers.as_slice()),
             };
             let meta = crate::orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &out.url_list, status, headers };
-            match crate::orb::gate(&meta, out.body, false) {
+            match self.net.orb_media.gate((), req, &meta, out.body) {
                 Ok(passed) => out.body = passed.body,
                 Err(crate::orb::GateError::Blocked(why)) => return Err(FetchError::Other(format!("blocked by ORB: {why}"))),
                 Err(crate::orb::GateError::Read(e)) => return Err(FetchError::Io(e.to_string())),
@@ -1990,14 +2016,7 @@ impl Fetcher {
             }
             let raw_head = (tainting == ResponseType::Opaque).then(|| (hop.status, hop.headers.clone()));
             let (status, headers, body, kind) = match tainting {
-                ResponseType::Opaque => {
-                    let body: Box<dyn Read + Send> = if cancellable && hop.body_abort.is_some() {
-                        hop.body
-                    } else {
-                        Box::new(std::io::empty())
-                    };
-                    (0, Vec::new(), body, ResponseType::Opaque)
-                }
+                ResponseType::Opaque => (0, Vec::new(), hop.body, ResponseType::Opaque),
                 ResponseType::Cors => (hop.status, cors::filter_cors_headers(&hop.headers, req.credentials == CredentialsMode::Include), hop.body, ResponseType::Cors),
                 _ if api => (hop.status, cors::filter_basic_headers(&hop.headers), hop.body, ResponseType::Basic),
                 _ => (hop.status, hop.headers, hop.body, ResponseType::Basic),
@@ -2229,38 +2248,19 @@ fn orb_blocks_image(req: &Request, url: &Url, headers: &[(String, String)]) -> b
     if client.origin() == url.origin() {
         return false;
     }
-    let mime = crate::mime::from_content_type_headers(headers.iter().filter(|(k, _)| k == "content-type").map(|(_, v)| v.as_str()));
-    let essence = mime.split(';').next().unwrap_or("");
-    const NEVER_SNIFFED: &[&str] = &["application/dash+xml", "application/gzip", "application/msexcel", "application/mspowerpoint", "application/msword",
-        "application/msword-template", "application/pdf", "application/vnd.apple.mpegurl", "application/vnd.ces-quickpoint", "application/vnd.ces-quicksheet",
-        "application/vnd.ces-quickword", "application/vnd.ms-excel", "application/vnd.ms-excel.sheet.macroenabled.12", "application/vnd.ms-powerpoint",
-        "application/vnd.ms-powerpoint.presentation.macroenabled.12", "application/vnd.ms-word", "application/vnd.ms-word.document.12",
-        "application/vnd.ms-word.document.macroenabled.12", "application/vnd.msword",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.template",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
-        "application/vnd.presentation-openxml", "application/vnd.presentation-openxmlm", "application/vnd.spreadsheet-openxml",
-        "application/vnd.wordprocessing-openxml", "application/x-gzip", "application/x-protobuf", "application/x-protobuffer", "application/zip",
-        "audio/mpegurl", "multipart/byteranges", "multipart/signed", "text/event-stream", "text/csv", "text/vtt"];
-    if NEVER_SNIFFED.contains(&essence) {
-        return true;
-    }
-    let nosniff = headers.iter().find(|(k, _)| k == "x-content-type-options")
-        .is_some_and(|(_, v)| v.split(',').next().unwrap_or("").trim().eq_ignore_ascii_case("nosniff"));
-    let html_json_xml = essence == "text/html" || essence == "application/json" || essence == "text/json" || essence.ends_with("+json")
-        || ((essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")) && essence != "image/svg+xml");
-    nosniff && html_json_xml
+    crate::orb::blocks_image_headers(headers)
 }
 
 fn wire_content_type(headers: &[(String, String)]) -> (String, Option<String>) {
-    let mut values = headers.iter().filter(|(name, _)| name == "content-type").map(|(_, value)| value.as_str()).peekable();
+    let mut values = headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case("content-type")).map(|(_, value)| value.as_str()).peekable();
     let Some(&first) = values.peek() else { return parse_content_type("") };
     // Fetch's "extract a MIME type" over every Content-Type value (the
     // last valid type wins; a charset carries over within one essence).
-    // Without a valid type, the first value is read leniently as before.
+    // Keep the legacy type string for invalid fields, but never let a
+    // discarded wildcard supply a charset that ORB did not see.
     let extracted = crate::mime::from_content_type_headers(values);
     if extracted.is_empty() {
-        return parse_content_type(&native_response_value(first));
+        return (parse_content_type(&native_response_value(first)).0, None);
     }
     parse_content_type(&native_response_value(&extracted))
 }
@@ -2329,7 +2329,7 @@ impl Fetcher {
     /// The browser side of [`NetworkBroker::run`]: the real redirect loop,
     /// with the outcome as plain data.
     pub(crate) fn run_for_broker(&self, req: &Request, cancellable: bool) -> Result<BrokeredResponse, FetchError> {
-        let o = self.run(req, cancellable)?;
+        let o = self.run_for_orb(req, cancellable)?;
         Ok(BrokeredResponse {
             url: o.url,
             status: o.status,
@@ -2707,6 +2707,38 @@ mod tests {
             assert_eq!(response.header("x-raw"), Some("x\u{80}x"));
             assert_eq!(response.header("x-utf8"), Some("x\u{c3}\u{a9}x"));
         }
+    }
+
+    #[test]
+    fn classic_script_encoding_only_uses_a_charset_retained_by_fetch() {
+        let wildcard = ("content-type".to_string(), "*/*; charset=UTF-16".to_string());
+        let (mime, charset) = wire_content_type(std::slice::from_ref(&wildcard));
+        assert_eq!(mime, "*/*");
+        assert_eq!(charset, None);
+        assert_eq!(crate::decode_script(b"x=y", charset.as_deref(), Some("UTF-8")), "x=y");
+        let fields = [
+            ("Content-Type".to_string(), "text/javascript; charset=\"UTF-16BE\"".to_string()),
+            ("content-type".to_string(), "text/javascript".to_string()),
+            wildcard,
+        ];
+        let (mime, charset) = wire_content_type(&fields);
+        assert_eq!(mime, "text/javascript");
+        assert_eq!(charset.as_deref(), Some("utf-16be"));
+    }
+
+    #[test]
+    fn classic_script_encoding_is_request_metadata_only() {
+        let url = Url::parse_absolute("https://example.test/script").unwrap();
+        let script = Request::get(url).with_dest(Destination::Script);
+        let hinted = script.clone().with_script_encoding(Some(" utf-16 "));
+        assert_eq!(hinted.script_encoding, Some("UTF-16LE"));
+        let fetcher = Fetcher::default();
+        let headers = |req: &Request| fetcher.build_headers(req, &RedirectHeaders::default(), None, None, None, None, None);
+        assert_eq!(headers(&hinted), headers(&script));
+        assert!(script.with_script_encoding(Some("bogus")).script_encoding.is_none());
+        let image = hinted.with_dest(Destination::Image);
+        assert_eq!(image.script_encoding, None);
+        assert_eq!(image.with_script_encoding(Some("utf-16")).script_encoding, None);
     }
 
     #[test]

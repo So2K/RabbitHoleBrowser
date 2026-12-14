@@ -5,8 +5,10 @@
 //!
 //! Process model (`RH_PROCESS_MODEL`): `site` (the default) puts the tabs of
 //! one site key (`ContentConfig::site`, see `sites`) in one renderer process,
-//! up to the desktop sharing limit. Android keeps four site processes and
-//! never widens the grant at capacity. Desktop `per-tab` starts one per tab.
+//! up to `RH_RENDERER_LIMIT` web processes plus a dedicated internal renderer.
+//! A full pool refuses new sites. `per-tab` starts one process per tab.
+//! Android has a fixed set of isolated services: four site processes per
+//! pool, internal pages included, and never widens a grant at capacity.
 //! A process stays while any of its tabs lives. Closing one tab of a process
 //! that hosts others only ends that tab: the renderer keeps running, and a hung
 //! tab is abandoned (its thread runs on until the process ends), like thread
@@ -67,13 +69,10 @@ use crate::gui::content::{now_ms, ContentConfig, ContentSettings, Frame, FromCon
 use crate::gui::loader::{self, DownloadPrefs};
 
 mod nav;
-#[cfg(any(test, target_os = "android"))]
-mod frame_gate;
-#[cfg(any(target_os = "android", test))]
-#[path = "android/admission.rs"]
 mod admission;
-#[cfg(target_os = "android")]
-pub(crate) use admission::handoffs;
+mod frame_gate;
+mod local_file;
+use admission::{Choice, Slot};
 
 // On Windows the session driver cannot tee the renderers' stderr. Count
 // decisions here, without keeping any request data or opening extra handles.
@@ -110,8 +109,6 @@ fn next_buffer_id() -> u32 {
 }
 /// Requests, WebSockets and file reads running at once for one renderer.
 const MAX_STREAMS: usize = 128;
-/// Media URLs remembered per process for ORB (later ranges of an allowed first one).
-const MAX_ORB_MEDIA: usize = 256;
 /// How long the browser waits for the renderer to answer a redirect check
 /// (no answer: the redirect is blocked).
 const REDIRECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -263,13 +260,9 @@ pub fn process_model() -> ProcessModel {
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
 
-/// Renderer processes with the site model: enabled and not `per-tab`.
+/// Both process models enforce site boundaries. Per-tab disables reuse.
 pub fn site_mode() -> bool {
-    #[cfg(test)]
-    if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
-        return enabled() && host.model == ProcessModel::Site;
-    }
-    enabled() && process_model() == ProcessModel::Site
+    enabled()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -301,7 +294,6 @@ impl Drop for Lease {
 }
 
 struct TabEntry {
-    #[cfg(target_os = "android")]
     embedded: Option<frame_gate::EmbeddedTab>,
     sink: Sink,
     binding: Option<WindowBinding>,
@@ -338,9 +330,7 @@ struct TabEntry {
 impl TabEntry {
     /// A top-level load starts: blocking follows its site, the count starts again.
     fn begin_navigation(&self, url: &Url) {
-        let top = url.clone();
-        #[cfg(target_os = "android")]
-        let top = self.embedded.as_ref().and_then(|e| e.top()).unwrap_or(top);
+        let top = self.embedded.as_ref().and_then(|e| e.top()).unwrap_or_else(|| url.clone());
         *lock(&self.top) = Some(top);
         self.blocked_base.store(self.blocked.load(Ordering::Relaxed), Ordering::Relaxed);
     }
@@ -365,9 +355,37 @@ impl TabEntry {
     }
 }
 
+/// Only a browser-issued initial navigation can select a local object.
+/// Keep the I/O on the file thread. Neither later messages nor a failed
+/// open can change the selection for the lifetime of this process.
+#[derive(Default)]
+struct LocalSelection {
+    target: OnceLock<Url>,
+    grant: OnceLock<Option<local_file::Grant>>,
+}
+
+impl LocalSelection {
+    fn select(&self, url: &Url) {
+        if local_file::allowed_url(url) {
+            let _ = self.target.set(url.clone());
+        }
+    }
+
+    fn allows(&self, url: &Url) -> bool {
+        self.grant.get().and_then(Option::as_ref).is_some_and(|grant| grant.allows(url))
+    }
+
+    fn read(&self, url: &Url) -> Result<rabbithole_engine::net::Response, FetchError> {
+        let denied = || FetchError::Other("refused by the browser: no matching file selection".into());
+        let target = self.target.get().ok_or_else(denied)?;
+        self.grant.get_or_init(|| local_file::Grant::open(target).ok())
+            .as_ref().ok_or_else(denied)?.read(url, policy::MAX_FILE)
+    }
+}
+
 struct Process {
+    selection: LocalSelection,
     /// Embedded workers can only join a process from the same top document.
-    #[cfg(target_os = "android")]
     partition: Option<u64>,
     channel: Arc<Channel>,
     /// Messages to the renderer; None stops the writer thread.
@@ -382,9 +400,6 @@ struct Process {
     shutting_down: AtomicBool,
     #[cfg(target_os = "android")]
     first_frame: AtomicBool,
-    /// Still counted until Shutdown, but no new tab can join this binding.
-    #[cfg(target_os = "android")]
-    retiring: AtomicBool,
     /// The child was reaped.
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
@@ -392,15 +407,12 @@ struct Process {
     pid: u32,
     /// The site key the process was started for (None: it takes no other tab).
     key: Option<String>,
-    /// Every key hosted here: `key`, and the ones that joined because of the
-    /// process limit.
-    keys: Mutex<Vec<String>>,
-    /// Holds several sites on purpose (the process limit): redirects do not move tabs.
-    shared: AtomicBool,
+    /// Never reuse a process whose sole tab is moving into its replacement.
+    retiring: AtomicBool,
     /// No tab may join: the last tab left, or the renderer died. Set under
     /// the `tabs` lock.
     closing: AtomicBool,
-    /// Apply the site policy (false: the `per-tab` model, which has none).
+    /// Always enabled outside unbound unit test fixtures.
     restrict: bool,
     /// What the renderer's requests run with.
     net: Mutex<NetSettings>,
@@ -417,8 +429,8 @@ struct Process {
     refused: Mutex<HashSet<&'static str>>,
     /// The tab a request or WebSocket id belongs to (`NetTab`), until its start.
     net_tabs: Mutex<HashMap<u64, (u64, u64)>>,
-    /// Media URLs whose first response passed ORB (later ranges follow it).
-    orb_media: Mutex<HashSet<String>>,
+    /// Verified media starts, partitioned by browser-resolved tab and credentials.
+    orb_media: rabbithole_engine::net::orb::MediaRanges<OrbScope>,
     /// The sandbox layers the renderer reported (None: not reported yet; an
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
@@ -500,7 +512,7 @@ impl NetStream {
 impl Process {
     /// The site policy's view of this process.
     fn scope(&self) -> Scope {
-        Scope::new(lock(&self.keys).clone(), self.restrict)
+        Scope::new(self.key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect(), self.restrict)
     }
 
     /// Log a refusal the first time for its kind in this process.
@@ -599,12 +611,14 @@ impl Process {
         true
     }
 
-    fn slot(&self) -> Slot {
-        #[cfg(target_os = "android")]
-        if self.retiring.load(Ordering::SeqCst) {
-            return admission::retiring_slot();
+    fn slot(&self) -> Slot<'_> {
+        let tabs = lock(&self.tabs);
+        Slot {
+            site: self.key.as_deref(),
+            partition: self.partition,
+            sole: if tabs.len() == 1 { tabs.keys().next().copied() } else { None },
+            retiring: self.retiring.load(Ordering::SeqCst),
         }
-        Slot { primary: self.key.clone(), keys: lock(&self.keys).clone(), tabs: lock(&self.tabs).len() }
     }
 
     fn send(&self, msg: &ToRenderer) {
@@ -614,68 +628,6 @@ impl Process {
     fn entry(&self, tab: u64, epoch: u64) -> Option<Arc<TabEntry>> {
         lock(&self.tabs).get(&(tab, epoch)).cloned()
     }
-}
-
-/// What the choice of a process looks at.
-pub(crate) struct Slot {
-    pub primary: Option<String>,
-    pub keys: Vec<String>,
-    pub tabs: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Choice {
-    /// The process at this index already hosts the key.
-    Reuse(usize),
-    /// The limit is reached: join this process (the web one with fewest tabs).
-    Fallback(usize),
-    New,
-}
-
-/// Per-tab mode, opaque documents and keyless tabs always get a new process.
-/// Internal pages can reuse their dedicated process. At the limit only a new
-/// web site can join the live web process with the fewest tabs.
-#[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) fn choose(slots: &[Slot], key: Option<&str>, model: ProcessModel, limit: usize) -> Choice {
-    if model == ProcessModel::PerTab {
-        return Choice::New;
-    }
-    if let Some(key) = key.filter(|k| !sites::is_opaque(k)) {
-        if let Some(i) = slots.iter().position(|s| s.keys.iter().any(|k| k == key)) {
-            return Choice::Reuse(i);
-        }
-    }
-    if slots.len() < limit || !key.is_some_and(sites::is_web) {
-        return Choice::New;
-    }
-    let web = slots.iter().enumerate().filter(|(_, s)| s.primary.as_deref().is_some_and(sites::is_web));
-    match web.min_by_key(|(_, s)| s.tabs) {
-        Some((i, _)) => Choice::Fallback(i),
-        None => Choice::New,
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn renderer_limit_keeps_internal_opaque_and_keyless_tabs_out_of_web_processes() {
-    let web = "https://example.test";
-    let slots = [Slot { primary: Some(web.into()), keys: vec![web.into()], tabs: 1 }];
-    for key in [None, Some(sites::OPAQUE), Some("opaque:1"), Some(sites::INTERNAL)] {
-        assert_eq!(choose(&slots, key, ProcessModel::Site, 1), Choice::New, "{key:?}");
-    }
-    assert_eq!(choose(&slots, Some(web), ProcessModel::Site, 1), Choice::Reuse(0));
-    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(0));
-}
-
-#[cfg(test)]
-#[test]
-fn renderer_limit_preserves_the_dedicated_internal_process() {
-    let slots = [
-        Slot { primary: Some(sites::INTERNAL.into()), keys: vec![sites::INTERNAL.into()], tabs: 1 },
-        Slot { primary: Some("https://example.test".into()), keys: vec!["https://example.test".into()], tabs: 2 },
-    ];
-    assert_eq!(choose(&slots, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
-    assert_eq!(choose(&slots, Some("https://other.test"), ProcessModel::Site, 1), Choice::Fallback(1));
 }
 
 /// The renderer processes of this browser.
@@ -689,8 +641,6 @@ pub(crate) struct Host {
 }
 
 static HOST: OnceLock<Arc<Host>> = OnceLock::new();
-#[cfg(not(target_os = "android"))]
-static LIMIT_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 rabbithole_tls::thread_local! {
@@ -710,11 +660,6 @@ fn host() -> Arc<Host> {
         };
         Arc::new(Host::new(process_model(), limit))
     }).clone()
-}
-
-/// Does the renderer process `pid` hold several sites on purpose?
-pub fn process_shared(pid: u32) -> bool {
-    lock(&host().procs).iter().any(|p| p.pid == pid && p.shared.load(Ordering::SeqCst))
 }
 
 /// The sandbox layers renderer process `pid` reported entering: None before
@@ -737,23 +682,30 @@ pub fn process_video_pictures(pid: u32) -> usize {
     process.map_or(0, |p| lock(&p.tabs).values().map(|e| e.videos.pictures()).sum())
 }
 
-/// Does the renderer process `pid` host `key` (a shared process that took it)?
-pub fn process_hosts(pid: u32, key: &str) -> bool {
-    !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| p.pid == pid && lock(&p.keys).iter().any(|k| k == key))
+/// A renderer's grant cannot change during its lifetime. Do not rely on a
+/// recycled PID or on a previous worker epoch to authorize another tab.
+pub fn process_hosts(pid: u32, tab: u64, epoch: u64, key: &str) -> bool {
+    !sites::is_opaque(key) && lock(&host().procs).iter().any(|p| {
+        p.pid == pid && p.key.as_deref() == Some(key) && !p.closing.load(Ordering::SeqCst)
+            && !p.retiring.load(Ordering::SeqCst) && p.entry(tab, epoch).is_some()
+    })
 }
 
-/// Check before rebinding a live browsing context. In particular, keep the
-/// original form intact if a new site cannot be given its own process.
-/// Host::start makes the authoritative decision under the process lock.
-#[cfg(target_os = "android")]
-pub fn can_switch_site(tab: u64, epoch: u64, pid: u32, key: &str) -> bool {
+/// A renderer cannot select a new file via a link, a form or history.
+pub fn permits_file(pid: u32, tab: u64, epoch: u64, url: &Url) -> bool {
+    lock(&host().procs).iter().any(|p| {
+        p.pid == pid && p.key.as_deref() == Some(sites::FILE) && !p.closing.load(Ordering::SeqCst)
+            && !p.retiring.load(Ordering::SeqCst) && p.entry(tab, epoch).is_some() && p.selection.allows(url)
+    })
+}
+
+/// Check before replacing the current browsing context. Host::start makes
+/// the authoritative decision while holding the same process-list lock.
+pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     let host = host();
-    let procs = lock(&host.procs);
-    let live: Vec<_> = procs.iter().filter(|p| !p.closing.load(Ordering::SeqCst)).collect();
-    let slots: Vec<_> = live.iter().map(|p| (p.partition, p.slot())).collect();
-    admission::select_partition(&slots, None, Some(key), host.limit, |i| {
-        live[i].pid == pid && lock(&live[i].tabs).contains_key(&(tab, epoch))
-    }).is_some()
+    let mut procs = lock(&host.procs);
+    procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+    host.admit(&procs, key, None, tab, epoch) != Choice::Full
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key
@@ -800,11 +752,26 @@ impl Host {
         }
     }
 
+    fn admit(&self, procs: &[Arc<Process>], key: Option<&str>, partition: Option<u64>, tab: u64, epoch: u64) -> Choice {
+        // Per-tab never joins a renderer, even for a site it already hosts.
+        // Leave the internal UI accessible when the web pool is full.
+        let key = if self.model == ProcessModel::PerTab {
+            if key == Some(sites::INTERNAL) && partition.is_none() { return Choice::New; }
+            None
+        } else { key };
+        let slots: Vec<_> = procs.iter().map(|p| p.slot()).collect();
+        admission::choose(&slots, key, partition, self.limit, tab, epoch)
+    }
+
     fn start(self: &Arc<Self>, tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Receiver<Inbox>, busy: Arc<AtomicU64>) -> io::Result<u32> {
         let key = config.site.clone();
+        let partition = config.embedding.as_ref().map(|e| e.partition);
+        if partition.is_some() && (config.window_context.is_some() || partition == Some(0)
+            || !key.as_ref().is_some_and(|s| s.starts_with("https://") || s.starts_with("http://"))) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid embedded context"));
+        }
         let binding = config.window_context.clone();
         let entry = Arc::new(TabEntry {
-            #[cfg(target_os = "android")]
             embedded: config.embedding.clone().map(frame_gate::EmbeddedTab::new),
             sink,
             host: binding.as_ref().map(|b| b.context().host),
@@ -822,82 +789,52 @@ impl Host {
             blocked_base: AtomicU64::new(0),
             last_state: Mutex::new(PageState::default()),
         });
-        let settings = config.settings.clone();
-        #[cfg(target_os = "android")]
-        let settings = frame_gate::settings_for_site(settings, key.as_deref());
         let start_msg = ToRenderer::StartTab {
             tab,
             epoch,
-            settings,
+            settings: frame_gate::settings_for_site(config.settings.clone(), key.as_deref()),
+            site: key.clone(),
+            embedding: config.embedding.clone(),
             view: config.view,
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             window: config.window_context.as_ref().map(|b| (b.id, b.initial_blank)),
-            #[cfg(target_os = "android")]
-            site: key.clone(),
-            #[cfg(target_os = "android")]
-            embedding: config.embedding.clone(),
         };
         let process = {
             let mut procs = lock(&self.procs);
             procs.retain(|p| !p.closing.load(Ordering::SeqCst));
-            #[cfg(target_os = "android")]
             let mut replace = None;
-            #[cfg(target_os = "android")]
-            let partition = config.embedding.as_ref().map(|e| e.partition);
             let joined = loop {
-                #[cfg(not(target_os = "android"))]
-                let slots: Vec<Slot> = procs.iter().map(|p| p.slot()).collect();
-                #[cfg(target_os = "android")]
-                let slots: Vec<_> = procs.iter().map(|p| (p.partition, p.slot())).collect();
-                #[cfg(target_os = "android")]
-                let i = match admission::select_partition(&slots, partition, key.as_deref(), self.limit, |i| {
-                    lock(&procs[i].tabs).keys().any(|&(id, old)| id == tab && old < epoch)
-                }) {
-                    Some(admission::Choice::Reuse(i)) => i,
-                    Some(admission::Choice::New) => break None,
-                    Some(admission::Choice::Replace(i)) => {
+                let i = match self.admit(&procs, key.as_deref(), partition, tab, epoch) {
+                    Choice::New => break None,
+                    Choice::Replace(i) => {
                         replace = Some(i);
                         break None;
                     }
-                    None => return Err(io::Error::new(io::ErrorKind::WouldBlock, super::recovery::FULL)),
-                };
-                #[cfg(not(target_os = "android"))]
-                let (i, fallback) = match choose(&slots, key.as_deref(), self.model, self.limit) {
-                    Choice::New => break None,
-                    Choice::Reuse(i) => (i, false),
-                    Choice::Fallback(i) => (i, true),
+                    Choice::Reuse(i) => i,
+                    Choice::Full => return Err(io::Error::new(io::ErrorKind::WouldBlock, sites::FULL)),
                 };
                 let p = procs[i].clone();
                 if !p.add_tab(tab, epoch, entry.clone()) {
                     procs.remove(i);
                     continue;
                 }
-                #[cfg(not(target_os = "android"))]
-                if fallback {
-                    if !LIMIT_LOGGED.swap(true, Ordering::Relaxed) {
-                        eprintln!("rabbithole: renderer process limit ({}) reached: sites now share processes", self.limit);
-                    }
-                    p.shared.store(true, Ordering::SeqCst);
-                    if let Some(key) = key.as_ref().filter(|k| !sites::is_opaque(k)) {
-                        lock(&p.keys).push(key.clone());
-                    }
-                }
                 break Some(p);
             };
             let process = match joined {
                 Some(p) => p,
                 None => {
-                    let p = spawn_process(&config, key.clone(), self.model == ProcessModel::Site, tab, epoch, entry.clone())?;
-                    #[cfg(target_os = "android")]
-                    if let Some(i) = replace {
-                        procs[i].retiring.store(true, Ordering::SeqCst);
-                    }
+                    // Only low-level unit fixtures can request an unbound worker.
+                    let restrict = !cfg!(test) || key.is_some() || self.model == ProcessModel::Site;
+                    let p = spawn_process(&config, key.clone(), restrict, tab, epoch, entry.clone())?;
                     #[cfg(windows)]
                     {
                         let mut pending = lock(&self.pending);
                         pending.retain(|proc| proc.upgrade().is_some_and(|p| !p.exited.load(Ordering::Acquire)));
                         pending.push(Arc::downgrade(&p));
+                    }
+                    if let Some(i) = replace {
+                        procs[i].retiring.store(true, Ordering::SeqCst);
                     }
                     procs.push(p.clone());
                     p
@@ -962,7 +899,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     #[cfg(windows)]
     let (result, status) = std::sync::mpsc::channel();
     let process = Arc::new(Process {
-        #[cfg(target_os = "android")]
+        selection: LocalSelection::default(),
         partition: config.embedding.as_ref().map(|e| e.partition),
         channel: channel.clone(),
         out,
@@ -975,15 +912,12 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         shutting_down: AtomicBool::new(false),
         #[cfg(target_os = "android")]
         first_frame: AtomicBool::new(false),
-        #[cfg(target_os = "android")]
-        retiring: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
         pid,
-        keys: Mutex::new(key.iter().filter(|k| !sites::is_opaque(k)).cloned().collect()),
         key,
-        shared: AtomicBool::new(false),
+        retiring: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         restrict,
         net: Mutex::new(net_settings(config)),
@@ -995,7 +929,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         active: AtomicUsize::new(0),
         refused: Mutex::new(HashSet::new()),
         net_tabs: Mutex::new(HashMap::new()),
-        orb_media: Mutex::new(HashSet::new()),
+        orb_media: Default::default(),
         sandbox: Mutex::new(None),
         #[cfg(any(target_os = "linux", target_os = "android", windows))]
         video_bytes: Arc::new(AtomicUsize::new(0)),
@@ -1139,6 +1073,43 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
     channel.shutdown();
 }
 
+/// A context command can name a different site before a network request
+/// exists. Route it here, before the old renderer can load the document.
+fn context_handoff_site(scope: &Scope, msg: &ToContent) -> Option<String> {
+    let ToContent::ContextNavigate { request, blank, .. } = msg else { return None };
+    if !scope.restrict { return None; }
+    if let Some(seed) = blank {
+        return policy::origin_site(&seed.origin).filter(|site| !scope.keys.contains(site));
+    }
+    match request.url.scheme.as_str() {
+        "http" | "https" if !scope.hosts(&request.url) => Some(sites::key_for_url(&request.url)),
+        "data" => Some(sites::OPAQUE.into()),
+        _ => None,
+    }
+}
+
+#[test]
+fn context_navigation_checks_the_target_and_inherited_origin_before_ipc() {
+    use crate::gui::browsing_context::BlankOrigin;
+
+    let url = |s: &str| Url::parse_absolute(s).unwrap();
+    let a = Scope::new(vec!["https://a.test".into()], true);
+    let navigation = |target, blank| ToContent::ContextNavigate {
+        id: 1, ticket: 1, request: Request::get(url(target)), replace: false, blank, javascript_origin: None,
+    };
+    let inherited = |origin: &str| Some(BlankOrigin {
+        origin: origin.into(), key: origin.into(), base_url: url(&format!("{origin}/path")),
+    });
+    let route = |target, blank| context_handoff_site(&a, &navigation(target, blank));
+    assert_eq!(route("https://b.test/path", None).as_deref(), Some("https://b.test"));
+    assert_eq!(route("data:text/plain,page", None).as_deref(), Some(sites::OPAQUE));
+    assert_eq!(route("about:blank", inherited("https://b.test")).as_deref(), Some("https://b.test"));
+    assert_eq!(route("about:blank", inherited("https://a.test")), None);
+    assert_eq!(route("https://a.test/path", None), None);
+    assert_eq!(route("javascript:void(0)", None), None);
+    assert_eq!(context_handoff_site(&Scope::new(Vec::new(), false), &navigation("https://b.test/", None)), None);
+}
+
 /// Drains the tab's inbox into the channel; on `Shutdown` (the handle was
 /// dropped) closes the tab. When it was the last tab of the process, closes
 /// the renderer, killing it if it does not exit; otherwise the process stays
@@ -1146,27 +1117,42 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Option<Vec<u8>>>) {
 fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, tab: u64, epoch: u64, rx: Receiver<Inbox>) {
     let mut shut = false;
     while let Ok(inbox) = rx.recv() {
-        let Inbox::Ui(msg) = inbox else { continue };
-        #[cfg(target_os = "android")]
-        let msg = match msg {
-            ToContent::ContextNavigate { id, ticket, request, replace, .. }
-                if admission::route_context(process.key.as_deref(), &request.url) =>
-            {
-                if entry.binding.as_ref().is_some_and(|b| b.id == id && b.acknowledge(ticket)) {
-                    (entry.sink)(tab, epoch, FromContent::Navigate { request, push_history: !replace });
-                }
-                continue;
-            }
-            other => other,
+        let (msg, handed_off) = match inbox {
+            Inbox::Ui(msg) => (msg, false),
+            Inbox::ContextHandoff(msg) => (msg, true),
+            Inbox::Load { .. } => continue,
         };
+        if matches!(&msg, ToContent::ContextNavigate { .. }) {
+            if let Some(site) = context_handoff_site(&process.scope(), &msg) {
+                if !handed_off {
+                    (entry.sink)(tab, epoch, FromContent::ContextHandoff { site, command: msg });
+                    continue;
+                }
+                // Opaque documents move even between opaque processes.
+                if !sites::is_opaque(&site) || !process.key.as_deref().is_some_and(sites::is_opaque) {
+                    process.refuse("context navigation", "replacement process lacks the target site");
+                    if let ToContent::ContextNavigate { id, ticket, .. } = msg {
+                        if let Some(binding) = entry.binding.as_ref().filter(|binding| binding.id == id) {
+                            binding.acknowledge(ticket);
+                        }
+                    }
+                    (entry.sink)(tab, epoch, FromContent::Loading(None));
+                    continue;
+                }
+            }
+        }
         let shutdown = matches!(msg, ToContent::Shutdown);
         if let ToContent::Settings(settings) = &msg {
             *lock(&entry.settings) = settings.clone();
             process.update_settings(settings);
         }
-        #[cfg(target_os = "android")]
         if let Some(embedded) = &entry.embedded {
             embedded.note_sent(&msg);
+        }
+        if let ToContent::Navigate { request, .. } = &msg {
+            if process.key.as_deref() == Some(sites::FILE) && request.url.scheme == "file" {
+                process.selection.select(&request.url);
+            }
         }
         nav::note_sent(&entry, &msg);
         match &msg {
@@ -1174,7 +1160,6 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
             ToContent::LoadHtml { url, .. } => entry.begin_navigation(url),
             _ => {}
         }
-        #[cfg(target_os = "android")]
         let msg = match msg {
             ToContent::Settings(settings) => ToContent::Settings(frame_gate::settings_for_site(settings, process.key.as_deref())),
             other => other,
@@ -1321,6 +1306,32 @@ fn reap(process: &Process) -> Option<std::process::ExitStatus> {
     }
 }
 
+/// The parent already verified the suspended process before resuming it.
+/// On Windows also require the child's matching startup report before
+/// the first broker operation. Never treat a progress message as readiness.
+#[cfg(windows)]
+fn valid_startup_message(ready: bool, message: &ToBrowser) -> bool {
+    match message {
+        ToBrowser::Sandbox { layers } => !ready && layers.iter().map(String::as_str).eq(super::child::WINDOWS_LAYERS),
+        _ => ready,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_requires_one_complete_startup_report_before_serving_requests() {
+    let report = |layers: &[&str]| ToBrowser::Sandbox { layers: layers.iter().map(|s| s.to_string()).collect() };
+    let expected = super::child::WINDOWS_LAYERS;
+    let request = ToBrowser::NetCancel { id: 1 };
+    assert!(!valid_startup_message(false, &request));
+    assert!(!valid_startup_message(false, &report(&[])));
+    assert!(!valid_startup_message(false, &report(&expected[..3])));
+    assert!(!valid_startup_message(false, &report(&["job"; 4])));
+    assert!(valid_startup_message(false, &report(&expected)));
+    assert!(!valid_startup_message(true, &report(&expected)));
+    assert!(valid_startup_message(true, &request));
+}
+
 /// Handles one message; false on a protocol violation.
 fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     #[cfg(target_os = "macos")]
@@ -1351,18 +1362,20 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     if !fds.is_empty() || (lock(&process.sandbox).is_none() && !matches!(&decoded, ToBrowser::Sandbox { .. })) {
         return false;
     }
+    #[cfg(windows)]
+    if !fds.is_empty() || !valid_startup_message(lock(&process.sandbox).is_some(), &decoded) {
+        return false;
+    }
     match decoded {
         ToBrowser::FromTab { tab, epoch, msg } => {
             if !fds.is_empty() {
                 return false;
             }
             let Some(entry) = process.entry(tab, epoch) else { return true };
-            #[cfg(target_os = "android")]
             if !frame_gate::renderer_event_allowed(&msg) {
                 process.refuse("navigation", "renderer cannot report a browser handoff");
                 return false;
             }
-            #[cfg(target_os = "android")]
             if let (Some(embedded), FromContent::Committed { url, .. }) = (&entry.embedded, &msg) {
                 if !embedded.take_commit(url) {
                     process.refuse("embedded navigation", "unapproved commit");
@@ -1370,10 +1383,6 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
             }
             match msg {
-                // Only the browser's context registry can send these
-                // notifications, after checking ownership and lifetime.
-                #[cfg(target_os = "android")]
-                FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
                         #[cfg(target_os = "android")]
@@ -1396,6 +1405,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                         let text = { drop(text); super::recovery::WORKER.to_owned() };
                         (entry.sink)(tab, epoch, FromContent::Crashed(text));
                     }
+                }
+                FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {
+                    // WindowHost RPCs authorize these actions in the browser.
+                    return false;
                 }
                 other => (entry.sink)(tab, epoch, other),
             }
@@ -1761,9 +1774,8 @@ fn sane(frame: &Frame) -> bool {
 
 /// Save a download the renderer asked for, with the browser's own loader and
 /// download settings.
-fn start_download(_process: &Process, entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
-    #[cfg(target_os = "android")]
-    if _process.partition.is_some() {
+fn start_download(process: &Process, entry: &TabEntry, tab: u64, epoch: u64, request: Request) {
+    if process.partition.is_some() {
         return;
     }
     if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
@@ -1773,19 +1785,18 @@ fn start_download(_process: &Process, entry: &TabEntry, tab: u64, epoch: u64, re
     let prefs = DownloadPrefs { dir: settings.download_dir, ask: settings.ask_download, next_id: entry.next_download_id.clone() };
     let sink = entry.sink.clone();
     let loader = lock(&entry.loader).clone();
-    // Keep an isolated Android renderer's HTTP downloads subject to the
+    // Keep a renderer's HTTP downloads subject to the
     // same request and credential restrictions as its other network traffic.
-    #[cfg(target_os = "android")]
     let (loader, request) = if request.url.is_http() {
-        let mut plan = match policy::plan_net(request, &_process.scope()) {
+        let mut plan = match policy::plan_net(request, &process.scope()) {
             Ok(plan) => plan,
             Err(reason) => {
-                _process.refuse("download", reason.0);
+                process.refuse("download", reason.0);
                 return;
             }
         };
         if frame_gate::clean_transport(&mut plan).is_err() {
-            _process.refuse("download", "bad transport request");
+            process.refuse("download", "bad transport request");
             return;
         }
         let mut loader = loader;
@@ -1845,40 +1856,57 @@ fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, h
     }
 }
 
+#[derive(Default, PartialEq, Eq, Hash)]
+struct OrbScope {
+    tab: Option<(u64, u64)>,
+    credentials: bool,
+}
+
 /// Opaque Response Blocking (`rabbithole_net::orb`) for one response of a
 /// renderer's request, between the fetch and the first message to the renderer:
 /// a blocked response becomes a network error and no head or body byte crosses.
-/// Only a cross-origin no-cors response of an ambiguous type is read ahead (up
-/// to the sniff window); same-origin, CORS and navigation responses pass
-/// untouched and undelayed.
-fn orb_gate(process: &Process, req: &Request, url: &Url, url_list: &[Url], status: u16, headers: &[(String, String)], body: &mut Box<dyn Read + Send>) -> Result<(), FetchError> {
+/// Same-origin, CORS and navigation responses pass without read-ahead.
+/// Ambiguous scripts must pass a bounded, isolated, whole-source check.
+fn orb_gate(
+    process: &Process, stream: &NetStream, scope: OrbScope, req: &Request,
+    response: &mut rabbithole_engine::net::BrokeredResponse,
+) -> Result<(), FetchError> {
     use rabbithole_engine::net::orb::{self, GateError, Meta};
+    #[cfg(not(target_os = "android"))]
+    use rabbithole_engine::net::Destination;
+    let (status, headers) = match &response.raw_head {
+        Some((status, headers)) => (*status, headers.as_slice()),
+        None => (response.status, response.headers.as_slice()),
+    };
     let initiator = req.initiator.as_ref().or(req.referer.as_ref());
     // A chain that is somehow empty must not switch the check off.
-    let only = [url.clone()];
-    let url_list = if url_list.is_empty() { &only[..] } else { url_list };
-    let mode = req.mode;
-    // Untyped element loads, including worker destinations, still require
-    // ORB. A renderer cannot opt out by omitting the Fetch mode.
-    #[cfg(target_os = "android")]
-    let mode = mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
+    let url_list = if response.url_list.is_empty() { std::slice::from_ref(&response.url) } else { response.url_list.as_slice() };
+    // An untyped subresource is still subject to the opaque response check.
+    let mode = req.mode.or(Some(rabbithole_engine::net::RequestMode::NoCors));
     let meta = Meta { mode, dest: req.dest, initiator, url_list, status, headers };
     if !orb::applies(&meta) {
         return Ok(());
     }
-    let key = url_list.last().map(|u| u.without_fragment().to_string()).unwrap_or_default();
-    let prior = lock(&process.orb_media).contains(&key);
-    let taken = std::mem::replace(body, Box::new(io::empty()));
-    match orb::gate(&meta, taken, prior) {
-        Ok(passed) => {
-            *body = passed.body;
-            if passed.checked && matches!(req.dest, rabbithole_engine::net::Destination::Audio | rabbithole_engine::net::Destination::Video) {
-                let mut seen = lock(&process.orb_media);
-                if seen.len() >= MAX_ORB_MEDIA {
-                    seen.clear();
-                }
-                seen.insert(key);
+    let taken = std::mem::replace(&mut response.body, Box::new(io::empty()));
+    // An Android isolated service cannot start the protected parser
+    // process. It keeps the sniffing gate for ambiguous responses.
+    #[cfg(target_os = "android")]
+    let (_, gated) = (stream, process.orb_media.gate(scope, req, &meta, taken));
+    #[cfg(not(target_os = "android"))]
+    let gated = {
+        let validate = |bytes: &[u8], charset: Option<&str>| {
+            if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
+                return false;
             }
+            let fallback = if req.dest == Destination::Script { req.script_encoding } else { None };
+            let encoding = charset.and_then(rabbithole_net::script_encoding).or(fallback);
+            super::orb_parser::validates_script(bytes, encoding)
+        };
+        process.orb_media.gate_protected(scope, req, &meta, response.kind, taken, validate)
+    };
+    match gated {
+        Ok(passed) => {
+            response.body = passed.body;
             Ok(())
         }
         Err(GateError::Blocked(why)) => {
@@ -1930,9 +1958,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         process.send(&ToRenderer::NetHead { id, result: Err(e) });
     };
-    #[cfg(target_os = "android")]
     let tab = lock(&stream.tab).clone();
-    #[cfg(target_os = "android")]
     let req = match frame_gate::authorized_request(process, tab.as_deref(), nav.is_some(), req) {
         Ok(request) => request,
         Err(e) => return fail(e),
@@ -1946,36 +1972,30 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
     };
     // A top-level navigation: a cross-site redirect moves the tab, a
     // download goes to the download manager (see `nav`).
-    let watch = nav.filter(|_| plan.request.dest == rabbithole_engine::net::Destination::Document
-        || (cfg!(target_os = "android") && plan.request.dest == rabbithole_engine::net::Destination::IFrame))
-        .and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
+    let watch = nav.and_then(|(tab, epoch)| nav::watch(process, tab, epoch, &plan.request));
     plan.request.redirect_handoff = watch.as_ref().and_then(|w| w.handoff());
-    #[cfg(target_os = "android")]
     if nav.is_some() {
         if let Some(child) = tab.as_ref().and_then(|t| t.entry.embedded.as_ref()) {
             child.guard_redirects(&mut plan.request);
         }
     }
-    #[cfg(target_os = "android")]
     let guard = match frame_gate::Boundary::install(process.scope(), &mut plan, nav.is_some()) {
         Ok(boundary) => boundary,
         Err(e) => return fail(e),
     };
-    #[cfg(not(target_os = "android"))]
-    let tab = lock(&stream.tab).clone();
     let fetcher = process.fetcher_for(tab.as_deref(), plan.credentials);
     let check = has_check.then(|| {
         let (process, stream) = (process.clone(), stream.clone());
         // `true` blocks the redirect.
         RedirectCheck(Arc::new(move |url: &Url| !ask_redirect(&process, &stream, id, url)))
     });
+    let opaque_limit = (fetcher.max_body as u64).saturating_add(1);
     let mut response = match (LocalNetworkBroker { fetcher }).run(&plan.request, cancellable, check.as_ref()) {
         Ok(response) => response,
         Err(e) => {
             if let (FetchError::Blocked(_), Some(t)) = (&e, &tab) {
                 t.entry.report_blocked(t.tab, t.epoch);
             }
-            #[cfg(target_os = "android")]
             let e = guard.redirect_error(e);
             let error = match &watch {
                 Some(w) => w.settle(e),
@@ -1991,13 +2011,11 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
-    #[cfg(target_os = "android")]
     if !guard.allows_chain(&response.url, &response.url_list) {
         if let Some(abort) = response.abort { abort(); }
         return fail(FetchError::Other("navigation refused by the browser".into()));
     }
     if let Some(w) = watch.as_ref().filter(|w| w.is_download(&response)) {
-        #[cfg(target_os = "android")]
         if process.partition.is_some() {
             if let Some(abort) = response.abort { abort(); }
             return fail(FetchError::Other("embedded download refused".into()));
@@ -2005,7 +2023,7 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         w.save(response);
         return fail(FetchError::Other(loader::DOWNLOAD_TAKEN_MARKER.into()));
     }
-    *lock(&stream.abort) = response.abort;
+    *lock(&stream.abort) = response.abort.take();
     // A cancel that came between the check above and the line before.
     if lock(&stream.state).cancelled {
         if let Some(abort) = lock(&stream.abort).take() {
@@ -2014,22 +2032,33 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
         finished.set(true);
         return;
     }
-    let (orb_status, orb_headers) = match &response.raw_head {
-        Some((status, headers)) => (*status, headers.as_slice()),
-        None => (response.status, response.headers.as_slice()),
-    };
-    if let Err(e) = orb_gate(process, &plan.request, &response.url, &response.url_list, orb_status, orb_headers, &mut response.body) {
+    let scope = OrbScope { tab: tab.as_ref().map(|t| (t.tab, t.epoch)), credentials: plan.credentials };
+    let check = orb_gate(process, stream, scope, &plan.request, &mut response);
+    // Admission and parsing may have outlived their initiating document.
+    if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
+        if let Some(abort) = lock(&stream.abort).take() { abort(); }
+        finished.set(true);
+        return;
+    }
+    if let Err(e) = check {
         if let Some(abort) = lock(&stream.abort).take() {
             abort();
         }
         return fail(e);
     }
-    // Validate embedding headers and issue the one-use commit grant only
-    // after download interception, cancellation and response filtering.
-    #[cfg(target_os = "android")]
-    if let Err(e) = guard.approve_delivery(&response.url, orb_headers, tab.as_deref()) {
+    // Authorize a single embedded commit after all response checks, using
+    // the original headers even when Fetch would hide them from a renderer.
+    let headers = response.raw_head.as_ref().map_or(response.headers.as_slice(), |(_, headers)| headers.as_slice());
+    if let Err(e) = guard.approve_delivery(&response.url, headers, tab.as_deref()) {
         if let Some(abort) = lock(&stream.abort).take() { abort(); }
         return fail(e);
+    }
+    use rabbithole_engine::net::ResponseType;
+    if response.kind == ResponseType::Opaque {
+        // Check the entire chain above, then keep the final location private.
+        // NetHeadData requires a URL. The requester already knows this one.
+        response.url = plan.request.url.without_fragment();
+        response.url_list.clear();
     }
     head_sent.set(true);
     process.send(&ToRenderer::NetHead {
@@ -2044,6 +2073,20 @@ fn net_run(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has
             url_list: response.url_list,
         }),
     });
+    // Element loads use Basic responses and need their bytes after ORB.
+    // A Fetch API opaque response has no readable body, even if ORB passed.
+    // Keep cancellation and bounded draining in the browser, with only the
+    // end-of-stream notification crossing IPC. Redirect bodies are discarded.
+    if matches!(response.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
+        if response.kind == ResponseType::Opaque && cancellable && lock(&stream.abort).is_some() {
+            let _ = io::copy(&mut response.body.take(opaque_limit), &mut io::sink());
+        }
+        finished.set(true);
+        if !lock(&stream.state).cancelled {
+            process.send(&ToRenderer::NetEnd { id, error: None });
+        }
+        return;
+    }
     let mut body = response.body;
     let mut buf = vec![0u8; NET_CHUNK];
     let error = loop {
@@ -2108,8 +2151,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
             return fail(format!("refused by the browser: {why}"));
         }
     };
-    #[cfg(target_os = "android")]
-    if !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
+    if process.restrict && !frame_gate::socket_allowed(&process.scope(), &url, &protocols, initiator.as_ref()) {
         process.refuse("websocket", "invalid handshake or origin");
         return fail("handshake refused by the browser".into());
     }
@@ -2171,7 +2213,7 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
     }
 }
 
-/// `ReadFile`: only a `file://` process may read files, up to [`policy::MAX_FILE`].
+/// Serve bounded reads only within the selection held by this file process.
 fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     let reply = move |process: &Process, result: Result<rabbithole_engine::net::Response, FetchError>| process.send(&ToRenderer::Reply { id, payload: RpcReply::File(result) });
     // Android has no user-selected file grants yet. Never treat a file:
@@ -2193,13 +2235,7 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     }
     let worker = process.clone();
     let started = spawn_stream_thread(format!("rabbithole-file-{id}"), move || {
-        let too_big = url.file_path().and_then(|p| std::fs::metadata(p).ok()).is_some_and(|m| m.is_file() && m.len() > policy::MAX_FILE);
-        let result = if too_big {
-            Err(FetchError::TooLarge)
-        } else {
-            let fetcher = lock(&worker.net).fetcher.clone();
-            (LocalNetworkBroker { fetcher }).read_file(&url).and_then(|r| if r.body.len() as u64 > policy::MAX_FILE { Err(FetchError::TooLarge) } else { Ok(r) })
-        };
+        let result = worker.selection.read(&url);
         worker.release_slot();
         reply(&worker, result);
     });
@@ -2213,7 +2249,6 @@ fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
 /// the browser's own saves them while renderers do the writing.
 fn schedule_flush(process: &Arc<Process>) {
     // Embedded storage is in-memory and expires with the top document.
-    #[cfg(target_os = "android")]
     if process.partition.is_some() {
         return;
     }
@@ -2490,7 +2525,6 @@ pub(crate) mod tests {
             system_fonts: false,
             console_to_stderr: false,
             download: None,
-            #[cfg(target_os = "android")]
             embedding: None,
             site: None,
         }
@@ -2632,10 +2666,6 @@ pub(crate) mod tests {
         format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
     }
 
-    fn slot(primary: Option<&str>, keys: &[&str], tabs: usize) -> Slot {
-        Slot { primary: primary.map(str::to_string), keys: keys.iter().map(|k| k.to_string()).collect(), tabs }
-    }
-
     #[test]
     fn renderer_process_override() {
         for value in [None, Some(""), Some(" \t"), Some("1"), Some(" 1 ")] {
@@ -2671,29 +2701,13 @@ pub(crate) mod tests {
 
     #[test]
     fn choosing_a_process() {
-        let one = vec![slot(Some(A), &[A], 1), slot(Some(B), &[B], 3)];
-        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 12), Choice::Reuse(0));
-        assert_eq!(choose(&one, Some(B), ProcessModel::Site, 12), Choice::Reuse(1));
-        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 12), Choice::New);
-        // Per-tab: always new, no limit.
-        assert_eq!(choose(&one, Some(A), ProcessModel::PerTab, 1), Choice::New);
-        // No key and opaque keys never share.
-        assert_eq!(choose(&one, None, ProcessModel::Site, 12), Choice::New);
-        assert_eq!(choose(&one, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
-        let opaque = vec![slot(Some("opaque:"), &[], 1)];
-        assert_eq!(choose(&opaque, Some("opaque:"), ProcessModel::Site, 12), Choice::New);
-        // At the limit: the web process with the fewest tabs, never an internal or opaque one.
-        assert_eq!(choose(&one, Some(C), ProcessModel::Site, 2), Choice::Fallback(0));
-        assert_eq!(choose(&one, Some(A), ProcessModel::Site, 2), Choice::Reuse(0), "a hosted key still reuses");
-        let mixed = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 0), slot(Some("opaque:"), &[], 0), slot(Some(B), &[B], 5), slot(None, &[], 0)];
-        assert_eq!(choose(&mixed, Some(C), ProcessModel::Site, 4), Choice::Fallback(2));
-        let none_web = vec![slot(Some(sites::INTERNAL), &[sites::INTERNAL], 1)];
-        assert_eq!(choose(&none_web, Some(C), ProcessModel::Site, 1), Choice::New, "nothing to fall back to");
-        // Internal pages share the internal process.
-        assert_eq!(choose(&none_web, Some(sites::INTERNAL), ProcessModel::Site, 1), Choice::Reuse(0));
-        // A process that took a key because of the limit hosts it afterwards.
-        let shared = vec![slot(Some(A), &[A, C], 2)];
-        assert_eq!(choose(&shared, Some(C), ProcessModel::Site, 1), Choice::Reuse(0));
+        let t = TestHost::new(ProcessModel::Site, 1);
+        let (_a, _) = t.spawn(1, 1, Some(A));
+        assert!(can_start_site(2, 1, Some(A)));
+        assert!(!can_start_site(2, 1, Some(B)));
+        assert!(can_start_site(1, 2, Some(B)));
+        assert!(!can_start_site(1, 1, Some(B)));
+        assert!(can_start_site(2, 1, Some(sites::INTERNAL)));
     }
 
     #[test]
@@ -2705,8 +2719,9 @@ pub(crate) mod tests {
         assert_eq!(pid_of(&h1), pid_of(&h2));
         assert_ne!(pid_of(&h1), pid_of(&h3));
         assert_eq!(t.count(), 2);
-        assert!(!process_shared(pid_of(&h1)));
-        assert!(process_hosts(pid_of(&h1), A) && !process_hosts(pid_of(&h1), B));
+        assert!(h1.process_hosts(A) && !h1.process_hosts(B));
+        assert!(!process_hosts(pid_of(&h1), 1, 2, A));
+        assert!(!process_hosts(pid_of(&h1), 3, 1, A));
         for (h, rx) in [(&h1, &rx1), (&h2, &rx2), (&h3, &rx3)] {
             load(h, "<!doctype html><body>page</body>");
             assert!(has_frame(rx), "every tab renders");
@@ -2732,28 +2747,41 @@ pub(crate) mod tests {
         let (h2, _r2) = t.spawn(2, 1, Some(A));
         assert_ne!(pid_of(&h1), pid_of(&h2));
         assert_eq!(t.count(), 2);
+        assert!(site_mode());
+        assert!(process_hosts(pid_of(&h1), 1, 1, A));
+        assert!(!process_hosts(pid_of(&h1), 1, 1, B));
+        assert!(lock(&host().procs).iter().all(|p| p.scope().restrict));
     }
 
     #[test]
-    fn the_limit_makes_a_new_site_share_the_emptiest_web_process() {
+    fn a_full_pool_refuses_another_site_without_widening_either_grant() {
         let t = TestHost::new(ProcessModel::Site, 2);
         let (a1, _ra1) = t.spawn(1, 1, Some(A));
         let (_a2, _ra2) = t.spawn(2, 1, Some(A));
         let (b1, _rb1) = t.spawn(3, 1, Some(B));
         assert_eq!(t.count(), 2);
-        let (c1, rc1) = t.spawn(4, 1, Some(C));
-        assert_eq!(t.count(), 2, "no third process");
-        assert_eq!(pid_of(&c1), pid_of(&b1), "B has the fewest tabs");
-        assert_ne!(pid_of(&c1), pid_of(&a1));
-        assert!(process_shared(pid_of(&c1)));
-        assert!(process_hosts(pid_of(&c1), C) && process_hosts(pid_of(&c1), B));
-        assert!(!process_shared(pid_of(&a1)));
-        load(&c1, "<!doctype html><body>shared</body>");
-        assert!(has_frame(&rc1));
-        // The key stays with the process it joined.
-        let (c2, _rc2) = t.spawn(5, 1, Some(C));
-        assert_eq!(pid_of(&c2), pid_of(&c1));
+        assert!(!can_start_site(1, 2, Some(C)), "a second tab still needs A");
+        let (sink, _rx) = sink();
+        let (_tx, inbox) = channel();
+        let mut cfg = config(view());
+        cfg.site = Some(C.into());
+        let err = start_tab(4, 1, cfg, sink, inbox, Arc::new(AtomicU64::new(0))).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(err.to_string(), sites::FULL);
+        assert!(!a1.process_hosts(C) && !b1.process_hosts(C));
+        let (a3, _ra3) = t.spawn(5, 1, Some(A));
+        assert_eq!(pid_of(&a3), pid_of(&a1));
         assert_eq!(t.count(), 2);
+        // B's only tab may leave. Neither its old process nor the spare
+        // belongs to a new tab until the retired epoch drains.
+        let (c, rc) = t.spawn(3, 2, Some(C));
+        assert_ne!(pid_of(&c), pid_of(&b1));
+        assert!(!can_start_site(6, 1, Some(B)));
+        assert!(!c.process_hosts(B));
+        drop(b1);
+        load(&c, "<!doctype html><body>new site</body>");
+        assert!(has_frame(&rc));
+        assert!(c.process_hosts(C));
     }
 
     #[test]
@@ -3017,6 +3045,7 @@ pub(crate) mod tests {
     #[test]
     fn frames_with_unusable_numbers_are_dropped() {
         let mut frame = Frame {
+            remote_revision: 0,
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -3107,8 +3136,10 @@ pub(crate) mod tests {
         let (browser_end, renderer_end) = Channel::pair().unwrap();
         let channel = Arc::new(browser_end);
         let (out, out_rx) = channel_of();
-        let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        assert!(keys.len() <= 1, "test renderers follow the single site rule");
         let process = Arc::new(Process {
+            selection: LocalSelection::default(),
+            partition: None,
             channel: channel.clone(),
             out,
             child: Mutex::new(None),
@@ -3117,9 +3148,8 @@ pub(crate) mod tests {
             tabs: Mutex::new(HashMap::new()),
             cookies: cfg.loader.fetcher.cookies.clone().map(LocalCookieBroker),
             pid: 4242,
-            key: keys.first().cloned(),
-            keys: Mutex::new(keys),
-            shared: AtomicBool::new(false),
+            key: keys.first().map(|k| k.to_string()),
+            retiring: AtomicBool::new(false),
             closing: AtomicBool::new(false),
             restrict,
             net: Mutex::new(net_settings(cfg)),
@@ -3131,7 +3161,7 @@ pub(crate) mod tests {
             active: AtomicUsize::new(0),
             refused: Mutex::new(HashSet::new()),
             net_tabs: Mutex::new(HashMap::new()),
-            orb_media: Mutex::new(HashSet::new()),
+            orb_media: Default::default(),
             sandbox: Mutex::new(None),
             #[cfg(target_os = "linux")]
             video_bytes: Arc::new(AtomicUsize::new(0)),
@@ -3462,8 +3492,15 @@ pub(crate) mod tests {
         let (_p, end) = rig(&["http://127.0.0.1"], true, &cfg);
         let web = Raw::new(end);
         assert!(matches!(web.call(1, RpcCall::ReadFile { url: url.clone() }), RpcReply::File(Err(FetchError::Other(m))) if m.contains("refused")));
-        let (_p2, end2) = rig(&["file://"], true, &cfg);
+        let (p2, end2) = rig(&[sites::FILE], true, &cfg);
         let file = Raw::new(end2);
+        // Even a local process has no ambient permission before selection.
+        assert!(matches!(file.call(4, RpcCall::ReadFile { url: url.clone() }), RpcReply::File(Err(_))));
+        p2.selection.select(&url);
+        std::fs::write(dir.join("b.txt"), "not selected").unwrap();
+        let other = file_url(&dir.join("b.txt"));
+        p2.selection.select(&other);
+        assert!(matches!(file.call(5, RpcCall::ReadFile { url: other }), RpcReply::File(Err(_))));
         match file.call(1, RpcCall::ReadFile { url: url.clone() }) {
             RpcReply::File(Ok(r)) => assert_eq!(r.body, b"file body"),
             other => panic!("{other:?}"),
@@ -3718,13 +3755,13 @@ pub(crate) mod tests {
         assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text(big))));
         ws.close(Some(1000), "bye").unwrap();
         assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1000, .. })));
-        // A foreign initiator keeps its Origin but sends no cookie.
+        // A renderer cannot present an unrelated site as the origin of a
+        // handshake. The valid connection above also checked the actual
+        // Origin, cookie and bidirectional streaming on this same bridge.
         let foreign = u("http://localhost:1/");
         let ws = WebSocket::connect(&renderer_fetcher, &url, &[], Some(&foreign), None).unwrap();
-        assert!(matches!(ws.next_event(t), Some(WsEvent::Open { .. })));
-        assert_eq!(ws.next_event(t), Some(WsEvent::Message(WsMessage::Text("cookie:;origin:http://localhost:1".into()))));
-        ws.close(Some(1000), "bye").unwrap();
-        assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1000, .. })));
+        assert!(matches!(ws.next_event(t), Some(WsEvent::Error(message)) if message.contains("refused")));
+        assert!(matches!(ws.next_event(t), Some(WsEvent::Close { code: 1006, was_clean: false, .. })));
         drop(ws);
         wait_idle(&process);
     }
@@ -3738,7 +3775,9 @@ pub(crate) mod tests {
         let (cfg, _jar) = cfg_with_jar();
         let (web, _p) = bridge(&["https://example.test"], &cfg);
         assert!(web.fetch(&url).is_err());
-        let (file, _p2) = bridge(&["file://"], &cfg);
+        let (file, local) = bridge(&[sites::FILE], &cfg);
+        assert!(file.fetch(&url).is_err());
+        local.selection.select(&url);
         assert_eq!(file.fetch(&url).unwrap().body, b"xyz");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4037,6 +4076,7 @@ pub(crate) mod tests {
     fn add_tab(process: &Arc<Process>, tab: u64, epoch: u64) -> Arc<TabEntry> {
         let (sink, _rx) = sink();
         let entry = Arc::new(TabEntry {
+            embedded: None,
             sink,
             binding: None,
             host: None,
@@ -4894,7 +4934,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_iframe_redirected_across_sites_stays_in_the_parent_process() {
+    fn a_redirected_iframe_waits_for_the_browser_to_start_a_separate_renderer() {
         let (port, seen) = recording_server(|r, port| match (r.host.as_str(), r.path.as_str()) {
             ("127.0.0.1", "/page") => html_response("<!doctype html><title>parent</title><body>p<iframe src=\"/frame\" width=\"100\" height=\"50\"></iframe></body>").into_bytes(),
             ("127.0.0.1", "/frame") => redirect(302, &format!("http://localhost:{port}/inner")),
@@ -4907,19 +4947,16 @@ pub(crate) mod tests {
         h.send(ToContent::Navigate { request: Request::get(u(&format!("http://127.0.0.1:{port}/page"))), push_history: true });
         let mut moved = false;
         let mut commits = 0;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while count(&seen, "localhost", "GET", "/inner") == 0 && Instant::now() < deadline {
-            if let Ok(m) = rx.recv_timeout(Duration::from_millis(100)) {
-                moved |= matches!(m, FromContent::Navigate { .. });
-                commits += matches!(m, FromContent::Committed { .. }) as usize;
-            }
-        }
-        // Let late messages arrive.
-        while let Ok(m) = rx.recv_timeout(Duration::from_millis(500)) {
+        // Only a browser UI can adopt this descriptor and start the child.
+        // This fixture deliberately provides no UI.
+        let inner = format!("http://localhost:{port}/inner");
+        let snapshot = until(&rx, 20, |m| {
             moved |= matches!(m, FromContent::Navigate { .. });
             commits += matches!(m, FromContent::Committed { .. }) as usize;
-        }
-        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 1, "the frame followed its redirect once");
+            matches!(m, FromContent::RemoteFrames(snapshot) if snapshot.frames.iter().any(|f| f.request.url.to_string() == inner))
+        });
+        assert!(snapshot.is_some(), "the browser gets an isolated frame descriptor");
+        assert_eq!(count(&seen, "localhost", "GET", "/inner"), 0, "no foreign hop in the parent");
         assert_eq!(count(&seen, "127.0.0.1", "GET", "/frame"), 1);
         assert!(!moved, "an iframe never moves the tab");
         assert_eq!(commits, 1, "one document committed, the parent");
@@ -4944,6 +4981,34 @@ pub(crate) mod tests {
             "/plain-html" => respond(&mut stream, "text/plain", "", b"  <html><body>private"),
             "/plain-json" => respond(&mut stream, "text/plain", "", b")]}'\n{\"secret\": 1}"),
             "/plain-js" => respond(&mut stream, "text/plain", "", b"window.__plain = 1;"),
+            "/padded-json" | "/invalid-script" | "/padded-script" => {
+                let mut bytes = vec![b' '; 4096];
+                let end: &[u8] = match path_of(&head).as_str() {
+                    "/padded-json" => br#"{"value":100}"#,
+                    "/invalid-script" => b"function broken() {",
+                    _ => b"throw new Error('syntax only');",
+                };
+                bytes.extend_from_slice(end);
+                respond(&mut stream, "text/plain", "", &bytes);
+            }
+            "/json-label" => respond(&mut stream, "application/json", "", b"\"use strict\"; window.ok = true;"),
+            "/not-an-image" => respond(&mut stream, "image/png", "", b"plain data"),
+            "/multiple-types" => respond(&mut stream, "text/css", "Content-Type: application/json\r\nX-Content-Type-Options: nosniff\r\n", b"var x;"),
+            "/json-as-image" => respond(&mut stream, "image/png", "", br#"{"value":1}"#),
+            "/redirect-js" => respond_with(&mut stream, "302 Found", "Location: /js\r\nAccess-Control-Allow-Origin: *\r\n", b"redirect body"),
+            "/redirect-movie" => respond_with(&mut stream, "302 Found", "Location: /movie\r\n", b""),
+            "/movie" | "/still" => {
+                let first = header_of(&head, "Range").as_deref() == Some("bytes=0-");
+                let (span, bytes): (&str, &[u8]) = if !first {
+                    ("16-19", b"tail")
+                } else if path_of(&head) == "/still" {
+                    ("0-15", b"GIF89a0123456789")
+                } else {
+                    ("0-15", b"\0\0\0\x10ftypisom\0\0\0\0")
+                };
+                let headers = format!("Content-Type: application/octet-stream\r\nContent-Range: bytes {span}/20\r\n");
+                respond_with(&mut stream, "206 Partial Content", &headers, bytes);
+            }
             "/nosniff" => respond(&mut stream, "text/plain", "X-Content-Type-Options: nosniff\r\n", b"window.__plain = 1;"),
             "/js" => respond(&mut stream, "text/javascript", "", b"window.__ok = 1;"),
             "/css" => respond(&mut stream, "text/css", "", b"body{background:#0000ff}"),
@@ -4958,10 +5023,12 @@ pub(crate) mod tests {
                 } else {
                     "text/plain"
                 };
-                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc").as_bytes());
+                let bytes: &[u8] = if ct == "image/png" { &png[..20] } else { b"abcdefghijklmnopqrst" };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: 20\r\nConnection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(&bytes[..3]);
                 let _ = stream.flush();
                 std::thread::sleep(Duration::from_millis(1000));
-                let _ = stream.write_all(b"defghijklmnopqrst");
+                let _ = stream.write_all(&bytes[3..]);
             }
             _ => respond(&mut stream, "text/plain", "", b"ok"),
         })
@@ -4995,6 +5062,15 @@ pub(crate) mod tests {
             ("/html", Destination::Style, None, true),
             ("/plain-html", Destination::Script, None, true),
             ("/plain-json", Destination::Script, None, true),
+            ("/plain-json", Destination::Empty, Some(RequestMode::NoCors), true),
+            ("/padded-json", Destination::Script, None, true),
+            ("/padded-json", Destination::Empty, Some(RequestMode::NoCors), true),
+            ("/invalid-script", Destination::Script, None, true),
+            ("/not-an-image", Destination::Image, None, true),
+            ("/padded-script", Destination::Script, None, false),
+            ("/json-label", Destination::Script, None, false),
+            ("/multiple-types", Destination::Style, None, true),
+            ("/json-as-image", Destination::Image, None, true),
             ("/nosniff", Destination::Script, None, true),
             ("/404", Destination::Image, None, true),
             ("/plain-js", Destination::Script, None, false),
@@ -5027,6 +5103,71 @@ pub(crate) mod tests {
         assert!(body.starts_with(b"<!doctype html>"));
         // The first block of the process was logged once.
         assert!(lock(&process.refused).contains("opaque response"));
+    }
+
+    #[test]
+    fn orb_keeps_opaque_fetch_bytes_in_the_browser_even_for_cancellable_streams() {
+        use rabbithole_engine::net::{RedirectMode, ResponseType};
+        let a = format!("http://127.0.0.1:{}/", orb_server());
+        let b = format!("http://127.0.0.1:{}", orb_server());
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let url = format!("{b}/redirect-js");
+        let opaque = element_request(&url, Destination::Empty, &a, Some(RequestMode::NoCors));
+        let manual = element_request(&url, Destination::Empty, &a, Some(RequestMode::Cors)).with_redirect(RedirectMode::Manual);
+        for (id, req, kind) in [(1, opaque, ResponseType::Opaque), (2, manual, ResponseType::OpaqueRedirect)] {
+            raw.send(&ToBrowser::NetStart { id, req, cancellable: true, has_redirect_check: false });
+            let Some(ToRenderer::NetHead { id: got, result: Ok(head) }) = raw.next(Duration::from_secs(10)) else {
+                panic!("expected a filtered {kind:?} head");
+            };
+            assert_eq!(got, id);
+            assert_eq!(head.kind, kind);
+            assert_eq!(head.status, 0);
+            assert!(head.headers.is_empty());
+            assert_eq!(head.content_length, None);
+            assert_eq!(head.url, u(&url));
+            if kind == ResponseType::Opaque {
+                assert!(head.url_list.is_empty());
+            }
+            // Assert message order, without a timing-based check for silence.
+            assert!(matches!(raw.next(Duration::from_secs(10)), Some(ToRenderer::NetEnd { id: got, error: None }) if got == id));
+        }
+        let (head, bytes) = raw.fetch(3, element_request(&url, Destination::Script, &a, None)).unwrap();
+        assert_eq!(head.url, u(&format!("{b}/js")));
+        assert_eq!(bytes, b"window.__ok = 1;");
+        let (head, bytes) = raw.fetch(4, element_request(&format!("{b}/json-cors"), Destination::Empty, &a, Some(RequestMode::Cors))).unwrap();
+        assert_eq!(head.kind, ResponseType::Cors);
+        assert_eq!(bytes, br#"{"shared": 1}"#);
+    }
+
+    #[test]
+    fn orb_media_seeks_preserve_the_origin_destination_and_redirect_target() {
+        let a = format!("http://127.0.0.1:{}/", orb_server());
+        let other = format!("http://127.0.0.1:{}/", orb_server());
+        let b = format!("http://127.0.0.1:{}", orb_server());
+        let (cfg, _jar) = cfg_with_jar();
+        let (_process, end) = rig(&["http://127.0.0.1"], true, &cfg);
+        let raw = Raw::new(end);
+        let fetch = |id, from: &str, path: &str, dest, start| {
+            let req = element_request(&format!("{b}/{path}"), dest, from, None).with_header("Range", &format!("bytes={start}-"));
+            raw.fetch(id, req)
+        };
+        let blocked = |r: Result<(NetHeadData, Vec<u8>), FetchError>| assert!(r.unwrap_err().to_string().contains("ORB"));
+        let video = Destination::Video;
+        blocked(fetch(1, &a, "redirect-movie", video, 16));
+        let (head, first) = fetch(2, &a, "redirect-movie", video, 0).unwrap();
+        assert_eq!(head.status, 206);
+        assert_eq!(head.url, u(&format!("{b}/movie")));
+        assert_eq!(first, b"\0\0\0\x10ftypisom\0\0\0\0");
+        blocked(fetch(3, &other, "redirect-movie", video, 16));
+        blocked(fetch(4, &a, "redirect-movie", Destination::Audio, 16));
+        blocked(fetch(5, &a, "movie", video, 16));
+        blocked(fetch(6, &a, "redirect-movie", video, 15));
+        assert_eq!(fetch(7, &a, "redirect-movie", video, 16).unwrap().1, b"tail");
+        // An initial media load must match audio/video even at byte zero.
+        blocked(fetch(8, &a, "still", video, 0));
+        blocked(fetch(9, &a, "still", video, 16));
     }
 
     #[test]
@@ -5130,6 +5271,7 @@ pub(crate) mod tests {
     fn rig_tab(process: &Process, tab: u64, epoch: u64, cfg: &ContentConfig, top: &str) -> (Arc<TabEntry>, Received) {
         let (sink, rx) = sink();
         let entry = Arc::new(TabEntry {
+            embedded: None,
             sink,
             binding: None,
             host: None,

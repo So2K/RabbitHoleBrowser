@@ -11,30 +11,30 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
-![RabbitHole 0.2.68 rendering its about:home page](docs/about-home.png)
+![RabbitHole 0.2.69 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
 _Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
 [Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
 
-> **Security notice.** From 0.2.68 the GUI on Linux, macOS and
-> Windows x64 MSVC uses sandboxed renderer processes grouped by site by default.
-> The regular Android build in this tree uses [isolated services](docs/android-frames.md)
-> by default for tabs and cross-site HTTP(S) frames. Turning off
+> **Security notice.** RabbitHole is experimental. Avoid banking, email,
+> password managers and other sensitive accounts. The desktop GUI uses
+> sandboxed renderer processes by default on Linux, macOS and Windows x64
+> MSVC. The regular Android build in this tree uses
+> [isolated services](docs/android-frames.md) by default for tabs and
+> cross-site HTTP(S) frames. Turning off
 > [Site isolation](docs/android-frames.md#site-isolation-setting) in the app's
-> Settings runs web content in the browser process. Android at the 0.2.68 baseline,
-> older Windows releases, other Windows targets and desktop launches with
-> `RH_MULTIPROCESS=0` run web content on threads in the browser process.
-> On desktop, cross-site frames still share their parent renderer, popups
-> start in the opener’s process and process limits can group sites.
-> Same-site origins can share a renderer on all platforms.
-> Site isolation is incomplete. Cross-site response
-> filtering uses a CORB-like approach with partial ORB coverage.
-> See the [process model](docs/multiprocess.md#process-model).
-> Do not use RabbitHole for banking, email, password managers or other
-> sensitive accounts. Report security issues through
-> [GitHub issues](https://github.com/i234dev/RabbitHoleBrowser/issues).
+> Settings runs Android web content in the browser process. Other Windows
+> targets and desktop launches with `RH_MULTIPROCESS=0` run tabs on threads
+> in the browser process. The CLI and MCP interfaces have different trust
+> boundaries.
+>
+> The browser assigns sites to processes before navigation and isolates
+> supported cross-site frames. Pages of the same site can share a
+> process. Opaque response blocking still has compatibility limits. See the
+> [process model](docs/multiprocess.md#process-model) and
+> [how to report security issues privately](SECURITY.md).
 
 ## Why this exists
 
@@ -136,11 +136,11 @@ process failure affects the tabs it hosts. The start-up log and
   attack surface.
 - **System decoders for some video.** AV1 and VP9 are decoded in Rust; H.264
   uses the system decoder (Media Foundation on Windows, VideoToolbox on macOS,
-  `AMediaCodec` in the Android thread control). The isolated Android
-  browser and Linux run without H.264. See
+  `AMediaCodec` on Android, where the browser process decodes for isolated
+  pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.68)
+## Status (v0.2.69)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -148,7 +148,7 @@ process failure affects the tabs it hosts. The start-up log and
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
 | 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses isolated services by default in this tree | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
-| 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Not started | Measured Speedometer speedups over the baseline JIT, plus hardening |
+| 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Baseline hardening in progress. Optimizing tier planned | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
 See [the roadmap](docs/ROADMAP.md) for each phase in detail and
@@ -162,6 +162,7 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md). 0.2.65 against 0.2.64 on a MacBook Air M5 (macOS, 10 December): 2,049,734 vs 2,049,740 subtests, losses explained. [Record](docs/benchmarks/wpt-2026-12-10-v0.2.65.md) |
 | WPT testharness on macOS | 94.6% (2,049,900 / 2,167,720 counted cases); base 2,049,859 / 2,167,726 | 2026-12-11, `4e9a3f86` vs `b926a44f` | WPT `831baf28`, 38,242 pages per revision, MacBook Air M5, profile ci, four workers per run, 5 s timeout and 15 s for long tests. [Record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md) |
 | WPT testharness on macOS | 2,049,798 / 2,167,450 cases passed (94.5719%), compared with 2,049,792 / 2,167,448 (94.5717%) in 0.2.66. | 2026-12-12, `bec13e66` vs `df2518e5` | WPT `831baf28`, 38,242 pages per revision on a MacBook Air M5 with macOS 27.2.1, Cargo `ci`, four workers per revision and a 5 s base timeout. [Record](docs/benchmarks/desktop-2026-12-12-v0.2.67.md#wpt-testharness) |
+| Selected WPT subtests, Windows | ORB 167/169, CORB 72/73, Web Crypto 84/84 | 2026-12-14, `2b8e125f` | WPT 831baf28, Windows 11 x64 MSVC release, forced JIT and incremental GC stress, protected processes, two loopback origins with a custom adapter. [Record](docs/benchmarks/windows-2026-12-14.md#web-platform-samples) |
 | WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
@@ -169,13 +170,23 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | Speedometer 3.1 | Integrated candidate `785110c1` scored 0.52% lower than `b926a44f` in headless runs. Renderer processes scored 0.84% lower than threads in the same candidate UI. | 2026-12-11 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, ARM64 release with native JIT, 20 engine pairs and 12 UI pairs. [Record](docs/benchmarks/speedometer-2026-12-11-v0.2.67.md#integrated-candidate) |
 | Speedometer 3.1, desktop UI | The score was 0.32% lower than in 0.2.66 (median paired ratio 0.99675). All 20 pairs were within 4%. | 2026-12-12, `bec13e66` vs `df2518e5` | Corpus `1386415be8fe`, MacBook Air M5 on AC power with macOS 27.2.1, ARM64 release with JIT, 1280 × 900, 20 alternating pairs of three iterations. The base used threads and the candidate used a renderer process. [Record](docs/benchmarks/desktop-2026-12-12-v0.2.67.md#speedometer-31) |
 | Speedometer 3.1, Windows UI | Protected processes scored 1.29% lower than threads in the same binary and 0.56% lower than 0.2.67, by median paired score change. | 2026-12-13, earlier candidate `4b9b453b` | Corpus `1386415be8fe`, Windows 11 x64 MSVC on AC, release with JIT, 1280 × 900, 20 alternating blocks of three runs with three iterations each. [Record](docs/benchmarks/windows-2026-12-13.md) |
+| Speedometer 3.1, Windows UI | Median paired score change of +0.01% against 0.2.68. | 2026-12-14, `2b8e125f` vs `ac11562f` | Windows 11 x64 MSVC on AC, release with JIT, protected processes, corpus 1386415be8fe, 1280 × 900, 20 alternating pairs of three iterations. [Record](docs/benchmarks/windows-2026-12-14.md#speedometer-31) |
 | Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 
-The only x86-64 JIT-versus-interpreter figure measured on the same build is
-old: +2.0 % on the full Speedometer 3.1 (median 1.020×, 10 of 10 blocks,
-2026-11-17; [record](docs/benchmarks/speedometer-2026-11-17-jit-default.md)).
-It is being re-measured, and no other JIT gain is claimed.
+[Desktop checks for 0.2.69](docs/benchmarks/desktop-checks-2026-12-14.md) compare Linux CSS pixel tests,
+test262, interpreter and JIT outcomes, and selected WPT pages with 0.2.68.
+The dated baseline rows above retain their original scope.
+
+Two historical Linux x86-64 comparisons switched the JIT on and off in
+the same binary within each series. The median paired ratio was
+[1.020× on 17 November 2026](docs/benchmarks/speedometer-2026-11-17-jit-default.md)
+(10 blocks, `17d662a6`) and
+[1.013× on 18 November 2026](docs/benchmarks/speedometer-2026-11-18-v0.1.28.md)
+(8 blocks, `fb184d88`). Both used headless release builds on WSL2, pinned
+to CPU 0 of an Intel Core i7-12700H, with normal GC, the default JIT
+threshold and all 20 Speedometer 3.1 suites (`1386415be8fe`, three
+iterations per run, alternating order).
 
 The complete earlier table and historical figures are in
 [CHANGELOG.md](CHANGELOG.md); measurement sources are described in
@@ -185,19 +196,20 @@ committed records.
 
 ## Known limitations
 
-- On desktop, cross-site iframes stay in their parent renderer. On
-  [Android](docs/android-frames.md), isolated cross-site frames use
-  temporary storage and can remain blank when capacity runs out.
-  Embedded sign-in and widgets that depend on third-party cookies or
-  storage may fail. Some popups and navigations switch renderers only
-  after their first commit.
-  See [multiprocess limitations](docs/multiprocess.md#process-model).
+- In desktop process mode and on [Android](docs/android-frames.md),
+  cross-site frames use temporary storage scoped to the top document and
+  embedded site. Embedded sign-in can fail. The browser may reject a
+  navigation or leave a frame blank when it reaches the process, nesting
+  or surface limits. See [process limits](docs/multiprocess.md#process-model).
+- In desktop process mode, opening a single local file grants access to
+  that file alone. To include sibling scripts, images or styles, open a dedicated
+  folder containing only the intended files and follow the page link from
+  its listing. Links and special files can be refused.
 - WebGL1 and WebGL2 are experimental software implementations: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See
   [docs/webgl.md](docs/webgl.md).
-- Linux has no H.264 decoder. Isolated Android pages do not use the
-  platform AVC decoder. On Windows the sandbox can prevent the system
+- Linux has no H.264 decoder. On Windows the sandbox can prevent the system
   H.264 decoder from loading. In that case the standard build can play
   VP9 or AV1 alternatives when provided. The [software AVC experiment](docs/media.md#windows-avc-experiment)
   is excluded from distribution builds. HE-AAC plays as its AAC-LC core (no SBR/PS).
@@ -212,7 +224,9 @@ committed records.
   [WPT record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md)
 - Complex sign-in flows (for example Google Account) have layout and
   interaction gaps.
-- WebRTC: data channels only, with no camera, microphone or media tracks.
+- WebRTC supports data channels only. Sandboxed renderers cannot use those
+  channels because the browser does not broker UDP. Camera, microphone and
+  media tracks remain unsupported.
 - Service Workers are partial: in-memory, top-level GET navigation and fetch
   only. See [docs/service-workers.md](docs/service-workers.md).
 - No Temporal API; Intl is partial.

@@ -1,17 +1,17 @@
 {
-  "browser_version": "0.2.68",
-  "source_revision_before_documentation_commit": "f7b912d483d577acc25d575951b4081d22dd68e2",
-  "binary": "RabbitHole on Windows 11 x64 MSVC, cargo build --release --offline --locked -p rabbithole with static CRT",
+  "browser_version": "0.2.69",
+  "source_revision_before_documentation_commit": "2b8e125ffbdd314c81dc6b6bf085a79dceacb2b9",
+  "binary": "RabbitHole on Windows 11 x64 MSVC, desktop CI release executable with static CRT",
   "profile": "release",
   "jit": "on",
-  "binary_sha256": "14b0ca748673e190113dd7e90963e8f9c17a0e3430ab8f561997bfaa19610e2c",
+  "binary_sha256": "2d9bba01ef5e4ef99461c068306312b5f045311d55337ae9a9180f6ca0414027",
   "performance_measurement": false,
   "scope": "Internal about:home screenshot. Metrics retain their recorded revisions, dates and test conditions.",
-  "visual_review": "The full 0.2.68 badge, official links and dated WPT results through the Mac M5 row are visible.",
+  "visual_review": "The full 0.2.69 badge, official links and dated WPT results through the Mac M5 row are visible.",
   "viewport_css_px": [
     1100,
     902
   ],
-  "captured_utc": "2026-12-13T19:46:42.8046037Z",
-  "png_sha256": "e802bbe085484bbaa73d694640bb7920b7d71ddb5c01c0ddbf914df6fbd2665f"
+  "captured_utc": "2026-12-14T10:43:28.5623376Z",
+  "png_sha256": "3cb2cbb532408133d49fa2ef3b3ede5a45799d4dd76d5c277a49ec1b790b51bd"
 }

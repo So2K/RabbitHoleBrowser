@@ -4,16 +4,20 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+
+#[path = "support/scratch.rs"]
+mod scratch;
+use scratch::scratch_dir;
 
 const SANDBOX: &str = "restricted token+LPAC+job+Win32k lockdown";
 
-fn respond(mut stream: TcpStream) {
+fn respond(mut stream: TcpStream, observe: &mut impl FnMut(&str)) {
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -27,6 +31,7 @@ fn respond(mut stream: TcpStream) {
         request.extend_from_slice(&buf[..n]);
     }
     let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+    observe(&request);
     if request.starts_with("get /avc-") || request.starts_with("get /vp9-blue ") {
         let green = include_bytes!("../../crates/media/tests/fixtures/green-h264-frag.mp4");
         let mut unsupported;
@@ -91,6 +96,10 @@ fn respond(mut stream: TcpStream) {
 }
 
 fn with_server(test: impl FnOnce(SocketAddr)) {
+    with_server_observer(|_| {}, test);
+}
+
+fn with_server_observer(mut observe: impl FnMut(&str) + Send, test: impl FnOnce(SocketAddr)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -100,7 +109,7 @@ fn with_server(test: impl FnOnce(SocketAddr)) {
         scope.spawn(move || {
             while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Duration::from_millis(10)) {
                 match listener.accept() {
-                    Ok((stream, _)) => respond(stream),
+                    Ok((stream, _)) => respond(stream, &mut observe),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
                     Err(e) => panic!("test server: {e}"),
                 }
@@ -108,21 +117,6 @@ fn with_server(test: impl FnOnce(SocketAddr)) {
         });
         test(addr);
     });
-}
-
-struct Scratch(PathBuf);
-
-fn scratch_dir(kind: &str) -> Scratch {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("rh-{kind}-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    Scratch(dir)
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 struct Browser(Child);
@@ -142,6 +136,10 @@ fn run_browser(args: &[&str], script: Option<&str>, multiprocess: Option<&str>) 
 }
 
 fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool) -> String {
+    run_browser_limited(args, script, multiprocess, experiment, 12)
+}
+
+fn run_browser_limited(args: &[&str], script: Option<&str>, multiprocess: Option<&str>, experiment: bool, limit: usize) -> String {
     // Keep the benchmark and UI sessions from competing for resources.
     static SERIAL: Mutex<()> = Mutex::new(());
     let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,7 +158,7 @@ fn run_browser_with_avc(args: &[&str], script: Option<&str>, multiprocess: Optio
     }
     command
         .env("RH_PROCESS_MODEL", "site")
-        .env("RH_RENDERER_LIMIT", "12")
+        .env("RH_RENDERER_LIMIT", limit.to_string())
         .env("RABBITHOLE_PROFILE", scratch.0.join("profile"))
         .env("TMP", &scratch.0)
         .env("TEMP", &scratch.0)
@@ -218,6 +216,50 @@ fn protected_pids(report: &str) -> Vec<u32> {
                 .unwrap_or_else(|| panic!("missing renderer pid: {report}"))
         })
         .collect()
+}
+
+#[test]
+fn full_pool_keeps_a_site_private_and_resumes_only_after_reload() {
+    with_server(|addr| {
+        let port = addr.port();
+        let script = format!("open http://{addr}/set
+wait-load 20
+expect-eval document.title start
+eval localStorage.setItem('test','original')
+tabs
+newtab http://{addr}/read
+wait-load 20
+open http://localhost:{port}/other
+wait-load 20
+expect-eval document.title cookie
+expect-eval localStorage.getItem('test') original
+expect-process-key http://127.0.0.1
+newtab http://localhost:{port}/other
+wait-load 20
+expect-process-key -
+expect-tabs 3
+tab 0
+close-tab
+close-tab
+wait 0.3
+expect-process-key -
+reload
+wait-load 20
+expect-eval document.title other
+expect-eval localStorage.getItem('test') null
+expect-process-key http://localhost
+tabs
+open http://{addr}/read
+wait-load 20
+expect-eval document.title cookie
+expect-eval localStorage.getItem('test') original
+expect-process-key http://127.0.0.1
+tabs");
+        let pids = protected_pids(&run_browser_limited(&["ui-session"], Some(&script), Some("1"), false, 1));
+        assert_eq!(pids.len(), 3);
+        assert_ne!(pids[0], pids[1]);
+        assert_ne!(pids[1], pids[2]);
+    });
 }
 
 #[test]
@@ -506,7 +548,12 @@ tabs"
 
 #[test]
 fn cross_site_popup_messages_its_opener_and_blank_popup_shares_its_process() {
-    with_server(|addr| {
+    let first_loads = AtomicUsize::new(0);
+    let named_loads = AtomicUsize::new(0);
+    with_server_observer(|request| {
+        if request.starts_with("get /popup ") { first_loads.fetch_add(1, Ordering::Relaxed); }
+        if request.starts_with("get /popup-named ") { named_loads.fetch_add(1, Ordering::Relaxed); }
+    }, |addr| {
         let port = addr.port();
         let pids = session_pids(&format!(
             "open http://{addr}/set
@@ -514,7 +561,7 @@ wait-load 20
 expect-eval document.title start
 expect-process-key http://127.0.0.1
 eval window.got='';window.addEventListener('message',function(e){{window.got=e.origin+'|'+e.data}})
-eval typeof window.open('http://localhost:{port}/popup')
+eval window.popup=window.open('http://localhost:{port}/popup','auth')
 wait-load 20
 expect-tabs 2
 tab 1
@@ -527,7 +574,20 @@ eval window.opener.postMessage('hi','http://{addr}')
 tab 0
 wait-load 20
 expect-eval window.got http://localhost:{port}|hi
+eval window.popup.location='about:blank'
 tab 1
+wait-load 20
+expect-eval document.URL about:blank
+expect-eval document.baseURI http://{addr}/set
+expect-process-key http://127.0.0.1
+tabs
+tab 0
+expect-eval window.open('http://localhost:{port}/popup-named','auth')===window.popup true
+tab 1
+wait-load 20
+expect-url http://localhost:{port}/popup-named
+expect-process-key http://localhost
+expect-tabs 2
 close-tab
 expect-tabs 1
 eval typeof window.open('about:blank')
@@ -539,11 +599,14 @@ expect-eval document.URL about:blank
 expect-process-key http://127.0.0.1
 tabs"
         ));
-        assert_eq!(pids.len(), 4, "{pids:?}");
+        assert_eq!(pids.len(), 6, "{pids:?}");
         assert_ne!(pids[0], pids[1], "the other site needs a distinct process");
         assert_eq!(pids[0], pids[2], "the opener should keep its process");
-        assert_eq!(pids[2], pids[3], "about:blank should stay with its opener");
+        assert_eq!(pids[2], pids[3], "an inherited blank returns to its opener's process");
+        assert_eq!(pids[4], pids[5], "a new blank stays with its opener");
     });
+    assert_eq!(first_loads.load(Ordering::Relaxed), 1, "the first cross-site document must only be requested by its destination process");
+    assert_eq!(named_loads.load(Ordering::Relaxed), 1, "the named cross-site navigation must only be requested by its destination process");
 }
 
 #[test]

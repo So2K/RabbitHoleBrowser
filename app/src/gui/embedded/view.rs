@@ -11,7 +11,7 @@ pub(super) struct Placement {
     pub origin: (f32, f32),
     pub interactive: bool,
     clip: Rect,
-    scroll: (f32, f32),
+    pub(super) scroll: (f32, f32),
     revision: u64,
     token: u8,
 }
@@ -56,6 +56,27 @@ impl Display {
         (self.valid && self.surface.hit(x, y)? == p.token).then_some((y - self.area.y) / self.scale)
     }
 
+    /// Convert document CSS coordinates to the physical pixels actually
+    /// exposed through every ancestor. A partial control may survive a scroll.
+    pub(super) fn control(&self, route: Route, rect: Rect) -> Option<(Rect, Rect)> {
+        if !self.valid || rect.is_empty() || ![rect.x, rect.y, rect.w, rect.h, rect.right(), rect.bottom()]
+            .iter().all(|v| v.is_finite()) { return None; }
+        let p = self.layer(route).filter(|p| p.interactive)?;
+        let screen = Rect::new(
+            p.origin.0 + (rect.x - p.scroll.0) * self.scale,
+            p.origin.1 + (rect.y - p.scroll.1) * self.scale,
+            rect.w * self.scale, rect.h * self.scale,
+        );
+        if ![screen.x, screen.y, screen.right(), screen.bottom()].iter().all(|v| v.is_finite()) { return None; }
+        let visible = screen.intersect(&p.clip);
+        if visible.w < 1.0 || visible.h < 1.0 || !self.surface.owns(p.token, visible) { return None; }
+        Some((visible, p.clip))
+    }
+
+    pub(super) fn owns(&self, route: Route, rect: Rect) -> bool {
+        self.valid && self.layer(route).is_some_and(|p| p.interactive && self.surface.owns(p.token, rect))
+    }
+
     pub(super) fn document_point(&self, p: Placement, x: f32, y: f32) -> (f32, f32) {
         let (x, y) = self.point(p, x, y);
         (x + p.scroll.0, y + p.scroll.1)
@@ -77,9 +98,15 @@ impl Display {
     }
 }
 
+/// Android may keep a flattened raster at its painted scroll while fixed
+/// content would otherwise move with the compositor. Desktop never holds.
+#[cfg(target_os = "android")]
 fn placement_scroll(frame: &Frame, scroll: (f32, f32)) -> (f32, f32) {
     if frame.hold_scroll { frame.scroll } else { scroll }
 }
+
+#[cfg(not(target_os = "android"))]
+fn placement_scroll(_frame: &Frame, scroll: (f32, f32)) -> (f32, f32) { scroll }
 
 impl Tree {
     pub(in crate::gui) fn present(&mut self, root: &Frame, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) {
@@ -113,13 +140,17 @@ impl Tree {
                     scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0,
                 }
             };
-            let expected = if parent.token == 0 { self.root_revision } else {
+            let (expected, owner_frame) = if parent.token == 0 {
+                (self.root_revision, root)
+            } else {
                 let Some(owner) = self.nodes[parent.token as usize - 1].document.as_ref() else { continue };
-                owner.revision
+                let Some(frame) = owner.frame.as_ref() else { continue };
+                (owner.revision, frame)
             };
             if parent.revision != expected { continue; }
+            let baked_at = owner_frame.layers.is_empty().then_some(owner_frame.scroll);
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
-                parent.origin, parent.scroll, parent.clip, scale);
+                parent.origin, parent.scroll, parent.clip, scale, baked_at);
             let clip = clip.intersect(&area);
             if clip.is_empty() { continue; }
 

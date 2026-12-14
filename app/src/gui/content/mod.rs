@@ -134,9 +134,9 @@ pub struct KeyInput {
 /// Messages from the UI thread to a content thread.
 #[derive(Debug, Clone)]
 pub enum ToContent {
-    #[cfg(target_os = "android")]
-    RemoteLoaded { id: u64, navigation: u64 },
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    RemoteLoaded { id: u64, navigation: u64, document: u64 },
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
@@ -231,7 +231,7 @@ pub enum ToContent {
 }
 
 /// What the UI should know about the page to route input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PageState {
     /// A text control is being edited (keys type into it).
     pub editing: bool,
@@ -239,6 +239,10 @@ pub struct PageState {
     pub key_listeners: bool,
     /// An element has keyboard focus.
     pub focused: bool,
+    /// A focused control whose own layout box is visible in an embedded
+    /// document. The browser independently checks its composed surface.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub focus_control: Option<(NodeId, Rect)>,
     /// Scripts listen for `wheel` (`wheel_blocking`: with a listener that
     /// may cancel it, so the UI must let the page decide before scrolling).
     pub wheel_listeners: bool,
@@ -305,9 +309,9 @@ impl OrientationLock {
 /// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteFrames(crate::gui::ipc::embedding::Snapshot),
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
     VideoReady,
@@ -333,6 +337,8 @@ pub enum FromContent {
     /// The page asks to navigate (links, forms, scripts); the UI routes it
     /// (internal pages, new tabs) and answers with `ToContent::Navigate`.
     Navigate { request: Request, push_history: bool },
+    /// The browser's forwarder stopped a context navigation before IPC.
+    ContextHandoff { site: String, command: ToContent },
     OpenTab(Url),
     OpenContext(u64),
     FocusContext(u64),
@@ -375,7 +381,7 @@ pub type Sink = Arc<dyn Fn(u64, u64, FromContent) + Send + Sync>;
 /// Everything a content thread needs to start.
 #[derive(Clone)]
 pub struct ContentConfig {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub embedding: Option<crate::gui::ipc::embedding::Embedding>,
     pub window_context: Option<WindowBinding>,
     /// Template loader (shares caches and cookies with the UI's).
@@ -406,6 +412,8 @@ pub type DownloadHook = Arc<dyn Fn(Request) + Send + Sync>;
 /// Messages a content thread receives: from the UI or its load workers.
 pub(crate) enum Inbox {
     Ui(ToContent),
+    /// A browser-approved context command sent to its replacement process.
+    ContextHandoff(ToContent),
     Load { generation: u64, result: LoadResult },
 }
 
@@ -476,7 +484,7 @@ impl ContentHandle {
         let (tx, rx) = channel();
         let window_context = config.window_context.clone();
         let site = config.site.clone();
-        if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone()); }
+        if let Some(registry) = window_context.as_ref().and_then(|b| b.registry().map(|r| (r, b))) { registry.0.attach(registry.1.id, tab_id, epoch, tx.clone(), false); }
         let failed_sink = sink.clone();
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
@@ -503,7 +511,7 @@ impl ContentHandle {
         let pid = match super::ipc::host::start_tab(tab_id, epoch, config, sink.clone(), rx, busy.clone()) {
             Ok(pid) => {
                 if let Some(binding) = &window_context {
-                    if let Some(registry) = binding.registry() { registry.attach(binding.id, tab_id, epoch, tx.clone()); }
+                    if let Some(registry) = binding.registry() { registry.attach(binding.id, tab_id, epoch, tx.clone(), super::ipc::host::site_mode()); }
                 }
                 Some(pid)
             }
@@ -527,7 +535,8 @@ impl ContentHandle {
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
 
-    #[cfg(target_os = "android")]
+    /// The host's identifier for this tab's renderer: the Android service
+    /// binding, or the OS process id on desktop.
     pub fn binding_id(&self) -> Option<u32> { self.renderer_pid }
 
     /// The renderer process hosting this tab, when it has one.
@@ -553,18 +562,21 @@ impl ContentHandle {
     /// The site key this tab's renderer was started for (site process model).
     pub fn site(&self) -> Option<&str> { self.site.as_deref() }
 
-    /// Does this tab's renderer process already host `key` (it is shared
-    /// between sites because of the process limit)?
+    /// Links can use an existing local selection but can never widen it.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    pub fn process_hosts(&self, key: &str) -> bool { self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, key)) }
+    pub fn permits_file(&self, url: &Url) -> bool {
+        self.renderer_pid.is_some_and(|pid| super::ipc::host::permits_file(pid, self.tab_id, self.epoch, url))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    pub fn permits_file(&self, _url: &Url) -> bool { false }
+
+    /// Is this worker still bound to the dedicated renderer for this site?
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub fn process_hosts(&self, key: &str) -> bool {
+        self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, self.tab_id, self.epoch, key))
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn process_hosts(&self, _key: &str) -> bool { false }
-
-    /// The tab's renderer process holds several sites on purpose.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    pub fn process_shared(&self) -> bool { self.renderer_pid.is_some_and(super::ipc::host::process_shared) }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
-    pub fn process_shared(&self) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {
         let _ = self.tx.send(Inbox::Ui(msg));

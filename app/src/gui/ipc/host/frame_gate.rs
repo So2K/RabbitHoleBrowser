@@ -1,4 +1,4 @@
-//! Android renderer network boundary. A browser-issued embedded load
+//! Renderer network boundary. A browser-issued embedded load
 //! is one-use and carries no authority to open a tab or start a download.
 //! Local frame redirects stop before the first foreign hop.
 
@@ -106,7 +106,6 @@ impl EmbeddedTab {
     }
 }
 
-#[cfg(target_os = "android")]
 pub(super) fn authorized_request(
     process: &super::Process,
     tab: Option<&super::TabEntryRef>,
@@ -155,6 +154,11 @@ pub(super) struct Boundary {
 
 impl Boundary {
     pub(super) fn install(scope: Scope, plan: &mut NetPlan, main: bool) -> Result<Self, FetchError> {
+        #[cfg(test)]
+        if !scope.restrict {
+            // The unbound broker fixtures never have a site to check.
+            return Ok(Self { scope, navigation: false, main: false, moved: Arc::default() });
+        }
         clean_transport(plan)?;
         let req = &mut plan.request;
         let navigation = req.dest.is_navigation();
@@ -203,7 +207,6 @@ impl Boundary {
             .all(|url| embedding::clean_url(url) && self.scope.hosts(url))
     }
 
-    #[cfg(target_os = "android")]
     pub(super) fn approve_delivery(&self, url: &Url, headers: &[(String, String)], tab: Option<&super::TabEntryRef>) -> Result<(), FetchError> {
         if self.main {
             if let Some(child) = tab.and_then(|t| t.entry.embedded.as_ref()) {

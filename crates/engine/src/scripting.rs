@@ -173,9 +173,9 @@ struct AsyncScriptFetch {
     response: Receiver<Result<Response, FetchError>>,
 }
 
-/// Async scripts use one request per URL and run as each response arrives.
+/// Async scripts share a fetch per URL and fallback encoding.
 struct AsyncScriptLoads {
-    queued: VecDeque<(Url, Vec<ScriptSource>)>,
+    queued: VecDeque<(Url, Option<&'static str>, Vec<ScriptSource>)>,
     in_flight: Vec<AsyncScriptFetch>,
     ready: VecDeque<ScriptSource>,
     next_poll: f64,
@@ -195,12 +195,12 @@ impl AsyncScriptLoads {
                 loads.ready.push_back(script);
                 continue;
             };
-            let index = *indices.entry(url.clone()).or_insert_with(|| {
+            let index = *indices.entry((url.clone(), script.script_encoding)).or_insert_with(|| {
                 let i = loads.queued.len();
-                loads.queued.push_back((url.clone(), Vec::new()));
+                loads.queued.push_back((url.clone(), script.script_encoding, Vec::new()));
                 i
             });
-            loads.queued[index].1.push(script);
+            loads.queued[index].2.push(script);
         }
         loads.start_fetches(loader, initiator);
         loads
@@ -209,8 +209,8 @@ impl AsyncScriptLoads {
     fn start_fetches(&mut self, loader: &Loader, initiator: &Url) {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
-            let Some((url, scripts)) = self.queued.pop_front() else { break };
-            let response = loader.fetch_async_script(url, initiator);
+            let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
+            let response = loader.fetch_async_script(url, initiator, encoding);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
@@ -1172,8 +1172,8 @@ impl HostEnv for EngineEnv<'_> {
     fn now_ms(&self) -> f64 {
         self.engine.start.elapsed().as_secs_f64() * 1000.0
     }
-    fn random_bytes(&mut self, buf: &mut [u8]) {
-        fill_random(buf);
+    fn random_bytes(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        fill_random(buf)
     }
     fn open_window(&mut self, url: Url) {
         if !self.engine.has_remote_parent() { self.page.script.new_windows.push(url); }
@@ -1716,41 +1716,9 @@ impl EngineEnv<'_> {
     }
 }
 
-/// Fill with pseudo-random bytes (OS entropy when available, else a
-/// time-seeded xorshift).
-pub fn fill_random(buf: &mut [u8]) {
-    // `getrandom`/`getentropy`: no file access, so it works in a sandboxed renderer.
-    if rabbithole_sandbox::random_bytes(buf).is_ok() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(buf).is_ok() {
-                return;
-            }
-        }
-    }
-    rabbithole_tls::thread_local! {
-        static STATE: std::cell::Cell<u64> = std::cell::Cell::new({
-            use std::hash::{BuildHasher, Hasher};
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1));
-            h.finish() | 1
-        });
-    }
-    STATE.with(|s| {
-        let mut x = s.get();
-        for b in buf.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = (x >> 24) as u8;
-        }
-        s.set(x);
-    });
-}
+/// Use only the operating system source. A failed request must never
+/// return weaker bytes to Web Crypto or other consumers of random data.
+pub use rabbithole_sandbox::random_bytes as fill_random;
 
 /// Result of a script-driven interaction step.
 #[derive(Debug, Default)]
@@ -2382,7 +2350,8 @@ impl Engine {
 
     /// Queue `load` / `error` events for `<link>` elements whose resource
     /// finished (stylesheets: once fetched into the cache by the last
-    /// style flush; `modulepreload` / `preload` / `prefetch`: right away).
+    /// style flush; image preloads: separately by the image queue; other
+    /// `modulepreload` / `preload` / `prefetch`: right away).
     /// Loaders such as Vite's preload helper await a stylesheet link's
     /// `load` before importing the module that needs it.
     ///
@@ -2408,6 +2377,10 @@ impl Engine {
                 let sheet = rel.split_ascii_whitespace().any(|r| r == "stylesheet");
                 let preload = rel.split_ascii_whitespace().any(|r| matches!(r, "modulepreload" | "preload" | "prefetch"));
                 if !(sheet || preload) || el.attr("disabled").is_some() {
+                    continue;
+                }
+                if crate::images::is_image_preload(&page.doc, n) {
+                    page.image_state.preloads_dirty = true;
                     continue;
                 }
                 let Some(href) = el.attr("href").map(str::trim).filter(|h| !h.is_empty()) else { continue };
@@ -2759,6 +2732,12 @@ impl Engine {
             self.relayout_only(page);
             out.relayout = true;
         }
+        // A forced style/layout read may already have consumed the DOM
+        // changes. The normal restyle clears this flag when it syncs images.
+        if page.image_state.preloads_dirty && self.sync_images(page) {
+            self.relayout_only(page);
+            out.relayout = true;
+        }
         if !page.frames.children.is_empty() && self.sync_dirty_frames(page) {
             out.relayout = true;
         }
@@ -2802,6 +2781,10 @@ impl Page {
     pub fn take_session_changes(&mut self) -> Vec<rabbithole_script::SessionChange> {
         self.script.host.as_mut().map(|h| h.take_session_changes()).unwrap_or_default()
     }
+
+    /// Whether this document has reached window load, including the wait
+    /// for eager frames and other load-delaying resources.
+    pub fn document_load_complete(&self) -> bool { self.script.load_complete }
 
     fn autofocus_due(&self) -> bool {
         self.frame_depth == 0 && (self.script.load_complete || self.script.waiting_for_load)

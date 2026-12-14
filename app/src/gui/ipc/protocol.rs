@@ -62,9 +62,9 @@ pub enum ToRenderer {
         console_to_stderr: bool,
         /// (browsing context id, initial blank popup) when the tab has a window context.
         window: Option<(u64, bool)>,
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         site: Option<String>,
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         embedding: Option<super::embedding::Embedding>,
     },
     ToTab { tab: u64, epoch: u64, msg: ToContent },
@@ -394,8 +394,8 @@ impl Encode for ToRenderer {
                 avc.encode(w);
             }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
-                #[cfg(target_os = "android")] site,
-                #[cfg(target_os = "android")] embedding,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] site,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] embedding,
             } => {
                 w.tag(1);
                 tab.encode(w);
@@ -405,7 +405,7 @@ impl Encode for ToRenderer {
                 system_fonts.encode(w);
                 console_to_stderr.encode(w);
                 window.encode(w);
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 {
                     site.encode(w);
                     embedding.encode(w);
@@ -447,9 +447,9 @@ impl Decode for ToRenderer {
                 system_fonts: bool::decode(r)?,
                 console_to_stderr: bool::decode(r)?,
                 window: Option::<(u64, bool)>::decode(r)?,
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 site: Option::<String>::decode(r)?,
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 embedding: Option::<super::embedding::Embedding>::decode(r)?,
             },
             2 => ToRenderer::ToTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: ToContent::decode(r)? },
@@ -973,6 +973,28 @@ mod tests {
     fn url(s: &str) -> Url { Url::parse(s).unwrap() }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn embedded_start_carries_the_site_and_sandbox_but_keeps_parent_policy_local() {
+        use super::super::embedding::Embedding;
+        let payload = ToRenderer::StartTab {
+            tab: 4, epoch: 9, settings: ContentSettings::new(true, true, false),
+            view: ViewSize::new(200, 150, 1.0), system_fonts: false, console_to_stderr: false,
+            window: None, site: Some("https://child.test".into()),
+            embedding: Some(Embedding {
+                partition: 3, ancestors: vec!["https://parent.test".into()],
+                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
+            }),
+        };
+        let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
+            complete_message(&payload, from_bytes) else { panic!("embedded StartTab") };
+        assert_eq!(site.as_deref(), Some("https://child.test"));
+        assert_eq!(embedding.partition, 3);
+        assert_eq!(embedding.ancestors, ["https://parent.test"]);
+        assert!(embedding.scripts_disabled && !embedding.forms_disabled);
+        assert!(embedding.frame_policy.is_empty());
+    }
+
+    #[test]
     fn calls_and_replies_round_trip() {
         let calls = vec![
             RpcCall::WindowOpen(WindowOpenRequest {
@@ -1108,10 +1130,132 @@ mod tests {
     }
 
     fn same<T: Encode + Decode + std::fmt::Debug>(v: &T) {
-        let bytes = to_bytes(v);
-        assert_eq!(format!("{:?}", from_bytes::<T>(&bytes).unwrap()), format!("{v:?}"));
+        assert_eq!(format!("{:?}", complete_message(v, from_bytes)), format!("{v:?}"));
+    }
+
+    fn complete_message<T: Encode + std::fmt::Debug>(
+        message: &T,
+        decode: impl Fn(&[u8]) -> Result<T, WireError>,
+    ) -> T {
+        let mut bytes = to_bytes(message);
+        let decoded = decode(&bytes).unwrap();
+        assert_eq!(to_bytes(&decoded), bytes);
         for n in 0..bytes.len() {
-            assert!(from_bytes::<T>(&bytes[..n]).is_err(), "truncated at {n}");
+            assert!(decode(&bytes[..n]).is_err(), "{message:?} accepted a prefix of {n} bytes");
+        }
+        bytes.push(0);
+        assert_eq!(decode(&bytes).unwrap_err(), WireError::Invalid("trailing bytes"));
+        decoded
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn decode_renderer_envelope(bytes: &[u8]) -> Result<ToBrowser, WireError> {
+        #[cfg(target_os = "macos")]
+        return ToBrowser::from_renderer_payload(bytes);
+        #[cfg(any(target_os = "linux", windows))]
+        from_bytes(bytes)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn remote_frame_snapshot_envelope_round_trips() {
+        use super::super::embedding::Snapshot;
+        use rabbithole_engine::gfx::Rect;
+        use rabbithole_engine::net::{Body, Destination};
+        use rabbithole_engine::{RemoteAnchor, RemoteFrame};
+        use std::sync::Arc;
+
+        let frame_url = url("https://child.test/form");
+        let body = Body {
+            content_type: "application/x-www-form-urlencoded".into(),
+            data: b"item=1".to_vec(),
+        };
+        let navigation = RemoteFrame {
+            id: 11,
+            navigation: 17,
+            request: Arc::new(Request::post(frame_url.clone(), body).with_dest(Destination::IFrame)),
+            placement_only: false,
+            anchor: RemoteAnchor::Document,
+            rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
+            clip: Rect::new(0.0, 20.0, 152.0, 100.0),
+            interactive: true,
+            ancestors: vec!["https://parent.test:8443".into()],
+            scripts_disabled: false,
+            forms_disabled: false,
+            origin_sandboxed: false,
+            frame_policy: Vec::new(),
+        };
+        let placement = RemoteFrame {
+            id: 12,
+            request: Arc::new(Request::new("POST", frame_url).with_dest(Destination::IFrame)),
+            placement_only: true,
+            anchor: RemoteAnchor::Viewport,
+            ..navigation.clone()
+        };
+        let envelope = ToBrowser::FromTab {
+            tab: 4, epoch: 9,
+            msg: FromContent::RemoteFrames(Snapshot { revision: 23, frames: vec![navigation, placement] }),
+        };
+        let ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteFrames(snapshot) } =
+            complete_message(&envelope, decode_renderer_envelope)
+        else { panic!("expected a snapshot for tab 4, epoch 9") };
+        assert_eq!(snapshot.revision, 23);
+        let [navigation, placement] = snapshot.frames.as_slice() else { panic!("expected two frames") };
+        assert_eq!((navigation.id, navigation.navigation), (11, 17));
+        assert_eq!((placement.id, placement.navigation), (12, 17));
+        assert!(!navigation.placement_only && placement.placement_only);
+        assert_eq!(navigation.anchor, RemoteAnchor::Document);
+        assert_eq!(placement.anchor, RemoteAnchor::Viewport);
+        assert_eq!(navigation.request.dest, Destination::IFrame);
+        assert_eq!(navigation.request.body.as_ref().unwrap().data.as_slice(), b"item=1");
+        assert_eq!(placement.request.method, "POST");
+        assert!(placement.request.body.is_none());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn remote_frame_message_envelopes_round_trip() {
+        use rabbithole_engine::RemoteMessage;
+
+        let loaded = ToContent::RemoteLoaded { id: 11, navigation: 17, document: 23 };
+        same(&ToRenderer::ToTab { tab: 4, epoch: 9, msg: loaded });
+        for (id, navigation, target) in [(0, 0, "*"), (11, 17, "https://child.test")] {
+            let message = RemoteMessage { id, navigation, data: "frame 🐈".into(), target_origin: target.into() };
+            let outgoing = ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteMessage(message.clone()) };
+            let decoded = complete_message(&outgoing, decode_renderer_envelope);
+            assert_eq!(format!("{decoded:?}"), format!("{outgoing:?}"));
+
+            let msg = ToContent::RemoteMessage { message, origin: "https://parent.test:8443".into() };
+            same(&ToRenderer::ToTab { tab: 4, epoch: 9, msg });
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn remote_frame_message_envelope_rejects_inconsistent_metadata() {
+        use rabbithole_engine::RemoteMessage;
+
+        let envelope = |id, navigation| ToBrowser::FromTab {
+            tab: 4, epoch: 9,
+            msg: FromContent::RemoteMessage(RemoteMessage {
+                id, navigation, data: "frame".into(), target_origin: "*".into(),
+            }),
+        };
+        assert_eq!(
+            decode_renderer_envelope(&to_bytes(&envelope(0, 17))).unwrap_err(),
+            WireError::Invalid("remote message route"),
+        );
+
+        let mut bytes = to_bytes(&envelope(11, 17));
+        // The last field is targetOrigin, encoded as an eight-byte length and one byte for '*'.
+        let end = bytes.len() - 1;
+        for (claimed, error) in [
+            (0u64, WireError::Invalid("trailing bytes")),
+            (2, WireError::Length(2)),
+            (u64::MAX, WireError::Length(u64::MAX)),
+        ] {
+            bytes[end - 8..end].copy_from_slice(&claimed.to_le_bytes());
+            assert_eq!(decode_renderer_envelope(&bytes).unwrap_err(), error);
         }
     }
 

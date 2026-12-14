@@ -232,12 +232,12 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "remote.rs"]
 mod remote;
 
 struct Worker {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     remote: remote::State,
     tab_id: u64,
     epoch: u64,
@@ -350,7 +350,7 @@ impl Worker {
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
         let mut w = Worker {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
             tab_id,
             epoch,
@@ -487,6 +487,7 @@ impl Worker {
                         }
                         self.handle(msg)
                     }
+                    Inbox::ContextHandoff(_) => unreachable!("handoffs use the browser forwarder"),
                     Inbox::Load { generation, result } => self.on_load(generation, result),
                 }
                 if self.quit {
@@ -703,7 +704,7 @@ impl Worker {
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
         }
         if self.load_phase.is_some() && !self.awaiting_scripts {
-            // Watch for the end of image loading.
+            // Watch for the end of image or embedded document loading.
             wait = Some(wait.map(|w| w.min(200.0)).unwrap_or(200.0));
         }
         if let Some(next) = self.consent.as_ref().and_then(|d| d.next).filter(|_| !self.awaiting_scripts && self.running_scripts.is_none()) {
@@ -772,6 +773,18 @@ impl Worker {
         }
     }
 
+    fn remaining_load_phase(&self) -> Option<&'static str> {
+        let page = self.page.as_ref()?;
+        // For an embedded document, ending progress also dispatches load
+        // on its owner's iframe. The parser can finish before eager
+        // descendants, asynchronous scripts and other blocking resources.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.config.embedding.is_some() {
+            return (!page.document_load_complete()).then_some("Loading");
+        }
+        (page.images_in_flight() > 0).then_some("Loading images")
+    }
+
     /// Send what changed: console lines, state, title, favicon, progress
     /// and a new frame.
     fn flush(&mut self) {
@@ -779,7 +792,6 @@ impl Worker {
         let (scroll_lock_x, scroll_lock_y) = self.engine.viewport_scroll_lock(page);
         let lines = page.take_console();
         let favicon = page.favicon();
-        let images_loading = page.images_in_flight() > 0;
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
         // Focus inside a frame: keys belong to the page, not to UI scrolling.
@@ -797,7 +809,13 @@ impl Worker {
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
-        let state = PageState { editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus, has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y, inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation };
+        let state = PageState {
+            editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            focus_control: self.embedded_control(),
+            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
+            inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation,
+        };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
         }
@@ -810,7 +828,7 @@ impl Worker {
             self.sent_favicon = fav;
             self.send(FromContent::Favicon(favicon));
         }
-        if self.load_phase == Some("Loading images") && !images_loading {
+        if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
             self.send(FromContent::Loading(None));
         }
@@ -824,10 +842,12 @@ impl Worker {
                 scrollstats::end(Stat::RenderUs, st);
             }
         }
-        // Update owners after layout, including hidden contexts and inactive
-        // tabs. Every raster is stamped with that exact placement revision.
-        #[cfg(target_os = "android")]
-        self.sync_remote_frames();
+        // A hidden owner still has live child contexts. Active paints
+        // sample after preparing the display list for that raster.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if !self.active || !self.dirty {
+            self.sync_remote_frames();
+        }
         if self.dirty && self.active && self.page.is_some() {
             self.paint();
         }
@@ -838,13 +858,13 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
-            #[cfg(target_os = "android")]
-            ToContent::RemoteLoaded { id, navigation } => {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteLoaded { id, navigation, document } => {
                 let Some(page) = self.page.as_mut() else { return };
-                let out = self.engine.remote_frame_loaded(page, id, navigation);
+                let out = self.engine.remote_document_loaded(page, id, navigation, document);
                 self.apply_outcome(out);
             }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => {
                 let Some(page) = self.page.as_mut() else { return };
                 let out = self.engine.deliver_remote_message(page, message, origin);
@@ -960,6 +980,15 @@ impl Worker {
                 self.dirty = true;
             }
             ToContent::SelectOption { node, index } => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                if self.config.embedding.is_some() {
+                    let Some((focused, _)) = self.embedded_control() else { return };
+                    let Some(page) = &self.page else { return };
+                    if node != focused || !page.doc.is_element(node, "select")
+                        || !page.doc.select_options(node).get(index).is_some_and(|&n| !page.doc.option_disabled(n)) {
+                        return;
+                    }
+                }
                 self.mutate_page(|p| p.select_option(node, index));
                 self.dispatch_to(node, "input", input_init(None));
                 self.dispatch_to(node, "change", plain_init(false));
@@ -1058,7 +1087,7 @@ impl Worker {
     }
 
     fn apply_settings(&mut self, s: ContentSettings) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
@@ -1216,12 +1245,11 @@ impl Worker {
         self.awaiting_scripts = false;
         self.running_scripts = None;
         self.load_phase = None;
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
-            // The browser checks bounds, ancestry and response headers before
-            // any network bytes are released. No local worker interception.
-            if request.dest != rabbithole_engine::net::Destination::IFrame
-                || self.config.site.as_deref() != Some(&crate::gui::ipc::sites::key_for_url(&request.url)) {
+            // The browser validates the grant and response before releasing
+            // bytes. A local service worker cannot intercept this navigation.
+            if !self.allows_embedded_navigation(&request) {
                 self.reject_embedding();
                 return;
             }
@@ -1279,7 +1307,7 @@ impl Worker {
         }
         match result {
             LoadResult::Loaded(Ok(LoadOutcome::Page(loaded))) => {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if !self.engine.allows_remote_response(&loaded) {
                     self.reject_embedding();
                     return;
@@ -1297,6 +1325,11 @@ impl Worker {
                 self.flush();
             }
             LoadResult::Loaded(Ok(LoadOutcome::Download)) => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                if self.config.embedding.is_some() {
+                    self.reject_embedding();
+                    return;
+                }
                 self.navigation_client = None;
                 let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
                 self.send(FromContent::Loading(None));
@@ -1310,7 +1343,7 @@ impl Worker {
                 self.pending = None;
             }
             LoadResult::Loaded(Err(e)) => {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     self.reject_embedding();
                     return;
@@ -1357,8 +1390,7 @@ impl Worker {
         let out = self.take_load_outcome();
         self.dirty = true;
         self.update_title();
-        let images = self.page.as_ref().map(|p| p.images_in_flight() > 0).unwrap_or(false);
-        self.load_phase = if images { Some("Loading images") } else { None };
+        self.load_phase = self.remaining_load_phase();
         self.send(FromContent::Loading(self.load_phase));
         if self.scroll == (0.0, 0.0) {
             if let Some(f) = self.page.as_ref().and_then(|p| p.url.fragment.clone()) {
@@ -1482,6 +1514,8 @@ impl Worker {
             self.commit_at = Some(Instant::now());
             self.remote.reset();
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.remote.reset();
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
@@ -1828,7 +1862,6 @@ impl Worker {
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
             rabbithole_engine::script::perf::timer(rabbithole_engine::script::perf::Counter::PaintNs)
         });
-        self.dirty = false;
         // Child frames are rasterized now, when a frame is shown.
         // Frames and SVGs beyond the painted canvas (plus a viewport of slack
         // on each side) keep their last raster until they come near.
@@ -1838,6 +1871,10 @@ impl Worker {
         let present_t = scrollstats::start();
         self.engine.present(page);
         scrollstats::end(Stat::PresentUs, present_t);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.sync_remote_frames();
+        self.dirty = false;
+        let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
         let vp = self.view.viewport;
@@ -1894,6 +1931,15 @@ impl Worker {
             }
             Ok(plan)
         });
+        let independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
+        // A marker baked into a moving clip cannot move independently of
+        // that clip. Use one raster in that case, so the browser can apply
+        // the painted scroll offset to all its children's anchors.
+        // Android uses the finer fixed and sticky checks above.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let plan = if plan.is_ok() && !independent && self.remote.has_anchored_child() {
+            Err("nested-frame")
+        } else { plan };
         scrollstats::end(Stat::PlanUs, plan_t);
         if layered {
             let reason = plan.as_ref().err().copied().unwrap_or("promoted");
@@ -1920,7 +1966,7 @@ impl Worker {
         let nested_sticky = has_nested_sticky(&page.display_list);
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
-            Some(plan) => layers_are_scroll_free(&page.display_list, plan),
+            Some(_) => independent,
             None => !has_page_fixed,
         };
         // A layer that reads the pixels below it is a snapshot of one scroll
@@ -2277,7 +2323,7 @@ impl Worker {
         let frame = Frame {
             #[cfg(target_os = "android")]
             hold_scroll,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: self.remote.revision,
             layers,
             raster_timing: page.raster_video_timing(viewport),
@@ -2704,6 +2750,8 @@ impl Worker {
 
     fn follow_link(&mut self, link: Url, new_tab: bool) {
         if new_tab {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            if self.config.embedding.is_some() { return; }
             self.send(FromContent::OpenTab(link));
             return;
         }
@@ -2777,6 +2825,22 @@ impl Worker {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn embedded_control(&self) -> Option<(NodeId, Rect)> {
+        self.config.embedding.as_ref()?;
+        let page = self.page.as_ref()?;
+        let node = self.edit.as_ref().map(|edit| edit.node).or(self.focus)?;
+        let rect = page.layout_rect_of(node)?;
+        if page.doc.form_control_disabled(node) || page.doc.is_inert(node) { return None; }
+        let view = self.view.viewport;
+        let visible = rect.intersect(&Rect::new(self.scroll.0, self.scroll.1, view.width, view.height));
+        if visible.is_empty() { return None; }
+        let x = visible.x + visible.w * 0.5 - self.scroll.0;
+        let y = visible.y + visible.h * 0.5 - self.scroll.1;
+        let hit = page.node_at_viewport(x, y)?;
+        (page.control_of(hit) == Some(node)).then_some((node, rect))
+    }
+
     fn open_select_dropdown(&mut self, select: NodeId) {
         let Some(page) = self.page.as_ref() else { return };
         let options: Vec<(String, bool, bool)> = page.select_options(select).into_iter().map(|(label, _, selected, disabled)| (label, selected, disabled)).collect();
@@ -2786,6 +2850,16 @@ impl Worker {
         let rect = page.rect_of(select).unwrap_or_default();
         self.focus = Some(select);
         self.dirty = true;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.config.embedding.is_some() {
+            // Publish the focused control before the popup request. Painting
+            // and selection both verify it against the browser composition.
+            let Some(control) = self.embedded_control().filter(|c| *c == (select, rect)) else { return };
+            self.sent_state.focus_control = Some(control);
+            self.sent_state.focused = true;
+            self.sent_state.editing = false;
+            self.send(FromContent::State(self.sent_state));
+        }
         self.send(FromContent::SelectDropdown { node: select, options, rect });
     }
 

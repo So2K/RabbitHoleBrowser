@@ -1,6 +1,6 @@
 # Media codec support
 
-RabbitHole 0.2.68 uses software decoders for VP9 and AV1. Standard builds
+RabbitHole uses software decoders for VP9 and AV1. Standard builds
 use the operating system for H.264 and ship without an H.264 decoder.
 
 ## Video
@@ -71,9 +71,19 @@ tests set the switch only for the test processes that need it.
 ```sh
 cargo test --locked --profile ci -p rabbithole-media --features lab-h264 --lib
 cargo test --locked --profile ci -p rabbithole --features lab-h264 --test windows_renderer -- --test-threads=1
+cargo test --locked --profile ci -p rabbithole --features lab-h264 --test isolated_frames -- desktop_protected_renderer_ --test-threads=1
+cargo test --locked --profile ci -p rabbithole --features lab-h264 --bin rabbithole -- renderer_denied_profile_file_network_and_child_process --test-threads=1
 ```
 
 The tests exercise the clips in `crates/media/tests/fixtures` on loopback.
+The embedded playback checks compare renderer process IDs and sandbox
+reports, check cookies and storage, sample pixels from the browser's
+composited output and verify removal of the video surface. Standard builds
+exercise VP9 and AV1. The Windows experiment adds AVC file playback and a
+Media Source Extensions stream with B-frames. A separate test checks that
+the child cannot read a private file, open a direct connection or start a
+second process. These tests do not measure performance or sound quality.
+
 Review decoder safety, distribution conditions and broader stream support
 before considering general use. Keep the production sandbox intact.
 

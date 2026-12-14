@@ -7,9 +7,10 @@ use rabbithole_engine::{RemoteAnchor, gfx::{Canvas, Rect}};
 /// Locate the subframe and its clip on the same pixel grid as the
 /// owner's raster. A fixed subframe is still confined to the owner.
 pub(super) fn placement(rect: Rect, clip: Rect, anchor: RemoteAnchor, parent: (f32, f32), scroll: (f32, f32),
-    parent_clip: Rect, scale: f32) -> ((f32, f32), Rect)
+    parent_clip: Rect, scale: f32, baked_at: Option<(f32, f32)>) -> ((f32, f32), Rect)
 {
-    let delta = anchor.offset(scroll);
+    // A flattened marker keeps its painted offset until the next raster.
+    let delta = anchor.offset(baked_at.unwrap_or(scroll));
     let offset = (scroll.0 - delta.0, scroll.1 - delta.1);
     let x = parent.0 + ((rect.x - offset.0) * scale).round();
     let y = parent.1 + ((rect.y - offset.1) * scale).round();
@@ -49,6 +50,22 @@ impl Surface {
             return None;
         }
         self.ownership.get(y as usize * self.width + x as usize).copied()
+    }
+
+    /// Every pixel touched by an overlay must belong to the same layer,
+    /// including pixels under the text and the edges of the rectangle.
+    pub(super) fn owns(&self, token: u8, rect: Rect) -> bool {
+        if token == 0 || ![rect.x, rect.y, rect.w, rect.h].iter().all(|v| v.is_finite())
+            || rect.is_empty() || rect.x < 0.0 || rect.y < 0.0
+            || rect.right() > self.width as f32 || rect.bottom() > self.height as f32 {
+            return false;
+        }
+        let (x, y) = (rect.x.floor() as usize, rect.y.floor() as usize);
+        let (right, bottom) = (rect.right().ceil() as usize, rect.bottom().ceil() as usize);
+        x < right && y < bottom && (y..bottom).all(|row| {
+            let at = row * self.width;
+            self.ownership[at + x..at + right].iter().all(|&owner| owner == token)
+        })
     }
 
     pub(super) fn bytes(&self) -> usize { self.ownership.capacity() }
@@ -109,6 +126,20 @@ mod tests {
     }
 
     #[test]
+    fn popup_needs_every_pixel_including_fractional_edges() {
+        let mut map = Surface::default();
+        assert!(map.reset(&fill(8, 8, 0)));
+        map.ownership.fill(1);
+        map.ownership[3 * 8 + 4] = 2;
+        assert!(map.owns(1, Rect::new(0.0, 0.0, 4.0, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, 4.1, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, 8.0, 8.0)));
+        assert!(!map.owns(1, Rect::new(0.0, 0.0, f32::NAN, 1.0)));
+        assert!(!map.owns(1, Rect::new(-1.0, 0.0, 3.0, 3.0)));
+        assert!(!map.owns(0, Rect::new(1.0, 1.0, 3.0, 3.0)));
+    }
+
+    #[test]
     fn sticky_placement_moves_its_clip_inside_the_parent_and_releases_at_the_edge() {
         use rabbithole_engine::layout::display_list::StickyAnchor;
         let parent = (10., 14.);
@@ -120,11 +151,11 @@ mod tests {
             viewport: (320., 400.), inset: [Some(8.), None, None, Some(4.)],
         });
         for (scroll, point) in [((0., 0.), (42., 94.)), ((20., 45.), (18., 30.)), ((85., 616.), (18., 22.))] {
-            let (origin, visible) = placement(rect, clip, anchor, parent, scroll, bounds, 2.);
+            let (origin, visible) = placement(rect, clip, anchor, parent, scroll, bounds, 2., None);
             assert_eq!(origin, point);
             assert_eq!(visible, Rect::new(point.0 + 6., point.1 + 2., 120., 110.));
         }
-        assert!(placement(rect, clip, anchor, parent, (0., 710.), bounds, 2.).1.is_empty());
+        assert!(placement(rect, clip, anchor, parent, (0., 710.), bounds, 2., None).1.is_empty());
     }
 
     #[test]
@@ -139,7 +170,7 @@ mod tests {
         let mut surface = Surface::default();
         use RemoteAnchor::{Document, Viewport};
         for (anchor, scroll, expected) in [(Viewport, 0.0, 6), (Viewport, 2.0, 6), (Document, 2.0, 3)] {
-            let (origin, visible) = placement(rect, clip, anchor, parent, (0.0, scroll), bounds, 1.5);
+            let (origin, visible) = placement(rect, clip, anchor, parent, (0.0, scroll), bounds, 1.5, None);
             assert_eq!(origin, (2.0, expected as f32));
             let mut dst = fill(14, 11, 0);
             dst.data.copy_from_slice(&raster.data);
@@ -154,6 +185,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn flattened_anchor_follows_the_shifted_raster_until_repainted() {
+        let rect = Rect::new(12.0, 20.0, 80.0, 30.0);
+        let bounds = Rect::new(2.0, 5.0, 150.0, 90.0);
+        let locate = |at| placement(rect, rect, RemoteAnchor::Viewport, (2., 5.), (9., 64.), bounds, 1., at);
+        assert_eq!(locate(Some((4., 40.))), ((9., 1.), Rect::new(9., 5., 80., 26.)));
+        assert_eq!(locate(Some((9., 64.))), locate(None));
+        assert_eq!(locate(None), ((14., 25.), Rect::new(14., 25., 80., 30.)));
     }
 
     #[test]

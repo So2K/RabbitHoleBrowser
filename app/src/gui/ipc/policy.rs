@@ -4,8 +4,7 @@
 //! a compromised renderer controls every field it sends. See
 //! docs/multiprocess.md ("Strict site policy").
 //!
-//! A renderer process hosts a set of site keys (its own, plus the ones that
-//! joined it because of the process limit). The rules:
+//! A production renderer is permanently bound to at most one site.
 //!
 //! - network: only `http:`/`https:` requests of bounded size. A request whose
 //!   initiator is a site of the process runs as requested; a foreign initiator
@@ -17,7 +16,7 @@
 //! - `file:` reads: only in a `file://` process;
 //! - `document_changed`: the origin must be opaque or of the process's sites.
 //!
-//! `restrict == false` (the `per-tab` process model, a debugging mode) applies
+//! Only unbound unit test fixtures use `restrict == false`, which applies
 //! the size bounds and the scheme checks but no site checks.
 
 use rabbithole_engine::net::{site_key, CacheMode, CredentialsMode, Request, Url};
@@ -57,7 +56,7 @@ pub const MAX_WS_MESSAGE: usize = 1024 * 1024;
 pub struct Scope {
     /// Site keys hosted by the process (never opaque ones).
     pub keys: Vec<String>,
-    /// False: no site checks (the `per-tab` model).
+    /// False only for a test fixture with no site policy.
     pub restrict: bool,
 }
 
@@ -221,10 +220,10 @@ pub fn plan_websocket(url: &Url, protocols: &[String], initiator: Option<&Url>, 
     }
     Ok(match classify(initiator, scope) {
         Initiator::Own => (initiator.cloned(), true),
-        Initiator::Foreign => (initiator.cloned(), false),
+        Initiator::Foreign => return Err(Refusal("foreign WebSocket initiator")),
         Initiator::Unknown => match scope.primary_url() {
             Some(primary) => (Some(primary), true),
-            None => (initiator.cloned(), false),
+            None => return Err(Refusal("no WebSocket site")),
         },
     })
 }
@@ -431,11 +430,10 @@ mod tests {
         let ws = u("wss://a.test/socket");
         let (init, cookies) = plan_websocket(&ws, &[], Some(&u("https://a.test/")), &s).unwrap();
         assert!(cookies && init.unwrap().host == "a.test");
-        let (init, cookies) = plan_websocket(&ws, &[], Some(&u("https://b.test/")), &s).unwrap();
-        assert!(!cookies && init.unwrap().host == "b.test", "a foreign initiator keeps its Origin but sends no cookies");
+        assert!(plan_websocket(&ws, &[], Some(&u("https://b.test/")), &s).is_err());
         let (init, cookies) = plan_websocket(&ws, &[], None, &s).unwrap();
         assert!(cookies && init.unwrap().to_string() == "https://a.test/");
-        assert!(!plan_websocket(&ws, &[], None, &scope(&["file://"])).unwrap().1);
+        assert!(plan_websocket(&ws, &[], None, &scope(&["file://"])).is_err());
         // Schemes and sizes.
         assert!(plan_websocket(&u("https://a.test/"), &[], None, &s).is_err());
         assert!(plan_websocket(&u("file:///x"), &[], None, &s).is_err());

@@ -168,20 +168,24 @@ pub(crate) fn navigation(source: &Request, initiator: &str) -> Option<Request> {
     Some(request)
 }
 
+fn coordinate_ok(value: f32) -> bool {
+    value.is_finite() && value.abs() <= 16_777_216.0
+}
+
 fn rect_ok(rect: Rect) -> bool {
-    [rect.x, rect.y, rect.w, rect.h].iter().all(|n| n.is_finite() && n.abs() <= 16_777_216.0)
+    [rect.x, rect.y, rect.w, rect.h].into_iter().all(coordinate_ok)
         && rect.w >= 0.0 && rect.h >= 0.0
 }
 
-// Three rectangles, two viewport dimensions and four optional lengths.
-// No layer number or owner-supplied pointer is used by the browser.
-const STICKY_BYTES: usize = 3 * 16 + 8 + 4 * 5;
+// The mode shares the existing interactivity byte. Reserve the maximum
+// sticky payload even when some of the four insets are automatic.
+const STICKY_BYTES: usize = 3 * 16 + 2 * 4 + 4 * (1 + 4);
 
 fn anchor_bytes(anchor: RemoteAnchor) -> Option<usize> {
     let RemoteAnchor::Sticky(a) = anchor else { return Some(0) };
     let valid = [a.border, a.margin, a.container].into_iter().all(rect_ok)
-        && [a.viewport.0, a.viewport.1].into_iter().all(|n| n > 0. && n <= 16_777_216.)
-        && a.inset.into_iter().flatten().all(|n| n.abs() <= 16_777_216.);
+        && [a.viewport.0, a.viewport.1].into_iter().all(|n| coordinate_ok(n) && n > 0.0)
+        && a.inset.into_iter().flatten().all(coordinate_ok);
     valid.then_some(STICKY_BYTES)
 }
 
@@ -311,10 +315,13 @@ impl Decode for Snapshot {
                 1 => RemoteAnchor::Viewport,
                 2 => {
                     let mut a = StickyAnchor {
-                        border: Rect::decode(r)?, margin: Rect::decode(r)?, container: Rect::decode(r)?,
-                        viewport: <(f32, f32)>::decode(r)?, inset: [None; 4],
+                        border: Rect::decode(r)?,
+                        margin: Rect::decode(r)?,
+                        container: Rect::decode(r)?,
+                        viewport: <(f32, f32)>::decode(r)?,
+                        inset: [None; 4],
                     };
-                    for v in &mut a.inset { *v = Option::<f32>::decode(r)?; }
+                    for inset in &mut a.inset { *inset = Option::<f32>::decode(r)?; }
                     RemoteAnchor::Sticky(a)
                 }
                 _ => return Err(WireError::Invalid("remote frame placement")),

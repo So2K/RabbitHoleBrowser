@@ -1,25 +1,30 @@
-//! Cross-site subframes on Android. A tab owns a bounded tree of content
-//! handles. All routing keys, service selection, storage, composition and
+//! Cross-site subframes (desktop and Android). A tab owns a bounded tree of content
+//! handles. All routing keys, process selection, storage, composition and
 //! user input remain in the browser. The parent renderer gets a WindowProxy,
 //! a load notification and checked messages, never the child's raster or DOM.
 
+mod controls;
 mod input;
 mod view;
 
+pub(super) use controls::Select;
+
 use super::App;
 use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
-use super::ipc::{embedding::{self, Embedding, Snapshot}, host, sites};
+use super::ipc::{embedding::{self, Embedding, Snapshot}, sites};
 use rabbithole_engine::{LocalStorage, RemoteFrame, RemoteMessage};
 use rabbithole_engine::net::{CookieJar, NetContext, Request, Url};
 use rabbithole_engine::script::{CacheStorage, IndexedDbRegistry};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const CHILD: u64 = 1 << 63;
 const MAX_DOCUMENTS: usize = 10;
 const MAX_PARTITIONS: usize = 8;
 const MAX_VIEW_PIXELS: u64 = 3 * 1024 * 1024;
 const MAX_TREE_PIXELS: u64 = 6 * 1024 * 1024;
+const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unlike renderer-local frame ids, these pairs are never recycled.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,13 +101,41 @@ struct Document {
     handoffs: u8,
 }
 
+/// The owner's navigation identifies its src or form submission. An
+/// embedded document may subsequently navigate itself without changing
+/// that identity. Redirects belong to the same load, including its budget.
+struct FrameLoad {
+    document: u64,
+    deadline: Option<Instant>,
+}
+
+impl FrameLoad {
+    fn new(now: Instant) -> Self {
+        Self { document: 0, deadline: Some(now + FRAME_LOAD_TIMEOUT) }
+    }
+
+    fn navigate(&mut self, redirected: bool, now: Instant) -> bool {
+        if self.deadline.is_some_and(|end| end <= now) { return false; }
+        if redirected { return self.deadline.is_some(); }
+        self.document += 1;
+        // A new document that replaces a pending one cannot indefinitely
+        // extend the owner's initial load delay.
+        self.deadline.get_or_insert(now + FRAME_LOAD_TIMEOUT);
+        true
+    }
+
+    fn finish(&mut self) -> Option<u64> {
+        self.deadline.take().map(|_| self.document)
+    }
+}
+
 struct Node {
     owner: Route,
     spec: RemoteFrame,
     /// Keep a tombstone after a denial, crash or failed bind. A repaint may
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
-    completed: bool,
+    load: FrameLoad,
 }
 
 impl Node {
@@ -114,12 +147,46 @@ impl Node {
     }
 }
 
+/// A src change can produce an empty snapshot while the engine advances
+/// the navigation. Keep only the browser's tab number for admission while
+/// the old forwarder drains. No handle, request or permission survives.
+struct Departure {
+    owner: Route,
+    id: u64,
+    navigation: u64,
+    tab: u64,
+}
+
+#[derive(Default)]
+struct Departures(VecDeque<Departure>);
+
+impl Departures {
+    fn record(&mut self, departure: Departure) {
+        if self.0.len() == embedding::MAX_FRAMES { self.0.pop_front(); }
+        self.0.push_back(departure);
+    }
+
+    fn forget_owner(&mut self, owner: Route) {
+        self.0.retain(|d| d.owner != owner);
+    }
+
+    fn tab_for(&mut self, owner: Route, id: u64, navigation: u64, epoch: u64) -> Option<u64> {
+        let Some(i) = self.0.iter().position(|d| d.owner == owner && d.id == id) else {
+            return Some(CHILD | epoch);
+        };
+        // The engine issues increasing navigation serials within an owner.
+        if navigation <= self.0[i].navigation { return None; }
+        self.0.remove(i).map(|d| d.tab)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Tree {
     partition: u64,
     root_revision: u64,
     resources: HashMap<String, Resources>,
     nodes: Vec<Node>,
+    departures: Departures,
     input: input::Input,
     display: view::Display,
 }
@@ -145,6 +212,15 @@ fn frame_view(frame: &RemoteFrame, scale: f32) -> Option<ViewSize> {
 }
 
 impl Tree {
+    /// The session driver can verify process separation without exposing
+    /// any child DOM, storage, request URL or pixels to the parent document.
+    pub(super) fn live_frames(&self) -> impl Iterator<Item = (&ContentHandle, bool)> {
+        self.nodes.iter().filter_map(|n| {
+            let doc = n.document.as_ref()?;
+            Some((&doc.handle, doc.url.is_some() && doc.frame.is_some()))
+        })
+    }
+
     fn position(&self, route: Route) -> Option<usize> {
         self.nodes.iter().position(|node| node.route() == Some(route))
     }
@@ -159,10 +235,10 @@ impl Tree {
 
     fn complete(&mut self, app: &App, idx: usize, pos: usize) {
         let node = &mut self.nodes[pos];
-        if std::mem::replace(&mut node.completed, true) { return; }
+        let Some(document) = node.load.finish() else { return };
         let (owner, id, navigation) = (node.owner, node.spec.id, node.spec.navigation);
         if let Some(target) = self.handle(app, idx, owner) {
-            target.send(ToContent::RemoteLoaded { id, navigation });
+            target.send(ToContent::RemoteLoaded { id, navigation, document });
         }
     }
 
@@ -171,6 +247,7 @@ impl Tree {
         self.display.invalidate();
         let mut pending = vec![route];
         while let Some(owner) = pending.pop() {
+            self.departures.forget_owner(owner);
             self.nodes.retain(|node| {
                 if node.owner != owner { return true; }
                 if let Some(child) = node.route() {
@@ -219,7 +296,17 @@ impl Tree {
             return;
         }
         let epoch = next_epoch(app);
-        let tab = self.nodes[pos].route().map_or(CHILD | epoch, |old| old.tab);
+        // A child-initiated navigation already has a live route. For a
+        // parent-initiated change, recover the same frame's admission slot.
+        // Both paths start a new epoch with a fresh browser-issued grant.
+        let tab = if let Some(old) = self.nodes[pos].route() {
+            old.tab
+        } else if let Some(tab) = self.departures.tab_for(self.nodes[pos].owner, spec.id, spec.navigation, epoch) {
+            tab
+        } else {
+            self.stop(app, idx, pos);
+            return;
+        };
         let embedding = Embedding {
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
@@ -236,8 +323,12 @@ impl Tree {
             return;
         };
         let visible = idx == app.active && !app.in_background && !spec.clip.is_empty();
+        // The Android lab reads these lines. Desktop has no log backend here.
+        #[cfg(target_os = "android")]
         log::info!("isolation embedded start id={binding} tab={tab} epoch={epoch} owner={} depth={} visible={visible}",
             self.nodes[pos].owner.tab, spec.ancestors.len());
+        #[cfg(not(target_os = "android"))]
+        let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
             frame: None, revision: 0, handoffs,
@@ -308,7 +399,10 @@ impl Tree {
             if node.owner != owner || snapshot.frames.iter().any(|f| node.matches(owner, f.id, f.navigation)) {
                 return true;
             }
-            if let Some(route) = node.route() { removed.push(route); }
+            if let Some(route) = node.route() {
+                self.departures.record(Departure { owner, id: node.spec.id, navigation: node.spec.navigation, tab: route.tab });
+                removed.push(route);
+            }
             false
         });
         for route in removed { self.detach(route); }
@@ -344,7 +438,7 @@ impl Tree {
                 .and_then(|origin| embedding::navigation(&frame.request, origin));
             if self.nodes.len() >= embedding::MAX_FRAMES || request.is_none() {
                 if let Some(handle) = self.handle(app, idx, owner) {
-                    handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation });
+                    handle.send(ToContent::RemoteLoaded { id: frame.id, navigation: frame.navigation, document: 0 });
                 }
                 continue;
             }
@@ -352,7 +446,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, completed: false });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()) });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -390,7 +484,8 @@ impl Tree {
         let node = &self.nodes[pos];
         let Some(child) = &node.document else { return };
         let redirected = request.navigation_redirect.is_some();
-        let Some(handoffs) = host::handoffs(child.handoffs, redirected) else {
+        if redirected && child.url.is_some() { return; }
+        let Some(handoffs) = sites::handoffs(child.handoffs, redirected) else {
             self.stop(app, idx, pos);
             return;
         };
@@ -399,7 +494,14 @@ impl Tree {
             None if redirected => node.spec.ancestors[0].clone(),
             None => return,
         };
-        let Some(mut next) = embedding::navigation(&request, &initiator) else { return };
+        let Some(mut next) = embedding::navigation(&request, &initiator) else {
+            if redirected { self.stop(app, idx, pos); }
+            return;
+        };
+        if !self.nodes[pos].load.navigate(redirected, Instant::now()) {
+            self.stop(app, idx, pos);
+            return;
+        }
         if redirected {
             // Redirect metadata may only make this less privileged.
             next.navigation_redirect = Some(rabbithole_engine::net::NavigationRedirectContext::from_parts("cross-site", false));
@@ -424,27 +526,32 @@ impl Tree {
                 }
                 doc.url = Some(url);
                 doc.handoffs = 0;
+                #[cfg(target_os = "android")]
                 log::info!("isolation embedded committed tab={} epoch={}", sender.tab, sender.epoch);
             }
             FromContent::Loading(None) => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
                 } else {
+                    #[cfg(target_os = "android")]
                     log::info!("isolation embedded denied tab={} epoch={}", sender.tab, sender.epoch);
                     self.stop(app, idx, pos);
                 }
             }
             FromContent::Frame(frame) if doc.url.is_some() => {
-                let first = doc.frame.is_none();
-                doc.frame = Some(frame);
-                if first {
+                #[cfg(target_os = "android")]
+                if doc.frame.is_none() {
                     log::info!("isolation embedded frame tab={} epoch={}", sender.tab, sender.epoch);
                 }
+                doc.frame = Some(frame);
                 if active { app.request_redraw(); }
                 return;
             }
             FromContent::VideoReady => {}
             FromContent::State(state) => doc.state = state,
+            FromContent::SelectDropdown { node, options, rect } if active => {
+                self.open_select(app, sender, node, options, rect);
+            }
             FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                 if sites::same_document_url(doc.url.as_ref(), &url) { doc.url = Some(url); }
                 return;
@@ -453,6 +560,7 @@ impl Tree {
             FromContent::ScrollBy { dx, dy } if active => self.scroll_by(app, pos, dx, dy),
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
             FromContent::Crashed(_) => {
+                #[cfg(target_os = "android")]
                 log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);
                 self.stop(app, idx, pos);
             }
@@ -480,6 +588,7 @@ impl Tree {
         }
         self.display = view::Display::default();
         self.nodes.clear();
+        self.departures = Departures::default();
         self.resources.clear();
         self.partition = 0;
         // Keep the root revision. A late snapshot must not replay a POST.
@@ -493,6 +602,23 @@ impl Tree {
 }
 
 impl App {
+    /// Release a stalled child's load delay even if its process never
+    /// replies. Stopping an ancestor can remove several expired nodes.
+    pub(super) fn check_embedded_loads(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let expired = |n: &Node| n.load.deadline.is_some_and(|end| end <= now);
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].embeds.nodes.iter().any(expired) { continue; }
+            self.with_embeds(idx, |tree, app| {
+                while let Some(pos) = tree.nodes.iter().position(expired) {
+                    tree.stop(app, idx, pos);
+                }
+            });
+            if idx == self.active { self.request_redraw(); }
+        }
+        self.tabs.iter().flat_map(|tab| &tab.embeds.nodes).filter_map(|n| n.load.deadline).min()
+    }
+
     /// Take the tree out while handling the event so starting or closing
     /// workers cannot alias a borrow of the owning tab.
     pub(super) fn with_embeds(&mut self, idx: usize, f: impl FnOnce(&mut Tree, &mut App)) {
@@ -500,6 +626,15 @@ impl App {
         f(&mut tree, self);
         tree.update_focus(&mut self.tabs[idx].state);
         self.tabs[idx].embeds = tree;
+        if idx == self.active {
+            if let Some((dx, dy)) = self.tabs[idx].embeds.take_root_scroll() {
+                // During an Android drag or fling the rest of the gesture
+                // latches to the page, as for an inner scroll container.
+                #[cfg(target_os = "android")]
+                if self.chain_touch_scroll(dx, dy) { return; }
+                self.scroll_by(dx, dy);
+            }
+        }
     }
 
     pub(super) fn clear_embedded_storage(&mut self, host: Option<&str>) {
@@ -548,3 +683,47 @@ impl App {
 }
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_loads_complete_once_per_document_with_one_deadline_across_redirects() {
+        let start = Instant::now();
+        let mut load = FrameLoad::new(start);
+        assert_eq!(load.finish(), Some(0));
+        assert_eq!(load.finish(), None);
+        assert!(load.navigate(false, start));
+        assert!(load.navigate(true, start + Duration::from_secs(1)));
+        assert!(!load.navigate(true, start + FRAME_LOAD_TIMEOUT));
+        assert_eq!(load.finish(), Some(1));
+        assert_eq!(load.deadline, None);
+        assert_eq!(load.finish(), None);
+    }
+
+    #[test]
+    fn only_a_new_navigation_of_the_same_frame_can_reclaim_a_departing_tab() {
+        let owner = Route { tab: 1, epoch: 2 };
+        let mut slots = Departures::default();
+        slots.record(Departure { owner, id: 3, navigation: 4, tab: CHILD | 5 });
+        assert_eq!(slots.tab_for(Route { epoch: 6, ..owner }, 3, 7, 8), Some(CHILD | 8));
+        assert_eq!(slots.tab_for(owner, 9, 10, 11), Some(CHILD | 11));
+        assert_eq!(slots.tab_for(owner, 3, 4, 12), None);
+        assert_eq!(slots.tab_for(owner, 3, 2, 13), None);
+        assert_eq!(slots.tab_for(owner, 3, 14, 15), Some(CHILD | 5));
+        assert_eq!(slots.tab_for(owner, 3, 16, 17), Some(CHILD | 17));
+    }
+
+    #[test]
+    fn departing_slots_are_bounded_and_forgotten_with_their_owner() {
+        let owner = Route { tab: CHILD | 1, epoch: 2 };
+        let mut slots = Departures::default();
+        for id in 1..=embedding::MAX_FRAMES as u64 + 1 {
+            slots.record(Departure { owner, id, navigation: 1, tab: CHILD | id });
+        }
+        assert_eq!(slots.tab_for(owner, 1, 2, 100), Some(CHILD | 100));
+        slots.forget_owner(owner);
+        assert_eq!(slots.tab_for(owner, 2, 3, 101), Some(CHILD | 101));
+    }
+}

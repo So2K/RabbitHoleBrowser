@@ -1,4 +1,4 @@
-//! Out-of-process renderers (default on Linux and macOS): the
+//! Out-of-process renderers (default on Linux, macOS and Windows): the
 //! content-thread protocol (`ToContent` / `FromContent`) carried between the
 //! browser process and renderer processes. See docs/multiprocess.md.
 //!
@@ -13,8 +13,7 @@ pub mod wire;
 pub mod codec;
 pub mod protocol;
 pub mod sites;
-#[cfg(any(test, target_os = "android"))]
-#[path = "android/embedding.rs"]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub(crate) mod embedding;
 #[cfg(any(test, target_os = "android"))]
 #[path = "android/recovery.rs"]
@@ -22,6 +21,8 @@ pub(crate) mod recovery;
 #[cfg(any(test, target_os = "android"))]
 #[path = "android/avc.rs"]
 pub(crate) mod avc;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) mod orb_parser;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and

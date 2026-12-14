@@ -1,7 +1,7 @@
 //! Only browser-selected reasons are suitable for the native recovery screen.
 //! Never render exception text, URLs, OS descriptions or IPC strings.
 
-pub const FULL: &str = "Site process limit reached";
+pub const FULL: &str = super::sites::FULL;
 pub const FREE_SITE: &str = "Close a tab from another site, then retry.";
 pub const REDIRECTS: &str = "Too many redirects";
 pub const SITE: &str = "Site change stopped";

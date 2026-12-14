@@ -24,6 +24,12 @@ changing the page or its generator.
 The build uses Rust's standard library and embeds only the resulting table,
 not the complete baseline files. It requires no Python or network requests.
 
+The [Windows UI and browser tests](../../docs/benchmarks/windows-2026-12-14.md) compare Speedometer 3.1
+on `2b8e125f` and 0.2.68. The selected WPT row covers the network broker
+and Web Crypto on that Windows candidate. The [Linux regression samples](../../docs/benchmarks/desktop-checks-2026-12-14.md)
+document CSS, test262 and selected WPT runs on the listed revisions.
+The existing baseline rows retain their original measurement dates.
+
 The Mac M5 engine and UI rows use the [0.2.67 integrated candidate measurements](../../docs/benchmarks/speedometer-2026-12-11-v0.2.67.md#integrated-candidate)
 of `785110c1` against 0.2.65 (`b926a44f`) and of processes versus threads in
 the same UI binary. The [0.2.66 candidate measurement](../../docs/benchmarks/speedometer-2026-12-11-v0.2.66.md)

@@ -156,7 +156,7 @@ impl App {
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tabs.get_mut(idx) {
             if let Some(frame) = &tab.frame {
                 let t = scrollstats::start();
@@ -165,14 +165,15 @@ impl App {
                 tab.embeds.update_focus(&mut tab.state);
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.draw_embedded_select(chrome.s);
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
         if let Some(tab) = self.tabs.get(self.active) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
-        #[cfg(target_os = "android")]
-        if let Some(message) = self.tab().and_then(|tab| tab.renderer_error) {
+        if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
             // This state has no content process. Use only native chrome and
             // the normal Reload button, including on the very first launch.
             let s = chrome.s;
@@ -181,8 +182,8 @@ impl App {
             let title = Rect::new(area.x, top, area.w, line);
             let hint = Rect::new(area.x, top + line, area.w, line);
             self.canvas.push_clip(area);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title, title, pal().text);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint, hint, pal().text_muted);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
+            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
             self.canvas.pop_clip();
         }
         self.draw_hang_bar();
@@ -533,7 +534,7 @@ impl App {
         let p = pal();
         [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
         (self.canvas.width, self.canvas.height).hash(&mut h);
-        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).hash(&mut h);
+        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading(), t.isolation_notice.is_some())).hash(&mut h);
         self.is_bookmarked().hash(&mut h);
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
@@ -557,7 +558,11 @@ impl App {
         let p = *pal();
         let r = chrome.security_icon();
         let editing = self.ui_focus == UiFocus::Url && self.url_edited;
-        let sec = if editing { Security::None } else { security_of(self.tab().and_then(|t| t.current_url.as_ref())) };
+        let sec = if editing || self.tab().is_some_and(|t| t.isolation_notice.is_some()) {
+            Security::None
+        } else {
+            security_of(self.tab().and_then(|t| t.current_url.as_ref()))
+        };
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         match sec {
             Security::Secure => {
@@ -889,7 +894,11 @@ impl App {
             }
         }
         if let Some(m) = &self.dropdown {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            let native = m.embedded_select().is_none();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+            let native = true;
+            if native { m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s); }
         }
         if let Some(m) = &self.menu {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);

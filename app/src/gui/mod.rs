@@ -11,9 +11,9 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "embedded/surface.rs"]
 mod frame_surface;
 #[cfg(not(target_os = "android"))]
@@ -40,6 +40,7 @@ pub mod pages;
 pub mod reader_page;
 pub mod pdf;
 mod render;
+mod site_navigation;
 pub mod smooth;
 pub mod memlog;
 pub mod scrollstats;
@@ -203,11 +204,15 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         }
         None => None,
     };
-    let profile = if options.private {
+    // Keep ownership outside App so cleanup runs after the window, the
+    // renderer shutdown and the last use of its temporary profile.
+    let private = options.private.then(crate::profile::PrivateProfile::new).transpose()
+        .map_err(|e| format!("could not create a private profile ({:?})", e.kind()))?;
+    let profile = if let Some(owner) = &private {
         // A throwaway profile that starts with the user's settings and
         // bookmarks (changes made in the private window are not kept).
         let real = Profile::locate();
-        let p = Profile::private();
+        let p = owner.profile();
         let _ = std::fs::copy(real.settings_path(), p.settings_path());
         let _ = std::fs::copy(real.bookmarks_path(), p.bookmarks_path());
         let _ = std::fs::copy(real.autocookies_sites_path(), p.autocookies_sites_path());
@@ -238,7 +243,6 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         app.tabs.clear();
         ipc::host::shutdown_renderers();
     }
-    app.cleanup_private_profile();
     result
 }
 
@@ -518,15 +522,8 @@ impl App {
         app
     }
 
-    /// Remove a private window's throwaway profile.
-    fn cleanup_private_profile(&self) {
-        if self.options.private {
-            let _ = std::fs::remove_dir_all(&self.profile.dir);
-        }
-    }
-
     fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.clear_embedded_storage(host);
         let cache = self.engine.service_workers.cache_storage();
         let indexed_db = &self.engine.indexed_db;
@@ -631,11 +628,10 @@ impl App {
                 });
             tab.view = Some(view);
             tab.send(ToContent::Resize(view));
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
             #[cfg(target_os = "android")]
-            {
-                self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
-                if let Some((x, y)) = reveal { self.set_scroll(x, y); }
-            }
+            if let Some((x, y)) = reveal { self.set_scroll(x, y); }
         }
     }
 
@@ -754,7 +750,7 @@ impl App {
             rabbithole_engine::net::blocker::preload();
         }
         self.engine.loader.fetcher.accept_language = self.settings.accept_language.clone();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.refresh_embedded_cookies();
         if let Ok(mut jar) = self.cookies.lock() {
             jar.block_third_party = self.settings.block_third_party_cookies;
@@ -818,23 +814,31 @@ impl App {
 
     /// Start a content thread for a tab.
     fn spawn_content(&mut self, tab_id: u64, view: ViewSize) -> ContentHandle {
-        let site = self.site_for_new_tab(None, None);
+        let site = self.site_for_new_tab(tab_id, None, None);
         self.spawn_context_content(tab_id, view, None, site).expect("normal context reservation")
     }
 
     /// The site key a new tab's renderer is started for (site process model;
     /// None otherwise). `hint`: the page the tab is about to show, none means
-    /// a page of the browser's own. A popup (`reserved`) starts in its
-    /// opener's process.
-    fn site_for_new_tab(&self, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
+    /// a page of the browser's own. A popup starts with the site inherited
+    /// at reservation, even if its opener has since moved to another site.
+    fn site_for_new_tab(&self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
         if !sites::active() {
             return None;
         }
         if let Some(id) = reserved {
-            let opener = self.browsing_contexts.creator_tab(id).and_then(|tab| self.tab_index(tab));
-            return opener.and_then(|i| self.tabs[i].content.as_ref()).and_then(|c| c.site()).map(str::to_string);
+            let origin = self.browsing_contexts.info(id).and_then(|info| Url::parse_absolute(&info.origin));
+            if let Some(origin) = origin.filter(Url::is_http) {
+                return Some(sites::key_for_url(&origin));
+            }
+            let (opener, epoch) = self.browsing_contexts.creator(id)?;
+            return self.tab_index(opener).and_then(|i| self.tabs[i].content.as_ref())
+                .filter(|content| content.epoch == epoch).and_then(ContentHandle::site).map(str::to_string);
         }
-        Some(hint.map(sites::key_for_url).unwrap_or_else(|| sites::INTERNAL.to_string()))
+        // A tab which cannot yet be admitted starts with the browser's
+        // internal binding. The navigation is checked before any send.
+        let key = hint.map(sites::key_for_url).unwrap_or_else(|| sites::INTERNAL.to_string());
+        Some(if sites::can_start(tab_id, self.next_epoch, Some(&key)) { key } else { sites::INTERNAL.to_string() })
     }
 
     /// `site`: the process key (`site_for_new_tab`, or the one a swap needs).
@@ -846,7 +850,7 @@ impl App {
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
         let config = ContentConfig {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embedding: None,
             window_context: Some(binding),
             loader: self.engine.loader.clone(),
@@ -864,6 +868,54 @@ impl App {
         Some(ContentHandle::spawn(tab_id, epoch, config, self.sink.clone()))
     }
 
+    /// Retire the document only after a replacement has been admitted, or
+    /// when intentionally dropping its renderer. Browser history and any
+    /// pending redirect chain survive, but the new worker has no document
+    /// to paint, receive a pointer release or traverse in place.
+    fn replace_renderer(&mut self, idx: usize, replacement: Option<(ContentHandle, ViewSize)>) {
+        let tab = &mut self.tabs[idx];
+        tab.frame = None;
+        tab.reset_page_state();
+        tab.document = 0;
+        tab.history_docs.clear();
+        tab.consent = None;
+        tab.inspector.network.clear();
+        tab.inspector.network_selected = None;
+        tab.inspector.network_scroll = 0;
+        tab.load_phase = None;
+        tab.hang_dismissed = None;
+        tab.generated_docs = 0;
+        tab.discarded = replacement.is_none();
+        if let Some((handle, view)) = replacement {
+            tab.content = Some(handle);
+            tab.view = Some(view);
+            tab.title.clear();
+            tab.send(ToContent::SetActive(idx == self.active));
+        } else {
+            tab.content = None;
+            tab.view = None;
+            tab.loading = None;
+            tab.load_started = None;
+        }
+        if idx == self.active {
+            if self.mouse_down.as_ref().is_some_and(|press| press.on_page) {
+                self.mouse_down = None;
+            }
+            self.last_click = None;
+            self.pending_search = false;
+            self.context_menu = None;
+            self.dropdown = None;
+            self.scroll_anim = None;
+            self.scrollbar_drag = None;
+            self.fullscreen_exit_sent = None;
+            if self.page_fullscreen { self.sync_page_fullscreen(); }
+            self.toolbar_cache.invalidate();
+            self.update_title();
+            self.apply_cursor();
+        }
+        self.request_redraw();
+    }
+
     /// Replace a tab's content thread (it stopped responding): the old
     /// thread is abandoned and exits when its task ends.
     pub(crate) fn restart_content(&mut self, idx: usize, reason: &str) {
@@ -875,56 +927,18 @@ impl App {
         let mut handle = self.spawn_content(tab_id, view);
         handle.recovery_url = Some(url.clone());
         let active = idx == self.active;
+        self.replace_renderer(idx, Some((handle, view)));
         let tab = &mut self.tabs[idx];
-        #[cfg(target_os = "android")]
-        { tab.embeds = Default::default(); }
-        tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
-        tab.view = Some(view);
         tab.loading = None;
         tab.load_started = None;
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.send(ToContent::SetActive(active));
+        tab.restore_scroll = None;
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
             self.set_status(reason);
-        } else {
-            self.request_redraw();
         }
-    }
-
-    /// Site process model: make sure the tab's renderer is the one for `key`
-    /// before a document of that key is sent to it. A tab that already is in
-    /// a process hosting the key (a process shared because of the limit)
-    /// stays. Otherwise the content is replaced the way `restart_content`
-    /// does it (new epoch, the old handle dropped, active state re-sent),
-    /// without an error page; the caller then sends the document.
-    pub(crate) fn ensure_process(&mut self, idx: usize, key: Option<String>) {
-        let Some(key) = key else { return };
-        let Some(tab) = self.tabs.get(idx) else { return };
-        let Some(content) = tab.content.as_ref() else { return };
-        if content.process_hosts(&key) {
-            return;
-        }
-        crash::event(format_args!("process swap tab={idx} {} -> {key}", content.site().unwrap_or("-")));
-        let (tab_id, view) = (tab.id, self.view_for(idx));
-        let Some(handle) = self.spawn_context_content(tab_id, view, None, Some(key)) else { return };
-        let active = idx == self.active;
-        let tab = &mut self.tabs[idx];
-        // The old handle is dropped here, after the new one exists.
-        #[cfg(target_os = "android")]
-        { tab.embeds = Default::default(); }
-        tab.content = Some(handle);
-        if let Some(frame) = &mut tab.frame { frame.video.clear(); }
-        tab.view = Some(view);
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.generated_docs = 0;
-        tab.send(ToContent::SetActive(active));
     }
 
     // ---------------------------------------------------------------- tabs
@@ -946,7 +960,7 @@ impl App {
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
-        let site = self.site_for_new_tab(context, hint);
+        let site = self.site_for_new_tab(id, context, hint);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
@@ -1029,7 +1043,7 @@ impl App {
     /// Memory held by the UI thread for painted frames and its own canvas.
     fn ui_buffer_bytes(&self) -> (usize, usize) {
         let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
         (self.canvas.data.capacity() * 4, frames)
     }
@@ -1061,7 +1075,7 @@ impl App {
             self.canvas.resize(0, 0);
             self.canvas.data.shrink_to_fit();
             for tab in &mut self.tabs {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 tab.embeds.drop_rasters();
                 if let Some(f) = &mut tab.frame {
                     // The content thread repaints when the tab is shown again.
@@ -1304,24 +1318,20 @@ impl App {
     /// loads its current history entry.
     pub(crate) fn wake_tab(&mut self, idx: usize, load: bool) {
         let Some(tab) = self.tabs.get(idx) else { return };
-        if !tab.discarded {
+        if !tab.discarded || (load && tab.isolation_notice.is_some()) {
             return;
         }
-        // A failed preview process waits for Reload or a new navigation,
-        // even across backgrounding and tab switches.
-        #[cfg(target_os = "android")]
-        if load && tab.renderer_error.is_some() { return; }
         let id = tab.id;
         let view = self.view_for(idx);
         let hint = tab.history.get(tab.index).or(tab.current_url.as_ref()).cloned();
+        // A tab stopped by a native isolation notice retries its own address.
         #[cfg(target_os = "android")]
-        let hint = if tab.renderer_error.is_some() { tab.current_url.clone() } else { hint };
-        let site = self.site_for_new_tab(None, hint.as_ref());
+        let hint = if tab.isolation_notice.is_some() { tab.current_url.clone() } else { hint };
+        let site = self.site_for_new_tab(id, None, hint.as_ref());
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
-        #[cfg(target_os = "android")]
-        { tab.renderer_error = None; }
+        tab.isolation_notice = None;
         #[cfg(target_os = "android")]
         { tab.embeds = Default::default(); }
         tab.content = Some(handle);
@@ -1350,19 +1360,10 @@ impl App {
         // before an earlier restore finished keeps that restore.
         let at = std::mem::take(&mut tab.scroll);
         tab.restore_scroll = Some(at).filter(|s| *s != (0.0, 0.0)).or(tab.restore_scroll);
-        #[cfg(target_os = "android")]
-        { tab.embeds = Default::default(); }
-        tab.content = None; // dropping the handle shuts the thread down
-        tab.discarded = true;
-        tab.frame = None;
-        tab.loading = None;
-        tab.load_phase = None;
-        tab.view = None;
-        tab.hang_dismissed = None;
-        tab.hover_link = None;
         if tab.current_url.is_none() {
             tab.current_url = tab.history.get(tab.index).cloned();
         }
+        self.replace_renderer(idx, None);
     }
 
     /// Pin or unpin a tab (pinned tabs move to the front group).
@@ -1496,37 +1497,6 @@ impl App {
         self.navigate_request(idx, Request::get(parsed), push_history);
     }
 
-    /// Retire the rejected binding without committing its URL or replaying
-    /// a body. Reload may explicitly start a previously requested GET.
-    #[cfg(target_os = "android")]
-    fn stop_site_navigation(&mut self, idx: usize, reason: &str, retry: Option<Url>, push_history: bool) {
-        let tab = &mut self.tabs[idx];
-        tab.content = None;
-        tab.discarded = true;
-        tab.frame = None;
-        tab.view = None;
-        tab.loading = None;
-        tab.load_started = None;
-        tab.load_phase = None;
-        tab.hang_dismissed = None;
-        tab.generated_docs = 0;
-        tab.initial_get = None;
-        tab.reset_page_state();
-        let notice = ipc::recovery::Notice::from_reason(reason);
-        tab.renderer_error = Some(notice);
-        tab.title = notice.title.to_owned();
-        tab.retry_push = retry.is_some() && push_history;
-        tab.current_url = Some(retry.or_else(|| tab.current_url.take()).unwrap_or_else(about_url));
-        if idx == self.active {
-            self.scroll_anim = None;
-            self.scrollbar_drag = None;
-            self.sync_url_field();
-            self.update_title();
-            self.apply_cursor();
-        }
-        self.request_redraw();
-    }
-
     /// Navigate a tab with an arbitrary request (form submissions use
     /// POST). Internal schemes are handled here; documents load on the
     /// tab's content thread.
@@ -1534,7 +1504,6 @@ impl App {
         if idx >= self.tabs.len() {
             return;
         }
-        if idx == self.active { self.scrollbar_drag = None; }
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
@@ -1559,56 +1528,18 @@ impl App {
         crash::event(format_args!("nav start {url}"));
         // Site processes: a document of another site goes to the renderer of
         // that site (the request, body included, is sent after the swap).
-        if sites::active() {
-            let tab = &self.tabs[idx];
-            let swap = tab.content.as_ref().and_then(|c| sites::navigation_swap(c.site(), &url, tab.current_url.is_some()));
-            #[cfg(target_os = "android")]
-            {
-                let redirect = req.navigation_redirect.is_some();
-                let handoffs = ipc::host::handoffs(tab.handoffs, redirect);
-                let full = swap.as_deref().zip(tab.content.as_ref()).is_some_and(|(key, c)| {
-                    c.binding_id().is_some_and(|pid| !ipc::host::can_switch_site(tab.id, c.epoch, pid, key))
-                });
-                if full || handoffs.is_none() {
-                    let reason = if full { ipc::recovery::FULL } else { ipc::recovery::REDIRECTS };
-                    // Keep the live document and unsubmitted form. A blank
-                    // popup or old snapshot after a handoff needs native UI.
-                    let live = tab.current_url.as_ref().is_some_and(|u| {
-                        u.is_http() && tab.content.as_ref().is_some_and(|c| c.process_hosts(&sites::key_for_url(u)))
-                    });
-                    if !live {
-                        let retry = if redirect { tab.initial_get.clone() } else { (req.method == "GET").then_some(url) };
-                        self.stop_site_navigation(idx, reason, retry, push_history);
-                    } else {
-                        // A broker redirect has already stopped its old fetch.
-                        if redirect {
-                            let tab = &mut self.tabs[idx];
-                            tab.loading = None;
-                            tab.load_started = None;
-                            tab.load_phase = None;
-                            tab.initial_get = None;
-                        }
-                        if idx == self.active {
-                            self.sync_url_field();
-                            self.set_status(if full { ipc::recovery::FREE_SITE } else { reason });
-                        }
-                    }
-                    return;
-                }
-                let tab = &mut self.tabs[idx];
-                tab.handoffs = handoffs.unwrap_or_default();
-                if !redirect {
-                    tab.initial_get = (req.method == "GET" && url.is_http()).then(|| url.clone());
-                }
-            }
-            self.ensure_process(idx, swap);
+        if sites::active() && !self.prepare_site_navigation(idx, &req, push_history) {
+            return;
         }
+        self.begin_tab_navigation(idx, url, &req.method);
+        self.tabs[idx].send(ToContent::Navigate { request: req, push_history });
+    }
+
+    fn begin_tab_navigation(&mut self, idx: usize, url: Url, method: &str) {
         let tab = &mut self.tabs[idx];
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
-        tab.nav_not_replayable = !matches!(req.method.as_str(), "GET" | "HEAD");
-        #[cfg(target_os = "android")]
-        { tab.retry_push = push_history && !tab.nav_not_replayable; }
+        tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
         tab.load_phase = None;
@@ -1617,8 +1548,8 @@ impl App {
         tab.inspector.network.clear();
         tab.inspector.network_selected = None;
         tab.inspector.network_scroll = 0;
-        tab.send(ToContent::Navigate { request: req, push_history });
         if idx == self.active {
+            self.scrollbar_drag = None;
             self.ui_focus = UiFocus::Page;
             self.url_edited = false;
             self.url_field.set_text(&url.to_string());
@@ -1631,13 +1562,13 @@ impl App {
 
     /// Show generated HTML in a tab as if it were loaded from `url`.
     fn show_internal(&mut self, idx: usize, html: &str, url: &str, push_history: bool) {
+        if sites::active() && !self.ensure_process(idx, Some(sites::INTERNAL.to_string())) {
+            return;
+        }
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
-        if sites::active() {
-            self.ensure_process(idx, Some(sites::INTERNAL.to_string()));
-        }
         self.tabs[idx].send(ToContent::LoadHtml { html: html.to_string(), url: parsed, push_history });
     }
 
@@ -1681,8 +1612,9 @@ impl App {
             // Extracted from the page on its content thread.
             if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
                 // The reader fetches the source: in the source site's renderer.
-                if sites::active() {
-                    self.ensure_process(idx, Some(sites::key_for_url(&source)));
+                if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
+                    self.set_status(site_navigation::Notice::Full.hint());
+                    return;
                 }
                 self.tabs[idx].send(ToContent::ShowReader { source, push_history });
             }
@@ -1975,50 +1907,6 @@ impl App {
         loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
-    /// Site processes, last resort: a document committed on a site other than
-    /// the renderer's. Server redirects of top-level navigations never get
-    /// here (the browser moves the tab before anything commits, see
-    /// `ipc::host::nav`); this catches what it cannot intercept (a navigation
-    /// answered by a service worker, a script navigating a named window the
-    /// UI did not route). The document is dropped with the renderer and the
-    /// committed URL is loaded again with a GET in the right one, once per
-    /// navigation: one extra request. A navigation that sent a POST is never
-    /// replayed (that would repeat it, as a GET): its page stays where it is
-    /// and the event is logged. True when the commit was swallowed.
-    fn commit_needs_swap(&mut self, idx: usize, url: &Url, push_history: bool) -> bool {
-        if !sites::active() {
-            return false;
-        }
-        let tab = &mut self.tabs[idx];
-        let generated = tab.generated_docs > 0;
-        tab.generated_docs = tab.generated_docs.saturating_sub(1);
-        let Some(content) = tab.content.as_ref() else { return false };
-        #[cfg(target_os = "android")]
-        if sites::refuse_commit(content.site(), url, generated, tab.nav_not_replayable, tab.redirect_swapped) {
-            self.stop_site_navigation(idx, ipc::recovery::SITE, None, false);
-            return true;
-        }
-        let key = sites::commit_swap(content.site(), content.process_shared(), url, generated, tab.redirect_swapped);
-        let Some(key) = key.filter(|k| !content.process_hosts(k)) else {
-            tab.redirect_swapped = false;
-            return false;
-        };
-        if tab.nav_not_replayable {
-            tab.redirect_swapped = false;
-            crash::event(format_args!("commit on another site tab={idx} {url} -> {key}: not replayed (POST)"));
-            eprintln!("rabbithole: {url} committed outside its site's renderer after a POST: shown in place, not repeated");
-            return false;
-        }
-        tab.redirect_swapped = true;
-        crash::event(format_args!("commit on another site tab={idx} {url} -> {key}"));
-        eprintln!("rabbithole: {url} committed outside its site's renderer: moving to {key}");
-        self.ensure_process(idx, Some(key));
-        let tab = &mut self.tabs[idx];
-        tab.loading = Some(url.clone());
-        tab.send(ToContent::Navigate { request: Request::get(url.clone()), push_history });
-        true
-    }
-
     /// A new document was committed on a tab's content thread.
     fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool) {
         if idx == self.active { self.scrollbar_drag = None; }
@@ -2039,6 +1927,9 @@ impl App {
             if tab.consent.as_ref().map(|(_, t)| t.elapsed() > Duration::from_secs(4)).unwrap_or(false) {
                 tab.consent = None;
             }
+            tab.handoffs = 0;
+            tab.initial_get = None;
+            tab.isolation_notice = None;
             tab.title = title.clone();
             tab.current_url = Some(url.clone());
             tab.loading = None;
@@ -2095,8 +1986,12 @@ impl App {
         let target = target as usize;
         let same_document = tab.content.as_ref().is_some_and(|content| content.recovery_url.is_none())
             && tab.same_document_entry(target);
+        let url = tab.history[target].clone();
+        if !same_document && sites::active() && !sites::can_start(tab.id, self.next_epoch, Some(&sites::key_for_url(&url))) {
+            self.set_status(site_navigation::Notice::Full.hint());
+            return;
+        }
         self.tabs[idx].index = target;
-        let url = self.tabs[idx].history[target].clone();
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
@@ -2126,10 +2021,7 @@ impl App {
         let recovering_url = tab.content.as_ref().and_then(|content| content.recovery_url.as_ref());
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
-            #[cfg(target_os = "android")]
-            let push = tab.renderer_error.is_some() && tab.retry_push;
-            #[cfg(not(target_os = "android"))]
-            let push = false;
+            let push = tab.isolation_notice.is_some() && tab.retry_push;
             self.navigate_tab(idx, &url, push);
         }
     }
@@ -2153,8 +2045,25 @@ impl App {
         self.set_status("Stopped");
     }
 
+    /// Only browser input can select a local object. A renderer-provided
+    /// link can reuse the current selection in this tab, never create one.
+    fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
+        if !sites::active() { return true; }
+        if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
+        let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
+        match url.scheme.as_str() {
+            "file" => !new_tab && source.is_some_and(|c| c.permits_file(url)),
+            "rabbithole" => !new_tab && source.and_then(ContentHandle::site) == Some(sites::INTERNAL),
+            _ => true,
+        }
+    }
+
     /// Follow a link from the UI (context menu).
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
+        if !self.accepts_page_link(self.active, &link, new_tab) {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        }
         if new_tab {
             self.new_tab(Some(&link.to_string()), true);
             return;
@@ -2323,10 +2232,36 @@ impl App {
 
     // ------------------------------------------------------ content events
 
+    fn on_context_handoff(&mut self, idx: usize, tab: u64, epoch: u64, site: String, command: ToContent) {
+        let ToContent::ContextNavigate { id, ticket, request, .. } = &command else { return };
+        let (id, ticket) = (*id, *ticket);
+        if !self.browsing_contexts.claim_handoff(id, tab, epoch, ticket) { return; }
+        let url = request.url.clone();
+        let method = request.method.clone();
+        if !self.ensure_process(idx, Some(site)) {
+            self.browsing_contexts.cancel_handoff(id, tab, epoch, ticket);
+            if idx == self.active {
+                self.set_status(sites::FULL);
+            }
+            return;
+        }
+        if self.tabs[idx].content.as_ref().is_some_and(|content| {
+            self.browsing_contexts.send_handoff(id, tab, content.epoch, command)
+        }) {
+            let target = &mut self.tabs[idx];
+            target.handoffs = 0;
+            target.initial_get = (method == "GET").then(|| url.clone());
+            target.retry_push = false;
+            self.begin_tab_navigation(idx, url, &method);
+        } else {
+            self.browsing_contexts.cancel_handoff(id, tab, epoch, ticket);
+        }
+    }
+
     fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
         // Embedded handles use a disjoint namespace, including after detach.
         // Consume them before *any* tab or download side effects.
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if embedded::child_id(tab_id) {
             self.on_embedded(tab_id, epoch, msg);
             return;
@@ -2356,26 +2291,24 @@ impl App {
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
-        #[cfg(target_os = "android")]
-        if crate::lab::isolated() {
+        if sites::active() {
             let tab = &self.tabs[idx];
             match &msg {
                 FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
                     if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
                 }
-                FromContent::Navigate { request, .. } if request.url.scheme == "rabbithole" => {
-                    if tab.content.as_ref().and_then(|c| c.site()) != Some(sites::INTERNAL) { return; }
-                }
-                FromContent::OpenTab(url) if url.scheme == "rabbithole" => return,
+                FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
+                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
                 _ => {}
             }
         }
         let active = idx == self.active;
         match msg {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(snapshot) => self.on_remote_frames(idx, tab_id, epoch, snapshot),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => self.on_remote_message(idx, tab_id, epoch, message),
+            FromContent::ContextHandoff { site, command } => self.on_context_handoff(idx, tab_id, epoch, site, command),
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -2496,7 +2429,7 @@ impl App {
                 }
             }
             FromContent::State(s) => {
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
             }
@@ -2657,7 +2590,7 @@ impl App {
                     let pending = if tab.nav_not_replayable { None } else { tab.loading.clone() };
                     let push = tab.retry_push && pending.is_some() && recovery.is_none();
                     let retry = recovery.or_else(|| pending.map(|url| tab.initial_get.take().unwrap_or(url)));
-                    self.stop_site_navigation(idx, &reason, retry, push);
+                    self.stop_site_navigation(idx, site_navigation::Notice::from_reason(&reason), retry, push);
                     return;
                 }
                 // On Android the browser itself can paint a recovery message.
@@ -2668,30 +2601,17 @@ impl App {
                     pending.or(tab.current_url.as_ref()).cloned().unwrap_or_else(about_url)
                 }));
                 if let Some(url) = recovery {
-                    tab.content = None;
-                    tab.discarded = true;
-                    tab.frame = None;
-                    tab.view = None;
-                    tab.loading = None;
-                    tab.load_started = None;
-                    tab.load_phase = None;
-                    tab.generated_docs = 0;
-                    tab.hang_dismissed = None;
+                    self.replace_renderer(idx, None);
+                    let tab = &mut self.tabs[idx];
                     tab.current_url = Some(url);
                     tab.title = "Renderer unavailable".into();
-                    tab.reset_page_state();
                     if active {
-                        self.scroll_anim = None;
-                        self.scrollbar_drag = None;
                         self.sync_url_field();
                         self.update_title();
-                        self.apply_cursor();
                         #[cfg(target_os = "android")]
                         self.request_redraw();
                         #[cfg(not(target_os = "android"))]
                         self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
-                    } else {
-                        self.request_redraw();
                     }
                 } else {
                     self.restart_content(idx, &format!("Tab crashed: {reason}"));
@@ -3587,6 +3507,8 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
         let wakeup = self.next_wakeup();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -3659,6 +3581,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_cursor_moved();
             }
             WindowEvent::CursorLeft { .. } => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                if let Some(tab) = self.tab() {
+                    tab.send(ToContent::PointerLeave { mods: self.pointer_modifiers() });
+                }
                 self.hover_button = None;
                 self.hover_tab = None;
                 self.hover_plus = false;
@@ -3676,9 +3602,21 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            WindowEvent::Focused(true) => {
+                if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
+            }
             WindowEvent::Focused(false) => {
                 #[cfg(target_os = "android")]
                 self.cancel_touch();
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                {
+                    if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() {
+                        self.dropdown = None;
+                        self.request_redraw();
+                    }
+                    if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
+                }
                 self.mouse_down = None;
                 self.tab_drag = None;
                 self.scrollbar_drag = None;

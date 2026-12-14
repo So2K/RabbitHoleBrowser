@@ -8,7 +8,7 @@
 //!
 //! Not plain data, and how it crosses (see docs/multiprocess.md):
 //! - `Request.redirect_check` (a closure) is not encoded and decodes as
-//!   `None`; only navigation requests, which never carry one, cross.
+//!   `None`. Brokered fetches carry a separate redirect-check flag.
 //! - `&'static str` values (`Loading` phase, `Hover.cursor`, `MemReport`
 //!   label, the `Sec-Fetch-Site` of a redirect chain) are sent as strings
 //!   and mapped onto fixed tables on decode; unknown strings decode to a
@@ -64,10 +64,10 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
     table.iter().copied().find(|k| *k == s).unwrap_or(table[0])
 }
 
-/// Does this message cross a process boundary? Download events stay in the
-/// browser process; encoding one produces a message that fails to decode.
+/// Does this message cross a process boundary? Downloads and context
+/// handoffs are sent directly to the UI by the browser.
 pub fn crosses_process(msg: &FromContent) -> bool {
-    !matches!(msg, FromContent::Download(_))
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. })
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -222,9 +222,6 @@ impl Decode for NavigationRedirectContext {
 }
 
 impl Encode for Request {
-    /// `redirect_check` is not encoded (a closure): only navigation
-    /// requests, which never carry one, cross processes. It decodes as
-    /// `None`.
     fn encode(&self, w: &mut Writer) {
         self.method.encode(w);
         self.url.encode(w);
@@ -241,11 +238,15 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.script_encoding.is_some().encode(w);
+        if let Some(name) = self.script_encoding {
+            w.byte_vec(name.as_bytes());
+        }
     }
 }
 impl Decode for Request {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(Request {
+        let mut req = Request {
             method: String::decode(r)?,
             url: Url::decode(r)?,
             body: Option::<Body>::decode(r)?,
@@ -255,6 +256,7 @@ impl Decode for Request {
             navigation_redirect: Option::<NavigationRedirectContext>::decode(r)?,
             follow_redirects: bool::decode(r)?,
             dest: Destination::decode(r)?,
+            script_encoding: None,
             mode: Option::<RequestMode>::decode(r)?,
             credentials: CredentialsMode::decode(r)?,
             redirect: RedirectMode::decode(r)?,
@@ -263,7 +265,21 @@ impl Decode for Request {
             priority: Option::<Priority>::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
-        })
+        };
+        if bool::decode(r)? {
+            // Match borrowed bytes against the fixed table. Never allocate
+            // or intern a renderer-supplied label, or accept a non-script hint.
+            let len = r.len(1)?;
+            if req.dest != Destination::Script || len > 32 {
+                return Err(WireError::Invalid("script encoding"));
+            }
+            let bytes = r.take(len)?;
+            let name = rabbithole_engine::net::encoding::NAMES.iter().copied()
+                .find(|name| name.as_bytes() == bytes)
+                .ok_or(WireError::Invalid("script encoding"))?;
+            req.script_encoding = Some(name);
+        }
+        Ok(req)
     }
 }
 
@@ -524,6 +540,8 @@ impl Encode for PageState {
         self.editing.encode(w);
         self.key_listeners.encode(w);
         self.focused.encode(w);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.focus_control.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
         self.scroll_lock_x.encode(w);
@@ -541,6 +559,8 @@ impl Decode for PageState {
             editing: bool::decode(r)?,
             key_listeners: bool::decode(r)?,
             focused: bool::decode(r)?,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            focus_control: Option::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
             scroll_lock_x: bool::decode(r)?,
@@ -785,7 +805,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     let mode = mobile::Mode::for_frame(frame.hold_scroll, &frame.layers);
     #[cfg(target_os = "android")]
     mode.encode(w);
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     frame.remote_revision.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
@@ -829,7 +849,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let scroll = <(f32, f32)>::decode(r)?;
     #[cfg(target_os = "android")]
     let mode = mobile::Mode::decode(r)?;
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let remote_revision = u64::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
@@ -861,7 +881,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     Ok(Frame {
         #[cfg(target_os = "android")]
         hold_scroll: mode == mobile::Mode::Held,
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision,
         seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
     })
@@ -1151,9 +1171,11 @@ impl Encode for ToContent {
             ToContent::SaveUrl(url) => { w.tag(36); url.encode(w); }
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
-            #[cfg(target_os = "android")]
-            ToContent::RemoteLoaded { id, navigation } => { w.tag(40); id.encode(w); navigation.encode(w); }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteLoaded { id, navigation, document } => {
+                w.tag(40); id.encode(w); navigation.encode(w); document.encode(w);
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
@@ -1233,9 +1255,9 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
-            #[cfg(target_os = "android")]
-            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)? },
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)?, document: u64::decode(r)? },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             41 => ToContent::RemoteMessage {
                 message: rabbithole_engine::RemoteMessage::decode(r)?,
                 origin: super::embedding::read_origin(r)?,
@@ -1265,6 +1287,7 @@ impl Encode for FromContent {
             FromContent::Console(lines) => { w.tag(11); lines.encode(w); }
             FromContent::EvalResult(text) => { w.tag(12); text.encode(w); }
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
+            FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
             FromContent::OpenTab(url) => { w.tag(14); url.encode(w); }
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
@@ -1286,9 +1309,9 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => { w.tag(36); message.encode(w); }
         }
     }
@@ -1340,9 +1363,9 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             t => return Err(WireError::Tag("FromContent", t)),
         })
@@ -1399,11 +1422,13 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = 40;
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 42 } else { 40 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1418,9 +1443,17 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
+            F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = 35;
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 37 } else { 35 };
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn remote_message() -> rabbithole_engine::RemoteMessage {
+        rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into() }
+    }
 
     fn to_samples() -> Vec<ToContent> {
         use ToContent as T;
@@ -1463,6 +1496,10 @@ mod tests {
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
         ]
     }
 
@@ -1487,6 +1524,8 @@ mod tests {
         };
         Frame {
             seq: 42,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            remote_revision: 17,
             video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
@@ -1518,7 +1557,14 @@ mod tests {
             F::HistoryTraversed { delta: 1, url: url("https://example.test/b") },
             F::Favicon(Some(icon())),
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
-            F::State(PageState { editing: true, key_listeners: false, focused: true, wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false, has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, orientation: crate::gui::content::OrientationLock::Landscape }),
+            F::State(PageState {
+                editing: true, key_listeners: false, focused: true,
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
+                wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
+                has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true,
+                orientation: crate::gui::content::OrientationLock::Landscape,
+            }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
@@ -1550,6 +1596,10 @@ mod tests {
                 page: url("https://example.test/"), title: "t".into(), manifest: Some(url("https://example.test/m.json")),
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            F::RemoteMessage(remote_message()),
         ]
     }
 
@@ -1557,6 +1607,8 @@ mod tests {
         #[cfg(target_os = "android")]
         assert_eq!(a.hold_scroll, b.hold_scroll);
         assert_eq!(a.seq, b.seq);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        assert_eq!(a.remote_revision, b.remote_revision);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
@@ -1609,9 +1661,41 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn remote_message_requires_a_canonical_sender_origin() {
+        for origin in ["https://parent.test/path", "null", "file:///page"] {
+            let message = ToContent::RemoteMessage { message: remote_message(), origin: origin.into() };
+            assert!(matches!(from_bytes::<ToContent>(&to_bytes(&message)), Err(WireError::Invalid("remote frame origin"))));
+        }
+    }
+
+    #[test]
     fn download_does_not_cross() {
         assert!(!crosses_process(&FromContent::Download(DownloadEvent::Done { id: 1, error: None })));
         assert!(crosses_process(&FromContent::VideoReady));
+    }
+
+    #[test]
+    fn request_script_encoding_crosses_only_as_a_canonical_script_hint() {
+        let script = Request::get(url("https://example.test/a")).with_dest(Destination::Script);
+        for name in rabbithole_engine::net::encoding::NAMES {
+            let request = script.clone().with_script_encoding(Some(name));
+            let back: Request = from_bytes(&to_bytes(&request)).unwrap();
+            assert_eq!(back.script_encoding, Some(name));
+            assert!(back.headers.is_empty());
+        }
+        let request = script.with_script_encoding(Some(" utf-16 "));
+        let bytes = to_bytes(&request);
+        assert_eq!(from_bytes::<Request>(&bytes).unwrap().script_encoding, Some("UTF-16LE"));
+        assert!(from_bytes::<Request>(&bytes[..bytes.len() - 1]).is_err());
+        for label in ["", "utf-16", "unrecognized", "UTF-8\r\nX: label", "123456789012345678901234567890123"] {
+            let mut bad = request.clone();
+            bad.script_encoding = Some(label);
+            assert_eq!(from_bytes::<Request>(&to_bytes(&bad)).unwrap_err(), WireError::Invalid("script encoding"));
+        }
+        let mut bad = request;
+        bad.dest = Destination::Image;
+        assert_eq!(from_bytes::<Request>(&to_bytes(&bad)).unwrap_err(), WireError::Invalid("script encoding"));
     }
 
     #[test]
@@ -1844,9 +1928,12 @@ mod tests {
         let mut w = Writer::new();
         w.tag(0);
         w.u64(1);
-        for _ in 0..2 { 0f32.encode(&mut w); }
+        (0.0f32, 0.0f32).encode(&mut w);
         1f32.encode(&mut w);
-        for _ in 0..6 { 0f32.encode(&mut w); }
+        (0.0f32, 0.0f32).encode(&mut w);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        w.u64(0);
+        (2.0f32, 2.0f32).encode(&mut w);
         Color::WHITE.encode(&mut w);
         w.u64(0);
         w.u64(u64::MAX);

@@ -661,11 +661,11 @@ impl NetworkBroker for RemoteNetworkBroker {
         let id = self.net.next_id();
         let stream = Arc::new(Stream { state: Mutex::new(StreamState::default()), cv: Condvar::new(), check: redirect_check.cloned() });
         lock(&self.net.streams).insert(id, stream.clone());
-        // Only the top-level navigation of a tab (set by the load thread for
-        // its first request) is a candidate to move or to become a download.
+        // A worker's main navigation can be an IFrame for an embedded
+        // worker. A local subframe has no main-navigation marker.
+        use rabbithole_engine::net::Destination;
         let top_level = crate::gui::loader::take_top_level_navigation()
-            && (req.dest == rabbithole_engine::net::Destination::Document
-                || (cfg!(target_os = "android") && req.dest == rabbithole_engine::net::Destination::IFrame));
+            && matches!(req.dest, Destination::Document | Destination::IFrame);
         match self.tab.filter(|_| top_level) {
             Some((tab, epoch)) => self.net.out.send(&ToBrowser::NetStartNav { id, tab, epoch, req: req.clone(), cancellable, has_redirect_check: redirect_check.is_some() }),
             None => {
@@ -1597,9 +1597,14 @@ impl Proc {
             std::process::exit(3);
         };
         let out = self.out.clone();
-        let hook: DownloadHook = Arc::new(move |request: Request| out.send(&ToBrowser::Download { tab, epoch, request }));
+        let embedded = config.embedding.is_some();
+        let hook: DownloadHook = Arc::new(move |request: Request| {
+            // Embedded documents have no download-manager route.
+            if !embedded { out.send(&ToBrowser::Download { tab, epoch, request }); }
+        });
         let backend: Arc<dyn ContextBackend> = Arc::new(RemoteContexts(self.rpc.clone()));
-        let window_context = config.window.take().map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
+        let window_context = config.window.take().filter(|_| !embedded)
+            .map(|(id, blank)| WindowBinding::remote(backend, id, blank, tab, epoch));
         // The tab's own loader: the same network broker, but one that knows
         // the tab (its top-level navigation is reported as such).
         let mut loader = base.loader.clone();
@@ -1616,11 +1621,7 @@ impl Proc {
             system_fonts: config.system_fonts,
             console_to_stderr: config.console_to_stderr,
             download: Some(hook),
-            #[cfg(not(target_os = "android"))]
-            site: None,
-            #[cfg(target_os = "android")]
             site: config.site,
-            #[cfg(target_os = "android")]
             embedding: config.embedding,
         };
         let (tx, rx) = channel();
@@ -1684,9 +1685,7 @@ struct ContentConfigParts {
     system_fonts: bool,
     console_to_stderr: bool,
     window: Option<(u64, bool)>,
-    #[cfg(target_os = "android")]
     site: Option<String>,
-    #[cfg(target_os = "android")]
     embedding: Option<super::embedding::Embedding>,
 }
 
@@ -1832,7 +1831,7 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
     // `Hello` and font files arrive as descriptors when a face is first used.
     // The local time zone and the zone name table.
     rabbithole_js::builtins::intl::preload_time_zones();
-    // Random numbers need nothing: `fill_random` uses getrandom/getentropy.
+    // The operating system RNG needs no file handles inside the sandbox.
     #[cfg(windows)]
     let layers = super::child::check_sandbox().map_err(|e| {
         eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
@@ -1893,6 +1892,27 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
         rabbithole_engine::script::disable_avc_in_isolated_renderer();
     }
     crate::gui::scrollstats::content_process();
+    #[cfg(target_os = "android")]
+    let channel = socket;
+    #[cfg(not(target_os = "android"))]
+    let channel = match channel_from_inherited_fd() {
+        Ok(channel) => channel,
+        Err(e) => {
+            eprintln!("rabbithole renderer: no channel to the browser: {e}");
+            return 2;
+        }
+    };
+    let first = match read_message(&channel) {
+        Ok(Some(message)) => message,
+        Ok(None) => return 0,
+        Err(code) => return code,
+    };
+    // The protected script parser is a desktop process type. An Android
+    // isolated service is always a renderer.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if first.kind == super::orb_parser::START {
+        return super::orb_parser::run(channel, first);
+    }
     // Renderers keep no disk cache (the browser owns it, and runs every request):
     // set before any Fetcher or renderer worker exists.
     std::env::set_var("RH_DISK_CACHE", "0");
@@ -1900,16 +1920,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     // video fast path only a lone video becomes a layer and the others are
     // painted into the page, as before every video had its own layer.
     std::env::set_var("RH_MEDIA_FAST", "0");
-    #[cfg(target_os = "android")]
-    let channel = Arc::new(socket);
-    #[cfg(not(target_os = "android"))]
-    let channel = match channel_from_inherited_fd() {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            eprintln!("rabbithole renderer: no channel to the browser: {e}");
-            return 2;
-        }
-    };
+    let channel = Arc::new(channel);
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
@@ -1925,13 +1936,14 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     // messages for the browser wait in the queue.
     let _reader = RpcReader(&proc.rpc);
     let mut pending_threads = Some(rx);
+    let mut first = Some(first);
     loop {
-        let message = match channel.recv() {
-            Ok(Some(m)) => m,
-            Ok(None) => return 0,
-            Err(e) => {
-                eprintln!("rabbithole renderer: channel error: {e}");
-                return 3;
+        let message = match first.take() {
+            Some(message) => message,
+            None => match read_message(&channel) {
+                Ok(Some(message)) => message,
+                Ok(None) => return 0,
+                Err(code) => return code,
             }
         };
         if message.kind != KIND_TO_RENDERER {
@@ -1973,14 +1985,8 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                     self_check::run(&proc.out);
                 }
             }
-            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
-                #[cfg(target_os = "android")] site,
-                #[cfg(target_os = "android")] embedding,
-            } => {
-                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window,
-                    #[cfg(target_os = "android")] site,
-                    #[cfg(target_os = "android")] embedding,
-                });
+            ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window, site, embedding } => {
+                proc.start_tab(tab, epoch, ContentConfigParts { settings, view, system_fonts, console_to_stderr, window, site, embedding });
             }
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
@@ -2014,6 +2020,13 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             other => deliver(&proc.rpc, &proc.net, other),
         }
     }
+}
+
+fn read_message(channel: &Channel) -> Result<Option<super::transport::Message>, i32> {
+    channel.recv().map_err(|error| {
+        eprintln!("rabbithole renderer: channel error: {error}");
+        3
+    })
 }
 
 /// Hand the browser's answers (to calls and to network streams) to whoever
@@ -2247,8 +2260,7 @@ mod self_check {
             }
             // What must keep working without the file system.
             let mut random = [0u8; 16];
-            lines.push(outcome("random_bytes", rabbithole_sandbox::random_bytes(&mut random)));
-            rabbithole_engine::scripting::fill_random(&mut random);
+            lines.push(outcome("random_bytes", rabbithole_engine::scripting::fill_random(&mut random)));
             out.send(&ToBrowser::TestReport { lines });
         }
     }

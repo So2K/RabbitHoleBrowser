@@ -483,6 +483,52 @@ fn http_cache_revalidation() {
 }
 
 #[test]
+fn orb_inspects_the_original_body_before_filtering_sync_fetch_and_cached_responses() {
+    let page = serve(Arc::new(|_| (200, vec![], vec![])));
+    let api = serve(Arc::new(|req| {
+        let body = if req.path == "/data" { &br#"{"value":1}"#[..] } else { b"window.value = 1;" };
+        (200, hv(&[("Content-Type", "text/plain"), ("Cache-Control", "max-age=600")]), body.to_vec())
+    }));
+    let mut f = fetcher();
+    f.orb = true;
+    let get = |path| Request::get(api.url(path)).with_referer(page.url("/")).with_dest(Destination::Empty).with_mode(RequestMode::NoCors, CredentialsMode::Omit);
+    for _ in 0..2 {
+        assert!(matches!(f.fetch_api(&get("/data")), Err(FetchError::Other(why)) if why.contains("ORB")));
+        let mut allowed = f.request_stream(&get("/script")).unwrap();
+        assert_eq!(allowed.status, 0);
+        assert!(allowed.headers.is_empty());
+        assert_eq!(allowed.content_length, None);
+        assert_eq!(allowed.reader.read(&mut [0; 1]).unwrap(), 0);
+    }
+    assert_eq!(api.requests().len(), 2, "the second pair came from the HTTP cache");
+}
+
+#[test]
+fn orb_media_ranges_are_scoped_to_the_brokers_network_context() {
+    let page = serve(Arc::new(|_| (200, vec![], vec![])));
+    let api = serve(Arc::new(|req| {
+        let (range, bytes): (&str, &[u8]) = match req.header("range") {
+            Some("bytes=0-") => ("bytes 0-15/20", b"\0\0\0\x10ftypisom\0\0\0\0"),
+            _ => ("bytes 16-19/20", b"tail"),
+        };
+        (206, hv(&[("Content-Type", "video/mp4"), ("Content-Range", range)]), bytes.to_vec())
+    }));
+    let brokered = || {
+        let mut browser = fetcher();
+        browser.orb = true;
+        let mut client = fetcher();
+        client.network_broker = Some(Arc::new(LocalNetworkBroker { fetcher: browser }));
+        client
+    };
+    let get = |start| Request::get(api.url("/movie")).with_dest(Destination::Video).with_referer(page.url("/")).with_header("Range", &format!("bytes={start}-"));
+    let f = brokered();
+    assert!(matches!(f.request(&get(16)), Err(FetchError::Other(why)) if why.contains("ORB")));
+    assert_eq!(f.request(&get(0)).unwrap().body, b"\0\0\0\x10ftypisom\0\0\0\0");
+    assert!(matches!(brokered().request(&get(16)), Err(FetchError::Other(why)) if why.contains("ORB")));
+    assert_eq!(f.clone().request(&get(16)).unwrap().body, b"tail");
+}
+
+#[test]
 fn cors_semantics() {
     let page = serve(Arc::new(|_req: &Req| (200, vec![], b"page".to_vec())));
     let api = serve(Arc::new(|req: &Req| {

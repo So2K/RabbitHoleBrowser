@@ -45,25 +45,12 @@ pub struct Tab {
     pub pinned: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub(super) embeds: super::embedded::Tree,
     /// No content thread on purpose (restored in the background or
     /// dropped to free memory): it starts and loads the current history
     /// entry when the tab is activated.
     pub discarded: bool,
-    /// The Android preview must be able to explain a failed launch even
-    /// when no renderer is available to paint a document.
-    #[cfg(target_os = "android")]
-    pub renderer_error: Option<super::ipc::recovery::Notice>,
-    /// Browser-owned budget across renderer epochs during a redirect chain.
-    #[cfg(target_os = "android")]
-    pub handoffs: u8,
-    /// Keep a GET retry at the start of the chain, even at the handoff limit.
-    #[cfg(target_os = "android")]
-    pub initial_get: Option<Url>,
-    /// Retain the history action of a pending GET across an explicit retry.
-    #[cfg(target_os = "android")]
-    pub retry_push: bool,
     /// Scroll position to restore once a discarded tab has reloaded.
     pub restore_scroll: Option<(f32, f32)>,
     /// Pages the UI generated (`LoadHtml`) that have not committed yet: their
@@ -77,6 +64,12 @@ pub struct Tab {
     /// (a POST): the commit backstop never replays it (see
     /// `App::commit_needs_swap`).
     pub nav_not_replayable: bool,
+    /// Browser-owned state of one redirect chain. Never retain POST data.
+    pub handoffs: u8,
+    pub initial_get: Option<Url>,
+    pub retry_push: bool,
+    /// A native notice has no content process or interactive page beneath it.
+    pub(super) isolation_notice: Option<super::site_navigation::Notice>,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -133,21 +126,17 @@ impl Tab {
             id,
             pinned: false,
             content: None,
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),
             discarded: false,
-            #[cfg(target_os = "android")]
-            renderer_error: None,
-            #[cfg(target_os = "android")]
-            handoffs: 0,
-            #[cfg(target_os = "android")]
-            initial_get: None,
-            #[cfg(target_os = "android")]
-            retry_push: false,
             restore_scroll: None,
             generated_docs: 0,
             redirect_swapped: false,
             nav_not_replayable: false,
+            handoffs: 0,
+            initial_get: None,
+            retry_push: false,
+            isolation_notice: None,
             frame: None,
             title: String::from("New tab"),
             current_url: None,
@@ -179,8 +168,8 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
-        #[cfg(target_os = "android")]
-        if self.embeds.route(&msg, self.scroll) { return; }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
             c.send(msg);
         }
@@ -292,7 +281,7 @@ impl Tab {
 
     /// Clear per-page UI state when a new document replaces the old one.
     pub fn reset_page_state(&mut self) {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.embeds = Default::default(); }
         self.find.count = 0;
         self.find.current = 0;

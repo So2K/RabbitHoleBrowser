@@ -18,6 +18,8 @@
 //! click-text TEXT      (script click on the first link or button with that text)
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
+//! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
 //! ```
@@ -28,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -38,7 +41,7 @@ use rabbithole_engine::Modifiers;
 use super::content::{FromContent, Sink, ToContent};
 use super::ipc::sites;
 use super::{App, GuiOptions};
-use crate::profile::Profile;
+use crate::profile::PrivateProfile;
 
 const FRAME: Duration = Duration::from_millis(16);
 /// Time a click, key or navigation gets to start a load before `wait-load`.
@@ -56,6 +59,18 @@ fn wheel_input(arg: &str) -> Result<[f32; 4], &'static str> {
         return Err("wheel needs X Y DX DY");
     }
     Ok(out)
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
+fn frame_expectation(arg: &str) -> Result<(usize, Duration), &'static str> {
+    let mut args = arg.split_whitespace();
+    let count = args.next().and_then(|s| s.parse().ok()).ok_or("expect-frames needs a count")?;
+    let seconds = args.next().unwrap_or("20").parse::<f64>().ok().filter(|s| (0.0..=600.0).contains(s))
+        .ok_or("expect-frames timeout must be between 0 and 600 seconds")?;
+    if args.next().is_some() {
+        return Err("expect-frames needs a count and optional seconds");
+    }
+    Ok((count, Duration::from_secs_f64(seconds)))
 }
 
 /// Log lines about refused requests and protocol trouble (stderr is teed).
@@ -95,7 +110,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     #[cfg(unix)]
     tee_stderr();
-    let mut session = Session::new(shots, true);
+    let mut session = Session::new(shots, true)?;
     session.run_script(&text);
     // Let the log thread catch up with the renderers' last lines.
     #[cfg(unix)]
@@ -113,7 +128,7 @@ pub(crate) struct Session {
     pub(crate) app: App,
     rx: Receiver<Msg>,
     shots: Option<PathBuf>,
-    profile_dir: PathBuf,
+    owner: PrivateProfile,
     last_paint: Instant,
     /// The tab and epoch whose `EvalResult` the driver is waiting for.
     pending_eval: Option<(u64, u64)>,
@@ -127,11 +142,10 @@ pub(crate) struct Session {
 impl Session {
     /// `real`: the binary's own run (loads the filter lists and tells the
     /// renderer host about the profile); tests leave both out.
-    pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Session {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("rh-session-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
-        let _ = std::fs::remove_dir_all(&dir);
-        let profile = Profile::at(&dir);
+    pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Result<Session, String> {
+        let owner = PrivateProfile::new().map_err(|e| format!("session profile: {:?}", e.kind()))?;
+        let profile = owner.profile();
+        let dir = profile.dir.clone();
         if real {
             rabbithole_engine::net::blocker::configure_profile(&dir);
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -145,21 +159,20 @@ impl Session {
             }
         });
         let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
-        app.lists_dir = dir.clone();
+        app.lists_dir = dir;
         app.new_tab(None, false);
-        let mut s = Session { app, rx, shots, profile_dir: dir, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
+        let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
         s.pump(Duration::from_millis(500));
-        s
+        Ok(s)
     }
 
     /// Stop every tab (its renderer) and delete the profile.
     pub(crate) fn finish(self) {
-        let dir = self.profile_dir.clone();
         drop(self.app);
         #[cfg(windows)]
         super::ipc::host::shutdown_renderers();
         std::thread::sleep(Duration::from_millis(300));
-        let _ = std::fs::remove_dir_all(dir);
+        drop(self.owner);
     }
 
     // ------------------------------------------------------------ the loop
@@ -167,6 +180,8 @@ impl Session {
     /// One turn of the event loop: wait up to a frame for a message, hand
     /// over everything queued, paint at most every 16 ms.
     fn step(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let _ = self.app.check_embedded_loads();
         if let Ok(m) = self.rx.recv_timeout(FRAME) {
             self.on_message(m);
             while let Ok(m) = self.rx.try_recv() {
@@ -215,6 +230,10 @@ impl Session {
             }
         }
         let current = self.app.tab_index(tab).and_then(|i| self.app.tabs[i].content.as_ref()).is_some_and(|c| c.epoch == epoch);
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let current = current || (matches!(&msg, FromContent::Crashed(_)) && self.app.tabs.iter().any(|t| {
+            t.embeds.live_frames().any(|(c, _)| c.tab_id == tab && c.epoch == epoch)
+        }));
         match &msg {
             FromContent::Frame(_) if current => self.stats.frames += 1,
             FromContent::Crashed(why) if current => {
@@ -235,6 +254,8 @@ impl Session {
             if let Some(pid) = now.0 {
                 self.stats.pids.insert(pid);
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            self.stats.pids.extend(t.embeds.live_frames().filter_map(|(c, _)| c.renderer_pid()));
             match self.seen.get(&t.id) {
                 Some(old) if old.1 != now.1 && old.2 != now.2 => self.stats.swaps += 1,
                 _ => {}
@@ -387,6 +408,21 @@ impl Session {
             }
             "key" => {
                 need("a key name")?;
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                {
+                    use winit::keyboard::NamedKey;
+                    if self.app.embedded_select_key(match arg {
+                        "ArrowUp" => Some(NamedKey::ArrowUp),
+                        "ArrowDown" => Some(NamedKey::ArrowDown),
+                        "Enter" => Some(NamedKey::Enter),
+                        "Space" => Some(NamedKey::Space),
+                        "Escape" => Some(NamedKey::Escape),
+                        _ => None,
+                    }) {
+                        self.pump(SETTLE);
+                        return Ok(String::new());
+                    }
+                }
                 if self.app.ui_focus == super::UiFocus::Url && arg == "Enter" {
                     self.app.submit_url_field();
                 } else {
@@ -403,15 +439,25 @@ impl Session {
                 need("JavaScript")?;
                 self.eval(arg)
             }
-            "expect-eval" => {
-                let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or("expect-eval needs JS and the expected text")?;
-                let got = self.eval(js.trim())?;
-                let plain = got.trim().trim_matches('"').trim_matches('\'');
-                if got.trim() == expected || plain == expected {
-                    Ok(got)
-                } else {
-                    Err(format!("expected {expected}, got {got}"))
+            "expect-eval" | "wait-eval" => {
+                let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or_else(|| format!("{cmd} needs JS and the expected text"))?;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let got = self.eval(js.trim())?;
+                    let plain = got.trim().trim_matches('"').trim_matches('\'');
+                    if got.trim() == expected || plain == expected {
+                        return Ok(got);
+                    }
+                    if cmd == "expect-eval" || Instant::now() >= deadline {
+                        return Err(format!("expected {expected}, got {got}"));
+                    }
+                    self.pump(FRAME);
                 }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            "expect-frames" => {
+                let (count, limit) = frame_expectation(arg)?;
+                self.expect_frames(count, limit)
             }
             "expect-url" => {
                 need("a text")?;
@@ -453,6 +499,41 @@ impl Session {
             }
             other => Err(format!("unknown command `{other}`")),
         }
+    }
+
+    /// Check the browser-owned tree. A pending handle counts as live, so a
+    /// pending denial cannot satisfy zero, and a commit without pixels cannot
+    /// satisfy a positive expectation. Same-site children may share a worker,
+    /// but no embedded worker may belong to any open top-level tab.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn expect_frames(&mut self, count: usize, limit: Duration) -> Result<String, String> {
+        if !sites::active() {
+            return Err("expect-frames requires site renderer processes".into());
+        }
+        let owner = self.app.tab().ok_or("no active tab")?.id;
+        let mut observed = String::new();
+        let ready = self.pump_until(limit, |s| {
+            let Some(tab) = s.app.tab().filter(|t| t.id == owner) else { return false };
+            let frames = tab.embeds.live_frames().collect::<Vec<_>>();
+            let painted = frames.iter().filter(|(_, raster)| *raster).count();
+            let pids = frames.iter().filter_map(|(c, _)| c.renderer_pid()).collect::<Vec<_>>();
+            let top = s.active_pid();
+            observed = format!("top={top:?} live={} painted={painted} pids={pids:?}", frames.len());
+            if top.is_none() || tab.is_loading() || tab.frame.is_none() || frames.len() != count || painted != count || pids.len() != count {
+                return false;
+            }
+            let mut tops = s.app.tabs.iter().filter_map(|t| t.content.as_ref()?.renderer_pid());
+            !tops.any(|pid| pids.contains(&pid))
+        });
+        if !ready {
+            return Err(format!("expected {count} isolated frames within {limit:?}, observed {observed}"));
+        }
+        let tab = self.app.tab().ok_or("no active tab")?;
+        for (c, _) in tab.embeds.live_frames() {
+            let layers = c.sandbox_layers().map(|l| l.join("+")).unwrap_or_default();
+            println!("  isolated-frame pid={} site={} sandbox={}", c.renderer_pid().unwrap_or_default(), c.site().unwrap_or("-"), layers);
+        }
+        Ok(observed)
     }
 
     /// Evaluate script in the active tab and wait for the result.
@@ -647,7 +728,16 @@ fn tee_stderr() {
 
 #[cfg(test)]
 mod tests {
-    use super::{js_string, wheel_input};
+    use super::{frame_expectation, js_string, wheel_input};
+
+    #[test]
+    fn frame_expectations_require_a_count_and_a_bounded_timeout() {
+        assert_eq!(frame_expectation("0"), Ok((0, std::time::Duration::from_secs(20))));
+        assert_eq!(frame_expectation("2 0.25"), Ok((2, std::time::Duration::from_millis(250))));
+        for bad in ["", "-1", "1.5", "1 inf", "1 NaN", "1 -2", "1 601", "1 2 3"] {
+            assert!(frame_expectation(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn wheel_requires_four_finite_coordinates_and_deltas() {
@@ -762,6 +852,57 @@ mod process_tests {
         let _ = conn.write_all(reply.as_bytes());
     }
 
+    #[test]
+    fn full_site_pool_preserves_forms_and_does_not_fetch_blocked_sites() {
+        let _host = TestHost::new(ProcessModel::Site, 1);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a
+wait-load 20
+newtab http://127.0.0.1:{p}/a
+wait-load 20
+eval document.querySelector('input').value='keep'")), 0);
+        // Capacity denial must leave the painted, editable document in
+        // place, including the interval before the next renderer message.
+        let idx = s.app.active;
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tabs[idx].frame.is_some()));
+        let tab = &s.app.tabs[idx];
+        let epoch = tab.content.as_ref().unwrap().epoch;
+        let pixels = tab.frame.as_ref().unwrap().canvas.clone();
+        let document = tab.document;
+        assert!(!s.app.ensure_process(idx, Some("http://localhost".into())));
+        let tab = &s.app.tabs[idx];
+        assert_eq!(tab.content.as_ref().unwrap().epoch, epoch);
+        assert!(Arc::ptr_eq(&tab.frame.as_ref().unwrap().canvas, &pixels));
+        drop(pixels);
+        assert_eq!(tab.document, document);
+        assert_eq!(s.run_script(&format!("click-text send
+wait-load 20
+expect-eval document.querySelector('input').value keep
+expect-process-key http://127.0.0.1
+newtab http://localhost:{p}/b
+wait-load 20
+expect-process-key -
+expect-tabs 3")), 0);
+        assert_eq!(server.count("POST", "/post307"), 0);
+        assert_eq!(server.count("GET", "/b"), 0);
+        assert!(s.active_pid().is_none());
+        assert_eq!(s.app.tab().unwrap().isolation_notice, Some(crate::gui::site_navigation::Notice::Full));
+        assert_eq!(s.run_script("tab 0
+close-tab
+close-tab
+wait 0.3
+expect-process-key -
+reload
+wait-load 20
+expect-process-key http://localhost
+expect-eval document.title B"), 0);
+        assert_eq!(server.count("GET", "/b"), 1);
+        assert_eq!(server.count("POST", "/post307"), 0);
+        assert_eq!(s.stats.crashes, 0);
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
@@ -770,7 +911,7 @@ mod process_tests {
         let _host = TestHost::new(ProcessModel::Site, 12);
         let server = Server::start();
         let p = server.port;
-        let mut s = Session::new(None, false);
+        let mut s = Session::new(None, false).unwrap();
 
         // Omnibox navigation to A, link click to B: a process of its own.
         assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-url /a\nexpect-process-key http://127.0.0.1*\nexpect-eval document.title A\ntabs")), 0);
@@ -801,6 +942,7 @@ mod process_tests {
         s.pump(Duration::from_millis(300));
         assert_ne!(s.active_pid().unwrap(), opener_pid, "the cross-site popup has its own process");
         assert_eq!(s.active_key().unwrap(), key_b);
+        assert_eq!(server.count("GET", "/popup"), 1, "the popup loads first in the destination process");
         assert_eq!(s.run_script("tab 0\nexpect-eval window.got hi"), 0);
 
         // An about:blank popup stays with its opener.

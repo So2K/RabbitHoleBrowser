@@ -39,7 +39,6 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     request.referer = Url::parse_absolute("https://parent.test:8443/private/path");
     request.referrer_policy = ReferrerPolicy::Origin;
     post.request = Arc::new(request);
-    post.anchor = RemoteAnchor::Viewport;
     post.forms_disabled = true;
     post.frame_policy = vec!["'self' https://child.test".into()];
     let data = to_bytes(&snapshot(vec![frame(1), post]));
@@ -48,12 +47,11 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(decoded.frames.len(), 2);
     assert_eq!(decoded.frames[0].request.method, "GET");
     assert!(decoded.frames[0].request.body.is_none());
-    assert_eq!(decoded.frames[0].anchor, RemoteAnchor::Document);
     let post = &decoded.frames[1];
     assert_eq!((post.id, post.navigation), (2, 7));
     assert_eq!(post.rect, frame(2).rect);
     assert_eq!(post.clip, frame(2).clip);
-    assert!(post.anchor == RemoteAnchor::Viewport && post.interactive && post.scripts_disabled && post.forms_disabled);
+    assert!(post.interactive && post.scripts_disabled && post.forms_disabled);
     assert_eq!(post.ancestors, [PARENT, TOP]);
     assert_eq!(post.frame_policy, ["'self' https://child.test"]);
     assert_eq!(post.request.dest, Destination::IFrame);
@@ -64,57 +62,120 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(to_bytes(&decoded), data);
 }
 
-#[test]
-fn fixed_placement_neither_grants_input_nor_accepts_unknown_flags() {
-    let mut passive = frame(1);
-    passive.interactive = false;
-    let normal = to_bytes(&snapshot(vec![passive.clone()]));
-    passive.anchor = RemoteAnchor::Viewport;
-    let mut data = to_bytes(&snapshot(vec![passive]));
-    let changed: Vec<_> = (0..data.len()).filter(|&i| data[i] != normal[i]).collect();
-    assert_eq!(changed.len(), 1);
-    let received = from_bytes::<Snapshot>(&data).unwrap().frames.remove(0);
-    assert!(received.anchor == RemoteAnchor::Viewport && !received.interactive);
-    for flag in 6..=255 {
-        data[changed[0]] = flag;
-        assert!(from_bytes::<Snapshot>(&data).is_err());
+fn sticky() -> StickyAnchor {
+    StickyAnchor {
+        border: Rect::new(-8.0, 20.0, 160.0, 120.0),
+        margin: Rect::new(-12.0, 16.0, 168.0, 128.0),
+        container: Rect::new(0.0, 0.0, 320.0, 1200.0),
+        viewport: (320.0, 400.0),
+        inset: [Some(8.5), Some(3.0), Some(0.0), Some(-5.0)],
     }
 }
 
 #[test]
-fn sticky_geometry_is_bounded_and_never_grants_input() {
-    let a = StickyAnchor {
-        border: Rect::new(0., 20., 160., 120.), margin: Rect::new(0., 20., 160., 120.),
-        container: Rect::new(0., 0., 320., 1200.), viewport: (320., 400.),
-        inset: [Some(8.), Some(3.), Some(0.), Some(-5.)],
-    };
-    let mut child = frame(3);
-    child.interactive = false;
-    let base = to_bytes(&snapshot(vec![child.clone()])).len();
-    let size = descriptor_size(&child).unwrap();
-    child.anchor = RemoteAnchor::Sticky(a);
-    let data = to_bytes(&snapshot(vec![child.clone()]));
-    assert_eq!(data.len(), base + STICKY_BYTES);
-    assert_eq!(descriptor_size(&child), Some(size + STICKY_BYTES));
-    let got = from_bytes::<Snapshot>(&data).unwrap().frames.remove(0);
-    assert_eq!(got.anchor, child.anchor);
-    assert!(!got.interactive);
-    for len in 0..data.len() {
-        assert!(from_bytes::<Snapshot>(&data[..len]).is_err());
+fn snapshot_anchor_round_trips_independently_of_interactivity() {
+    let a = sticky();
+    let mixed = StickyAnchor { inset: [None, Some(-2.0), None, Some(4.0)], ..a };
+    let modes = [RemoteAnchor::Document, RemoteAnchor::Viewport, RemoteAnchor::Sticky(a), RemoteAnchor::Sticky(mixed)];
+    for interactive in [false, true] {
+        let frames = modes.into_iter().enumerate().map(|(i, anchor)| RemoteFrame {
+            anchor, interactive, placement_only: i != 0, ..frame(i as u64 + 1)
+        }).collect();
+        let data = to_bytes(&snapshot(frames));
+        let decoded = from_bytes::<Snapshot>(&data).unwrap();
+        assert_eq!(decoded.frames.len(), modes.len());
+        for (i, (child, anchor)) in decoded.frames.iter().zip(modes).enumerate() {
+            assert_eq!(child.anchor, anchor);
+            assert_eq!(child.interactive, interactive);
+            assert_eq!(child.placement_only, i != 0);
+        }
+        assert_eq!(to_bytes(&decoded), data);
     }
-    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 16_777_218.] {
-        for bad in [
-            StickyAnchor { viewport: (invalid, 320.), ..a },
-            StickyAnchor { border: Rect::new(0., invalid, 160., 120.), ..a },
-            StickyAnchor { inset: [None, Some(invalid), None, None], ..a },
-            StickyAnchor { margin: Rect::new(0., 0., -1., 1.), ..a },
-            StickyAnchor { viewport: (320., 0.), ..a },
-        ] {
-            child.anchor = RemoteAnchor::Sticky(bad);
-            assert!(descriptor_size(&child).is_none());
-            assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![child.clone()]))).is_err());
+}
+
+#[test]
+fn snapshot_anchor_rejects_unknown_flags_bad_inset_tags_and_truncation() {
+    let encoded = |anchor| to_bytes(&snapshot(vec![RemoteFrame { anchor, interactive: false, ..frame(1) }]));
+    let mut document = encoded(RemoteAnchor::Document);
+    let viewport = encoded(RemoteAnchor::Viewport);
+    assert_eq!(document.len(), viewport.len());
+    let offset = document.iter().zip(&viewport).position(|(a, b)| a != b).unwrap();
+    assert_eq!((document[offset], viewport[offset]), (0, 2));
+    assert_eq!(document[offset + 1..], viewport[offset + 1..]);
+    for flags in 6..=u8::MAX {
+        document[offset] = flags;
+        assert_eq!(from_bytes::<Snapshot>(&document).unwrap_err(), WireError::Invalid("remote frame placement"));
+    }
+
+    let mut data = encoded(RemoteAnchor::Sticky(sticky()));
+    assert_eq!(data[offset], 4);
+    assert_eq!(data.len(), viewport.len() + STICKY_BYTES);
+    for len in 0..data.len() {
+        assert!(from_bytes::<Snapshot>(&data[..len]).is_err(), "accepted prefix of length {len}");
+    }
+    // Three rectangles and the viewport precede the four present insets.
+    for i in 0..4 {
+        let tag = offset + 1 + 3 * 16 + 8 + i * 5;
+        assert_eq!(data[tag], 1);
+        data[tag] = 2;
+        assert_eq!(from_bytes::<Snapshot>(&data).unwrap_err(), WireError::Invalid("option"));
+        data[tag] = 1;
+    }
+}
+
+#[test]
+fn snapshot_anchor_rejects_bad_geometry_before_selection_and_on_receipt() {
+    let reject = |anchor| {
+        let child = RemoteFrame { anchor: RemoteAnchor::Sticky(anchor), ..frame(3) };
+        assert!(descriptor_size(&child).is_none());
+        assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![child.clone()]))).is_err());
+        let (selected, denied) = Snapshot::select(vec![child, frame(4)], &HashSet::new());
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, 4);
+        assert_eq!(denied, HashSet::from([(3, 7)]));
+    };
+    let a = sticky();
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 16_777_218.0, -16_777_218.0] {
+        reject(StickyAnchor { border: Rect { x: invalid, ..a.border }, ..a });
+        reject(StickyAnchor { margin: Rect { h: invalid, ..a.margin }, ..a });
+        reject(StickyAnchor { container: Rect { y: invalid, ..a.container }, ..a });
+        reject(StickyAnchor { viewport: (invalid, 400.0), ..a });
+        reject(StickyAnchor { viewport: (320.0, invalid), ..a });
+        for i in 0..4 {
+            let mut bad = a;
+            bad.inset[i] = Some(invalid);
+            reject(bad);
         }
     }
+    reject(StickyAnchor { viewport: (0.0, 400.0), ..a });
+    reject(StickyAnchor { viewport: (320.0, -1.0), ..a });
+    reject(StickyAnchor { border: Rect { h: -1.0, ..a.border }, ..a });
+    reject(StickyAnchor { margin: Rect { w: -1.0, ..a.margin }, ..a });
+    reject(StickyAnchor { container: Rect { h: -1.0, ..a.container }, ..a });
+}
+
+#[test]
+fn snapshot_anchor_counts_sticky_geometry_against_the_existing_budget() {
+    let mut child = frame(1);
+    child.request = Arc::new(Request::post(child.request.url.clone(), sample_post()));
+    let per_frame = (MAX_SNAPSHOT - 64) / 4;
+    let padding = per_frame - descriptor_size(&child).unwrap();
+    let body = Arc::make_mut(&mut child.request).body.as_mut().unwrap();
+    body.data.resize(body.data.len() + padding, b'x');
+    assert_eq!(descriptor_size(&child), Some(per_frame));
+
+    let mut frames: Vec<_> = (1..=4).map(|id| RemoteFrame { id, ..child.clone() }).collect();
+    frames[3].anchor = RemoteAnchor::Viewport;
+    let (selected, denied) = Snapshot::select(frames.clone(), &HashSet::new());
+    assert_eq!(selected.len(), 4);
+    assert!(denied.is_empty());
+    assert!(to_bytes(&snapshot(selected)).len() <= MAX_SNAPSHOT);
+
+    frames[3].anchor = RemoteAnchor::Sticky(sticky());
+    assert_eq!(descriptor_size(&frames[3]), Some(per_frame + STICKY_BYTES));
+    let (selected, denied) = Snapshot::select(frames, &HashSet::new());
+    assert_eq!(selected.len(), 3);
+    assert_eq!(denied, HashSet::from([(4, 7)]));
 }
 
 #[test]

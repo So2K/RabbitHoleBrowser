@@ -258,7 +258,7 @@ pub struct Frame {
     #[cfg(target_os = "android")]
     pub hold_scroll: bool,
     /// Only composite remote children belonging to this layout snapshot.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub remote_revision: u64,
     /// Document size (CSS px).
     pub content: (f32, f32),
@@ -506,6 +506,8 @@ mod tests {
             origin: (0.0, 50.0),
             scale: 1.0,
             scroll: (0.0, 60.0),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::WHITE,
             #[cfg(target_os = "android")]
@@ -533,6 +535,8 @@ mod tests {
             origin: (0.0, origin_y),
             scale: 1.0,
             scroll: (0.0, 0.0),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
