@@ -1859,7 +1859,11 @@ impl Worker {
         let span = vp.height + margin_top + margin_bottom;
         let bottom = (oy + span).max(sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
         let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
-        let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
+        // (A whole number of device rows within float error stays that
+        // number: the canvas keeps its height as the origin moves.)
+        let rows = (bottom - oy) * s;
+        let rows = if (rows - rows.round()).abs() < 1e-3 { rows.round() } else { rows.ceil() };
+        let h = rows.clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
         let origin = (sx, oy);
         let fixed = page.layout.has_sticky_or_fixed();
