@@ -227,6 +227,32 @@ fn sizing_keyword(l: Length) -> bool {
     }
 }
 
+/// Quirks mode: whether a percentage (or other containing-block relative)
+/// height in `b`'s subtree resolves through `b`: on a child, or on a
+/// descendant reached through automatic-height blocks and inlines that pass
+/// the containing block's height on (the percentage height calculation
+/// quirk). Conservative: it may answer `true` for a box that ends up not
+/// passing its height. Memoized per box.
+fn quirk_percent_inside(b: &LayoutBox) -> bool {
+    if let Some(v) = b.quirk_percent.get() {
+        return v;
+    }
+    let v = b.children.iter().any(|c| {
+        c.style.height.has_percent()
+            || c.style.min_height.has_percent()
+            || c.style.max_height.has_percent()
+            || (c.flow != Flow::Absolute
+                && !c.wm_wrapper
+                && c.style.height.is_auto()
+                && (c.kind == BoxKind::Inline
+                    || (matches!(c.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
+                        && matches!(c.formatting, Formatting::Block | Formatting::Inline)))
+                && quirk_percent_inside(c))
+    });
+    b.quirk_percent.set(Some(v));
+    v
+}
+
 /// The content height of a `stretch` box in a containing block of
 /// content height `cb_h`: its margin box fills it, except in block flow,
 /// where the block-axis margins are ignored for the sizing (CSS Sizing 4).
@@ -1160,7 +1186,12 @@ impl<'a> Layouter<'a> {
             && b.flow != Flow::Absolute
             && style.height.is_auto()
             && matches!(b.formatting, Formatting::Block | Formatting::Inline)
-            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock);
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock)
+            // (Only when a percentage height inside uses it, as for anonymous
+            // blocks above: otherwise the layout cache stays keyed on an
+            // indefinite height, and a measured grid or flex item reuses its
+            // stretched layout.)
+            && quirk_percent_inside(b);
         let inner_cb = Cb {
             x: b.content_rect.x,
             width: content_w,

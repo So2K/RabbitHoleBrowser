@@ -397,6 +397,10 @@ pub struct LayoutBox {
     /// Cleared whenever the contents are laid out again or moved relative
     /// to the box.
     pub(crate) contents_fp: std::cell::Cell<Option<u64>>,
+    /// Memoized `block::quirk_percent_inside` (quirks mode only). The answer
+    /// depends only on the subtree's kinds and styles, which a reused box
+    /// keeps.
+    pub(crate) quirk_percent: std::cell::Cell<Option<bool>>,
     /// Used per-axis subgrid inputs. Computed styles retain the CSS request.
     pub(crate) grid_columns: Option<crate::grid::subgrid::AxisInheritance>,
     pub(crate) grid_rows: Option<crate::grid::subgrid::AxisInheritance>,
@@ -533,6 +537,7 @@ impl LayoutBox {
             flex_content_cache: None,
             layout_cache: None,
             contents_fp: std::cell::Cell::new(None),
+            quirk_percent: std::cell::Cell::new(None),
             grid_columns: None,
             grid_rows: None,
             subgrid_baselines: None,
