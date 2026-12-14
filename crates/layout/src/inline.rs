@@ -2093,6 +2093,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
+    /// Whether the atomic inline `c` is a form control or replaced image.
+    fn keeps_at_clamp(&self, c: usize) -> bool {
+        let b = &self.children[c];
+        b.kind == crate::tree::BoxKind::Image || self.lay.control_kind(b) != crate::block::CONTROL_NONE
+    }
+
     /// Truncate the current line to make room for its overflow marker
     /// (`text-overflow` / line clamping).
     fn ellipsize(&mut self, clamp: bool) {
@@ -2135,7 +2141,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 PFKind::Text { text, item } => (last.x, *item, text.clone()),
                 // The first atomic inline of a line is clipped, never
                 // replaced by the marker (CSS Overflow 3 §text-overflow).
-                PFKind::Box(_) if !clamp && self.cur.frags.len() == 1 => break,
+                // Form controls and replaced boxes at the clamp point stay
+                // visible; the marker follows them. An empty-line inline
+                // block is displaced by the block ellipsis.
+                PFKind::Box(c) if self.cur.frags.len() == 1 && (!clamp || self.keeps_at_clamp(*c)) => break,
                 PFKind::Box(_) => {
                     self.cur.frags.pop();
                     continue;

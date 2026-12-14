@@ -11,7 +11,7 @@ use rabbithole_style::{BoxSizing, Clear, ComputedStyle, Edges, ItemAlign, Length
 use std::collections::HashMap;
 
 // `LayoutBox::control` values.
-const CONTROL_NONE: u8 = 1;
+pub(crate) const CONTROL_NONE: u8 = 1;
 const CONTROL_TEXTAREA: u8 = 2;
 const CONTROL_INPUT: u8 = 3;
 const CONTROL_SELECT: u8 = 4;
@@ -595,7 +595,7 @@ impl<'a> Layouter<'a> {
     /// the box: layout asks for every box, and the element's tag is
     /// usually not in the cache.
     #[inline]
-    fn control_kind(&self, b: &LayoutBox) -> u8 {
+    pub(crate) fn control_kind(&self, b: &LayoutBox) -> u8 {
         match b.control.get() {
             0 => {
                 let k = match b.node.and_then(|n| self.ctx.doc.tag(n)) {
