@@ -1681,7 +1681,12 @@ fn apply_declarations(
                 size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
             }
             "font" => {
-                if let Some(parsed) = parse_font_shorthand(value) {
+                if wide_keyword(value).is_some() {
+                    // `font: inherit` sets the size too (in order with the
+                    // other declarations of it).
+                    size_declared = true;
+                    size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
+                } else if let Some(parsed) = parse_font_shorthand(value) {
                     if let Some(size) = parsed.size {
                         size_declared = true;
                         size_keyword = apply_font_size(&size, &mut style, parent, &parent_ctx);
@@ -4561,7 +4566,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             fresh.transform_specified = true;
             *style = fresh;
         } else {
+            // (The size was settled in pass 1, in cascade order.)
+            let size = (name == "font").then(|| (style.font_size, style.font_size_keyword));
             copy_property(name, from, style);
+            if let Some((px, keyword)) = size {
+                style.font_size = px;
+                style.font_size_keyword = keyword;
+            }
             for &side in border_color_sides(name) {
                 track_current_color(style, parent, BORDER_COLORS[side], value);
             }
@@ -5837,6 +5848,17 @@ mod tests {
         assert_eq!(span.color, Color::rgb(0, 0, 255));
         assert_eq!(span.display, Display::Block);
         assert_eq!(span.display_before_blockification, Display::Inline);
+    }
+
+    #[test]
+    fn font_inherit_does_not_override_a_more_specific_font_size() {
+        let (doc, t) = styled(
+            "<div class=x><p class=a>x</p></div>",
+            ".x * { font: inherit } p.a { font: 40px serif } div { font-size: 30px }",
+        );
+        assert_eq!(style_of(&doc, &t, "p").font_size, 40.0);
+        let (doc, t) = styled("<div><p>x</p></div>", "div { font-size: 30px } p { font: inherit }");
+        assert_eq!(style_of(&doc, &t, "p").font_size, 30.0);
     }
 
     #[test]
