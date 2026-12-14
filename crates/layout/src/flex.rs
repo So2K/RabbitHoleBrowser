@@ -178,6 +178,8 @@ struct FlexItem {
     main_definite: bool,
     /// Whether the cross size property is `auto` (stretchable).
     cross_auto: bool,
+    /// Free cross space shared by auto cross-axis margins (their used values).
+    auto_free: f32,
     /// The item is stretched to its line (stretch alignment, auto cross
     /// size, no auto cross margins).
     stretches: bool,
@@ -560,6 +562,7 @@ impl<'a> Layouter<'a> {
                 let free_cross = lc - outer;
                 let mut stretch_to: Option<f32> = None;
                 let offset = if (ma || mb) && free_cross > 0.0 {
+                    it.auto_free = free_cross;
                     if ma && mb {
                         free_cross / 2.0
                     } else if ma {
@@ -640,6 +643,25 @@ impl<'a> Layouter<'a> {
             };
             child.translate(x - child.rect.x, y - child.rect.y);
             child.margin = it.margin;
+            // Auto cross-axis margins take the free space (their used values).
+            if it.auto_free > 0.0 && !flip_cross {
+                let (ma, mb) = it.edges.autos(other(axis));
+                let (a, z) = match (ma, mb) {
+                    (true, true) => (it.auto_free / 2.0, it.auto_free / 2.0),
+                    (true, false) => (it.auto_free, 0.0),
+                    _ => (0.0, it.auto_free),
+                };
+                match axis {
+                    Axis::Row => {
+                        child.margin.top += a;
+                        child.margin.bottom += z;
+                    }
+                    Axis::Column => {
+                        child.margin.left += a;
+                        child.margin.right += z;
+                    }
+                }
+            }
         }
 
         // Absolutely positioned children: their static position is that of
@@ -948,6 +970,7 @@ impl<'a> Layouter<'a> {
             must_relayout: false,
             main_definite: basis.is_some() || transferred.is_some() || !matches!(b.children[idx].formatting, crate::tree::Formatting::Block | crate::tree::Formatting::Inline),
             cross_auto,
+            auto_free: 0.0,
             align,
             align_safe: mods.safe,
             last_baseline: mods.last && align == ItemAlign::Baseline,

@@ -366,3 +366,14 @@ fn boxless_width_and_height_resolve_to_computed_values() {
     assert_eq!(get(&engine, &mut page, "contentsH", "height"), "30px");
     assert_eq!(get(&engine, &mut page, "visible", "width"), "100px");
 }
+
+#[test]
+fn auto_margins_resolve_to_used_values() {
+    let (engine, mut page) = load(r#"
+      <div style="display:flex;width:200px;height:100px"><p id=a style="margin:auto;width:50px;height:20px"></p></div>
+      <div id=b style="width:100px;margin:0 auto"></div>
+      <div id=c style="display:none;margin:auto"></div>
+    "#);
+    let s = eval(&engine, &mut page, "var g = id => getComputedStyle(document.getElementById(id)); [g('a').marginTop, g('a').marginLeft, g('b').marginLeft, g('c').marginLeft].join(',')");
+    assert_eq!(s, "40px,75px,350px,auto");
+}
