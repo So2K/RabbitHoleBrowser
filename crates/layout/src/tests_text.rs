@@ -276,3 +276,13 @@ fn word_spacing_applies_to_no_break_spaces_and_letter_spacing_to_spaces() {
     // space itself carries its 3px: width grows by two spacings.
     assert!((end(&c) - end(&d) - 6.0).abs() < 0.5, "{} {}", end(&c), end(&d));
 }
+
+#[test]
+fn forced_word_breaks_keep_grapheme_clusters_whole() {
+    let fx = Fx::new("<div id=d style='width:13px;overflow-wrap:break-word'>ae&#x301;bc</div>");
+    let t = fx.layout();
+    for l in lines(fx.block(&t, "d")) {
+        let first = l.first().map(|f| f.0.chars().next().unwrap()).unwrap();
+        assert_ne!(first, '\u{301}', "{l:?}");
+    }
+}

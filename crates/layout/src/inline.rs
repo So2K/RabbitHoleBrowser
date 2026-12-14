@@ -289,6 +289,12 @@ fn attaches_to_previous(c: char) -> bool {
     )
 }
 
+/// Does `c` continue the grapheme cluster of the character before it
+/// (combining marks, ZWJ, emoji modifiers, the Thai and Lao sara am)?
+fn extends_cluster(c: char) -> bool {
+    attaches_to_previous(c) || matches!(c as u32, 0x0E33 | 0x0EB3 | 0x200D | 0x1F3FB..=0x1F3FF) || matches!(lb::class(c), lb::Lb::CM | lb::Lb::ZWJ)
+}
+
 /// `text-autospace` applies between `a` and `b`: an ideograph next to a
 /// letter or digit of another script.
 fn autospace_between(a: char, b: char) -> bool {
@@ -1675,8 +1681,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
                 break;
             }
+            // Only whole grapheme clusters are kept.
+            if text[end..].chars().next().is_some_and(extends_cluster) || ch == '\u{200D}' {
+                continue;
+            }
             let w = self.lay.measurer.width(font, size, &text[..end]) + ls * count as f32;
-            if w <= avail + 0.01 || (force && count == 1) {
+            if w <= avail + 0.01 || (force && best_end == 0) {
                 best_end = end;
                 best_w = w;
             } else {
