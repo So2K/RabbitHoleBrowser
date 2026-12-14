@@ -400,6 +400,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "cancelFetch", 2, crate::fetch::cancel_fetch);
     realm.define_method(n, "swFetchResponse", 2, fetch_response);
     realm.define_method(n, "swFetchFailed", 1, fetch_failed);
+    realm.define_method(n, "swRequestSignal", 2, request_signal);
     realm.define_method(n, "swFetchFallback", 1, fetch_fallback);
     realm.define_method(n, "swFetchDone", 1, fetch_done);
     realm.define_method(n, "cacheOperation", 4, cache_operation);
@@ -589,6 +590,12 @@ fn fetch_failed(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
     if let Ok((store, id)) = fetch_identity(realm, args) { let mut s = store.borrow_mut(); let task = s.fetches.get_mut(&id).unwrap(); if !task.cancelled.get() { task.result = Some(Err("Service worker respondWith rejected or returned an invalid response".into())); } }
     Ok(Value::Undefined)
 }
+fn request_signal(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if let (Some(request), Some(signal)) = (args.first().and_then(Value::as_object), args.get(1)) {
+        if realm.obj(request).class_name() == Some("Request") { crate::fetch::set_request_slot(realm, request, "signal", signal.clone()); }
+    }
+    Ok(Value::Undefined)
+}
 fn fetch_fallback(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (store, id) = fetch_identity(realm, args)?;
     store.borrow_mut().fetches.get_mut(&id).unwrap().fallback = true;
@@ -641,7 +648,7 @@ fn pump_fetches(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut Run
             let mode = match req.mode { Some(rabbithole_net::RequestMode::Navigate) => "navigate", Some(rabbithole_net::RequestMode::NoCors) => "no-cors", Some(rabbithole_net::RequestMode::SameOrigin) => "same-origin", _ => "cors" };
             let credentials = match req.credentials { rabbithole_net::CredentialsMode::Omit => "omit", rabbithole_net::CredentialsMode::Include => "include", _ => "same-origin" };
             let redirect = match req.redirect { rabbithole_net::RedirectMode::Manual => "manual", rabbithole_net::RedirectMode::Error => "error", _ => "follow" };
-            for (name, value) in [("mode", mode), ("credentials", credentials), ("redirect", redirect), ("destination", req.dest.as_str())] { realm.define_property(o, name, Value::str(value), ALL); }
+            for (name, value) in [("mode", mode), ("credentials", credentials), ("redirect", redirect), ("destination", req.dest.as_str())] { crate::fetch::set_request_slot(realm, o, name, Value::str(value)); }
             let client_id = client.to_string();
             let hook = state().borrow().protos.get("__sw_fetch").copied();
             if let Some(hook) = hook {

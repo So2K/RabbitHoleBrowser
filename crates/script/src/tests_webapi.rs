@@ -5205,3 +5205,57 @@ fn video_fullscreen_and_the_orientation_lock() {
     assert_eq!(run(&mut env, &mut host, "console.log(document.fullscreenElement, v.webkitDisplayingFullscreen)"), vec!["null false"]);
     crate::set_orientation_supported(false);
 }
+
+const SPOOF_REQUEST: &str = r#"
+    function spoof(r) {
+      for (const [k, v] of [['url', 'https://example.test/spoofed'], ['method', 'POST'], ['bodyUsed', true], ['mode', 'no-cors'],
+        ['body', new ReadableStream()], ['headers', new Headers({ 'x-spoof': '1' })], ['credentials', 'omit'], ['redirect', 'error'],
+        ['cache', 'no-store'], ['referrer', 'https://example.test/x'], ['referrerPolicy', 'no-referrer'], ['keepalive', true], ['signal', {}]])
+        Object.defineProperty(r, k, { get() { return v; }, configurable: true });
+      return r;
+    }
+"#;
+
+/// fetch() and new Request() read a Request input's internal state, not
+/// properties a script defined on the instance.
+#[test]
+fn fetch_request_input_ignores_instance_overrides() {
+    let (mut env, mut host) = setup("<div></div>");
+    let data = "data:application/json;base64,eyJhIjoxfQ==";
+    env.fetches.insert(data.into(), (200, "application/json".into(), r#"{"a":1}"#.into()));
+    let out = run(&mut env, &mut host, &format!(r#"{SPOOF_REQUEST}
+        const P = spoof(new Request("{data}"));
+        fetch(P).then(async r => console.log('res', r.status, r.url === "{data}", JSON.stringify(await r.json())), e => console.log('err', String(e)));
+    "#));
+    assert_eq!(out, vec![r#"res 200 true {"a":1}"#], "{out:?}");
+
+    // new Request(spoofed) copies the internal values; init still overrides.
+    let out = run(&mut env, &mut host, &format!(r#"{SPOOF_REQUEST}
+        const Q = spoof(new Request("https://example.test/real", {{ method: 'PUT', headers: {{ 'x-real': 'yes' }}, body: 'abc', mode: 'same-origin', credentials: 'include' }}));
+        const a = new Request(Q);
+        console.log(a.url, a.method, a.headers.get('x-real'), a.headers.get('x-spoof'), a.mode, a.credentials, a.redirect, a.cache, a.keepalive);
+        const b = new Request(spoof(new Request("https://example.test/real", {{ method: 'PUT', body: 'abc', mode: 'same-origin', credentials: 'include' }})), {{ method: 'DELETE', mode: 'cors' }});
+        console.log(b.url, b.method, b.mode, b.credentials);
+        const c = new Request(spoof(new Request("https://example.test/real", {{ body: 'x', method: 'POST' }})), {{ method: 'PUT' }});
+        console.log(c.url, c.method);
+    "#));
+    assert_eq!(out, vec!["https://example.test/real PUT yes null same-origin include follow default false", "https://example.test/real DELETE cors include", "https://example.test/real PUT"], "{out:?}");
+}
+
+#[test]
+fn fetch_request_input_sends_internal_request() {
+    let (mut env, mut host) = setup("<div></div>");
+    env.background_requests = Some(Vec::new());
+    run(&mut env, &mut host, &format!(r#"{SPOOF_REQUEST}
+        const R = spoof(new Request("https://example.test/real", {{ method: 'PUT', headers: {{ 'x-real': 'yes' }}, body: 'payload' }}));
+        fetch(R).catch(e => console.log('err', String(e)));
+    "#));
+    let pending = env.background_requests.take().unwrap();
+    assert_eq!(pending.len(), 1);
+    let req = &pending[0].0;
+    assert_eq!(req.url.to_string(), "https://example.test/real");
+    assert_eq!(req.method, "PUT");
+    assert!(req.headers.iter().any(|(n, v)| n.eq_ignore_ascii_case("x-real") && v.as_bytes() == b"yes"));
+    assert!(!req.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-spoof")));
+    assert_eq!(req.body.as_ref().map(|b| b.data.clone()), Some(b"payload".to_vec()));
+}
