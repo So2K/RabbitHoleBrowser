@@ -408,6 +408,37 @@ impl Margins {
     }
 }
 
+/// Floats whose position still depends on the margins adjoining them (no
+/// in-flow content separates them from the current position).
+#[derive(Debug, Clone, Copy, Default)]
+struct AdjFloats {
+    /// 1: left floats, 2: right floats.
+    sides: u8,
+    /// Sum of the floats' known margin-box widths.
+    width: f32,
+    /// Lowest margin-box bottom.
+    bottom: f32,
+}
+
+impl AdjFloats {
+    fn add(&mut self, f: &LayoutBox, cbw: f32) {
+        self.sides |= if f.flow == Flow::FloatLeft { 1 } else { 2 };
+        let s = &f.style;
+        if let Some(w) = s.width.resolve(cbw) {
+            let m = resolve_edges(&s.margin, cbw);
+            let w = if s.box_sizing == BoxSizing::BorderBox { w } else { w + horizontal_extras(s, cbw) };
+            self.width += w + m.left + m.right;
+        }
+        self.bottom = self.bottom.max(f.rect.bottom() + f.margin.bottom);
+    }
+
+    fn merge(&mut self, o: AdjFloats) {
+        self.sides |= o.sides;
+        self.width += o.width;
+        self.bottom = self.bottom.max(o.bottom);
+    }
+}
+
 /// Does a length used for `height`/`min-height` resolve to zero or auto
 /// (percentages against an indefinite containing block are auto)?
 fn zero_or_auto_height(l: Length, cb_h: Option<f32>) -> bool {
@@ -749,12 +780,30 @@ impl<'a> Layouter<'a> {
         let inner_h = self.inner_height_estimate(b, cb_h);
         let mut empty_children = Margins::default();
         let mut leading_margins = Margins::default();
-        for child in b.children.iter().filter(|child| child.is_in_flow()) {
+        let mut adj = AdjFloats::default();
+        for child in b.children.iter() {
+            if matches!(child.flow, Flow::FloatLeft | Flow::FloatRight) {
+                adj.add(child, inner_w);
+                continue;
+            }
+            if !child.is_in_flow() {
+                continue;
+            }
             leading &= Self::can_adjoin_block_top(child);
             if !through && !leading {
                 break;
             }
+            if self.separated_from_floats(child, inner_w, adj) {
+                // Its margin stays below the floats instead of collapsing
+                // with the margins they adjoin.
+                through = false;
+                leading = false;
+                break;
+            }
             let (margin, empty) = self.measure_top_margins(child, inner_w, inner_h);
+            if empty {
+                adj.merge(self.adjoining_floats(child, inner_w));
+            }
             if through && empty {
                 empty_children = empty_children.join(margin);
             }
@@ -774,6 +823,49 @@ impl<'a> Layouter<'a> {
             (if trimmed { outer } else { outer.join(empty_children) }, true)
         } else {
             (top.join(leading_margins), false)
+        }
+    }
+
+    /// The floats inside the empty block `b` that adjoin its margins.
+    fn adjoining_floats(&self, b: &LayoutBox, cbw: f32) -> AdjFloats {
+        let mut adj = AdjFloats::default();
+        for c in &b.children {
+            match c.flow {
+                Flow::FloatLeft | Flow::FloatRight => adj.add(c, cbw),
+                Flow::InFlow if Self::can_adjoin_block_top(c) => adj.merge(self.adjoining_floats(c, cbw)),
+                _ => {}
+            }
+        }
+        adj
+    }
+
+    /// Must `child` be separated from the floats `adj` adjoining its top
+    /// margin, so that its margin does not pull them down? That is so when
+    /// it clears them (CSS 2.1 §9.5.2 clearance) or is a new formatting
+    /// context with a margin that cannot fit beside them.
+    fn separated_from_floats(&self, child: &LayoutBox, cbw: f32, adj: AdjFloats) -> bool {
+        if adj.sides == 0 || !child.is_in_flow() || !Self::can_adjoin_block_top(child) {
+            return false;
+        }
+        if Self::clears_sides(child.style.clear, adj.sides) {
+            return true;
+        }
+        if !child.bfc_root || child.style.margin.top.resolve_or_zero(cbw) == 0.0 {
+            return false;
+        }
+        let s = &child.style;
+        let Some(w) = s.width.resolve(cbw) else { return false };
+        let m = resolve_edges(&s.margin, cbw);
+        let w = if s.box_sizing == BoxSizing::BorderBox { w } else { w + horizontal_extras(s, cbw) };
+        w + m.left + m.right + adj.width > cbw + 0.01
+    }
+
+    fn clears_sides(clear: Clear, sides: u8) -> bool {
+        match clear {
+            Clear::None => false,
+            Clear::Left => sides & 1 != 0,
+            Clear::Right => sides & 2 != 0,
+            Clear::Both => sides != 0,
         }
     }
 
@@ -1517,6 +1609,9 @@ impl<'a> Layouter<'a> {
         let trim_end = b.style.margin_trim & rabbithole_style::MARGIN_TRIM_BLOCK_END != 0;
         let mut trailing_empty: Vec<usize> = Vec::new();
         let mut leading = true;
+        // Floats placed since the last in-flow content: their position
+        // depends on the margins adjoining them.
+        let mut adj = AdjFloats::default();
         for i in 0..b.children.len() {
             match b.children[i].flow {
                 Flow::Absolute => {
@@ -1555,6 +1650,7 @@ impl<'a> Layouter<'a> {
                         self.layout_float(&mut b.children[i], cb, cursor + off, &mut scratch);
                     } else {
                         self.layout_float(&mut b.children[i], cb, cursor + off, bfc);
+                        adj.add(&b.children[i], cb.width);
                     }
                 }
                 Flow::InFlow if self.clamp.as_ref().is_some_and(|c| c.hit()) => {
@@ -1590,10 +1686,18 @@ impl<'a> Layouter<'a> {
                             clearance = true;
                         }
                     }
+                    if at_top && self.separated_from_floats(child, cb.width, adj) {
+                        // The floats adjoin the margins above this box: it
+                        // goes below them whatever its margin is.
+                        let cy = if Self::clears_sides(clear, adj.sides) { bfc.clear_y(clear).max(adj.bottom) } else { adj.bottom };
+                        top = cy.max(content_y);
+                        clearance = true;
+                    }
                     self.layout_block(&mut b.children[i], cb, top, bfc, WidthMode::Fill);
                     let child = &b.children[i];
                     if empty && !clearance && child.rect.h <= 0.001 {
                         // Margins collapse through the empty box.
+                        adj.merge(self.adjoining_floats(child, cb.width));
                         if !at_top {
                             pending = pending.join(child_top);
                         }
@@ -1602,6 +1706,7 @@ impl<'a> Layouter<'a> {
                         }
                     } else {
                         trailing_empty.clear();
+                        adj = AdjFloats::default();
                         at_top = false;
                         leading = false;
                         cursor = child.rect.bottom();

@@ -828,3 +828,27 @@ fn collapsed_flex_items_are_struts() {
     assert!(close(fx.rect(&t, "b").x, 30.0), "{}", t.dump());
     assert!(close(fx.rect(&t, "f").h, 40.0), "{}", t.dump());
 }
+
+#[test]
+fn clearance_separates_margin_from_adjoining_float() {
+    // The cleared box's large margin must not pull the adjoining float down.
+    let fx = Fx::new(
+        "<div id=w><div><div id=f style='float:left;width:100px;height:50px'></div><div id=c style='margin-top:400px;clear:left;height:50px'></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").y, 0.0, t);
+    assert_px!(fx.rect(&t, "c").y, 50.0, t);
+}
+
+#[test]
+fn new_context_not_fitting_beside_float_separates_margin() {
+    let fx = Fx::new(
+        "<div id=w style='width:200px;overflow:hidden'><div><div><div id=f style='float:left;width:200px;height:150px'></div></div>\
+         <div id=c style='margin-top:500px;overflow:hidden;width:200px;height:10px'></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").y, 0.0, t);
+    assert_px!(fx.rect(&t, "c").y, 150.0, t);
+}
