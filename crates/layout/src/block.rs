@@ -117,6 +117,8 @@ pub(crate) struct Layouter<'a> {
     /// Intrinsic sizing: a measured box read `intrinsic_cb_h` (or a forced
     /// height); such results are not cached.
     pub(crate) intrinsic_cb_used: bool,
+    /// Measuring the contents of a float (see `passthrough` in `intrinsic`).
+    pub(crate) intrinsic_in_float: bool,
     /// Intrinsic sizing: the stretched definite height of the next box
     /// measured (a flex item in a container with a definite height).
     pub(crate) intrinsic_forced_h: Option<f32>,
@@ -537,6 +539,7 @@ impl<'a> Layouter<'a> {
             repeat_cb: (None, None),
             width_intrinsic: None,
             intrinsic_cb_used: false,
+            intrinsic_in_float: false,
             intrinsic_forced_h: None,
             float_band: None,
             refitting: false,

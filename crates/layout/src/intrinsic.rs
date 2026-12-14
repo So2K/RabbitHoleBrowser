@@ -119,10 +119,22 @@ impl<'a> Layouter<'a> {
         let outer_h = self.intrinsic_cb_h;
         let pb_v = crate::block::vertical_extras(&style);
         let adj_v = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v.max(0.0) };
+        // A replaced box's percentage height contributes through auto-height
+        // blocks as if against the nearest definite height (the tests of
+        // CSS Sizing 3 §5.2.1 shrink-wrap such a float to its ratio width).
+        let in_float = self.intrinsic_in_float || b.flow.is_float();
+        let passthrough = forced_h.is_none()
+            && in_float
+            && style.aspect_ratio.is_none()
+            && outer_h.is_some()
+            && style.height.is_auto()
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
+            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            && !b.wm_wrapper;
         let own_h = forced_h.or_else(|| match style.height {
             // (Anonymous blocks are skipped: their contents resolve
             // against the containing block.)
-            _ if b.kind == BoxKind::AnonymousBlock => outer_h,
+            _ if b.kind == BoxKind::AnonymousBlock || passthrough => outer_h,
             Length::Px(v) => Some(adj_v(v)),
             l if l.has_percent() => l.resolve_definite(outer_h).map(adj_v),
             _ => None,
@@ -130,6 +142,7 @@ impl<'a> Layouter<'a> {
         // Whether this result depends on the containing block's height.
         let mut reads_outer = forced_h.is_some() || repeat_pct || flex_limit_pct;
         let saved_cb = std::mem::replace(&mut self.intrinsic_cb_h, own_h);
+        let saved_in_float = std::mem::replace(&mut self.intrinsic_in_float, in_float);
         let saved_used = std::mem::replace(&mut self.intrinsic_cb_used, false);
         let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
         let mut result = if b.formatting == Formatting::Table {
@@ -213,13 +226,14 @@ impl<'a> Layouter<'a> {
             self.intrinsic_contents(b, outer_h)
         };
         let children_read = self.intrinsic_cb_used;
+        self.intrinsic_in_float = saved_in_float;
         self.intrinsic_cb_h = saved_cb;
         if let Some(r) = saved_repeat {
             self.repeat_cb = r;
         }
         // Contents that read this box's height depend on the outer height
         // only through a percentage height.
-        reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock);
+        reads_outer |= children_read && (style.height.has_percent() || b.kind == BoxKind::AnonymousBlock || passthrough);
         self.intrinsic_cb_used = saved_used || reads_outer;
         // A table's own available width does not belong in its intrinsic
         // contribution to other formatting contexts.

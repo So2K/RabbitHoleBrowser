@@ -875,3 +875,15 @@ fn absolute_box_in_empty_relative_inline_starts_at_its_static_position() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "c").y, 40.0, t);
 }
+
+#[test]
+fn float_with_definite_height_wraps_a_percent_height_replaced_ratio() {
+    // The image's `height: 100%` contributes through the auto-height block
+    // as 100px, so the shrink-to-fit float is 100px wide (CSS Sizing 3 §5.2.1).
+    let fx = Fx::new(
+        "<div id=f style='float:left;height:100px'><div><canvas width=10 height=10 style='height:100%'></canvas></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "f").w, 100.0, t);
+}
