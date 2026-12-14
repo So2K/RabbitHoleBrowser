@@ -5563,6 +5563,10 @@ pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
         "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
         "lower-roman" => ListStyleType::LowerRoman,
         "upper-roman" => ListStyleType::UpperRoman,
+        "lower-greek" => ListStyleType::LowerGreek,
+        "armenian" | "upper-armenian" => ListStyleType::Armenian,
+        "lower-armenian" => ListStyleType::LowerArmenian,
+        "georgian" => ListStyleType::Georgian,
         "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
         _ => return None,
     })

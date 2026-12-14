@@ -556,6 +556,10 @@ pub enum ListStyleType {
     UpperAlpha,
     LowerRoman,
     UpperRoman,
+    LowerGreek,
+    Armenian,
+    LowerArmenian,
+    Georgian,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

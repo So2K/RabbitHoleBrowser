@@ -1749,6 +1749,7 @@ fn list_marker_text(doc: &Document, node: NodeId, style: &ComputedStyle) -> Opti
         ListStyleType::UpperAlpha => crate::counters::alpha(number, true),
         ListStyleType::LowerRoman => crate::counters::roman(number).to_lowercase(),
         ListStyleType::UpperRoman => crate::counters::roman(number),
+        ListStyleType::LowerGreek | ListStyleType::Armenian | ListStyleType::LowerArmenian | ListStyleType::Georgian => crate::counters::format_counter(number as i32, t),
         _ => number.to_string(),
     };
     Some(Rc::from(format!("{s}.").as_str()))

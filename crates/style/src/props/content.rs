@@ -50,17 +50,37 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                         items.push(ContentItem::Attr(n));
                     }
                     "counter" => {
-                        let n = values::ident(args.first()?.first()?)?;
-                        let style = list_style(args.get(1).and_then(|a| a.first().copied()));
+                        if args.is_empty() || args.len() > 2 {
+                            return None;
+                        }
+                        let n = match args[0].as_slice() {
+                            [[Token::Ident(name)]] => name.clone(),
+                            _ => return None,
+                        };
+                        let style = match args.get(1).map(|a| a.as_slice()) {
+                            None => ListStyleType::Decimal,
+                            Some([kw]) if matches!(kw, [Token::Ident(_)]) => list_style(Some(kw)),
+                            _ => return None,
+                        };
                         items.push(ContentItem::Counter(n, style));
                     }
                     "counters" => {
-                        let n = values::ident(args.first()?.first()?)?;
-                        let sep = match args.get(1)?.first()? {
-                            [Token::String(s)] => s.clone(),
+                        if args.len() < 2 || args.len() > 3 {
+                            return None;
+                        }
+                        let n = match args[0].as_slice() {
+                            [[Token::Ident(name)]] => name.clone(),
                             _ => return None,
                         };
-                        let style = list_style(args.get(2).and_then(|a| a.first().copied()));
+                        let sep = match args[1].as_slice() {
+                            [[Token::String(s)]] => s.clone(),
+                            _ => return None,
+                        };
+                        let style = match args.get(2).map(|a| a.as_slice()) {
+                            None => ListStyleType::Decimal,
+                            Some([kw]) if matches!(kw, [Token::Ident(_)]) => list_style(Some(kw)),
+                            _ => return None,
+                        };
                         items.push(ContentItem::Counters(n, sep, style));
                     }
                     "image-set" | "-webkit-image-set" => match super::background::parse_image(c, rabbithole_gfx::Color::BLACK, ctx) {

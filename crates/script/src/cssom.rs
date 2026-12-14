@@ -2188,6 +2188,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 Decimal => "decimal", DecimalLeadingZero => "decimal-leading-zero",
                 LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha",
                 LowerRoman => "lower-roman", UpperRoman => "upper-roman",
+                LowerGreek => "lower-greek", Armenian => "armenian", LowerArmenian => "lower-armenian", Georgian => "georgian",
             }.into()
         }
         "text-align" => match s.text_align {
