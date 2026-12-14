@@ -390,7 +390,10 @@ pub struct Realm {
     /// the deadline.
     pub(crate) expired_this_task: bool,
     pub gc_enabled: bool,
-    pub unhandled_rejections: Vec<Value>,
+    /// Rejected promises with no handler yet (HostPromiseRejectionTracker "reject").
+    pub unhandled_rejections: Vec<ObjectId>,
+    /// Promises that got a handler after being reported unhandled ("handle").
+    pub rejections_handled_late: Vec<ObjectId>,
     /// Maximum JS frames (Chrome allows roughly 10-13k simple frames).
     pub max_frames: usize,
     /// Backstop on nested native calls; the real bound is the native
@@ -695,6 +698,7 @@ impl Realm {
             terminating: false,
             gc_enabled: true,
             unhandled_rejections: Vec::new(),
+            rejections_handled_late: Vec::new(),
             max_frames: 12_500,
             max_native_depth: 100_000,
             heap_limit: 60_000_000,
@@ -1201,7 +1205,8 @@ impl Realm {
             roots.extend(r.iter().filter_map(|v| v.as_object()));
         }
         tmp.extend(self.new_target_stack.iter().cloned());
-        tmp.extend(self.unhandled_rejections.iter().cloned());
+        roots.extend(self.unhandled_rejections.iter().copied());
+        roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
         roots.extend(self.template_cache.values().filter(|(_, r)| !weak(*r)).map(|(o, _)| *o));
@@ -1934,7 +1939,7 @@ impl Realm {
 
     pub fn new_promise_object(&mut self) -> ObjectId {
         let proto = self.intrinsics.promise_proto;
-        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false }))))
+        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false }))))
     }
 
     pub fn resolve_promise(&mut self, promise: ObjectId, value: Value) {
@@ -1946,7 +1951,33 @@ impl Realm {
     }
 
     pub fn take_unhandled_rejections(&mut self) -> Vec<Value> {
-        std::mem::take(&mut self.unhandled_rejections)
+        self.take_unhandled_rejection_promises().into_iter().map(|p| self.promise_reason(p)).collect()
+    }
+
+    /// The rejected promises still without a handler, marked as reported to
+    /// the host: a handler attached later is queued for
+    /// [`take_rejections_handled_late`].
+    pub fn take_unhandled_rejection_promises(&mut self) -> Vec<ObjectId> {
+        let list = std::mem::take(&mut self.unhandled_rejections);
+        for &p in &list {
+            if let ObjectKind::Promise(pd) = &mut self.obj_mut(p).kind {
+                pd.reported = true;
+            }
+        }
+        list
+    }
+
+    /// Promises reported as unhandled that have since received a handler.
+    pub fn take_rejections_handled_late(&mut self) -> Vec<ObjectId> {
+        std::mem::take(&mut self.rejections_handled_late)
+    }
+
+    /// The settled value of a promise (its rejection reason).
+    pub fn promise_reason(&self, p: ObjectId) -> Value {
+        match &self.obj(p).kind {
+            ObjectKind::Promise(pd) => pd.value.clone(),
+            _ => Value::Undefined,
+        }
     }
 }
 

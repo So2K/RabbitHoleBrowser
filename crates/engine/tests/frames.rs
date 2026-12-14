@@ -1548,6 +1548,38 @@ fn same_origin_content_document_is_scriptable() {
     assert_eq!(r, "dyn,about:blank,true");
 }
 
+/// A frame that cannot share a realm with its parent (bridged mode, or
+/// document.domain relaxation between subdomains) still passes its own
+/// WindowProxy to a parent function by reference (`parent.register(window)`),
+/// while postMessage keeps rejecting windows with DataCloneError.
+#[test]
+fn bridged_frames_pass_window_proxies_to_parent_functions_by_reference() {
+    let mut e = engine();
+    e.shared_frame_agents = false;
+    let mut page = load(
+        &mut e,
+        r#"<script>
+            var got = [];
+            window.reg = function (a) { got.push(a); return a; };
+            window.getSelf = function () { return window; };
+        </script>
+        <iframe id="f" srcdoc="<script>
+            window.r1 = parent.reg(window);
+            window.r2 = parent.reg([window]);
+            window.r3 = parent.reg({w: window});
+            window.r4 = parent.getSelf() === parent;
+            window.r5 = parent.reg(parent) === parent;
+            try { parent.postMessage([window], '*'); window.pm = 'nothrow'; } catch (err) { window.pm = err.name; }
+            try { structuredClone({w: window}); window.sc = 'nothrow'; } catch (err) { window.sc = err.name; }
+        </script>"></iframe>"#,
+    );
+    assert_eq!(
+        eval(&e, &mut page, "var c = frames[0]; [got.length, got[0] === c, got[1][0] === c, got[2].w === c, got[3] === window, c.r1 === c, c.r4, c.r5].join()"),
+        "4,true,true,true,true,true,true,true"
+    );
+    assert_eq!(eval(&e, &mut page, "[c.pm, c.sc].join()"), "DataCloneError,DataCloneError");
+}
+
 #[test]
 fn old_frame_wrappers_keep_their_document_in_the_bridged_mode() {
     let mut e = engine();

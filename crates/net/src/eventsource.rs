@@ -153,6 +153,7 @@ impl EventSource {
         let mut f = fetcher.clone();
         // Streams can be quiet for a long time between events.
         f.timeout = f.timeout.max(Duration::from_secs(120));
+        f.idle_timeout = f.idle_timeout.max(f.timeout);
         f.max_body = usize::MAX;
         let sh = shared.clone();
         let u = url.clone();

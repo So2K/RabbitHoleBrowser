@@ -641,6 +641,9 @@ pub struct ImageState {
     /// Responsive candidates chosen for a new viewport or pixel density.
     /// A failed candidate leaves the current request and image intact.
     environment_reqs: HashMap<NodeId, Req>,
+    /// Elements left with a broken placeholder because image loading was
+    /// off; they are requested for real when it is turned on.
+    skipped: HashSet<NodeId>,
     environment: Option<(Viewport, f32)>,
     in_flight: HashSet<String>,
     tx: Sender<Vec<String>>,
@@ -704,6 +707,7 @@ impl Default for ImageState {
             variants_pinned: HashSet::new(),
             reqs: HashMap::new(),
             environment_reqs: HashMap::new(),
+            skipped: HashSet::new(),
             environment: None,
             in_flight: HashSet::new(),
             tx,
@@ -839,6 +843,24 @@ impl Page {
 }
 
 impl Engine {
+    /// Fetch what loading skipped because `loader.load_images` /
+    /// `load_fonts` were off, once they are turned on: `<img>` elements,
+    /// background images near the viewport and web fonts. Results arrive
+    /// through [`Engine::tick`]; wait for `images_in_flight` and
+    /// `resources_in_flight` to drain.
+    pub fn fetch_skipped_resources(&self, page: &mut Page) {
+        if self.sync_images(page) {
+            self.relayout_only(page);
+        }
+        if self.loader.load_fonts && page.incr.font_faces_seen().is_none() {
+            // Faces nobody loaded yet: not the "first flush" of a page
+            // that already holds its fonts.
+            page.incr.set_font_faces_seen(0);
+            self.load_added_fonts(page, false);
+            self.restyle(page);
+        }
+    }
+
     /// Set the device pixel ratio used for `srcset` / resolution queries
     /// (HiDPI scale × zoom). Takes effect on the next restyle.
     pub fn set_device_pixel_ratio(&mut self, dpr: f32) {
@@ -940,7 +962,7 @@ impl Engine {
                     page.image_state.environment_reqs.remove(&n);
                     continue;
                 }
-            } else if let Some(image) = page.images.get(&n).filter(|_| !script_nodes.contains(&n)) {
+            } else if let Some(image) = page.images.get(&n).filter(|_| !script_nodes.contains(&n) && !page.image_state.skipped.contains(&n)) {
                 // Preloading supplies pixels, but does not dispatch the
                 // element's load event.
                 if scripting && !page.frame_scripts_disabled && !image.broken && matches!(page.doc.tag(n), Some("img" | "input")) {
@@ -960,12 +982,14 @@ impl Engine {
                 && page.doc.is_element(n, "img")
                 && (page.doc.attr(n, "srcset").is_some() || page.doc.parent(n).is_some_and(|p| page.doc.is_element(p, "picture")));
             if !self.loader.load_images {
+                page.image_state.skipped.insert(n);
                 if !page.images.get(&n).map(|i| i.broken).unwrap_or(false) {
                     page.images.insert(n, Arc::new(Image::broken()));
                     changed = true;
                 }
                 continue;
             }
+            page.image_state.skipped.remove(&n);
             let lazy = scripting && is_lazy(&page.doc, n);
             if lazy && !script_nodes.contains(&n) && page.doc.is_connected(n) {
                 let near = !page.frame_hidden && rects.get(&n).is_some_and(|r| {

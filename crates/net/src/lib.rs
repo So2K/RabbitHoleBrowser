@@ -43,7 +43,7 @@ pub use fetch::{
     FetchError, Fetcher, HeaderProfile, NetContext, NetEvent, NetObserver, TimingEvent, TimingObserver, NavigationRedirectContext, RedirectCheck, RedirectHandoff, RedirectNext, REDIRECT_HANDED_OFF, Request, Response, StreamedResponse,
 };
 pub use cache::{platform_cache_dir, CacheMode, HttpCache};
-pub use client::Priority;
+pub use client::{CancelToken, Priority};
 pub use headers::RequestHeaderValue;
 pub use cors::{CredentialsMode, RedirectMode, ReferrerPolicy, RequestMode, ResponseType};
 pub use websocket::{WebSocket, WsEvent, WsMessage};

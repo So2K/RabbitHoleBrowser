@@ -173,7 +173,7 @@ pub fn reject_promise(realm: &mut Realm, promise: ObjectId, reason: Value) {
         _ => return,
     };
     if !handled && reactions.is_empty() {
-        realm.unhandled_rejections.push(reason.clone());
+        realm.unhandled_rejections.push(promise);
     }
     for r in reactions {
         realm.jobs.push_back(Job::Reaction { reaction: r, argument: reason.clone() });
@@ -208,17 +208,17 @@ pub fn observe(realm: &mut Realm, promise: ObjectId) {
     // HostPromiseRejectionTracker "handle": a handler attached to an
     // already-rejected, unhandled promise takes it off the unhandled list.
     let late = match &realm.obj(promise).kind {
-        ObjectKind::Promise(pd) if pd.state == PromiseState::Rejected && !pd.handled => Some(pd.value.clone()),
+        ObjectKind::Promise(pd) if pd.state == PromiseState::Rejected && !pd.handled => Some(pd.reported),
         _ => None,
     };
-    if let Some(reason) = late {
-        let pos = realm.unhandled_rejections.iter().rposition(|v| match (v.v(), reason.v()) {
-            (V::Object(a), V::Object(b)) => a == b,
-            (_, b) => !b.is_object() && realm.strict_equals(v, &reason),
-        });
-        if let Some(pos) = pos {
-            realm.unhandled_rejections.remove(pos);
+    match late {
+        Some(true) => realm.rejections_handled_late.push(promise),
+        Some(false) => {
+            if let Some(pos) = realm.unhandled_rejections.iter().rposition(|&p| p == promise) {
+                realm.unhandled_rejections.remove(pos);
+            }
         }
+        None => {}
     }
     if let ObjectKind::Promise(pd) = &mut realm.obj_mut(promise).kind { pd.handled = true; }
 }
@@ -308,7 +308,7 @@ fn promise_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     }
     let default_proto = realm.intrinsics.promise_proto;
     let proto = realm.proto_from_new_target_checked(default_proto)?;
-    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false }))));
+    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false }))));
     let (res, rej) = create_resolving_functions(realm, p);
     if let Err(e) = realm.call(executor, Value::Undefined, &[Value::Object(res), Value::Object(rej)]) {
         realm.call(Value::Object(rej), Value::Undefined, &[e])?;

@@ -1114,3 +1114,92 @@ fn expand_ref_returns_remaining_items_only() {
     let e = err(&mut a, "click", json!({ "ref": r }));
     assert!(e.contains("truncated list"), "{e}");
 }
+
+fn tiny_png(r: u8, g: u8, b: u8) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    let px: Vec<u8> = (0..16 * 16).flat_map(|_| [r, g, b, 255]).collect();
+    image::write_buffer_with_format(&mut out, &px, 16, 16, image::ExtendedColorType::Rgba8, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+#[test]
+fn screenshot_fetches_skipped_images_backgrounds_and_fonts() {
+    let font = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/DejaVuSansMono.ttf")).unwrap();
+    let srv = serve(Box::new(move |p| match p {
+        "/" => html(
+            r#"<html><head><style>
+            @font-face { font-family: IconFace; src: url(/icons.ttf); }
+            body { margin: 0; background: #fff; }
+            #pic { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; }
+            #bg { position: absolute; left: 80px; top: 10px; width: 20px; height: 20px; background: url(/bg.png) 50% 50% no-repeat; }
+            #ic { position: absolute; left: 10px; top: 80px; font: 24px/30px IconFace, sans-serif; color: #000; }
+            </style></head><body><img id="pic" src="/pic.png" width="40" height="40" alt="">
+            <span id="bg"></span><span id="ic">iiiiiiii</span></body></html>"#,
+        ),
+        "/pic.png" => Some((200, "image/png", tiny_png(255, 0, 0), vec![])),
+        "/bg.png" => Some((200, "image/png", tiny_png(0, 0, 255), vec![])),
+        "/icons.ttf" => Some((200, "font/ttf", font.clone(), vec![])),
+        _ => None,
+    }));
+    let mut a = agent();
+    assert!(!a.cfg.images);
+    ok(&mut a, "open", json!({ "url": srv.url("/") }));
+    let shot = call(&mut a, "screenshot", &json!({ "marks": false })).unwrap();
+    let img = image::load_from_memory(&shot.png.expect("png")).unwrap().to_rgba8();
+    let px = |x: u32, y: u32| img.get_pixel(x, y).0;
+    // <img>: solid red; background-image: solid blue under the 20x20 box.
+    assert_eq!(px(30, 30), [255, 0, 0, 255], "img not painted");
+    assert_eq!(px(90, 20), [0, 0, 255, 255], "background image not painted");
+    // Icon font: monospace "iiiiiiii" (8 x ~14.5 px) reaches far beyond the
+    // fallback's narrower advance (8 x ~6.7 px); look for ink right of it.
+    let ink = |x0: u32, x1: u32| (x0..x1).any(|x| (80..110).any(|y| px(x, y)[0] < 128));
+    assert!(ink(80, 125), "web font not painted");
+    assert!(!a.engine.loader.load_images && !a.engine.loader.load_fonts, "loader flags not restored");
+    let seen = srv.requests();
+    assert!(seen.iter().any(|(p, _)| p == "/icons.ttf") && seen.iter().any(|(p, _)| p == "/pic.png"));
+}
+
+const EDITOR_PAGE: &str = r##"<!doctype html><html><body>
+<div id="page" style="width:300px;height:100px" tabindex="-1">page</div>
+<iframe id="t" style="position:absolute;top:-1000px;width:10px;height:10px"></iframe>
+<input id="plain">
+<script>
+const f=document.getElementById('t');
+const d=f.contentDocument;
+d.open();d.write('<html><body contenteditable="true"></body></html>');d.close();
+window.got=[];
+for (const t of ['keydown','keypress','beforeinput','input','keyup']) d.addEventListener(t,e=>{got.push(e.type+':'+(e.key||e.data||e.inputType||''))},true);
+document.getElementById('page').addEventListener('mousedown',e=>{e.preventDefault();d.body.focus();});
+d.body.focus();
+</script></body></html>"##;
+
+fn editor_state(a: &mut Agent) -> Value {
+    let o = ok(a, "debug", json!({ "eval": "JSON.stringify({got:window.got, body:document.getElementById('t').contentDocument.body.innerHTML})" }));
+    let start = o.find('{').unwrap_or_else(|| panic!("{o}"));
+    let end = o.rfind('}').unwrap();
+    let raw = o[start..=end].replace("\\\"", "\"");
+    serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{e}: {o}"))
+}
+
+/// Keyboard input without a selector reaches the focused element of a
+/// focused same-origin child document (hidden editing iframe pattern).
+#[test]
+fn type_without_selector_reaches_focused_iframe_document() {
+    let srv = serve(Box::new(|p| if p == "/" { html(EDITOR_PAGE) } else { None }));
+    let mut a = agent();
+    ok(&mut a, "open", json!({ "url": srv.url("/") }));
+    ok(&mut a, "click", json!({ "selector": "#page" }));
+    ok(&mut a, "type", json!({ "text": "ab" }));
+    let s = editor_state(&mut a);
+    let got: Vec<String> = s["got"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let expect = ["keydown:a", "keypress:a", "beforeinput:a", "input:a", "keyup:a", "keydown:b", "keypress:b", "beforeinput:b", "input:b", "keyup:b"];
+    assert_eq!(got, expect, "{s}");
+    assert_eq!(s["body"], "ab", "{s}");
+    ok(&mut a, "type", json!({ "key": "Backspace" }));
+    let s = editor_state(&mut a);
+    assert_eq!(s["body"], "a", "{s}");
+    // A normal top-level field still takes text with a selector.
+    ok(&mut a, "type", json!({ "selector": "#plain", "text": "xy" }));
+    let v = ok(&mut a, "debug", json!({ "eval": "document.getElementById('plain').value" }));
+    assert!(v.contains("xy"), "{v}");
+}

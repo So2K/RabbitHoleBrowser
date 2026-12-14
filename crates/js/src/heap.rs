@@ -412,6 +412,9 @@ pub struct PromiseData {
     pub fulfill_reactions: Vec<PromiseReaction>,
     pub reject_reactions: Vec<PromiseReaction>,
     pub handled: bool,
+    /// Already announced to the host as an unhandled rejection (so a later
+    /// handler must be announced as `rejectionhandled`).
+    pub reported: bool,
 }
 
 /// The key a Map/Set stores for `k`: -0 becomes +0 (SameValueZero keys).

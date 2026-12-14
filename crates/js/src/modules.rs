@@ -1054,7 +1054,7 @@ impl Realm {
         };
         match state {
             PromiseState::Rejected => {
-                self.forget_unhandled(&value);
+                self.forget_unhandled(promise);
                 Err(value)
             }
             PromiseState::Fulfilled => Ok(()),
@@ -1157,12 +1157,8 @@ impl Realm {
     }
 
     /// Drop a rejection the module machinery handles from the unhandled list.
-    fn forget_unhandled(&mut self, reason: &Value) {
-        let pos = self.unhandled_rejections.iter().rposition(|v| match (v.v(), reason.v()) {
-            (V::Object(a), V::Object(b)) => a == b,
-            _ => !reason.is_object(),
-        });
-        if let Some(pos) = pos {
+    fn forget_unhandled(&mut self, promise: ObjectId) {
+        if let Some(pos) = self.unhandled_rejections.iter().rposition(|&p| p == promise) {
             self.unhandled_rejections.remove(pos);
         }
     }

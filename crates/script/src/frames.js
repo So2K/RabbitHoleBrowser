@@ -52,7 +52,10 @@
   // `ports` (optional): a Map from transferred MessagePorts to their index
   // in the transfer list; those ports may appear in the value and are
   // rebuilt from deserialize's `ports` array. Other ports cannot be cloned.
-  function serialize(value, ports, offscreen) {
+  // `windows` (scripting calls into another same-origin realm only, never
+  // postMessage/structuredClone): WindowProxies cross by reference as
+  // { t: 'win', f: frame id } instead of failing with DataCloneError.
+  function serialize(value, ports, offscreen, windows) {
     const pendingCanvases = [];
     const seen = new Map();
     let next = 0;
@@ -68,6 +71,10 @@
         case 'function': throw cloneError(String(v).slice(0, 40));
       }
       if (v === null) return null;
+      if (windows && (v === g || ids.has(v))) {
+        const f = v === g ? SELF : ids.get(v);
+        return { t: 'win', f: f < 0 ? SELF : f };
+      }
       if (ids.has(v)) throw cloneError('#<Window>');
       if (seen.has(v)) return { t: 'ref', id: seen.get(v) };
       const id = next++;
@@ -126,7 +133,7 @@
     return JSON.stringify(encoded);
   }
 
-  function deserialize(text, ports, remote = false) {
+  function deserialize(text, ports, remote = false, windows = false) {
     const objs = new Map();
     function dec(x) {
       if (x === null || typeof x !== 'object') return x;
@@ -155,6 +162,7 @@
         case 'b': return BigInt(x.v);
         case 'ref': return objs.get(x.id);
         case 'port': out = ports ? ports[x.i] : undefined; break;
+        case 'win': return windows ? windowFor(x.f) ?? undefined : undefined;
         case 'canvas': out = codec.receiveCanvas(x.size); break;
         case 'a':
           out = new Array(x.l || 0); objs.set(x.id, out);
@@ -411,7 +419,7 @@
       const cacheKey = id + ':' + key;
       let f = foreignFns.get(cacheKey);
       if (!f) {
-        f = function (...args) { return fromForeign(info(id, 'call', key, serialize(args))); };
+        f = function (...args) { return fromForeign(info(id, 'call', key, serialize(args, undefined, undefined, true))); };
         foreignFns.set(cacheKey, f);
       }
       return f;
@@ -419,7 +427,7 @@
     return fromForeign(r);
   }
   function fromForeign(r) {
-    if (typeof r === 'string') { try { return deserialize(r); } catch (e) { return undefined; } }
+    if (typeof r === 'string') { try { return deserialize(r, undefined, false, true); } catch (e) { return undefined; } }
     return r;
   }
   // In the frame: `foreignGet(name)` / `foreignCall(name, args)` answer a
@@ -428,7 +436,7 @@
     if (typeof v === 'function') return [];
     if (typeof Node === 'function' && v instanceof Node) return v;
     if (typeof g.Range === 'function' && v instanceof g.Range) return v;
-    try { return serialize(v); } catch (e) { return undefined; }
+    try { return serialize(v, undefined, undefined, true); } catch (e) { return undefined; }
   }
   const setProperty = Reflect.set;
   function foreignSet(name, value) { return setProperty(g, name, deserialize(value)); }
@@ -437,7 +445,7 @@
   function foreignCall(name, args) {
     const f = g[name];
     if (typeof f !== 'function') throw new TypeError(name + ' is not a function');
-    return toForeign(f.apply(g, deserialize(args)));
+    return toForeign(f.apply(g, deserialize(args, undefined, false, true)));
   }
   function foreignHistory(replace, args) {
     const history = g.history;

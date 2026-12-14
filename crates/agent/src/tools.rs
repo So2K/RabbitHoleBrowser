@@ -1099,6 +1099,27 @@ fn type_(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         return Err("type needs text and/or key".into());
     }
     let reference = action_ref(agent, ti, a)?;
+    // Without a selector, keyboard input follows the focus chain into a
+    // focused child browsing context (an iframe whose document has focus).
+    if reference.is_none() && agent.tabs[ti].frames.root().is_some_and(|root| agent.engine.keyboard_goes_to_frame(root)) {
+        let before = agent.before_state(ti);
+        let engine = &agent.engine;
+        let keys: Vec<String> = key.into_iter().chain(if submit { Some("Enter".to_string()) } else { None }).collect();
+        let (outcome, desc) = agent.tabs[ti].frames.with_page(engine, 0, |page| {
+            let mut outcome = ScriptOutcome::default();
+            let mut what = Vec::new();
+            if let Some(t) = &text {
+                crate::actions::merge(&mut outcome, crate::actions::type_into_focused_frame(engine, page, t));
+                what.push(format!("Typed \"{}\" into the focused frame", esc(&clip_text(t, 60))));
+            }
+            for k in &keys {
+                crate::actions::merge(&mut outcome, crate::actions::press_key_in_focused_frame(engine, page, k));
+                what.push(format!("pressed {k} in the focused frame"));
+            }
+            (outcome, what.join(", "))
+        })?;
+        return Ok(Out::text(agent.finish_action(ti, 0, before, outcome, None, &desc, None)?));
+    }
     let target = match reference.as_deref() {
         Some(r) => Some(agent.resolve(ti, r)?),
         None => {
@@ -1621,18 +1642,22 @@ fn screenshot(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     agent.engine.restyle(&mut agent.tabs[ti].frames[0]);
     let scale = n(a, "scale").unwrap_or(1.0).clamp(0.25, 3.0) as f32;
     let marks = b(a, "marks").unwrap_or(true);
-    // Images were skipped while loading: fetch them now (bounded wait).
-    if !agent.engine.loader.load_images {
+    // Images and web fonts were skipped while loading: fetch them now
+    // (one bounded wait for everything the viewport needs).
+    if !agent.cfg.images {
         agent.engine.loader.load_images = true;
-        let tab = &mut agent.tabs[ti];
-        let page = &mut tab.frames[0];
-        agent.engine.restyle(page);
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while page.images_in_flight() > 0 && std::time::Instant::now() < deadline {
+        agent.engine.loader.load_fonts = true;
+        let page = &mut agent.tabs[ti].frames[0];
+        agent.engine.fetch_skipped_resources(page);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (page.images_in_flight() > 0 || page.resources_in_flight()) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
             let _ = agent.engine.tick(page);
         }
-        agent.engine.loader.load_images = agent.cfg.images;
+        let _ = agent.engine.tick(page);
+        agent.engine.restyle(page);
+        agent.engine.loader.load_images = false;
+        agent.engine.loader.load_fonts = false;
     }
     let area = match s(a, "ref") {
         Some(r) => {

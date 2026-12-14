@@ -1164,9 +1164,13 @@ impl ScriptHost {
             // A watchdog/iteration limit must not leave the previous
             // engine script's insertion point active for the next task.
             docparser::finish_snapshot(realm);
-            for r in realm.take_unhandled_rejections() {
-                let msg = realm.error_to_string(&r);
-                host::log("error", &format!("Uncaught (in promise) {msg}"));
+            // HTML "notify about rejected promises"; listeners may queue
+            // microtasks (and more rejections), so drain between rounds.
+            for _ in 0..8 {
+                if !window::notify_rejections(realm) {
+                    break;
+                }
+                realm.run_jobs();
             }
             frames::checkpoint();
         });
