@@ -971,6 +971,73 @@ expect-frames 2"#;
 }
 
 #[test]
+fn desktop_visible_passive_frames_do_not_deliver_clicks_through_to_the_owner() {
+    // At scroll zero, swapping fixed and absolute changes only the anchor.
+    // Count *all* owner clicks to detect a click leaking through the child.
+    let script = r#"open $A/layer-owner
+wait-load 20
+expect-frames 2
+eval document.addEventListener('click', e => { if (e.target.id !== 'cover') window.actions += 'B'; }); true
+click 190 130
+wait-eval window.actions F
+eval document.getElementById('fixed').style.position = 'absolute'
+wait-eval getComputedStyle(document.getElementById('fixed')).position absolute
+expect-eval window.scrollY 0
+wheel 990 440 0 54
+shot moving
+wait-eval window.scrollY 54
+click 190 60
+wait-eval window.actions FF
+click 190 155
+wait-eval window.actions FFB
+eval document.getElementById('fixed').style.position = 'fixed'
+wait-eval getComputedStyle(document.getElementById('fixed')).position fixed
+expect-eval window.scrollY 54
+eval document.getElementById('fixed').style.pointerEvents = 'none'
+wait-eval getComputedStyle(document.getElementById('fixed')).pointerEvents none
+expect-eval window.scrollY 54
+shot passive
+click 190 155
+expect-eval window.actions FFB
+click 80 130
+wait-eval window.actions FFBC
+eval document.getElementById('fixed').style.pointerEvents = 'auto'
+wait-eval getComputedStyle(document.getElementById('fixed')).pointerEvents auto
+expect-eval window.scrollY 54
+shot active
+click 190 155
+wait-eval window.actions FFBCF
+eval document.getElementById('fixed').style.visibility = 'hidden'
+wait-eval getComputedStyle(document.getElementById('fixed')).visibility hidden
+expect-eval window.scrollY 54
+shot hidden
+click 190 155
+wait-eval window.actions FFBCFB
+eval document.getElementById('fixed').style.visibility = 'visible'
+wait-eval getComputedStyle(document.getElementById('fixed')).visibility visible
+expect-eval window.scrollY 54
+shot restored
+click 190 155
+wait-eval window.actions FFBCFBF
+expect-frames 2"#;
+    let (_, _, requests) = loopback_session(script, 12, |dir| {
+        let owner = [0x24, 0x68, 0xac];
+        let child = [0xcc, 0x88, 0x11];
+        for (name, upper, lower) in [
+            ("moving", child, owner), ("passive", owner, child), ("active", owner, child),
+            ("hidden", owner, owner), ("restored", owner, child),
+        ] {
+            let shot = image::open(dir.join(format!("{name}.png"))).unwrap().into_rgb8();
+            let top = (0..shot.height()).find(|&y| shot.get_pixel(990, y).0 == owner).unwrap();
+            assert_eq!(shot.get_pixel(190, top + 60).0, upper, "{name} upper");
+            assert_eq!(shot.get_pixel(190, top + 155).0, lower, "{name} lower");
+            assert_eq!(shot.get_pixel(80, top + 130).0, [0xa1, 0x65, 0xbb], "{name} foreground");
+        }
+    });
+    assert_eq!(requests.iter().filter(|r| r.path == "/layer-fixed").count(), 1, "{requests:?}");
+}
+
+#[test]
 fn desktop_nested_frames_clip_and_revoke_input_with_their_surfaces() {
     let (report, port, requests) = loopback_session(INPUT_SCRIPT, 12, |dir| {
         let nested = image::open(dir.join("nested.png")).unwrap().into_rgb8();

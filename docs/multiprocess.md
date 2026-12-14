@@ -234,8 +234,12 @@ for eager descendants.
   pixels until the next raster arrives. Only marker pixels still owned by
   the parent can be replaced. A browser-only ownership map drives hit
   testing on the composed surface beneath the browser UI. Pointer, wheel,
-  key and text events follow live routes and focus. A child can pass unused
-  wheel movement to its owner. A select menu requires recent input on that
+  key and text events follow live routes and focus. A visible cross-site
+  frame with `pointer-events: none` blocks clicks on the pixels it covers,
+  including clicks on the owner behind it. When the frame is hidden, the
+  exposed surface can receive new clicks. This restriction can affect sites
+  that rely on click-through overlays. A child can pass unused wheel movement
+  to its owner. A select menu requires recent input on that
   visible control. Stale input is discarded when a target disappears or
   changes epoch.
 - **Limits.** A tree allows four ancestor levels, 48 frame records, ten live
