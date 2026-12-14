@@ -952,3 +952,15 @@ fn quirks_body_fills_the_viewport() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "d").h, 290.0, t);
 }
+
+#[test]
+fn percentage_padding_of_zero_width_does_not_stop_margin_collapsing() {
+    // The stretched box is 0px wide, so its child's `padding-top: 100%` is
+    // zero and the child's margins collapse through it.
+    let fx = Fx::new(
+        "<!DOCTYPE html><div style='height:10px'></div><div id=a style='width:100px'><div style='width:stretch;padding-left:150px'><div style='padding-top:100%;margin-bottom:30px'></div></div></div><div id=b style='height:10px'></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "b").y, 40.0, t);
+}

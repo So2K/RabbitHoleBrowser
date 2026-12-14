@@ -752,7 +752,29 @@ impl<'a> Layouter<'a> {
     /// margins ahead of layout (approximate: ignores floats and shrink-to-fit).
     fn inner_width_estimate(&self, b: &LayoutBox, cbw: f32) -> f32 {
         let inner_w = (cbw - horizontal_extras(&b.style, cbw) - b.style.margin.left.resolve_or_zero(cbw) - b.style.margin.right.resolve_or_zero(cbw)).max(0.0);
+        if rabbithole_style::is_stretch(b.style.width) {
+            return inner_w;
+        }
+        if matches!(b.style.width, Length::FitContent | Length::MinContent | Length::MaxContent) && Self::has_no_intrinsic_width(b) {
+            return 0.0;
+        }
         b.style.width.resolve(cbw).unwrap_or(inner_w)
+    }
+
+    /// Does `b` hold nothing that gives it an intrinsic width (only empty
+    /// blocks without a definite width, and no line content)?
+    fn has_no_intrinsic_width(b: &LayoutBox) -> bool {
+        match b.formatting {
+            Formatting::Inline => inline_content_is_empty(b),
+            Formatting::Block => b.children.iter().all(|c| {
+                c.is_in_flow()
+                    && matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+                    && matches!(c.style.width, Length::Auto | Length::Percent(_))
+                    && (c.style.min_width.is_auto() || matches!(c.style.min_width, Length::Px(v) if v == 0.0))
+                    && Self::has_no_intrinsic_width(c)
+            }),
+            _ => false,
+        }
     }
 
     /// Definite content height of `b` for its children's percentages.
@@ -781,7 +803,7 @@ impl<'a> Layouter<'a> {
 
         let top = Margins::of(b.style.margin.top.resolve_or_zero(cbw));
         let through_margins = || top.add(b.style.margin.bottom.resolve_or_zero(cbw));
-        let mut through = self.can_collapse_through(b, cb_h);
+        let mut through = self.can_collapse_through(b, cbw, cb_h);
         if b.formatting != Formatting::Block {
             let through = through && b.formatting == Formatting::Inline && inline_content_is_empty(b);
             return (if through { through_margins() } else { top }, through);
@@ -913,28 +935,31 @@ impl<'a> Layouter<'a> {
         m
     }
 
-    fn can_collapse_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
+    fn can_collapse_through(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> bool {
         if !b.flow.is_in_flow() || b.bfc_root || !matches!(b.kind, BoxKind::Block | BoxKind::AnonymousBlock) {
             return false;
         }
         let s = &b.style;
         zero_or_auto_height(s.height, cb_h) && zero_or_auto_height(s.min_height, cb_h)
             && !(s.border_width.top > 0.0 || s.border_width.bottom > 0.0)
-            && is_zero_len(s.padding.top) && is_zero_len(s.padding.bottom)
+            // (A percentage resolves against the containing block's width,
+            // so it is zero when that is.)
+            && s.padding.top.resolve_or_zero(cbw) == 0.0 && s.padding.bottom.resolve_or_zero(cbw) == 0.0
     }
 
     /// Is `b` an empty block whose top and bottom margins are adjoining
     /// (zero/auto height, zero min-height, no borders/padding vertically,
     /// no line boxes and only such children; not a BFC root)?
-    pub(crate) fn collapses_through(&self, b: &LayoutBox, cb_h: Option<f32>) -> bool {
-        if !self.can_collapse_through(b, cb_h) {
+    pub(crate) fn collapses_through(&self, b: &LayoutBox, cbw: f32, cb_h: Option<f32>) -> bool {
+        if !self.can_collapse_through(b, cbw, cb_h) {
             return false;
         }
         match b.formatting {
             Formatting::Inline => inline_content_is_empty(b),
             Formatting::Block => {
                 let inner_h = self.inner_height_estimate(b, cb_h);
-                b.children.iter().filter(|c| c.is_in_flow()).all(|c| self.collapses_through(c, inner_h))
+                let inner_w = self.inner_width_estimate(b, cbw);
+                b.children.iter().filter(|c| c.is_in_flow()).all(|c| self.collapses_through(c, inner_w, inner_h))
             }
             _ => false,
         }
@@ -1722,7 +1747,7 @@ impl<'a> Layouter<'a> {
                 Flow::InFlow if self.clamp.as_ref().is_some_and(|c| c.hit()) => {
                     // After the clamp point: laid out (for scripts) but
                     // hidden, and not part of the box's height.
-                    if !self.collapses_through(&b.children[i], cb.height) {
+                    if !self.collapses_through(&b.children[i], cb.width, cb.height) {
                         if let Some(c) = self.clamp.as_mut() {
                             c.content_after = true;
                         }
@@ -1734,7 +1759,7 @@ impl<'a> Layouter<'a> {
                     b.children[i].clamped = false;
                     let child = &b.children[i];
                     let (child_top, empty) = if trim_start && leading {
-                        (Margins::default(), self.collapses_through(child, cb.height))
+                        (Margins::default(), self.collapses_through(child, cb.width, cb.height))
                     } else {
                         self.measure_top_margins(child, cb.width, cb.height)
                     };
