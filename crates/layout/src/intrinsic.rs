@@ -470,7 +470,7 @@ impl<'a> Layouter<'a> {
                             } else if it.peek().is_some_and(|n| matches!(crate::linebreak::class(n.1), crate::linebreak::Lb::CM | crate::linebreak::Lb::ZWJ)) {
                                 continue;
                             }
-                            let cw = self.measurer.width(font, st.font_size, &text[start..end]) + st.letter_spacing * text[start..end].chars().count() as f32;
+                            let cw = self.measurer.width(font, st.font_size, &text[start..end]) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&text[start..end]) as f32;
                             if first {
                                 run += run_space + cw;
                                 first = false;
@@ -491,7 +491,7 @@ impl<'a> Layouter<'a> {
                     trail = if cstyle.line_height_tight { 0.0 } else { st.letter_spacing.max(0.0) } + if text.chars().next_back().is_some_and(crate::linebreak::is_space_separator) && st.white_space != rabbithole_style::WhiteSpace::BreakSpaces {
                         let font = self.font_for(st);
                         let sep: String = text.chars().rev().take_while(|c| crate::linebreak::is_space_separator(*c)).collect();
-                        (self.measurer.width(font, st.font_size, &sep) + st.letter_spacing * sep.chars().count() as f32).min(*width)
+                        (self.measurer.width(font, st.font_size, &sep) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&sep) as f32).min(*width)
                     } else {
                         0.0
                     };

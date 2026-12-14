@@ -681,11 +681,11 @@ impl<'a> Layouter<'a> {
                                     } else if joined {
                                         prefix.push_str(&part);
                                         let pw = self.measurer.width(font, size, &prefix);
-                                        let w = pw - prefix_w + ls * part.chars().count() as f32;
+                                        let w = pw - prefix_w + ls * rabbithole_gfx::font::letter_spaced_chars(&part) as f32;
                                         prefix_w = pw;
                                         w
                                     } else {
-                                        self.measurer.width(font, size, &part) + ls * part.chars().count() as f32
+                                        self.measurer.width(font, size, &part) + ls * rabbithole_gfx::font::letter_spaced_chars(&part) as f32
                                     };
                                     // Word-spacing also adds to the non-collapsible
                                     // separators (no-break spaces, preserved spaces).
@@ -1532,7 +1532,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 let st = self.style(item).clone();
                 let font = self.lay.font_for(&st);
                 let sep: String = text.chars().rev().take_while(|c| lb::is_space_separator(*c)).collect();
-                (self.lay.measurer.width(font, st.font_size, &sep) + st.letter_spacing * sep.chars().count() as f32).min(width)
+                (self.lay.measurer.width(font, st.font_size, &sep) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&sep) as f32).min(width)
             } else {
                 0.0
             };
@@ -1609,7 +1609,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             self.finish_line(false);
             let style = self.style(item).clone();
             let font = self.lay.font_for(&style);
-            width = self.lay.measurer.width(font, style.font_size, &tail) + style.letter_spacing * tail.chars().count() as f32;
+            width = self.lay.measurer.width(font, style.font_size, &tail) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&tail) as f32;
             text = tail;
             is_tail = true;
             break_before = false;
@@ -1622,7 +1622,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     fn text_width(&mut self, text: &str, item: usize) -> f32 {
         let style = self.style(item).clone();
         let font = self.lay.font_for(&style);
-        self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * text.chars().count() as f32
+        self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(text) as f32
     }
 
     /// Content glued to the end of the line does not fit: when the line
@@ -1675,7 +1675,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut next_point = 0;
         for (i, ch) in text.char_indices() {
             let end = i + ch.len_utf8();
-            count += 1;
+            if !rabbithole_gfx::font::is_zero_width(ch) {
+                count += 1;
+            }
             if opportunities {
                 if points.get(next_point) != Some(&end) {
                     continue;
@@ -2023,7 +2025,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     // It is drawn on its own: measure it so.
                     let style = item_style(self.items, self.cstyle, *item).clone();
                     let font = self.lay.font_for(&style);
-                    let painted = self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * (text.chars().count() - 1) as f32;
+                    let painted = self.lay.measurer.width(font, style.font_size, text) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(text).saturating_sub(1) as f32;
                     delta = painted - *w;
                     *w = painted;
                 }
@@ -2062,7 +2064,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         };
         text.pop();
         text.push_str(&hyphen);
-        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * hyphen.chars().count() as f32 };
+        let hw = if hyphen.is_empty() { 0.0 } else { self.lay.measurer.width(font, style.font_size, &hyphen) + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&hyphen) as f32 };
         *w += hw;
         self.cur.x += hw;
     }
@@ -2122,7 +2124,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             cstyle.block_ellipsis.as_deref().unwrap_or("\u{2026}").to_string()
         };
         let ell = marker.as_str();
-        let ell_w = self.lay.measurer.width(font, size, ell) + cstyle.letter_spacing * ell.chars().count() as f32;
+        let ell_w = self.lay.measurer.width(font, size, ell) + cstyle.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(ell) as f32;
         let limit = self.cur.right - ell_w;
         // Drop / trim fragments from the end until the text fits.
         while let Some(last) = self.cur.frags.last() {
@@ -2482,7 +2484,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 } else if b >= cs.len() {
                     (f.x + f.w - x).max(0.0)
                 } else {
-                    self.lay.measurer.width(font, style.font_size, piece) + ls * piece.chars().count() as f32
+                    self.lay.measurer.width(font, style.font_size, piece) + ls * rabbithole_gfx::font::letter_spaced_chars(piece) as f32
                 };
                 let level = lv[a];
                 // The run's direction for the shaper: an RLO prefix shapes
@@ -2766,7 +2768,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         let w = if end == text.len() {
                             (f.x + f.w - x).max(0.0)
                         } else {
-                            self.lay.measurer.width(font, style.font_size, piece) + ls * piece.chars().count() as f32
+                            self.lay.measurer.width(font, style.font_size, piece) + ls * rabbithole_gfx::font::letter_spaced_chars(piece) as f32
                         };
                         out.push(PF { x: x + shift, w, kind: PFKind::Text { text: piece.to_string(), item } });
                         x += w;
