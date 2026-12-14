@@ -1625,6 +1625,11 @@ fn apply_declarations(
     style.author_widget_style = local.iter().any(|m| {
         !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
     });
+    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
+        // The last declaration of the size decides who sets it.
+        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
+        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+    }
 
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();

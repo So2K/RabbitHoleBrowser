@@ -852,3 +852,16 @@ fn new_context_not_fitting_beside_float_separates_margin() {
     assert_px!(fx.rect(&t, "f").y, 0.0, t);
     assert_px!(fx.rect(&t, "c").y, 150.0, t);
 }
+
+#[test]
+fn text_fields_stretch_in_column_flex_and_grid_unless_sized_by_the_author() {
+    let fx = Fx::new(
+        "<div id=f><input id=a><input id=b style='width:50px;box-sizing:border-box'><textarea id=c></textarea></div><div id=g><input id=d></div>",
+        "body { margin: 0 } #f { display: flex; flex-direction: column; width: 300px } #g { display: grid; width: 300px }",
+    );
+    let t = fx.layout();
+    assert!(close(fx.rect(&t, "a").w, 300.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "b").w, 50.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "c").w, 300.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "d").w, 300.0), "{}", t.dump());
+}

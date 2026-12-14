@@ -2315,6 +2315,10 @@ impl<'a> Layouter<'a> {
     fn grid_item_width(&mut self, child: &mut LayoutBox, it: &GridItem, aw: f32, cbw: f32) -> f32 {
         let bb = child.style.box_sizing == BoxSizing::BorderBox;
         let avail_inner = (aw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0);
+        // A control whose width is only the UA's default stretches.
+        if child.style.ua_default_size & 1 != 0 && matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
+            return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
+        }
         match resolve_size(child.style.width, Some(aw), bb, it.edges.pb_h) {
             // An orthogonal item's wrapper carries no padding or border of
             // its own: a content-box width adds the item's (Grid2 §6.6).
@@ -2391,7 +2395,7 @@ impl<'a> Layouter<'a> {
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom
-            && child.style.height.is_auto()
+            && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0)
             && child.kind != BoxKind::Image
             && !ratio_sized;
         let forced = if stretch_h { Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0)) } else { None };

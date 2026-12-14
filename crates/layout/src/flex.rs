@@ -761,6 +761,8 @@ impl<'a> Layouter<'a> {
             Axis::Row => (child_style.width, child_style.min_width, child_style.max_width, child_style.height),
             Axis::Column => (child_style.height, child_style.min_height, child_style.max_height, child_style.width),
         };
+        // A control whose cross size is only the UA's default stretches.
+        let cross_prop = if child_style.ua_default_size & (if axis == Axis::Row { 2 } else { 1 }) != 0 { Length::Auto } else { cross_prop };
         // `stretch` in the main axis: the margin box fills the space.
         let resolve_main = |l: Length| {
             if rabbithole_style::is_stretch(l) {
