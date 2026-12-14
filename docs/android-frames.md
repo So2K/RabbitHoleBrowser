@@ -234,7 +234,9 @@ to 65,536 Java string units.
     footer. The child should stay visible at the bottom during drags and
     inertia. Verify the tap count before and after each scroll, then tap
     outside the clip and check that the child count stays unchanged.
-14. On `/embedded/sticky#passive`, tap B before and after pinning the
-    header. Check that the orange surface stays visible during the gesture.
-    The parent's counter A should advance twice. B should stay at zero.
+14. On `/embedded/sticky#passive`, tap B and then the visible A button.
+    Scroll on the outer rows to pin the header and repeat. The orange
+    surface should stay visible during the gesture. Tapping the passive
+    surface must leave both counters unchanged. Direct taps on A should
+    advance its counter to two. B should stay at zero.
 15. Finish with `adb reverse --remove tcp:8765` and stop the fixture.

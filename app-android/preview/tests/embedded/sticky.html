@@ -20,13 +20,16 @@ if (location.hash === '#bottom') {
     document.querySelector('h1').textContent = 'Scroll above the footer. Tap B again.';
 } else if (location.hash === '#passive') {
     document.querySelector('iframe').style.pointerEvents = 'none';
-    document.querySelector('h1').textContent = 'Tap through B. Only A should count.';
+    document.querySelector('h1').textContent = 'Tap B, then A. Only A should count.';
     const header = document.querySelector('header');
-    const count = document.createElement('span');
-    count.style.cssText = 'position:absolute;right:8px;top:15px;color:white';
+    const count = document.createElement('button');
+    count.type = 'button';
+    count.style.cssText = 'position:absolute;right:8px;top:12px;width:78px';
     count.textContent = 'A 0';
     header.appendChild(count);
     let taps = 0;
+    // Count on the owner so an accidental click through the passive
+    // child would also increment A. Only direct taps on A should do so.
     header.onclick = () => { count.textContent = 'A ' + (++taps); };
 }
 for (let index = 1; index <= 45; index++) {
