@@ -2354,12 +2354,16 @@ impl Engine {
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
                 eprintln!("[tick] run_timers start");
             }
+            let timers = std::time::Instant::now();
             let ran = host.run_timers(&mut env, now);
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
                 eprintln!("[tick] run_timers done (ran={ran})");
             }
             if ran {
                 host.run_jobs(&mut env);
+                let us = timers.elapsed().as_micros() as u64;
+                crate::SCRIPT_TIMER_US.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+                crate::SCRIPT_TIMER_MAX_US.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
             }
             host.realm().set_deadline(None);
         }

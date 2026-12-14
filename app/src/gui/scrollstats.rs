@@ -109,7 +109,7 @@ pub fn content_report() {
     }
     let ms = |c: C| take(c) as f32 / 1000.0;
     let line = format!(
-        "content dt={:.1}s full={} part={} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} present={:.1} plan={:.1} tail={:.1}",
+        "content dt={:.1}s full={} part={} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} js={:.1}/{:.1} present={:.1} plan={:.1} tail={:.1}",
         (now - last) as f32 / 1000.0,
         take(C::Full),
         take(C::Partial),
@@ -126,6 +126,8 @@ pub fn content_report() {
         ms(C::RenderUs),
         rabbithole_engine::IMAGE_INSTALLS.swap(0, Relaxed),
         rabbithole_engine::IMAGE_INSTALL_US.swap(0, Relaxed) as f32 / 1000.0,
+        rabbithole_engine::SCRIPT_TIMER_US.swap(0, Relaxed) as f32 / 1000.0,
+        rabbithole_engine::SCRIPT_TIMER_MAX_US.swap(0, Relaxed) as f32 / 1000.0,
         ms(C::PresentUs),
         ms(C::PlanUs),
         ms(C::TailUs),
