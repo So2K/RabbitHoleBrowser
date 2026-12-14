@@ -1452,6 +1452,11 @@ fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
     assert_eq!(d.lines.len(), 1);
     let line = text_of(d);
     assert!(line.ends_with(" bbbb cccc\u{2026}") || line.ends_with("cccc\u{2026}"), "{line:?}");
+    // A line without a soft wrap opportunity that leaves room is displaced.
+    let fx = Fixture::new("<div>aaaa bbbb ccccccccccccccccccccc dddd</div>", "div{line-clamp:2; width:20ch; font:16px monospace}");
+    let t = fx.layout();
+    let line = text_of(&fx.find(&t, "div")[0]);
+    assert!(line.ends_with("\u{2026}") && !line.contains("ccc"), "{line:?}");
 }
 
 #[test]

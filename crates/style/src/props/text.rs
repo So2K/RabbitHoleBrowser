@@ -382,7 +382,8 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     if ellipsis.is_some() {
                         return true;
                     }
-                    ellipsis = Some(Some(Rc::from(s.as_str())));
+                    // The empty string is the same as `no-ellipsis`.
+                    ellipsis = Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
                 } else if values::is_ident(c, "no-ellipsis") {
                     if ellipsis.is_some() {
                         return true;

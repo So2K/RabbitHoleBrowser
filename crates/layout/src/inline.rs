@@ -2113,12 +2113,14 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if clamp {
                 // The block ellipsis goes after the last soft wrap
                 // opportunity that leaves room for it (CSS Overflow 4 §4.3).
-                let only = self.cur.frags.len() == 1;
                 let mut fitted: Option<(String, f32)> = None;
                 let t = text.trim_end();
                 // Prefix widths grow with the prefix: binary search the
                 // last break (space) whose head fits.
-                let breaks: Vec<usize> = t.char_indices().filter(|&(i, ch)| ch == ' ' && !t[..i].trim_end().is_empty()).map(|(i, _)| i).collect();
+                // Text that does not wrap (`nowrap`, `pre`) has no soft
+                // wrap opportunities to place the ellipsis at.
+                let wraps = item_style(self.items, self.cstyle, item).white_space.wraps();
+                let breaks: Vec<usize> = if wraps { t.char_indices().filter(|&(i, ch)| ch == ' ' && !t[..i].trim_end().is_empty()).map(|(i, _)| i).collect() } else { Vec::new() };
                 let (mut lo, mut hi) = (0usize, breaks.len());
                 while lo < hi {
                     let mid = (lo + hi) / 2;
@@ -2141,11 +2143,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         }
                         break;
                     }
-                    None if !only => {
+                    // No opportunity leaves room: the content is displaced
+                    // entirely, leaving just the ellipsis.
+                    None => {
                         self.cur.frags.pop();
                         continue;
                     }
-                    None => {}
                 }
             }
             // CSS Overflow keeps the first character on the line, clipping

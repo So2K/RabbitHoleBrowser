@@ -1006,6 +1006,8 @@ fn line_clamp_shorthand() {
     assert_eq!((s.line_clamp, s.block_ellipsis.as_deref()), (Some(2), None));
     let s = one("line-clamp: 4 auto");
     assert_eq!((s.line_clamp, s.line_clamp_auto, s.block_ellipsis.as_deref()), (Some(4), false, Some("\u{2026}")));
+    let s = one("line-clamp: 2 \"\"");
+    assert_eq!((s.line_clamp, s.block_ellipsis.as_deref()), (Some(2), None));
     assert_eq!(one("line-clamp: 0").line_clamp, None);
 }
 
