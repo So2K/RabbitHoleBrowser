@@ -3109,7 +3109,9 @@ impl<'a> Layouter<'a> {
         });
         let gap = size * 0.45;
         // Next to the first line (which may have been pushed by a float).
-        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x);
+        // (An indented first line carries its marker along.)
+        let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x) + indent;
         b.marker = Some(Marker {
             text,
             font,
