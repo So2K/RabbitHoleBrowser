@@ -11,7 +11,7 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
-![RabbitHole 0.2.68 rendering its about:home page](docs/about-home.png)
+![RabbitHole 0.2.69 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
@@ -156,6 +156,7 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | WPT testharness | 94.6 % of subtests (2,049,634 / 2,167,309; 38,242 pages) | 2026-12-06, 0.2.64 candidate `16687e91` | WPT `831baf28`, native manifest, wptserve-only variants excluded, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-06-v0.2.64.md). 0.2.65 against 0.2.64 on a MacBook Air M5 (macOS, 10 December): 2,049,734 vs 2,049,740 subtests, losses explained. [Record](docs/benchmarks/wpt-2026-12-10-v0.2.65.md) |
 | WPT testharness on macOS | 94.6% (2,049,900 / 2,167,720 counted cases); base 2,049,859 / 2,167,726 | 2026-12-11, `4e9a3f86` vs `b926a44f` | WPT `831baf28`, 38,242 pages per revision, MacBook Air M5, profile ci, four workers per run, 5 s timeout and 15 s for long tests. [Record](docs/benchmarks/wpt-2026-12-11-v0.2.66.md) |
 | WPT testharness on macOS | 2,049,798 / 2,167,450 cases passed (94.5719%), compared with 2,049,792 / 2,167,448 (94.5717%) in 0.2.66. | 2026-12-12, `bec13e66` vs `df2518e5` | WPT `831baf28`, 38,242 pages per revision on a MacBook Air M5 with macOS 27.2.1, Cargo `ci`, four workers per revision and a 5 s base timeout. [Record](docs/benchmarks/desktop-2026-12-12-v0.2.67.md#wpt-testharness) |
+| Selected WPT subtests, Windows | ORB 167/169, CORB 72/73, Web Crypto 84/84 | 2026-12-14, `2b8e125f` | WPT 831baf28, Windows 11 x64 MSVC release, forced JIT and incremental GC stress, protected processes, two loopback origins with a custom adapter. [Record](docs/benchmarks/windows-2026-12-14.md#web-platform-samples) |
 | WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
@@ -163,8 +164,13 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | Speedometer 3.1 | Integrated candidate `785110c1` scored 0.52% lower than `b926a44f` in headless runs. Renderer processes scored 0.84% lower than threads in the same candidate UI. | 2026-12-11 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, ARM64 release with native JIT, 20 engine pairs and 12 UI pairs. [Record](docs/benchmarks/speedometer-2026-12-11-v0.2.67.md#integrated-candidate) |
 | Speedometer 3.1, desktop UI | The score was 0.32% lower than in 0.2.66 (median paired ratio 0.99675). All 20 pairs were within 4%. | 2026-12-12, `bec13e66` vs `df2518e5` | Corpus `1386415be8fe`, MacBook Air M5 on AC power with macOS 27.2.1, ARM64 release with JIT, 1280 × 900, 20 alternating pairs of three iterations. The base used threads and the candidate used a renderer process. [Record](docs/benchmarks/desktop-2026-12-12-v0.2.67.md#speedometer-31) |
 | Speedometer 3.1, Windows UI | Protected processes scored 1.29% lower than threads in the same binary and 0.56% lower than 0.2.67, by median paired score change. | 2026-12-13, earlier candidate `4b9b453b` | Corpus `1386415be8fe`, Windows 11 x64 MSVC on AC, release with JIT, 1280 × 900, 20 alternating blocks of three runs with three iterations each. [Record](docs/benchmarks/windows-2026-12-13.md) |
+| Speedometer 3.1, Windows UI | Median paired score change of +0.01% against 0.2.68. | 2026-12-14, `2b8e125f` vs `ac11562f` | Windows 11 x64 MSVC on AC, release with JIT, protected processes, corpus 1386415be8fe, 1280 × 900, 20 alternating pairs of three iterations. [Record](docs/benchmarks/windows-2026-12-14.md#speedometer-31) |
 | Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
 | html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+
+[Desktop checks for 0.2.69](docs/benchmarks/desktop-checks-2026-12-14.md) compare Linux CSS pixel tests,
+test262, interpreter and JIT outcomes, and selected WPT pages with 0.2.68.
+The dated baseline rows above retain their original scope.
 
 Two historical Linux x86-64 comparisons switched the JIT on and off in
 the same binary within each series. The median paired ratio was
