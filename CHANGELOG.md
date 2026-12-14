@@ -6,6 +6,31 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.70
+
+The regular Android build now runs web content in Android
+[isolated services](docs/android-frames.md) by default, for tabs and
+cross-site HTTP(S) frames. The browser process assigns sites to services,
+brokers network access, routes input and composes the visible frame
+surfaces. Four services serve top documents and four serve embedded
+sites. When they are exhausted a frame can stay blank; it never falls
+back to running in its parent. Embedded sites get temporary storage
+scoped to the top document. Turning off
+[Site isolation](docs/android-frames.md#site-isolation-setting) in
+Settings requires a native confirmation and runs web content in the
+browser process.
+
+For isolated pages, H.264 is decoded with `AMediaCodec` in the browser
+process. See [media codec support](docs/media.md).
+
+Android scrolling keeps fixed headers, sticky layers and isolated
+subframes in place while the page canvas moves. A present thread copies
+frames into the window buffer. The frame layer budget is 8 MiB. Renderer
+statistics report paint and timer callback time. See
+[Android frames](docs/android-frames.md).
+
+The desktop changes of 0.2.69 are unchanged.
+
 ## 0.2.69
 
 The following isolation changes apply to the default desktop process mode.
