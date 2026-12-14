@@ -3370,6 +3370,20 @@ impl App {
     }
 }
 
+/// Page frames, video pictures, hover, scripts' state and scrolling, status
+/// text, network events, console lines and embedded frame updates do not
+/// change the toolbar. Titles, favicons and the loading state are part of its
+/// cache key where it shows them. Any other message may (downloads,
+/// settings...) and draws it again.
+fn keeps_toolbar(event: &UserEvent) -> bool {
+    let UserEvent::Content { msg, .. } = event else { return false };
+    #[cfg(target_os = "android")]
+    if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
+        return true;
+    }
+    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "android")]
@@ -3481,10 +3495,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.request_redraw();
             return;
         }
-        // Page frames, video pictures, hover, scripts' state and scrolling, status text,
-        // network events and console lines do not change the toolbar; any other
-        // message may (titles, loading state, downloads, settings...).
-        if !matches!(&event, UserEvent::Content { msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_), .. }) {
+        if !keeps_toolbar(&event) {
             self.toolbar_cache.invalidate();
         }
         match event {

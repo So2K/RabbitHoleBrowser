@@ -394,6 +394,7 @@ impl App {
                         }
                     }
                 }
+                self.draw_toolbar_progress();
                 return;
             }
         }
@@ -463,18 +464,26 @@ impl App {
             let color = if bookmarked { Some(chrome::STAR) } else { Some(p.text_muted) };
             draw_button(&mut self.canvas, &fonts, self.ui_font, s, star, ToolButton::Star.glyph(false, bookmarked), true, false, color);
         }
-        if loading {
-            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
-            draw_progress(&mut self.canvas, chrome.progress_bar(), t_anim);
-        }
+        // The saved rows never hold the moving progress bar.
         if let Some(key) = key {
             self.toolbar_cache.store(&self.canvas, key, &[chrome.toolbar(), chrome.bottom_bar()]);
         }
+        self.draw_toolbar_progress();
     }
 
-    /// Hash of everything the mobile toolbar and bottom bar show, or None when
-    /// they must be drawn every time (desktop, loading animation, text caret
-    /// blinking, a bar overlapping them).
+    /// The loading animation along the bottom of the toolbar.
+    fn draw_toolbar_progress(&mut self) {
+        if self.tab().is_some_and(|t| t.is_loading()) {
+            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
+            let bar = self.chrome().progress_bar();
+            draw_progress(&mut self.canvas, bar, t_anim);
+        }
+    }
+
+    /// Hash of everything the mobile toolbar and bottom bar show apart from
+    /// the loading animation (drawn over them each time), or None when they
+    /// must be drawn every time (desktop, text caret blinking, a bar
+    /// overlapping them).
     fn toolbar_key(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let chrome = self.chrome();
@@ -482,9 +491,6 @@ impl App {
             return None;
         }
         let tab = self.tab();
-        if tab.is_some_and(|t| t.is_loading()) {
-            return None;
-        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for r in [chrome.toolbar(), chrome.bottom_bar(), chrome.url_field(), chrome.url_text(), chrome.star_rect(), chrome.security_icon(), chrome.consent_icon_rect()] {
             [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
@@ -494,7 +500,7 @@ impl App {
         let p = pal();
         [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
         (self.canvas.width, self.canvas.height).hash(&mut h);
-        tab.map(|t| (t.can_go_back(), t.can_go_forward())).hash(&mut h);
+        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).hash(&mut h);
         self.is_bookmarked().hash(&mut h);
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
