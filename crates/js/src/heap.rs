@@ -1368,6 +1368,35 @@ fn is_weak_kind(k: &ObjectKind) -> bool {
     matches!(k, ObjectKind::WeakMap(_) | ObjectKind::WeakSet(_))
 }
 
+/// Add the slots a sweep freed (`swept`, ascending) to the free list
+/// (`free`, descending: `pop` takes the lowest), keeping it descending.
+fn merge_free(free: &mut Vec<u32>, swept: &mut Vec<u32>) {
+    if swept.is_empty() {
+        return;
+    }
+    // Usually all of `free` lies above the new slots (a collection ends
+    // after the allocator took the low ones): append the new ones lowest last.
+    if free.last().is_none_or(|&lowest_old| lowest_old > *swept.last().unwrap()) {
+        free.extend(swept.drain(..).rev());
+        return;
+    }
+    let mut merged = Vec::with_capacity(free.len() + swept.len());
+    let (mut a, mut b) = (0, swept.len());
+    while a < free.len() && b > 0 {
+        if free[a] > swept[b - 1] {
+            merged.push(free[a]);
+            a += 1;
+        } else {
+            merged.push(swept[b - 1]);
+            b -= 1;
+        }
+    }
+    merged.extend_from_slice(&free[a..]);
+    merged.extend(swept[..b].iter().rev());
+    swept.clear();
+    *free = merged;
+}
+
 /// Grey `id` if it is white (allocated-black and out-of-range ids are left).
 #[inline(always)]
 fn shade(marks: &mut [u8], grey: &mut Vec<u32>, id: ObjectId) {
@@ -1621,6 +1650,38 @@ impl Heap {
         self.marks.shrink_to_fit();
     }
 
+    /// Drop the empty slots at the end of the object table and give back
+    /// the capacity beyond an eighth over what is left (the table doubles
+    /// when it grows, so a load-time peak of garbage would otherwise set
+    /// its size for good). Call between collections, at an idle point.
+    /// Slot numbers never change, so object ids stay valid. Returns the
+    /// bytes of table capacity released.
+    pub fn trim_slots(&mut self) -> usize {
+        if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            return 0;
+        }
+        let before = self.objects.capacity();
+        while matches!(self.objects.last(), Some(None)) {
+            self.objects.pop();
+        }
+        let n = self.objects.len();
+        // `free` is descending: the slots past the new end come first.
+        let cut = self.free.partition_point(|&i| i as usize >= n);
+        self.free.drain(..cut);
+        let keep = n + n / 8;
+        if self.objects.capacity() > keep + keep / 8 {
+            self.objects.shrink_to(keep);
+        }
+        self.marks.truncate(n);
+        if self.marks.capacity() > keep + keep / 8 {
+            self.marks.shrink_to(keep);
+        }
+        if self.free.capacity() > 2 * self.free.len() + 1024 {
+            self.free.shrink_to(self.free.len() + self.free.len() / 8);
+        }
+        before.saturating_sub(self.objects.capacity()) * SLOT_BYTES
+    }
+
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
     }
@@ -1869,9 +1930,11 @@ impl Heap {
         let freed = self.swept.len();
         self.live_count -= freed;
         self.last_freed = freed;
-        // Reuse low slots first.
-        self.swept.reverse();
-        self.free.append(&mut self.swept);
+        // Reuse low slots first: `free` is kept in descending order, so that
+        // `pop` takes the lowest. The slots that stay used are then the
+        // low ones and the table's tail empties, where it can be trimmed
+        // (see [`Heap::trim_slots`]).
+        merge_free(&mut self.free, &mut self.swept);
         self.collections = self.collections.saturating_add(1);
         self.gc_cycles = self.gc_cycles.wrapping_add(1);
         self.phase = GcPhase::Idle;
@@ -2277,5 +2340,57 @@ mod object_layout_tests {
         o.props.replace_keeping_flags(PropertyMap::new());
         assert!(!o.props.is_dict() && !o.extensible() && o.indexed() && o.htmldda());
         assert_eq!(o.class_name(), Some("Probe"));
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    fn plain(heap: &mut Heap) -> ObjectId {
+        heap.alloc(Object::new(None, ObjectKind::Ordinary))
+    }
+
+    #[test]
+    fn merge_keeps_the_free_list_descending() {
+        let mut free = vec![90, 70, 50, 10];
+        let mut swept = vec![5, 60, 80, 95];
+        merge_free(&mut free, &mut swept);
+        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5]);
+        assert!(swept.is_empty());
+        let mut swept = vec![1, 2, 3];
+        merge_free(&mut free, &mut swept);
+        assert_eq!(free, vec![95, 90, 80, 70, 60, 50, 10, 5, 3, 2, 1]);
+    }
+
+    /// After a cycle the lowest free slots are reused first, the table's
+    /// tail empties and can be trimmed without moving a live object.
+    #[test]
+    fn low_slots_first_then_trim_the_tail() {
+        let mut heap = Heap::new();
+        let ids: Vec<ObjectId> = (0..10_000).map(|_| plain(&mut heap)).collect();
+        // Keep every 10th object among the first 1000 and nothing above.
+        let keep: Vec<ObjectId> = ids.iter().copied().take(1000).filter(|i| i.0 % 10 == 0).collect();
+        heap.collect(&keep);
+        assert_eq!(heap.live_count, keep.len());
+        // New objects take the lowest free slots.
+        let a = plain(&mut heap);
+        let b = plain(&mut heap);
+        assert_eq!((a.0, b.0), (1, 2));
+        let live_top = heap.objects.iter().rposition(|o| o.is_some()).unwrap();
+        let released = heap.trim_slots();
+        assert_eq!(heap.len(), live_top + 1);
+        assert!(heap.objects.capacity() <= (live_top + 1) * 3 / 2 + 1, "{} slots, capacity {}", heap.len(), heap.objects.capacity());
+        assert!(released > 0);
+        assert!(heap.free.iter().all(|&i| (i as usize) < heap.len()));
+        assert!(heap.free.windows(2).all(|w| w[0] > w[1]));
+        // The survivors are where they were, and allocation still works.
+        for k in &keep {
+            assert!(heap.objects[k.0 as usize].is_some());
+        }
+        let c = plain(&mut heap);
+        assert_eq!(c.0, 3);
+        heap.collect(&keep.iter().copied().chain([a, b, c]).collect::<Vec<_>>());
+        assert_eq!(heap.live_count, keep.len() + 3);
     }
 }

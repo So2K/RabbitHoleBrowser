@@ -367,6 +367,9 @@ pub struct Realm {
     /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
     /// only by `gc_idle`.
     gc_idle_requested: bool,
+    /// A cycle finished since the object table was last trimmed
+    /// ([`Heap::trim_slots`], done in idle time).
+    gc_trim_pending: bool,
     /// The compaction pass that follows a requested idle cycle, while it
     /// has work left (see [`crate::heap::Compactor`]); and the result of the
     /// last finished pass.
@@ -697,6 +700,7 @@ impl Realm {
             gc_threshold: 200_000,
             live: LiveRealm::new(),
             gc_bytes_base: 0,
+            gc_trim_pending: false,
             gc_started: GcStarted::default(),
             gc_external_bytes: 0,
             gc_external_due: false,
@@ -1352,6 +1356,7 @@ impl Realm {
             );
         }
         self.gc_bytes_base = in_use;
+        self.gc_trim_pending = true;
         self.gc_external_bytes = 0;
         self.gc_external_due = false;
         self.gc_bytes_budget = (in_use / GC_GROWTH_DIVISOR.load(std::sync::atomic::Ordering::Relaxed).max(1) as isize).max(GC_MIN_BYTES);
@@ -1560,6 +1565,10 @@ impl Realm {
                     }
                     self.compactor = Some(c);
                     return true;
+                }
+                if self.gc_trim_pending {
+                    self.gc_trim_pending = false;
+                    self.heap.trim_slots();
                 }
                 if !self.gc_idle_requested && !self.gc_due(1, 2) {
                     return false;
