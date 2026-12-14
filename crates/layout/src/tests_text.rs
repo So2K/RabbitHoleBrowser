@@ -286,3 +286,11 @@ fn forced_word_breaks_keep_grapheme_clusters_whole() {
         assert_ne!(first, '\u{301}', "{l:?}");
     }
 }
+
+#[test]
+fn empty_inline_element_contributes_its_line_height() {
+    let fx = Fx::new("<div id=d style='line-height:1'><span style='line-height:5'></span>x</div>");
+    let t = fx.layout();
+    let h = fx.block(&t, "d").rect.h;
+    assert!(h > 80.0, "{h}");
+}

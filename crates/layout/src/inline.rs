@@ -1057,6 +1057,10 @@ struct Line {
     x: f32,
     frags: Vec<PF>,
     bg: Vec<BgFrag>,
+    /// Inline elements ended on the line without a box to paint whose
+    /// line height differs from the block's: empty or not, they still
+    /// contribute their strut (CSS 2.1 §10.8.1).
+    struts: Vec<usize>,
     pending_space: Option<(f32, usize)>,
     /// `text-autospace` space before the next word: added when that word
     /// is placed on this line (none at a line end).
@@ -1289,6 +1293,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.x = l + if self.indented() { self.indent } else { 0.0 };
         self.cur.frags.clear();
         self.cur.bg.clear();
+        self.cur.struts.clear();
         self.cur.pending_space = None;
         self.cur.pending_gap = 0.0;
         self.cur.has_content = false;
@@ -1454,6 +1459,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // from the previous line, after a forced break, makes no line.)
         if (end != self.cur.x || mr != 0.0) && o.started_here {
             self.cur.boxed = true;
+        }
+        if o.started_here && style.vertical_align == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
+            self.cur.struts.push(i);
         }
         if needs_bg(&style) {
             let tail_space = end == self.cur.x && mr == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
@@ -3109,6 +3117,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         for bg in &self.cur.bg {
             let style = self.style(bg.item).clone();
+            let tm = self.lay.text_metrics(&style);
+            let c = central_shift(&tm);
+            a = a.max(tm.above - c);
+            d = d.max(tm.below + c);
+        }
+        for &i in &self.cur.struts {
+            let style = self.style(i).clone();
             let tm = self.lay.text_metrics(&style);
             let c = central_shift(&tm);
             a = a.max(tm.above - c);
