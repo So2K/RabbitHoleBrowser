@@ -2354,14 +2354,26 @@ impl<'a> Layouter<'a> {
     fn layout_grid_item(&mut self, child: &mut LayoutBox, it: &mut GridItem, ax: f32, ay: f32, aw: f32, ah: f32, cbw: f32, block_basis: f32) {
         // A non-stretched item with an aspect ratio and a height that
         // resolves against its area takes its width from them.
+        // (`normal` behaves as `start` when the block size is definite, as
+        // it is for a stretched item: CSS Align 3 §6.1.)
+        let normal_j = matches!(it.justify, ItemAlign::Normal | ItemAlign::Auto);
         let ratio_w = match child.style.aspect_ratio {
             Some(r) if r > 0.0 && child.kind != BoxKind::Image && child.style.width.is_auto()
-                && !matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) => {
+                && !matches!(it.justify, ItemAlign::Stretch) => {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
-                resolve_size(child.style.height, Some(block_basis), bb, it.edges.pb_v).map(|h| {
-                    let w = if bb { ((h + it.edges.pb_v) * r - it.edges.pb_h).max(0.0) } else { h * r };
-                    self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h)
-                })
+                let stretched_h = it.align == ItemAlign::Stretch && child.style.height.is_auto() && !it.edges.auto.top && !it.edges.auto.bottom;
+                let h = if stretched_h {
+                    Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0))
+                } else {
+                    resolve_size(child.style.height, Some(block_basis), bb, it.edges.pb_v)
+                };
+                match h {
+                    Some(h) if !normal_j || stretched_h || !child.style.height.is_auto() => {
+                        let w = if bb { ((h + it.edges.pb_v) * r - it.edges.pb_h).max(0.0) } else { h * r };
+                        Some(self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h))
+                    }
+                    _ => None,
+                }
             }
             _ => None,
         };
@@ -2375,7 +2387,7 @@ impl<'a> Layouter<'a> {
         // automatic preferred size is eligible for stretch (§6.2).
         // `normal` behaves as `start` for an item whose aspect ratio
         // transfers a definite width (CSS Align 3 §6.1).
-        let ratio_sized = child.style.aspect_ratio.is_some() && !child.style.width.is_auto() && it.align != ItemAlign::Stretch;
+        let ratio_sized = child.style.aspect_ratio.is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom

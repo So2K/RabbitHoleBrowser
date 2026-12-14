@@ -1150,3 +1150,17 @@ fn grid_auto_repeat_counts_a_percentage_minimum_of_the_containing_block() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "g").rect.w, 100.0);
 }
+
+#[test]
+fn grid_item_with_aspect_ratio_does_not_stretch_into_its_area() {
+    // `normal` alignment: a definite height transfers to the width, and an
+    // automatic height follows the stretched width instead of the row.
+    let fx = Fx::new(
+        "<div id=g><div id=a style='height:100px;aspect-ratio:1'></div></div><div id=h><div id=b style='aspect-ratio:1'></div></div>",
+        "body { margin: 0 } #g { display: grid; grid-template-columns: 200px } #h { display: grid; grid-template: 50px / 100px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.h, 100.0);
+}
