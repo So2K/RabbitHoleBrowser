@@ -1071,6 +1071,8 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
     // MSE: decode-order position in the track buffer.
     let mut next_dts: Option<f64> = None;
     let mut drained = false;
+    // A picture was presented since the last flush.
+    let mut presented = false;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -1087,11 +1089,17 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             skip_before = if gen == 0 { 0.0 } else { shared.ctl().wall_time - 0.001 };
             next_dts = None;
             drained = false;
+            presented = false;
         }
         // Present the latest frame that is due.
         let t = shared.time();
         let mut due: Option<VideoFrame> = None;
-        while queue.front().is_some_and(|f| f.pts <= t + 0.005) {
+        // Paused with nothing on screen for this position (the first picture,
+        // or a seek): show the first picture even when its presentation time
+        // is a composition offset ahead of the clock, as a progressive file
+        // does, instead of leaving the element blank until it plays.
+        let slack = if !presented && !shared.ctl().playing { 0.25 } else { 0.005 };
+        while queue.front().is_some_and(|f| f.pts <= t + slack) {
             if due.is_some() {
                 shared.video.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
                 crate::perf::add(crate::perf::Counter::LateDrops, 1);
@@ -1114,6 +1122,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             v.shown += 1;
             crate::perf::add(crate::perf::Counter::Shown, 1);
             v.generation = gen;
+            presented = true;
             let wake = v.wake.as_ref().and_then(Weak::upgrade);
             drop(v);
             if let Some(wake) = wake { wake(); }
@@ -1227,7 +1236,20 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         crate::perf::add(crate::perf::Counter::Decoded, frames.len() as u64);
         for f in frames {
             if f.pts < skip_before {
+                // Pictures before a seek target are skipped, but the latest
+                // of them is the one on screen at the target: keep it, so a
+                // seek while paused shows the picture at the new position.
                 crate::perf::add(crate::perf::Counter::SkippedBeforeSeek, 1);
+                if skip_before > 0.0 {
+                    match queue.front() {
+                        Some(q) if q.pts < skip_before && q.pts >= f.pts => continue,
+                        Some(q) if q.pts < skip_before => {
+                            queue.pop_front();
+                        }
+                        _ => {}
+                    }
+                    queue.push_front(f);
+                }
                 continue;
             }
             let at = queue.partition_point(|q| q.pts <= f.pts);

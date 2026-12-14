@@ -279,3 +279,49 @@ fn pictures_the_page_never_reads_are_not_dropped_frames() {
     let (shown, dropped) = p.video_stats();
     assert!(dropped < shown, "shown {shown} dropped {dropped}");
 }
+
+fn paused_mse_video(fixture: &str, mime: &str, codec: &str) -> Option<Player> {
+    if !crate::video::can_decode_video(codec) {
+        return None;
+    }
+    let data = std::fs::read(format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let h = MseHandle::new();
+    let mut sb = SourceBufferState::new(mime).unwrap();
+    sb.append(&data).unwrap();
+    {
+        let mut m = h.lock();
+        m.duration = sb.buffered().last().unwrap().1;
+        m.buffers.push(sb);
+    }
+    Some(Player::new(PlayerSource::Mse(h)))
+}
+
+/// An MSE video that was never played still shows its first picture, and a
+/// seek while paused shows the picture at the new position.
+#[test]
+fn paused_mse_video_shows_first_picture_and_follows_seeks() {
+    null_env();
+    for (fixture, mime, codec) in [("red-av1-frag.mp4", "video/mp4; codecs=\"av01.0.00M.08\"", "av1"), ("blue-h264-bframes-frag.mp4", "video/mp4; codecs=\"avc1.64000a\"", "h264")] {
+        let Some(p) = paused_mse_video(fixture, mime, codec) else { continue };
+        let reader = p.video_reader();
+        let t0 = Instant::now();
+        while reader.current().is_none() {
+            assert!(t0.elapsed() < Duration::from_secs(20), "{fixture}: no first picture while paused: {:?}", p.status());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (first, _) = reader.current().unwrap();
+        let d = p.status().duration;
+        p.seek(d * 0.5);
+        let t0 = Instant::now();
+        loop {
+            // The picture belongs to the new position's generation.
+            if let Some((serial, _)) = reader.current() {
+                if serial != first && !p.status().seeking {
+                    break;
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "{fixture}: no picture after a seek while paused: {:?}", p.status());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
