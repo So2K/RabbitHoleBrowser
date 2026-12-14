@@ -3805,6 +3805,10 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
         style.font_size = px;
         return Some(px);
     }
+    // Negative plain values are invalid (only calc() clamps).
+    if matches!(comps[0], [Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
+        return None;
+    }
     if let Some(lv) = values::parse_length(comps[0]) {
         match lv.resolve(ctx) {
             Length::Px(v) => style.font_size = v.max(0.0),
@@ -4085,6 +4089,12 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
 }
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
+    // A plain number outside 1..=1000 is invalid (only calc() clamps).
+    if let [Token::Number(n)] = c {
+        if !(1.0..=1000.0).contains(n) {
+            return None;
+        }
+    }
     if let Some(n) = values::number(c) {
         return Some((n.round() as i32).clamp(1, 1000) as u16);
     }
@@ -4116,6 +4126,10 @@ fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
 fn line_height_of(c: &[Token], font_size: f32, ctx: &LengthContext) -> Option<Option<f32>> {
     if values::is_ident(c, "normal") {
         return Some(None);
+    }
+    // Negative plain values are invalid (only calc() clamps).
+    if matches!(c, [Token::Number(n) | Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
+        return None;
     }
     if let Some(n) = values::number(c) {
         return Some(Some((n * font_size).max(0.0)));
@@ -5176,17 +5190,28 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 if let Some(kw) = values::ident(c) {
                     match kw.as_str() {
                         "none" => none_seen += 1,
-                        "inside" => pos = Some(ListStylePosition::Inside),
-                        "outside" => pos = Some(ListStylePosition::Outside),
-                        k => match list_style_type(k) {
-                            Some(t) => ty = Some(t),
+                        "inside" | "outside" => {
+                            if pos.is_some() {
+                                return;
+                            }
+                            pos = Some(if kw == "inside" { ListStylePosition::Inside } else { ListStylePosition::Outside });
+                        }
+                        k => {
+                            if ty.is_some() {
+                                return;
+                            }
                             // Any other identifier names a counter style (decimal fallback).
-                            None => ty = Some(ListStyleType::Decimal),
-                        },
+                            ty = Some(list_style_type(k).unwrap_or(ListStyleType::Decimal));
+                        }
                     }
-                } else if url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none() {
+                } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
                     return;
                 }
+            }
+            // Each `none` fills the type or the image: at most two components
+            // among them, so a third is invalid.
+            if none_seen + usize::from(ty.is_some()) + usize::from(image.is_some()) > 2 {
+                return;
             }
             // `none` sets the type when an image is given, else the type
             // when another `none` or the type is missing.

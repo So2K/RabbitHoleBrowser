@@ -271,6 +271,21 @@ fn invalid_font_family_declarations_are_dropped() {
 }
 
 #[test]
+fn invalid_list_style_and_weight_are_dropped() {
+    let s = one("list-style: square; list-style: none square none");
+    assert_eq!(s.list_style_type, ListStyleType::Square);
+    let s = one("list-style: square; list-style: square decimal");
+    assert_eq!(s.list_style_type, ListStyleType::Square);
+    let s = one("list-style: none none");
+    assert_eq!(s.list_style_type, ListStyleType::None);
+    assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
+    assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
+    assert_eq!(one("font-weight: 1000").font_weight, 1000);
+    assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
+    assert_eq!(one("line-height: 20px; line-height: -1em").line_height, Some(20.0));
+}
+
+#[test]
 fn sizing_keywords_and_replaced() {
     let s = one("width: min-content; min-height: max-content; max-width: fit-content(200px); object-fit: cover; object-position: 20% bottom; aspect-ratio: 16 / 9");
     assert_eq!(s.width, Length::MinContent);
