@@ -522,8 +522,10 @@ fn navigation_passthrough_preserves_private_source_and_constructor_override_rese
       console.log('constructor-rejected',rejected);
       const overridden=new Request(e.request,{headers:{'x-override':'yes'},credentials:'omit',redirect:'follow'});
       console.log('override-policies',overridden.mode,overridden.credentials);
+      // fetch() reads the Request's internal state (Fetch §5.4): an own
+      // 'mode' property cannot turn the copy into a navigation request.
       const forged=overridden.clone();Object.defineProperty(forged,'mode',{value:'navigate',configurable:true});
-      e.waitUntil(fetch(forged).then(()=>console.log('unexpected forged success'),error=>console.log('forged-rejected',error.name)));
+      e.waitUntil(fetch(forged).then(r=>r.text()).then(()=>console.log('forged-ignored'),error=>console.log('unexpected forged rejection',error.name)));
       e.waitUntil(fetch(overridden).then(r=>r.text()));
       e.respondWith(fetch(copied.clone()));
     };"#;
@@ -533,11 +535,14 @@ fn navigation_passthrough_preserves_private_source_and_constructor_override_rese
     let mut page=engine.load(&format!("{}/app/pass",server.origin),vp).unwrap();
     assert_eq!(page.title,"Network pass");
     let end=Instant::now()+Duration::from_secs(2);
-    while Instant::now()<end && server.requests.lock().unwrap().iter().filter(|(path,_)|path=="/app/pass").count()<2 {engine.tick(&mut page);std::thread::sleep(Duration::from_millis(2));}
+    while Instant::now()<end && server.requests.lock().unwrap().iter().filter(|(path,_)|path=="/app/pass").count()<3 {engine.tick(&mut page);std::thread::sleep(Duration::from_millis(2));}
     let console=page.take_console();
-    for expected in ["source-policies navigate navigate manual","constructor-rejected 2","override-policies same-origin omit","forged-rejected TypeError"] {assert!(console.iter().any(|(_,text)|text.ends_with(expected)),"missing {expected}: {console:?}");}
+    for expected in ["source-policies navigate navigate manual","constructor-rejected 2","override-policies same-origin omit","forged-ignored"] {assert!(console.iter().any(|(_,text)|text.ends_with(expected)),"missing {expected}: {console:?}");}
     let requests=server.requests.lock().unwrap();let pass:Vec<_>=requests.iter().filter(|(path,_)|path=="/app/pass").collect();
-    assert_eq!(pass.len(),2,"original passthrough plus explicit override only: {requests:?}");
+    assert_eq!(pass.len(),3,"original passthrough, explicit override and its forged clone only: {requests:?}");
+    let lower:Vec<String>=pass.iter().map(|(_,headers)|headers.to_ascii_lowercase()).collect();
+    assert_eq!(lower.iter().filter(|headers|headers.contains("sec-fetch-mode: navigate")).count(),1,"only the passthrough navigates: {lower:?}");
+    assert!(lower.iter().filter(|headers|headers.contains("x-override: yes")).all(|headers|headers.contains("sec-fetch-mode: same-origin")),"the forged clone stays same-origin: {lower:?}");
     let native=pass.iter().find(|(_,headers)|!headers.contains("x-override: yes")).unwrap().1.to_ascii_lowercase();
     let changed=pass.iter().find(|(_,headers)|headers.contains("x-override: yes")).unwrap().1.to_ascii_lowercase();
     assert!(native.contains("sec-fetch-mode: navigate")&&native.contains("sec-fetch-dest: document"),"{native}");
