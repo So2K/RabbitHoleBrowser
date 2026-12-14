@@ -15,6 +15,10 @@ iframe { width: 320px; height: 100px; border: 0; margin: 0 }
 <header><div id="mask"><iframe title="Sticky B" src="{{B_ORIGIN}}/embedded/sticky-child"></iframe></div></header>
 <main id="rows"></main>
 <script>
+if (location.hash === '#bottom') {
+    document.querySelector('header').style.cssText = 'position:fixed;left:0;right:0;top:auto;bottom:0';
+    document.querySelector('h1').textContent = 'Scroll above the footer. Tap B again.';
+}
 for (let index = 1; index <= 45; index++) {
     const row = document.createElement('p');
     row.className = 'row';

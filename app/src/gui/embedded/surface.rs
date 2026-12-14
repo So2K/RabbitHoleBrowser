@@ -4,6 +4,18 @@
 
 use rabbithole_engine::gfx::{Canvas, Rect};
 
+/// Locate the subframe and its clip on the same pixel grid as the
+/// owner's raster. A fixed subframe is still confined to the owner.
+pub(super) fn placement(rect: Rect, clip: Rect, fixed: bool, parent: (f32, f32), scroll: (f32, f32),
+    parent_clip: Rect, scale: f32) -> ((f32, f32), Rect)
+{
+    let offset = if fixed { (0.0, 0.0) } else { scroll };
+    let x = parent.0 + ((rect.x - offset.0) * scale).round();
+    let y = parent.1 + ((rect.y - offset.1) * scale).round();
+    let visible = Rect::new(x + (clip.x - rect.x) * scale, y + (clip.y - rect.y) * scale, clip.w * scale, clip.h * scale);
+    ((x, y), visible.intersect(&parent_clip))
+}
+
 #[derive(Default)]
 pub(super) struct Surface {
     width: usize,
@@ -76,6 +88,34 @@ mod tests {
         let mut canvas = Canvas::new(width, height);
         canvas.clear(Color::from_u32(color));
         canvas
+    }
+
+    #[test]
+    fn fixed_child_stays_clipped_and_only_receives_input_on_its_own_pixels() {
+        let parent = (2.0, 1.0);
+        let bounds = Rect::new(2.0, 1.0, 9.0, 8.0);
+        let rect = Rect::new(0.0, 3.0, 8.0, 3.0);
+        let clip = Rect::new(1.0, 3.0, 7.0, 3.0);
+        let mut raster = fill(14, 11, 0xbbaa33);
+        raster.data[7 * 14 + 6] = 0xff1155;
+        let child = fill(12, 5, 0x778899);
+        let mut surface = Surface::default();
+        for (fixed, scroll, expected) in [(true, 0.0, 6), (true, 2.0, 6), (false, 2.0, 3)] {
+            let (origin, visible) = placement(rect, clip, fixed, parent, (0.0, scroll), bounds, 1.5);
+            assert_eq!(origin, (2.0, expected as f32));
+            let mut dst = fill(14, 11, 0);
+            dst.data.copy_from_slice(&raster.data);
+            assert!(surface.reset(&dst));
+            assert!(surface.put(&mut dst, &child, origin, visible, 0xbbaa33, 0, 1));
+            for y in 0..11 {
+                for x in 0..14 {
+                    let covered = (4..11).contains(&x) && (expected..(expected + 4).min(9)).contains(&y) && (x, y) != (6, 7);
+                    assert_eq!(surface.hit(x as f32, y as f32), Some(u8::from(covered)));
+                    let at = y * 14 + x;
+                    assert_eq!(dst.data[at], if covered { 0x778899 } else { raster.data[at] });
+                }
+            }
+        }
     }
 
     #[test]

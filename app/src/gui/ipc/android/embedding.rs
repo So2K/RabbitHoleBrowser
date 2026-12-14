@@ -235,7 +235,8 @@ impl Encode for Snapshot {
             frame.request.referrer_policy.encode(w);
             frame.rect.encode(w);
             frame.clip.encode(w);
-            frame.interactive.encode(w);
+            // A plain document placement keeps the original 0/1 byte.
+            w.u8(u8::from(frame.interactive) | (u8::from(frame.viewport_fixed) << 1));
             frame.ancestors.encode(w);
             frame.scripts_disabled.encode(w);
             frame.forms_disabled.encode(w);
@@ -280,7 +281,10 @@ impl Decode for Snapshot {
             request.referrer_policy = ReferrerPolicy::decode(r)?;
             let rect = Rect::decode(r)?;
             let clip = Rect::decode(r)?;
-            let interactive = bool::decode(r)?;
+            let flags = r.u8()?;
+            if flags > 3 { return Err(WireError::Invalid("remote frame placement")); }
+            let interactive = flags & 1 != 0;
+            let viewport_fixed = flags & 2 != 0;
             let ancestors = read_ancestors(r)?;
             if referrer { request.referer = origin_url(&ancestors[0]); }
             let scripts_disabled = bool::decode(r)?;
@@ -289,7 +293,7 @@ impl Decode for Snapshot {
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, viewport_fixed, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

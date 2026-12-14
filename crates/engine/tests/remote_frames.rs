@@ -108,6 +108,72 @@ fn remote_frames_paint_only_the_marker_and_respect_foreground_and_clipping() {
 }
 
 #[test]
+fn fixed_remote_frames_keep_the_same_descriptor_and_marker_during_scroll() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          footer { position:fixed; bottom:0; left:12px; height:60px; width:120px; overflow:hidden }
+          iframe { display:block; width:160px; height:80px }
+        </style>
+        <main style="height:5000px"></main>
+        <footer><iframe src="https://child.test/foot"></iframe></footer>"#, url(OWNER), VIEW);
+    let original = first(&owner, &mut page);
+    let marker = remote_frame_color(original.id);
+    for scroll in [0., 0.125, 221.8, 3200.125, 24., 0.] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let frame = page.remote_frames().remove(0);
+        assert!(frame.interactive && frame.viewport_fixed);
+        assert_eq!((frame.id, frame.navigation), (original.id, original.navigation));
+        assert_eq!((frame.rect, frame.clip), (original.rect, original.clip));
+        assert_eq!((frame.clip.x, frame.clip.y, frame.clip.w, frame.clip.h), (12., 200., 120., 60.));
+        let mut canvas = Canvas::new(420, 260);
+        owner.render(&page, &mut canvas, 0., scroll);
+        assert_eq!(canvas.data[230 * 420 + 80], marker);
+        assert_ne!(canvas.data[230 * 420 + 140], marker);
+    }
+    check(&owner, &mut page, "document.querySelector('footer').style.position='static';true");
+    owner.flush_display_list(&mut page);
+    let moved = page.remote_frames().remove(0);
+    assert!(!moved.viewport_fixed);
+    assert_eq!((moved.id, moved.navigation), (original.id, original.navigation));
+}
+
+#[test]
+fn fixed_placement_is_relative_to_the_owning_viewport() {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(r#"
+        <style>
+          * { margin:0; border:0 }
+          iframe { display:block; width:130px; height:80px }
+          .fixed { position:fixed; left:150px; top:10px }
+        </style>
+        <iframe srcdoc="<body style='height:700px;margin:0'><iframe style='position:fixed;left:1px;top:3px;width:50px;height:30px;border:0' src='https://child.test/inner'></iframe>"></iframe>
+        <iframe class="fixed" srcdoc="<body style='height:700px;margin:0'><iframe style='width:90px;height:80px;border:0' src='https://child.test/outer'></iframe>"></iframe>
+        <iframe style="position:fixed;bottom:0;pointer-events:none" src="https://child.test/passive"></iframe>
+        <main style="height:5000px"></main>"#, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 3);
+    // The local viewports themselves can scroll. A fixed child stays in
+    // its local viewport. A normal child moves inside the fixed host.
+    assert!(owner.scroll_at(&mut page, 100., 54., 0., 30.));
+    assert!(owner.scroll_at(&mut page, 260., 54., 0., 20.));
+    for scroll in [0., 118.125, 3200.8] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let frames = page.remote_frames();
+        let get = |path| frames.iter().find(|f| f.request.url.path == path).unwrap();
+        assert!(!get("/inner").viewport_fixed);
+        assert!(get("/outer").viewport_fixed);
+        assert_eq!((get("/inner").rect.y, get("/inner").clip.h), (3., 30.));
+        assert_eq!((get("/outer").rect.y, get("/outer").clip.y, get("/outer").clip.h), (-10., 10., 60.));
+        let passive = get("/passive");
+        assert!(passive.viewport_fixed && !passive.interactive);
+        assert_eq!(passive.rect.y, 180.);
+    }
+}
+
+#[test]
 fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
     let (mut owner, _) = isolated(OWNER);
     let mut page = owner.load_html(r#"
@@ -128,6 +194,7 @@ fn remote_frames_track_sticky_ancestors_and_their_clips_when_scrolling() {
         owner.flush_display_list(&mut page);
         let frame = page.remote_frames().remove(0);
         assert_eq!((frame.id, frame.navigation), (original.id, original.navigation));
+        assert!(!frame.viewport_fixed);
         assert_eq!(frame.rect.y - scroll, y);
         assert_eq!((frame.clip.y - scroll, frame.clip.w, frame.clip.h), (y, 120., 60.));
         assert!(frame.interactive);

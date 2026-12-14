@@ -12,6 +12,7 @@ fn frame(id: u64) -> RemoteFrame {
         navigation: 7,
         request: Arc::new(Request::get(Url::parse_absolute(CHILD).unwrap()).with_dest(Destination::IFrame)),
         placement_only: false,
+        viewport_fixed: false,
         rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
         clip: Rect::new(0.0, 20.0, 152.0, 100.0),
         interactive: true,
@@ -38,6 +39,7 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     request.referer = Url::parse_absolute("https://parent.test:8443/private/path");
     request.referrer_policy = ReferrerPolicy::Origin;
     post.request = Arc::new(request);
+    post.viewport_fixed = true;
     post.forms_disabled = true;
     post.frame_policy = vec!["'self' https://child.test".into()];
     let data = to_bytes(&snapshot(vec![frame(1), post]));
@@ -46,11 +48,12 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(decoded.frames.len(), 2);
     assert_eq!(decoded.frames[0].request.method, "GET");
     assert!(decoded.frames[0].request.body.is_none());
+    assert!(!decoded.frames[0].viewport_fixed);
     let post = &decoded.frames[1];
     assert_eq!((post.id, post.navigation), (2, 7));
     assert_eq!(post.rect, frame(2).rect);
     assert_eq!(post.clip, frame(2).clip);
-    assert!(post.interactive && post.scripts_disabled && post.forms_disabled);
+    assert!(post.viewport_fixed && post.interactive && post.scripts_disabled && post.forms_disabled);
     assert_eq!(post.ancestors, [PARENT, TOP]);
     assert_eq!(post.frame_policy, ["'self' https://child.test"]);
     assert_eq!(post.request.dest, Destination::IFrame);
@@ -59,6 +62,23 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(post.request.referer.as_ref().unwrap().to_string(), format!("{PARENT}/"));
     assert_eq!(post.request.body.as_ref().unwrap().data, sample_post().data);
     assert_eq!(to_bytes(&decoded), data);
+}
+
+#[test]
+fn fixed_placement_neither_grants_input_nor_accepts_unknown_flags() {
+    let mut passive = frame(1);
+    passive.interactive = false;
+    let normal = to_bytes(&snapshot(vec![passive.clone()]));
+    passive.viewport_fixed = true;
+    let mut data = to_bytes(&snapshot(vec![passive]));
+    let changed: Vec<_> = (0..data.len()).filter(|&i| data[i] != normal[i]).collect();
+    assert_eq!(changed.len(), 1);
+    let received = from_bytes::<Snapshot>(&data).unwrap().frames.remove(0);
+    assert!(received.viewport_fixed && !received.interactive);
+    for flag in 4..=255 {
+        data[changed[0]] = flag;
+        assert!(from_bytes::<Snapshot>(&data).is_err());
+    }
 }
 
 #[test]

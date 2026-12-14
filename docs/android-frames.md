@@ -96,6 +96,13 @@ each copied pixel and routes input to the visible worker. The marker is
 a layout hint. An owning page controls the placement of its own frames
 and can cover them. Protected browser chrome is drawn afterwards. The
 browser never sends the embedded raster back to a parent renderer.
+
+An Android frame placement records whether its coordinates are fixed to
+the owner's viewport. Scrolling the owner preserves that placement and
+its revision. A fixed element inside a local iframe is relative to that
+iframe's viewport. The outer iframe can still move with the document.
+The same pixel ownership and clipping checks apply to both placements.
+
 Keyboard input follows a user press on the visible child. While the
 keyboard is resizing the viewport the browser can keep the editor focused.
 Key delivery requires the pressed document point to remain visible in
@@ -218,4 +225,8 @@ to 65,536 Java string units.
     the header and tap B again. The same document should show two taps.
     A tap just outside the clipped area of B must produce no
     `sticky-clipped` marker. Return to the top and tap B again.
-13. Finish with `adb reverse --remove tcp:8765` and stop the fixture.
+13. Repeat on `/embedded/sticky#bottom`. Scroll on the rows above the
+    footer. The child should stay visible at the bottom during drags and
+    inertia. Verify the tap count before and after each scroll, then tap
+    outside the clip and check that the child count stays unchanged.
+14. Finish with `adb reverse --remove tcp:8765` and stop the fixture.

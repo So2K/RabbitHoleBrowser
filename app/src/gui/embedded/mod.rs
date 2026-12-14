@@ -329,6 +329,7 @@ impl Tree {
                 let hidden = spec.clip.is_empty();
                 spec.rect = frame.rect;
                 spec.clip = frame.clip;
+                spec.viewport_fixed = frame.viewport_fixed;
                 spec.interactive = frame.interactive;
                 self.resize(app, idx, pos, hidden);
                 continue;

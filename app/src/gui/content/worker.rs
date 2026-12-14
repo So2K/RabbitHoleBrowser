@@ -1875,6 +1875,11 @@ impl Worker {
         #[cfg(target_os = "android")]
         let plan = plan.and_then(|plan| {
             if crate::lab::isolated() {
+                // A fixed child can't follow a marker baked into a moving
+                // clip. Present that paint atomically with its placement.
+                if self.remote.has_fixed_child() && !fixed_in_own_layers(&page.display_list, &plan) {
+                    return Err("nested-fixed-frame");
+                }
                 staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
             }
             Ok(plan)
@@ -3271,17 +3276,7 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
 /// not the first item of its layer, is painted for one scroll position
 /// inside the layer it is in.)
 fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
-    let mut fixed_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Fixed | LayerKind::FixedBackdrop)).map(|l| l.1.clone()).peekable();
-    // Every `PushFixed` must sit in a fixed run (the runs are in order).
-    let mut inside = |i: usize| {
-        while fixed_runs.next_if(|r| r.end <= i).is_some() {}
-        fixed_runs.peek().is_some_and(|r| r.contains(&i))
-    };
-    for (i, item) in list.items.iter().enumerate() {
-        if matches!(item, DisplayItem::PushFixed) && !inside(i) {
-            return false;
-        }
-    }
+    if !fixed_in_own_layers(list, plan) { return false; }
     // Every page-scrolled sticky box starts a sticky run of its own.
     list.sticky.iter().filter(|p| p.port.is_none()).all(|p| {
         plan.layers.iter().any(|(kind, range)| matches!(kind, LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) if list.sticky[*n].item == p.item) && range.start == p.item)
@@ -3290,6 +3285,29 @@ fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
         let sticky_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Sticky(_) | LayerKind::StickyBackdrop(_)));
         sticky_runs.into_iter().all(|(_, r)| !list.items[r.clone()].iter().any(|i| matches!(i, DisplayItem::PushFixed)))
     }
+}
+
+/// Every `PushFixed` must be covered by a fixed run (in paint order).
+fn fixed_in_own_layers(list: &DisplayList, plan: &LayerPlan) -> bool {
+    let mut runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Fixed | LayerKind::FixedBackdrop))
+        .map(|l| &l.1).peekable();
+    for (i, item) in list.items.iter().enumerate() {
+        if !matches!(item, DisplayItem::PushFixed) { continue; }
+        while runs.next_if(|r| r.end <= i).is_some() {}
+        if !runs.peek().is_some_and(|r| r.contains(&i)) { return false; }
+    }
+    true
+}
+
+#[test]
+fn a_fixed_marker_inside_a_moving_clip_cannot_use_another_fixed_run() {
+    use DisplayItem::{PushClip, PopClip, PushFixed, PopFixed};
+    let clip = Rect::new(0.0, 0.0, 240.0, 180.0);
+    let list = |items| DisplayList { items, fixed_bounds: vec![clip, clip], ..Default::default() };
+    let mixed = list(vec![PushFixed, PopFixed, PushClip(clip), PushFixed, PopFixed, PopClip]);
+    let safe = list(vec![PushFixed, PopFixed, PushFixed, PushClip(clip), PopClip, PopFixed]);
+    assert!(!fixed_in_own_layers(&mixed, &mixed.layer_plan().unwrap()));
+    assert!(fixed_in_own_layers(&safe, &safe.layer_plan().unwrap()));
 }
 
 /// A keyboard reduces the available height at the same width and zoom.

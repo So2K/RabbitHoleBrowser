@@ -2,7 +2,7 @@
 //! Child frames are never sent back to a parent renderer.
 
 use super::{Frame, Route, Tree, CHILD};
-use crate::gui::frame_surface::Surface;
+use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
 
 #[derive(Clone, Copy)]
@@ -118,12 +118,9 @@ impl Tree {
                 owner.revision
             };
             if parent.revision != expected { continue; }
-            let rect = node.spec.rect;
-            let x = parent.origin.0 + ((rect.x - parent.scroll.0) * scale).round();
-            let y = parent.origin.1 + ((rect.y - parent.scroll.1) * scale).round();
-            let c = node.spec.clip;
-            let clip = Rect::new(x + (c.x - rect.x) * scale, y + (c.y - rect.y) * scale, c.w * scale, c.h * scale)
-                .intersect(&parent.clip).intersect(&area);
+            let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.viewport_fixed,
+                parent.origin, parent.scroll, parent.clip, scale);
+            let clip = clip.intersect(&area);
             if clip.is_empty() { continue; }
 
             let (w, h) = (doc.view.width, doc.view.height);

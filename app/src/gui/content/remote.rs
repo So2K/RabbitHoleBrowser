@@ -14,6 +14,7 @@ struct Placement {
     navigation: u64,
     rect: Rect,
     clip: Rect,
+    viewport_fixed: bool,
     interactive: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
@@ -25,6 +26,7 @@ impl From<&RemoteFrame> for Placement {
     fn from(frame: &RemoteFrame) -> Self {
         Self {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip,
+            viewport_fixed: frame.viewport_fixed,
             interactive: frame.interactive, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
         }
@@ -40,6 +42,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn has_fixed_child(&self) -> bool {
+        self.sent.iter().any(|frame| frame.viewport_fixed && !frame.clip.is_empty())
+    }
+
     pub(super) fn configure(engine: &mut Engine, config: &ContentConfig) -> Self {
         if !crate::lab::isolated() { return Self::default(); }
         // A missing grant must still not allow local HTTP(S) frames.

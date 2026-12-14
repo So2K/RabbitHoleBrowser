@@ -105,8 +105,8 @@ fn placeholder(id: u64, natural: (f32, f32)) -> Arc<Image> {
     Arc::new(image)
 }
 
-/// One live remote browsing context. Both rectangles are expressed in
-/// CSS pixels in the root document's coordinate system, before page scroll.
+/// One live remote browsing context. Both rectangles use CSS pixels
+/// relative to the renderer root's document or its fixed viewport.
 #[derive(Clone, Debug)]
 pub struct RemoteFrame {
     pub id: u64,
@@ -116,6 +116,8 @@ pub struct RemoteFrame {
     /// Only update an existing browser context with the same id and serial.
     /// Never navigate, including when a renderer has since been torn down.
     pub placement_only: bool,
+    /// A fixed ancestor in the renderer root anchors this entire subtree.
+    pub viewport_fixed: bool,
     pub rect: Rect,
     pub clip: Rect,
     pub interactive: bool,
@@ -472,16 +474,21 @@ impl Page {
         false
     }
 
-    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, offset: (f32, f32), inherited: Option<Rect>, interactive: bool) {
+    fn collect_remote_frames(&self, out: &mut Vec<RemoteFrame>, origin: (f32, f32), inherited: Option<(Rect, bool)>, interactive: bool) {
         for frame in &self.frames.children {
             if !self.doc.is_connected(frame.node) { continue; }
             if frame.remote.is_none() && frame.page.as_ref().is_none_or(|p| p.frames.children.is_empty()) {
                 continue;
             }
-            let (rect, clip, accepts_input) = self.remote_box(frame).unwrap_or_default();
+            let (rect, clip, accepts_input, fixed) = self.remote_box(frame).unwrap_or_default();
+            // A fixed box in a local child ignores just that child's scroll.
+            // Its host still determines how it moves with the root document.
+            let offset = if inherited.is_some() && !fixed {
+                (origin.0 - self.page_scroll.0, origin.1 - self.page_scroll.1)
+            } else { origin };
             let rect = rect.translate(offset.0, offset.1);
             let clip = clip.translate(offset.0, offset.1);
-            let clip = inherited.map_or(clip, |outer| outer.intersect(&clip));
+            let (clip, viewport_fixed) = inherited.map_or((clip, fixed), |(outer, anchor)| (outer.intersect(&clip), anchor));
             let interactive = interactive && accepts_input && !clip.is_empty();
             if let Some(remote) = &frame.remote {
                 if frame.pending.is_some() || frame.stale { continue; }
@@ -489,29 +496,28 @@ impl Page {
                     id: frame.id, navigation: remote.serial, request: Arc::clone(&remote.request),
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),
-                    rect, clip, interactive, ancestors: ancestor_origins_of(self),
+                    rect, clip, viewport_fixed, interactive, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
                 });
             } else if let Some(local) = &frame.page {
-                let origin = (rect.x - local.page_scroll.0, rect.y - local.page_scroll.1);
-                local.collect_remote_frames(out, origin, Some(clip), interactive);
+                local.collect_remote_frames(out, (rect.x, rect.y), Some((clip, viewport_fixed)), interactive);
             }
         }
     }
 
     // Follow the same clips and inverse transforms as normal hit testing.
     // The browser currently composites rectangular, unscaled layers only.
-    fn remote_box(&self, frame: &ChildFrame) -> Option<(Rect, Rect, bool)> {
+    fn remote_box(&self, frame: &ChildFrame) -> Option<(Rect, Rect, bool, bool)> {
         use rabbithole_layout::HitScope;
         let mut rect = self.frame_content_rect(frame.node)?;
         if frame.script_only || self.frame_hidden || rect.is_empty() {
-            return Some((rect, Rect::default(), false));
+            return Some((rect, Rect::default(), false, false));
         }
         let hits = &self.display_list.hits;
         let mut node = Some(frame.node);
         while let Some(n) = node {
             if self.styles.get(n).is_some_and(|s| s.opacity < 1.0) {
-                return Some((rect, Rect::default(), false));
+                return Some((rect, Rect::default(), false, false));
             }
             node = self.doc.flat_parent(n);
         }
@@ -519,8 +525,8 @@ impl Page {
             // A visible pointer-events:none frame still paints. Actual
             // display-list clips are baked into the marker raster.
             let visible = self.styles.get(frame.node).is_some_and(|s| s.visibility == rabbithole_style::Visibility::Visible);
-            let rect = self.client_fragment_rect(frame.node, rect);
-            return Some((rect, if visible { rect } else { Rect::default() }, false));
+            let (rect, fixed) = self.client_fragment_placement(frame.node, rect);
+            return Some((rect, if visible { rect } else { Rect::default() }, false, fixed));
         };
         let mut clip = rect.intersect(&entry.rect);
         let mut scope = entry.scope;
@@ -539,16 +545,12 @@ impl Page {
                     rect = rect.translate(-x, -y);
                     clip = clip.translate(-x, -y);
                 }
-                HitScope::Transform(_) | HitScope::Shape(_) => return Some((rect, Rect::default(), false)),
-                HitScope::Fixed => {
-                    rect = rect.translate(self.page_scroll.0, self.page_scroll.1);
-                    clip = clip.translate(self.page_scroll.0, self.page_scroll.1);
-                    break;
-                }
+                HitScope::Transform(_) | HitScope::Shape(_) => return Some((rect, Rect::default(), false, false)),
+                HitScope::Fixed => return Some((rect, clip, !self.doc.is_inert(frame.node), true)),
             }
             scope = item.parent;
         }
-        Some((rect, clip, !self.doc.is_inert(frame.node)))
+        Some((rect, clip, !self.doc.is_inert(frame.node), false))
     }
 
     fn remote_owner(&self, id: u64) -> Option<(u64, &RemoteNavigation)> {
