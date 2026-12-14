@@ -1354,7 +1354,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     if self.cur.has_content {
                         // Spaces only follow one another around a
                         // zero-width space, which does not collapse them.
-                        self.cur.pending_space = Some((self.cur.pending_space.map_or(0.0, |p| p.0) + *width, *item));
+                        if self.cur.pending_space.is_some() {
+                            self.consume_pending_space();
+                        }
+                        self.cur.pending_space = Some((*width, *item));
                     }
                 }
                 Piece::Open(i) => self.open(*i),
@@ -2936,6 +2939,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut a = self.strut.above;
         let mut d = self.strut.below;
         let mut extra_h: f32 = 0.0;
+        // Whether the tallest `top` / `bottom` aligned box is a `bottom` one.
+        let mut extra_bottom = false;
         // (Consecutive fragments of one text item share their metrics:
         // justified lines have one per word.)
         let mut last_text: Option<(usize, FM)> = None;
@@ -3072,10 +3077,18 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             if fm.mode == 0 {
                 a = a.max(fm.above);
                 d = d.max(fm.below);
-            } else if let PFKind::Box(c) = &f.kind {
-                extra_h = extra_h.max(self.children[*c].margin_rect().h);
-            } else if fm.tm.is_some() {
-                extra_h = extra_h.max(fm.above + fm.below);
+            } else {
+                let e = if let PFKind::Box(c) = &f.kind {
+                    self.children[*c].margin_rect().h
+                } else if fm.tm.is_some() {
+                    fm.above + fm.below
+                } else {
+                    0.0
+                };
+                if e > extra_h {
+                    extra_h = e;
+                    extra_bottom = fm.mode == 2;
+                }
             }
             fms.push(fm);
         }
@@ -3093,7 +3106,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         let h = (a + d).max(extra_h).max(0.0);
         let y = self.cur.y;
-        let baseline = y + a;
+        // A `bottom` aligned box taller than the rest of the line extends
+        // it upwards: the line's own content stays at the bottom.
+        let baseline = y + a + if extra_bottom && extra_h > a + d { extra_h - (a + d) } else { 0.0 };
 
         // Horizontal alignment. Preserved spaces at the end of a `pre-wrap`
         // line, and other space separators (U+3000...) at the end of any
