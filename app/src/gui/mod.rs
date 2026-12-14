@@ -142,6 +142,8 @@ pub enum UserEvent {
     Visibility,
     /// Android: the Back gesture or key reached the activity.
     Back,
+    #[cfg(target_os = "android")]
+    IsolationConfirmed,
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -2488,6 +2490,17 @@ impl App {
                 self.request_redraw();
             }
             FromContent::Navigate { request, push_history } => {
+                // This link is only an invitation to show a native prompt.
+                // Keep it out of the omnibox, new-tab and settings/set paths.
+                #[cfg(target_os = "android")]
+                if request.url.scheme == "rabbithole" && request.url.host == "security" {
+                    if active && !self.is_backgrounded() && !self.options.private && crate::lab::regular()
+                        && request.method == "GET" && pages::isolation_prompt(self.tabs[idx].current_url.as_ref(), &request.url)
+                    {
+                        android::confirm_isolation_change();
+                    }
+                    return;
+                }
                 // Internal actions are for internal pages only: a web page
                 // linking to or scripting `rabbithole://` does nothing.
                 if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
@@ -3445,6 +3458,16 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
             UserEvent::Task(f) => f(self),
+            #[cfg(target_os = "android")]
+            UserEvent::IsolationConfirmed => {
+                if crate::lab::regular() && !self.options.private && !self.is_backgrounded() {
+                    if android::save_isolation_change() {
+                        self.shutdown(event_loop);
+                    } else {
+                        self.push_toast("Could not save site isolation. Current mode unchanged.".into());
+                    }
+                }
+            }
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]
                 self.open_pending_web_links();

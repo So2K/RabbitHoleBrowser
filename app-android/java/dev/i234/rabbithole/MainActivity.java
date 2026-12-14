@@ -1,6 +1,7 @@
 package dev.i234.rabbithole;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -17,7 +18,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.view.MotionEvent;
 import android.webkit.MimeTypeMap;
+import android.widget.Button;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -44,8 +48,81 @@ public class MainActivity extends RendererActivity {
 
     private static native void nativeBack();
 
+    private static native void nativeIsolationConfirmed();
+
     private final ArrayDeque<String> launchLinks = new ArrayDeque<>();
     private boolean linksReady;
+    private AlertDialog isolationDialog;
+
+    private static final String BROWSER_PACKAGE = "dev.i234.rabbithole";
+    private static final String RENDERER_PREFS = "renderer_mode";
+    private static final String ALLOW_IN_PROCESS = "allow_in_process_content";
+
+    /** Called once by the browser at startup. Lab and Preview use build flags. */
+    public final boolean allowInProcessContent() {
+        if (!BROWSER_PACKAGE.equals(getPackageName())) return false;
+        try {
+            return getSharedPreferences(RENDERER_PREFS, MODE_PRIVATE).getBoolean(ALLOW_IN_PROCESS, false);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** The current process never switches mode. All tabs use the new mode
+     * together on the next launch, even when restoring the previous session. */
+    public final void confirmIsolationChange(boolean isolated) {
+        runOnUiThread(() -> {
+            if (!BROWSER_PACKAGE.equals(getPackageName()) || isFinishing() || isDestroyed()
+                    || !hasWindowFocus() || isolationDialog != null) return;
+            String change = isolated
+                    ? "Web pages and embedded sites will run inside the browser process. "
+                        + "This reduces protection for all tabs. Use this mode only for testing."
+                    : "Web pages and cross-site frames will run in isolated processes again.";
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(isolated ? "Turn off site isolation?" : "Turn on site isolation?")
+                    .setMessage(change + "\n\nRabbitHole will close. Unsaved work and active downloads "
+                            + "may be lost. Reopen the app to apply the change.")
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(isolated ? "Turn off and close" : "Turn on and close", (d, button) -> {
+                        if (isolationDialog != d || isFinishing() || isDestroyed()) return;
+                        try {
+                            // Quit through winit first. Direct finish() would block
+                            // NativeActivity.onDestroy waiting for android_main.
+                            nativeIsolationConfirmed();
+                        } catch (UnsatisfiedLinkError e) {
+                            Toast.makeText(this, "Could not change site isolation.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .create();
+            isolationDialog = dialog;
+            dialog.setOnDismissListener(d -> {
+                if (isolationDialog == d) isolationDialog = null;
+            });
+            dialog.show();
+            Button confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            confirm.setFilterTouchesWhenObscured(true);
+            if (Build.VERSION.SDK_INT >= 29) {
+                confirm.setOnTouchListener((v, event) ->
+                        (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
+            }
+        });
+    }
+
+    /** Called on the browser event thread after native confirmation. */
+    public final boolean saveRendererMode(boolean isolate) {
+        if (!BROWSER_PACKAGE.equals(getPackageName())) return false;
+        try {
+            // onDestroy ends this process. Persist before finishing the task.
+            android.content.SharedPreferences.Editor edit =
+                    getSharedPreferences(RENDERER_PREFS, MODE_PRIVATE).edit();
+            if (isolate) edit.remove(ALLOW_IN_PROCESS);
+            else edit.putBoolean(ALLOW_IN_PROCESS, true);
+            return edit.commit();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
 
     @Override
     protected void onCreate(Bundle state) {
@@ -68,6 +145,10 @@ public class MainActivity extends RendererActivity {
 
     @Override
     protected void onStop() {
+        if (isolationDialog != null) {
+            isolationDialog.dismiss();
+            isolationDialog = null;
+        }
         try {
             nativeVisible(false);
         } catch (UnsatisfiedLinkError e) {

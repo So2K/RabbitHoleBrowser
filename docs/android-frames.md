@@ -1,14 +1,53 @@
 # Android document isolation
 
-The regular arm64 APK in this tree runs browser UI and network/storage
+By default the regular arm64 APK in this tree runs browser UI and network/storage
 brokers in the application process. Web content runs in non-exported
 [isolated services](https://developer.android.com/guide/topics/manifest/service-element#isolated).
 The [preview](android-preview.md) has its own profile. The [lab](android-isolation.md)
-adds synthetic denial and termination checks. Only the test packages have a
-build-time thread control. There is no runtime switch to content threads
-when a service refuses to start.
+adds synthetic denial and termination checks. A service failure never
+changes the selected mode.
 
-## Process and document ownership
+## Site isolation setting
+
+The regular package (`dev.i234.rabbithole`) starts with isolation **On**.
+Open **Settings → Security → Site isolation** or type `about:settings`.
+The value shown is the mode running in this process. **Turn off** opens
+an Android confirmation dialog. **Cancel** leaves the session untouched.
+**Turn off and close** saves the choice and closes the app. Reopen
+RabbitHole from its icon. Use **Turn on** and **Turn on and close** to
+restore the default. Save work and finish downloads before closing.
+The usual session restoration preference applies.
+
+**Off** runs web content on threads inside the browser process. Pages and
+embedded documents lose their separate Android process identities and the
+protection of the isolated services. A renderer failure can affect the
+entire browser. Use this mode only for comparison with test data. Both
+modes use the same installed application, permissions and profile. An
+update preserves the choice. Check **Renderer processes** on
+`about:version` after reopening.
+
+Only a navigation from the active internal Settings page can request
+the prompt. Its link carries no setting value. External intents, the
+address bar and the general settings form have no handler to change the
+mode. The positive button filters obscured touches and the dialog is
+dismissed when the activity stops. The browser stores an explicit opt-out
+in the private Android preference `renderer_mode/allow_in_process_content`.
+It waits for [commit](https://developer.android.com/reference/android/content/SharedPreferences.Editor#commit())
+before closing. Re-enabling isolation removes the opt-out. A missing or
+unreadable preference selects isolation. The browser reads it once before
+creating tabs. Renderer services do not read this preference. Lab and
+Preview retain their build-time modes and do not show the control.
+
+To check a regular APK on a dedicated test device, record its SHA-256,
+the mode in Settings and the browser PID. Cancel the change once. Confirm
+that the PID and mode are unchanged. Then switch Off, reopen, switch On
+and reopen. Check the same APK hash, fresh browser PIDs and the mode on
+each launch. With a loaded test page, `adb shell ps -A` should show
+distinct isolated renderer UIDs in On mode. In Off mode check for
+`rabbithole-tab` threads in the browser with `adb shell ps -T -p PID`.
+Finish in On mode before running the isolation checks below.
+
+## Process and document ownership with isolation on
 
 - The browser assigns a schemeful site key to each renderer. A process
   may host several documents from that site, including different ports

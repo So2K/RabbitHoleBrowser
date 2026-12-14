@@ -19,9 +19,22 @@ const _: () = assert!(
 );
 static URL: OnceLock<String> = OnceLock::new();
 static PORT: OnceLock<u16> = OnceLock::new();
+// Only android_main in the regular browser initializes this. An isolated
+// service has a separate address space and never reads the app preference.
+static IN_PROCESS: OnceLock<bool> = OnceLock::new();
+
+pub fn regular() -> bool {
+    LAB_MODE.is_none() && PREVIEW_MODE.is_none()
+}
+
+pub fn configure_browser() {
+    if regular() {
+        IN_PROCESS.get_or_init(crate::gui::android::allow_in_process_content);
+    }
+}
 
 pub fn isolated() -> bool {
-    LAB_MODE != Some("threads") && PREVIEW_MODE != Some("threads")
+    LAB_MODE != Some("threads") && PREVIEW_MODE != Some("threads") && !IN_PROCESS.get().copied().unwrap_or(false)
 }
 
 pub fn isolated_browser() -> bool {

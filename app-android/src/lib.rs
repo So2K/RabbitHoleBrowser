@@ -78,6 +78,7 @@ fn android_main(app: AndroidApp) {
     gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
+    lab::configure_browser();
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
         let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
         gui::run(urls, gui::GuiOptions::default())

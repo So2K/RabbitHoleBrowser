@@ -2,8 +2,9 @@
 
 This opt-in arm64 APK opens the browser home page and uses its own profile.
 It is an experiment for test devices. Keep personal data and passwords out
-of the profile. The ordinary Android package uses the same isolated
-renderer path as the isolated preview. See [subframe isolation](android-frames.md).
+of the profile. The ordinary Android package defaults to the same isolated
+renderer path as the isolated preview. Its
+[Site isolation setting](android-frames.md#site-isolation-setting) applies only to the ordinary package.
 The [renderer lab](android-isolation.md) remains available for synthetic
 permission checks and process termination.
 
@@ -23,7 +24,7 @@ shasum -a 256 preview-isolated.apk preview-threads.apk
 
 | Package | Build switch | Launch |
 | --- | --- | --- |
-| `dev.i234.rabbithole` | Neither switch set | Ordinary browser, isolated |
+| `dev.i234.rabbithole` | Neither switch set | Ordinary browser, isolated by default |
 | `dev.i234.rabbithole.lab` | `RH_ANDROID_LAB` | On-device loopback fixture and lab panel |
 | `dev.i234.rabbithole.preview` | `RH_ANDROID_PREVIEW` | RabbitHole Preview, full browser |
 

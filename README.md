@@ -21,7 +21,9 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 > **Security notice.** From 0.2.68 the GUI on Linux, macOS and
 > Windows x64 MSVC uses sandboxed renderer processes grouped by site by default.
 > The regular Android build in this tree uses [isolated services](docs/android-frames.md)
-> for tabs and cross-site HTTP(S) frames. Android at the 0.2.68 baseline,
+> by default for tabs and cross-site HTTP(S) frames. Turning off
+> [Site isolation](docs/android-frames.md#site-isolation-setting) in the app's
+> Settings runs web content in the browser process. Android at the 0.2.68 baseline,
 > older Windows releases, other Windows targets and desktop launches with
 > `RH_MULTIPROCESS=0` run web content on threads in the browser process.
 > On desktop, cross-site frames still share their parent renderer, popups

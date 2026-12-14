@@ -5,7 +5,9 @@ for thread mode, or `RH_MULTIPROCESS=1` to select processes explicitly. With
 the variable unset, empty or invalid, the platform default applies. Other Windows
 targets default to threads. Windows and Android 0.2.67 used threads.
 In this tree the regular Android APK starts [isolated services](android-frames.md)
-by default. The Android mode is fixed at build time.
+by default. The regular package has a
+[Site isolation setting](android-frames.md#site-isolation-setting)
+that applies on the next launch. Android Lab and Preview use build flags.
 The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
@@ -149,7 +151,7 @@ messages from the old one ignored). Swap points:
 
 **Cross-site iframes.** Desktop renderers still build iframe documents in
 the parent engine. A compromised desktop renderer can therefore read
-cross-site iframe content. On Android the regular APK routes cross-site
+cross-site iframe content. With isolation enabled, Android routes cross-site
 HTTP(S) frames to a separate pool before parsing them. The browser
 owns layout composition, input routing and delivery of messages between
 processes. See [Android document isolation](android-frames.md) for limits.

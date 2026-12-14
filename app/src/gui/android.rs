@@ -589,6 +589,16 @@ extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// The positive button in MainActivity's native dialog. This event is
+/// local to the browser. The renderer protocol cannot produce it.
+extern "system" fn native_isolation_confirmed<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::IsolationConfirmed);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `MainActivity.nativeIntent(String)`: onNewIntent with a VIEW link.
 extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, data: JString<'l>) {
     env.with_env(|env| -> jni::errors::Result<()> {
@@ -675,6 +685,7 @@ pub fn register_natives(app: &AndroidApp) -> bool {
                 NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };
         unsafe { env.register_native_methods(&main, &methods) }
@@ -738,6 +749,29 @@ pub(super) fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObjec
             None
         }
     }
+}
+
+/// Read once in the main process, before any tabs or services are created.
+/// A missing activity or JNI failure keeps isolation enabled.
+pub(crate) fn allow_in_process_content() -> bool {
+    with_activity(|env, a| env.call_method(a, jni_str!("allowInProcessContent"), jni_sig!("()Z"), &[])?.z())
+        .unwrap_or(false)
+}
+
+/// Only Android's confirmation dialog can persist the opposite of the
+/// current mode. Nothing supplied by a document selects the new value.
+pub(super) fn confirm_isolation_change() {
+    let active = crate::lab::isolated();
+    with_activity(|env, a| {
+        env.call_method(a, jni_str!("confirmIsolationChange"), jni_sig!("(Z)V"), &[JValue::Bool(active)]).map(|_| ())
+    });
+}
+
+pub(super) fn save_isolation_change() -> bool {
+    let next = !crate::lab::isolated();
+    with_activity(|env, a| {
+        env.call_method(a, jni_str!("saveRendererMode"), jni_sig!("(Z)Z"), &[JValue::Bool(next)])?.z()
+    }).unwrap_or(false)
 }
 
 /// Hide (or show again) the system bars: a fullscreen page uses the
