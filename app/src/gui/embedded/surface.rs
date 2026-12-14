@@ -84,12 +84,13 @@ impl Surface {
             let pixels = &mut dst.data[at..at + len];
             let tags = &mut self.ownership[at..at + len];
             let row = &src.data[source..source + len];
-            for i in 0..len {
-                if tags[i] == owner && pixels[i] & 0x00ff_ffff == marker {
-                    pixels[i] = row[i];
-                    tags[i] = token;
-                    any = true;
-                }
+            // The same test for every pixel, without branches, so the
+            // compiler can vectorize it.
+            for ((pixel, tag), &src) in pixels.iter_mut().zip(tags.iter_mut()).zip(row) {
+                let mine = (*tag == owner) & (*pixel & 0x00ff_ffff == marker);
+                *pixel = if mine { src } else { *pixel };
+                *tag = if mine { token } else { *tag };
+                any |= mine;
             }
         }
         any
