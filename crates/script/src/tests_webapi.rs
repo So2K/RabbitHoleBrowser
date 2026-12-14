@@ -5258,6 +5258,8 @@ fn fetch_request_input_sends_internal_request() {
     assert!(req.headers.iter().any(|(n, v)| n.eq_ignore_ascii_case("x-real") && v.as_bytes() == b"yes"));
     assert!(!req.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("x-spoof")));
     assert_eq!(req.body.as_ref().map(|b| b.data.clone()), Some(b"payload".to_vec()));
+}
+
 fn console_errors(env: &crate::tests::MockEnv, from: usize) -> Vec<String> {
     env.logs[from..].iter().filter(|(l, _)| l == "error").map(|(_, m)| m.clone()).collect()
 }
