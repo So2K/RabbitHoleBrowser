@@ -82,6 +82,9 @@ pub(crate) struct Layouter<'a> {
     /// content-box height as the box's definite height (stretched flex
     /// items, grid items, definite flex main sizes in column flex).
     pub forced_content_height: Option<f32>,
+    /// The boxes being laid out are in-flow children of a block container
+    /// (a `stretch` height then ignores their block-axis margins).
+    pub stretch_ignores_margins: bool,
     /// Flex hook: the content-box (min, max) heights of the flex container
     /// whose contents are about to be laid out with an indefinite height
     /// (single-line cross-size clamping, column main size).
@@ -222,9 +225,10 @@ fn sizing_keyword(l: Length) -> bool {
 }
 
 /// The content height of a `stretch` box in a containing block of
-/// content height `cb_h`: its margin box fills it.
-fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32) -> f32 {
-    let m = style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0);
+/// content height `cb_h`: its margin box fills it, except in block flow,
+/// where the block-axis margins are ignored for the sizing (CSS Sizing 4).
+fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: bool) -> f32 {
+    let m = if ignore_margins { 0.0 } else { style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0) };
     (cb_h - m - pb_v).max(0.0)
 }
 
@@ -531,6 +535,7 @@ impl<'a> Layouter<'a> {
             ctx,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
+            stretch_ignores_margins: false,
             flex_limits: None,
             forced_height_indefinite: false,
             ortho_scroller: None,
@@ -1577,6 +1582,13 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_contents_inner(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
+        let saved = std::mem::replace(&mut self.stretch_ignores_margins, b.formatting == Formatting::Block);
+        let h = self.layout_contents_dispatch(b, cb, bfc, top_collapsible, bottom_collapsible);
+        self.stretch_ignores_margins = saved;
+        h
+    }
+
+    fn layout_contents_dispatch(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
         match b.formatting {
             Formatting::Inline => self.layout_inline(b, cb, bfc),
             Formatting::Block => self.layout_block_children(b, cb, bfc, top_collapsible, bottom_collapsible),
@@ -2134,7 +2146,7 @@ impl<'a> Layouter<'a> {
         match style.height {
             Length::Px(v) => Some(adj(v.max(0.0))),
             Length::Percent(p) => cb_h.map(|h| adj(h * p / 100.0)),
-            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(|h| stretch_height(style, h, pb_v)),
+            l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(|h| stretch_height(style, h, pb_v, self.stretch_ignores_margins)),
             l @ (Length::Calc(..) | Length::Math(_)) => cb_h.map(|h| adj(l.resolve_or_zero(h).max(0.0))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         }
@@ -2152,7 +2164,7 @@ impl<'a> Layouter<'a> {
     #[inline(never)]
     fn height_limits_general(&self, style: &ComputedStyle, cb_h: Option<f32>, pb_v: f32) -> (f32, f32) {
         let adj = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_v).max(0.0) } else { v.max(0.0) };
-        let limit = |l: Length| if rabbithole_style::is_stretch(l) { cb_h.map(|h| stretch_height(style, h, pb_v)) } else { l.resolve_definite(cb_h).map(adj) };
+        let limit = |l: Length| if rabbithole_style::is_stretch(l) { cb_h.map(|h| stretch_height(style, h, pb_v, self.stretch_ignores_margins)) } else { l.resolve_definite(cb_h).map(adj) };
         let max = limit(style.max_height).unwrap_or(f32::INFINITY);
         let min = limit(style.min_height).unwrap_or(0.0);
         (min, max.max(min))
@@ -2276,7 +2288,7 @@ impl<'a> Layouter<'a> {
         let base_w = cbw.unwrap_or(0.0);
         let stretch_w = |c: f32| (c - style.margin.left.resolve_or_zero(base_w) - style.margin.right.resolve_or_zero(base_w) - pb_h).max(0.0);
         let pb_v_full = style.padding.top.resolve_or_zero(base_w) + style.padding.bottom.resolve_or_zero(base_w) + style.border_width.top + style.border_width.bottom;
-        let stretch_h = |c: f32| stretch_height(style, c, pb_v_full);
+        let stretch_h = |c: f32| stretch_height(style, c, pb_v_full, self.stretch_ignores_margins);
         // `width`/`height` attributes arrive as presentational hints in the
         // computed style; an explicit `auto` (e.g. `height: auto`) must
         // keep the ratio instead of falling back to the attribute.
@@ -2757,8 +2769,13 @@ impl<'a> Layouter<'a> {
                 // With both insets auto the box starts at its static
                 // position (CSS 2.1 §10.3.7); one left of the containing
                 // block (a grid area) widens the space up to its right edge.
-                let before = if l.is_none() && r.is_none() && c.static_align.is_none() && !static_right { (c.static_pos.0 + ml - cb.x).min(0.0) } else { 0.0 };
-                let used = l.or(r).unwrap_or(before);
+                let before = if l.is_none() && r.is_none() && c.static_align.is_none() && !static_right {
+                    // (A `stretch` width fills the space after the static position.)
+                    if rabbithole_style::is_stretch(style.width) { (c.static_pos.0 - cb.x).max(0.0) } else { (c.static_pos.0 + ml - cb.x).min(0.0) }
+                } else {
+                    0.0
+                };
+                let used = if rabbithole_style::is_stretch(style.width) { l.unwrap_or(before) + r.unwrap_or(0.0) } else { l.or(r).unwrap_or(before) };
                 // A specified width resolves against the whole containing
                 // block; only shrink-to-fit uses the space past an inset.
                 // (`stretch` and other math sizes keep the inset-modified space.)
@@ -2767,7 +2784,7 @@ impl<'a> Layouter<'a> {
                 let specified = (matches!(style.width, Length::Px(_) | Length::Percent(_) | Length::Calc(..))
                     && !matches!(style.min_width, Length::Math(_)) && !matches!(style.max_width, Length::Math(_))
                     && c.kind != BoxKind::Image && ratio.is_none() && !table)
-                    || c.kind == BoxKind::Image;
+                    || (c.kind == BoxKind::Image && !rabbithole_style::is_stretch(style.width));
                 (WidthMode::ShrinkToFit, if specified { cb.w } else { (cb.w - used).max(0.0) })
             }
         };
@@ -2823,10 +2840,17 @@ impl<'a> Layouter<'a> {
             && !style.margin.bottom.is_auto()
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
+        // A replaced box's `stretch` height fills the inset-modified block.
+        let inner_h = if c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height) && anchored.is_none() {
+            let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
+            cb.h - start - btm.unwrap_or(0.0)
+        } else {
+            cb.h
+        };
         let inner_cb = Cb {
             x: cb.x,
             width: avail,
-            height: Some(cb.h),
+            height: Some(inner_h),
         };
         // `top` and `bottom` with an auto height: the box fills the space
         // between them (CSS 2.1 §10.6.4; overlays, outlines, `inset: 0`).
@@ -2846,7 +2870,10 @@ impl<'a> Layouter<'a> {
             self.forced_content_height = Some((cb.h - start - btm.unwrap_or(0.0) - mt - mb - pb_v).max(0.0));
         }
         let mut bfc = Bfc::new();
+        // (An absolutely positioned box's `stretch` height keeps its margins.)
+        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, false);
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
+        self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
         // With both insets and a definite size, auto margins share the
         // remaining space (CSS 2.1 §10.3.7 / §10.6.4: centering with

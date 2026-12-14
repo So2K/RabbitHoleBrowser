@@ -1124,7 +1124,9 @@ fn stretch_height_fills_the_containing_block() {
     let css = "#c { height: 200px } #a { height: stretch; margin: 10px 0; padding: 5px 0 }";
     let fx = Fx::new(html, css);
     let t = fx.layout();
-    assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
+    // In block flow the block-axis margins are ignored for the sizing (CSS
+    // Sizing 4): the border box fills the 200px.
+    assert_near!(fx.by_id(&t, "a").rect.h, 200.0);
 }
 
 #[test]
