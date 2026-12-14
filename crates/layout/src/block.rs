@@ -2565,7 +2565,10 @@ impl<'a> Layouter<'a> {
                     let empty_inline = |this: &Self, ancestors: &mut HashMap<rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>>| {
                         let parent = if b.children[i].pseudo.is_some() { Some(n) } else { this.ctx.doc.flat_parent(n) };
                         let a = parent.and_then(|p| this.positioned_ancestor(p, ancestors))?;
-                        let inline = this.ctx.styles.get(a).is_some_and(|s| s.display == rabbithole_style::Display::Inline);
+                        // Transform-like properties do not apply to non-atomic inlines, so
+                        // only positioning or a filter makes one a containing block.
+                        let inline = this.ctx.styles.get(a).is_some_and(|s| s.display == rabbithole_style::Display::Inline
+                            && (s.position != Position::Static || !s.filters.is_empty() || !s.backdrop_filters.is_empty()));
                         (inline && !this.abs_cb.contains_key(&n)).then(|| Rect::new(static_pos.0, static_pos.1, 0.0, 0.0))
                     };
                     if inline_cbs.is_empty() {
