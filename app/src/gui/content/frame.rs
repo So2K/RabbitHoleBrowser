@@ -314,17 +314,25 @@ impl Frame {
     /// `dst` (device px): the frame shifted by the scroll difference, the
     /// page background where it has no pixels.
     pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        self.present_within(dst, area, area, scroll, scale)
+    }
+
+    /// Like [`Frame::present`], but write only the pixels inside `clip`
+    /// (a part of `area`; the frame is placed by `area` as before). Video
+    /// layers are composited over the whole area.
+    pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         let (s, x, y) = self.placement(area, scroll, scale);
-        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, area) {
-            dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
+        let clip = clip.intersect(&area);
+        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, clip) {
+            dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
+        blit_clipped(dst, &self.canvas, x as i32, y as i32, clip);
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
             let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
             let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
             for layer in &self.layers {
-                layer.paint(dst, area, layer.position(area, canvas, painted, scroll, s));
+                layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
             }
         }
         if scroll == self.scroll && scale == self.scale {

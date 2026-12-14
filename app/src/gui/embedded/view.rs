@@ -126,9 +126,15 @@ impl Tree {
             let (w, h) = (doc.view.width, doc.view.height);
             let scratch = display.scratch.get_or_insert_with(|| Canvas::new(w, h));
             if scratch.width != w || scratch.height != h {
-                scratch.resize(w, h);
+                // Only the visible part is painted and read below, so other
+                // pixels need no clearing (`put` checks every bound again).
+                scratch.width = w;
+                scratch.height = h;
+                scratch.data.resize(w as usize * h as usize, 0xffffff);
             }
-            frame.present(scratch, Rect::new(0.0, 0.0, w as f32, h as f32), doc.scroll, scale);
+            // Paint only the whole pixels of the child that `put` can copy.
+            let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
+            frame.present_within(scratch, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, scale);
             let token = (index + 1) as u8;
             let marker = rabbithole_engine::remote_frame_color(node.spec.id);
             if display.surface.put(dst, scratch, (x, y), clip, marker, parent.token, token) {
