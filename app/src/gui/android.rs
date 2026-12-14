@@ -533,7 +533,7 @@ pub fn set_proxy(proxy: EventLoopProxy<UserEvent>) {
     let _ = PROXY.set(Mutex::new(proxy));
 }
 
-fn wake(event: UserEvent) {
+pub(super) fn wake(event: UserEvent) {
     if let Some(p) = PROXY.get() {
         if let Ok(p) = p.lock() {
             let _ = p.send_event(event);

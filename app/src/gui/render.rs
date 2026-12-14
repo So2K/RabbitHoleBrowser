@@ -30,15 +30,45 @@ impl App {
         if w == 0 || h == 0 || self.surface.is_none() || self.hidden {
             return;
         }
-        if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
-            return;
+        // Android: the geometry is set once per surface and size (the call
+        // can wait for the window's lock while a frame is being queued).
+        #[cfg(target_os = "android")]
+        let resize = self.surface_geometry != Some((nw, nh));
+        #[cfg(not(target_os = "android"))]
+        let resize = true;
+        if resize {
+            if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
+                return;
+            }
+            #[cfg(target_os = "android")]
+            { self.surface_geometry = Some((nw, nh)); }
         }
         use rabbithole_engine::script::perf::{self, Counter};
+        // Android: the present thread copies the canvas into the window
+        // buffer. Otherwise (or after it failed) the UI does it below.
+        #[cfg(target_os = "android")]
+        let threaded = perf::fast_path() && super::android_present::threaded() && self.presenter.available() && !self.presenter.take_failed();
+        #[cfg(target_os = "android")]
+        if !self.presenter.begin(&mut self.canvas, threaded, redraw_soon) {
+            return;
+        }
         perf::add(Counter::Redraws, 1);
         rabbithole_engine::gfx::set_video_fast(perf::fast_path());
         let compose = perf::timer(Counter::ComposeNs);
         let picture = self.paint(w, h);
         drop(compose);
+        #[cfg(target_os = "android")]
+        if threaded {
+            if let Some(window) = self.window.clone() {
+                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let size = (full.width as usize, full.height as usize);
+                if self.presenter.finish(&window, &mut self.canvas, size, origin, bg, redraw_soon) {
+                    if let Some((timing, path)) = picture { timing.composited(path); }
+                    self.log_video_summary();
+                    return;
+                }
+            }
+        }
         // Android: one pass from the canvas into the window buffer.
         #[cfg(target_os = "android")]
         if perf::fast_path() {
@@ -86,6 +116,20 @@ impl App {
         self.log_video_summary();
     }
 
+    /// Android: whether a redraw can paint now. False while both canvas
+    /// buffers are with the present thread, which asks for the redraw
+    /// again when one comes back (so animations do not spin meanwhile).
+    pub(crate) fn frame_ready(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            use rabbithole_engine::script::perf;
+            if perf::fast_path() && super::android_present::threaded() && self.presenter.available() {
+                return self.presenter.begin(&mut self.canvas, true, redraw_soon);
+            }
+        }
+        true
+    }
+
     /// The ten-second video pipeline line (logcat tag RabbitHole).
     fn log_video_summary(&self) {
         if let Some(line) = rabbithole_engine::script::perf::summary(std::time::Duration::from_secs(10)) {
@@ -115,7 +159,9 @@ impl App {
         #[cfg(target_os = "android")]
         if let Some(tab) = self.tabs.get_mut(idx) {
             if let Some(frame) = &tab.frame {
+                let t = scrollstats::start();
                 tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
+                scrollstats::end(Stat::UiEmbedUs, t);
                 tab.embeds.update_focus(&mut tab.state);
             }
         }
@@ -853,6 +899,12 @@ impl ToolbarCache {
         }
         self.key = Some(key);
     }
+}
+
+/// Ask the UI thread for a redraw (from the present thread).
+#[cfg(target_os = "android")]
+fn redraw_soon() {
+    super::android::wake(super::UserEvent::PresentDone);
 }
 
 /// Clear the canvas to `bg` except the pixels `area` reaches when the page

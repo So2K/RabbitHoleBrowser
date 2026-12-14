@@ -4,32 +4,169 @@
 //! resolutions that costs more than composing the page. Here the canvas rows
 //! are swizzled straight into the locked buffer (`libandroid`, linked by the
 //! NDK like `liblog`).
+//!
+//! The copy runs on a present thread. `ANativeWindow_lock` waits until the
+//! compositor releases a window buffer (about once per display refresh),
+//! and `ANativeWindow_unlockAndPost` flushes and queues it. On the UI thread
+//! those waits held input and page messages for most of every frame. Two
+//! canvas buffers circulate instead: the UI paints into the one it holds
+//! while the present thread copies the other.
+//!
+//! - [`Presenter::finish`] hands the painted buffer over. A frame still
+//!   waiting is replaced (only the newest is shown) and its buffer goes
+//!   back to the UI; otherwise the UI gets a spare buffer, if any.
+//! - [`Presenter::begin`] gives the UI a buffer again when it holds none,
+//!   or arranges for a redraw as soon as the present thread returns one.
+//!
+//! The UI repaints every pixel of its canvas each frame (`App::paint`), so
+//! the old contents of a returned buffer never show.
 
 use std::ffi::c_void;
-use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::Window;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use rabbithole_engine::gfx::Canvas;
 use super::scrollstats::{self, C as Stat};
 
-/// `ANativeWindow_Buffer`.
-#[repr(C)]
-struct NativeBuffer {
-    width: i32,
-    height: i32,
-    /// Pixels per row.
-    stride: i32,
-    format: i32,
-    bits: *mut c_void,
-    reserved: [u32; 6],
-}
+#[cfg(target_os = "android")]
+pub use native::{present, threaded};
 
-#[link(name = "android")]
-extern "C" {
-    fn ANativeWindow_lock(window: *mut c_void, out: *mut NativeBuffer, bounds: *mut c_void) -> i32;
-    fn ANativeWindow_unlockAndPost(window: *mut c_void) -> i32;
-}
+#[cfg(target_os = "android")]
+mod native {
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+    use super::{swizzle, Stat};
+    use crate::gui::scrollstats;
 
-const FORMAT_RGBA_8888: i32 = 1;
-const FORMAT_RGBX_8888: i32 = 2;
+    /// `ANativeWindow_Buffer`.
+    #[repr(C)]
+    struct NativeBuffer {
+        width: i32,
+        height: i32,
+        /// Pixels per row.
+        stride: i32,
+        format: i32,
+        bits: *mut c_void,
+        reserved: [u32; 6],
+    }
+
+    #[link(name = "android")]
+    extern "C" {
+        pub(super) fn ANativeWindow_acquire(window: *mut c_void);
+        pub(super) fn ANativeWindow_release(window: *mut c_void);
+        fn ANativeWindow_lock(window: *mut c_void, out: *mut NativeBuffer, bounds: *mut c_void) -> i32;
+        fn ANativeWindow_unlockAndPost(window: *mut c_void) -> i32;
+    }
+
+    const FORMAT_RGBA_8888: i32 = 1;
+    const FORMAT_RGBX_8888: i32 = 2;
+
+    /// CPU time of the calling thread, to tell waiting from work in the
+    /// lock and post counters (only while the statistics are on).
+    fn thread_cpu() -> Option<Duration> {
+        if !scrollstats::on() {
+            return None;
+        }
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid out structure.
+        (unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0)
+            .then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+
+    fn end_cpu(c: Stat, start: Option<Duration>) {
+        if let (Some(a), Some(b)) = (start, thread_cpu()) {
+            scrollstats::add(c, b.saturating_sub(a).as_micros() as u64);
+        }
+    }
+
+    /// Copy the `cw x ch` canvas to (`origin`) of the `full`-sized window
+    /// surface, `bg` elsewhere, and post it. False when the surface cannot
+    /// be locked or has another format (the caller then uses softbuffer).
+    ///
+    /// # Safety
+    /// `native` must be a live `ANativeWindow` for the whole call.
+    pub(super) unsafe fn present_to(native: *mut c_void, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32) -> bool {
+        if canvas.len() < cw * ch {
+            return false;
+        }
+        let mut buf = NativeBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
+        let st = scrollstats::start();
+        let cpu = thread_cpu();
+        // SAFETY: the caller keeps `native` alive; `buf` is a valid out structure.
+        let locked = unsafe { ANativeWindow_lock(native, &mut buf, std::ptr::null_mut()) };
+        end_cpu(Stat::UiLockCpuUs, cpu);
+        scrollstats::end(Stat::UiLockUs, st);
+        if locked != 0 {
+            return false;
+        }
+        let st = scrollstats::start();
+        let ok = buf.bits as usize % 4 == 0
+            && matches!(buf.format, FORMAT_RGBA_8888 | FORMAT_RGBX_8888)
+            && buf.width as usize >= full.0
+            && buf.height as usize >= full.1
+            && buf.stride >= buf.width;
+        if ok {
+            let (fw, fh) = full;
+            let bgs = swizzle(bg);
+            let stride = buf.stride as usize;
+            for y in 0..fh {
+                // SAFETY: the locked buffer has `height` rows of `stride` 4-byte
+                // pixels at `bits`, and `y < fh <= height`, `fw <= width <= stride`.
+                let row = unsafe { std::slice::from_raw_parts_mut((buf.bits as *mut u32).add(y * stride), fw) };
+                match y.checked_sub(origin.1).filter(|r| *r < ch) {
+                    Some(r) if origin.0 < fw => {
+                        let n = cw.min(fw - origin.0);
+                        row[..origin.0].fill(bgs);
+                        for (d, &s) in row[origin.0..origin.0 + n].iter_mut().zip(&canvas[r * cw..r * cw + n]) {
+                            *d = swizzle(s);
+                        }
+                        row[origin.0 + n..].fill(bgs);
+                    }
+                    _ => row.fill(bgs),
+                }
+            }
+        }
+        scrollstats::end(Stat::UiCopyUs, st);
+        let st = scrollstats::start();
+        let cpu = thread_cpu();
+        // SAFETY: the window was locked above.
+        unsafe { ANativeWindow_unlockAndPost(native) };
+        end_cpu(Stat::UiPostCpuUs, cpu);
+        scrollstats::end(Stat::UiPostUs, st);
+        scrollstats::count(Stat::UiPresented);
+        ok
+    }
+
+    pub(super) fn native_window(window: &Window) -> Option<*mut c_void> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AndroidNdk(h) = handle.as_raw() else { return None };
+        Some(h.a_native_window.as_ptr())
+    }
+
+    /// Present on the UI thread.
+    pub fn present(window: &Window, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32) -> bool {
+        let Some(native) = native_window(window) else { return false };
+        // SAFETY: the window handle stays valid while `window` is borrowed.
+        unsafe { present_to(native, canvas, cw, ch, full, origin, bg) }
+    }
+
+    /// Whether frames go through the present thread. For comparisons,
+    /// `adb shell setprop debug.rabbithole.presentsync 1` presents on the
+    /// UI thread instead (re-read every few seconds).
+    pub fn threaded() -> bool {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+        static SYNC: AtomicBool = AtomicBool::new(false);
+        static CHECKED: AtomicU64 = AtomicU64::new(u64::MAX);
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+        let last = CHECKED.load(Relaxed);
+        if last == u64::MAX || now.saturating_sub(last) >= 3000 {
+            CHECKED.store(now, Relaxed);
+            SYNC.store(crate::gui::memlog::system_property("debug.rabbithole.presentsync") == "1", Relaxed);
+        }
+        !SYNC.load(Relaxed)
+    }
+}
 
 /// `0x00RRGGBB` canvas pixel to the buffer's R, G, B, X byte order.
 #[inline]
@@ -37,64 +174,371 @@ fn swizzle(p: u32) -> u32 {
     (p.swap_bytes() >> 8) | 0xff00_0000
 }
 
-/// Copy the `cw x ch` canvas to (`origin`) of the `full`-sized window surface,
-/// `bg` elsewhere, and post it. Returns false when the surface cannot be
-/// locked or has another format (the caller then uses softbuffer).
-pub fn present(window: &Window, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32) -> bool {
-    let Ok(handle) = window.window_handle() else { return false };
-    let RawWindowHandle::AndroidNdk(h) = handle.as_raw() else { return false };
-    let native = h.a_native_window.as_ptr();
-    let mut buf = NativeBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
-    let st = scrollstats::start();
-    // SAFETY: `native` is the live window of this app (the handle borrow
-    // outlives the call); `buf` is a valid out structure.
-    let locked = unsafe { ANativeWindow_lock(native, &mut buf, std::ptr::null_mut()) };
-    scrollstats::end(Stat::UiLockUs, st);
-    if locked != 0 {
-        return false;
+/// A reference that keeps the native window alive on the present thread
+/// (`ANativeWindow_acquire` in [`Presenter::finish`], released on drop).
+struct WindowRef(*mut c_void);
+
+// SAFETY: an acquired ANativeWindow may be used and released from any
+// thread. Only the present thread locks it while a job is in flight, and
+// the UI drains the jobs before it presents itself or loses the window.
+unsafe impl Send for WindowRef {}
+
+impl Drop for WindowRef {
+    fn drop(&mut self) {
+        // SAFETY: the reference was acquired when the job was made.
+        #[cfg(target_os = "android")]
+        unsafe { native::ANativeWindow_release(self.0) };
+        #[cfg(not(target_os = "android"))]
+        let _ = self.0;
     }
-    let st = scrollstats::start();
-    let ok = buf.bits as usize % 4 == 0
-        && matches!(buf.format, FORMAT_RGBA_8888 | FORMAT_RGBX_8888)
-        && buf.width as usize >= full.0
-        && buf.height as usize >= full.1
-        && buf.stride >= buf.width;
-    if ok {
-        let (fw, fh) = full;
-        let bgs = swizzle(bg);
-        let stride = buf.stride as usize;
-        for y in 0..fh {
-            // SAFETY: the locked buffer has `height` rows of `stride` 4-byte
-            // pixels at `bits`, and `y < fh <= height`, `fw <= width <= stride`.
-            let row = unsafe { std::slice::from_raw_parts_mut((buf.bits as *mut u32).add(y * stride), fw) };
-            match y.checked_sub(origin.1).filter(|r| *r < ch) {
-                Some(r) if origin.0 < fw => {
-                    let n = cw.min(fw - origin.0);
-                    row[..origin.0].fill(bgs);
-                    for (d, &s) in row[origin.0..origin.0 + n].iter_mut().zip(&canvas[r * cw..r * cw + n]) {
-                        *d = swizzle(s);
-                    }
-                    row[origin.0 + n..].fill(bgs);
-                }
-                _ => row.fill(bgs),
+}
+
+/// One frame for the present thread.
+struct Job {
+    window: Option<WindowRef>,
+    canvas: Vec<u32>,
+    size: (usize, usize),
+    full: (usize, usize),
+    origin: (usize, usize),
+    bg: u32,
+}
+
+/// Copies a job to the window; false when nothing was posted.
+type PresentFn = fn(&Job) -> bool;
+
+#[cfg(target_os = "android")]
+fn present_job(job: &Job) -> bool {
+    let Some(window) = &job.window else { return false };
+    // SAFETY: `window` holds a reference to the native window.
+    unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg) }
+}
+
+#[derive(Default)]
+struct Slots {
+    /// The newest frame not yet taken by the present thread.
+    pending: Option<Job>,
+    /// Buffers the present thread finished with.
+    spare: Vec<Vec<u32>>,
+    /// The present thread is copying a frame.
+    busy: bool,
+    /// The UI wanted a buffer and got none: redraw once one is back.
+    waiting: bool,
+    /// A frame could not be posted (no surface, or another format): the UI
+    /// presents the next one itself.
+    failed: bool,
+}
+
+struct Shared {
+    slots: Mutex<Slots>,
+    work: Condvar,
+    idle: Condvar,
+}
+
+impl Shared {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The present thread and the canvas buffers it shares with the UI.
+#[derive(Default)]
+pub struct Presenter {
+    shared: Option<Arc<Shared>>,
+    /// The UI canvas holds no buffer (it was handed over).
+    lent: bool,
+    /// The second buffer exists (the first is the UI canvas's own).
+    second: bool,
+    /// Starting the present thread failed.
+    no_thread: bool,
+    /// A redraw waits for a buffer: further redraw requests are dropped
+    /// until the present thread wakes the UI (`PresentDone`).
+    parked: bool,
+    #[cfg(test)]
+    present: Option<PresentFn>,
+}
+
+impl Presenter {
+    fn shared(&mut self, redraw: fn()) -> Arc<Shared> {
+        #[cfg(target_os = "android")]
+        let present: PresentFn = present_job;
+        #[cfg(all(test, not(target_os = "android")))]
+        let present: PresentFn = self.present.expect("test present function");
+        let no_thread = &mut self.no_thread;
+        self.shared.get_or_insert_with(|| {
+            let shared = Arc::new(Shared { slots: Mutex::default(), work: Condvar::new(), idle: Condvar::new() });
+            let worker = shared.clone();
+            // Without the thread every frame is presented by the UI.
+            *no_thread = std::thread::Builder::new().name("rh-present".into()).spawn(move || run(&worker, redraw, present)).is_err();
+            shared
+        }).clone()
+    }
+
+    /// A redraw is parked until the present thread returns a buffer.
+    pub fn parked(&self) -> bool {
+        self.parked
+    }
+
+    /// The present thread woke the UI: redraws may be requested again.
+    pub fn unpark(&mut self) {
+        self.parked = false;
+    }
+
+    /// False when the present thread could not be started.
+    pub fn available(&self) -> bool {
+        !self.no_thread
+    }
+
+    /// Give `canvas` a buffer to paint into. With `threaded` false the UI
+    /// presents the next frame itself, which needs the present thread idle
+    /// too. False when that has to wait: `redraw` then runs once the
+    /// present thread returns a buffer (the UI never blocks on it).
+    pub fn begin(&mut self, canvas: &mut Canvas, threaded: bool, redraw: fn()) -> bool {
+        if !self.lent && (threaded || self.shared.is_none()) {
+            return true;
+        }
+        let shared = self.shared(redraw);
+        let mut slots = shared.slots();
+        if !threaded && (slots.busy || slots.pending.is_some()) {
+            slots.waiting = true;
+            self.parked = true;
+            scrollstats::count(Stat::UiDeferred);
+            return false;
+        }
+        if !self.lent {
+            return true;
+        }
+        let buffer = match slots.spare.pop() {
+            Some(buffer) => buffer,
+            None if !self.second => {
+                self.second = true;
+                Vec::new()
             }
+            // Both buffers are queued or being presented.
+            None => {
+                slots.waiting = true;
+                self.parked = true;
+                scrollstats::count(Stat::UiDeferred);
+                return false;
+            }
+        };
+        drop(slots);
+        take_buffer(canvas, buffer);
+        self.lent = false;
+        true
+    }
+
+    /// Queue the painted canvas (`full`-sized window, canvas at `origin`,
+    /// `bg` around it) for the present thread. The canvas gets a free
+    /// buffer back, if any. False when the window has no native handle
+    /// (nothing was queued).
+    #[cfg(target_os = "android")]
+    pub fn finish(&mut self, window: &winit::window::Window, canvas: &mut Canvas, full: (usize, usize), origin: (usize, usize), bg: u32, redraw: fn()) -> bool {
+        let Some(handle) = native::native_window(window) else { return false };
+        // SAFETY: the handle is the live window of this app; `WindowRef`
+        // releases the reference after the present.
+        unsafe { native::ANativeWindow_acquire(handle) };
+        self.queue(Some(WindowRef(handle)), canvas, full, origin, bg, redraw)
+    }
+
+    fn queue(&mut self, window: Option<WindowRef>, canvas: &mut Canvas, full: (usize, usize), origin: (usize, usize), bg: u32, redraw: fn()) -> bool {
+        let shared = self.shared(redraw);
+        if self.no_thread {
+            return false;
+        }
+        let size = (canvas.width as usize, canvas.height as usize);
+        let job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg };
+        let mut slots = shared.slots();
+        let reuse = match slots.pending.replace(job) {
+            Some(old) => {
+                scrollstats::count(Stat::UiDropped);
+                Some(old.canvas)
+            }
+            None => slots.spare.pop(),
+        };
+        drop(slots);
+        shared.work.notify_one();
+        match reuse {
+            Some(buffer) => take_buffer(canvas, buffer),
+            None => self.lent = true,
+        }
+        true
+    }
+
+    /// Whether a frame failed since the last call.
+    pub fn take_failed(&mut self) -> bool {
+        self.shared.as_ref().is_some_and(|s| std::mem::take(&mut s.slots().failed))
+    }
+
+    /// Wait up to `limit` until no frame is pending or being presented,
+    /// and give the UI canvas a buffer back if it holds none (before the
+    /// native window goes away). With `release`, spare buffers are freed.
+    pub fn drain(&mut self, canvas: &mut Canvas, release: bool, limit: std::time::Duration) {
+        let Some(shared) = self.shared.clone() else { return };
+        let deadline = std::time::Instant::now() + limit;
+        let spare = {
+            let mut slots = shared.slots();
+            while slots.busy || slots.pending.is_some() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                slots = shared.idle.wait_timeout(slots, left).unwrap_or_else(|e| e.into_inner()).0;
+            }
+            slots.waiting = false;
+            std::mem::take(&mut slots.spare)
+        };
+        self.parked = false;
+        let mut spare = spare.into_iter();
+        if self.lent {
+            // A buffer still in flight comes back as a spare later.
+            take_buffer(canvas, spare.next().unwrap_or_default());
+            self.lent = false;
+        }
+        if release {
+            self.second = false;
+        } else {
+            shared.slots().spare.extend(spare);
         }
     }
-    scrollstats::end(Stat::UiCopyUs, st);
-    let st = scrollstats::start();
-    // SAFETY: the window was locked above.
-    unsafe { ANativeWindow_unlockAndPost(native) };
-    scrollstats::end(Stat::UiPostUs, st);
-    ok
+}
+
+/// Install `buffer` as the canvas pixels, sized for the canvas (its old
+/// contents are painted over by the next frame).
+fn take_buffer(canvas: &mut Canvas, mut buffer: Vec<u32>) {
+    buffer.resize(canvas.width as usize * canvas.height as usize, 0xffffff);
+    canvas.data = buffer;
+}
+
+fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
+    loop {
+        let job = {
+            let mut slots = shared.slots();
+            loop {
+                if let Some(job) = slots.pending.take() {
+                    slots.busy = true;
+                    break job;
+                }
+                slots = shared.work.wait(slots).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let posted = present(&job);
+        let Job { window, canvas, .. } = job;
+        drop(window);
+        let wake = {
+            let mut slots = shared.slots();
+            slots.busy = false;
+            slots.spare.push(canvas);
+            slots.failed |= !posted;
+            let wake = std::mem::take(&mut slots.waiting) || !posted;
+            shared.idle.notify_all();
+            wake
+        };
+        if wake {
+            redraw();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::swizzle;
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     #[test]
     fn swizzle_orders_bytes_as_rgbx() {
         // 0x00RRGGBB in, bytes R G B 0xff in memory out.
         assert_eq!(swizzle(0x0011_2233).to_le_bytes(), [0x11, 0x22, 0x33, 0xff]);
+    }
+
+    /// Present jobs only while the gate is open; record the first pixel.
+    static GATE: Mutex<bool> = Mutex::new(false);
+    static GATE_CV: Condvar = Condvar::new();
+    static SHOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static REDRAWS: AtomicUsize = AtomicUsize::new(0);
+
+    fn gated(job: &Job) -> bool {
+        let mut open = GATE.lock().unwrap();
+        while !*open {
+            open = GATE_CV.wait(open).unwrap();
+        }
+        SHOWN.lock().unwrap().push(job.canvas[0]);
+        job.canvas[1] == 0
+    }
+
+    fn set_gate(open: bool) {
+        *GATE.lock().unwrap() = open;
+        GATE_CV.notify_all();
+    }
+
+    fn redraw() {
+        REDRAWS.fetch_add(1, SeqCst);
+    }
+
+    fn paint(canvas: &mut Canvas, value: u32) {
+        assert_eq!(canvas.data.len(), (canvas.width * canvas.height) as usize);
+        canvas.data.fill(0);
+        canvas.data[0] = value;
+    }
+
+    #[test]
+    fn two_buffers_circulate_and_only_the_newest_waiting_frame_is_shown() {
+        set_gate(false);
+        let mut p = Presenter { present: Some(gated), ..Default::default() };
+        let mut canvas = Canvas::new(4, 2);
+        let first = canvas.data.as_ptr();
+        assert!(p.begin(&mut canvas, true, redraw));
+        paint(&mut canvas, 1);
+        assert!(p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw));
+        // The first frame holds the only buffer: a second one is made.
+        assert!(p.begin(&mut canvas, true, redraw));
+        assert_ne!(canvas.data.as_ptr(), first);
+        paint(&mut canvas, 2);
+        assert!(p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw));
+        // No third buffer: the UI waits unless frame 2 replaced frame 1.
+        let replaced = !canvas.data.is_empty();
+        assert_eq!(p.begin(&mut canvas, true, redraw), replaced);
+        // Presenting on the UI thread waits until the present thread is idle.
+        assert!(!p.begin(&mut canvas, false, redraw));
+        set_gate(true);
+        while !p.begin(&mut canvas, true, redraw) {
+            std::thread::yield_now();
+        }
+        paint(&mut canvas, 3);
+        let t = std::time::Instant::now();
+        while !p.begin(&mut canvas, false, redraw) {
+            assert!(t.elapsed().as_secs() < 10);
+            std::thread::yield_now();
+        }
+        assert_eq!(canvas.data[0], 3, "the UI keeps its canvas");
+        p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
+        let shown = SHOWN.lock().unwrap().clone();
+        assert!(shown == [1, 2] || shown == [2], "{shown:?}");
+        assert_eq!(canvas.data[0], 3, "the UI keeps its canvas");
+        assert!(!p.take_failed());
+    }
+
+    #[test]
+    fn a_failed_frame_wakes_the_ui_and_drain_returns_its_buffer() {
+        set_gate(true);
+        fn fail(job: &Job) -> bool {
+            job.canvas.is_empty()
+        }
+        let mut p = Presenter { present: Some(fail), ..Default::default() };
+        let mut canvas = Canvas::new(3, 3);
+        let before = REDRAWS.load(SeqCst);
+        assert!(p.queue(None, &mut canvas, (3, 3), (0, 0), 0, redraw));
+        // Two buffers were never made: the UI holds none now.
+        assert!(canvas.data.is_empty());
+        p.drain(&mut canvas, true, std::time::Duration::from_secs(10));
+        assert_eq!(canvas.data.len(), 9);
+        let t = std::time::Instant::now();
+        while REDRAWS.load(SeqCst) == before {
+            assert!(t.elapsed().as_secs() < 10, "the failure wakes the UI");
+            std::thread::yield_now();
+        }
+        assert!(p.take_failed());
+        assert!(!p.take_failed());
+        // Nothing is in flight: the UI paints right away.
+        assert!(p.begin(&mut canvas, true, redraw));
     }
 }

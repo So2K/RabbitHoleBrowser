@@ -8,7 +8,8 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
 #[cfg(target_os = "android")]
 mod embedded;
@@ -144,6 +145,10 @@ pub enum UserEvent {
     Back,
     #[cfg(target_os = "android")]
     IsolationConfirmed,
+    /// Android: the present thread returned a canvas buffer the last
+    /// redraw waited for (nothing else changed).
+    #[cfg(target_os = "android")]
+    PresentDone,
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -277,6 +282,12 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// Android: the present thread and the second canvas buffer.
+    #[cfg(target_os = "android")]
+    pub(crate) presenter: android_present::Presenter,
+    /// Android: window buffer size last set on `surface`.
+    #[cfg(target_os = "android")]
+    pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
     /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
     pub(crate) toolbar_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
@@ -435,6 +446,10 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            #[cfg(target_os = "android")]
+            presenter: Default::default(),
+            #[cfg(target_os = "android")]
+            surface_geometry: None,
             toolbar_cache: Default::default(),
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
@@ -670,6 +685,12 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        // Android: a parked redraw runs when the present thread returns a
+        // canvas buffer. Asking again before that would spin the loop.
+        #[cfg(target_os = "android")]
+        if self.presenter.parked() {
+            return;
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -3359,7 +3380,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "android")]
         if let (Some(window), None) = (self.window.clone(), self.surface.as_ref()) {
             match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
-                Ok(s) => self.surface = Some(s),
+                Ok(s) => { self.surface = Some(s); self.surface_geometry = None; }
                 Err(e) => log_error(&format!("could not recreate the surface: {e}")),
             }
             self.enter_foreground();
@@ -3421,7 +3442,12 @@ impl ApplicationHandler<UserEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.forget_android_window();
         self.cancel_touch();
+        // The native window goes away when this returns: let the present
+        // thread finish a frame it may still be copying (a queued job keeps
+        // its own window reference, so the wait is bounded).
+        self.presenter.drain(&mut self.canvas, true, std::time::Duration::from_millis(250));
         self.surface = None;
+        self.surface_geometry = None;
         self.enter_background("app suspended, surface lost");
     }
 
@@ -3449,6 +3475,12 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
+        #[cfg(target_os = "android")]
+        if matches!(event, UserEvent::PresentDone) {
+            self.presenter.unpark();
+            self.request_redraw();
+            return;
+        }
         // Page frames, video pictures, hover, scripts' state and scrolling, status text,
         // network events and console lines do not change the toolbar; any other
         // message may (titles, loading state, downloads, settings...).
@@ -3457,6 +3489,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
+            #[cfg(target_os = "android")]
+            UserEvent::PresentDone => {}
             UserEvent::Task(f) => f(self),
             #[cfg(target_os = "android")]
             UserEvent::IsolationConfirmed => {
@@ -3585,6 +3619,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if !self.frame_ready() {
+                    return;
+                }
                 self.tick_scroll();
                 self.redraw();
                 if scrollstats::on() {

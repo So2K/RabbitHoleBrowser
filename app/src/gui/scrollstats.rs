@@ -23,8 +23,15 @@
 //!
 //! UI redraw split (`ui ...`, ms per redraw): `clear` canvas clear, `frame`
 //! page composition (base blit, layers, video), `chrome` scrollbar, bars and
-//! popups, `tabs`/`tool` of which tab bar and toolbar (`toolhit` redraws that reused the saved bars), `lock`/`copy`/`post` the window-buffer lock, pixel copy and
-//! unlock-and-post (queue wait shows up in `lock`).
+//! popups, `embed` of `frame` the embedded documents of other sites,
+//! `tabs`/`tool` of chrome the tab bar and toolbar (`toolhit` redraws that
+//! reused the saved bars). Android window buffer, ms per presented frame
+//! (`upresented`, on the present thread unless `debug.rabbithole.presentsync`
+//! is 1): `lock`/`copy`/`post` the lock, pixel copy and unlock-and-post,
+//! `lockcpu`/`postcpu` the CPU time of the thread inside lock and post (the
+//! rest waits for a free buffer or the queue). `udropped` frames replaced
+//! before they were presented, `udeferred` redraws postponed until a canvas
+//! buffer came back from the present thread.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -163,8 +170,14 @@ pub enum C {
     UiTabBarUs,
     UiToolbarUs,
     UiToolbarHits,
+    UiLockCpuUs,
+    UiPostCpuUs,
+    UiPresented,
+    UiDropped,
+    UiDeferred,
+    UiEmbedUs,
 }
-const NC: usize = 25;
+const NC: usize = 31;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -180,6 +193,15 @@ pub fn start() -> Option<Instant> {
 pub fn end(c: C, t: Option<Instant>) {
     if let Some(t) = t {
         VALUES[c as usize].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// Add `us` microseconds to a counter (only when on).
+#[inline]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn add(c: C, us: u64) {
+    if on() {
+        VALUES[c as usize].fetch_add(us, Relaxed);
     }
 }
 
@@ -350,7 +372,10 @@ impl ScrollStats {
         );
         let n = self.frames.len().max(1) as f32;
         let per = |c: C| take(c) as f32 / 1000.0 / n;
-        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiChromeUs), per(C::UiLockUs), per(C::UiCopyUs), per(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits));
+        let presented = take(C::UiPresented);
+        let np = presented.max(1) as f32;
+        let pp = |c: C| take(c) as f32 / 1000.0 / np;
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred));
         log_line(&line);
         self.reset();
     }
@@ -364,7 +389,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);
