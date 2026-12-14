@@ -288,7 +288,7 @@ pub(crate) fn open_remote(config: &[u8]) -> Option<Option<Box<dyn VideoDecoder>>
     REMOTE.get().map(|r| if r.available { (r.open)(config) } else { None })
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static OWNER: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
 }
 

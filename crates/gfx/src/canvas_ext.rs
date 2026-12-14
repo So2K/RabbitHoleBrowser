@@ -1638,7 +1638,7 @@ impl SampleKey {
     }
 }
 
-std::thread_local! {
+rabbithole_tls::thread_local! {
     static SAMPLES: std::cell::RefCell<Option<(Vec<(SampleKey, std::rc::Rc<Vec<u32>>)>, usize)>> = const { std::cell::RefCell::new(None) };
 }
 

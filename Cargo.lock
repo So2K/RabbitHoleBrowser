@@ -2313,6 +2313,7 @@ version = "0.2.70"
 dependencies = [
  "libloading",
  "opus",
+ "rabbithole-tls",
  "rav1d",
  "rust_h264",
  "rusty_vp9",
