@@ -47,6 +47,10 @@ pub struct WireRequest<'a> {
     pub priority: Priority,
     /// Image-like resources are delivered incrementally (RFC 9218).
     pub incremental: bool,
+    /// Longest silence while waiting for the response head or between body
+    /// reads. `None` uses the request timeout.
+    pub read_timeout: Option<Duration>,
+    pub cancel: Option<&'a CancelToken>,
 }
 
 pub struct WireResponse {
@@ -81,6 +85,58 @@ impl BodyAbort {
     /// Disarm cancellation before the HTTP/1 connection can enter the pool.
     fn finish(self) -> bool {
         self.0.lock().unwrap().take().is_some()
+    }
+}
+
+/// Lets the owner of a request abandon it while it waits for the response
+/// head (connect and head wait cannot otherwise be interrupted). Cancelling
+/// after the head arrived or the request finished does nothing.
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: std::sync::atomic::AtomicBool,
+    action: Mutex<Option<AbortRead>>,
+}
+
+impl std::fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CancelToken")
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        let action = self.0.action.lock().unwrap().take();
+        if let Some(action) = action {
+            action();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Arm `action` for the head wait; runs at once if already cancelled.
+    pub(crate) fn arm(&self, action: impl FnOnce() + Send + 'static) {
+        let mut slot = self.0.action.lock().unwrap();
+        if self.is_cancelled() {
+            drop(slot);
+            action();
+        } else {
+            *slot = Some(Box::new(action));
+        }
+    }
+
+    /// The head arrived: later cancellation must not touch the connection.
+    pub(crate) fn disarm(&self) {
+        self.0.action.lock().unwrap().take();
     }
 }
 
@@ -338,13 +394,16 @@ impl Client {
         let deadline = Instant::now() + timeout;
         let mut last_err = ClientError::Io("no attempt".into());
         for _attempt in 0..5 {
+            if req.cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(ClientError::Io("request cancelled".into()));
+            }
             if Instant::now() >= deadline {
                 return Err(ClientError::Timeout);
             }
             let mut discovering = false;
             if h2_possible {
                 if let Some(conn) = self.live_h2(&key) {
-                    match self.send_h2(&conn, req, cancellable) {
+                    match self.send_h2(&conn, req, cancellable, timeout) {
                         Ok(r) => return Ok(r),
                         Err(H2Error::Retryable(m)) => {
                             self.stats.retries.fetch_add(1, Ordering::Relaxed);
@@ -415,7 +474,7 @@ impl Client {
         Err(last_err)
     }
 
-    fn send_h2(&self, conn: &H2Conn, req: &WireRequest, cancellable: bool) -> Result<WireResponse, H2Error> {
+    fn send_h2(&self, conn: &H2Conn, req: &WireRequest, cancellable: bool, timeout: Duration) -> Result<WireResponse, H2Error> {
         let authority = req.url.host_with_port();
         let mut path = if req.url.path.is_empty() { "/".to_string() } else { req.url.path.clone() };
         if let Some(q) = &req.url.query {
@@ -428,7 +487,7 @@ impl Client {
         if let Some(b) = req.body {
             headers.push(("content-length".into(), b.len().to_string().into()));
         }
-        let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio))?;
+        let r = conn.send_request(req.method, &req.url.scheme, &authority, &path, &headers, req.body, Some(prio), req.read_timeout.unwrap_or(timeout), req.cancel)?;
         self.stats.h2_requests.fetch_add(1, Ordering::Relaxed);
         let body_abort = cancellable.then(|| BodyAbort::new(r.body.cancel_action()));
         Ok(WireResponse { status: r.status, reason: String::new(), headers: r.headers, body: Box::new(r.body), protocol: "h2", h1_framing: None, body_abort })
@@ -500,7 +559,14 @@ impl Client {
             None => SlotGuard { limiter: self.clone(), key: key.to_string() }.claim(),
         };
         let was_reused = conn.reused;
-        conn.io.get_ref().set_timeouts(Some(timeout), Some(timeout));
+        conn.io.get_ref().set_timeouts(Some(req.read_timeout.unwrap_or(timeout)), Some(timeout));
+        if let Some(token) = req.cancel {
+            if let Ok(socket) = conn.io.get_ref().tcp().try_clone() {
+                token.arm(move || {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        }
         let proxy_auth = if conn.via_proxy { transport::proxy_for(&req.url.scheme, &req.url.host).and_then(|p| p.auth) } else { None };
         let head = h1::write_request(&mut conn, req.method, req.url, req.headers, req.body, proxy_auth.as_deref()).and_then(|_| h1::read_head_byte_strings(&mut conn.io));
         let head = match head {
@@ -513,6 +579,9 @@ impl Client {
             Ok(None) => return Err(ClientError::Io("server closed the connection without a response".into())),
             Err(e) => return Err(e.into()),
         };
+        if let Some(token) = req.cancel {
+            token.disarm();
+        }
         self.stats.h1_requests.fetch_add(1, Ordering::Relaxed);
         let framing = h1::framing(req.method, &head);
         let reusable = h1::keep_alive(&head, framing);

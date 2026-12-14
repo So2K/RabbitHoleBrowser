@@ -421,6 +421,8 @@ pub struct Request {
     pub redirect_check: Option<RedirectCheck>,
     /// Offered every redirect target (`None`: the fetch follows them all).
     pub redirect_handoff: Option<RedirectHandoff>,
+    /// Abandons the request while it waits for its response head.
+    pub cancel: Option<crate::client::CancelToken>,
 }
 
 impl Request {
@@ -444,6 +446,7 @@ impl Request {
             priority: None,
             redirect_check: None,
             redirect_handoff: None,
+            cancel: None,
         }
     }
     /// Continue a manually followed GET navigation with the same privacy,
@@ -795,7 +798,13 @@ impl NetContext {
 #[derive(Debug, Clone)]
 pub struct Fetcher {
     pub user_agent: String,
+    /// Connect, slot-wait and write bound for every request, and the read
+    /// bound for non-script requests (navigation, subresources).
     pub timeout: Duration,
+    /// Longest silence tolerated on a script-initiated request (fetch,
+    /// XMLHttpRequest, EventSource) before its headers or between body
+    /// reads. There is no total cap: long polls and slow streams survive.
+    pub idle_timeout: Duration,
     pub max_body: usize,
     /// Extra request headers (name, value).
     pub headers: Vec<(String, String)>,
@@ -960,6 +969,7 @@ impl Default for Fetcher {
         Fetcher {
             user_agent: default_user_agent().into(),
             timeout: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(300),
             max_body: 32 * 1024 * 1024,
             headers: Vec::new(),
             cookies: None,
@@ -1599,7 +1609,7 @@ impl Fetcher {
 
     /// One exchange with the HTTP cache in front of the network.
     #[allow(clippy::too_many_arguments)]
-    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool) -> Result<Hop, FetchError> {
+    fn hop(&self, method: &str, url: &Url, headers: &[(String, RequestHeaderValue)], body: Option<&Body>, priority: Priority, incremental: bool, mode: CacheMode, allow_swr: bool, cancellable: bool, fetch_cache_headers: bool, long_idle: bool, cancel: Option<&crate::client::CancelToken>) -> Result<Hop, FetchError> {
         let key = url.without_fragment().to_string();
         let conditional = ["if-none-match", "if-modified-since", "if-match", "if-unmodified-since", "if-range"].iter().any(|name| has_header(headers, name));
         let mode = if fetch_cache_headers && mode == CacheMode::Default && conditional { CacheMode::NoStore } else { mode };
@@ -1652,7 +1662,7 @@ impl Fetcher {
             }
         }
         let t_req = cache::now_secs();
-        let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental };
+        let wire = WireRequest { method, url, headers: &send_headers, body: body.map(|b| b.data.as_slice()), priority, incremental, read_timeout: long_idle.then_some(self.idle_timeout.max(self.timeout)), cancel };
         let t0 = std::time::Instant::now();
         let resp = if cancellable {
             self.net.client.send_cancellable(&wire, self.timeout)?
@@ -1717,7 +1727,7 @@ impl Fetcher {
         let url = url.clone();
         let headers = headers.to_vec();
         std::thread::spawn(move || {
-            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false) {
+            if let Ok(mut h) = me.hop("GET", &url, &headers, None, priority.min(Priority::Low), false, CacheMode::Default, false, false, false, false, None) {
                 let _ = std::io::copy(&mut h.body, &mut std::io::sink());
             }
             me.net.revalidating.lock().unwrap().remove(&key);
@@ -1761,7 +1771,7 @@ impl Fetcher {
         }
         h.push(("Accept-Encoding".into(), "gzip, deflate, br, zstd".into()));
         h.push(("Accept-Language".into(), self.accept_language.clone().into()));
-        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false)?;
+        let mut hop = self.hop("OPTIONS", url, &h, None, Priority::Highest, false, CacheMode::NoStore, false, false, false, false, None)?;
         let _ = std::io::copy(&mut hop.body, &mut std::io::sink());
         let r = cors::check_preflight(hop.status, &hop.headers, origin, include_creds, method, unsafe_headers).map_err(FetchError::Cors)?;
         self.net.preflight.put(origin, url, include_creds, r);
@@ -1920,7 +1930,7 @@ impl Fetcher {
             };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
             let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
-            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some())?;
+            let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
             if include_creds {
                 if self.cookie_broker.is_some() || self.cookies.is_some() {
                     let set: Vec<String> = hop.headers.iter().filter(|(k, _)| k == "set-cookie").map(|(_, v)| native_response_value(v).into_owned()).collect();

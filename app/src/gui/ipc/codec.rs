@@ -261,6 +261,7 @@ impl Decode for Request {
             priority: Option::<Priority>::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
+            cancel: None,
         };
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate

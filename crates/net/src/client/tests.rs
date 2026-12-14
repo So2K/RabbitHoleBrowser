@@ -104,7 +104,7 @@ fn serve(socket: TcpStream, number: usize) {
 fn get(client: &Arc<Client>, url: &Url) -> Result<WireResponse, ClientError> {
     client.send(&WireRequest {
         method: "GET", url, headers: &[], body: None,
-        priority: Priority::Medium, incremental: false,
+        priority: Priority::Medium, incremental: false, read_timeout: None, cancel: None,
     }, WAIT)
 }
 

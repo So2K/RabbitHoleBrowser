@@ -1995,6 +1995,15 @@ pub(crate) struct PendingFetch {
     pub promise: Option<ObjectId>,
     pub cancellation: Option<std::rc::Rc<crate::service_worker::FetchCancellation>>,
     keepalive: Option<KeepaliveReservation>,
+    /// Abandons the network request if this entry is dropped before its
+    /// response head arrived (abort, document teardown).
+    _abort: Option<AbortOnDrop>,
+}
+/// Cancels a request that is still waiting for its response head when the
+/// page stops caring about it.
+pub(crate) struct AbortOnDrop(rabbithole_net::CancelToken);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) { self.0.cancel(); }
 }
 fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<KeepaliveReservation>) -> Value {
     let r = reply.response;
@@ -2286,15 +2295,18 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     if !url.starts_with("blob:") {
         let interception = crate::service_worker::intercept_fetch(&request);
-        let (rx, cancellation) = if let Some((rx, token)) = interception {
-            (Some(FetchReceiver::Worker(rx)), Some(token))
+        let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
+            (Some(FetchReceiver::Worker(rx)), Some(token), None)
         } else {
             let buffered = crate::service_worker::is_worker(&state().borrow().service_worker);
+            let token = rabbithole_net::CancelToken::new();
+            let mut net_request = request.clone();
+            net_request.cancel = Some(token.clone());
             let rx = with_env(|env| {
-                (!buffered).then(|| env.fetch_background_stream(request.clone())).flatten().map(FetchReceiver::Stream)
-                    .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
+                (!buffered).then(|| env.fetch_background_stream(net_request.clone())).flatten().map(FetchReceiver::Stream)
+                    .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))
             });
-            (rx, None)
+            (rx, None, Some(AbortOnDrop(token)))
         };
         if let Some(rx) = rx {
             let (resolve, reject) = (Value::Object(resolve), Value::Object(reject));
@@ -2303,7 +2315,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if debug_fetch() {
                 eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
             }
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, _abort: abort });
             return Ok(Value::Object(p));
         }
     }
@@ -3614,13 +3626,17 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         }
         realm.host_data_mut::<XhrData>(o).unwrap().upload_before_dispatch = false;
         if let Ok(request) = &request {
+            let token = rabbithole_net::CancelToken::new();
+            let mut request = request.clone();
+            request.cancel = Some(token.clone());
+            let request = &request;
             let background = with_env(|env| {
                 env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
                     .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, _abort: Some(AbortOnDrop(token)) });
                 return Ok(Value::Undefined);
             }
         }

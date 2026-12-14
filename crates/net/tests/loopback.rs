@@ -1462,3 +1462,93 @@ fn cookie_broker_script_cookies_round_trip() {
     bare.store_script_cookie(&url, "x=1");
     assert_eq!(bare.script_cookies(&url), "");
 }
+
+// ------------------------------------------------- long-poll idle timeout
+
+/// One-shot server: reads the request head, optionally sends response
+/// headers right away, stays silent for `silence`, then sends the rest.
+fn silent_server(headers_first: bool, silence: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let _ = read_h1_request(&mut r);
+                if headers_first {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+                    let _ = s.flush();
+                }
+                std::thread::sleep(silence);
+                if !headers_first {
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+                }
+                let _ = s.write_all(b"done");
+                let _ = s.flush();
+            });
+        }
+    });
+    port
+}
+
+fn api_get(port: u16) -> Request {
+    let doc = Url::parse_absolute("http://127.0.0.1:1/").unwrap();
+    Request::get(Url::parse_absolute(&format!("http://127.0.0.1:{port}/channel")).unwrap())
+        .with_dest(Destination::Empty)
+        .with_referer(doc)
+        .with_mode(RequestMode::Cors, CredentialsMode::SameOrigin)
+}
+
+#[test]
+fn script_request_silent_longer_than_the_plain_timeout_succeeds() {
+    for headers_first in [false, true] {
+        let port = silent_server(headers_first, Duration::from_millis(1800));
+        let mut f = Fetcher::isolated();
+        f.timeout = Duration::from_millis(600);
+        f.idle_timeout = Duration::from_secs(5);
+        let r = f.fetch_api(&api_get(port)).unwrap_or_else(|e| panic!("headers_first={headers_first}: {e:?}"));
+        assert_eq!(r.response.body, b"done");
+    }
+}
+
+#[test]
+fn script_request_silent_past_the_idle_timeout_fails() {
+    for headers_first in [false, true] {
+        let port = silent_server(headers_first, Duration::from_millis(3000));
+        let mut f = Fetcher::isolated();
+        f.timeout = Duration::from_millis(300);
+        f.idle_timeout = Duration::from_millis(900);
+        let started = std::time::Instant::now();
+        assert!(f.fetch_api(&api_get(port)).is_err(), "headers_first={headers_first}");
+        assert!(started.elapsed() < Duration::from_millis(2500));
+    }
+}
+
+#[test]
+fn plain_subresource_keeps_the_short_timeout() {
+    let port = silent_server(false, Duration::from_millis(1800));
+    let mut f = Fetcher::isolated();
+    f.timeout = Duration::from_millis(500);
+    f.idle_timeout = Duration::from_secs(5);
+    let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/x")).unwrap();
+    assert!(f.request(&Request::get(url).with_dest(Destination::Image)).is_err());
+}
+
+#[test]
+fn cancelling_a_request_waiting_for_its_head_returns_promptly() {
+    let port = silent_server(false, Duration::from_secs(20));
+    let mut f = Fetcher::isolated();
+    f.timeout = Duration::from_secs(5);
+    f.idle_timeout = Duration::from_secs(60);
+    let token = CancelToken::new();
+    let mut req = api_get(port);
+    req.cancel = Some(token.clone());
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        token.cancel();
+    });
+    let started = std::time::Instant::now();
+    assert!(f.fetch_api(&req).is_err());
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    canceller.join().unwrap();
+}

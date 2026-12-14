@@ -274,6 +274,8 @@ impl H2Conn {
         headers: &[(String, crate::RequestHeaderValue)],
         body: Option<&[u8]>,
         priority: Option<StreamPriority>,
+        read_timeout: Duration,
+        cancel: Option<&crate::client::CancelToken>,
     ) -> Result<H2Response, H2Error> {
         let inner = &self.inner;
         let deadline = Instant::now() + inner.timeout;
@@ -338,6 +340,10 @@ impl H2Conn {
                 return Err(H2Error::Retryable(e.to_string()));
             }
         }
+        if let Some(token) = cancel {
+            let conn = self.clone();
+            token.arm(move || conn.cancel(id));
+        }
         // 3. Request body, within the peer's flow-control windows.
         if let Some(data) = body.filter(|b| !b.is_empty()) {
             let mut off = 0;
@@ -395,6 +401,7 @@ impl H2Conn {
             Inner::close_stream_if_done(&mut st, id);
         }
         // 4. Wait for the response head.
+        let deadline = Instant::now() + read_timeout;
         let mut st = inner.st.lock().unwrap();
         loop {
             let s = match st.streams.get(&id) {
@@ -404,7 +411,10 @@ impl H2Conn {
             if let Some((status, headers)) = &s.head {
                 let (status, headers) = (*status, headers.clone());
                 drop(st);
-                return Ok(H2Response { status, headers, body: H2Body { conn: self.clone(), id, done: false, tunnel: false } });
+                if let Some(token) = cancel {
+                    token.disarm();
+                }
+                return Ok(H2Response { status, headers, body: H2Body { conn: self.clone(), id, done: false, tunnel: false, idle: read_timeout } });
             }
             if let Some(code) = s.reset {
                 Inner::remove_stream(&mut st, id);
@@ -534,7 +544,7 @@ impl H2Conn {
             if let Some((status, headers)) = &s.head {
                 let (status, headers) = (*status, headers.clone());
                 drop(st);
-                return Ok((status, headers, H2Body { conn: self.clone(), id, done: false, tunnel: true }, H2Tunnel { conn: self.clone(), id }));
+                return Ok((status, headers, H2Body { conn: self.clone(), id, done: false, tunnel: true, idle: inner.timeout }, H2Tunnel { conn: self.clone(), id }));
             }
             if let Some(e) = &st.closed {
                 let e = e.clone();
@@ -628,6 +638,8 @@ pub struct H2Body {
     done: bool,
     /// An extended CONNECT tunnel: reads wait without a deadline.
     tunnel: bool,
+    /// Longest silence between body reads.
+    idle: Duration,
 }
 
 impl H2Body {
@@ -645,7 +657,7 @@ impl Read for H2Body {
         }
         let inner = &self.conn.inner;
         let mut st = inner.st.lock().unwrap();
-        let deadline = Instant::now() + inner.timeout;
+        let deadline = Instant::now() + self.idle;
         loop {
             let Some(s) = st.streams.get_mut(&self.id) else {
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "stream closed"));
