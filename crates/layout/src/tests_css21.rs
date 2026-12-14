@@ -865,3 +865,13 @@ fn text_fields_stretch_in_column_flex_and_grid_unless_sized_by_the_author() {
     assert!(close(fx.rect(&t, "c").w, 300.0), "{}", t.dump());
     assert!(close(fx.rect(&t, "d").w, 300.0), "{}", t.dump());
 }
+
+#[test]
+fn absolute_box_in_empty_relative_inline_starts_at_its_static_position() {
+    let fx = Fx::new(
+        "<div style='margin-top:40px'><span style='position:relative'><span id=c style='position:absolute;top:0;left:0;width:50px;height:50px'></span></span></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").y, 40.0, t);
+}

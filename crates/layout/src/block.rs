@@ -2553,10 +2553,20 @@ impl<'a> Layouter<'a> {
         for i in 0..b.children.len() {
             let fixed = b.children[i].style.position == Position::Fixed;
             if b.children[i].flow == Flow::Absolute && (mode != PositionedDescendants::FixedOnly || fixed) {
+                let static_pos = b.children[i].static_pos;
                 let area = b.children[i].abs_node().and_then(|n| {
                     if mode == PositionedDescendants::FixedOnly { return None; }
+                    // An inline containing block without any fragment (no
+                    // content on any line) is an empty box where the
+                    // absolute box would have been placed statically.
+                    let empty_inline = |this: &Self, ancestors: &mut HashMap<rabbithole_dom::NodeId, Option<rabbithole_dom::NodeId>>| {
+                        let parent = if b.children[i].pseudo.is_some() { Some(n) } else { this.ctx.doc.flat_parent(n) };
+                        let a = parent.and_then(|p| this.positioned_ancestor(p, ancestors))?;
+                        let inline = this.ctx.styles.get(a).is_some_and(|s| s.display == rabbithole_style::Display::Inline);
+                        (inline && !this.abs_cb.contains_key(&n)).then(|| Rect::new(static_pos.0, static_pos.1, 0.0, 0.0))
+                    };
                     if inline_cbs.is_empty() {
-                        return self.abs_cb.get(&n).copied();
+                        return self.abs_cb.get(&n).copied().or_else(|| empty_inline(self, ancestors));
                     }
                     // Inline elements have no LayoutBox after flattening.
                     // Their first/last fragments still establish the nearest
@@ -2566,6 +2576,7 @@ impl<'a> Layouter<'a> {
                     parent.and_then(|p| self.positioned_ancestor(p, ancestors))
                         .and_then(|a| inline_cbs.get(&a).copied())
                         .or_else(|| self.abs_cb.get(&n).copied())
+                        .or_else(|| empty_inline(self, ancestors))
                 });
                 let block_level = matches!(b.formatting, Formatting::Block | Formatting::Inline) && !b.children[i].style.display_before_blockification.is_inline_level();
                 // (Inline-level static positions of right-to-left lines are
