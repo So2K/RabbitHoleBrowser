@@ -2,14 +2,15 @@
 //! marker within the clipped content box. Input uses exactly the pixels
 //! copied, so an overlaid foreground or an occluded sibling wins hit tests.
 
-use rabbithole_engine::gfx::{Canvas, Rect};
+use rabbithole_engine::{RemoteAnchor, gfx::{Canvas, Rect}};
 
 /// Locate the subframe and its clip on the same pixel grid as the
 /// owner's raster. A fixed subframe is still confined to the owner.
-pub(super) fn placement(rect: Rect, clip: Rect, fixed: bool, parent: (f32, f32), scroll: (f32, f32),
+pub(super) fn placement(rect: Rect, clip: Rect, anchor: RemoteAnchor, parent: (f32, f32), scroll: (f32, f32),
     parent_clip: Rect, scale: f32) -> ((f32, f32), Rect)
 {
-    let offset = if fixed { (0.0, 0.0) } else { scroll };
+    let delta = anchor.offset(scroll);
+    let offset = (scroll.0 - delta.0, scroll.1 - delta.1);
     let x = parent.0 + ((rect.x - offset.0) * scale).round();
     let y = parent.1 + ((rect.y - offset.1) * scale).round();
     let visible = Rect::new(x + (clip.x - rect.x) * scale, y + (clip.y - rect.y) * scale, clip.w * scale, clip.h * scale);
@@ -107,6 +108,25 @@ mod tests {
     }
 
     #[test]
+    fn sticky_placement_moves_its_clip_inside_the_parent_and_releases_at_the_edge() {
+        use rabbithole_engine::layout::display_list::StickyAnchor;
+        let parent = (10., 14.);
+        let bounds = Rect::new(10., 14., 640., 800.);
+        let rect = Rect::new(16., 40., 100., 80.);
+        let clip = Rect::new(19., 41., 60., 55.);
+        let anchor = RemoteAnchor::Sticky(StickyAnchor {
+            border: rect, margin: rect, container: Rect::new(0., 0., 600., 700.),
+            viewport: (320., 400.), inset: [Some(8.), None, None, Some(4.)],
+        });
+        for (scroll, point) in [((0., 0.), (42., 94.)), ((20., 45.), (18., 30.)), ((85., 616.), (18., 22.))] {
+            let (origin, visible) = placement(rect, clip, anchor, parent, scroll, bounds, 2.);
+            assert_eq!(origin, point);
+            assert_eq!(visible, Rect::new(point.0 + 6., point.1 + 2., 120., 110.));
+        }
+        assert!(placement(rect, clip, anchor, parent, (0., 710.), bounds, 2.).1.is_empty());
+    }
+
+    #[test]
     fn fixed_child_stays_clipped_and_only_receives_input_on_its_own_pixels() {
         let parent = (2.0, 1.0);
         let bounds = Rect::new(2.0, 1.0, 9.0, 8.0);
@@ -116,8 +136,9 @@ mod tests {
         raster.data[7 * 14 + 6] = 0xff1155;
         let child = fill(12, 5, 0x778899);
         let mut surface = Surface::default();
-        for (fixed, scroll, expected) in [(true, 0.0, 6), (true, 2.0, 6), (false, 2.0, 3)] {
-            let (origin, visible) = placement(rect, clip, fixed, parent, (0.0, scroll), bounds, 1.5);
+        use RemoteAnchor::{Document, Viewport};
+        for (anchor, scroll, expected) in [(Viewport, 0.0, 6), (Viewport, 2.0, 6), (Document, 2.0, 3)] {
+            let (origin, visible) = placement(rect, clip, anchor, parent, (0.0, scroll), bounds, 1.5);
             assert_eq!(origin, (2.0, expected as f32));
             let mut dst = fill(14, 11, 0);
             dst.data.copy_from_slice(&raster.data);

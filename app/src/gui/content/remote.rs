@@ -3,7 +3,7 @@
 
 use super::{ContentConfig, Engine, FromContent, Inbox, Rect, ToContent, Worker};
 use crate::gui::ipc::embedding::Snapshot;
-use rabbithole_engine::RemoteFrame;
+use rabbithole_engine::{RemoteAnchor, RemoteFrame};
 use std::collections::HashSet;
 
 /// Navigation identity includes the request and embedding policy. A new
@@ -14,7 +14,7 @@ struct Placement {
     navigation: u64,
     rect: Rect,
     clip: Rect,
-    viewport_fixed: bool,
+    anchor: RemoteAnchor,
     interactive: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
@@ -26,7 +26,7 @@ impl From<&RemoteFrame> for Placement {
     fn from(frame: &RemoteFrame) -> Self {
         Self {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip,
-            viewport_fixed: frame.viewport_fixed,
+            anchor: frame.anchor,
             interactive: frame.interactive, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
         }
@@ -43,7 +43,11 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn has_fixed_child(&self) -> bool {
-        self.sent.iter().any(|frame| frame.viewport_fixed && !frame.clip.is_empty())
+        self.sent.iter().any(|frame| frame.anchor == RemoteAnchor::Viewport && !frame.clip.is_empty())
+    }
+
+    pub(super) fn has_sticky_child(&self) -> bool {
+        self.sent.iter().any(|frame| matches!(frame.anchor, RemoteAnchor::Sticky(_)) && !frame.clip.is_empty())
     }
 
     pub(super) fn configure(engine: &mut Engine, config: &ContentConfig) -> Self {
@@ -78,7 +82,7 @@ impl Worker {
     pub(super) fn sync_remote_frames(&mut self) {
         if !self.remote.enabled { return; }
         let Some(page) = self.page.as_mut() else { return };
-        let (frames, denied) = Snapshot::select(page.remote_frames(), &self.remote.denied);
+        let (frames, denied) = Snapshot::select(page.remote_frame_layers(), &self.remote.denied);
         let next: Vec<_> = frames.iter().map(Placement::from).collect();
         for &(id, navigation) in denied.difference(&self.remote.denied) {
             page.release_remote_request(id, navigation);

@@ -15,7 +15,7 @@ pub mod diff;
 mod editing;
 pub mod forms;
 pub mod frames;
-pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
+pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
 mod storage_broker;

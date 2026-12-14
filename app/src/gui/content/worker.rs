@@ -1880,6 +1880,9 @@ impl Worker {
                 if self.remote.has_fixed_child() && !fixed_in_own_layers(&page.display_list, &plan) {
                     return Err("nested-fixed-frame");
                 }
+                if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan) {
+                    return Err("nested-sticky-frame");
+                }
                 staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
             }
             Ok(plan)

@@ -118,7 +118,7 @@ impl Tree {
                 owner.revision
             };
             if parent.revision != expected { continue; }
-            let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.viewport_fixed,
+            let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
                 parent.origin, parent.scroll, parent.clip, scale);
             let clip = clip.intersect(&area);
             if clip.is_empty() { continue; }
