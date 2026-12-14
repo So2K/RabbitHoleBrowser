@@ -1042,6 +1042,28 @@ impl PageLayer {
         rows
     }
 
+    /// The same layer with each raster band narrowed to its columns with
+    /// ink: less to send and to composite where content is narrower than
+    /// the canvas. A layer with compact fills keeps full-width bands, as
+    /// its encoding requires.
+    pub fn cropped(&self) -> Self {
+        let keep = !self.solids.is_empty();
+        let bands = self.bands.iter().filter_map(|(bounds, band)| {
+            if keep { return Some((*bounds, RasterForeground { width: band.width, pixels: band.pixels.clone() })); }
+            let width = band.width.max(1);
+            let (mut x0, mut x1) = (width, 0);
+            for row in band.pixels.chunks_exact(width) {
+                if let Some(first) = row[..x0.min(width)].iter().position(|p| p >> 24 != 0) { x0 = first; }
+                if let Some(last) = row[x1.min(width)..].iter().rposition(|p| p >> 24 != 0) { x1 = x1.min(width) + last + 1; }
+            }
+            if x0 >= x1 { return None; }
+            if x0 == 0 && x1 == width { return Some((*bounds, RasterForeground { width, pixels: band.pixels.clone() })); }
+            let pixels: Vec<u32> = band.pixels.chunks_exact(width).flat_map(|row| row[x0..x1].iter().copied()).collect();
+            Some((Rect::new(bounds.x + x0 as f32, bounds.y, (x1 - x0) as f32, bounds.h), RasterForeground { width: x1 - x0, pixels }))
+        }).collect();
+        Self { bands, solids: self.solids.clone(), motion: self.motion }
+    }
+
     /// Composite the rows of a raster-only layer outside `keep` onto
     /// `canvas`, with the layer's origin at the canvas origin, and return
     /// the rows inside `keep` as a layer of the same motion. `keep` holds
@@ -3321,9 +3343,23 @@ mod item_profile_tests {
         b.data.copy_from_slice(&canvas.data);
         kept.paint(&mut b, Rect::new(0.0, 0.0, 4.0, 20.0), (0.0, 0.0));
         assert_eq!(a.data, b.data);
-        // Compact fills are not split.
+        // Narrowed to the columns with ink, at the same place.
+        let mut narrow = vec![0u32; 8 * 3];
+        narrow[2] = 0xff00_0001;
+        narrow[8 + 5] = 0x8000_0002;
+        let wide = PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 4.0, 8.0, 3.0), RasterForeground::from_parts(8, narrow).unwrap())]).unwrap();
+        let crop = wide.cropped();
+        assert_eq!(crop.band_list()[0].0, Rect::new(2.0, 4.0, 4.0, 3.0));
+        assert_eq!(crop.approx_bytes(), 4 * 3 * 4);
+        let (mut a, mut b) = (Canvas::new(8, 10), Canvas::new(8, 10));
+        wide.paint(&mut a, Rect::new(0.0, 0.0, 8.0, 10.0), (0.0, 1.0));
+        crop.paint(&mut b, Rect::new(0.0, 0.0, 8.0, 10.0), (0.0, 1.0));
+        assert_eq!(a.data, b.data);
+        assert!(PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 0.0, 8.0, 1.0), RasterForeground::from_parts(8, vec![0; 8]).unwrap())]).unwrap().cropped().is_empty());
+        // Compact fills are not split, and their bands keep full width.
         let solid = PageLayer::from_bands(LayerMotion::Fixed, Vec::new()).unwrap()
             .with_solids(vec![SolidBand::new(0, 1, 4, 0xff00_0000).unwrap()]).unwrap();
         assert!(solid.merge_rows_outside(&mut canvas, &[]).is_none());
+        assert_eq!(solid.cropped().solid_bands(), solid.solid_bands());
     }
 }

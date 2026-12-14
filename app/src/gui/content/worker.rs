@@ -2181,8 +2181,17 @@ impl Worker {
         // Several smaller layers can also exceed a mobile frame budget.
         // Flatten them at the painted scroll offset before encoding. Leave
         // the base cache clean and force repaint when the viewport moves.
+        // Narrower bands may still fit.
+        #[cfg(target_os = "android")]
+        if crate::lab::isolated() && !mobile_layers_fit(&layers) {
+            layers = layers.iter().map(|l| Arc::new(l.cropped())).collect();
+        }
         #[cfg(target_os = "android")]
         let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        #[cfg(target_os = "android")]
+        if scrollstats::on() && flattened {
+            scrollstats::trace(&format!("flatten kib={}", layers.iter().map(|l| l.approx_bytes()).sum::<usize>() >> 10));
+        }
         #[cfg(target_os = "android")]
         let (frame_pixels, scroll_dependent) = if flattened {
             // Over the merged rows when there are any.
