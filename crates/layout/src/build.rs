@@ -1084,7 +1084,7 @@ impl<'a> Builder<'a> {
                 if c.is_inline_level() && !matches!(c.kind, BoxKind::InlineBlock | BoxKind::Image) {
                     run.push(c);
                 } else {
-                    self.flush_run(&mut run, &mut out, &b.style);
+                    self.flush_run(&mut run, &mut out, &b.style, false);
                     let mut c = c;
                     if c.kind == BoxKind::InlineBlock {
                         c.kind = BoxKind::Block;
@@ -1104,7 +1104,7 @@ impl<'a> Builder<'a> {
                     out.push(c);
                 }
             }
-            self.flush_run(&mut run, &mut out, &b.style);
+            self.flush_run(&mut run, &mut out, &b.style, false);
             b.children = out;
             b.formatting = Formatting::Block;
             return;
@@ -1123,11 +1123,11 @@ impl<'a> Builder<'a> {
                 if c.is_inline_level() || (!c.flow.is_in_flow() && !run.is_empty()) {
                     run.push(c);
                 } else {
-                    self.flush_run(&mut run, &mut out, &b.style);
+                    self.flush_run(&mut run, &mut out, &b.style, true);
                     out.push(c);
                 }
             }
-            self.flush_run(&mut run, &mut out, &b.style);
+            self.flush_run(&mut run, &mut out, &b.style, true);
             b.children = out;
             b.formatting = Formatting::Block;
         } else {
@@ -1218,7 +1218,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Wrap an inline run in an anonymous block (dropping whitespace-only runs).
-    fn flush_run(&self, run: &mut Vec<LayoutBox>, out: &mut Vec<LayoutBox>, parent_style: &Rc<ComputedStyle>) {
+    fn flush_run(&self, run: &mut Vec<LayoutBox>, out: &mut Vec<LayoutBox>, parent_style: &Rc<ComputedStyle>, flow: bool) {
         if run.is_empty() {
             return;
         }
@@ -1234,7 +1234,13 @@ impl<'a> Builder<'a> {
             }
             return;
         }
-        let style = Rc::new(ComputedStyle::inherit_from(parent_style));
+        let mut anon_style = ComputedStyle::inherit_from(parent_style);
+        // `text-indent` only affects the first formatted line of the
+        // element: an anonymous block after another block is not it.
+        if flow && parent_style.text_indent_flags == 0 && out.iter().any(|c| c.flow.is_in_flow()) {
+            anon_style.text_indent = rabbithole_style::Length::ZERO;
+        }
+        let style = Rc::new(anon_style);
         let mut anon = LayoutBox::new(BoxKind::AnonymousBlock, None, style);
         anon.formatting = Formatting::Inline;
         let mut items = Vec::new();

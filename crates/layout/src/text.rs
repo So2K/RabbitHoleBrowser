@@ -370,9 +370,8 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
                 // Zero-width space: break opportunity without width.
                 flush(&mut word, out);
                 out.push(Seg::Opportunity);
-                if !preserve_spaces {
-                    st.prev_space = true;
-                }
+                // Not white space: spaces around it are not collapsed.
+                st.prev_space = false;
                 st.last = Some(ch);
             }
             '\u{a0}' => {

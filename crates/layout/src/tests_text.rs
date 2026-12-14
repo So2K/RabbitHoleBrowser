@@ -210,3 +210,47 @@ fn break_all_cuts_words_where_lines_end() {
     let t = fx.layout();
     assert_eq!(lines(fx.block(&t, "d")).len(), 1);
 }
+
+#[test]
+fn text_indent_skips_anonymous_blocks_after_a_block() {
+    // Only the first formatted line is indented: the text after the block
+    // child is in an anonymous block that is not the first.
+    let fx = Fx::new("<div id=d style='width:300px;text-indent:40px'>aa<div style='text-indent:0'>bb</div>cc</div>");
+    let t = fx.layout();
+    let d = fx.block(&t, "d");
+    let xs: Vec<f32> = d.children.iter().filter_map(|c| lines(c).first().and_then(|l| l.first()).map(|f| f.1.x)).collect();
+    assert_eq!(xs.len(), 3, "{xs:?}");
+    assert!((xs[0] - 40.0).abs() < 0.5, "{xs:?}");
+    assert!(xs[2].abs() < 0.5, "{xs:?}");
+}
+
+#[test]
+fn text_indent_each_line_still_indents_text_after_a_block() {
+    let fx = Fx::new("<div id=d style='width:300px;text-indent:40px each-line'>aa<div style='text-indent:0'>bb</div>cc</div>");
+    let t = fx.layout();
+    let d = fx.block(&t, "d");
+    let xs: Vec<f32> = d.children.iter().filter_map(|c| lines(c).first().and_then(|l| l.first()).map(|f| f.1.x)).collect();
+    assert!((xs[2] - 40.0).abs() < 0.5, "{xs:?}");
+}
+
+#[test]
+fn spaces_around_a_zero_width_space_are_not_collapsed() {
+    // "a", space, ZWSP, space, "b": two spaces survive (a normal space run
+    // would collapse to one).
+    let one = Fx::new("<div id=d style='white-space:nowrap'>a b</div>");
+    let two = Fx::new("<div id=d style='white-space:nowrap'>a &#x200B; b</div>");
+    let (t1, t2) = (one.layout(), two.layout());
+    let end = |fx: &Fx, t: &LayoutTree| lines(fx.block(t, "d"))[0].last().unwrap().1.right();
+    let extra = end(&two, &t2) - end(&one, &t1);
+    assert!((extra - 12.0).abs() < 0.5, "{extra}");
+}
+
+#[test]
+fn ideographic_space_at_a_line_end_hangs() {
+    // 20px glyphs in a 40px box: the third is a U+3000 that hangs instead of
+    // wrapping to a line of its own.
+    let fx = Fx::new("<div id=d style='width:max-content;white-space:normal'>xx&#x3000;<br>yy</div>");
+    let t = fx.layout();
+    let ls = lines(fx.block(&t, "d"));
+    assert_eq!(ls.len(), 2, "{ls:?}");
+}

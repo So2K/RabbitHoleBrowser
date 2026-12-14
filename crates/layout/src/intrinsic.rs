@@ -389,13 +389,21 @@ impl<'a> Layouter<'a> {
                     } else {
                         width
                     };
-                    if *break_before && wraps && !lead {
+                    // With `overflow-wrap: anywhere` / `word-break: break-word`
+                    // the edge of an inline element between two grapheme
+                    // clusters is a break opportunity too.
+                    let brk = *break_before
+                        || wraps
+                            && (st.overflow_wrap == rabbithole_style::OverflowWrap::Anywhere || st.word_break == rabbithole_style::WordBreak::BreakWord)
+                            && !lead
+                            && text.chars().next().is_some_and(|c| !matches!(crate::linebreak::class(c), crate::linebreak::Lb::CM | crate::linebreak::Lb::ZWJ));
+                    if brk && wraps && !lead {
                         min = min.max(run - trail - space_trail);
                         run = soft_indent;
                     }
                     // The spaces before a word starting a min-content line
                     // are not part of it (they ended the previous one).
-                    let run_space = if run == soft_indent && *break_before && wraps { 0.0 } else { pending_space };
+                    let run_space = if run == soft_indent && brk && wraps { 0.0 } else { pending_space };
                     lead = false;
                     if st.white_space == rabbithole_style::WhiteSpace::PreWrap && text.bytes().all(|b| b == b' ' || b == b'\t') {
                         space_trail += width;
@@ -465,7 +473,7 @@ impl<'a> Layouter<'a> {
                         run = soft_indent;
                     }
                     if line > 0.0 && !lead {
-                        pending_space = *width;
+                        pending_space += *width;
                     }
                 }
                 Piece::Open(i) | Piece::Close(i) => {

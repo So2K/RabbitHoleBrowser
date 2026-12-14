@@ -1342,8 +1342,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     break_before,
                 } => self.place_word(text.clone(), *width, *item, *break_before),
                 Piece::Space { width, item } => {
-                    if self.cur.has_content && self.cur.pending_space.is_none() {
-                        self.cur.pending_space = Some((*width, *item));
+                    if self.cur.has_content {
+                        // Spaces only follow one another around a
+                        // zero-width space, which does not collapse them.
+                        self.cur.pending_space = Some((self.cur.pending_space.map_or(0.0, |p| p.0) + *width, *item));
                     }
                 }
                 Piece::Open(i) => self.open(*i),
@@ -1498,7 +1500,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             // (The letter-spacing after the word is dropped at a line end.)
             let trailing_ls = if self.cstyle.line_height_tight { 0.0 } else { self.style(item).letter_spacing.max(0.0) };
-            let fits = self.cur.x + self.pending_w() + width - trailing_ls <= self.cur.right + 0.01;
+            // Other space separators (U+3000...) at the end of a line hang
+            // as well, whatever `white-space` says (but `break-spaces`).
+            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces {
+                let st = self.style(item).clone();
+                let font = self.lay.font_for(&st);
+                let sep: String = text.chars().rev().take_while(|c| lb::is_space_separator(*c)).collect();
+                (self.lay.measurer.width(font, st.font_size, &sep) + st.letter_spacing * sep.chars().count() as f32).min(width)
+            } else {
+                0.0
+            };
+            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
             let hangs = wraps && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
@@ -2089,6 +2101,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             let (x, item, text) = match &last.kind {
                 PFKind::Text { text, item } => (last.x, *item, text.clone()),
+                // The first atomic inline of a line is clipped, never
+                // replaced by the marker (CSS Overflow 3 §text-overflow).
+                PFKind::Box(_) if !clamp && self.cur.frags.len() == 1 => break,
                 PFKind::Box(_) => {
                     self.cur.frags.pop();
                     continue;
