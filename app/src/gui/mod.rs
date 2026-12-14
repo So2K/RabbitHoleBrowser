@@ -1073,34 +1073,81 @@ impl App {
         }
     }
 
-    /// Give memory back: background tabs are discarded (they reload when
-    /// shown), the active tab drops its caches, and the allocator returns
-    /// what it freed. With `no_surface` (app in the background) the UI's
-    /// own large buffers go too; they are rebuilt on the next redraw.
-    pub(crate) fn release_memory(&mut self, no_surface: bool) {
+    /// Active tab drops its caches (no discard) and the allocator returns
+    /// what it freed.
+    pub(crate) fn trim_live_tabs(&mut self) {
+        if let Some(t) = self.tabs.get(self.active) {
+            t.send(ToContent::TrimMemory);
+        }
+        memlog::purge_later();
+    }
+
+    /// App out of view: the UI's own large buffers go; they are rebuilt on
+    /// the next redraw or repaint.
+    pub(crate) fn drop_ui_buffers(&mut self) {
+        self.canvas.resize(0, 0);
+        self.canvas.data.shrink_to_fit();
+        for tab in &mut self.tabs {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            tab.embeds.drop_rasters();
+            if let Some(f) = &mut tab.frame {
+                // The content thread repaints when the tab is shown again.
+                f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
+                f.layers.clear();
+                f.video.clear();
+            }
+        }
+    }
+
+    /// Background tabs are discarded (they reload when shown); the active
+    /// tab is never touched.
+    pub(crate) fn discard_background_tabs(&mut self) {
         for i in 0..self.tabs.len() {
             if i != self.active {
                 self.discard_tab(i);
             }
         }
-        if let Some(t) = self.tabs.get(self.active) {
-            t.send(ToContent::TrimMemory);
-        }
-        if no_surface {
-            self.canvas.resize(0, 0);
-            self.canvas.data.shrink_to_fit();
-            for tab in &mut self.tabs {
-                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-                tab.embeds.drop_rasters();
-                if let Some(f) = &mut tab.frame {
-                    // The content thread repaints when the tab is shown again.
-                    f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
-                    f.layers.clear();
-                    f.video.clear();
-                }
-            }
-        }
         memlog::purge_later();
+    }
+
+    /// Give memory back under real pressure: background tabs are discarded,
+    /// the active tab drops its caches. With `no_surface` (app in the
+    /// background) the UI's own large buffers go too.
+    pub(crate) fn release_memory(&mut self, no_surface: bool) {
+        self.discard_background_tabs();
+        self.trim_live_tabs();
+        if no_surface {
+            self.drop_ui_buffers();
+        }
+    }
+
+    /// The app went out of view without memory pressure: caches and UI
+    /// buffers only. Background tabs stay live; only a pressure signal
+    /// (`trim_response`, onLowMemory, the 30 s heap check) discards them.
+    pub(crate) fn release_for_background(&mut self) {
+        self.trim_live_tabs();
+        self.drop_ui_buffers();
+    }
+
+    /// Act on an `onTrimMemory` level (see `trim_response`).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn apply_trim(&mut self, level: i32) {
+        let hidden = self.is_backgrounded();
+        let r = trim_response(level, hidden);
+        memlog::log_line(&format!("trim level={level} response={r:?}"));
+        self.trim_live_tabs();
+        if hidden {
+            self.drop_ui_buffers();
+        }
+        if r != TrimResponse::Caches {
+            self.discard_background_tabs();
+        }
+        // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to be
+        // killed; drop the page so it may survive. Lower levels (screen off,
+        // moved to the background) keep the active tab.
+        if r == TrimResponse::DiscardAll {
+            self.discard_active_in_background("trim level");
+        }
     }
 
     /// Android: the app is out of view: no native window or the activity is stopped.
@@ -1122,7 +1169,8 @@ impl App {
         // "suspended" is a label the IPC codec knows (MemReport).
         self.log_memory("suspended");
         self.send_active(ToContent::SetActive(false));
-        self.release_memory(true);
+        // Hiding the app is not memory pressure: keep the other tabs live.
+        self.release_for_background();
         self.suspended_at = Some(Instant::now());
         self.save_session();
         if !self.options.private {
@@ -3489,18 +3537,7 @@ impl ApplicationHandler<UserEvent> for App {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
                     crash_native::persist_events(true);
-                    // TRIM_MEMORY_UI_HIDDEN (20) and up: the app is not visible.
-                    // RUNNING_LOW (10) and up: the system is short of memory.
-                    if level >= 10 {
-                        let no_surface = self.is_backgrounded();
-                        self.release_memory(no_surface);
-                        // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next
-                        // to be killed; drop the page so it may survive. Lower levels
-                        // (screen off, moved to the background) keep the active tab.
-                        if no_surface && level >= 80 {
-                            self.discard_active_in_background("trim level");
-                        }
-                    }
+                    self.apply_trim(level);
                 }
             }
         }
@@ -3799,4 +3836,68 @@ fn nav_event(args: std::fmt::Arguments<'_>) {
     #[cfg(target_os = "android")]
     log::info!("{args}");
     crash::event(args);
+}
+
+/// What to do about an `onTrimMemory` level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrimResponse {
+    /// Trim caches; UI buffers go too when hidden. No tab is discarded.
+    Caches,
+    /// Also discard the background tabs.
+    DiscardBackground,
+    /// Also discard the active tab (hidden only).
+    DiscardAll,
+}
+
+/// Levels: RUNNING_MODERATE 5, RUNNING_LOW 10, RUNNING_CRITICAL 15,
+/// UI_HIDDEN 20 (sent on every hide, no pressure), BACKGROUND 40,
+/// MODERATE 60, COMPLETE 80. Levels are thresholds: 10..20 is running
+/// pressure, 20..40 only the UI-hidden notice, 40.. a cached process
+/// that the system is trimming because memory is short.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn trim_response(level: i32, hidden: bool) -> TrimResponse {
+    match level {
+        ..10 | 20..40 => TrimResponse::Caches,
+        10..20 | 40..80 => TrimResponse::DiscardBackground,
+        _ if hidden => TrimResponse::DiscardAll,
+        _ => TrimResponse::DiscardBackground,
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+    use TrimResponse::*;
+
+    #[test]
+    fn every_android_level_maps_to_its_response() {
+        // (level, visible, hidden)
+        let table = [
+            (5, Caches, Caches),                              // RUNNING_MODERATE
+            (10, DiscardBackground, DiscardBackground),       // RUNNING_LOW
+            (15, DiscardBackground, DiscardBackground),       // RUNNING_CRITICAL
+            (20, Caches, Caches),                             // UI_HIDDEN
+            (40, DiscardBackground, DiscardBackground),       // BACKGROUND
+            (60, DiscardBackground, DiscardBackground),       // MODERATE
+            (80, DiscardBackground, DiscardAll),              // COMPLETE
+        ];
+        for (level, visible, hidden) in table {
+            assert_eq!(trim_response(level, false), visible, "level {level} visible");
+            assert_eq!(trim_response(level, true), hidden, "level {level} hidden");
+        }
+    }
+
+    #[test]
+    fn levels_between_the_constants_follow_their_threshold() {
+        for hidden in [false, true] {
+            assert_eq!(trim_response(0, hidden), Caches);
+            assert_eq!(trim_response(9, hidden), Caches);
+            assert_eq!(trim_response(19, hidden), DiscardBackground);
+            assert_eq!(trim_response(25, hidden), Caches);
+            assert_eq!(trim_response(39, hidden), Caches);
+            assert_eq!(trim_response(50, hidden), DiscardBackground);
+            assert_eq!(trim_response(79, hidden), DiscardBackground);
+        }
+        assert_eq!(trim_response(100, true), DiscardAll);
+    }
 }

@@ -556,3 +556,32 @@ fn crash_notice_and_toolbar_are_reused_without_changing_pixels() {
     app.paint(1200, 800);
     assert!(app.canvas.data != first);
 }
+
+#[test]
+fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
+    let _guard = lock();
+    let mut app = headless_app("trim-policy");
+    let background = tab(&mut app, "Reading", "about:home");
+    let active = tab(&mut app, "Current", "about:blank");
+    app.active = active;
+    let live = |app: &App, i: usize| !app.tabs[i].discarded;
+    // Background tab with a thread-less stand-in is already "live" in the
+    // sense of not discarded; the hide path must not change that.
+    app.tabs[background].scroll = (0.0, 40.0);
+    app.tabs[background].frame = Some(frame_from(&mut Canvas::new(8, 8), 500.0));
+    app.release_for_background();
+    assert!(live(&app, background) && live(&app, active));
+    assert_eq!(app.tabs[background].scroll, (0.0, 40.0));
+    assert!(app.tabs[background].frame.as_ref().is_some_and(|f| f.canvas.width == 0), "UI buffers are dropped");
+    // UI_HIDDEN: caches only.
+    app.apply_trim(20);
+    assert!(live(&app, background) && live(&app, active));
+    // Real pressure: background tabs go, the active one stays.
+    app.apply_trim(40);
+    assert!(app.tabs[background].discarded && live(&app, active));
+    assert_eq!(app.tabs[background].restore_scroll, Some((0.0, 40.0)));
+    // COMPLETE while hidden also drops the active tab.
+    assert!(app.is_backgrounded());
+    app.apply_trim(80);
+    assert!(app.tabs[active].discarded);
+}
