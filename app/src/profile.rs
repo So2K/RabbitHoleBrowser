@@ -163,6 +163,10 @@ pub(crate) struct PrivateProfile {
 
 impl PrivateProfile {
     pub(crate) fn new() -> std::io::Result<Self> {
+        // The Android crate reaches the same OS source through the engine.
+        #[cfg(target_os = "android")]
+        return Self::create_in(&std::env::temp_dir(), rabbithole_engine::scripting::fill_random);
+        #[cfg(not(target_os = "android"))]
         Self::create_in(&std::env::temp_dir(), rabbithole_sandbox::random_bytes)
     }
 

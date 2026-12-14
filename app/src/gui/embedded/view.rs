@@ -1,6 +1,7 @@
 //! Composition happens after the top raster, before any browser chrome.
 //! Child frames are never sent back to a parent renderer.
 
+use super::placeholder::{Hole, Key, PLACEHOLDERS};
 use super::{Frame, Route, Tree, CHILD};
 use crate::gui::frame_surface::{placement, Surface};
 use rabbithole_engine::gfx::{Canvas, Rect};
@@ -24,6 +25,7 @@ pub(super) struct Display {
     scroll: (f32, f32),
     surface: Surface,
     layers: Vec<Placement>,
+    holes: Vec<Hole>,
     scratch: Option<Canvas>,
 }
 
@@ -31,6 +33,16 @@ impl Display {
     pub(super) fn invalidate(&mut self) {
         self.valid = false;
         self.layers.clear();
+        self.holes.clear();
+    }
+
+    pub(super) fn holes(&self) -> &[Hole] { &self.holes }
+
+    /// The topmost placeholder under a point in page CSS px.
+    pub(super) fn hole_at(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hole> {
+        if !self.current(scroll) { return None; }
+        let (px, py) = (self.area.x + x * self.scale, self.area.y + y * self.scale);
+        self.holes.iter().rev().find(|h| h.rect.contains(px, py)).copied()
     }
 
     /// No composition is available while an IME resize or a layout
@@ -98,6 +110,16 @@ impl Display {
     }
 }
 
+/// Android may keep a flattened raster at its painted scroll while fixed
+/// content would otherwise move with the compositor. Desktop never holds.
+#[cfg(target_os = "android")]
+fn placement_scroll(frame: &Frame, scroll: (f32, f32)) -> (f32, f32) {
+    if frame.hold_scroll { frame.scroll } else { scroll }
+}
+
+#[cfg(not(target_os = "android"))]
+fn placement_scroll(_frame: &Frame, scroll: (f32, f32)) -> (f32, f32) { scroll }
+
 impl Tree {
     pub(in crate::gui) fn present(&mut self, root: &Frame, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) {
         let display = &mut self.display;
@@ -110,7 +132,7 @@ impl Tree {
             || area.is_empty() || !display.surface.reset(dst) { return; }
         display.area = area;
         display.scale = scale;
-        display.scroll = scroll;
+        display.scroll = placement_scroll(root, scroll);
         display.valid = true;
 
         // A node is appended only after its owner exists. The ownership
@@ -147,23 +169,77 @@ impl Tree {
             let (w, h) = (doc.view.width, doc.view.height);
             let scratch = display.scratch.get_or_insert_with(|| Canvas::new(w, h));
             if scratch.width != w || scratch.height != h {
-                scratch.resize(w, h);
+                // Only the visible part is painted and read below, so other
+                // pixels need no clearing (`put` checks every bound again).
+                scratch.width = w;
+                scratch.height = h;
+                scratch.data.resize(w as usize * h as usize, 0xffffff);
             }
-            frame.present(scratch, Rect::new(0.0, 0.0, w as f32, h as f32), doc.scroll, scale);
+            // Paint only the whole pixels of the child that `put` can copy.
+            let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
+            frame.present_within(scratch, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, scale);
             let token = (index + 1) as u8;
             let marker = rabbithole_engine::remote_frame_color(node.spec.id);
             if display.surface.put(dst, scratch, (x, y), clip, marker, parent.token, token) {
                 display.layers.push(Placement {
                     route: Route::of(&doc.handle), origin: (x, y), clip,
-                    scroll: doc.scroll, revision: frame.remote_revision,
+                    scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
                     interactive: node.spec.interactive && parent.interactive, token,
                 });
             }
+        }
+        if PLACEHOLDERS { self.collect_holes(root, area, scale); }
+    }
+
+    /// Placeholders sit where the live child would have been drawn.
+    fn collect_holes(&mut self, root: &Frame, area: Rect, scale: f32) {
+        let display = &mut self.display;
+        for node in &self.nodes {
+            let Some(stopped) = node.stopped.as_ref().filter(|_| node.document.is_none()) else { continue };
+            if node.spec.clip.is_empty() { continue; }
+            let (origin, pclip, pscroll, baked_at) = if node.owner.tab & CHILD != 0 {
+                let Some(layer) = display.layer(node.owner) else { continue };
+                let Some(owner) = self.nodes.iter().find(|n| n.route() == Some(node.owner)).and_then(|n| n.document.as_ref()) else { continue };
+                let Some(frame) = owner.frame.as_ref() else { continue };
+                if layer.revision != owner.revision { continue; }
+                (layer.origin, layer.clip, layer.scroll, frame.layers.is_empty().then_some(frame.scroll))
+            } else {
+                if root.remote_revision != self.root_revision { continue; }
+                (( area.x, area.y), area, display.scroll, root.layers.is_empty().then_some(root.scroll))
+            };
+            let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, origin, pscroll, pclip, scale, baked_at);
+            let rect = Rect::new(x, y, node.spec.rect.w * scale, node.spec.rect.h * scale)
+                .intersect(&clip.intersect(&area));
+            if rect.is_empty() { continue; }
+            display.holes.push(Hole { key: Key::of(node), rect, kind: stopped.kind, retry: stopped.retry.is_some() });
         }
     }
 
     pub(in crate::gui) fn bytes(&self) -> usize {
         self.display.bytes() + self.nodes.iter().filter_map(|n| n.document.as_ref()?.frame.as_ref())
             .map(|f| f.canvas.data.len() * 4).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::embedded::{placeholder::Kind, Route};
+
+    #[test]
+    fn placeholder_hit_uses_page_css_coordinates_and_the_painted_scroll() {
+        let key = Key { owner: Route { tab: 1, epoch: 2 }, id: 3, navigation: 4 };
+        let mut d = Display::default();
+        d.valid = true;
+        d.scale = 2.0;
+        d.area = Rect::new(0.0, 100.0, 400.0, 400.0);
+        d.scroll = (0.0, 50.0);
+        d.holes.push(Hole { key, rect: Rect::new(20.0, 140.0, 100.0, 60.0), kind: Kind::ProcessLimit, retry: true });
+        // CSS (30, 30) is device (60, 160) inside the rect.
+        assert_eq!(d.hole_at(30.0, 30.0, (0.0, 50.0)).map(|h| h.key), Some(key));
+        assert!(d.hole_at(30.0, 30.0, (0.0, 60.0)).is_none(), "stale scroll");
+        assert!(d.hole_at(200.0, 30.0, (0.0, 50.0)).is_none());
+        d.invalidate();
+        assert!(d.hole_at(30.0, 30.0, (0.0, 50.0)).is_none());
     }
 }

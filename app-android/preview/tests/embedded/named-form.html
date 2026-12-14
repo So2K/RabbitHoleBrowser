@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Named embedded form</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<style>
+  #named-target { height: 110px }
+  #named-target.shifted { margin-left: 32px; width: calc(100% - 32px); height: 160px }
+  #handoff { height: 96px; border-color: #33458b }
+</style>
+<h1><span class="badge">A</span> Named form into B</h1>
+<nav><a href="/embedded">Embedded frames</a></nav>
+<form id="named-form" action="{{B_ORIGIN}}/embedded/named-form-post" method="post" target="rh-top-named-fixture">
+  <input type="hidden" name="sample" value="top-named-v1">
+  <button type="submit">Send sample POST to B</button>
+</form>
+<button id="move" type="button">Move and resize B</button>
+<button id="count" type="button">Refresh request counts</button>
+<p id="requests" class="status" aria-live="polite">Reading server counts</p>
+<p id="events" class="status" aria-live="polite">Waiting for B</p>
+<iframe id="named-target" name="rh-top-named-fixture" title="Named B frame"></iframe>
+<button id="get" type="button">Start A iframe GET redirect</button>
+<p id="redirect" class="status" aria-live="polite">GET handoff waiting</p>
+<iframe id="handoff" title="A to B GET redirect"></iframe>
+<script>
+const origin = '{{B_ORIGIN}}';
+const named = document.getElementById('named-target');
+const handoff = document.getElementById('handoff');
+const requests = document.getElementById('requests');
+const events = document.getElementById('events');
+const redirect = document.getElementById('redirect');
+let submissions = 0;
+let displays = 0;
+let namedLoads = 0;
+let bReady = false;
+let shifted = false;
+let handoffStarted = false;
+let handoffLoads = 0;
+let handoffReady = 0;
+let requestRead = 0;
+
+function showEvents() {
+    events.textContent = 'B ' + (bReady ? 'ready' : 'waiting') + ' · submits ' + submissions +
+        ' · B POST displays ' + displays + ' · named loads ' + namedLoads;
+}
+function showRedirect() {
+    redirect.textContent = 'GET handoff · B ready ' + handoffReady + ' · load events ' + handoffLoads;
+}
+function countRequests() {
+    const read = ++requestRead;
+    fetch('/embedded/named-form-counts').then(response => response.json()).then(counts => {
+        if (read !== requestRead) return;
+        requests.textContent = 'Server · POST ' + counts.post + ' · A redirects ' + counts.redirect +
+            ' · B arrivals ' + counts.arrival;
+    }).catch(() => {
+        if (read === requestRead) requests.textContent = 'Server counts unavailable';
+    });
+}
+
+document.getElementById('named-form').addEventListener('submit', () => {
+    submissions++;
+    recordEmbedded('named-form-explicit-submit');
+    showEvents();
+});
+document.getElementById('move').onclick = () => {
+    shifted = !shifted;
+    named.className = shifted ? 'shifted' : '';
+    recordEmbedded('named-form-moved');
+    setTimeout(countRequests, 600);
+};
+document.getElementById('count').onclick = countRequests;
+document.getElementById('get').onclick = () => {
+    if (handoffStarted) return;
+    handoffStarted = true;
+    recordEmbedded('named-form-get-start');
+    handoff.src = '/embedded/named-form-get-from-a';
+};
+named.addEventListener('load', () => {
+    namedLoads++;
+    recordEmbedded('named-form-named-load');
+    showEvents();
+    countRequests();
+});
+handoff.addEventListener('load', () => {
+    if (!handoffStarted) return;
+    handoffLoads++;
+    recordEmbedded('named-form-get-load');
+    showRedirect();
+    countRequests();
+});
+window.addEventListener('message', event => {
+    if (event.origin !== origin) return;
+    if (event.source === named.contentWindow) {
+        if (event.data === 'named-form-initial-ready') {
+            bReady = true;
+            recordEmbedded('named-form-initial-ready');
+        } else if (event.data === 'named-form-post-ready') {
+            bReady = true;
+            displays++;
+            recordEmbedded('named-form-post-display');
+        } else {
+            return;
+        }
+        showEvents();
+        countRequests();
+    } else if (handoffStarted && event.source === handoff.contentWindow && event.data === 'named-form-get-ready') {
+        handoffReady++;
+        recordEmbedded('named-form-get-display');
+        showRedirect();
+        countRequests();
+    }
+});
+named.src = origin + '/embedded/named-form-initial';
+countRequests();
+</script>
+</html>

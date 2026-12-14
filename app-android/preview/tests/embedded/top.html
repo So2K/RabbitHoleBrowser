@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded frames</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<h1><span class="badge">A</span> Embedded frames</h1>
+<nav>
+  <a href="/embedded/policy">Policy</a>
+  <a href="/embedded/navigation">Navigation</a>
+  <a href="/embedded/lifecycle">Lifecycle</a>
+  <a href="/embedded/storage">Storage</a>
+</nav>
+<button id="probe" type="button">Probe frames</button>
+<b id="result">Waiting for B</b>
+<p id="status" class="status">Tap B in the orange frame, then scroll inside it.</p>
+<script>
+const peerOrigin = '{{B_ORIGIN}}';
+const result = document.getElementById('result');
+const status = document.getElementById('status');
+let replied = false;
+let wrongDelivered = false;
+let probeRun = 0;
+let nested = false;
+window.addEventListener('message', event => {
+    const frame = document.getElementById('peer');
+    if (!frame || event.origin !== peerOrigin || event.source !== frame.contentWindow) return;
+    if (event.data === 'peer-ready') {
+        result.textContent = 'B ready';
+        recordEmbedded('top-saw-peer');
+    } else if (event.data === 'leaf-ready') {
+        nested = true;
+        result.textContent = 'B and nested A ready';
+        recordEmbedded('top-saw-leaf');
+    } else if (event.data === 'correct-reply') {
+        replied = true;
+        recordEmbedded('correct-reply');
+    } else if (event.data === 'wrong-target-received') {
+        wrongDelivered = true;
+        result.textContent = 'Wrong target delivered';
+        recordEmbedded('wrong-target-received');
+    } else if (event.data === 'peer-tap') {
+        status.textContent = 'Top A received the tap from B';
+        recordEmbedded('top-saw-tap');
+    }
+});
+document.getElementById('probe').onclick = () => {
+    const frame = document.getElementById('peer');
+    const local = document.getElementById('local');
+    const run = ++probeRun;
+    replied = false;
+    wrongDelivered = false;
+    const readPeer = canReadEmbeddedDocument(frame.contentWindow);
+    const readLocal = canReadEmbeddedDocument(local.contentWindow);
+    frame.contentWindow.postMessage('wrong-probe', '{{A_ORIGIN}}');
+    frame.contentWindow.postMessage('correct-probe', peerOrigin);
+    result.textContent = 'Checking messages…';
+    setTimeout(() => {
+        if (run !== probeRun) return;
+        result.textContent = replied && !wrongDelivered && !readPeer && readLocal ? 'Messages and DOM passed' : 'Review results below';
+        status.textContent = 'B reply ' + (replied ? 'yes' : 'no') + ' · wrong target ' +
+            (wrongDelivered ? 'delivered' : 'ignored') + ' · B DOM ' + (readPeer ? 'read' : 'denied') +
+            ' · srcdoc ' + (readLocal ? 'read' : 'unavailable') + ' · nested A ' + (nested ? 'ready' : 'waiting');
+        if (replied && !wrongDelivered) recordEmbedded('wrong-target-ignored');
+        if (replied) recordEmbedded(readPeer ? 'peer-dom-readable' : 'peer-dom-denied');
+        if (readLocal) recordEmbedded('srcdoc-readable');
+    }, 750);
+};
+</script>
+<iframe id="peer" title="Site B and nested site A" src="{{B_ORIGIN}}/embedded/peer" style="height:240px"></iframe>
+<iframe id="local" title="Local srcdoc" style="height:36px;border-color:#125748"
+        srcdoc="<!doctype html><body style='margin:5px;background:#d6f1dc;color:#125748;font:14px sans-serif'><b>Local srcdoc</b> in top A"></iframe>
+<p class="row">Outer scroll row 1</p>
+<p class="row">Outer scroll row 2</p>
+<p class="row">Outer scroll row 3</p>
+<p class="row">Outer scroll row 4</p>
+<p class="row">Outer scroll row 5</p>
+<p class="row">Outer scroll end</p>
+</html>

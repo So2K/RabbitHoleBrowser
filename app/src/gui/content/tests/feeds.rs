@@ -58,10 +58,14 @@ fn eval_result_and_last_frame(rx: &Received, window: Duration) -> (String, Optio
 
 fn protocol_frame(seq: u64) -> Frame {
     Frame {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision: 0,
         seq, canvas: Arc::new(Pixels::default()), origin: (0., 0.), scale: 1.,
         scroll: (0., 0.), content: (0., 0.), background: rabbithole_engine::gfx::Color::WHITE,
+        #[cfg(target_os = "android")]
+        hold_scroll: false,
+        #[cfg(target_os = "android")]
+        remote_revision: 0,
         layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
     }
 }

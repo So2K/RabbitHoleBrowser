@@ -129,7 +129,7 @@ impl BenchPage {
     }
 
     fn route(&mut self, tab: u64, epoch: u64, msg: FromContent) -> Option<FromContent> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::embedded::child_id(tab) {
             self.app.on_embedded(tab, epoch, msg);
             return None;
@@ -138,13 +138,13 @@ impl BenchPage {
             return None;
         }
         match msg {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(snapshot) => self.app.on_remote_frames(0, tab, epoch, snapshot),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => self.app.on_remote_message(0, tab, epoch, message),
             FromContent::Committed { ref url, .. } => {
                 self.app.tabs[0].current_url = Some(url.clone());
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 { self.app.tabs[0].embeds = Default::default(); }
                 return Some(msg);
             }
@@ -154,7 +154,7 @@ impl BenchPage {
     }
 
     fn expire_loads(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.app.check_embedded_loads();
     }
 
@@ -162,15 +162,15 @@ impl BenchPage {
         let tab = &mut self.app.tabs[0];
         tab.scroll = (0.0, scroll);
         frame.present(target, area, tab.scroll, 1.0);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         tab.embeds.present(frame, target, area, tab.scroll, 1.0);
     }
 
     fn embedded(&self) -> (usize, usize) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         return self.app.tabs[0].embeds.live_frames()
             .fold((0, 0), |(painted, total), (_, ready)| (painted + usize::from(ready), total + 1));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
         (0, 0)
     }
 }
@@ -184,7 +184,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     });
     let view = ViewSize::new(w, h - 120, 1.0);
     let config = ContentConfig {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         embedding: None,
         window_context: None,
         loader: rabbithole_engine::Loader::new(),

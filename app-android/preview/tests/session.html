@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site {{site}} session · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<style>
+label{display:block;margin-top:16px;font-weight:bold}
+input{display:block;width:100%;margin-top:6px;border:1px solid #91a79b;border-radius:10px;padding:12px;font:inherit;color:inherit}
+</style>
+<header>
+  <h1>Site {{site}} session</h1>
+  <p>Open tabs, follow redirects and reload with the browser controls.</p>
+</header>
+<section>Document loads on this site <b id="count">Waiting</b></section>
+<section>Navigation <b id="arrival">Waiting</b></section>
+<label for="note">Temporary note</label>
+<input id="note" type="text" placeholder="Type to test session restoration" autocomplete="off">
+<a href="/session" target="_blank" rel="noopener">Open this site in a new tab</a>
+<a href="/session-peer" target="_blank" rel="noopener">Open the other site in a new tab</a>
+<a href="/session-hop">Follow two redirects in this tab</a>
+<a href="/session-hop" target="_blank" rel="noopener">Follow two redirects in a new tab</a>
+<a href="/preview.txt" download="rabbithole-preview.txt">Download sample text</a>
+<a href="/sticky">Open the sticky scroll page</a>
+<a href="/">Return to this site's home</a>
+<script>
+document.getElementById('arrival').textContent=location.pathname==='/session-land'?'Redirect round trip':'Direct visit';
+try {
+    const key='preview-session-loads';
+    const count=Number(localStorage.getItem(key) || 0)+1;
+    localStorage.setItem(key,String(count));
+    document.getElementById('count').textContent=String(count);
+} catch (_) {
+    document.getElementById('count').textContent='Unavailable';
+}
+</script>
+</html>

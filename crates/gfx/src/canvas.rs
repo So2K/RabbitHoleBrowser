@@ -765,6 +765,57 @@ mod tests {
     }
 
     #[test]
+    fn reused_image_samples_blend_exactly_like_a_fresh_draw() {
+        // A photo-like image scaled close to 1:1 at a fractional offset,
+        // down and up, translucent, over black then white (a layer raster).
+        let (iw, ih) = (37u32, 23u32);
+        let rgba: Vec<u8> = (0..iw * ih * 4).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 | if i % 4 == 3 { 0x40 } else { 0 }).collect();
+        let img = Image::new(iw, ih, rgba);
+        for (dest, op, smooth) in [(Rect::new(3.25, 1.6, 36.9, 23.1), 1.0, true), (Rect::new(0.5, 0.5, 52.3, 30.7), 0.7, true), (Rect::new(1.3, 2.2, 20.0, 11.0), 1.0, false)] {
+            let paint = |bg: Color| {
+                let mut c = Canvas::new(60, 40);
+                c.clear(bg);
+                c.image_smoothing = smooth;
+                c.push_clip(Rect::new(2.0, 0.0, 50.0, 38.0));
+                c.draw_image(&img, dest, op);
+                c.pop_clip();
+                c.data
+            };
+            let fresh = (paint(Color::BLACK), paint(Color::WHITE));
+            let reused = {
+                let _reuse = crate::canvas_ext::SampleReuse::begin();
+                (paint(Color::BLACK), paint(Color::WHITE))
+            };
+            assert_eq!(fresh, reused);
+        }
+    }
+
+    #[test]
+    fn stretched_single_colour_image_matches_the_filtered_result() {
+        // A 2x2 placeholder and a large image of the same colour, stretched
+        // to fractional boxes, up and down, with opacity: the same pixels
+        // (within rounding of the filter arithmetic).
+        for (rgba, dest, op) in [([200u8, 40, 90, 255], Rect::new(1.3, 2.6, 37.7, 21.2), 1.0), ([10, 220, 30, 128], Rect::new(0.5, 0.25, 9.5, 30.6), 0.6)] {
+            let small = Image::new(2, 2, rgba.repeat(4));
+            let large = Image::new(48, 48, rgba.repeat(48 * 48));
+            for smooth in [true, false] {
+                let mut a = Canvas::new(40, 32);
+                let mut b = Canvas::new(40, 32);
+                a.image_smoothing = smooth;
+                b.image_smoothing = smooth;
+                a.draw_image(&small, dest, op);
+                b.draw_image(&large, dest, op);
+                for (x, y) in a.data.iter().zip(&b.data) {
+                    for shift in [0, 8, 16] {
+                        assert!((((x >> shift) & 255) as i32 - ((y >> shift) & 255) as i32).abs() <= 1, "{x:06x} {y:06x}");
+                    }
+                }
+                assert_ne!(a.data, Canvas::new(40, 32).data);
+            }
+        }
+    }
+
+    #[test]
     fn fill_rect_opaque_and_blended() {
         let mut c = Canvas::new(10, 10);
         c.fill_rect(Rect::new(2.0, 2.0, 3.0, 3.0), Color::rgb(255, 0, 0));

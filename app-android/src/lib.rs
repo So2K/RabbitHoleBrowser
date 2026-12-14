@@ -24,6 +24,7 @@ mod scripting;
 mod settings;
 
 mod fallback;
+mod lab;
 
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
@@ -63,16 +64,25 @@ fn android_main(app: AndroidApp) {
         android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("RabbitHole"),
     );
     log::info!("RabbitHole {VERSION} starting (Android SDK {})", AndroidApp::sdk_version());
+    if let Some(mode) = lab::preview_mode() {
+        log::info!("android preview pid={} mode={mode} scrollstats=property", std::process::id());
+    }
 
     let data = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp/rabbithole"));
     let crash_file = data.join("last-crash.txt");
     gui::crash_native::install(&data, &LAST_PANIC);
     setup_environment(&data);
-    script_log_to_logcat();
+    if !lab::preview() {
+        script_log_to_logcat();
+    }
     gui::crash_native::startup_scan(&app);
 
     gui::android::set_app(app.clone());
-    let result = std::panic::catch_unwind(AssertUnwindSafe(|| gui::run(Vec::new(), gui::GuiOptions::default())));
+    lab::configure_browser();
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let urls = lab::initial_urls().map_err(|e| format!("Android lab controls failed: {e}"))?;
+        gui::run(urls, gui::GuiOptions::default())
+    }));
     let error = match result {
         Ok(Ok(())) => {
             log::info!("RabbitHole exited normally");
@@ -85,7 +95,11 @@ fn android_main(app: AndroidApp) {
             format!("RabbitHole crashed:\n{msg}")
         }
     };
-    log::error!("{error}");
+    if lab::preview() {
+        log::error!("Browser startup failed. See the local crash report.");
+    } else {
+        log::error!("{error}");
+    }
     let _ = std::fs::write(&crash_file, &error);
     fallback::show_error(&app, &error);
 }

@@ -241,7 +241,7 @@ impl App {
                 self.send_active(ToContent::PointerMove { x: css.0, y: css.1, mods });
             }
             _ => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 self.send_active(ToContent::PointerLeave { mods: self.pointer_modifiers() });
                 if let Some(tab) = self.tab_mut() {
                     if tab.hover_link.take().is_some() {
@@ -539,9 +539,21 @@ impl App {
             }
         }
 
+        #[cfg(target_os = "android")]
+        if self.isolation_retry_button().is_some_and(|r| r.contains(x, y)) {
+            if button == MouseButton::Left {
+                self.blur_url_field();
+                self.reload_tab(self.active);
+                self.request_redraw();
+            }
+            return;
+        }
+
         if self.press_page_scrollbar(button, x, y) { return; }
 
         // Page.
+        #[cfg(target_os = "android")]
+        if self.page_press_blocked() { return; }
         self.blur_url_field();
         if matches!(self.ui_focus, UiFocus::Console | UiFocus::Find | UiFocus::Prompt) {
             self.ui_focus = UiFocus::Page;
@@ -570,11 +582,11 @@ impl App {
         let mods = self.pointer_modifiers();
         self.send_active(ToContent::PointerDown { x: css.0, y: css.1, button: button_code(button), mods, click_count });
         // A remote worker may prevent the context menu and need the release.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tab_mut() {
             tab.embeds.update_focus(&mut tab.state);
         }
-        if button != MouseButton::Right || cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        if button != MouseButton::Right || cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) {
             self.mouse_down = Some(MouseDown { button, pos: self.cursor, on_page: true });
         }
     }
@@ -621,7 +633,7 @@ impl App {
                 return;
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.mouse_down.as_ref().is_some_and(|md| md.button != button) { return; }
         let Some(md) = self.mouse_down.take() else { return };
         if md.button != button || !md.on_page {
@@ -632,6 +644,8 @@ impl App {
         let mods = self.pointer_modifiers();
         let _ = md.pos;
         self.send_active(ToContent::PointerUp { x: css.0, y: css.1, button: button_code(button), mods, inside });
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.run_embedded_retry();
     }
 
     pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta) {
@@ -640,7 +654,7 @@ impl App {
             MouseScrollDelta::LineDelta(h, v) => (-h * LINE_SCROLL, -v * LINE_SCROLL, true),
             MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / self.page_scale(), -(p.y as f32) / self.page_scale(), false),
         };
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if !dx.is_finite() || !dy.is_finite() { return; }
         // Shift+wheel scrolls horizontally.
         let (dx, dy) = if self.modifiers.shift_key() && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
@@ -675,7 +689,7 @@ impl App {
             let over_container = self.tab().and_then(|t| t.frame.as_ref().map(|f| f.scroll_container_at(css, t.scroll))).unwrap_or(false);
             // The child gets the first chance to cancel the wheel or move an
             // inner container, regardless of listeners in the root document.
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             let over_container = self.tab().is_some_and(|t| t.embeds.captures_wheel(css, t.scroll)) || over_container;
             let state = self.tab().map(|t| t.state).unwrap_or_default();
             let mods = self.pointer_modifiers();
@@ -949,7 +963,7 @@ impl App {
 
     /// Show a `<select>` popup for the page (`rect` in document px).
     pub(crate) fn open_select_dropdown(&mut self, select: NodeId, options: Vec<(String, bool, bool)>, rect: Rect) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.tab().is_some_and(|tab| tab.embeds.captures_keyboard()) { return; }
         let chrome = self.chrome();
         let rect = if rect.w > 0.0 || rect.h > 0.0 { self.doc_to_screen(rect) } else { Rect::new(self.cursor.x as f32, self.cursor.y as f32, 0.0, 0.0) };
@@ -971,11 +985,13 @@ impl App {
         let win = self.window_size();
         let mut menu = Menu::new(rect.x, rect.bottom(), items, chrome.s, &self.engine.fonts, self.ui_font, win.width as f32, win.height as f32, chrome.mobile);
         menu.rect.w = menu.rect.w.max(rect.w);
+        if chrome.mobile {
+            menu.rect.w = menu.rect.w.min(win.width as f32);
+            menu.rect.x = menu.rect.x.min(win.width as f32 - menu.rect.w);
+        }
         menu.hover = selected;
         if let Some(sel) = selected {
-            if sel >= menu.max_visible {
-                menu.first_visible = sel + 1 - menu.max_visible;
-            }
+            menu.reveal(sel);
         }
         self.dropdown = Some(menu);
         self.apply_cursor();
@@ -1043,7 +1059,7 @@ impl App {
             }
             Action::OpenLinkInDefaultBrowser(u) => self.open_in_default_browser(&u.to_string()),
             Action::SelectOption(node, index) => self.send_active(ToContent::SelectOption { node, index }),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             Action::EmbeddedOption(target, index) => self.choose_embedded_option(target, index),
             Action::ToggleBookmark => self.toggle_bookmark(),
             Action::ToggleBookmarksBar => self.toggle_bookmarks_bar(),
@@ -1114,7 +1130,7 @@ impl App {
         let key = key_name(&event.logical_key);
         // A paste reads the clipboard here (it belongs to the UI thread).
         let paste = ctrl && event.state == ElementState::Pressed && key.eq_ignore_ascii_case("v");
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let paste = paste && !self.tab().is_some_and(|tab| tab.embeds.captures_keyboard());
         let clipboard = if paste { self.clipboard_get() } else { None };
         KeyInput {
@@ -1133,7 +1149,7 @@ impl App {
     /// the page is busy, and animated.
     fn ui_scroll_key(&mut self, event: &KeyEvent) -> bool {
         let Some(tab) = self.tab() else { return false };
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if tab.embeds.captures_keyboard() { return false; }
         let st = tab.state;
         let m = self.modifiers;
@@ -1173,7 +1189,7 @@ impl App {
         let shift = self.modifiers.shift_key();
         let idx = self.active;
 
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embedded_select_key(match &event.logical_key { Key::Named(key) => Some(*key), _ => None }) {
             return;
         }
@@ -1364,7 +1380,7 @@ impl App {
 
     /// IME / text commit events.
     pub(crate) fn handle_text_input(&mut self, text: &str) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() { return; }
         match self.ui_focus {
             UiFocus::Url => {
@@ -1721,10 +1737,14 @@ mod scrollbar_tests {
             let mut tab = Tab::new(id);
             tab.zoom = zoom;
             tab.frame = Some(Frame {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 remote_revision: 0,
                 seq: 1, canvas: Arc::new(Pixels::default()), origin: (0.0, 0.0),
                 scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
+                #[cfg(target_os = "android")]
+                hold_scroll: false,
+                #[cfg(target_os = "android")]
+                remote_revision: 0,
                 background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);

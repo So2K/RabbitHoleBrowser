@@ -11,14 +11,14 @@
 //! device and returns credits as it consumes the data.
 
 use std::collections::VecDeque;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use super::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::protocol::{AudioFormat, RpcReply, ToRenderer, AUDIO_QUEUE_SECS};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use super::shm::SharedBuffer;
 #[cfg(target_os = "macos")]
 use super::pixel_chunks::{ChunkBudget, ChunkGrant, FramePixels, VideoPixels};
@@ -36,17 +36,17 @@ const MAX_VIDEO_MAPPED: usize = 6;
 /// Picture buffer ids are unique across the browser.
 static NEXT_VIDEO_BUFFER: AtomicU32 = AtomicU32::new(1);
 /// Bytes of mapped video pictures per renderer process.
-pub(super) const MAX_VIDEO_PROCESS_BYTES: usize = 384 * 1024 * 1024;
+pub(super) const MAX_VIDEO_PROCESS_BYTES: usize = if cfg!(target_os = "android") { 48 << 20 } else { 384 << 20 };
 
 /// A mapped picture buffer; it counts against the process's video bytes
 /// until the last reference is gone.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 struct Mapped {
     buf: SharedBuffer,
     counter: Arc<AtomicUsize>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 impl Drop for Mapped {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.buf.len(), Ordering::Relaxed);
@@ -77,21 +77,21 @@ impl Drop for Lease {
 // Sending Release can immediately make the producer reuse the same credit.
 // Rust drops fields in declaration order: first return the storage to the
 // grant, then notify the renderer that the credit is available again.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "android", windows))]
 pub(super) struct DisplayLease<T> {
     image: T,
     _release: ReturnCredit,
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "android", windows))]
 struct ReturnCredit(Arc<dyn Fn() + Send + Sync>);
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "android", windows))]
 impl Drop for ReturnCredit {
     fn drop(&mut self) { (self.0)(); }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "android", windows))]
 impl<T> DisplayLease<T> {
     pub fn new(image: T, release: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self { image, _release: ReturnCredit(release) }
@@ -108,12 +108,12 @@ impl PictureSource for DisplayLease<VideoPixels> {
     fn bytes(&self) -> &[u8] { self.image.as_slice() }
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "android", windows))]
 impl crate::gui::content::PixelSource for DisplayLease<super::shm::Snapshot> {
     fn pixels(&self) -> &[u32] { self.image.as_slice_u32() }
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "android", windows))]
 impl PictureSource for DisplayLease<super::shm::Snapshot> {
     fn bytes(&self) -> &[u8] { self.image.as_bytes() }
 }
@@ -121,7 +121,7 @@ impl PictureSource for DisplayLease<super::shm::Snapshot> {
 /// One video stream of a tab.
 pub(super) struct VideoRx {
     pub remote: Arc<RemoteVideo>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buffers: Mutex<Vec<(u32, Arc<Mapped>)>>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u8>)>>,
@@ -178,7 +178,7 @@ impl VideoRx {
     /// `process_bytes`) and return its id and the descriptor for the renderer.
     /// Err: a protocol violation (a size no picture has, or more buffers than
     /// a renderer uses). Ok(None): refused, the process holds too much.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pub fn grant(&self, process_bytes: &Arc<AtomicUsize>, len: usize) -> Result<Option<(u32, OwnedFd)>, ()> {
         if len == 0 || len % 4 != 0 || len > super::codec::MAX_VIDEO_BYTES {
             return Err(());
@@ -225,8 +225,8 @@ impl VideoRx {
     /// A picture arrived in `buffer` (`len` bytes announced). Err: a protocol
     /// violation (a buffer this stream was not granted, or a length beyond it).
     /// Ok(true): the UI must redraw.
-    #[cfg(any(target_os = "linux", windows))]
-    pub fn receive(&self, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>, #[cfg(windows)] snapshots: &super::shm::SnapshotBudget) -> Result<bool, ()> {
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    pub fn receive(&self, buffer: u32, len: usize, size: (u32, u32), release: Arc<dyn Fn() + Send + Sync>, #[cfg(any(target_os = "android", windows))] snapshots: &super::shm::SnapshotBudget) -> Result<bool, ()> {
         let mapped = {
             let buffers = lock(&self.buffers);
             let Some((_, mapped)) = buffers.iter().find(|(id, _)| *id == buffer) else { return Err(()) };
@@ -236,10 +236,14 @@ impl VideoRx {
         if len > mapped.buf.len() || len < (size.0 as usize) * (size.1 as usize) * 4 {
             return Err(());
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "android", windows))]
         let lease = Arc::new(DisplayLease::new(mapped.buf.snapshot(len, snapshots).ok_or(())?, release));
         #[cfg(target_os = "linux")]
         let lease: Arc<dyn PictureSource> = Arc::new(Lease { mapped, release });
+        #[cfg(target_os = "android")]
+        if self.received.load(Ordering::Relaxed) == 0 {
+            log::info!("isolation first video picture size={size:?} bytes={len}");
+        }
         self.received.fetch_add(1, Ordering::Relaxed);
         Ok(self.remote.set(lease, size))
     }
@@ -320,6 +324,8 @@ fn audio_thread(stream: Arc<AudioStream>, out: Sender<Option<Vec<u8>>>, reply_id
     stream.rate.store(rate, Ordering::Release);
     stream.channels.store(channels, Ordering::Release);
     reply(RpcReply::Audio(Ok(AudioFormat { stream: stream.id, rate, channels: channels as u32, name: device.name().to_string(), latency_s: device.latency() as f32 })));
+    #[cfg(target_os = "android")]
+    let mut first_audio = true;
     let mut credit = 0u32;
     let mut buf: Vec<f32> = Vec::new();
     while !stream.closed.load(Ordering::SeqCst) {
@@ -338,6 +344,11 @@ fn audio_thread(stream: Arc<AudioStream>, out: Sender<Option<Vec<u8>>>, reply_id
         buf.resize(frames * channels, 0.0);
         if device.write(&buf).is_err() {
             break;
+        }
+        #[cfg(target_os = "android")]
+        if first_audio && real != 0 {
+            log::info!("isolation audio output={} rate={rate} channels={channels} first frames={real}", device.name());
+            first_audio = false;
         }
         credit += real;
         // Credits go in batches of 10 ms, and at once when the queue ran dry

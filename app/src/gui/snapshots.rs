@@ -59,7 +59,7 @@ fn render_html(html: &str, url: &str, w: u32, h: u32) -> Canvas {
 
 fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     Frame {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision: 0,
         seq: 1,
         canvas: Arc::new(super::content::Pixels::from_canvas(canvas)),
@@ -68,6 +68,10 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         scroll: (0.0, 0.0),
         content: (canvas.width as f32, content_h),
         background: Color::WHITE,
+        #[cfg(target_os = "android")]
+        hold_scroll: false,
+        #[cfg(target_os = "android")]
+        remote_revision: 0,
         layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
     }
 }
@@ -530,4 +534,25 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     let next = app.next_epoch;
     app.on_content(None, id, epoch, FromContent::Crashed("later failure".into()));
     assert_eq!(app.tabs[idx].content.as_ref().unwrap().epoch, next);
+}
+
+#[test]
+fn crash_notice_and_toolbar_are_reused_without_changing_pixels() {
+    let _guard = lock();
+    let mut app = headless_app("notice");
+    populate(&mut app);
+    app.force_mobile = true;
+    app.crash_banner = Some("report".into());
+    app.paint(1200, 800);
+    let first = app.canvas.data.clone();
+    let (bar, _, _) = app.crash_bar().expect("banner shown");
+    assert!(app.chrome().toolbar().intersect(&bar).is_empty(), "the notice sits below the toolbar");
+    assert!(app.notice_cache.holds() && app.toolbar_cache.holds(), "a notice no longer disables the toolbar rows");
+    // The second paint restores both saved bands: same pixels.
+    app.paint(1200, 800);
+    assert!(app.canvas.data == first, "reused rows match a fresh paint");
+    // Another notice text draws again.
+    app.crash_banner = None;
+    app.paint(1200, 800);
+    assert!(app.canvas.data != first);
 }

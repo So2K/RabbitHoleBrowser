@@ -10,11 +10,19 @@ use the operating system for H.264 and ship without an H.264 decoder.
 | AV1 | rav1d (software) | rav1d | rav1d | rav1d |
 | VP9 | rusty_vp9 (software) | rusty_vp9 | rusty_vp9 | rusty_vp9 |
 | VP8 | no | no | no | no |
-| H.264 | Media Foundation decoder MFT (hardware where the driver offers it) | VideoToolbox | NDK `AMediaCodec` (hardware decoder of the device) | no |
+| H.264 | Media Foundation decoder MFT (hardware where the driver offers it) | VideoToolbox | NDK `AMediaCodec`: in the content thread (thread control), in the browser process for isolated pages | no |
 
 - H.264 is reported by `canPlayType` and `MediaSource.isTypeSupported` only
   when the platform decoder could be created at run time (a probe runs once
   per process). Without it, `avc1` is answered as unsupported.
+- In the regular Android APK and isolated Preview the renderer never probes
+  or opens `AMediaCodec`. The browser process probes once and passes the
+  result at start-up; the renderer answers `canPlayType` and
+  `isTypeSupported` from it. It demuxes as before and sends each access
+  unit to the browser, which decodes it and returns the visible picture as
+  compact YUV for the renderer to convert (see "H.264 across processes" in
+  [the multiprocess notes](multiprocess.md)). The thread control keeps the
+  in-process decoder. See [the Android checks](android-preview.md).
 - In the Windows multiprocess build, Win32k lockdown can prevent OLE32 or
   Media Foundation from loading inside the renderer. The H.264 probe and
   platform AAC fallback then report no decoder. VP9, AV1 and the software
@@ -152,6 +160,10 @@ before considering general use. Keep the production sandbox intact.
   `AMediaCodec`). It is used only for AAC streams Symphonia refuses. HE-AAC
   streams are accepted by Symphonia, so in practice they play as the AAC-LC
   core on every platform.
+- The isolated Android renderer does not open the `AMediaCodec` fallback:
+  AAC-LC and the LC core of HE-AAC play through Symphonia there, as in the
+  thread control. An AAC stream Symphonia refuses is unsupported in that
+  renderer.
 
 ## Audio output
 
@@ -177,7 +189,8 @@ before considering general use. Keep the production sandbox intact.
   are skipped.
 - macOS, M5, release build: 2.12 ms per frame for decode plus RGBA conversion
   of a 1280x720 Main profile clip (180 frames).
-- Android: local test pages (generated 640x360 High and 1280x720 Main
+- On Android before default isolation, local test pages (generated
+  640x360 High and 1280x720 Main
   clips, progressive MP4 and MSE fragmented MP4) played with moving pictures
   and no dropped frames on a Galaxy A50 (Android 11) and a Galaxy S8
   (Android 9). The APK grew by about 20 KiB.

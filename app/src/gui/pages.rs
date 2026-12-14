@@ -427,6 +427,29 @@ fn adblock_section_html(a: &AdblockSection, blocking: bool) -> String {
     out
 }
 
+// This action can only open a native confirmation. It deliberately has no
+// key or value accepted by the general settings form or external intents.
+#[cfg(any(test, target_os = "android"))]
+const ISOLATION_ACTION: &str = "rabbithole://security/site-isolation";
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn isolation_prompt(source: Option<&rabbithole_engine::net::Url>, target: &rabbithole_engine::net::Url) -> bool {
+    source.is_some_and(|s| s.scheme == "about" && s.opaque_path && !s.has_host && matches!(s.path.as_str(), "settings" | "preferences"))
+        && rabbithole_engine::net::Url::parse_absolute(ISOLATION_ACTION).as_ref() == Some(target)
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn isolation_card(on: bool) -> String {
+    let (state, label, action, help) = if on {
+        ("on", "On", "Turn off", "Pages and cross-site frames run in separate, isolated processes.")
+    } else {
+        ("off", "Off", "Turn on", "Reduced protection. Web content runs inside the browser process.")
+    };
+    format!(
+        r#"<h2>Security</h2><div class="card"><table><tr><td class="k">Site isolation<br><span class="muted" style="font-size:12px">{help} Reopen RabbitHole after changing this setting.</span></td><td><span class="{state}">{label}</span> <a class="toggle" href="{ISOLATION_ACTION}">{action}</a></td></tr></table></div>"#
+    )
+}
+
 /// `about:settings`
 pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
     let mut body = String::new();
@@ -435,6 +458,10 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     }
     if private {
         body.push_str("<div class=\"card\">This is a private window: changes here apply to this window only and are forgotten when it closes.</div>");
+    }
+    #[cfg(target_os = "android")]
+    if crate::lab::regular() && !private {
+        body.push_str(&isolation_card(crate::lab::isolated()));
     }
     body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
     body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
@@ -913,6 +940,34 @@ mod tests {
         assert!(page.contains("This tab crashed"), "{page}");
         assert!(page.contains("href=\"https://example.com/a\">Reload</a>"), "{page}");
         assert!(page.contains("index out of bounds"));
+    }
+
+    #[test]
+    fn isolation_prompt_requires_the_settings_document_and_exact_action() {
+        let url = |v: &str| rabbithole_engine::net::Url::parse_absolute(v).unwrap();
+        let action = url(ISOLATION_ACTION);
+        assert!(isolation_prompt(Some(&url("about:settings")), &action));
+        assert!(isolation_prompt(Some(&url("about:preferences")), &action));
+        assert!(!isolation_prompt(None, &action));
+        for source in ["about:home", "about:blank", "https://example.test/settings", "about://settings/"] {
+            assert!(!isolation_prompt(Some(&url(source)), &action), "{source}");
+        }
+        for target in ["rabbithole://security/site-isolation?value=0", "rabbithole://security/site-isolation#off",
+            "rabbithole://settings/set?key=site_isolation&value=0", "https://security/site-isolation"]
+        {
+            assert!(!isolation_prompt(Some(&url("about:settings")), &url(target)), "{target}");
+        }
+    }
+
+    #[test]
+    fn isolation_control_reflects_the_running_mode_without_a_writable_value() {
+        for (on, label, action) in [(true, "On", "Turn off"), (false, "Off", "Turn on")] {
+            let card = isolation_card(on);
+            assert!(card.contains(&format!(">{label}</span>")));
+            assert!(card.contains(&format!("href=\"{ISOLATION_ACTION}\">{action}</a>")));
+            assert!(!card.contains("/set?"));
+            assert_eq!(card.contains("Reduced protection"), !on);
+        }
     }
 
     #[test]

@@ -92,7 +92,12 @@ impl<'a> Reader<'a> {
     }
     /// Counterpart of [`Writer::u32_vec`].
     pub fn u32_vec(&mut self) -> Result<Vec<u32>, WireError> {
+        self.u32_vec_bounded(MAX_LEN)
+    }
+    /// Apply a caller's remaining pixel allowance before allocating.
+    pub(super) fn u32_vec_bounded(&mut self, max: usize) -> Result<Vec<u32>, WireError> {
         let n = self.len(4)?;
+        if n > max { return Err(WireError::Length(n as u64)); }
         let raw = self.take(n * 4)?;
         Ok(raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }

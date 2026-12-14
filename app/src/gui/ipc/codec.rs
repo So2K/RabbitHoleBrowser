@@ -45,6 +45,10 @@ use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/layers.rs"]
+mod mobile;
+
 /// Largest width or height accepted for a frame canvas or an icon.
 pub const MAX_DIMENSION: u32 = 16384;
 
@@ -536,7 +540,7 @@ impl Encode for PageState {
         self.editing.encode(w);
         self.key_listeners.encode(w);
         self.focused.encode(w);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.focus_control.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
@@ -555,7 +559,7 @@ impl Decode for PageState {
             editing: bool::decode(r)?,
             key_listeners: bool::decode(r)?,
             focused: bool::decode(r)?,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: Option::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
@@ -766,20 +770,26 @@ impl Encode for PageLayer {
 }
 impl Decode for PageLayer {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        let motion = LayerMotion::decode(r)?;
-        // Each band takes at least a rect (16 bytes), a width and a length.
-        let n = r.len(32)?;
-        let mut bands = Vec::with_capacity(n.min(64));
-        for _ in 0..n {
-            let bounds = Rect::decode(r)?;
-            let width = r.len(0)?;
-            let pixels = r.u32_vec()?;
-            if width > MAX_DIMENSION as usize { return Err(WireError::Invalid("layer width")); }
-            let band = RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("layer band"))?;
-            bands.push((bounds, band));
-        }
-        PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
+        read_layer(r, usize::MAX, usize::MAX)
     }
+}
+
+fn read_layer(r: &mut Reader, mut bytes: usize, max_bands: usize) -> Result<PageLayer, WireError> {
+    let motion = LayerMotion::decode(r)?;
+    // Each band takes at least a rect (16 bytes), a width and a length.
+    let n = r.len(32)?;
+    if n > max_bands { return Err(WireError::Length(n as u64)); }
+    let mut bands = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let bounds = Rect::decode(r)?;
+        let width = r.len(0)?;
+        if width == 0 || width > MAX_DIMENSION as usize { return Err(WireError::Invalid("layer width")); }
+        let pixels = r.u32_vec_bounded(bytes / 4)?;
+        bytes -= pixels.len() * 4;
+        let band = RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("layer band"))?;
+        bands.push((bounds, band));
+    }
+    PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
 }
 
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
@@ -791,13 +801,22 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.origin.encode(w);
     frame.scale.encode(w);
     frame.scroll.encode(w);
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(target_os = "android")]
+    let mode = mobile::Mode::for_frame(frame.hold_scroll, &frame.layers);
+    #[cfg(target_os = "android")]
+    mode.encode(w);
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     frame.remote_revision.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
-    w.len(frame.layers.len());
-    for layer in &frame.layers { layer.encode(w); }
+    #[cfg(target_os = "android")]
+    mode.write_layers(&frame.layers, w);
+    #[cfg(not(target_os = "android"))]
+    {
+        w.len(frame.layers.len());
+        for layer in &frame.layers { layer.encode(w); }
+    }
     w.u32(frame.canvas.width);
     w.u32(frame.canvas.height);
     pixels.encode(w);
@@ -828,15 +847,23 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let origin = <(f32, f32)>::decode(r)?;
     let scale = f32::decode(r)?;
     let scroll = <(f32, f32)>::decode(r)?;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(target_os = "android")]
+    let mode = mobile::Mode::decode(r)?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let remote_revision = u64::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
-    // Each layer takes at least a tag, a count and (below) nothing more.
-    let n = r.len(12)?;
-    let mut layers = Vec::with_capacity(n.min(64));
-    for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
+    #[cfg(target_os = "android")]
+    let layers = mode.read_layers(r)?;
+    #[cfg(not(target_os = "android"))]
+    let layers = {
+        // Each layer takes at least a tag and a count.
+        let n = r.len(12)?;
+        let mut layers = Vec::with_capacity(n.min(64));
+        for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
+        layers
+    };
     let (width, height) = (r.u32()?, r.u32()?);
     if width > MAX_DIMENSION || height > MAX_DIMENSION { return Err(WireError::Invalid("frame size")); }
     let canvas = if bool::decode(r)? {
@@ -852,7 +879,9 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         canvas
     };
     Ok(Frame {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(target_os = "android")]
+        hold_scroll: mode == mobile::Mode::Held,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision,
         seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
     })
@@ -1142,11 +1171,11 @@ impl Encode for ToContent {
             ToContent::SaveUrl(url) => { w.tag(36); url.encode(w); }
             ToContent::Shutdown => w.tag(37),
             ToContent::Crash => w.tag(38),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteLoaded { id, navigation, document } => {
                 w.tag(40); id.encode(w); navigation.encode(w); document.encode(w);
             }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
@@ -1226,9 +1255,9 @@ impl Decode for ToContent {
             37 => ToContent::Shutdown,
             38 => ToContent::Crash,
             39 => ToContent::ExitFullscreen,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             40 => ToContent::RemoteLoaded { id: u64::decode(r)?, navigation: u64::decode(r)?, document: u64::decode(r)? },
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             41 => ToContent::RemoteMessage {
                 message: rabbithole_engine::RemoteMessage::decode(r)?,
                 origin: super::embedding::read_origin(r)?,
@@ -1280,9 +1309,9 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => { w.tag(36); message.encode(w); }
         }
     }
@@ -1334,9 +1363,9 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             36 => FromContent::RemoteMessage(rabbithole_engine::RemoteMessage::decode(r)?),
             t => return Err(WireError::Tag("FromContent", t)),
         })
@@ -1393,13 +1422,13 @@ mod tests {
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))] T::RemoteLoaded { .. } => 40,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))] T::RemoteMessage { .. } => 41,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", windows)) { 42 } else { 40 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 42 } else { 40 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1414,14 +1443,14 @@ mod tests {
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
             F::ShortcutLinks(_) => 34,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))] F::RemoteFrames(_) => 35,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))] F::RemoteMessage(_) => 36,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", windows)) { 37 } else { 35 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 37 } else { 35 };
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
         rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into() }
     }
@@ -1467,9 +1496,9 @@ mod tests {
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
             T::Shutdown, T::Crash, T::ExitFullscreen,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
         ]
     }
@@ -1495,7 +1524,7 @@ mod tests {
         };
         Frame {
             seq: 42,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 17,
             video: Vec::new(),
             layers: vec![
@@ -1507,6 +1536,10 @@ mod tests {
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
             background: Color::rgba(1, 2, 3, 4),
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
         }
     }
@@ -1526,7 +1559,7 @@ mod tests {
             F::Hover { cursor: "pointer", link: Some(url("https://example.test/l")) },
             F::State(PageState {
                 editing: true, key_listeners: false, focused: true,
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
                 wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true,
@@ -1563,16 +1596,18 @@ mod tests {
                 page: url("https://example.test/"), title: "t".into(), manifest: Some(url("https://example.test/m.json")),
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
         ]
     }
 
     fn frames_equal(a: &Frame, b: &Frame) {
+        #[cfg(target_os = "android")]
+        assert_eq!(a.hold_scroll, b.hold_scroll);
         assert_eq!(a.seq, b.seq);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(a.remote_revision, b.remote_revision);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
@@ -1580,6 +1615,7 @@ mod tests {
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
             assert_eq!(x.motion, y.motion);
+            assert_eq!(x.solid_bands(), y.solid_bands());
             assert_eq!(x.band_list().len(), y.band_list().len());
             for ((rx, fx), (ry, fy)) in x.band_list().iter().zip(y.band_list()) {
                 assert_eq!(rx, ry);
@@ -1625,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message_requires_a_canonical_sender_origin() {
         for origin in ["https://parent.test/path", "null", "file:///page"] {
             let message = ToContent::RemoteMessage { message: remote_message(), origin: origin.into() };
@@ -1729,6 +1765,21 @@ mod tests {
         for v in [u32::MAX, u32::MAX, 1, 1] { w.u32(v); }
         w.byte_vec(&[]);
         assert!(from_bytes::<FromContent>(&w.buf).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "android")]
+    fn flattened_frames_cannot_carry_moving_layers() {
+        let mut f = frame();
+        f.hold_scroll = true;
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, false);
+        assert!(decode_frame(&mut Reader::new(&w.buf), Some(f.canvas.clone())).is_err());
+        f.layers.clear();
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, false);
+        let back = decode_frame(&mut Reader::new(&w.buf), Some(f.canvas.clone())).unwrap();
+        frames_equal(&f, &back);
     }
 
     #[test]
@@ -1880,7 +1931,7 @@ mod tests {
         (0.0f32, 0.0f32).encode(&mut w);
         1f32.encode(&mut w);
         (0.0f32, 0.0f32).encode(&mut w);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         w.u64(0);
         (2.0f32, 2.0f32).encode(&mut w);
         Color::WHITE.encode(&mut w);

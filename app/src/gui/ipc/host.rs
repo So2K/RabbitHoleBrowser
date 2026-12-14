@@ -7,6 +7,8 @@
 //! one site key (`ContentConfig::site`, see `sites`) in one renderer process,
 //! up to `RH_RENDERER_LIMIT` web processes plus a dedicated internal renderer.
 //! A full pool refuses new sites. `per-tab` starts one process per tab.
+//! Android has a fixed set of isolated services: four site processes per
+//! pool, internal pages included, and never widens a grant at capacity.
 //! A process stays while any of its tabs lives. Closing one tab of a process
 //! that hosts others only ends that tab: the renderer keeps running, and a hung
 //! tab is abandoned (its thread runs on until the process ends), like thread
@@ -31,9 +33,9 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use std::process::Child;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 use super::child::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -44,9 +46,10 @@ use rabbithole_engine::net::{AbortHandle, CookieBroker, FetchError, Fetcher, Loc
 use rabbithole_engine::script::WindowHost;
 use rabbithole_engine::{FileStorageBroker, IdbChange, Loader, LocalStorage, StorageBroker};
 
+#[cfg(not(target_os = "android"))]
 use super::child::{describe_exit, renderer_command, spawn_with_channel};
 use super::codec::{video_size_ok, VideoInfo, MAX_VIDEO_BYTES};
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 use super::codec::decode_frame_with;
 #[cfg(target_os = "macos")]
 use super::codec::decode_chunked_frame as decode_frame_with;
@@ -57,7 +60,7 @@ use super::policy::{self, Scope};
 use super::sites;
 use super::fonts;
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 use super::shm::SharedBuffer;
 use super::transport::{Channel, Message};
 use super::wire::{from_bytes, to_bytes, Decode, Reader, WireError};
@@ -87,11 +90,11 @@ pub(crate) fn session_diagnostics() -> (usize, usize) {
 /// After this long a renderer that has not exited is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const MAX_MAPPED: usize = super::protocol::MAX_FRAME_GRANTS;
-/// Largest frame buffer granted (256 MiB: 8192 x 8192 pixels).
-const MAX_FRAME_BUFFER: usize = 256 * 1024 * 1024;
+/// Largest valid frame buffer request (256 MiB: 8192 x 8192 pixels).
+const MAX_FRAME_BUFFER: usize = 256 << 20;
 /// Frame buffers granted to one renderer process, all tabs together; more is
 /// refused (the renderer sends the frame inline).
-const MAX_FRAME_PROCESS_BYTES: usize = 768 * 1024 * 1024;
+const MAX_FRAME_PROCESS_BYTES: usize = if cfg!(target_os = "android") { 96 << 20 } else { 768 << 20 };
 /// Buffer ids are unique across the whole browser, so an id the renderer was
 /// not given never names a buffer of another tab by accident.
 static NEXT_BUFFER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -130,6 +133,8 @@ static CONFIG: OnceLock<HostConfig> = OnceLock::new();
 /// What renderers need from this browser's profile (the first call wins).
 pub fn configure(profile_dir: Option<PathBuf>, lists_dir: Option<PathBuf>, private: bool) {
     let _ = CONFIG.set(HostConfig { profile_dir, lists_dir, private });
+    #[cfg(target_os = "android")]
+    super::avc::start_probe();
 }
 
 #[cfg(test)]
@@ -191,7 +196,9 @@ fn windows_renderer_default_and_explicit_overrides() {
 pub fn enabled() -> bool {
     #[cfg(test)]
     return FORCED.with(|f| f.get()).unwrap_or(false);
-    #[cfg(not(test))]
+    #[cfg(all(not(test), target_os = "android"))]
+    return crate::lab::isolated();
+    #[cfg(all(not(test), not(target_os = "android")))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
@@ -212,7 +219,11 @@ pub(super) fn mode_description() -> String {
         ProcessModel::Site => "grouped by site",
         ProcessModel::PerTab => "one per tab",
     };
-    format!("On ({model})")
+    if cfg!(target_os = "android") {
+        format!("On (isolated Android services, {model})")
+    } else {
+        format!("On ({model})")
+    }
 }
 
 /// How tabs map to renderer processes (`RH_PROCESS_MODEL`).
@@ -237,11 +248,14 @@ fn parse_limit(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 1).unwrap_or(DEFAULT_LIMIT)
 }
 
-/// 4 on Android, which has no renderer processes yet; the value is for when it does.
+/// Leave two service slots on Android for navigation swaps and shutdown.
 const DEFAULT_LIMIT: usize = if cfg!(target_os = "android") { 4 } else { 12 };
 
 /// The process model, read once from `RH_PROCESS_MODEL`.
 pub fn process_model() -> ProcessModel {
+    // The per-tab desktop debug override also disables the broker's
+    // site restrictions. Android always enforces the site model.
+    if cfg!(target_os = "android") { return ProcessModel::Site; }
     static MODEL: OnceLock<ProcessModel> = OnceLock::new();
     *MODEL.get_or_init(|| parse_model(std::env::var("RH_PROCESS_MODEL").ok().as_deref()))
 }
@@ -290,7 +304,7 @@ struct TabEntry {
     busy: Arc<AtomicU64>,
     /// Frame buffers the browser created for this tab (read-only mappings),
     /// by id, until the renderer frees them.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
@@ -384,6 +398,8 @@ struct Process {
     status: Mutex<Receiver<Option<std::process::ExitStatus>>>,
     /// The browser closed the renderer on purpose.
     shutting_down: AtomicBool,
+    #[cfg(target_os = "android")]
+    first_frame: AtomicBool,
     /// The child was reaped.
     exited: AtomicBool,
     tabs: Mutex<HashMap<(u64, u64), Arc<TabEntry>>>,
@@ -419,9 +435,9 @@ struct Process {
     /// empty list: it runs without a sandbox).
     sandbox: Mutex<Option<Vec<String>>>,
     /// Bytes of mapped video pictures (see `media::MAX_VIDEO_PROCESS_BYTES`).
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     video_bytes: Arc<AtomicUsize>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     snapshots: super::shm::SnapshotBudget,
     #[cfg(target_os = "macos")]
     frame_bytes: ChunkBudget,
@@ -429,6 +445,9 @@ struct Process {
     video_bytes: ChunkBudget,
     /// The audio output opened for this renderer, if any.
     audio: Mutex<Option<Arc<AudioStream>>>,
+    /// The H.264 decoders the browser runs for this renderer.
+    #[cfg(target_os = "android")]
+    avc: super::avc::AvcBroker,
     /// What a test build's renderer self-check reported.
     #[cfg(test)]
     reports: Mutex<Vec<String>>,
@@ -633,7 +652,14 @@ fn host() -> Arc<Host> {
     if let Some(host) = HOST_FOR_TESTS.with(|h| h.borrow().clone()) {
         return host;
     }
-    HOST.get_or_init(|| Arc::new(Host::new(process_model(), parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())))).clone()
+    HOST.get_or_init(|| {
+        let limit = if cfg!(target_os = "android") {
+            DEFAULT_LIMIT
+        } else {
+            parse_limit(std::env::var("RH_RENDERER_LIMIT").ok().as_deref())
+        };
+        Arc::new(Host::new(process_model(), limit))
+    }).clone()
 }
 
 /// The sandbox layers renderer process `pid` reported entering: None before
@@ -680,6 +706,14 @@ pub fn can_start_site(tab: u64, epoch: u64, key: Option<&str>) -> bool {
     let mut procs = lock(&host.procs);
     procs.retain(|p| !p.closing.load(Ordering::SeqCst));
     host.admit(&procs, key, None, tab, epoch) != Choice::Full
+}
+
+/// The same check for an embedded document of page `partition`.
+pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+    let host = host();
+    let mut procs = lock(&host.procs);
+    procs.retain(|p| !p.closing.load(Ordering::SeqCst));
+    host.admit(&procs, Some(key), Some(partition), tab, epoch) != Choice::Full
 }
 
 /// Start a tab in a renderer process: an existing one that hosts its site key
@@ -841,6 +875,9 @@ impl Host {
         let mut procs = lock(&self.procs);
         let mut tabs = lock(&process.tabs);
         tabs.remove(&(tab, epoch));
+        // The tab's H.264 decoders end with it (closed or navigated away).
+        #[cfg(target_os = "android")]
+        process.avc.close_tab(tab, epoch);
         let last = tabs.is_empty();
         if last {
             process.closing.store(true, Ordering::SeqCst);
@@ -855,11 +892,16 @@ impl Host {
 fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> io::Result<Arc<Process>> {
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
+    #[cfg(not(target_os = "android"))]
     let child = spawn_with_channel(renderer_command()?, child_end)?;
+    #[cfg(target_os = "android")]
+    let child = Child::bind(child_end, &channel)?;
     #[cfg(windows)]
     channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
+    #[cfg(target_os = "android")]
+    let avc = super::avc::AvcBroker::new(Arc::new(super::avc::Platform), out.clone());
     #[cfg(windows)]
     let (monitor, events) = std::sync::mpsc::channel();
     #[cfg(windows)]
@@ -876,6 +918,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         #[cfg(windows)]
         status: Mutex::new(status),
         shutting_down: AtomicBool::new(false),
+        #[cfg(target_os = "android")]
+        first_frame: AtomicBool::new(false),
         exited: AtomicBool::new(false),
         tabs: Mutex::new(HashMap::from([((tab, epoch), entry)])),
         cookies: config.loader.fetcher.cookies.clone().map(LocalCookieBroker),
@@ -895,15 +939,17 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         net_tabs: Mutex::new(HashMap::new()),
         orb_media: Default::default(),
         sandbox: Mutex::new(None),
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         video_bytes: Arc::new(AtomicUsize::new(0)),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "android"))]
         snapshots: super::shm::SnapshotBudget::new(MAX_FRAME_PROCESS_BYTES + super::media::MAX_VIDEO_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
         frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
         video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
         audio: Mutex::new(None),
+        #[cfg(target_os = "android")]
+        avc,
         #[cfg(test)]
         reports: Mutex::new(Vec::new()),
     });
@@ -911,6 +957,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     process.send(&ToRenderer::Hello {
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
         private: host.is_some_and(|h| h.private),
+        #[cfg(target_os = "android")]
+        avc: super::avc::capability(),
     });
     // The font catalog (one scan in the browser, shared by every renderer).
     if config.system_fonts {
@@ -1005,7 +1053,9 @@ fn close_now(process: &Process) {
     process.channel.shutdown();
     #[cfg(windows)]
     let _ = process.monitor.send(Lifecycle::Terminate);
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    lock(&process.child).take();
+    #[cfg(all(unix, not(target_os = "android")))]
     if let Some(mut child) = lock(&process.child).take() {
         let _ = child.kill();
         let _ = child.wait();
@@ -1138,11 +1188,16 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
     let _ = process.out.send(None);
     #[cfg(windows)]
     let _ = process.monitor.send(Lifecycle::Closing);
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    {
+        process.channel.shutdown();
+        lock(&process.child).take();
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
     wait_for_exit(&process);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn wait_for_exit(process: &Process) {
     let deadline = Instant::now() + EXIT_GRACE;
     while Instant::now() < deadline {
@@ -1160,10 +1215,14 @@ fn wait_for_exit(process: &Process) {
 }
 
 fn reader_loop(process: Arc<Process>) {
+    #[cfg(target_os = "android")]
+    let mut rejected = false;
     loop {
         match process.channel.recv() {
             Ok(Some(message)) => {
                 if !handle_message(&process, message) {
+                    #[cfg(target_os = "android")]
+                    { rejected = true; }
                     // A protocol violation: the renderer is not trusted any more.
                     #[cfg(windows)]
                     REJECTED_MESSAGES.fetch_add(1, Ordering::Relaxed);
@@ -1187,8 +1246,13 @@ fn reader_loop(process: Arc<Process>) {
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
     }
+    // The renderer ended or crashed: free every decoder it had.
+    #[cfg(target_os = "android")]
+    process.avc.close_all();
     process.channel.shutdown();
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    lock(&process.child).take();
+    #[cfg(all(unix, not(target_os = "android")))]
     let status = {
         let status = reap(&process);
         process.exited.store(true, Ordering::SeqCst);
@@ -1199,6 +1263,17 @@ fn reader_loop(process: Arc<Process>) {
     if process.shutting_down.load(Ordering::SeqCst) {
         return;
     }
+    #[cfg(target_os = "android")]
+    let reason = if lock(&process.sandbox).is_none() {
+        super::recovery::START
+    } else if rejected {
+        super::recovery::PROTOCOL
+    } else if crate::lab::isolated_browser() {
+        super::recovery::exit_label(super::child::exit_reason(process.pid))
+    } else {
+        super::recovery::DISCONNECTED
+    }.to_owned();
+    #[cfg(not(target_os = "android"))]
     let reason = match status {
         Some(status) => format!("renderer process {}", describe_exit(status)),
         None => "renderer process ended".to_string(),
@@ -1216,7 +1291,7 @@ fn reader_loop(process: Arc<Process>) {
 }
 
 /// Waits for the child to exit, killing it after [`EXIT_GRACE`].
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn reap(process: &Process) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + EXIT_GRACE;
     let mut killed = false;
@@ -1288,9 +1363,13 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
     }
     #[cfg(target_os = "macos")]
     let Ok(decoded) = ToBrowser::from_renderer_payload(&message.payload) else { return false };
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     let Ok(decoded) = from_bytes::<ToBrowser>(&message.payload) else { return false };
     let fds = message.fds;
+    #[cfg(target_os = "android")]
+    if !fds.is_empty() || (lock(&process.sandbox).is_none() && !matches!(&decoded, ToBrowser::Sandbox { .. })) {
+        return false;
+    }
     #[cfg(windows)]
     if !fds.is_empty() || !valid_startup_message(lock(&process.sandbox).is_some(), &decoded) {
         return false;
@@ -1314,6 +1393,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             match msg {
                 FromContent::Frame(frame) => {
                     if sane(&frame) {
+                        #[cfg(target_os = "android")]
+                        if !process.first_frame.swap(true, Ordering::Relaxed) {
+                            log::info!("isolation id={} tab={tab} epoch={epoch} first inline frame", process.pid);
+                        }
                         (entry.sink)(tab, epoch, FromContent::Frame(frame));
                     }
                 }
@@ -1325,6 +1408,9 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
                 FromContent::Crashed(text) => {
                     if !entry.crashed.swap(true, Ordering::SeqCst) {
+                        // Worker input must not select a system diagnosis.
+                        #[cfg(target_os = "android")]
+                        let text = { drop(text); super::recovery::WORKER.to_owned() };
                         (entry.sink)(tab, epoch, FromContent::Crashed(text));
                     }
                 }
@@ -1347,7 +1433,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release = move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::Release { tab, epoch, buffer })));
             };
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
             let lease = {
                 let mapped = match lock(&entry.buffers).iter().find(|(id, _)| *id == buffer) {
                     Some((_, buf)) => buf.clone(),
@@ -1356,7 +1442,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 if len > mapped.len() { return false; }
                 #[cfg(target_os = "linux")]
                 { Arc::new(Lease { buf: mapped, release: Box::new(release) }) }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "android"))]
                 {
                     let Some(image) = mapped.snapshot(len, &process.snapshots) else { return false };
                     Arc::new(super::media::DisplayLease::new(image, Arc::new(release)))
@@ -1374,7 +1460,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 let pixels = (width as usize).checked_mul(height as usize)?;
                 #[cfg(target_os = "macos")]
                 if pixels.checked_mul(4)? != len { return None; }
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "android"))]
                 if pixels.checked_mul(4)? > len { return None; }
                 Some(Arc::new(Pixels { width, height, data: PixelData::shared(lease.clone(), pixels) }))
             });
@@ -1387,6 +1473,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // On any failure the lease is dropped, which releases the buffer.
             if let (Ok(mut frame), Ok(video)) = (frame, video) {
                 if reader.is_empty() && sane(&frame) {
+                    #[cfg(target_os = "android")]
+                    if !process.first_frame.swap(true, Ordering::Relaxed) {
+                        log::info!("isolation id={} tab={tab} epoch={epoch} first shared frame grant={buffer} bytes={len}", process.pid);
+                    }
                     frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
                     (entry.sink)(tab, epoch, FromContent::Frame(frame));
                 }
@@ -1406,7 +1496,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                 let _ = out.send(Some(to_bytes(&ToRenderer::VideoRelease { tab, epoch, stream, buffer })));
             });
-            match rx.receive(buffer, len, (width, height), release, #[cfg(windows)] &process.snapshots) {
+            match rx.receive(buffer, len, (width, height), release, #[cfg(any(windows, target_os = "android"))] &process.snapshots) {
                 Ok(true) => (entry.sink)(tab, epoch, FromContent::VideoReady),
                 Ok(false) => {}
                 Err(()) => return false,
@@ -1428,6 +1518,16 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
                 BUFFER_VIDEO => entry.videos.free(stream, buffer),
                 _ => return false,
+            }
+        }
+        ToBrowser::Avc(request) => {
+            // Only the isolated Android renderer uses the browser's decoder.
+            #[cfg(target_os = "android")]
+            return process.avc.handle(request, |tab, epoch| process.entry(tab, epoch).is_some());
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = request;
+                return false;
             }
         }
         ToBrowser::FontOpen { id, file } => {
@@ -1537,6 +1637,13 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if slot.is_some() || layers.len() > 8 || layers.iter().any(|l| l.len() > 32) {
                 return false;
             }
+            #[cfg(target_os = "android")]
+            {
+                if layers != [super::child::SANDBOX] { return false; }
+                let child = lock(&process.child);
+                let Some(child) = child.as_ref() else { return false };
+                if !child.ready() { return false; }
+            }
             *slot = Some(layers);
             #[cfg(windows)]
             let _ = process.monitor.send(Lifecycle::Ready);
@@ -1578,7 +1685,7 @@ fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<super::Owned
 /// protocol violation (bad kind or size, more buffers than the renderer's
 /// pools hold); an exhausted byte quota or a vanished tab is a refusal (the
 /// renderer paints inline).
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> bool {
     let Some(entry) = process.entry(tab, epoch) else {
         send_granted(process, id, 0, None);
@@ -1588,6 +1695,11 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
         BUFFER_FRAME => {
             if len == 0 || len % 4 != 0 || len > MAX_FRAME_BUFFER {
                 return false;
+            }
+            #[cfg(target_os = "android")]
+            if len > 32 << 20 {
+                send_granted(process, id, 0, None);
+                return true;
             }
             if lock(&entry.buffers).len() >= MAX_MAPPED {
                 return false;
@@ -1717,6 +1829,10 @@ fn spawn_stream_thread(name: String, f: impl FnOnce() + Send + 'static) -> bool 
 /// `NetStart`: run the request on a thread of its own and stream the answer.
 /// `nav`: the tab whose top-level navigation this is (`NetStartNav`).
 fn start_net(process: &Arc<Process>, id: u64, req: Request, cancellable: bool, has_check: bool, nav: Option<(u64, u64)>) {
+    #[cfg(target_os = "android")]
+    if crate::lab::fixture(&req.url) && nav.is_some() {
+        log::info!("isolation id={} broker request {id} for lab site={} navigation={nav:?}", process.pid, req.url.host);
+    }
     let Some(stream) = process.open_stream(id) else {
         process.refuse("network", "too many requests in flight or a reused id");
         process.send(&ToRenderer::NetHead { id, result: Err(FetchError::Other("too many requests in flight".into())) });
@@ -1763,7 +1879,9 @@ fn orb_gate(
     process: &Process, stream: &NetStream, scope: OrbScope, req: &Request,
     response: &mut rabbithole_engine::net::BrokeredResponse,
 ) -> Result<(), FetchError> {
-    use rabbithole_engine::net::{orb::{self, GateError, Meta}, Destination};
+    use rabbithole_engine::net::orb::{self, GateError, Meta};
+    #[cfg(not(target_os = "android"))]
+    use rabbithole_engine::net::Destination;
     let (status, headers) = match &response.raw_head {
         Some((status, headers)) => (*status, headers.as_slice()),
         None => (response.status, response.headers.as_slice()),
@@ -1778,15 +1896,23 @@ fn orb_gate(
         return Ok(());
     }
     let taken = std::mem::replace(&mut response.body, Box::new(io::empty()));
-    let validate = |bytes: &[u8], charset: Option<&str>| {
-        if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
-            return false;
-        }
-        let fallback = if req.dest == Destination::Script { req.script_encoding } else { None };
-        let encoding = charset.and_then(rabbithole_net::script_encoding).or(fallback);
-        super::orb_parser::validates_script(bytes, encoding)
+    // An Android isolated service cannot start the protected parser
+    // process. It keeps the sniffing gate for ambiguous responses.
+    #[cfg(target_os = "android")]
+    let (_, gated) = (stream, process.orb_media.gate(scope, req, &meta, taken));
+    #[cfg(not(target_os = "android"))]
+    let gated = {
+        let validate = |bytes: &[u8], charset: Option<&str>| {
+            if lock(&stream.state).cancelled || process.closing.load(Ordering::SeqCst) {
+                return false;
+            }
+            let fallback = if req.dest == Destination::Script { req.script_encoding } else { None };
+            let encoding = charset.and_then(rabbithole_net::script_encoding).or(fallback);
+            super::orb_parser::validates_script(bytes, encoding)
+        };
+        process.orb_media.gate_protected(scope, req, &meta, response.kind, taken, validate)
     };
-    match process.orb_media.gate_protected(scope, req, &meta, response.kind, taken, validate) {
+    match gated {
         Ok(passed) => {
             response.body = passed.body;
             Ok(())
@@ -2098,6 +2224,12 @@ fn ws_run(process: &Arc<Process>, id: u64, url: Url, protocols: Vec<String>, ini
 /// Serve bounded reads only within the selection held by this file process.
 fn start_file_read(process: &Arc<Process>, id: u64, url: Url) {
     let reply = move |process: &Process, result: Result<rabbithole_engine::net::Response, FetchError>| process.send(&ToRenderer::Reply { id, payload: RpcReply::File(result) });
+    // Android has no user-selected file grants yet. Never treat a file:
+    // navigation as permission to open the app's private data for content.
+    if cfg!(target_os = "android") {
+        process.refuse("file read", "no Android file grant");
+        return reply(process, Err(FetchError::Other("Local files are unavailable to isolated Android pages".into())));
+    }
     if !policy::allow_file(&process.scope()) {
         process.refuse("file read", "not a file process");
         return reply(process, Err(FetchError::Other("refused by the browser: file reads need a file: page".into())));
@@ -2299,7 +2431,9 @@ fn run_window_call(process: &Process, scope: &Scope, binding: &WindowBinding, ho
     }
 }
 
-#[cfg(all(test, unix))]
+// This harness launches a child executable with an inherited fd. Android
+// exercises its Binder bootstrap through the device lab instead.
+#[cfg(all(test, unix, not(target_os = "android")))]
 pub(crate) mod tests {
     use super::*;
     use crate::gui::content::{ContentHandle, ViewSize};
@@ -2659,6 +2793,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_full_pool_admits_another_site_once_a_background_renderer_has_left() {
+        let t = TestHost::new(ProcessModel::Site, 2);
+        let (_a, _ra) = t.spawn(1, 1, Some(A));
+        let (b, _rb) = t.spawn(2, 1, Some(B));
+        assert_eq!(t.count(), 2);
+        assert!(!can_start_site(3, 1, Some(C)));
+        assert!(!sites::wait_admission(3, 1, Some(C), std::time::Duration::from_millis(30)));
+        // Discarding the background tab drops its handle.
+        drop(b);
+        assert!(sites::wait_admission(3, 1, Some(C), std::time::Duration::from_secs(5)));
+        let (c, rc) = t.spawn(3, 1, Some(C));
+        load(&c, "<!doctype html><body>c</body>");
+        assert!(has_frame(&rc));
+        assert_eq!(t.count(), 2);
+    }
+
+    #[test]
     fn a_crash_of_a_shared_process_reaches_every_tab_in_it() {
         let t = TestHost::new(ProcessModel::Site, 12);
         let (h1, rx1) = t.spawn(1, 1, Some(A));
@@ -2930,6 +3081,10 @@ pub(crate) mod tests {
             scroll: (0.0, 0.0),
             content: (1.0, 1.0),
             background: Color::WHITE,
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             scroll_containers: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));

@@ -15,11 +15,18 @@
 
 mod frame;
 mod worker;
+#[cfg(target_os = "android")]
+pub(in crate::gui) use worker::embedded_keyboard_scroll;
 
 #[cfg(test)]
 mod tests;
 
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
+
+#[cfg(any(test, target_os = "android"))]
+pub(super) use frame::MobileLayerBudget;
+#[cfg(test)]
+pub(crate) use frame::MOBILE_LAYER_BYTES;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -127,9 +134,9 @@ pub struct KeyInput {
 /// Messages from the UI thread to a content thread.
 #[derive(Debug, Clone)]
 pub enum ToContent {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
@@ -234,7 +241,7 @@ pub struct PageState {
     pub focused: bool,
     /// A focused control whose own layout box is visible in an embedded
     /// document. The browser independently checks its composed surface.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub focus_control: Option<(NodeId, Rect)>,
     /// Scripts listen for `wheel` (`wheel_blocking`: with a listener that
     /// may cancel it, so the UI must let the page decide before scrolling).
@@ -302,9 +309,9 @@ impl OrientationLock {
 /// Messages from a content thread to the UI thread.
 #[derive(Debug, Clone)]
 pub enum FromContent {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteFrames(crate::gui::ipc::embedding::Snapshot),
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
     VideoReady,
@@ -374,7 +381,7 @@ pub type Sink = Arc<dyn Fn(u64, u64, FromContent) + Send + Sync>;
 /// Everything a content thread needs to start.
 #[derive(Clone)]
 pub struct ContentConfig {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub embedding: Option<crate::gui::ipc::embedding::Embedding>,
     pub window_context: Option<WindowBinding>,
     /// Template loader (shares caches and cookies with the UI's).
@@ -432,10 +439,12 @@ pub struct ContentHandle {
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
     window_context: Option<WindowBinding>,
-    /// The renderer process of this tab, when running out of process.
+    /// Host lookup key. On Android this remains a binding id for the tab's lifetime.
     renderer_pid: Option<u32>,
     /// The site key the tab was started with (`ContentConfig::site`).
     site: Option<String>,
+    /// The renderer could not start because the site process pool was full.
+    admission_rejected: bool,
 }
 
 /// Start the thread of a content worker (a tab's thread in this process, or
@@ -458,6 +467,9 @@ pub(crate) fn spawn_worker_thread(
         // reservation runs out.
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
+            // Media players created here bind browser-side decoders to this tab.
+            #[cfg(target_os = "android")]
+            rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
             worker::run(tab_id, epoch, config, sink, rx, tx, busy);
             on_exit();
         })
@@ -467,7 +479,7 @@ impl ContentHandle {
     /// Start a content thread for a tab in the browser or a renderer process,
     /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
         }
@@ -485,11 +497,11 @@ impl ContentHandle {
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn spawn_remote(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
         let window_context = config.window_context.clone();
         let site = config.site.clone();
@@ -498,6 +510,7 @@ impl ContentHandle {
         // The renderer is started from this thread (the UI thread in the
         // app): on Linux its parent-death signal is tied to the thread that
         // forked it, which therefore has to outlive the renderer.
+        let mut admission_rejected = false;
         let pid = match super::ipc::host::start_tab(tab_id, epoch, config, sink.clone(), rx, busy.clone()) {
             Ok(pid) => {
                 if let Some(binding) = &window_context {
@@ -507,48 +520,69 @@ impl ContentHandle {
             }
             Err(e) => {
                 eprintln!("rabbithole: could not start the renderer process: {e}");
+                admission_rejected = e.kind() == std::io::ErrorKind::WouldBlock && e.to_string() == super::ipc::sites::FULL;
                 if let Some(binding) = &window_context { binding.renderer_gone(); }
-                sink(tab_id, epoch, FromContent::Crashed(format!("Could not start the renderer process: {e}")));
+                #[cfg(target_os = "android")]
+                let reason = if e.kind() == std::io::ErrorKind::WouldBlock && e.to_string() == super::ipc::recovery::FULL {
+                    super::ipc::recovery::FULL.to_owned()
+                } else {
+                    super::ipc::recovery::START.to_owned()
+                };
+                #[cfg(not(target_os = "android"))]
+                let reason = format!("Could not start the renderer process: {e}");
+                sink(tab_id, epoch, FromContent::Crashed(reason));
                 None
             }
         };
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
 
+    /// The host's identifier for this tab's renderer: the Android service
+    /// binding, or the OS process id on desktop.
+    pub fn binding_id(&self) -> Option<u32> { self.renderer_pid }
+
+    /// True when the start failed only because the site process limit was reached.
+    pub fn admission_rejected(&self) -> bool { self.admission_rejected }
+
     /// The renderer process hosting this tab, when it has one.
     #[allow(dead_code)]
-    pub fn renderer_pid(&self) -> Option<u32> { self.renderer_pid }
+    pub fn renderer_pid(&self) -> Option<u32> {
+        #[cfg(target_os = "android")]
+        return self.renderer_pid.and_then(super::ipc::child::os_pid);
+        #[cfg(not(target_os = "android"))]
+        self.renderer_pid
+    }
 
     /// The OS sandbox layers this tab's renderer reported entering (empty: it
     /// runs without a sandbox; None: not reported yet, or no renderer process).
     #[allow(dead_code)]
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn sandbox_layers(&self) -> Option<Vec<String>> {
         self.renderer_pid.and_then(super::ipc::host::process_sandbox)
     }
     #[allow(dead_code)]
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn sandbox_layers(&self) -> Option<Vec<String>> { None }
 
     /// The site key this tab's renderer was started for (site process model).
     pub fn site(&self) -> Option<&str> { self.site.as_deref() }
 
     /// Links can use an existing local selection but can never widen it.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn permits_file(&self, url: &Url) -> bool {
         self.renderer_pid.is_some_and(|pid| super::ipc::host::permits_file(pid, self.tab_id, self.epoch, url))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn permits_file(&self, _url: &Url) -> bool { false }
 
     /// Is this worker still bound to the dedicated renderer for this site?
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub fn process_hosts(&self, key: &str) -> bool {
         self.renderer_pid.is_some_and(|pid| super::ipc::host::process_hosts(pid, self.tab_id, self.epoch, key))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     pub fn process_hosts(&self, _key: &str) -> bool { false }
 
     pub fn send(&self, msg: ToContent) {

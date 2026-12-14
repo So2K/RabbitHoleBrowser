@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use winit::dpi::{PhysicalPosition, PhysicalSize};
-use winit::event::{KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase};
+use winit::event::{KeyEvent, MouseButton, Touch, TouchPhase};
 use winit::keyboard::{Key, NamedKey};
 use winit::event_loop::ActiveEventLoop;
 use winit::platform::android::activity::AndroidApp;
@@ -67,15 +67,24 @@ struct Finger {
     dragging: bool,
     /// The touch started over the page (drags scroll it).
     on_page: bool,
+    /// A menu was open on touch-down. It owns this gesture even outside
+    /// the page viewport or when the finger subsequently leaves the menu.
+    popup: bool,
     /// A long press already fired (the release does nothing).
     consumed: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct TouchState {
+    /// One native window measurement for the current batch of events.
+    window: std::cell::Cell<Option<WindowGeometry>>,
     finger: Option<Finger>,
     /// The tap's click is being delivered (its hover is still wanted).
     clicking: bool,
+    /// A page press started on a flattened frame waiting for a repaint.
+    stale_press: bool,
+    /// Top document and remote worker/point under the original finger.
+    press_target: Option<(u64, u64, (u64, i32, i32))>,
     /// Recent drag samples (time, dx, dy) for the fling velocity.
     samples: Vec<(Instant, f32, f32)>,
     /// Active fling: velocity (physical px/s) and last tick.
@@ -89,6 +98,8 @@ pub struct TouchState {
     route: TouchRoute,
     /// The soft keyboard is shown.
     keyboard: bool,
+    /// Last lab binding shown by the native controls (id, on the fixture).
+    lab_tab: Option<(i32, bool)>,
     /// A tap happened since the last tick (the keyboard only opens in
     /// response to one).
     tapped: Option<Instant>,
@@ -96,30 +107,91 @@ pub struct TouchState {
     rect: Option<(i32, i32, i32, i32)>,
 }
 
-/// The part of the window not covered by system bars or the soft
-/// keyboard, as (left, top, right, bottom) physical px.
-pub fn content_rect(window: PhysicalSize<u32>) -> (i32, i32, i32, i32) {
-    let full = (0, 0, window.width as i32, window.height as i32);
-    let Some(app) = app() else { return full };
-    let r = app.content_rect();
-    let (l, t, rr, b) = (r.left.max(0), r.top.max(0), r.right.min(full.2), r.bottom.min(full.3));
-    if rr - l < 64 || b - t < 64 {
-        return full;
-    }
-    (l, t, rr, b)
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WindowGeometry {
+    pub full: PhysicalSize<u32>,
+    /// Bounds inside the system bars and keyboard, in physical pixels.
+    pub rect: (i32, i32, i32, i32),
 }
 
 impl App {
+    /// Native width and height queries can cross a process boundary. Read
+    /// them once for input, hit testing, chrome, layout and presentation.
+    /// Invalidate even on an ordinary wakeup: an IME inset change need
+    /// not generate a winit Resized event.
+    pub(super) fn android_window(&self) -> WindowGeometry {
+        if let Some(window) = self.touch.window.get() {
+            return window;
+        }
+        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let insets = app().map(|a| {
+            let r = a.content_rect();
+            (r.left, r.top, r.right, r.bottom)
+        });
+        let rect = touch::window_rect(full.width, full.height, insets);
+        let window = WindowGeometry { full, rect };
+        if full.width > 0 && full.height > 0 {
+            self.touch.window.set(Some(window));
+        }
+        window
+    }
+
+    pub(super) fn forget_android_window(&self) {
+        self.touch.window.set(None);
+    }
+
+    fn popup_open(&self) -> bool {
+        self.menu.is_some() || self.dropdown.is_some() || self.context_menu.is_some()
+    }
+
+    /// A page can answer a tap after the user has already opened the browser
+    /// menu or started another gesture. Do not layer two menus or transfer
+    /// that gesture to a list which did not exist on touch-down.
+    pub(crate) fn accepts_page_popup(&self) -> bool {
+        !self.popup_open() && self.touch.finger.is_none_or(|f| f.consumed)
+    }
+
+    pub(crate) fn cancel_touch(&mut self) {
+        self.touch.finger = None;
+        self.touch.fling = None;
+        self.touch.page_pos = None;
+        self.touch.samples.clear();
+        self.touch.tapped = None;
+    }
+
+    pub(crate) fn dismiss_resized_popup(&mut self) {
+        if self.popup_open() {
+            self.cancel_touch();
+            self.close_popups();
+        }
+    }
+
     fn inset_origin(&self) -> (f64, f64) {
-        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
-        let (l, t, _, _) = content_rect(full);
+        let (l, t, _, _) = self.android_window().rect;
         (l as f64, t as f64)
     }
 
     /// Page hover follows a finger that is down and not scrolling (and
     /// the click of a tap); scrolling and flings never re-hover.
     pub(crate) fn touch_hover_allowed(&self) -> bool {
-        self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)
+        (self.touch.clicking || self.touch.finger.is_some_and(|f| !f.dragging)) && !self.page_press_blocked()
+    }
+
+    fn press_target(&self, at: PhysicalPosition<f64>) -> Option<(u64, u64, (u64, i32, i32))> {
+        let tab = self.tab()?;
+        let epoch = tab.content.as_ref().map_or(0, |c| c.epoch);
+        Some((epoch, tab.document, tab.embeds.touch_target(self.to_css(at)?, tab.scroll)?))
+    }
+
+    fn pending_scroll_paint(&self) -> bool {
+        self.tab().is_some_and(|tab| tab.frame.as_ref().is_some_and(|frame|
+            touch::stale_scroll(frame.hold_scroll, frame.scroll, tab.scroll, frame.scale)))
+    }
+
+    /// Both ends of a tap must agree with the pixels under the finger.
+    /// A drag, a browser control or a popup can still use the gesture.
+    pub(crate) fn page_press_blocked(&self) -> bool {
+        (self.touch.stale_press && (self.touch.finger.is_some() || self.touch.clicking)) || self.pending_scroll_paint()
     }
 
     /// Clear the page's `:hover` and link hint (the finger lifted or the
@@ -144,9 +216,12 @@ impl App {
                 self.touch.fling = None;
                 self.touch.samples.clear();
                 self.scroll_anim = None;
-                let on_page = self.to_css(pos).is_some();
+                let popup = self.popup_open();
+                let on_page = !popup && self.to_css(pos).is_some();
+                self.touch.press_target = self.press_target(pos);
+                self.touch.stale_press = on_page && (self.pending_scroll_paint() || self.touch.press_target.is_none());
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
-                self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, consumed: false });
+                self.touch.finger = Some(Finger { id: touch.id, start: pos, last: pos, down_at: now, dragging: false, on_page, popup, consumed: false });
                 self.cursor = pos;
                 self.handle_cursor_moved();
             }
@@ -159,9 +234,11 @@ impl App {
                     self.touch.finger = Some(f);
                     self.clear_touch_hover();
                     let vertical = (pos.y - f.start.y).abs() >= (pos.x - f.start.x).abs();
-                    self.start_drag_route(f.start, f.on_page, vertical);
+                    self.start_drag_route(f.start, f.on_page, f.popup, vertical);
                 }
-                if f.dragging && f.on_page {
+                if f.dragging && f.popup {
+                    self.drag_popup(f.start, (f.last.y - pos.y) as f32);
+                } else if f.dragging && f.on_page {
                     let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
                     if dx != 0.0 || dy != 0.0 {
                         self.touch.samples.push((now, dx, dy));
@@ -179,6 +256,18 @@ impl App {
                 if f.consumed {
                     self.clear_touch_hover();
                     return;
+                }
+                if f.popup {
+                    // Some devices coalesce MOVE events. Include the last
+                    // few pixels on UP and never fling a short menu.
+                    let moved = (pos.x - f.start.x).hypot(pos.y - f.start.y) > (TOUCH_SLOP * self.ui_scale()) as f64;
+                    if f.dragging || moved {
+                        let from = if f.dragging { f.last } else { f.start };
+                        self.drag_popup(f.start, (from.y - pos.y) as f32);
+                        return;
+                    }
+                    // A popup can disappear while the finger is down.
+                    if !self.popup_open() { return; }
                 }
                 if f.dragging {
                     crash::event(format_args!("drag end {:.0},{:.0} route={}", pos.x, pos.y, self.touch.route.name()));
@@ -200,6 +289,10 @@ impl App {
                     self.touch.samples.clear();
                     return;
                 }
+                if f.on_page && self.touch.press_target != self.press_target(f.start) {
+                    self.clear_touch_hover();
+                    return;
+                }
                 // A tap: a full left click where the finger went down.
                 crash::event(format_args!("tap {:.0},{:.0}", f.start.x, f.start.y));
                 self.touch.tapped = Some(now);
@@ -213,6 +306,10 @@ impl App {
                 self.request_redraw();
             }
             TouchPhase::Cancelled => {
+                if !self.touch.finger.is_some_and(|f| f.id == touch.id) { return; }
+                if let Some(f) = self.touch.finger.filter(|f| f.popup) {
+                    self.drag_popup(f.start, 0.0);
+                }
                 self.touch.finger = None;
                 self.touch.samples.clear();
                 self.clear_touch_hover();
@@ -224,15 +321,17 @@ impl App {
     /// `touch::touch_route`) and record it for diagnostics. `vertical`: the
     /// dominant axis of the initial movement; a container that cannot
     /// scroll along it does not take the drag.
-    fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool, vertical: bool) {
+    fn start_drag_route(&mut self, at: PhysicalPosition<f64>, on_page: bool, popup: bool, vertical: bool) {
         let css = self.to_css(at);
         let (over_container, wheel_blocking, scroll) = match (css, self.tab()) {
-            (Some(css), Some(tab)) => (tab.frame.as_ref().map(|f| f.scroll_container_at_axis(css, tab.scroll, vertical)).unwrap_or(false), tab.state.wheel_blocking, tab.scroll),
+            (Some(css), Some(tab)) => (
+                tab.embeds.begin_scroll(css, tab.scroll, vertical)
+                    || tab.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(css, tab.scroll, vertical)),
+                tab.state.wheel_blocking, tab.scroll,
+            ),
             (_, tab) => (false, tab.map(|t| t.state.wheel_blocking).unwrap_or(false), (0.0, 0.0)),
         };
-        let (x, y) = (at.x as f32, at.y as f32);
-        let over_popup = [&self.dropdown, &self.menu, &self.context_menu].iter().any(|m| m.as_ref().is_some_and(|m| m.contains(x, y)));
-        let route = touch_route(over_popup, over_container);
+        let route = touch_route(popup, over_container);
         self.touch.route = route;
         self.touch.page_pos = (route == TouchRoute::Page && css.is_some()).then_some(scroll);
         log::info!("touch drag route={} vertical={vertical} over_container={over_container} wheel_blocking={wheel_blocking} on_page={on_page}", route.name());
@@ -242,10 +341,10 @@ impl App {
     /// Move the content under the finger by (dx, dy) physical px.
     fn drag_by(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
         let Some((x, y)) = self.touch.page_pos else {
-            return match self.touch.route {
-                TouchRoute::Popup => self.wheel_at(at, dx, dy),
-                _ => self.touch_scroll_at(at, dx, dy),
-            };
+            if self.touch.route == TouchRoute::Content {
+                self.touch_scroll_at(at, dx, dy);
+            }
+            return;
         };
         let s = self.page_scale();
         let vp = self.css_viewport();
@@ -294,11 +393,15 @@ impl App {
         true
     }
 
-    /// A pixel wheel step at `at` (the desktop path: inner scrollers,
-    /// wheel listeners, then the page).
-    fn wheel_at(&mut self, at: PhysicalPosition<f64>, dx: f32, dy: f32) {
-        self.cursor = at;
-        self.handle_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(dx as f64, dy as f64)));
+    /// Both the menu layout and the touch positions are in physical pixels.
+    /// Never convert this to CSS pixels or three-row mouse wheel steps.
+    fn drag_popup(&mut self, start: PhysicalPosition<f64>, delta: f32) {
+        let Some(menu) = self.dropdown.as_mut().or(self.menu.as_mut()).or(self.context_menu.as_mut()) else { return };
+        if !menu.contains(start.x as f32, start.y as f32) { return; }
+        let hovered = menu.hover.take().is_some();
+        if menu.scroll_pixels(delta) || hovered {
+            self.request_redraw();
+        }
     }
 
     /// Advance flings and long presses, follow inset changes and keep
@@ -321,9 +424,13 @@ impl App {
             }
         }
         if let Some(mut f) = self.touch.finger {
-            if !f.dragging && !f.consumed && now.duration_since(f.down_at) >= LONG_PRESS {
+            if !f.popup && !f.dragging && !f.consumed && now.duration_since(f.down_at) >= LONG_PRESS {
                 f.consumed = true;
                 self.touch.finger = Some(f);
+                if f.on_page && self.touch.press_target != self.press_target(f.start) {
+                    self.clear_touch_hover();
+                    return;
+                }
                 crash::event(format_args!("long press {:.0},{:.0}", f.start.x, f.start.y));
                 self.cursor = f.start;
                 self.handle_cursor_moved();
@@ -332,11 +439,35 @@ impl App {
                 self.request_redraw();
             }
         }
-        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
-        let rect = content_rect(full);
+        let rect = self.android_window().rect;
         if self.touch.rect != Some(rect) {
+            // Menus are laid out once. An orientation change can otherwise
+            // leave their bottom unreachable. A keyboard hiding only makes
+            // the viewport taller and need not dismiss a just-opened menu.
+            if self.touch.rect.is_some_and(|(l, t, r, b)| {
+                rect.2 - rect.0 != r - l || rect.3 - rect.1 < b - t
+            }) {
+                self.dismiss_resized_popup();
+            }
             self.touch.rect = Some(rect);
             self.request_redraw();
+        }
+        if crate::lab::enabled() && !self.is_backgrounded() {
+            if let Some(tab) = self.tab() {
+                let id = if crate::lab::isolated() {
+                    tab.content.as_ref().and_then(|c| c.binding_id()).unwrap_or(0) as i32
+                } else {
+                    -1 // Explicit thread control build.
+                };
+                let local = tab.current_url.as_ref().is_some_and(crate::lab::fixture);
+                if self.touch.lab_tab != Some((id, local)) {
+                    self.touch.lab_tab = with_activity(|env, a| {
+                        env.call_method(a, jni_str!("showLabTab"), jni_sig!("(IZ)V"),
+                            &[JValue::Int(id), JValue::Bool(local)])?;
+                        Ok((id, local))
+                    });
+                }
+            }
         }
         let editing = self.tab().map(|t| t.state.editing).unwrap_or(false);
         let wants = self.ui_focus != UiFocus::Page || editing;
@@ -364,7 +495,7 @@ impl App {
         let persist = super::crash_native::persist_due();
         let touch = if self.touch.fling.is_some() {
             Some(Instant::now() + Duration::from_millis(8))
-        } else if let Some(f) = self.touch.finger.filter(|f| !f.dragging && !f.consumed) {
+        } else if let Some(f) = self.touch.finger.filter(|f| !f.popup && !f.dragging && !f.consumed) {
             Some(f.down_at + LONG_PRESS)
         } else {
             None
@@ -402,7 +533,7 @@ pub fn set_proxy(proxy: EventLoopProxy<UserEvent>) {
     let _ = PROXY.set(Mutex::new(proxy));
 }
 
-fn wake(event: UserEvent) {
+pub(super) fn wake(event: UserEvent) {
     if let Some(p) = PROXY.get() {
         if let Ok(p) = p.lock() {
             let _ = p.send_event(event);
@@ -424,6 +555,14 @@ pub fn take_pending_visible() -> Option<bool> {
 
 pub fn take_pending_back() -> bool {
     PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
+}
+
+/// External intents cannot select private browser pages or lab controls.
+fn external_view_url(input: &str) -> Option<String> {
+    if crate::lab::enabled() || input.is_empty() {
+        return None;
+    }
+    super::ipc::sites::external_web_link(input)
 }
 
 /// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
@@ -450,15 +589,29 @@ extern "system" fn native_back<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
+/// The positive button in MainActivity's native dialog. This event is
+/// local to the browser. The renderer protocol cannot produce it.
+extern "system" fn native_isolation_confirmed<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::IsolationConfirmed);
+        Ok(())
+    })
+    .resolve::<ThrowRuntimeExAndDefault>()
+}
+
 /// `MainActivity.nativeIntent(String)`: onNewIntent with a VIEW link.
 extern "system" fn native_intent<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, data: JString<'l>) {
     env.with_env(|env| -> jni::errors::Result<()> {
         let url = super::crash_native::jstr(env, JObject::from(data));
-        if !url.is_empty() {
-            if let Ok(mut v) = PENDING_URLS.lock() {
-                v.push(url);
+        if let Some(url) = external_view_url(&url) {
+            if let Ok(mut links) = PENDING_URLS.lock() {
+                if links.len() < 16 {
+                    let wake_needed = links.is_empty();
+                    links.push(url);
+                    drop(links);
+                    if wake_needed { wake(UserEvent::Intent); }
+                }
             }
-            wake(UserEvent::Intent);
         }
         Ok(())
     })
@@ -477,55 +630,84 @@ extern "system" fn native_trim<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, 
     .resolve::<ThrowRuntimeExAndDefault>()
 }
 
-/// Register the two natives on the activity's class (the Java class is
-/// `dev.i234.rabbithole.MainActivity`).
-pub fn register_natives(app: &AndroidApp) {
+/// Only the lab APK has these native controls. Neither an intent nor web
+/// content can select a target process or invoke this action.
+extern "system" fn native_lab_action<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, action: i32) {
+    env.with_env(|_env| -> jni::errors::Result<()> {
+        wake(UserEvent::Task(Box::new(move |app| {
+            let Some(url) = crate::lab::url() else { return };
+            if action == 1 {
+                app.navigate_tab(app.active, url, false);
+            } else if action == 2 {
+                let Some(tab) = app.tab() else { return };
+                if !tab.current_url.as_ref().is_some_and(crate::lab::fixture) { return; }
+                if let Some(id) = tab.content.as_ref().and_then(|c| c.binding_id()) {
+                    let _ = with_activity(|env, a| {
+                        env.call_method(a, jni_str!("endTestRenderer"), jni_sig!("(I)V"), &[JValue::Int(id as i32)]).map(|_| ())
+                    });
+                }
+            }
+        })));
+        Ok(())
+    }).resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Register callbacks on the classes that declare them. Look up app classes
+/// through the activity from the attached Rust thread.
+pub fn register_natives(app: &AndroidApp) -> bool {
     // SAFETY: the VM pointer comes from android-activity and lives for the process.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
     let r = vm.attach_current_thread(|env| -> Result<(), jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
         let class = env.get_object_class(&activity)?;
+        if crate::lab::enabled() {
+            if class.get_name(env)?.try_to_string(env)? != "dev.i234.rabbithole.LabActivity" {
+                return Err(jni::errors::Error::WrongObjectType);
+            }
+            let action = unsafe {
+                NativeMethod::from_raw_parts(jni_str!("nativeLabAction"), jni_str!("(I)V"), native_lab_action as *mut c_void)
+            };
+            unsafe { env.register_native_methods(&class, &[action])?; }
+        }
+        let main = if crate::lab::enabled() || crate::lab::preview() {
+            // LabActivity and PreviewActivity both extend MainActivity.
+            env.get_superclass(&class)?.ok_or(jni::errors::Error::WrongObjectType)?
+        } else {
+            class
+        };
+        if main.get_name(env)?.try_to_string(env)? != "dev.i234.rabbithole.MainActivity" {
+            return Err(jni::errors::Error::WrongObjectType);
+        }
         let methods = unsafe {
             [
                 NativeMethod::from_raw_parts(jni_str!("nativeIntent"), jni_str!("(Ljava/lang/String;)V"), native_intent as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeTrim"), jni_str!("(I)V"), native_trim as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeVisible"), jni_str!("(Z)V"), native_visible as *mut c_void),
                 NativeMethod::from_raw_parts(jni_str!("nativeBack"), jni_str!("()V"), native_back as *mut c_void),
+                NativeMethod::from_raw_parts(jni_str!("nativeIsolationConfirmed"), jni_str!("()V"), native_isolation_confirmed as *mut c_void),
             ]
         };
-        unsafe { env.register_native_methods(&class, &methods) }
+        unsafe { env.register_native_methods(&main, &methods) }
     });
     if let Err(e) = r {
         log::warn!("activity natives not registered: {e}");
+        return false;
     }
+    true
 }
 
-/// The link the activity was started with (a VIEW intent), once: the
-/// intent is cleared so a recreated activity does not open it again.
-/// Not for restarts from the recents list.
+/// Collect the first VIEW link and switch the activity to live delivery.
+/// MainActivity serializes this transition with onNewIntent.
 pub fn take_launch_url(app: &AndroidApp) -> Option<String> {
-    const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: i32 = 0x0010_0000;
     // SAFETY: as in `register_natives`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr() as jobject;
     let r = vm.attach_current_thread(|env| -> Result<Option<String>, jni::errors::Error> {
         let activity = unsafe { JObject::from_raw(env, activity_ptr) };
-        let intent = env.call_method(&activity, jni_str!("getIntent"), jni_sig!("()Landroid/content/Intent;"), &[])?.l()?;
-        if intent.is_null() {
-            return Ok(None);
-        }
-        let flags = env.call_method(&intent, jni_str!("getFlags"), jni_sig!("()I"), &[])?.i()?;
-        let action = env.call_method(&intent, jni_str!("getAction"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-        let action = super::crash_native::jstr(env, action);
-        let data = env.call_method(&intent, jni_str!("getDataString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
-        let data = super::crash_native::jstr(env, data);
-        let blank = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
-        env.call_method(&activity, jni_str!("setIntent"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::from(&blank)])?;
-        if action != "android.intent.action.VIEW" || data.is_empty() || flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0 {
-            return Ok(None);
-        }
-        Ok(Some(data))
+        let data = env.call_method(&activity, jni_str!("takeLaunchUrl"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if data.is_null() { return Ok(None); }
+        Ok(external_view_url(&super::crash_native::jstr(env, data)))
     });
     match r {
         Ok(url) => url,
@@ -551,7 +733,7 @@ pub struct Published {
 }
 
 /// Run `f` with the JNI environment and the activity (None when JNI fails).
-fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> Result<T, jni::errors::Error>) -> Option<T> {
+pub(super) fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> Result<T, jni::errors::Error>) -> Option<T> {
     let app = app()?;
     // SAFETY: as in `register_natives`.
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
@@ -567,6 +749,29 @@ fn with_activity<T>(f: impl for<'a> FnOnce(&mut jni::Env<'a>, &JObject<'a>) -> R
             None
         }
     }
+}
+
+/// Read once in the main process, before any tabs or services are created.
+/// A missing activity or JNI failure keeps isolation enabled.
+pub(crate) fn allow_in_process_content() -> bool {
+    with_activity(|env, a| env.call_method(a, jni_str!("allowInProcessContent"), jni_sig!("()Z"), &[])?.z())
+        .unwrap_or(false)
+}
+
+/// Only Android's confirmation dialog can persist the opposite of the
+/// current mode. Nothing supplied by a document selects the new value.
+pub(super) fn confirm_isolation_change() {
+    let active = crate::lab::isolated();
+    with_activity(|env, a| {
+        env.call_method(a, jni_str!("confirmIsolationChange"), jni_sig!("(Z)V"), &[JValue::Bool(active)]).map(|_| ())
+    });
+}
+
+pub(super) fn save_isolation_change() -> bool {
+    let next = !crate::lab::isolated();
+    with_activity(|env, a| {
+        env.call_method(a, jni_str!("saveRendererMode"), jni_sig!("(Z)Z"), &[JValue::Bool(next)])?.z()
+    }).unwrap_or(false)
 }
 
 /// Hide (or show again) the system bars: a fullscreen page uses the

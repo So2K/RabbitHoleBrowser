@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded sandbox controls</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<h1><span class="badge">A</span> Sandbox and browser actions</h1>
+<p>Keep this page open with one tab. Try each orange control once.</p>
+<b>Scripts disabled</b>
+<iframe title="Static B" sandbox="allow-same-origin"
+        src="{{B_ORIGIN}}/embedded/privileges/static" style="height:54px"></iframe>
+<b>Scripts allowed, form blocked</b>
+<iframe title="Restricted B" sandbox="allow-scripts allow-same-origin"
+        src="{{B_ORIGIN}}/embedded/privileges/restricted" style="height:78px"></iframe>
+<b>Form allowed, separate window refused</b>
+<iframe title="Control B" src="{{B_ORIGIN}}/embedded/privileges/control" style="height:96px"></iframe>
+<b>Opaque sandbox and attachment should stay blank</b>
+<iframe title="Opaque B" sandbox="allow-scripts"
+        src="{{B_ORIGIN}}/embedded/privileges/opaque" style="height:50px"></iframe>
+<iframe title="Attachment" src="{{B_ORIGIN}}/embedded/privileges/attachment" style="height:50px"></iframe>
+</html>

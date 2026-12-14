@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Long menu · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<style>
+select{display:block;width:100%;margin-top:8px;font:inherit;padding:12px}
+</style>
+<header>
+  <h1>Long menu</h1>
+  <p>Drag the list and choose a row. The page should stay still.</p>
+</header>
+<label for="options">Choose a number</label>
+<select id="options"></select>
+<section>Selected row <b id="chosen">Waiting</b></section>
+<button id="change">Push a history entry</button>
+<section>Location <b id="location">Waiting</b></section>
+<main id="cards"></main>
+<script>
+const list = document.getElementById('options');
+for (let i=1; i<=80; i++) {
+    const option=document.createElement('option');
+    option.textContent='Option '+i;
+    option.value=String(i);
+    if (i===25) option.disabled=true;
+    if (i===35) option.selected=true;
+    list.appendChild(option);
+}
+function showSelection() {
+    document.getElementById('chosen').textContent=list.value;
+}
+list.addEventListener('change',showSelection);
+showSelection();
+function showLocation() {
+    document.getElementById('location').textContent=location.hash || 'Initial';
+}
+document.getElementById('change').addEventListener('click',()=>{
+    history.pushState({},'', '#changed');
+    showLocation();
+});
+window.addEventListener('popstate',showLocation);
+showLocation();
+for (let i=1;i<=30;i++) {
+    const row=document.createElement('article');
+    row.textContent='Page row '+i;
+    document.getElementById('cards').appendChild(row);
+}
+</script>
+</html>

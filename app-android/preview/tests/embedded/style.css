@@ -1,0 +1,18 @@
+* { box-sizing: border-box }
+body { margin: 8px; color: #172f2a; background: #e7f2eb; font: 14px/1.35 sans-serif }
+body.peer { background: #fff0dc }
+body.leaf { background: #e5eaff }
+h1 { margin: 0 0 4px; font-size: 19px }
+h2 { margin: 0 0 4px; font-size: 16px }
+p { margin: 5px 0 }
+nav { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 6px }
+a { color: #164783 }
+button { min-height: 36px; margin: 2px 3px 2px 0; padding: 2px 9px; font: inherit }
+iframe { display: block; width: 100%; margin: 4px 0; border: 2px solid #66361a }
+.badge { display: inline-block; padding: 2px 5px; background: #125748; color: white; font-weight: bold }
+.peer .badge { background: #783e19 }
+.leaf .badge { background: #33458b }
+.status { min-height: 19px; margin-block: 4px; font-size: 13px }
+.row { min-height: 54px; margin: 0; padding: 10px 4px; border-bottom: 1px solid #7e9c92 }
+.row:nth-child(even) { background: #ffffffa8 }
+.denied { color: #8d1717; background: #ffe2e2 }

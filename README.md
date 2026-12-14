@@ -21,12 +21,17 @@ _Both images were produced by RabbitHole's renderer: every pixel comes from its 
 > **Security notice.** RabbitHole is experimental. Avoid banking, email,
 > password managers and other sensitive accounts. The desktop GUI uses
 > sandboxed renderer processes by default on Linux, macOS and Windows x64
-> MSVC. Other Windows targets, Android and launches with `RH_MULTIPROCESS=0`
-> run tabs on threads in the browser process. The CLI and MCP interfaces
-> have different trust boundaries.
+> MSVC. The regular Android build in this tree uses
+> [isolated services](docs/android-frames.md) by default for tabs and
+> cross-site HTTP(S) frames. Turning off
+> [Site isolation](docs/android-frames.md#site-isolation-setting) in the app's
+> Settings runs Android web content in the browser process. Other Windows
+> targets and desktop launches with `RH_MULTIPROCESS=0` run tabs on threads
+> in the browser process. The CLI and MCP interfaces have different trust
+> boundaries.
 >
-> The desktop browser assigns sites to processes before navigation and
-> isolates supported cross-site frames. Pages of the same site can share a
+> The browser assigns sites to processes before navigation and isolates
+> supported cross-site frames. Pages of the same site can share a
 > process. Opaque response blocking still has compatibility limits. See the
 > [process model](docs/multiprocess.md#process-model) and
 > [how to report security issues privately](SECURITY.md).
@@ -131,17 +136,18 @@ process failure affects the tabs it hosts. The start-up log and
   attack surface.
 - **System decoders for some video.** AV1 and VP9 are decoded in Rust; H.264
   uses the system decoder (Media Foundation on Windows, VideoToolbox on macOS,
-  `AMediaCodec` on Android), so Linux has no H.264 for now. See
+  `AMediaCodec` on Android, where the browser process decodes for isolated
+  pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.69)
+## Status (v0.2.70)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
 | 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
-| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses threads | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
+| 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses isolated services by default in this tree | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Baseline hardening in progress. Optimizing tier planned | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
 
@@ -190,10 +196,11 @@ committed records.
 
 ## Known limitations
 
-- In desktop process mode, cross-site frames use temporary storage scoped
-  to the top document and embedded site. Embedded sign-in can fail. The browser may
-  reject a navigation or leave a frame blank when it reaches the process,
-  nesting or surface limits. See [process limits](docs/multiprocess.md#process-model).
+- In desktop process mode and on [Android](docs/android-frames.md),
+  cross-site frames use temporary storage scoped to the top document and
+  embedded site. Embedded sign-in can fail. The browser may reject a
+  navigation or leave a frame blank when it reaches the process, nesting
+  or surface limits. See [process limits](docs/multiprocess.md#process-model).
 - In desktop process mode, opening a single local file grants access to
   that file alone. To include sibling scripts, images or styles, open a dedicated
   folder containing only the intended files and follow the page link from

@@ -241,7 +241,22 @@ impl Listing {
     }
 }
 
-#[cfg(unix)]
+// Android has no local file grants: the app's files are not the user's
+// and isolated services read nothing from disk.
+#[cfg(target_os = "android")]
+mod platform {
+    use super::*;
+
+    pub(super) fn open(_root: Option<&File>, _path: &Path) -> Result<File> {
+        Err(denied())
+    }
+
+    pub(super) fn list(_file: &File, _listing: &mut Listing) -> Result<()> {
+        Err(denied())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 mod platform {
     use super::*;
     use std::ffi::{CStr, CString};

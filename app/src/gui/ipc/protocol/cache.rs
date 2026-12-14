@@ -5,17 +5,17 @@ use super::{CacheCall, CacheReply, Decode, Encode, Reader, WireError, Writer};
 use rabbithole_engine::script::{CacheEntry, CacheRow};
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 use super::super::{
     policy::{MAX_ORIGIN, MAX_URL},
     transport::MAX_PAYLOAD,
 };
 // Keep the wire codec available on targets without a renderer process.
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
 use super::super::wire::MAX_LEN as MAX_PAYLOAD;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
 const MAX_ORIGIN: usize = 4096;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
 const MAX_URL: usize = 64 * 1024;
 
 const MAX_ITEMS: usize = 65_536;

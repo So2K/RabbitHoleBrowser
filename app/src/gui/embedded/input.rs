@@ -1,6 +1,8 @@
 //! Input follows the browser's last composition. A missing, hidden or
 //! replaced target cannot redirect a pending release or text to its owner.
+//! Android adds touch drags: a drag latches to one child for its duration.
 
+use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
 use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
 use crate::gui::content::KeyInput;
@@ -38,11 +40,27 @@ pub(super) struct Input {
     hover: Cell<Option<Target>>,
     press: Cell<Option<(Target, u8)>>,
     keys: RefCell<Vec<String>>,
+    /// A press on a placeholder and where it started (CSS px).
+    hole: Cell<Option<(Key, Point)>>,
+    retry: Cell<Option<Key>>,
     wheel: Cell<Option<Wheel>>,
     root_scroll: Cell<Option<Point>>,
+    /// The child that took the current Android touch drag, if any.
+    #[cfg(target_os = "android")]
+    drag: Cell<Option<Route>>,
+    #[cfg(target_os = "android")]
+    vertical: Cell<bool>,
 }
 
+/// A tap moves less than this many CSS px between press and release.
+const TAP_SLOP: f32 = 12.0;
+
 impl Input {
+    pub(super) fn take_retry(&self) -> Option<Key> { self.retry.take() }
+    pub(super) fn has_retry(&self) -> bool { self.retry.get().is_some() }
+    #[cfg(test)]
+    pub(super) fn request_retry(&self, key: Key) { self.retry.set(Some(key)); }
+
     fn focus(&self, target: Target) {
         if self.focus.replace(target) != target {
             self.keys.borrow_mut().clear();
@@ -74,6 +92,8 @@ impl Input {
             if owner == target { self.press.set(Some((Target::Blocked, button))); }
         }
         if self.wheel.get().is_some_and(|w| w.route == route) { self.wheel.set(None); }
+        #[cfg(target_os = "android")]
+        if self.drag.get() == Some(route) { self.drag.set(None); }
     }
 
     // Repeats and releases belong to the same focus as the original press.
@@ -93,8 +113,8 @@ impl Input {
         true
     }
 
-    // Only a recent physical wheel gesture can authorize a child to
-    // request viewport scrolling. Never let a renderer invent momentum.
+    // Only a recent physical wheel or touch gesture can authorize a child
+    // to request viewport scrolling. Never let a renderer invent momentum.
     fn allowance(&self, route: Route, dx: f32, dy: f32) {
         let (x, y) = self.balance(route);
         self.wheel.set(Some(Wheel {
@@ -136,16 +156,28 @@ impl Document {
     }
 
     fn ready(&self, layer: Placement) -> bool {
+        // Android may hold a flattened raster at its painted scroll. Input
+        // must then wait until that raster matches the child's scroll.
+        #[cfg(target_os = "android")]
+        return layer.interactive && self.url.is_some() && self.frame.as_ref().is_some_and(|f| {
+            !crate::gui::touch::stale_scroll(f.hold_scroll, f.scroll, self.scroll, f.scale)
+        });
         // Desktop reuses a shifted raster. Compare with the scroll used to
         // compose that raster, which may differ from its original paint.
-        layer.interactive && self.url.is_some() && self.scroll == layer.scroll
-            && self.frame.as_ref().is_some_and(|f| (f.scale - self.view.scale).abs() < 0.001)
+        #[cfg(not(target_os = "android"))]
+        return layer.interactive && self.url.is_some() && self.scroll == layer.scroll
+            && self.frame.as_ref().is_some_and(|f| (f.scale - self.view.scale).abs() < 0.001);
     }
 }
 
 impl Tree {
     fn document(&self, route: Route) -> Option<&Document> {
         self.nodes[self.position(route)?].document.as_ref()
+    }
+
+    fn hole_at(&self, (x, y): Point, scroll: Point) -> Option<super::placeholder::Hole> {
+        if !PLACEHOLDERS || !x.is_finite() || !y.is_finite() { return None; }
+        self.display.hole_at(x, y, scroll)
     }
 
     fn target(&self, (x, y): Point, scroll: Point) -> Target {
@@ -177,6 +209,56 @@ impl Tree {
         if !doc.ready(hit) { return None; }
         let (x, y) = self.display.point(hit, x, y);
         Some((doc, x, y))
+    }
+
+    /// Android synthesizes the click on UP. Both ends of the gesture
+    /// must refer to the same worker and visible document point.
+    #[cfg(target_os = "android")]
+    pub(in crate::gui) fn touch_target(&self, css: Point, scroll: Point) -> Option<(u64, i32, i32)> {
+        match self.target(css, scroll) {
+            Target::Root => Some((0, 0, 0)),
+            Target::Blocked => None,
+            Target::Child(route) => {
+                let hit = self.display.layer(route)?;
+                let doc = self.document(route)?;
+                let (x, y) = self.display.point(hit, css.0, css.1);
+                Some((route.epoch, ((x + doc.scroll.0) * doc.view.scale).round() as i32,
+                      ((y + doc.scroll.1) * doc.view.scale).round() as i32))
+            }
+        }
+    }
+
+    /// Where the Android soft keyboard must keep the focused child editor.
+    #[cfg(target_os = "android")]
+    pub(in crate::gui) fn editor_y(&self, scroll: Point) -> Option<f32> {
+        let Target::Child(route) = self.input.focus.get() else { return None };
+        if !self.document(route)?.state.editing || !self.display.current(scroll) { return None; }
+        self.display.exposed(route, self.input.point.get())
+    }
+
+    /// Pick the child that takes an Android touch drag. An unscrollable
+    /// nested frame yields to its closest scrollable ancestor, even when
+    /// both live in different processes.
+    #[cfg(target_os = "android")]
+    pub(in crate::gui) fn begin_scroll(&self, css: Point, scroll: Point, vertical: bool) -> bool {
+        self.input.drag.set(None);
+        self.input.wheel.set(None);
+        self.input.vertical.set(vertical);
+        let mut layer = self.display.hit(css.0, css.1, scroll);
+        while let Some(hit) = layer.filter(|h| h.interactive) {
+            let Some(pos) = self.position(hit.route) else { return false };
+            let Some(doc) = &self.nodes[pos].document else { return false };
+            let (mx, my) = doc.bounds();
+            let viewport = if vertical { !doc.state.scroll_lock_y && my > 0.0 } else { !doc.state.scroll_lock_x && mx > 0.0 };
+            let local = self.display.point(hit, css.0, css.1);
+            let inner = doc.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(local, doc.scroll, vertical));
+            if viewport || inner {
+                self.input.drag.set(Some(hit.route));
+                return true;
+            }
+            layer = self.display.layer(self.nodes[pos].owner);
+        }
+        false
     }
 
     pub(in crate::gui) fn root_state(&self, mut state: PageState) -> PageState {
@@ -294,6 +376,15 @@ impl Tree {
                 return true;
             }
             &ToContent::PointerDown { x, y, button, mods, click_count } => {
+                self.input.hole.set(None);
+                if let Some(hole) = self.hole_at((x, y), scroll) {
+                    // Browser chrome: the parent renderer never sees this press.
+                    self.input.wheel.set(None);
+                    self.hover(None, root, mods);
+                    self.input.press.set(Some((Target::Blocked, button)));
+                    if button == 0 && hole.retry { self.input.hole.set(Some((hole.key, (x, y)))); }
+                    return true;
+                }
                 let target = self.target((x, y), scroll);
                 self.input.wheel.set(None);
                 self.hover(Some(target), root, mods);
@@ -315,6 +406,13 @@ impl Tree {
             }
             &ToContent::PointerUp { x, y, button, mods, inside } => {
                 let Some((owner, pressed)) = self.input.press.take() else { return true };
+                if let Some((key, (x0, y0))) = self.input.hole.take() {
+                    let tap = pressed == button && inside && (x - x0).hypot(y - y0) <= TAP_SLOP;
+                    if tap && self.hole_at((x, y), scroll).is_some_and(|h| h.key == key) {
+                        self.input.retry.set(Some(key));
+                    }
+                    return true;
+                }
                 if pressed != button { return true; }
                 let over_owner = inside && self.target((x, y), scroll) == owner;
                 let cancel = ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false };
@@ -332,6 +430,10 @@ impl Tree {
                 return true;
             }
             &ToContent::PointerMove { x, y, mods } => {
+                if self.hole_at((x, y), scroll).is_some() {
+                    self.hover(None, root, mods);
+                    return true;
+                }
                 let target = self.target((x, y), scroll);
                 if self.input.press.get().is_some_and(|(owner, _)| owner != target) {
                     self.hover(None, root, mods);
@@ -344,6 +446,20 @@ impl Tree {
                     }
                 }
                 return target != Target::Root;
+            }
+            #[cfg(target_os = "android")]
+            &ToContent::TouchScroll { x, y, dx, dy } => {
+                let Some(route) = self.input.drag.get() else { return false };
+                if let (Some(p), Some(doc)) = (self.display.layer(route), self.document(route)) {
+                    let (x, y) = self.display.point(p, x, y);
+                    let (dx, dy) = crate::gui::touch::frame_step(self.input.vertical.get(), dx, dy);
+                    self.input.allowance(route, dx, dy);
+                    doc.handle.send(ToContent::TouchScroll {
+                        x: x.clamp(0.0, doc.view.viewport.width),
+                        y: y.clamp(0.0, doc.view.viewport.height), dx, dy,
+                    });
+                    return true;
+                }
             }
             &ToContent::Wheel { x, y, dx, dy, mods, scrolled } => {
                 self.input.select_intent.set(None);
@@ -395,6 +511,9 @@ impl Tree {
     pub(super) fn scroll_by(&mut self, app: &mut App, pos: usize, dx: f32, dy: f32) {
         let Some(tab) = app.tab() else { return };
         let Some(route) = self.nodes[pos].route() else { return };
+        // An Android drag moves the page between compositions. The gesture
+        // allowance below still bounds what a child can hand back.
+        #[cfg(not(target_os = "android"))]
         if !self.display.current(tab.scroll) || self.display.interactive(route) != Some(true) { return; }
         let (mut dx, mut dy) = self.input.consume(route, dx, dy);
         // Chain only the unconsumed portion up the browser's owner tree.

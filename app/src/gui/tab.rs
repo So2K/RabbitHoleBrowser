@@ -38,6 +38,12 @@ pub struct FindState {
     pub current: usize,
 }
 
+/// A monotonic recency stamp: tab eviction on a full renderer pool takes the lowest.
+pub(super) fn next_use_stamp() -> u64 {
+    static CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Tab {
     pub id: u64,
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
@@ -45,7 +51,7 @@ pub struct Tab {
     pub pinned: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub(super) embeds: super::embedded::Tree,
     /// No content thread on purpose (restored in the background or
     /// dropped to free memory): it starts and loads the current history
@@ -70,6 +76,8 @@ pub struct Tab {
     pub retry_push: bool,
     /// A native notice has no content process or interactive page beneath it.
     pub(super) isolation_notice: Option<super::site_navigation::Notice>,
+    /// When the tab last became or stopped being the active one (`next_use_stamp`).
+    pub(super) last_used: u64,
     /// Latest painted frame.
     pub frame: Option<Frame>,
     pub title: String,
@@ -126,7 +134,7 @@ impl Tab {
             id,
             pinned: false,
             content: None,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),
             discarded: false,
             restore_scroll: None,
@@ -137,6 +145,7 @@ impl Tab {
             initial_get: None,
             retry_push: false,
             isolation_notice: None,
+            last_used: next_use_stamp(),
             frame: None,
             title: String::from("New tab"),
             current_url: None,
@@ -168,7 +177,7 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
             c.send(msg);
@@ -281,7 +290,7 @@ impl Tab {
 
     /// Clear per-page UI state when a new document replaces the old one.
     pub fn reset_page_state(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.embeds = Default::default(); }
         self.find.count = 0;
         self.find.current = 0;

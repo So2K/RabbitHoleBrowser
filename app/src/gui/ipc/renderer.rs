@@ -1,6 +1,6 @@
 //! The renderer process (`rabbithole --renderer`): hosts content workers for
-//! tabs the browser starts in it and talks to the browser over the inherited
-//! channel (fd 3). See docs/multiprocess.md.
+//! tabs the browser starts in it and talks to the browser over a private
+//! channel, supplied by Binder on Android. See docs/multiprocess.md.
 //!
 //! Threads: the main thread reads the channel and starts workers; one writer
 //! thread drains an mpsc queue into the channel (workers never block on the
@@ -20,6 +20,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use super::OwnedFd;
+#[cfg(not(target_os = "android"))]
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
@@ -30,6 +31,7 @@ use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, Coo
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
 use rabbithole_engine::{Loader, LocalStorage, StorageBroker};
 
+#[cfg(not(target_os = "android"))]
 use super::child::channel_from_inherited_fd;
 use super::codec::{encode_frame, video_size_ok, VideoInfo};
 use super::policy;
@@ -43,6 +45,10 @@ use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
 use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
 use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
+
+#[cfg(target_os = "android")]
+#[path = "android/pressure.rs"]
+mod pressure;
 
 /// Most shared buffers per tab.
 const MAX_BUFFERS: usize = 3;
@@ -256,7 +262,7 @@ impl FdLink {
         Some(buffer)
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     fn alloc(&self, tab: u64, epoch: u64, kind: u8, stream: u32, len: usize) -> Option<(u32, SharedBuffer)> {
         let (buffer, fd) = self.request(Some((tab, epoch, kind, stream)), |id| ToBrowser::AllocBuffer { id, tab, epoch, kind, stream, len: len as u64 })?;
         match SharedBuffer::map_readwrite(fd?, len) {
@@ -979,12 +985,18 @@ struct Slot {
     buf: SharedBuffer,
     /// The browser still shows a frame backed by it.
     busy: bool,
+    #[cfg(any(target_os = "android", test))]
+    retire_on_release: bool,
 }
 
 /// The shared buffers of one tab (created by the browser, mapped here).
 #[derive(Default)]
 struct Pool {
     slots: Vec<Slot>,
+    /// Only the tab worker allocates. A trim can arrive on the IPC reader
+    /// while that worker waits for the browser to grant a buffer.
+    #[cfg(any(target_os = "android", test))]
+    trim_during_allocation: bool,
 }
 
 /// A buffer is reused for frames of about its size.
@@ -1005,12 +1017,40 @@ impl Pool {
         self.slots.len() < MAX_BUFFERS
     }
 
+    fn begin_allocation(&mut self) -> bool {
+        #[cfg(any(target_os = "android", test))]
+        { self.trim_during_allocation = false; }
+        self.has_room()
+    }
+
     fn add(&mut self, id: u32, buf: SharedBuffer) {
-        self.slots.push(Slot { id, buf, busy: false });
+        self.slots.push(Slot {
+            id, buf, busy: false,
+            #[cfg(any(target_os = "android", test))]
+            retire_on_release: self.trim_during_allocation,
+        });
+    }
+
+    /// Return idle grants immediately. A frame already being prepared or
+    /// displayed keeps its grant until the browser releases that frame.
+    #[cfg(any(target_os = "android", test))]
+    fn trim_memory(&mut self) -> Vec<u32> {
+        self.trim_during_allocation = true;
+        let mut free = Vec::new();
+        self.slots.retain_mut(|slot| {
+            if slot.busy {
+                slot.retire_on_release = true;
+            } else {
+                free.push(slot.id);
+            }
+            slot.busy
+        });
+        free
     }
 
     /// Copy `pixels` into a free buffer of fitting size and mark it busy.
-    /// Returns the buffer id and its length; None when no buffer is free.
+    /// Android snapshots just the written pixels. Other mapped-buffer
+    /// transports announce the grant length.
     fn put(&mut self, pixels: &[u32]) -> Option<(u32, usize)> {
         let bytes = pixels.len().checked_mul(4)?;
         if bytes == 0 {
@@ -1019,13 +1059,20 @@ impl Pool {
         let slot = self.slots.iter_mut().find(|s| !s.busy && fits(s.buf.len(), bytes))?;
         slot.buf.as_mut_slice_u32()[..pixels.len()].copy_from_slice(pixels);
         slot.busy = true;
-        Some((slot.id, slot.buf.len()))
+        let len = if cfg!(target_os = "android") { bytes } else { slot.buf.len() };
+        Some((slot.id, len))
     }
 
-    fn release(&mut self, id: u32) {
-        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
-            slot.busy = false;
+    /// True when the grant was retired and the browser can free it.
+    fn release(&mut self, id: u32) -> bool {
+        let Some(index) = self.slots.iter().position(|s| s.id == id) else { return false };
+        #[cfg(any(target_os = "android", test))]
+        if self.slots[index].retire_on_release {
+            self.slots.swap_remove(index);
+            return true;
         }
+        self.slots[index].busy = false;
+        false
     }
 }
 
@@ -1033,7 +1080,7 @@ impl Pool {
 /// the browser creates (one round trip; the pool keeps it for the next
 /// frames). None: paint inline (no buffer free, the browser refused, or it
 /// did not answer).
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> Option<(u32, usize)> {
     let bytes = pixels.len().checked_mul(4).filter(|b| *b > 0)?;
     {
@@ -1044,7 +1091,7 @@ fn put_frame(ctx: &TabCtx, out: &Out, tab: u64, epoch: u64, pixels: &[u32]) -> O
         if let Some(placed) = pool.put(pixels) {
             return Some(placed);
         }
-        if !pool.has_room() {
+        if !pool.begin_allocation() {
             return None;
         }
     }
@@ -1143,7 +1190,7 @@ static VIDEO_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct VideoSlot {
     id: u32,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buf: SharedBuffer,
     #[cfg(target_os = "macos")]
     capacity: usize,
@@ -1153,7 +1200,7 @@ struct VideoSlot {
 
 impl VideoSlot {
     fn len(&self) -> usize {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         { self.buf.len() }
         #[cfg(target_os = "macos")]
         { self.capacity }
@@ -1306,7 +1353,7 @@ impl VideoState {
             let Some(link) = FD_LINK.get() else { return };
             #[cfg(target_os = "macos")]
             let Some(id) = link.credit(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
-            #[cfg(any(target_os = "linux", windows))]
+            #[cfg(any(target_os = "linux", target_os = "android", windows))]
             let Some((id, buf)) = link.alloc(tab, epoch, BUFFER_VIDEO, stream, bytes) else { return };
             st = lock(&self.inner);
             if st.stream != stream || st.slots.len() >= MAX_VIDEO_BUFFERS || st.sent_serial == Some(serial) {
@@ -1316,22 +1363,22 @@ impl VideoState {
                 return;
             }
             VIDEO_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
+            st.slots.push(VideoSlot { id, #[cfg(any(target_os = "linux", target_os = "android", windows))] buf, #[cfg(target_os = "macos")] capacity: bytes, busy: false });
             index = Some(st.slots.len() - 1);
         }
         let Some(index) = index else { return };
         let started = std::time::Instant::now();
         let slot = &mut st.slots[index];
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         slot.buf.as_mut_bytes()[..bytes].copy_from_slice(&pic.rgba);
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         let copy = started.elapsed();
         slot.busy = true;
         let (id, len) = (slot.id, slot.len());
         st.sent_serial = Some(serial);
         st.seq += 1;
         let seq = st.seq;
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         st.record_copy(copy, pic.width, pic.height, "copy_avg_us");
         drop(st);
         #[cfg(target_os = "macos")]
@@ -1486,7 +1533,7 @@ impl Drop for RemoteAudioOutput {
 
 struct TabCtx {
     inbox: Sender<Inbox>,
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pool: Mutex<Pool>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
@@ -1518,6 +1565,8 @@ impl Proc {
         // copies when a tab enables blocking (no profile file is read).
         rabbithole_engine::net::blocker::set_list_overrides(filter_lists);
         let mut loader = Loader::new();
+        #[cfg(target_os = "android")]
+        crate::gui::memlog::apply_device_limits(&loader);
         // Network, cookies, the HTTP cache and the blocker are the browser's.
         use_browser(&mut loader.fetcher, &self.net, &self.rpc);
         // localStorage and IndexedDB data are the browser's, per origin.
@@ -1577,7 +1626,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1613,6 +1662,17 @@ impl Proc {
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
         let ctx = lock(&self.tabs).get(&(tab, epoch)).cloned();
         if let Some(ctx) = ctx {
+            #[cfg(target_os = "android")]
+            if matches!(msg, ToContent::TrimMemory)
+                || (crate::lab::isolated_browser() && matches!(msg, ToContent::SetActive(false)))
+            {
+                // Queue frees under the pool lock so a new allocation from
+                // the worker cannot overtake the retirement of these grants.
+                let mut pool = lock(&ctx.pool);
+                for buffer in pool.trim_memory() {
+                    self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
+                }
+            }
             let _ = ctx.inbox.send(Inbox::Ui(msg));
         }
     }
@@ -1663,10 +1723,11 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // One layer at most (see `run`); the engine paints any other video.
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     let meta = {
         let meta = frame_metadata(&frame, video.as_ref());
-        // Frame wire header: tag, tab, epoch, buffer, length, meta-vector length.
+        // Check before taking a grant. A discarded message cannot return
+        // its credit to the pool. The header includes the vector length.
         const FRAME_HEADER: usize = 4 + 8 + 8 + 4 + 8 + 8;
         if meta.len() > super::transport::MAX_PAYLOAD - FRAME_HEADER { return; }
         meta
@@ -1687,6 +1748,8 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
                 });
                 queue_shared_frame(out, &ctx.pool, reserved, w.buf, super::transport::MAX_PAYLOAD);
             }
+            #[cfg(target_os = "android")]
+            out.send(&ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta });
             #[cfg(target_os = "macos")]
             {
                 let msg = ToBrowser::Frame { tab, epoch, buffer, buffer_len: buffer_len as u64, meta };
@@ -1696,7 +1759,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
                 let _ = out.0.send(Outbound::Frame { route, canvas: frame.canvas, payload: to_bytes(&msg) });
             }
         }
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         None => out.send(&ToBrowser::FromTab { tab, epoch, msg: FromContent::Frame(frame) }),
         #[cfg(target_os = "macos")]
         None => {}
@@ -1734,9 +1797,18 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
 
 /// Reports busy transitions of every tab, sampled.
 fn busy_loop(proc: Arc<Proc>) {
+    #[cfg(target_os = "android")]
+    let mut last_trim = None;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         let tabs: Vec<_> = lock(&proc.tabs).iter().map(|(k, v)| (*k, v.clone())).collect();
+        #[cfg(target_os = "android")]
+        if !tabs.is_empty() && pressure::take(&mut last_trim) {
+            log::info!("isolated service memory warning");
+            for ((tab, epoch), _) in &tabs {
+                proc.to_tab(*tab, *epoch, ToContent::TrimMemory);
+            }
+        }
         for ((tab, epoch), ctx) in tabs {
             let now = ctx.busy.load(Ordering::Relaxed);
             if ctx.last_busy.swap(now, Ordering::Relaxed) != now {
@@ -1765,7 +1837,11 @@ fn warm_up_and_sandbox(out: &Out) -> Result<(), i32> {
         eprintln!("rabbithole renderer: invalid Windows sandbox: {e}");
         EXIT_SANDBOX
     })?;
-    #[cfg(unix)]
+    // Android has already entered the isolated service. Only the internal
+    // service can take this path, after the Binder and OS permission checks.
+    #[cfg(target_os = "android")]
+    let layers = vec![super::child::SANDBOX.to_owned()];
+    #[cfg(all(unix, not(target_os = "android")))]
     let layers = match rabbithole_sandbox::enter_renderer_sandbox() {
         Ok(rabbithole_sandbox::Status::Applied { layers }) => {
             layers.into_iter().map(str::to_string).collect()
@@ -1804,12 +1880,21 @@ fn start_threads(proc: &Arc<Proc>, channel: &Arc<Channel>, rx: Receiver<Outbound
 }
 
 /// Entry point of `rabbithole --renderer`.
+#[cfg(not(target_os = "android"))]
 pub fn main() -> ExitCode {
     ExitCode::from(run() as u8)
 }
 
 /// Runs the renderer until the browser closes the channel; the exit code.
-pub fn run() -> i32 {
+pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
+    #[cfg(target_os = "android")]
+    if crate::lab::isolated_browser() {
+        rabbithole_engine::script::disable_avc_in_isolated_renderer();
+    }
+    crate::gui::scrollstats::content_process();
+    #[cfg(target_os = "android")]
+    let channel = socket;
+    #[cfg(not(target_os = "android"))]
     let channel = match channel_from_inherited_fd() {
         Ok(channel) => channel,
         Err(e) => {
@@ -1822,11 +1907,14 @@ pub fn run() -> i32 {
         Ok(None) => return 0,
         Err(code) => return code,
     };
+    // The protected script parser is a desktop process type. An Android
+    // isolated service is always a renderer.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if first.kind == super::orb_parser::START {
         return super::orb_parser::run(channel, first);
     }
     // Renderers keep no disk cache (the browser owns it, and runs every request):
-    // set before any Fetcher exists, while this is the only thread.
+    // set before any Fetcher or renderer worker exists.
     std::env::set_var("RH_DISK_CACHE", "0");
     // The renderer protocol carries one video layer per frame: without the
     // video fast path only a lone video becomes a layer and the others are
@@ -1869,11 +1957,24 @@ pub fn run() -> i32 {
                 return 3;
             }
         };
+        #[cfg(target_os = "android")]
+        if pending_threads.is_some() != matches!(&decoded, ToRenderer::Hello { .. })
+            || message.fds.len() > usize::from(matches!(&decoded, ToRenderer::Granted { .. }))
+        {
+            log::error!("Invalid Android renderer handshake or descriptor count");
+            return 3;
+        }
         match decoded {
-            ToRenderer::Hello { filter_lists, private } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
                 if let Some(rx) = pending_threads.take() {
                     proc.hello(filter_lists, private);
+                    // H.264 is decoded by the browser; `avc` is its capability.
+                    #[cfg(target_os = "android")]
+                    if crate::lab::isolated_browser() {
+                        let out = proc.out.clone();
+                        super::avc::install(Arc::new(move |m: &ToBrowser| out.send(m)), avc);
+                    }
                     if let Err(code) = warm_up_and_sandbox(&proc.out) {
                         return code;
                     }
@@ -1892,6 +1993,13 @@ pub fn run() -> i32 {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     #[cfg(any(target_os = "linux", windows))]
                     lock(&ctx.pool).release(buffer);
+                    #[cfg(target_os = "android")]
+                    {
+                        let mut pool = lock(&ctx.pool);
+                        if pool.release(buffer) {
+                            proc.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     ctx.frame_credits.release(buffer);
                 }
@@ -1938,6 +2046,13 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
             if let Some(link) = AUDIO_LINK.get() {
                 link.credit(stream, frames, latency_s);
             }
+        }
+        // Answers of the browser's H.264 decoders (isolated Android renderer).
+        ToRenderer::Avc(reply) => {
+            #[cfg(target_os = "android")]
+            super::avc::deliver(reply);
+            #[cfg(not(target_os = "android"))]
+            let _ = reply;
         }
         ToRenderer::Hello { .. }
         | ToRenderer::StartTab { .. }
@@ -2277,6 +2392,46 @@ mod tests {
         let (big_id, big_len) = pool.put(&big).unwrap();
         assert_eq!((big_id, big_len), (9, 4000));
         assert!(pool.slots.len() <= MAX_BUFFERS);
+    }
+
+    #[test]
+    fn trim_retires_idle_displayed_and_pending_grants() {
+        let mut pool = Pool::default();
+        let pixels = [0u32; 100];
+        pool.add(1, granted(400));
+        assert_eq!(pool.put(&pixels), Some((1, 400)));
+        pool.add(2, granted(400));
+        assert_eq!(pool.put(&pixels), Some((2, 400)));
+
+        assert!(pool.begin_allocation());
+        assert!(!pool.release(2));
+        assert_eq!(pool.trim_memory(), vec![2]);
+        assert!(pool.trim_memory().is_empty());
+        // The outstanding allocation can still deliver its frame.
+        pool.add(3, granted(400));
+        assert_eq!(pool.put(&pixels), Some((3, 400)));
+
+        // A fresh allocation after the trim stays reusable, even while
+        // both pre-trim frames are still waiting for their releases.
+        assert!(pool.begin_allocation());
+        pool.add(4, granted(400));
+        assert_eq!(pool.put(&pixels), Some((4, 400)));
+        assert!(!pool.release(4));
+        assert!(pool.release(1));
+        assert!(pool.release(3));
+        assert!(!pool.release(3));
+        assert_eq!(pool.put(&pixels), Some((4, 400)));
+    }
+
+    #[test]
+    fn smaller_frame_in_a_reused_grant_reports_its_transport_length() {
+        let mut pool = Pool::default();
+        pool.add(1, granted(800));
+        assert_eq!(pool.put(&[1u32; 200]), Some((1, 800)));
+        assert!(!pool.release(1));
+        let len = if cfg!(target_os = "android") { 400 } else { 800 };
+        assert_eq!(pool.put(&[2u32; 100]), Some((1, len)));
+        assert_eq!(pool.slots[0].buf.len(), 800);
     }
 
     /// Prints numbers only: the CPU-side cost of handing one 1080p picture

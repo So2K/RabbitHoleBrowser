@@ -200,6 +200,39 @@ impl Pixels {
     }
 }
 
+/// Raster bytes of all overlay layers of one Android frame (8 MiB: a
+/// sticky advert box and a fixed banner fit beside each other).
+#[cfg(any(test, target_os = "android"))]
+pub(crate) const MOBILE_LAYER_BYTES: usize = 8 << 20;
+
+/// The same overlay storage and compositing limits apply during initial
+/// staging, when combining cached and new layers, and in the browser.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) struct MobileLayerBudget {
+    remaining: usize,
+    bands: usize,
+    work: rabbithole_engine::layout::paint::SolidBudget,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl MobileLayerBudget {
+    pub(crate) fn new() -> Self {
+        // Even many single-pixel runs must fit an independent limit on
+        // per-band allocations and dispatches across the whole frame.
+        Self { remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
+    }
+
+    pub(crate) fn remaining(&self) -> usize { self.remaining }
+    pub(crate) fn remaining_bands(&self) -> usize { self.bands }
+
+    pub(crate) fn charge(&mut self, layer: &PageLayer) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(layer.approx_bytes())?;
+        self.bands = self.bands.checked_sub(layer.band_list().len())?;
+        for &band in layer.solid_bands() { self.work.charge(band)?; }
+        Some(())
+    }
+}
+
 /// A painted region of the page, taller than the viewport (overscan) so
 /// the UI can scroll it before the content thread repaints.
 #[derive(Clone)]
@@ -220,8 +253,12 @@ pub struct Frame {
     pub scale: f32,
     /// Page scroll the frame was painted for (fixed boxes sit there).
     pub scroll: (f32, f32),
+    /// A large overlay was flattened into these pixels. Moving the old
+    /// raster would move the overlay with the document until repaint.
+    #[cfg(target_os = "android")]
+    pub hold_scroll: bool,
     /// Only composite remote children belonging to this layout snapshot.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub remote_revision: u64,
     /// Document size (CSS px).
     pub content: (f32, f32),
@@ -257,6 +294,8 @@ impl Frame {
     /// Scale the frame is shown at and where its canvas' top-left corner
     /// lands in the window (device px).
     fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll } else { scroll };
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
@@ -275,17 +314,25 @@ impl Frame {
     /// `dst` (device px): the frame shifted by the scroll difference, the
     /// page background where it has no pixels.
     pub fn present(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        self.present_within(dst, area, area, scroll, scale)
+    }
+
+    /// Like [`Frame::present`], but write only the pixels inside `clip`
+    /// (a part of `area`; the frame is placed by `area` as before). Video
+    /// layers are composited over the whole area.
+    pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         let (s, x, y) = self.placement(area, scroll, scale);
-        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, area) {
-            dst.fill_rect(area, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
+        let clip = clip.intersect(&area);
+        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, clip) {
+            dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, area);
+        blit_clipped(dst, &self.canvas, x as i32, y as i32, clip);
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
             let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
             let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
             for layer in &self.layers {
-                layer.paint(dst, area, layer.position(area, canvas, painted, scroll, s));
+                layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
             }
         }
         if scroll == self.scroll && scale == self.scale {
@@ -304,6 +351,8 @@ impl Frame {
     /// Device px of a viewport `vh` CSS px tall at vertical `scroll` that the
     /// frame's canvas does not cover (page edges do not count).
     pub fn missing_px(&self, vh: f32, scroll: f32, scale: f32) -> f32 {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
         let covered_bottom = self.origin.1 + self.canvas.height as f32 / s;
@@ -366,10 +415,19 @@ pub fn blit_clipped(dst: &mut Canvas, src: &Pixels, x: i32, y: i32, clip: Rect) 
     let sw = src.width as usize;
     let dw = dst.width as usize;
     let n = (x1 - x0) as usize;
+    let pixels: &[u32] = &src.data;
+    if n == sw && n == dw {
+        // A vertical scroll usually copies whole scanlines. Resolve the
+        // shared snapshot once and pass one contiguous range to memcpy.
+        let start = (y0 - y) as usize * sw;
+        let count = (y1 - y0) as usize * sw;
+        dst.data[y0 as usize * dw..y1 as usize * dw].copy_from_slice(&pixels[start..start + count]);
+        return;
+    }
     for py in y0..y1 {
         let srow = (py - y) as usize * sw + (x0 - x) as usize;
         let drow = py as usize * dw + x0 as usize;
-        dst.data[drow..drow + n].copy_from_slice(&src.data[srow..srow + n]);
+        dst.data[drow..drow + n].copy_from_slice(&pixels[srow..srow + n]);
     }
 }
 
@@ -394,6 +452,28 @@ mod container_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_width_blit_reads_one_snapshot_and_only_the_visible_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Source(Vec<u32>, AtomicUsize);
+        impl PixelSource for Source {
+            fn pixels(&self) -> &[u32] {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                &self.0
+            }
+        }
+        let source = Arc::new(Source((0..32).collect(), AtomicUsize::new(0)));
+        let src = Pixels { width: 4, height: 8, data: PixelData::shared(source.clone(), 32) };
+        let mut dst = Canvas::new(4, 6);
+        dst.data.fill(99);
+        source.1.store(0, Ordering::Relaxed);
+        blit_clipped(&mut dst, &src, 0, -2, Rect::new(0.0, 1.0, 4.0, 4.0));
+        assert_eq!(source.1.load(Ordering::Relaxed), 1);
+        assert_eq!(&dst.data[..4], &[99; 4]);
+        assert_eq!(&dst.data[4..20], &source.0[12..28]);
+        assert_eq!(&dst.data[20..], &[99; 4]);
+    }
 
     #[test]
     fn blit_respects_clip_and_offsets() {
@@ -426,10 +506,14 @@ mod tests {
             origin: (0.0, 50.0),
             scale: 1.0,
             scroll: (0.0, 60.0),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::WHITE,
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
@@ -451,10 +535,14 @@ mod tests {
             origin: (0.0, origin_y),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 0,
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
+            #[cfg(target_os = "android")]
+            hold_scroll: false,
+            #[cfg(target_os = "android")]
+            remote_revision: 0,
             layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels

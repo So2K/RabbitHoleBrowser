@@ -20,9 +20,9 @@ impl App {
         // content rect (below the status bar, above the keyboard).
         #[cfg(target_os = "android")]
         let (full, origin) = {
-            let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(size);
-            let (l, t, _, _) = super::android::content_rect(full);
-            (full, (l.max(0) as usize, t.max(0) as usize))
+            let window = self.android_window();
+            let (l, t, _, _) = window.rect;
+            (window.full, (l as usize, t as usize))
         };
         #[cfg(not(target_os = "android"))]
         let full = size;
@@ -30,15 +30,45 @@ impl App {
         if w == 0 || h == 0 || self.surface.is_none() || self.hidden {
             return;
         }
-        if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
-            return;
+        // Android: the geometry is set once per surface and size (the call
+        // can wait for the window's lock while a frame is being queued).
+        #[cfg(target_os = "android")]
+        let resize = self.surface_geometry != Some((nw, nh));
+        #[cfg(not(target_os = "android"))]
+        let resize = true;
+        if resize {
+            if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
+                return;
+            }
+            #[cfg(target_os = "android")]
+            { self.surface_geometry = Some((nw, nh)); }
         }
         use rabbithole_engine::script::perf::{self, Counter};
+        // Android: the present thread copies the canvas into the window
+        // buffer. Otherwise (or after it failed) the UI does it below.
+        #[cfg(target_os = "android")]
+        let threaded = perf::fast_path() && super::android_present::threaded() && self.presenter.available() && !self.presenter.take_failed();
+        #[cfg(target_os = "android")]
+        if !self.presenter.begin(&mut self.canvas, threaded, redraw_soon) {
+            return;
+        }
         perf::add(Counter::Redraws, 1);
         rabbithole_engine::gfx::set_video_fast(perf::fast_path());
         let compose = perf::timer(Counter::ComposeNs);
         let picture = self.paint(w, h);
         drop(compose);
+        #[cfg(target_os = "android")]
+        if threaded {
+            if let Some(window) = self.window.clone() {
+                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let size = (full.width as usize, full.height as usize);
+                if self.presenter.finish(&window, &mut self.canvas, size, origin, bg, redraw_soon) {
+                    if let Some((timing, path)) = picture { timing.composited(path); }
+                    self.log_video_summary();
+                    return;
+                }
+            }
+        }
         // Android: one pass from the canvas into the window buffer.
         #[cfg(target_os = "android")]
         if perf::fast_path() {
@@ -86,6 +116,20 @@ impl App {
         self.log_video_summary();
     }
 
+    /// Android: whether a redraw can paint now. False while both canvas
+    /// buffers are with the present thread, which asks for the redraw
+    /// again when one comes back (so animations do not spin meanwhile).
+    pub(crate) fn frame_ready(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            use rabbithole_engine::script::perf;
+            if perf::fast_path() && super::android_present::threaded() && self.presenter.available() {
+                return self.presenter.begin(&mut self.canvas, true, redraw_soon);
+            }
+        }
+        true
+    }
+
     /// The ten-second video pipeline line (logcat tag RabbitHole).
     fn log_video_summary(&self) {
         if let Some(line) = rabbithole_engine::script::perf::summary(std::time::Duration::from_secs(10)) {
@@ -112,14 +156,18 @@ impl App {
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tabs.get_mut(idx) {
             if let Some(frame) = &tab.frame {
+                let t = scrollstats::start();
                 tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
+                scrollstats::end(Stat::UiEmbedUs, t);
                 tab.embeds.update_focus(&mut tab.state);
             }
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.draw_embedded_placeholders(chrome.s);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.draw_embedded_select(chrome.s);
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
@@ -138,6 +186,13 @@ impl App {
             self.canvas.push_clip(area);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
             draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
+            #[cfg(target_os = "android")]
+            if let Some(r) = self.isolation_retry_button() {
+                let p = pal();
+                self.canvas.fill_rounded_rect(r, 6.0 * s, p.field_bg);
+                self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 15.0 * s, "Retry", r, p.accent);
+            }
             self.canvas.pop_clip();
         }
         self.draw_hang_bar();
@@ -164,43 +219,69 @@ impl App {
     fn draw_hang_bar(&mut self) {
         let Some((bar, wait, stop)) = self.hang_bar() else { return };
         let p = pal();
-        let s = self.chrome().s;
-        let fonts = self.engine.fonts.clone();
-        let size = UI_FONT * s;
-        self.canvas.fill_rect(bar, p.notice_bg);
-        self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");
-        let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        let label = ellipsize(&fonts, self.ui_font, size, &text, (wait.x - bar.x - 24.0 * s).max(10.0));
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
-        for (r, label) in [(wait, "Wait"), (stop, "Stop")] {
-            self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
-            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Stop" { p.accent } else { p.text });
-        }
+        self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
     /// "RabbitHole closed unexpectedly" with Copy report / Dismiss buttons.
     fn draw_crash_bar(&mut self) {
         let Some((bar, copy, dismiss)) = self.crash_bar() else { return };
         let p = pal();
+        // The short text on narrow (phone) bars.
+        self.draw_notice_bar(bar, &["RabbitHole closed unexpectedly", "RabbitHole crashed"], [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
+    }
+
+    /// A notice bar over the top of the page: the first of `texts` that
+    /// fits (ellipsized otherwise) and two buttons. The pixel rows are
+    /// reused while nothing they show changed (text is slow to draw).
+    fn draw_notice_bar(&mut self, bar: Rect, texts: &[&str], buttons: [(Rect, &str, Color); 2]) {
+        use std::hash::{Hash, Hasher};
+        let p = pal();
         let s = self.chrome().s;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        texts.hash(&mut h);
+        for r in std::iter::once(bar).chain(buttons.iter().map(|b| b.0)) {
+            [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
+        }
+        for (_, label, color) in &buttons {
+            (label, color.to_u32()).hash(&mut h);
+        }
+        [p.notice_bg, p.separator, p.field_bg, p.text].map(|c| c.to_u32()).hash(&mut h);
+        (s.to_bits(), self.canvas.width, self.canvas.height).hash(&mut h);
+        // Saved rows span the canvas: only a full-width bar can use them.
+        let key = (bar.x <= 0.0 && bar.right() >= self.canvas.width as f32).then(|| h.finish());
+        let background = |canvas: &mut rabbithole_engine::gfx::Canvas| {
+            canvas.fill_rect(bar, p.notice_bg);
+            canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        };
+        if key.is_some_and(|key| self.notice_cache.restore(&mut self.canvas, key)) {
+            // The partly covered edge rows blend with the page below.
+            for y in [bar.y, bar.bottom()] {
+                let strip = Rect::new(bar.x, y.floor(), bar.w, y.ceil() - y.floor());
+                if !strip.is_empty() {
+                    self.canvas.push_clip(strip);
+                    background(&mut self.canvas);
+                    self.canvas.pop_clip();
+                }
+            }
+            return;
+        }
         let fonts = self.engine.fonts.clone();
         let size = UI_FONT * s;
-        self.canvas.fill_rect(bar, p.notice_bg);
-        self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        background(&mut self.canvas);
         let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        let room = (copy.x - bar.x - 24.0 * s).max(10.0);
-        // The short text on narrow (phone) bars.
-        let full = "RabbitHole closed unexpectedly";
-        let text = if fonts.measure(self.ui_font, size, full) <= room { full } else { "RabbitHole crashed" };
+        let room = (buttons[0].0.x - bar.x - 24.0 * s).max(10.0);
+        let text = texts.iter().copied().find(|t| fonts.measure(self.ui_font, size, t) <= room).or(texts.last().copied()).unwrap_or("");
         let label = ellipsize(&fonts, self.ui_font, size, text, room);
         self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
-        for (r, label) in [(copy, "Copy report"), (dismiss, "Dismiss")] {
+        for (r, label, color) in buttons {
             self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
             self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Dismiss" { p.text } else { p.accent });
+            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, color);
+        }
+        if let Some(key) = key {
+            self.notice_cache.store(&self.canvas, key, &[bar]);
         }
     }
 
@@ -349,6 +430,7 @@ impl App {
                         }
                     }
                 }
+                self.draw_toolbar_progress();
                 return;
             }
         }
@@ -418,28 +500,40 @@ impl App {
             let color = if bookmarked { Some(chrome::STAR) } else { Some(p.text_muted) };
             draw_button(&mut self.canvas, &fonts, self.ui_font, s, star, ToolButton::Star.glyph(false, bookmarked), true, false, color);
         }
-        if loading {
-            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
-            draw_progress(&mut self.canvas, chrome.progress_bar(), t_anim);
-        }
+        // The saved rows never hold the moving progress bar.
         if let Some(key) = key {
             self.toolbar_cache.store(&self.canvas, key, &[chrome.toolbar(), chrome.bottom_bar()]);
         }
+        self.draw_toolbar_progress();
     }
 
-    /// Hash of everything the mobile toolbar and bottom bar show, or None when
-    /// they must be drawn every time (desktop, loading animation, text caret
-    /// blinking, a bar overlapping them).
+    /// The loading animation along the bottom of the toolbar.
+    fn draw_toolbar_progress(&mut self) {
+        if self.tab().is_some_and(|t| t.is_loading()) {
+            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
+            let bar = self.chrome().progress_bar();
+            draw_progress(&mut self.canvas, bar, t_anim);
+        }
+    }
+
+    /// Hash of everything the mobile toolbar and bottom bar show apart from
+    /// the loading animation (drawn over them each time), or None when they
+    /// must be drawn every time (desktop, text caret blinking, a bar
+    /// overlapping them).
     fn toolbar_key(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let chrome = self.chrome();
-        if !chrome.mobile || self.ui_focus == UiFocus::Url || self.hang_bar().is_some() || self.crash_bar().is_some() {
+        if !chrome.mobile || self.ui_focus == UiFocus::Url {
+            return None;
+        }
+        // The notice bars sit over the page, below the toolbar: only one
+        // reaching into the bars' rows makes them draw every time.
+        let bars = [chrome.toolbar(), chrome.bottom_bar()];
+        let notices = [self.hang_bar(), self.crash_bar()];
+        if notices.iter().flatten().any(|(n, _, _)| bars.iter().any(|b| !b.intersect(n).is_empty())) {
             return None;
         }
         let tab = self.tab();
-        if tab.is_some_and(|t| t.is_loading()) {
-            return None;
-        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for r in [chrome.toolbar(), chrome.bottom_bar(), chrome.url_field(), chrome.url_text(), chrome.star_rect(), chrome.security_icon(), chrome.consent_icon_rect()] {
             [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
@@ -449,7 +543,7 @@ impl App {
         let p = pal();
         [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
         (self.canvas.width, self.canvas.height).hash(&mut h);
-        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.isolation_notice.is_some())).hash(&mut h);
+        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading(), t.isolation_notice.is_some())).hash(&mut h);
         self.is_bookmarked().hash(&mut h);
         self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
         self.tabs.len().hash(&mut h);
@@ -809,9 +903,9 @@ impl App {
             }
         }
         if let Some(m) = &self.dropdown {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             let native = m.embedded_select().is_none();
-            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             let native = true;
             if native { m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s); }
         }
@@ -835,6 +929,12 @@ impl ToolbarCache {
     /// Something other than the page changed: draw the bars again.
     pub(crate) fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    /// Rows are saved (for tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> bool {
+        self.key.is_some()
     }
 
     /// Copy the saved rows back when they were drawn for `key`.
@@ -862,6 +962,12 @@ impl ToolbarCache {
         }
         self.key = Some(key);
     }
+}
+
+/// Ask the UI thread for a redraw (from the present thread).
+#[cfg(target_os = "android")]
+fn redraw_soon() {
+    super::android::wake(super::UserEvent::PresentDone);
 }
 
 /// Clear the canvas to `bg` except the pixels `area` reaches when the page

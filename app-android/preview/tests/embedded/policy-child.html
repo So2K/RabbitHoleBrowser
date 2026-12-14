@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Nested frame policy</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="peer">
+<h2><span class="badge">B</span> Allowed middle frame</h2>
+<p>Both B responses must check outer A.</p>
+<b>Nested CSP frame-ancestors 'self'</b>
+<iframe title="Nested CSP denial" src="/embedded/blocked/nested-csp" style="height:48px"></iframe>
+<b>Nested X-Frame-Options SAMEORIGIN</b>
+<iframe title="Nested X-Frame-Options denial" src="/embedded/blocked/nested-xfo" style="height:48px"></iframe>
+<script>recordEmbedded('policy-middle-ready');</script>
+</body>
+</html>

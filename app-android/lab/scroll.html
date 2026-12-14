@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scrolling · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<header>
+<strong>SCROLL TEST</strong>
+<h1>150 rows</h1>
+<p>Swipe through the numbered cards to exercise the frame buffers.</p>
+</header>
+<main id="rows"></main>
+<script>
+let cards='';
+for(let n=1;n<=150;n++) {
+    cards+='<article><b>Row '+n+'</b>Local rendering and scrolling</article>';
+}
+document.getElementById('rows').innerHTML=cards;
+</script>
+</html>

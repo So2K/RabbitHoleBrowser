@@ -13,45 +13,53 @@ pub mod wire;
 pub mod codec;
 pub mod protocol;
 pub mod sites;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub(crate) mod embedding;
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/recovery.rs"]
+pub(crate) mod recovery;
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/avc.rs"]
+pub(crate) mod avc;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod orb_parser;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and
 // the renderer process (`renderer`).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[cfg_attr(windows, path = "windows/transport.rs")]
 pub mod transport;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[cfg_attr(windows, path = "windows/shm.rs")]
+#[cfg_attr(target_os = "android", path = "android/shm.rs")]
 pub mod shm;
 #[cfg(target_os = "macos")]
 mod pixel_chunks;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[cfg_attr(windows, path = "windows/child.rs")]
+#[cfg_attr(target_os = "android", path = "android/child.rs")]
 pub mod child;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod policy;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod media;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod fonts;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod host;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub mod renderer;
 
 /// Configured renderer mode shown in the GUI, session report and start-up log.
 pub fn mode_description() -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     return host::mode_description();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     "Off (this platform uses content threads)".into()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
 use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;

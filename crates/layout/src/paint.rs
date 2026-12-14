@@ -11,6 +11,9 @@ use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, R
 use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
+mod solid;
+pub use solid::{SolidBand, SolidBudget};
+
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
 
@@ -656,6 +659,7 @@ impl RasterForeground {
         };
         // Source-over onto black gives the premultiplied colour. Onto white
         // it adds (1 - alpha). This also preserves antialiased glyphs.
+        let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
         let (layer, any, transparent) = Self::from_backdrops(w, render(Color::BLACK), render(Color::WHITE));
         if std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
             eprintln!("rh_video foreground {w} {h} visible={transparent} ink={any}");
@@ -720,18 +724,19 @@ pub enum LayerMotion {
 /// scrolling content painted above them.
 pub struct PageLayer {
     bands: Vec<(Rect, RasterForeground)>,
+    solids: Vec<SolidBand>,
     pub motion: LayerMotion,
 }
 
 impl std::fmt::Debug for PageLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageLayer").field("motion", &self.motion).field("bands", &self.bands.iter().map(|b| b.0).collect::<Vec<_>>()).finish()
+        f.debug_struct("PageLayer").field("motion", &self.motion).field("bands", &self.bands.iter().map(|b| b.0).collect::<Vec<_>>()).field("solids", &self.solids.len()).finish()
     }
 }
 
 impl PageLayer {
-    /// The occupied bands (bounds in canvas device px, pixels), for
-    /// serialization between processes.
+    /// The raster bands (bounds in canvas device px, pixels). Bounded
+    /// fixed layers can also contain disjoint [`Self::solid_bands`].
     pub fn band_list(&self) -> &[(Rect, RasterForeground)] {
         &self.bands
     }
@@ -746,12 +751,12 @@ impl PageLayer {
             let rows = pixels.len() / width;
             if !(r.x.is_finite() && r.y.is_finite()) || r.w != width as f32 || r.h != rows as f32 { return None; }
         }
-        Some(Self { bands, motion })
+        Some(Self { bands, solids: Vec::new(), motion })
     }
 
-    /// Rough pixel bytes of the layer's bands (device px × 4), for diagnostics.
+    /// Pixel storage including the compact fixed descriptors.
     pub fn approx_bytes(&self) -> usize {
-        self.bands.iter().map(|(r, _)| (r.w.max(0.0) * r.h.max(0.0)) as usize * 4).sum()
+        self.bands.iter().map(|(_, b)| b.pixels.len() * 4).sum::<usize>() + self.solids.len() * SolidBand::BYTES
     }
 
     /// Only the occupied rows of what `paint` draws on a `w`×`h` canvas
@@ -764,16 +769,27 @@ impl PageLayer {
     /// taller canvas (`paint` draws them at the top of its canvas).
     pub fn from_rows(w: u32, top: u32, h: u32, motion: LayerMotion, paint: impl Fn(&mut Canvas)) -> Self {
         if w == 0 || h == 0 {
-            return Self { bands: Vec::new(), motion };
+            return Self { bands: Vec::new(), solids: Vec::new(), motion };
         }
+        let profile = item_profile_on();
+        // The second pass blends the image samples of the first.
+        let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
         let render = |bg| {
+            let t = std::time::Instant::now();
             let mut canvas = Canvas::new(w, h);
             canvas.clear(bg);
+            if profile { record_phase("~canvas", t); }
             paint(&mut canvas);
             canvas.data
         };
-        let (layer, _, _) = RasterForeground::from_backdrops(w, render(Color::BLACK), render(Color::WHITE));
-        Self { bands: Self::bands(w as usize, top, &layer.pixels), motion }
+        let (black, white) = (render(Color::BLACK), render(Color::WHITE));
+        let t = std::time::Instant::now();
+        let (layer, _, _) = RasterForeground::from_backdrops(w, black, white);
+        if profile { record_phase("~alpha", t); }
+        let t = std::time::Instant::now();
+        let bands = Self::bands(w as usize, top, &layer.pixels);
+        if profile { record_phase("~bands", t); }
+        Self { bands, solids: Vec::new(), motion }
     }
 
     /// The runs of rows of `pixels` with any ink, `top` rows down.
@@ -807,7 +823,7 @@ impl PageLayer {
     /// Return `None` if it needs the single-canvas path instead.
     pub fn fixed_bounded(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, mut bytes: usize) -> Option<Self> {
         if w == 0 || h == 0 {
-            return Some(Self { bands: Vec::new(), motion: LayerMotion::Fixed });
+            return Some(Self { bands: Vec::new(), solids: Vec::new(), motion: LayerMotion::Fixed });
         }
         // An effect can sample on the other side of a strip boundary.
         // Keep its full input, including pixels in earlier layers.
@@ -820,6 +836,8 @@ impl PageLayer {
         let rows = (256 * 1024 / w).min(256);
         if rows == 0 { return None; }
         let mut bands = Vec::new();
+        let mut solids = Vec::new();
+        let mut work = SolidBudget::default();
         let mut top = 0;
         while top < h {
             let count = rows.min(h - top);
@@ -831,11 +849,20 @@ impl PageLayer {
                 paint_items(items, canvas, fonts, 0.0, 0.0, view, (0.0, 0.0));
                 canvas.pop_transform();
             });
-            bytes = bytes.checked_sub(strip.approx_bytes())?;
-            bands.extend(strip.bands);
+            for (bounds, band) in strip.bands {
+                // Once the compact work allowance is full, a final
+                // strip may still fit as ordinary pre-rendered pixels.
+                if let Some(fill) = SolidBand::uniform(bounds, &band).filter(|b| work.charge(*b).is_some()) {
+                    bytes = bytes.checked_sub(SolidBand::BYTES)?;
+                    solids.push(fill);
+                } else {
+                    bytes = bytes.checked_sub(band.pixels.len() * 4)?;
+                    bands.push((bounds, band));
+                }
+            }
             top += count;
         }
-        Some(Self { bands, motion: LayerMotion::Fixed })
+        Some(Self { bands, solids, motion: LayerMotion::Fixed })
     }
 
     /// Viewport-fixed items that read the pixels below them, painted over
@@ -861,7 +888,7 @@ impl PageLayer {
         if regions.iter().any(covers) {
             // (A full-viewport overlay: the snapshot is all there is.)
             for p in &mut page.data { *p |= 0xff00_0000; }
-            return Self { bands: vec![(full, RasterForeground { width, pixels: page.data })], motion: LayerMotion::Fixed };
+            return Self { bands: vec![(full, RasterForeground { width, pixels: page.data })], solids: Vec::new(), motion: LayerMotion::Fixed };
         }
         // Effects only change their regions, which the snapshot replaces:
         // the transparent layer is painted without them.
@@ -957,7 +984,7 @@ impl PageLayer {
                 }
             }
         }
-        Self { bands: Self::bands(width, 0, &pixels), motion }
+        Self { bands: Self::bands(width, 0, &pixels), solids: Vec::new(), motion }
     }
 
     /// A document-anchored layer (see [`LayerMotion::Scroll`]) after its
@@ -968,6 +995,11 @@ impl PageLayer {
     /// to painting the whole layer when `rows` covers everything that
     /// changed or came into view.
     pub fn shifted(&self, w: u32, h: u32, dy: i64, rows: &[(u32, u32)], paint: impl Fn(&mut Canvas, u32, u32)) -> Self {
+        // Only scrolling layers are shifted. If a fixed layer is ever
+        // repurposed, repaint it instead of dropping its uniform rows.
+        if !self.solids.is_empty() {
+            return Self::from_paint(w, h, self.motion, |canvas| paint(canvas, 0, h));
+        }
         let width = w as usize;
         // The row ranges that keep their old pixels.
         let mut keep: Vec<(i64, i64)> = Vec::new();
@@ -996,11 +1028,114 @@ impl PageLayer {
                 bands.extend(Self::from_rows(w, a, b - a, self.motion, |canvas| paint(canvas, a, b)).bands);
             }
         }
-        Self { bands, motion: self.motion }
+        Self { bands, solids: Vec::new(), motion: self.motion }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bands.is_empty()
+        self.bands.is_empty() && self.solids.is_empty()
+    }
+
+    /// The device rows with ink, as sorted `(top, bottom)` ranges of the
+    /// layer's own coordinates (compact fills excluded).
+    pub fn ink_rows(&self) -> Vec<(i64, i64)> {
+        let mut rows: Vec<(i64, i64)> = self.bands.iter()
+            .map(|(b, f)| (b.y as i64, b.y as i64 + (f.pixels.len() / f.width.max(1)) as i64))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// This sticky layer, painted on a canvas at `from` (`from_h` rows),
+    /// moved to a canvas at `to` (`to_h` rows) for the page scroll of
+    /// `motion` without painting it again. `items` are the run it was
+    /// painted from. Only when the box moves by whole device rows with
+    /// the same sub-pixel phase, horizontally not at all, and its ink lay
+    /// wholly inside the old canvas: then a fresh raster has the same
+    /// pixels at the new place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sticky_moved(&self, items: &[DisplayItem], from: (f32, f32), from_h: u32, to: (f32, f32), to_h: u32, motion: LayerMotion, scale: f32) -> Option<Self> {
+        let (LayerMotion::Sticky { patch: p0, viewport: v0, at: a0 }, LayerMotion::Sticky { patch: p1, viewport: v1, at: a1 }) = (self.motion, motion) else { return None };
+        if p0 != p1 || v0 != v1 || !self.solids.is_empty() || p0.port.is_some() { return None; }
+        let d0 = p0.offset(Rect::new(a0.0, a0.1, v0.0, v0.1));
+        let d1 = p1.offset(Rect::new(a1.0, a1.1, v1.0, v1.1));
+        let (s0, s1) = (sticky_shift(self.motion, from, scale), sticky_shift(motion, to, scale));
+        let dx = ((d1.0 - d0.0) - (to.0 - from.0)) * scale + s1.0 - s0.0;
+        let dy = ((d1.1 - d0.1) - (to.1 - from.1)) * scale + s1.1 - s0.1;
+        let rows = dy.round();
+        if !(dx.abs() < 1e-3 && (dy - rows).abs() < 1e-3 && rows.abs() < 16384.0) { return None; }
+        let b = crate::damage::run_bounds(items, from)?;
+        if !(b.y * scale + s0.1 - 2.0 >= 0.0 && b.bottom() * scale + s0.1 + 2.0 <= from_h as f32) { return None; }
+        let rows = rows as i64;
+        let mut bands = Vec::new();
+        for (bounds, band) in &self.bands {
+            let width = band.width.max(1);
+            let y0 = bounds.y as i64 + rows;
+            let y1 = y0 + (band.pixels.len() / width) as i64;
+            let (a, b) = (y0.max(0), y1.min(i64::from(to_h)));
+            if a < b {
+                let pixels = band.pixels[(a - y0) as usize * width..(b - y0) as usize * width].to_vec();
+                bands.push((Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32), RasterForeground { width, pixels }));
+            }
+        }
+        Some(Self { bands, solids: Vec::new(), motion })
+    }
+
+    /// The same layer with each raster band narrowed to its columns with
+    /// ink: less to send and to composite where content is narrower than
+    /// the canvas. A layer with compact fills keeps full-width bands, as
+    /// its encoding requires.
+    pub fn cropped(&self) -> Self {
+        let keep = !self.solids.is_empty();
+        let bands = self.bands.iter().filter_map(|(bounds, band)| {
+            if keep { return Some((*bounds, RasterForeground { width: band.width, pixels: band.pixels.clone() })); }
+            let width = band.width.max(1);
+            let (mut x0, mut x1) = (width, 0);
+            for row in band.pixels.chunks_exact(width) {
+                if let Some(first) = row[..x0.min(width)].iter().position(|p| p >> 24 != 0) { x0 = first; }
+                if let Some(last) = row[x1.min(width)..].iter().rposition(|p| p >> 24 != 0) { x1 = x1.min(width) + last + 1; }
+            }
+            if x0 >= x1 { return None; }
+            if x0 == 0 && x1 == width { return Some((*bounds, RasterForeground { width, pixels: band.pixels.clone() })); }
+            let pixels: Vec<u32> = band.pixels.chunks_exact(width).flat_map(|row| row[x0..x1].iter().copied()).collect();
+            Some((Rect::new(bounds.x + x0 as f32, bounds.y, (x1 - x0) as f32, bounds.h), RasterForeground { width: x1 - x0, pixels }))
+        }).collect();
+        Self { bands, solids: self.solids.clone(), motion: self.motion }
+    }
+
+    /// Composite the rows of a raster-only layer outside `keep` onto
+    /// `canvas`, with the layer's origin at the canvas origin, and return
+    /// the rows inside `keep` as a layer of the same motion. `keep` holds
+    /// sorted, disjoint device row ranges. `None` (nothing composited) if
+    /// the layer has compact fills.
+    pub fn merge_rows_outside(&self, canvas: &mut Canvas, keep: &[(i64, i64)]) -> Option<Self> {
+        if !self.solids.is_empty() {
+            return None;
+        }
+        let mut bands = Vec::new();
+        for (bounds, band) in &self.bands {
+            let width = band.width;
+            let y0 = bounds.y as i64;
+            let y1 = y0 + (band.pixels.len() / width.max(1)) as i64;
+            let mut merge = |a: i64, b: i64, canvas: &mut Canvas| {
+                if a < b {
+                    band.paint(canvas, *bounds, Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32));
+                }
+            };
+            let mut at = y0;
+            for &(k0, k1) in keep {
+                let (a, b) = (k0.max(at), k1.min(y1));
+                if a >= b {
+                    if k0 >= y1 { break; }
+                    continue;
+                }
+                merge(at, a, canvas);
+                let pixels = band.pixels[(a - y0) as usize * width..(b - y0) as usize * width].to_vec();
+                bands.push((Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32), RasterForeground { width, pixels }));
+                at = b;
+            }
+            merge(at, y1, canvas);
+        }
+        Some(Self { bands, solids: Vec::new(), motion: self.motion })
     }
 
     /// Where the layer's top-left corner goes (device px) when the page is
@@ -1025,6 +1160,9 @@ impl PageLayer {
     /// Composite the layer with its top-left corner at `at` (whole device
     /// px), clipped to `area`.
     pub fn paint(&self, dst: &mut Canvas, area: Rect, at: (f32, f32)) {
+        for band in &self.solids {
+            band.paint(dst, area, at);
+        }
         for (bounds, band) in &self.bands {
             band.paint(dst, bounds.translate(at.0, at.1), area);
         }
@@ -1389,6 +1527,42 @@ fn item_kind_name(item: &DisplayItem) -> String {
     name.0
 }
 
+/// The first `limit` characters of `item`'s `Debug` text. Formatting
+/// stops there: an image item would otherwise write every pixel value
+/// (megabytes of text and hundreds of milliseconds on a phone).
+fn debug_prefix(item: &DisplayItem, limit: usize) -> String {
+    use std::fmt::Write;
+    struct Prefix(String, usize);
+    impl Write for Prefix {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if self.1 == 0 {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(c);
+                self.1 -= 1;
+            }
+            Ok(())
+        }
+    }
+    let mut out = Prefix(String::new(), limit);
+    let _ = write!(out, "{item:?}");
+    out.0
+}
+
+/// Add a raster step outside the display items (allocation, alpha
+/// recovery, band scan) to the profile, as `name`.
+fn record_phase(name: &str, since: std::time::Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    ITEM_PROFILE.with(|p| {
+        if let Some(p) = p.borrow_mut().as_mut() {
+            let e = p.by_kind.entry(name.to_string()).or_default();
+            e.0 += 1;
+            e.1 += us;
+        }
+    });
+}
+
 fn record_item(item: &DisplayItem, d: std::time::Duration) {
     let us = d.as_micros() as u64;
     ITEM_PROFILE.with(|p| {
@@ -1399,8 +1573,7 @@ fn record_item(item: &DisplayItem, d: std::time::Duration) {
         e.0 += 1;
         e.1 += us;
         if us >= 20_000 {
-            let dbg = format!("{item:?}");
-            p.slowest.push((us, name, dbg.chars().take(200).collect()));
+            p.slowest.push((us, name, debug_prefix(item, 200)));
             p.slowest.sort_by(|a, b| b.0.cmp(&a.0));
             p.slowest.truncate(6);
         }
@@ -3172,5 +3345,110 @@ mod item_profile_tests {
         assert_eq!(profile.by_kind["Filtered"].0, 2000);
         assert!(profile.slowest.is_empty());
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "profiling formatted whole items: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn slow_items_keep_a_bounded_prefix_of_their_text() {
+        // A slow item's text stops at the limit instead of listing every
+        // value of a large group first.
+        let big = filtered(200_000);
+        start_item_profile();
+        record_item(&big, std::time::Duration::from_millis(30));
+        let profile = take_item_profile().unwrap();
+        let (_, name, text) = &profile.slowest[0];
+        assert_eq!(name, "Filtered");
+        assert_eq!(text.chars().count(), 200);
+        assert!(text.starts_with("Filtered {"));
+    }
+
+    #[test]
+    fn a_stuck_sticky_layer_moved_with_the_page_matches_a_fresh_raster() {
+        use rabbithole_style::computed::{Edges, Length};
+        let fonts = FontContext::new();
+        let patch = crate::display_list::StickyPatch {
+            item: 0, scope: 0,
+            margin_rect: Rect::new(10.0, 100.0, 80.0, 40.0), border_rect: Rect::new(10.0, 100.0, 80.0, 40.0), cb: Rect::new(0.0, 0.0, 200.0, 1000.0),
+            inset: Edges { top: Length::Px(0.0), right: Length::Auto, bottom: Length::Auto, left: Length::Auto },
+            bounds: Rect::new(10.0, 100.0, 80.0, 40.0), port: None,
+        };
+        let viewport = (200.0, 300.0);
+        let (w, h, scale) = (400u32, 1200u32, 2.0f32);
+        let run = |at: (f32, f32)| {
+            let (dx, dy) = patch.offset(Rect::new(at.0, at.1, viewport.0, viewport.1));
+            vec![
+                DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, dx, dy]),
+                DisplayItem::Rect { rect: Rect::new(10.0, 100.0, 80.0, 40.0), color: Color::rgba(20, 90, 200, 200), radius: 6.0 },
+                DisplayItem::Rect { rect: Rect::new(30.3, 110.6, 20.0, 7.5), color: Color::rgb(250, 10, 10), radius: 0.0 },
+                DisplayItem::PopTransform,
+            ]
+        };
+        let layer = |at: (f32, f32), origin: (f32, f32)| {
+            let motion = LayerMotion::Sticky { patch, viewport, at };
+            (PageLayer::scrolling(&run(at), w, h, scale, &fonts, origin, (0.0, 0.0), motion), motion)
+        };
+        let show = |l: &PageLayer| {
+            let mut c = Canvas::new(w, h);
+            l.paint(&mut c, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            c.data
+        };
+        let (old, _) = layer((0.0, 150.0), (0.0, 100.0));
+        for (at, origin) in [((0.0, 170.0), (0.0, 120.0)), ((0.0, 171.5), (0.0, 121.5)), ((0.0, 260.0), (0.0, 200.0))] {
+            let (fresh, motion) = layer(at, origin);
+            let moved = old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, origin, h, motion, scale).expect("moved");
+            assert_eq!(show(&moved), show(&fresh), "{at:?}");
+            assert_eq!(moved.motion, motion);
+        }
+        // A stuck box keeps its exact viewport phase whatever the canvas
+        // origin: a quarter-pixel origin still moves it.
+        let (fresh, motion) = layer((0.0, 170.0), (0.0, 120.125));
+        let moved = old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, (0.0, 120.125), h, motion, scale).expect("stuck");
+        assert_eq!(show(&moved), show(&fresh));
+        // Not stuck, it scrolls with the canvas: a quarter device pixel of
+        // phase cannot be moved, paint again.
+        let (unstuck, _) = layer((0.0, 40.0), (0.0, 0.0));
+        let (_, motion) = layer((0.0, 41.0), (0.0, 0.125));
+        assert!(unstuck.sticky_moved(&run((0.0, 40.0)), (0.0, 0.0), h, (0.0, 0.125), h, motion, scale).is_none());
+        // Ink cut by the old canvas cannot be moved into view.
+        assert!(old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), 150, (0.0, 120.0), h, layer((0.0, 170.0), (0.0, 120.0)).1, scale).is_none());
+    }
+
+    #[test]
+    fn rows_outside_kept_ranges_are_composited_and_the_rest_stays_a_layer() {
+        let w = 4usize;
+        let pixels: Vec<u32> = (0..10u32).flat_map(|row| [0xff00_0000 | row; 4]).collect();
+        let band = RasterForeground::from_parts(w, pixels).unwrap();
+        let layer = PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 5.0, 4.0, 10.0), band)]).unwrap();
+        let mut canvas = Canvas::new(4, 20);
+        let kept = layer.merge_rows_outside(&mut canvas, &[(0, 3), (7, 9), (13, 30)]).unwrap();
+        assert_eq!(kept.ink_rows(), vec![(7, 9), (13, 15)]);
+        for y in 0..20u32 {
+            let expected = match y { 5 | 6 | 9..=12 => y - 5, _ => 0xffffff };
+            assert_eq!(canvas.data[(y * 4) as usize], expected, "row {y}");
+        }
+        // The kept rows hold the layer's own pixels at the same place.
+        let mut a = Canvas::new(4, 20);
+        let mut b = Canvas::new(4, 20);
+        layer.paint(&mut a, Rect::new(0.0, 0.0, 4.0, 20.0), (0.0, 0.0));
+        b.data.copy_from_slice(&canvas.data);
+        kept.paint(&mut b, Rect::new(0.0, 0.0, 4.0, 20.0), (0.0, 0.0));
+        assert_eq!(a.data, b.data);
+        // Narrowed to the columns with ink, at the same place.
+        let mut narrow = vec![0u32; 8 * 3];
+        narrow[2] = 0xff00_0001;
+        narrow[8 + 5] = 0x8000_0002;
+        let wide = PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 4.0, 8.0, 3.0), RasterForeground::from_parts(8, narrow).unwrap())]).unwrap();
+        let crop = wide.cropped();
+        assert_eq!(crop.band_list()[0].0, Rect::new(2.0, 4.0, 4.0, 3.0));
+        assert_eq!(crop.approx_bytes(), 4 * 3 * 4);
+        let (mut a, mut b) = (Canvas::new(8, 10), Canvas::new(8, 10));
+        wide.paint(&mut a, Rect::new(0.0, 0.0, 8.0, 10.0), (0.0, 1.0));
+        crop.paint(&mut b, Rect::new(0.0, 0.0, 8.0, 10.0), (0.0, 1.0));
+        assert_eq!(a.data, b.data);
+        assert!(PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 0.0, 8.0, 1.0), RasterForeground::from_parts(8, vec![0; 8]).unwrap())]).unwrap().cropped().is_empty());
+        // Compact fills are not split, and their bands keep full width.
+        let solid = PageLayer::from_bands(LayerMotion::Fixed, Vec::new()).unwrap()
+            .with_solids(vec![SolidBand::new(0, 1, 4, 0xff00_0000).unwrap()]).unwrap();
+        assert!(solid.merge_rows_outside(&mut canvas, &[]).is_none());
+        assert_eq!(solid.cropped().solid_bands(), solid.solid_bands());
     }
 }

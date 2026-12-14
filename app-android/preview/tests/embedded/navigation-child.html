@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Embedded navigation controls</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<body class="peer">
+<h2><span class="badge">B</span> Frame navigation</h2>
+<p><a href="/embedded/get-redirect">Follow GET redirect to A</a></p>
+<form action="{{A_ORIGIN}}/embedded/post-result" method="post">
+  <input type="hidden" name="sample" value="embedded">
+  <button type="submit">Send sample POST to A</button>
+</form>
+</body>
+</html>

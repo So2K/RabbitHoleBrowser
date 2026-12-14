@@ -42,7 +42,7 @@ fn sink() -> (Sink, Received) {
 fn config(view: ViewSize) -> ContentConfig {
     let dir = std::env::temp_dir().join(format!("rh-content-test-{}", std::process::id()));
     ContentConfig {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         embedding: None,
         window_context: None,
         loader: rabbithole_engine::Loader::new(),
@@ -55,6 +55,8 @@ fn config(view: ViewSize) -> ContentConfig {
         system_fonts: false,
         console_to_stderr: false,
         download: None,
+        #[cfg(target_os = "android")]
+        embedding: None,
         site: None,
     }
 }
@@ -136,7 +138,7 @@ fn first_frame_and_commit_for_html() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn remote_frame_placement_precedes_each_matching_raster() {
     use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, FetchError, NetworkBroker, RedirectCheck, Response};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -790,6 +792,9 @@ fn fixed_header_stays_in_place_before_the_scroll_repaint() {
     }
     let speculative = present(&first, 90.0);
     h.send(ToContent::Scroll { x: 0.0, y: 90.0 });
+    // The first canvas still covers this scroll with its margin. An
+    // invisible style change asks for the repaint to compare with.
+    h.send(ToContent::Eval("document.querySelector('div').style.outline='0px solid white'".into()));
     let (_, FromContent::Frame(next)) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == 90.0)).unwrap() else { unreachable!() };
 
     assert_eq!(mismatches(&speculative, &present(&next, 90.0)), 0);
@@ -1033,6 +1038,8 @@ fn focus_ring_of_a_fixed_element_stays_with_it() {
     load(&h, html);
     wait_for(&rx, 1, Duration::from_secs(10), is_frame).unwrap();
     h.send(ToContent::Scroll { x: 0.0, y: 200.0 });
+    // (The first canvas covers this scroll: repaint for an invisible change.)
+    h.send(ToContent::Eval("document.querySelector('main').style.outline='0px solid white'".into()));
     let before = frame_at(&rx, 200.0);
     h.send(ToContent::Eval("document.getElementById('b').focus()".into()));
     let focused = match wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.layers.len() == 2)) {

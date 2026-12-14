@@ -15,6 +15,13 @@
 #   KEYSTORE          signing keystore (created as a debug key if missing;
 #                     keep it outside the repository)
 #   KS_PASS           keystore password (default: android, debug only)
+#   Unset both switches below to build the ordinary browser with isolated
+#   renderers and the existing application ID and profile.
+#   RH_ANDROID_LAB    isolated or threads builds a separate test-only
+#                     package with a loopback page and native controls
+#                     (see docs/android-isolation.md)
+#   RH_ANDROID_PREVIEW  isolated or threads builds the full browser with
+#                     a separate profile (cannot be used with RH_ANDROID_LAB)
 #   CARGO_PROFILE     cargo profile (default: release)
 #   CARGO             cargo command (default: cargo; may carry a wrapper
 #                     such as a lock, split on spaces)
@@ -32,6 +39,32 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HERE="$ROOT/app-android"
+MANIFEST="$HERE/android/AndroidManifest.xml"
+JAVA_SOURCES=("$HERE/java" "$HERE/isolated/java")
+if [ -n "${RH_ANDROID_LAB:-}" ] && [ -n "${RH_ANDROID_PREVIEW:-}" ]; then
+    echo "RH_ANDROID_LAB and RH_ANDROID_PREVIEW cannot be used together" >&2
+    exit 1
+fi
+case "${RH_ANDROID_LAB:-}" in
+    "") unset RH_ANDROID_LAB ;;
+    isolated|threads)
+        export RH_ANDROID_LAB RH_APK_TEST=1
+        MANIFEST="$HERE/lab/AndroidManifest.xml"
+        JAVA_SOURCES+=("$HERE/lab/java")
+        ;;
+    *) echo "RH_ANDROID_LAB must be isolated or threads" >&2; exit 1 ;;
+esac
+case "${RH_ANDROID_PREVIEW:-}" in
+    "") unset RH_ANDROID_PREVIEW ;;
+    isolated|threads)
+        export RH_ANDROID_PREVIEW RH_APK_TEST=1
+        MANIFEST="$HERE/preview/AndroidManifest.xml"
+        JAVA_SOURCES+=("$HERE/preview/java")
+        ;;
+    *) echo "RH_ANDROID_PREVIEW must be isolated or threads" >&2; exit 1 ;;
+esac
+
+# Target toolchain setup
 TARGET=aarch64-linux-android
 API=26
 TARGET_SDK=34
@@ -68,7 +101,7 @@ if [ "${RH_APK_TEST:-}" = 1 ]; then
     VERSION_CODE=$((VERSION_CODE + 1))
     APK_VERSION_NAME="$VERSION-test.${RABBITHOLE_GIT_REV:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
 fi
-OUT=${1:-"$ROOT/rabbithole-android-$VERSION.apk"}
+OUT=${1:-"$ROOT/rabbithole-android-$VERSION${RH_ANDROID_LAB:+-lab-$RH_ANDROID_LAB}${RH_ANDROID_PREVIEW:+-preview-$RH_ANDROID_PREVIEW}.apk"}
 
 cd "$ROOT"
 if [ -z "${RABBITHOLE_GIT_REV:-}" ]; then
@@ -84,7 +117,7 @@ else
 fi
 PROFILE_ENV=$(echo "$PROFILE" | tr 'a-z-' 'A-Z_')
 export "CARGO_PROFILE_${PROFILE_ENV}_STRIP=false"
-${CARGO:-cargo} build -p rabbithole-android --target $TARGET --profile "$PROFILE"
+${CARGO:-cargo} build --locked -p rabbithole-android --target $TARGET --profile "$PROFILE"
 TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
 SO="$TARGET_DIR/$TARGET/$PROFILE/librabbithole.so"
 [ -f "$SO" ] || { echo "missing $SO" >&2; exit 1; }
@@ -100,14 +133,14 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 "$BUILD_TOOLS/aapt2" compile --dir "$HERE/android/res" -o "$WORK/res.zip"
 "$BUILD_TOOLS/aapt2" link -o "$WORK/base.apk" -I "$ANDROID_JAR" \
-    --manifest "$HERE/android/AndroidManifest.xml" \
+    --manifest "$MANIFEST" \
     --min-sdk-version $API --target-sdk-version $TARGET_SDK \
     --version-code $VERSION_CODE --version-name "$APK_VERSION_NAME" \
     "$WORK/res.zip"
 # The activity class: javac, then d8 into classes.dex.
 mkdir -p "$WORK/classes" "$WORK/dex"
 "$JAVAC" --release 8 -Xlint:-options -classpath "$ANDROID_JAR" -d "$WORK/classes" \
-    $(find "$HERE/java" -name '*.java')
+    $(find "${JAVA_SOURCES[@]}" -name '*.java')
 "$BUILD_TOOLS/d8" --min-api $API --lib "$ANDROID_JAR" --output "$WORK/dex" \
     $(find "$WORK/classes" -name '*.class')
 cp "$WORK/dex/classes.dex" "$WORK/apk-classes.dex"
@@ -153,4 +186,4 @@ done
 rm -f "$OUT.idsig"
 echo "APK: $OUT"
 echo "Symbols: $SYMBOLS"
-shasum -a 256 "$OUT" 2>/dev/null || sha256sum "$OUT"
+shasum -a 256 "$SYMBOLS" "$OUT" 2>/dev/null || sha256sum "$SYMBOLS" "$OUT"

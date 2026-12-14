@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video sources</title>
+<link rel="stylesheet" href="/checks.css">
+<style>
+  header { padding: 10px 18px; margin-bottom: 12px }
+  video { width: 100%; height: 85px }
+  section { font-size: 15px }
+</style>
+<header><h1>Video sources</h1></header>
+<video id="sample" muted playsinline></video>
+<button id="direct">Play only MP4</button>
+<button id="choice">Try MP4, then WebM</button>
+<button id="ping">Check input</button>
+<section>Page timer <b id="timer">0</b></section>
+<section>Selected <b id="selected">None</b></section>
+<section>State <b id="state">Idle</b></section>
+<section>First outcome <b id="elapsed">Waiting</b></section>
+<section>First source error <b id="failure">None</b></section>
+<script>
+let sample = document.getElementById('sample');
+let ticks = 0, taps = 0;
+const selected = document.getElementById('selected');
+const state = document.getElementById('state');
+const elapsed = document.getElementById('elapsed');
+const failure = document.getElementById('failure');
+const generic = location.hash === '#generic';
+if (generic) document.getElementById('choice').textContent = 'Try untyped MP4, then WebM';
+function run(alternate) {
+    const start = performance.now();
+    const video = document.createElement('video');
+    video.muted = true;
+    video.setAttribute('playsinline', '');
+    sample.parentNode.replaceChild(video, sample);
+    sample = video;
+    state.textContent = 'Requested';
+    selected.textContent = 'None';
+    elapsed.textContent = 'Waiting';
+    failure.textContent = 'None';
+    function finish() {
+        if (sample === video && elapsed.textContent === 'Waiting') {
+            elapsed.textContent = (performance.now() - start).toFixed(1) + ' ms';
+        }
+    }
+    function show() {
+        if (sample !== video) return;
+        selected.textContent = video.currentSrc.split('/').pop() || 'None';
+        state.textContent = video.error ? 'Error ' + video.error.code :
+            (video.ended ? 'Ended' : 'Playing') + ' · ' + video.currentTime.toFixed(2) + ' s';
+        if (video.error || video.ended || video.currentTime > 0) finish();
+    }
+    for (const event of ['playing','timeupdate','ended','error']) video.addEventListener(event, show);
+    if (alternate) {
+        for (const [url, type] of [['/green.mp4','video/mp4; codecs="avc1.42c00a"'],['/blue.webm','video/webm; codecs="vp9"']]) {
+            const source = document.createElement('source');
+            source.setAttribute('src', url);
+            if (url === '/green.mp4') {
+                source.addEventListener('error', () => {
+                    if (sample === video) failure.textContent = 'MP4 · ' + (performance.now() - start).toFixed(1) + ' ms';
+                });
+            }
+            if (!generic || url !== '/green.mp4') source.setAttribute('type', type);
+            video.appendChild(source);
+        }
+    } else {
+        video.src = '/green.mp4';
+    }
+    video.load();
+    video.play().catch((error) => {
+        if (sample !== video) return;
+        show();
+        if (!video.error) state.textContent = error.name;
+        finish();
+    });
+}
+setInterval(() => { document.getElementById('timer').textContent = String(++ticks); }, 250);
+document.getElementById('direct').onclick = () => run(false);
+document.getElementById('choice').onclick = () => run(true);
+document.getElementById('ping').onclick = (event) => {
+    event.currentTarget.textContent = 'Input received · ' + (++taps);
+};
+</script>
+</html>

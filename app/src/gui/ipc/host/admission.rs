@@ -21,6 +21,10 @@ pub(super) enum Choice {
     Full,
 }
 
+/// Android has a fixed number of isolated services. Its internal pages share
+/// the top-level budget there instead of taking one more service.
+const RESERVE_INTERNAL: bool = !cfg!(target_os = "android");
+
 /// Top-level pages and embedded documents have independent budgets. Entries
 /// from other embedding trees count towards the latter but cannot be joined.
 /// Reserve one internal process so a full browser can still show its own UI.
@@ -36,12 +40,13 @@ pub(super) fn choose(
         if let Some(i) = slots.iter().position(|s| !s.retiring && s.partition == partition && s.site == Some(key)) {
             return Choice::Reuse(i);
         }
-        if key == sites::INTERNAL && partition.is_none() {
+        if RESERVE_INTERNAL && key == sites::INTERNAL && partition.is_none() {
             return Choice::New;
         }
     }
     let counts = |s: &Slot<'_>| {
-        s.partition.is_some() == partition.is_some() && (partition.is_some() || s.site != Some(sites::INTERNAL))
+        s.partition.is_some() == partition.is_some()
+            && (partition.is_some() || !RESERVE_INTERNAL || s.site != Some(sites::INTERNAL))
     };
     let used = slots.iter().filter(|s| counts(s)).count();
     if used < limit {

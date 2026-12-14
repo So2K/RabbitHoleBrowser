@@ -253,7 +253,7 @@ pub enum Action {
     /// Open a link in the system's default browser (http/https only).
     OpenLinkInDefaultBrowser(Url),
     SelectOption(NodeId, usize),
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     EmbeddedOption(super::embedded::Select, usize),
     ToggleBookmark,
     ToggleBookmarksBar,
@@ -314,6 +314,15 @@ impl MenuItem {
     }
 }
 
+/// Physical row positions, including separator gaps. A long select list
+/// only needs to be laid out once, even during a long drag.
+#[derive(Debug, Clone)]
+struct MobileRows {
+    tops: Vec<f32>,
+    height: f32,
+    offset: f32,
+}
+
 /// A popup menu (also used for `<select>` dropdowns and the context menu).
 #[derive(Debug, Clone)]
 pub struct Menu {
@@ -324,9 +333,11 @@ pub struct Menu {
     pub sep_h: f32,
     /// Space above the first row.
     pad_top: f32,
-    /// Scroll offset in items (long select lists).
+    /// First row, possibly partially visible on mobile.
     pub first_visible: usize,
+    /// Desktop page size, or the initial number of whole rows on mobile.
     pub max_visible: usize,
+    mobile: Option<MobileRows>,
 }
 
 impl Menu {
@@ -351,17 +362,59 @@ impl Menu {
             w = w.max(label + sc + pad * 2.0);
         }
         w = w.min(win_w - 8.0 * s).max(40.0 * s);
+        let x = x.min(win_w - w - 4.0 * s).max(0.0);
+        if mobile {
+            let mut tops = Vec::with_capacity(items.len());
+            let mut height = 0.0;
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 && it.separator_before {
+                    height += sep_h;
+                }
+                tops.push(height);
+                height += item_h;
+            }
+            // Prefer below the anchor if the menu fits. Otherwise use the
+            // larger side, crossing the anchor only to fit a single row.
+            let anchor = y.clamp(0.0, win_h);
+            let below = win_h - anchor;
+            let full = height + 8.0 * s;
+            let above = full > below && anchor > below;
+            let space = if above { anchor } else { below };
+            let h = full.min(space.max(item_h + 8.0 * s)).min(win_h);
+            let y = (if above { anchor - h } else { anchor }).clamp(0.0, win_h - h);
+            let rect = Rect::new(x, y, w.min(win_w), h);
+            let pad_top = (4.0 * s).min(h / 4.0);
+            let max_visible = tops.partition_point(|top| top + item_h <= h - 2.0 * pad_top);
+            let mobile = Some(MobileRows { tops, height, offset: 0.0 });
+            return Menu { rect, items, hover: None, item_h, sep_h, pad_top, first_visible: 0, max_visible, mobile };
+        }
         let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 24);
         let visible = items.len().min(max_visible);
         let seps = items.iter().take(visible).filter(|i| i.separator_before).count() as f32;
         let h = visible as f32 * item_h + seps * sep_h + 8.0 * s;
-        let x = x.min(win_w - w - 4.0 * s).max(0.0);
         let y = if y + h > win_h { (y - h).max(0.0) } else { y };
-        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, pad_top: 4.0 * s, first_visible: 0, max_visible }
+        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, pad_top: 4.0 * s, first_visible: 0, max_visible, mobile: None }
+    }
+
+    fn viewport(&self) -> Rect {
+        self.rect.inset(self.pad_top, 0.0, self.pad_top, 0.0)
     }
 
     fn rows(&self) -> Vec<(usize, Rect)> {
         let mut out = Vec::new();
+        if let Some(rows) = &self.mobile {
+            let view = self.viewport();
+            for (i, &top) in rows.tops.iter().enumerate().skip(self.first_visible) {
+                let y = view.y + (top - rows.offset);
+                // The separator may be in view even before its row is.
+                let gap = if self.items[i].separator_before { self.sep_h } else { 0.0 };
+                if y - gap >= view.bottom() {
+                    break;
+                }
+                out.push((i, Rect::new(view.x, y, view.w, self.item_h)));
+            }
+            return out;
+        }
         let mut y = self.rect.y + self.pad_top;
         for (i, it) in self.items.iter().enumerate().skip(self.first_visible).take(self.max_visible) {
             if it.separator_before && i != self.first_visible {
@@ -374,6 +427,9 @@ impl Menu {
     }
 
     pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        if self.mobile.is_some() && !self.viewport().contains(x, y) {
+            return None;
+        }
         self.rows().into_iter().find(|(_, r)| r.contains(x, y)).map(|(i, _)| i)
     }
 
@@ -382,8 +438,43 @@ impl Menu {
     }
 
     pub fn scroll(&mut self, delta: i32) {
+        if self.mobile.is_some() {
+            self.scroll_pixels(delta as f32 * self.item_h);
+            return;
+        }
         let max_first = self.items.len().saturating_sub(self.max_visible);
         self.first_visible = (self.first_visible as i64 + delta as i64).clamp(0, max_first as i64) as usize;
+    }
+
+    /// Mobile drag in physical pixels. Positive moves towards the end.
+    /// Return whether the menu needs a redraw.
+    pub fn scroll_pixels(&mut self, delta: f32) -> bool {
+        let view_h = self.viewport().h;
+        let Some(rows) = &mut self.mobile else { return false };
+        if !delta.is_finite() {
+            return false;
+        }
+        let next = (rows.offset + delta).clamp(0.0, (rows.height - view_h).max(0.0));
+        if next == rows.offset {
+            return false;
+        }
+        rows.offset = next;
+        self.first_visible = rows.tops.partition_point(|top| top + self.item_h <= next);
+        true
+    }
+
+    /// Keep a keyboard highlight or the initial selection in view.
+    pub fn reveal(&mut self, i: usize) {
+        if let Some(rows) = &self.mobile {
+            let top = rows.tops[i];
+            let spare = self.viewport().h - self.item_h;
+            let target = if spare < 0.0 { top - spare / 2.0 } else { rows.offset.clamp(top - spare, top) };
+            self.scroll_pixels(target - rows.offset);
+        } else if i < self.first_visible {
+            self.first_visible = i;
+        } else if i >= self.first_visible + self.max_visible {
+            self.first_visible = i + 1 - self.max_visible;
+        }
     }
 
     /// Keyboard navigation: move the highlight, skipping disabled items.
@@ -400,11 +491,7 @@ impl Menu {
             }
         }
         self.hover = Some(cur);
-        if cur < self.first_visible {
-            self.first_visible = cur;
-        } else if cur >= self.first_visible + self.max_visible {
-            self.first_visible = cur + 1 - self.max_visible;
-        }
+        self.reveal(cur);
     }
 
     pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
@@ -415,13 +502,18 @@ impl Menu {
         canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
         let size = UI_FONT * s;
         let m = fonts.metrics(font, size);
+        let view = self.viewport();
+        let right = if self.mobile.is_some() { 8.0 * s } else { 4.0 * s };
+        if self.mobile.is_some() {
+            canvas.push_clip(view.inset(0.0, right, 0.0, 0.0));
+        }
         for (i, row) in self.rows() {
             let it = &self.items[i];
-            if it.separator_before && i != self.first_visible {
+            if it.separator_before && i != 0 && (self.mobile.is_some() || i != self.first_visible) {
                 canvas.fill_rect(Rect::new(r.x + 8.0 * s, row.y - self.sep_h / 2.0, r.w - 16.0 * s, 1.0), p.separator);
             }
             if self.hover == Some(i) && it.enabled {
-                canvas.fill_rounded_rect(Rect::new(r.x + 4.0 * s, row.y, r.w - 8.0 * s, row.h), 4.0 * s, p.hover_bg);
+                canvas.fill_rounded_rect(row.inset(0.0, right, 0.0, 4.0 * s), 4.0 * s, p.hover_bg);
             }
             let baseline = row.y + (row.h + m.ascent - m.descent) / 2.0;
             let prominent = it.prominent && it.enabled;
@@ -438,7 +530,13 @@ impl Menu {
                 canvas.draw_text(fonts, font, size, &it.shortcut, r.right() - 16.0 * s - w, baseline, p.text_muted);
             }
         }
-        if self.items.len() > self.max_visible {
+        if let Some(rows) = &self.mobile {
+            canvas.pop_clip();
+            if let Some(bar) = PageScrollbar::new(view, s, rows.height, view.h, rows.offset) {
+                let thumb = Rect::new(r.right() - 6.0 * s, bar.thumb.y, 3.0 * s, bar.thumb.h);
+                canvas.fill_rounded_rect(thumb, thumb.w / 2.0, p.scroll_thumb);
+            }
+        } else if self.items.len() > self.max_visible {
             let hint = if self.first_visible + self.max_visible < self.items.len() { "▼" } else { "▲" };
             canvas.draw_text(fonts, font, size * 0.8, hint, r.right() - 16.0 * s, r.bottom() - 6.0 * s, p.text_muted);
         }
@@ -1113,5 +1211,111 @@ mod tests {
             assert_eq!(m.item_at(r.x + r.w / 2.0, r.bottom() - 1.0), Some(*i));
         }
         assert!(m.rows()[0].1.y >= m.rect.y + 8.0);
+    }
+
+    #[test]
+    fn mobile_menu_drag_tracks_physical_pixels_and_separator_gaps() {
+        let fonts = FontContext::new();
+        let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
+        let items = vec![MenuItem::new("Row", Action::Back).sep(); 32];
+        let mut m = Menu::new(900.0, 1800.0, items, 2.625, &fonts, font, 1080.0, 2000.0, true);
+        let frame = m.rect;
+        assert!(frame.y >= 0.0 && frame.bottom() == 1800.0 && frame.right() <= 1080.0);
+        let view = m.viewport();
+        let x = view.x + 30.0;
+        assert_eq!(m.item_at(x, view.y), Some(0));
+        assert!(!m.scroll_pixels(-1.0));
+        assert!(!m.scroll_pixels(0.0));
+        let mut single = m.clone();
+        for _ in 0..100 {
+            assert!(m.scroll_pixels(0.25));
+        }
+        single.scroll_pixels(25.0);
+        assert_eq!(m.rows(), single.rows());
+        assert_eq!(m.rows()[0].1.y, view.y - 25.0);
+        let gap = view.y + m.item_h - 25.0;
+        assert_eq!(m.item_at(x, gap - 1.0), Some(0));
+        assert_eq!(m.item_at(x, gap), None);
+        assert_eq!(m.item_at(x, gap + m.sep_h), Some(1));
+        assert_eq!(m.item_at(x, view.y - 1.0), None);
+        assert_eq!(m.item_at(x, view.bottom()), None);
+        // Every row can be brought fully into view, including the last.
+        for i in 0..m.items.len() {
+            m.reveal(i);
+            let (_, row) = m.rows().into_iter().find(|(j, _)| *j == i).unwrap();
+            assert!(row.y >= view.y && row.bottom() <= view.bottom());
+            assert_eq!(m.item_at(x, row.y), Some(i));
+            assert_eq!(m.item_at(x, row.bottom() - 1.0), Some(i));
+        }
+        assert!(!m.scroll_pixels(10000.0));
+        assert_eq!(m.item_at(x, view.bottom() - 1.0), Some(31));
+        assert!(m.scroll_pixels(-10000.0));
+        assert_eq!(m.rows()[0].1.y, view.y);
+        assert_eq!(m.rect, frame);
+    }
+
+    #[test]
+    fn mobile_select_reveals_initial_and_keyboard_selection() {
+        let fonts = FontContext::new();
+        let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
+        let items: Vec<_> = (0..100).map(|i| MenuItem::new("Option", Action::SelectOption(1, i)).disabled(i == 98)).collect();
+        let mut m = Menu::new(0.0, 40.0, items.clone(), 1.0, &fonts, font, 320.0, 200.0, true);
+        assert_eq!(m.rect.y, 40.0);
+        let view = m.viewport();
+        m.hover = Some(97);
+        m.reveal(97);
+        assert_eq!(m.item_at(10.0, view.bottom() - 1.0), Some(97));
+        m.step(true);
+        assert_eq!(m.hover, Some(99));
+        assert_eq!(m.item_at(10.0, view.bottom() - m.item_h), Some(99));
+        m.step(true);
+        assert_eq!(m.hover, Some(0));
+        assert_eq!(m.item_at(10.0, view.y), Some(0));
+
+        let mut d = Menu::new(0.0, 40.0, items, 1.0, &fonts, font, 320.0, 200.0, false);
+        d.reveal(97);
+        assert_eq!(d.first_visible + d.max_visible, 98);
+        assert!(!d.scroll_pixels(50.0));
+        d.scroll(-3);
+        assert_eq!(d.first_visible + d.max_visible, 95);
+    }
+
+    #[test]
+    fn mobile_menu_in_less_than_one_row_of_space() {
+        let fonts = FontContext::new();
+        let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
+        let items = vec![MenuItem::new("Row", Action::Back); 4];
+        let mut m = Menu::new(5.0, 10.0, items, 1.0, &fonts, font, 32.0, 20.0, true);
+        assert_eq!(m.rect, Rect::new(0.0, 0.0, 32.0, 20.0));
+        assert_eq!(m.item_at(10.0, 10.0), Some(0));
+        assert!(m.scroll_pixels(1000.0));
+        assert!(!m.scroll_pixels(1.0));
+        assert_eq!(m.item_at(10.0, 10.0), Some(3));
+        assert_eq!(m.item_at(10.0, -1.0), None);
+        assert_eq!(m.item_at(10.0, 20.0), None);
+        m.reveal(2);
+        assert_eq!(m.item_at(10.0, 10.0), Some(2));
+    }
+
+    #[test]
+    fn mobile_menu_clips_partial_rows_and_restores_canvas_clip() {
+        let fonts = FontContext::new();
+        let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
+        let items = vec![MenuItem::new("Row", Action::Back); 4];
+        let mut m = Menu::new(0.0, 0.0, items, 1.0, &fonts, font, 320.0, 100.0, true);
+        m.scroll_pixels(24.0);
+        let mut canvas = Canvas::new(320, 120);
+        let clip = canvas.clip();
+        for (i, inside, padding) in [(0, 6, 2), (2, 94, 97)] {
+            m.hover = Some(i);
+            m.draw(&mut canvas, &fonts, font, font, 1.0);
+            assert_eq!(canvas.clip(), clip);
+            // Sample the highlight left of the text, in either theme.
+            let pixel = |y: usize| canvas.data[y * 320 + 12];
+            assert_ne!(pixel(inside), pixel(40));
+            assert_eq!(pixel(padding), pixel(40));
+            assert_eq!(m.item_at(12.0, inside as f32), Some(i));
+            assert_eq!(m.item_at(12.0, padding as f32), None);
+        }
     }
 }

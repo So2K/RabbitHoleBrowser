@@ -232,12 +232,12 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "remote.rs"]
 mod remote;
 
 struct Worker {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     remote: remote::State,
     tab_id: u64,
     epoch: u64,
@@ -350,7 +350,7 @@ impl Worker {
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
         let mut w = Worker {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
             tab_id,
             epoch,
@@ -778,7 +778,7 @@ impl Worker {
         // For an embedded document, ending progress also dispatches load
         // on its owner's iframe. The parser can finish before eager
         // descendants, asynchronous scripts and other blocking resources.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             return (!page.document_load_complete()).then_some("Loading");
         }
@@ -811,7 +811,7 @@ impl Worker {
         let console_lines = lines;
         let state = PageState {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation,
@@ -844,7 +844,7 @@ impl Worker {
         }
         // A hidden owner still has live child contexts. Active paints
         // sample after preparing the display list for that raster.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if !self.active || !self.dirty {
             self.sync_remote_frames();
         }
@@ -858,13 +858,13 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteLoaded { id, navigation, document } => {
                 let Some(page) = self.page.as_mut() else { return };
                 let out = self.engine.remote_document_loaded(page, id, navigation, document);
                 self.apply_outcome(out);
             }
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => {
                 let Some(page) = self.page.as_mut() else { return };
                 let out = self.engine.deliver_remote_message(page, message, origin);
@@ -935,6 +935,13 @@ impl Worker {
                 if active {
                     self.dirty = true;
                 }
+                // The Android browser already owns a snapshot of the last
+                // frame. Keep the document alive, but not a second raster
+                // cache in each hidden process. SetActive(true) repaints.
+                #[cfg(target_os = "android")]
+                if !active && crate::lab::isolated_browser() {
+                    self.drop_paint_cache();
+                }
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
@@ -973,7 +980,7 @@ impl Worker {
                 self.dirty = true;
             }
             ToContent::SelectOption { node, index } => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     let Some((focused, _)) = self.embedded_control() else { return };
                     let Some(page) = &self.page else { return };
@@ -1080,7 +1087,7 @@ impl Worker {
     }
 
     fn apply_settings(&mut self, s: ContentSettings) {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
@@ -1238,7 +1245,7 @@ impl Worker {
         self.awaiting_scripts = false;
         self.running_scripts = None;
         self.load_phase = None;
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             // The browser validates the grant and response before releasing
             // bytes. A local service worker cannot intercept this navigation.
@@ -1300,7 +1307,7 @@ impl Worker {
         }
         match result {
             LoadResult::Loaded(Ok(LoadOutcome::Page(loaded))) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if !self.engine.allows_remote_response(&loaded) {
                     self.reject_embedding();
                     return;
@@ -1318,7 +1325,7 @@ impl Worker {
                 self.flush();
             }
             LoadResult::Loaded(Ok(LoadOutcome::Download)) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     self.reject_embedding();
                     return;
@@ -1336,7 +1343,7 @@ impl Worker {
                 self.pending = None;
             }
             LoadResult::Loaded(Err(e)) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     self.reject_embedding();
                     return;
@@ -1414,6 +1421,13 @@ impl Worker {
         ScriptOutcome { navigation, new_windows, dialogs, scroll_to, ..Default::default() }
     }
 
+    fn drop_paint_cache(&mut self) {
+        self.cache = None;
+        self.layer_cache.clear();
+        self.painted = None;
+        self.dirty = true;
+    }
+
     /// Free what can be rebuilt: paint caches, shared images no page holds,
     /// script garbage, and the allocator's free lists.
     fn trim_memory(&mut self) {
@@ -1422,10 +1436,7 @@ impl Worker {
         rabbithole_js::alloc::quarantine_frees(false);
         self.teardown_more = false;
         self.post_navigation_due = None;
-        self.cache = None;
-        self.layer_cache.clear();
-        self.painted = None;
-        self.dirty = true;
+        self.drop_paint_cache();
         let freed_images = self.engine.loader.trim_image_cache(true);
         self.engine.loader.trim_caches(true);
         self.engine.fonts.trim_memory();
@@ -1501,8 +1512,9 @@ impl Worker {
         #[cfg(target_os = "android")]
         {
             self.commit_at = Some(Instant::now());
+            self.remote.reset();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
         self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
         self.send(FromContent::Hover { cursor: "default", link: None });
@@ -1634,6 +1646,15 @@ impl Worker {
         if view == self.view {
             return;
         }
+        #[cfg(target_os = "android")]
+        let before = self.view;
+        #[cfg(target_os = "android")]
+        let field = self.edit.as_ref().map(|edit| edit.node).filter(|&node| {
+            if !self.active || !keyboard_shrink(before, view) { return false; }
+            let Some(page) = self.page.as_ref() else { return false };
+            let visible = Rect::new(self.scroll.0, self.scroll.1, before.viewport.width, before.viewport.height);
+            page.layout.near_scrollports(&page.doc, node, visible, 0.0)
+        });
         let scale_changed = (view.scale - self.view.scale).abs() > 1e-4;
         self.view = view;
         if scale_changed {
@@ -1652,9 +1673,35 @@ impl Worker {
         }
         let (x, y) = self.scroll;
         self.set_scroll(x, y);
+        // Android adjustResize can cover a field that was visible at tap
+        // time. Recheck focus and geometry after the page's resize handlers.
+        #[cfg(target_os = "android")]
+        if let Some(node) = field.filter(|&n| self.edit.as_ref().is_some_and(|e| e.node == n)) {
+            self.reveal_edit_after_resize(node);
+        }
         if !self.find.query.is_empty() {
             self.refresh_find(false);
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn reveal_edit_after_resize(&mut self, node: NodeId) {
+        let Some(page) = self.page.as_ref() else { return };
+        let Some(rect) = page.layout_rect_of(node) else { return };
+        let (x, y) = self.scroll;
+        let Some(target) = keyboard_scroll_y(rect, y, self.view.viewport.height) else { return };
+        if self.engine.viewport_scroll_lock(page).1 { return; }
+        // A document scroll cannot reliably reposition a fixed or sticky
+        // control. Its layout coordinates can differ from its visual ones.
+        let mut ancestor = Some(node);
+        while let Some(n) = ancestor {
+            use rabbithole_engine::style::Position;
+            if page.styles.get(n).is_some_and(|s| matches!(s.position, Position::Fixed | Position::Sticky)) {
+                return;
+            }
+            ancestor = page.doc.flat_parent(n);
+        }
+        self.set_scroll(x, target);
     }
 
     fn max_scroll(&self) -> (f32, f32) {
@@ -1824,7 +1871,7 @@ impl Worker {
         let present_t = scrollstats::start();
         self.engine.present(page);
         scrollstats::end(Stat::PresentUs, present_t);
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
         self.dirty = false;
         let page = self.page.as_mut().expect("page");
@@ -1844,9 +1891,16 @@ impl Worker {
         // The canvas origin sits on a whole device pixel, so moving it
         // shifts the old pixels exactly.
         let oy = ((sy - margin_top).max(0.0) * s).floor() / s;
-        let bottom = (sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
+        // Near the top the margin that does not fit above goes below, so
+        // the canvas keeps its height and its pixels stay reusable.
+        let span = vp.height + margin_top + margin_bottom;
+        let bottom = (oy + span).max(sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
         let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
-        let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
+        // (A whole number of device rows within float error stays that
+        // number: the canvas keeps its height as the origin moves.)
+        let rows = (bottom - oy) * s;
+        let rows = if (rows - rows.round()).abs() < 1e-3 { rows.round() } else { rows.ceil() };
+        let h = rows.clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
         let origin = (sx, oy);
         let fixed = page.layout.has_sticky_or_fixed();
@@ -1857,10 +1911,31 @@ impl Worker {
             && !no_page_layers();
         let plan_t = scrollstats::start();
         let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        // A transparent, viewport-sized container says little about the
+        // ink in it. Stage its fixed runs before splitting the base. This
+        // lets a separate sticky bar keep its motion on a sparse page.
+        #[cfg(target_os = "android")]
+        let mut staged = Vec::new();
+        #[cfg(target_os = "android")]
+        let plan = plan.and_then(|plan| {
+            if crate::lab::isolated() {
+                // A fixed child can't follow a marker baked into a moving
+                // clip. Present that paint atomically with its placement.
+                if self.remote.has_fixed_child() && !fixed_in_own_layers(&page.display_list, &plan) {
+                    return Err("nested-fixed-frame");
+                }
+                if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan) {
+                    return Err("nested-sticky-frame");
+                }
+                staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+            }
+            Ok(plan)
+        });
         let independent = plan.as_ref().is_ok_and(|p| layers_are_scroll_free(&page.display_list, p));
         // A marker baked into a moving clip cannot move independently of
         // that clip. Use one raster in that case, so the browser can apply
         // the painted scroll offset to all its children's anchors.
+        // Android uses the finer fixed and sticky checks above.
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let plan = if plan.is_ok() && !independent && self.remote.has_anchored_child() {
             Err("nested-frame")
@@ -1888,6 +1963,7 @@ impl Worker {
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
+        let nested_sticky = has_nested_sticky(&page.display_list);
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
@@ -2057,7 +2133,15 @@ impl Worker {
                     LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
-                let reuse = self.layer_cache.iter().position(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+                // Consume each budgeted fixed run exactly once, including
+                // cache hits. Never re-rasterize a checked run unbounded.
+                #[cfg(target_os = "android")]
+                let prepared = if kind == LayerKind::Fixed { staged.pop() } else { None };
+                #[cfg(not(target_os = "android"))]
+                let prepared = None;
+                let reuse = prepared.or_else(|| self.layer_cache.iter()
+                    .find(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items))
+                    .map(|c| c.layer.clone()));
                 let moved = || -> Option<Arc<PageLayer>> {
                     // The same run of the previous frame, shifted with the canvas.
                     let (dy, regions) = layer_update?;
@@ -2082,11 +2166,24 @@ impl Worker {
                         canvas.pop_transform();
                     })))
                 };
+                // The same sticky run, only moved with the page: the old
+                // raster at its new place when that gives the same pixels.
+                let sticky_moved = || -> Option<Arc<PageLayer>> {
+                    let LayerKind::Sticky(n) = kind else { return None };
+                    if nested_sticky || page.display_list.sticky.get(n)?.item != range.start { return None; }
+                    let old = self.layer_cache.iter().find(|c| c.kind == kind && c.key.0 == w && c.key.2 == s && c.key.3 == fonts)?;
+                    let same = items.len() == old.items.len() && !items.is_empty()
+                        && matches!(items[0], DisplayItem::PushTransform(_)) && matches!(old.items[0], DisplayItem::PushTransform(_))
+                        && DisplayList::same_fixed_items(&old.items[1..], &items[1..]);
+                    if !same { return None; }
+                    old.layer.sticky_moved(&old.items, old.key.4, old.key.1, origin, h, motion, s).map(Arc::new)
+                };
                 let trace_t = scrollstats::start();
                 if trace_t.is_some() { rabbithole_engine::layout::paint::start_item_profile(); }
                 let mut how = "reuse";
+                let reuse = reuse.or_else(|| { let moved = sticky_moved(); if moved.is_some() { how = "sticky-moved"; } moved });
                 let layer = match reuse {
-                    Some(i) => self.layer_cache[i].layer.clone(),
+                    Some(layer) => layer,
                     None if motion == LayerMotion::Fixed => { how = "fixed"; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
                     None => match moved() {
                         Some(layer) => { how = "moved"; layer }
@@ -2118,6 +2215,72 @@ impl Worker {
                 if !overlays.is_empty() { layers.push(Arc::new(overlays)); }
             }
         }
+        // Content above sticky boxes moves with the canvas. Where no
+        // fixed or sticky layer below it can ever draw, it joins the
+        // frame's pixels: the same picture at every scroll, with fewer
+        // layer pixels to send and to composite on each UI frame.
+        #[cfg(target_os = "android")]
+        let no_layers = layers.is_empty();
+        #[cfg(target_os = "android")]
+        let mut merged = false;
+        #[cfg(target_os = "android")]
+        let frame_pixels = match frame_pixels {
+            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
+                merged = true;
+                let t = scrollstats::start();
+                let before: usize = layers.iter().map(|l| l.approx_bytes()).sum();
+                let mut canvas = Canvas::from_pixels(width, height, data);
+                layers = merge_scroll_layers(&mut canvas, std::mem::take(&mut layers), s, nested_sticky);
+                if let Some(t) = t {
+                    let after: usize = layers.iter().map(|l| l.approx_bytes()).sum();
+                    let kept: Vec<String> = layers.iter().map(|l| format!("{}:{}", match l.motion { LayerMotion::Fixed => "F", LayerMotion::Scroll => "S", LayerMotion::Sticky { .. } => "K" }, l.approx_bytes() >> 10)).collect();
+                    scrollstats::trace(&format!("merge layers={} kib={}->{} kept={} nested={nested_sticky} ms={:.1}", layers.len(), before >> 10, after >> 10, kept.join(","), t.elapsed().as_secs_f64() * 1000.0));
+                }
+                Some(Pixels::from_canvas(&mut canvas))
+            }
+            other => other,
+        };
+        // Several smaller layers can also exceed a mobile frame budget.
+        // Flatten them at the painted scroll offset before encoding. Leave
+        // the base cache clean and force repaint when the viewport moves.
+        // Narrower bands may still fit.
+        #[cfg(target_os = "android")]
+        if crate::lab::isolated() && !mobile_layers_fit(&layers) {
+            layers = layers.iter().map(|l| Arc::new(l.cropped())).collect();
+        }
+        #[cfg(target_os = "android")]
+        let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        #[cfg(target_os = "android")]
+        if scrollstats::on() && flattened {
+            scrollstats::trace(&format!("flatten kib={}", layers.iter().map(|l| l.approx_bytes()).sum::<usize>() >> 10));
+        }
+        #[cfg(target_os = "android")]
+        let (frame_pixels, scroll_dependent) = if flattened {
+            // Over the merged rows when there are any.
+            let mut canvas = match frame_pixels {
+                Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if merged => {
+                    let mut canvas = Canvas::from_pixels(width, height, data);
+                    paint_layers_at_scroll(&mut canvas, fixed_origin, s, (sx, sy), &layers);
+                    canvas
+                }
+                _ => canvas_below(&cv, fixed_origin, s, (sx, sy), &layers),
+            };
+            layers.clear();
+            // The flattened raster supersedes the layers in this frame.
+            // The cached rasters still let the next paint move or reuse
+            // them instead of painting every layer again, within a bound
+            // on what this process keeps between paints.
+            if self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>() > FLATTENED_CACHE_BYTES {
+                self.layer_cache.clear();
+            }
+            (Some(Pixels::from_canvas(&mut canvas)), true)
+        } else {
+            (frame_pixels, scroll_dependent)
+        };
+        // Merged rows move with the canvas exactly as their layers did:
+        // only a flattened frame (or one without layers) is held.
+        #[cfg(target_os = "android")]
+        let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
         self.cache = Some(PaintCache { fixed_split, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
@@ -2158,7 +2321,9 @@ impl Worker {
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
         let frame = Frame {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(target_os = "android")]
+            hold_scroll,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: self.remote.revision,
             layers,
             raster_timing: page.raster_video_timing(viewport),
@@ -2182,6 +2347,7 @@ impl Worker {
         self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
         scrollstats::end(Stat::TailUs, tail2_t);
         self.send(FromContent::Frame(frame));
+        scrollstats::content_report();
         #[cfg(target_os = "android")]
         if let Some(at) = self.commit_at.take() {
             crate::gui::memlog::log_line(&format!("first_paint commit_to_frame={:?}", at.elapsed()));
@@ -2584,7 +2750,7 @@ impl Worker {
 
     fn follow_link(&mut self, link: Url, new_tab: bool) {
         if new_tab {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             if self.config.embedding.is_some() { return; }
             self.send(FromContent::OpenTab(link));
             return;
@@ -2659,7 +2825,7 @@ impl Worker {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn embedded_control(&self) -> Option<(NodeId, Rect)> {
         self.config.embedding.as_ref()?;
         let page = self.page.as_ref()?;
@@ -2684,7 +2850,7 @@ impl Worker {
         let rect = page.rect_of(select).unwrap_or_default();
         self.focus = Some(select);
         self.dirty = true;
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             // Publish the focused control before the popup request. Painting
             // and selection both verify it against the browser composition.
@@ -3173,23 +3339,245 @@ enum Overlays {
     Fixed,
 }
 
+/// Most layer raster bytes kept between paints after a frame had to be
+/// flattened (Android).
+#[cfg(target_os = "android")]
+const FLATTENED_CACHE_BYTES: usize = 64 << 20;
+
+/// Does a sticky box sit inside another one? Its own travel then adds to
+/// its ancestor's.
+fn has_nested_sticky(list: &DisplayList) -> bool {
+    use rabbithole_engine::layout::HitScope;
+    list.sticky.iter().any(|p| !matches!(list.hits.scopes.get(p.scope as usize).map(|n| n.scope), Some(HitScope::Sticky { ancestor: None, .. })))
+}
+
+/// How far a sticky layer painted at its `at` scroll can move (device px,
+/// up then down): its box stays inside its containing block, on the
+/// sides its insets pull it to.
+#[cfg(any(test, target_os = "android"))]
+fn sticky_travel(patch: &rabbithole_engine::layout::StickyPatch, viewport: (f32, f32), at: (f32, f32), scale: f32) -> Option<(i64, i64)> {
+    let now = patch.offset(Rect::new(at.0, at.1, viewport.0, viewport.1)).1;
+    // A top inset moves it down, a bottom inset up.
+    let low = if patch.inset.bottom.resolve(viewport.1).is_some() { (patch.cb.y - patch.margin_rect.y).min(0.0) } else { 0.0 };
+    let high = if patch.inset.top.resolve(viewport.1).is_some() { (patch.cb.bottom() - patch.margin_rect.bottom()).max(0.0) } else { 0.0 };
+    let (up, down) = ((low.min(now) - now) * scale, (high.max(now) - now) * scale);
+    (up.is_finite() && down.is_finite() && up.abs() < 1e7 && down.abs() < 1e7).then(|| (up.floor() as i64, down.ceil() as i64))
+}
+
+/// Composite the rows of scroll-motion layers into `canvas` (the frame's
+/// pixels) wherever no layer below them can draw at any scroll, and keep
+/// the other rows as layers. A fixed layer can reach every row. A sticky
+/// layer reaches the rows of its ink moved by its possible travel, plus
+/// rounding. The z-order of every pixel is unchanged.
+#[cfg(any(test, target_os = "android"))]
+fn merge_scroll_layers(canvas: &mut Canvas, layers: Vec<Arc<PageLayer>>, scale: f32, nested_sticky: bool) -> Vec<Arc<PageLayer>> {
+    let mut covered: Vec<(i64, i64)> = Vec::new();
+    let mut everywhere = false;
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let motion = layer.motion;
+        match motion {
+            LayerMotion::Scroll if !everywhere => {
+                covered.sort_unstable();
+                let mut joined: Vec<(i64, i64)> = Vec::with_capacity(covered.len());
+                for &(a, b) in &covered {
+                    match joined.last_mut() {
+                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                        _ => joined.push((a, b)),
+                    }
+                }
+                covered = joined;
+                match layer.merge_rows_outside(canvas, &covered) {
+                    Some(kept) => if !kept.is_empty() { out.push(Arc::new(kept)) },
+                    None => out.push(layer),
+                }
+            }
+            LayerMotion::Sticky { patch, viewport, at } if !everywhere && !nested_sticky && patch.port.is_none() => {
+                match sticky_travel(&patch, viewport, at, scale) {
+                    Some((up, down)) => covered.extend(layer.ink_rows().into_iter().map(|(a, b)| (a + up - 2, b + down + 2))),
+                    None => everywhere = true,
+                }
+                out.push(layer);
+            }
+            _ => {
+                everywhere = true;
+                out.push(layer);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
+    let mut budget = super::MobileLayerBudget::new();
+    layers.iter().all(|layer| budget.charge(layer).is_some())
+}
+
+/// Budget the fixed runs of potentially large overlays before painting
+/// the base. Keep the runs in reverse order for popping, including cache hits.
+#[cfg(any(test, target_os = "android"))]
+fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer])
+    -> Result<Vec<Arc<PageLayer>>, &'static str>
+{
+    let vp = view.viewport;
+    let viewport = Rect::new(0.0, 0.0, vp.width, vp.height);
+    if !list.fixed_bounds.iter().any(|r| {
+        let visible = r.intersect(&viewport);
+        visible.w * visible.h >= vp.width * vp.height * 0.5
+    }) {
+        return Ok(Vec::new());
+    }
+    let key = (view.width.max(1), view.height, view.scale, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0));
+    let mut budget = super::MobileLayerBudget::new();
+    let mut staged = Vec::new();
+    for (kind, range) in &plan.layers {
+        if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
+        if *kind != LayerKind::Fixed { continue; }
+        let items = &list.items[range.clone()];
+        let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+        let layer = match reuse {
+            Some(c) => c.layer.clone(),
+            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
+        };
+        budget.charge(&layer).ok_or("large-overlay")?;
+        staged.push(layer);
+    }
+    staged.reverse();
+    Ok(staged)
+}
+
+#[test]
+fn merged_scroll_rows_compose_like_their_layers_at_every_scroll() {
+    use rabbithole_engine::layout::StickyPatch;
+    use rabbithole_engine::layout::paint::RasterForeground;
+    use rabbithole_engine::style::{Edges, Length};
+    let (w, h) = (8u32, 120u32);
+    // Rows `rows` of a full-width layer, opaque or half transparent.
+    let layer = |motion, rows: &[(u32, u32, u32)]| {
+        let bands = rows.iter().map(|&(top, n, color)| (Rect::new(0.0, top as f32, w as f32, n as f32),
+            RasterForeground::from_parts(w as usize, vec![color; (w * n) as usize]).unwrap())).collect();
+        Arc::new(PageLayer::from_bands(motion, bands).unwrap())
+    };
+    // A box stuck to the top of a 30 px viewport inside rows 0..60.
+    let patch = StickyPatch {
+        item: 0, scope: 0,
+        margin_rect: Rect::new(0.0, 10.0, 8.0, 10.0), border_rect: Rect::new(0.0, 10.0, 8.0, 10.0), cb: Rect::new(0.0, 0.0, 8.0, 60.0),
+        inset: Edges { top: Length::Px(0.0), right: Length::Auto, bottom: Length::Auto, left: Length::Auto },
+        bounds: Rect::new(0.0, 10.0, 8.0, 10.0), port: None,
+    };
+    let sticky = LayerMotion::Sticky { patch, viewport: (8.0, 30.0), at: (0.0, 0.0) };
+    let layers = vec![
+        layer(sticky, &[(10, 10, 0xffff_0000)]),
+        layer(LayerMotion::Scroll, &[(0, 4, 0x8000_8000), (40, 6, 0xff00_ff00), (70, 10, 0xff00_00ff), (100, 5, 0x8010_1010)]),
+        layer(LayerMotion::Fixed, &[(0, 3, 0xff12_3456)]),
+        layer(LayerMotion::Scroll, &[(90, 4, 0xff65_4321)]),
+    ];
+    let base = Canvas::from_pixels(w, h, (0..w * h).map(|i| i.wrapping_mul(2654435761) & 0xffffff).collect());
+    let mut canvas = Canvas::from_pixels(w, h, base.data.clone());
+    let merged = merge_scroll_layers(&mut canvas, layers.clone(), 1.0, false);
+    // The sticky box can reach rows 8..62 (down to the end of its
+    // containing block, plus rounding): those rows of the first scroll
+    // layer stay a layer, the others joined the canvas. Nothing above
+    // the fixed layer moved into the canvas.
+    assert_eq!(merged.len(), 4);
+    assert_eq!(merged[1].ink_rows(), vec![(40, 46)]);
+    assert!(Arc::ptr_eq(&merged[3], &layers[3]));
+    let total = |l: &[Arc<PageLayer>]| l.iter().map(|l| l.approx_bytes()).sum::<usize>();
+    assert!(total(&merged) < total(&layers));
+    let show = |canvas: &Canvas, layers: &[Arc<PageLayer>], scroll: f32| {
+        let mut out = Canvas::new(w, 30);
+        let area = Rect::new(0.0, 0.0, w as f32, 30.0);
+        out.blit(canvas, 0, -(scroll as i32));
+        for l in layers {
+            l.paint(&mut out, area, l.position(area, (0.0, -scroll), (0.0, 0.0), (0.0, scroll), 1.0));
+        }
+        out.data
+    };
+    for scroll in [0.0, 5.0, 12.0, 25.0, 38.0, 41.0, 50.0, 64.0, 77.0, 90.0] {
+        assert_eq!(show(&canvas, &merged, scroll), show(&base, &layers, scroll), "scroll {scroll}");
+    }
+    // A nested sticky box can move further: nothing joins the canvas
+    // above it.
+    let mut other = Canvas::from_pixels(w, h, base.data.clone());
+    let kept = merge_scroll_layers(&mut other, layers.clone(), 1.0, true);
+    assert_eq!(other.data, base.data);
+    assert!(kept.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+}
+
+#[test]
+fn large_fixed_tint_keeps_scrollable_layers_with_bounded_composition_work() {
+    let view = ViewSize::new(1080, 2000, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let rect = Rect::new(0.0, 0.0, 540.0, 1000.0);
+    let list = DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect, color: Color::rgba(15, 35, 23, 102), radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![rect],
+        ..Default::default()
+    };
+    let plan = list.layer_plan().unwrap();
+    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[]).unwrap();
+    assert_eq!(layers.len(), 1);
+    let tint = &layers[0];
+    assert!(!tint.is_empty() && tint.approx_bytes() < 1024);
+    assert!(mobile_layers_fit(&layers));
+    // Both layers together would exceed the fill area, including when
+    // a cache hit makes the second layer inexpensive to store.
+    assert!(!mobile_layers_fit(&[tint.clone(), tint.clone()]));
+}
+
+#[test]
+fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
+    let view = ViewSize::new(1080, 1920, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let full = Rect::new(0.0, 0.0, 540.0, 960.0);
+    let make = |height| DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 260.0, height), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::PopFixed,
+            DisplayItem::Rect { rect: full, color: Color::BLACK, radius: 0.0 },
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 720.0, 200.0, 150.0), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![full, full],
+        ..Default::default()
+    };
+    let sparse = make(32.0);
+    let plan = sparse.layer_plan().unwrap();
+    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[]).unwrap();
+    assert_eq!(staged.len(), 2);
+    let layer = staged.pop().unwrap();
+    assert_eq!(layer.approx_bytes(), 1080 * 64 * 4);
+    let last = staged.pop().unwrap();
+    assert_eq!(last.approx_bytes(), 1080 * 300 * 4);
+    let cached = [CachedLayer {
+        kind: LayerKind::Fixed, motion: LayerMotion::Fixed,
+        key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
+        items: sparse.items[4..].to_vec(), layer: last.clone(),
+    }];
+    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached).unwrap();
+    assert!(Arc::ptr_eq(&reused[0], &last));
+    // Both layers individually fit. Together they would exceed 8 MiB.
+    let larger = make(900.0);
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
+    let opaque = make(960.0);
+    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+}
+
 /// Does every fixed or page-sticky box of `list` have a layer of its own in
 /// `plan`, so that the base canvas and the document layers do not depend on
 /// the page scroll? (A fixed box nested in a clip, or a sticky box that is
 /// not the first item of its layer, is painted for one scroll position
 /// inside the layer it is in.)
 fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
-    let mut fixed_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Fixed | LayerKind::FixedBackdrop)).map(|l| l.1.clone()).peekable();
-    // Every `PushFixed` must sit in a fixed run (the runs are in order).
-    let mut inside = |i: usize| {
-        while fixed_runs.next_if(|r| r.end <= i).is_some() {}
-        fixed_runs.peek().is_some_and(|r| r.contains(&i))
-    };
-    for (i, item) in list.items.iter().enumerate() {
-        if matches!(item, DisplayItem::PushFixed) && !inside(i) {
-            return false;
-        }
-    }
+    if !fixed_in_own_layers(list, plan) { return false; }
     // Every page-scrolled sticky box starts a sticky run of its own.
     list.sticky.iter().filter(|p| p.port.is_none()).all(|p| {
         plan.layers.iter().any(|(kind, range)| matches!(kind, LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) if list.sticky[*n].item == p.item) && range.start == p.item)
@@ -3198,6 +3586,81 @@ fn layers_are_scroll_free(list: &DisplayList, plan: &LayerPlan) -> bool {
         let sticky_runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Sticky(_) | LayerKind::StickyBackdrop(_)));
         sticky_runs.into_iter().all(|(_, r)| !list.items[r.clone()].iter().any(|i| matches!(i, DisplayItem::PushFixed)))
     }
+}
+
+/// Every `PushFixed` must be covered by a fixed run (in paint order).
+fn fixed_in_own_layers(list: &DisplayList, plan: &LayerPlan) -> bool {
+    let mut runs = plan.layers.iter().filter(|l| matches!(l.0, LayerKind::Fixed | LayerKind::FixedBackdrop))
+        .map(|l| &l.1).peekable();
+    for (i, item) in list.items.iter().enumerate() {
+        if !matches!(item, DisplayItem::PushFixed) { continue; }
+        while runs.next_if(|r| r.end <= i).is_some() {}
+        if !runs.peek().is_some_and(|r| r.contains(&i)) { return false; }
+    }
+    true
+}
+
+#[test]
+fn a_fixed_marker_inside_a_moving_clip_cannot_use_another_fixed_run() {
+    use DisplayItem::{PushClip, PopClip, PushFixed, PopFixed};
+    let clip = Rect::new(0.0, 0.0, 240.0, 180.0);
+    let list = |items| DisplayList { items, fixed_bounds: vec![clip, clip], ..Default::default() };
+    let mixed = list(vec![PushFixed, PopFixed, PushClip(clip), PushFixed, PopFixed, PopClip]);
+    let safe = list(vec![PushFixed, PopFixed, PushFixed, PushClip(clip), PopClip, PopFixed]);
+    assert!(!fixed_in_own_layers(&mixed, &mixed.layer_plan().unwrap()));
+    assert!(fixed_in_own_layers(&safe, &safe.layer_plan().unwrap()));
+}
+
+/// A keyboard reduces the available height at the same width and zoom.
+#[cfg(any(target_os = "android", test))]
+fn keyboard_shrink(old: ViewSize, new: ViewSize) -> bool {
+    old.width == new.width && new.height < old.height && (old.scale - new.scale).abs() <= 1e-4
+}
+
+/// Leave a little room below the input, without scrolling the top of
+/// a tall text area out of view. All three arguments are in CSS pixels.
+#[cfg(any(target_os = "android", test))]
+fn keyboard_scroll_y(rect: Rect, top: f32, height: f32) -> Option<f32> {
+    (rect.w > 0.0 && rect.h > 0.0 && rect.y > top && rect.bottom() > top + height)
+        .then(|| (rect.bottom() - height + 20.0).min(rect.y))
+}
+
+/// An embedded field may lie inside a frame whose own viewport never
+/// changes. Reveal only the point actually tapped by the user. The
+/// renderer cannot supply a rectangle or ask the browser to scroll.
+#[cfg(any(test, target_os = "android"))]
+pub(in crate::gui) fn embedded_keyboard_scroll(old: ViewSize, view: ViewSize, top: f32, hit_y: f32) -> Option<f32> {
+    if !keyboard_shrink(old, view) || !(0.0..old.viewport.height).contains(&hit_y) { return None; }
+    keyboard_scroll_y(Rect::new(0.0, top + hit_y - 18.0, 1.0, 36.0), top, view.viewport.height)
+}
+
+#[test]
+fn embedded_keyboard_reveals_only_a_previously_visible_point_on_a_height_change() {
+    let full = ViewSize::new(720, 1200, 2.0);
+    let short = ViewSize::new(720, 600, 2.0);
+    assert_eq!(embedded_keyboard_scroll(full, short, 21.0, 369.0), Some(128.0));
+    for hit_y in [0.0, 120.0, 600.0, -4.0, f32::NAN] {
+        assert!(embedded_keyboard_scroll(full, short, 21.0, hit_y).is_none());
+    }
+    assert!(embedded_keyboard_scroll(full, ViewSize::new(1200, 720, 2.0), 0.0, 450.0).is_none());
+    assert!(embedded_keyboard_scroll(full, ViewSize::new(720, 600, 3.0), 0.0, 450.0).is_none());
+}
+
+#[test]
+fn keyboard_only_reveals_covered_fields_when_the_view_shrinks() {
+    let full = ViewSize::new(720, 1200, 2.0);
+    let short = ViewSize::new(720, 600, 2.0);
+    assert!(keyboard_shrink(full, short));
+    assert!(!keyboard_shrink(short, full));
+    assert!(!keyboard_shrink(full, ViewSize::new(1200, 720, 2.0)));
+    assert!(!keyboard_shrink(full, ViewSize::new(720, 600, 3.0)));
+    let input = Rect::new(5.0, 500.0, 100.0, 40.0);
+    assert_eq!(keyboard_scroll_y(input, 100.0, full.viewport.height), None);
+    assert_eq!(keyboard_scroll_y(input, 100.0, short.viewport.height), Some(260.0));
+    assert_eq!(keyboard_scroll_y(input, 260.0, short.viewport.height), None);
+    let tall = Rect::new(5.0, 140.0, 100.0, 500.0);
+    assert_eq!(keyboard_scroll_y(tall, 100.0, 300.0), Some(140.0));
+    assert_eq!(keyboard_scroll_y(tall, 140.0, 300.0), None);
 }
 
 /// Is `node` inside a viewport-fixed box (laid out in viewport
@@ -3244,13 +3707,19 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
 fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) -> Canvas {
     let mut below = Canvas::new(cv.width, cv.height);
     below.data.copy_from_slice(&cv.data);
-    let area = Rect::new(0.0, 0.0, cv.width as f32, cv.height as f32);
+    paint_layers_at_scroll(&mut below, fixed_origin, s, scroll, layers);
+    below
+}
+
+/// Composite `layers` onto a page canvas where they show at the frame's
+/// own scroll (canvas coordinates).
+fn paint_layers_at_scroll(below: &mut Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) {
+    let area = Rect::new(0.0, 0.0, below.width as f32, below.height as f32);
     let fixed_at = ((fixed_origin.0 * s).round(), (fixed_origin.1 * s).round());
     for layer in layers {
         let at = if layer.motion == LayerMotion::Fixed { fixed_at } else { layer.position(area, (0.0, 0.0), (0.0, 0.0), scroll, s) };
-        layer.paint(&mut below, area, at);
+        layer.paint(below, area, at);
     }
-    below
 }
 
 /// `RH_LEGACY_SCROLL_PAINT` paints scrolling pages with fixed content as
@@ -3273,7 +3742,7 @@ fn trace_layer(kind: LayerKind, how: &str, items: usize, took: Duration, profile
     if let Some(p) = profile.filter(|p| !p.by_kind.is_empty()) {
         let mut v: Vec<_> = p.by_kind.iter().collect();
         v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-        for (name, (n, us)) in v.into_iter().take(5) {
+        for (name, (n, us)) in v.into_iter().take(8) {
             line += &format!(" | {name} n={n} ms={:.1}", *us as f64 / 1000.0);
         }
         for (us, name, dbg) in &p.slowest {

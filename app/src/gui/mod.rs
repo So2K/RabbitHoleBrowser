@@ -8,11 +8,12 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[path = "embedded/surface.rs"]
 mod frame_surface;
 #[cfg(not(target_os = "android"))]
@@ -143,6 +144,12 @@ pub enum UserEvent {
     Visibility,
     /// Android: the Back gesture or key reached the activity.
     Back,
+    #[cfg(target_os = "android")]
+    IsolationConfirmed,
+    /// Android: the present thread returned a canvas buffer the last
+    /// redraw waited for (nothing else changed).
+    #[cfg(target_os = "android")]
+    PresentDone,
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -193,8 +200,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let launch_url = match android::app() {
         Some(a) => {
             android::set_proxy(proxy.clone());
-            android::register_natives(a);
-            android::take_launch_url(a)
+            android::register_natives(a).then(|| android::take_launch_url(a)).flatten()
         }
         None => None,
     };
@@ -220,7 +226,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let lists_dir = if options.private { Profile::locate().dir } else { profile.dir.clone() };
     rabbithole_engine::net::blocker::configure_profile(&lists_dir);
     // What renderer processes read from the profile.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     ipc::host::configure(if options.private { None } else { Some(profile.dir.clone()) }, Some(lists_dir.clone()), options.private);
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
     app.lists_dir = lists_dir;
@@ -280,8 +286,16 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// Android: the present thread and the second canvas buffer.
+    #[cfg(target_os = "android")]
+    pub(crate) presenter: android_present::Presenter,
+    /// Android: window buffer size last set on `surface`.
+    #[cfg(target_os = "android")]
+    pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
     /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
     pub(crate) toolbar_cache: render::ToolbarCache,
+    /// Pixels of the crash or hang notice bar, reused while it shows the same.
+    pub(crate) notice_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
@@ -372,6 +386,9 @@ pub struct App {
     pub(crate) stats: UiStats,
     /// Show the frame-time overlay (Ctrl+Shift+U).
     pub(crate) show_stats: bool,
+    /// A full site-process pool discards the least recently used background
+    /// tab instead of refusing the visible navigation (Android's fixed pool).
+    pub(crate) evict_on_full: bool,
 }
 
 impl App {
@@ -406,7 +423,8 @@ impl App {
         let main_window = !options.private && !options.new_window;
         let previous = if main_window { profile.running_marker().exists().then(|| std::fs::read_to_string(profile.running_marker()).unwrap_or_default()) } else { None };
         let previous = crate::profile::Profile::previous_run(previous.as_deref());
-        let recovered_crash = previous == crate::profile::PreviousRun::Unclean;
+        // Android: a reinstall or update ended the previous run, not a crash.
+        let recovered_crash = previous == crate::profile::PreviousRun::Unclean && !crash::updated_since_last_run();
         let restore_after_background = previous == crate::profile::PreviousRun::Background;
         if main_window {
             let _ = std::fs::write(profile.running_marker(), std::process::id().to_string());
@@ -438,7 +456,12 @@ impl App {
             surface: None,
             sink,
             canvas: Canvas::new(1, 1),
+            #[cfg(target_os = "android")]
+            presenter: Default::default(),
+            #[cfg(target_os = "android")]
+            surface_geometry: None,
             toolbar_cache: Default::default(),
+            notice_cache: Default::default(),
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
@@ -497,6 +520,7 @@ impl App {
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
+            evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
         app.apply_theme();
@@ -504,7 +528,7 @@ impl App {
     }
 
     fn clear_profile_storage(&mut self, host: Option<&str>) -> std::io::Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.clear_embedded_storage(host);
         let cache = self.engine.service_workers.cache_storage();
         let indexed_db = &self.engine.indexed_db;
@@ -537,15 +561,12 @@ impl App {
     // ------------------------------------------------------------ geometry
 
     pub(crate) fn window_size(&self) -> PhysicalSize<u32> {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800));
-        // The UI lives in the part not covered by system bars or the
-        // soft keyboard.
         #[cfg(target_os = "android")]
-        let size = {
-            let (l, t, r, b) = android::content_rect(size);
-            PhysicalSize::new((r - l) as u32, (b - t) as u32)
-        };
-        size
+        if self.window.is_some() {
+            let (l, t, r, b) = self.android_window().rect;
+            return PhysicalSize::new((r - l) as u32, (b - t) as u32);
+        }
+        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800))
     }
 
     /// UI scale (device pixels per logical pixel).
@@ -603,10 +624,19 @@ impl App {
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         if tab.view != Some(view) {
             if idx == self.active { self.scrollbar_drag = None; }
+            #[cfg(target_os = "android")]
+            let reveal = tab.view.filter(|_| idx == self.active && self.ui_focus == UiFocus::Page && !tab.state.scroll_lock_y)
+                .and_then(|old| {
+                    let hit_y = tab.embeds.editor_y(tab.scroll)?;
+                    let y = content::embedded_keyboard_scroll(old, view, tab.scroll.1, hit_y)?;
+                    Some((tab.scroll.0, y))
+                });
             tab.view = Some(view);
             tab.send(ToContent::Resize(view));
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             self.with_embeds(idx, |tree, app| tree.sync_scale(app, idx));
+            #[cfg(target_os = "android")]
+            if let Some((x, y)) = reveal { self.set_scroll(x, y); }
         }
     }
 
@@ -659,6 +689,12 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        // Android: a parked redraw runs when the present thread returns a
+        // canvas buffer. Asking again before that would spin the loop.
+        #[cfg(target_os = "android")]
+        if self.presenter.parked() {
+            return;
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -719,7 +755,7 @@ impl App {
             rabbithole_engine::net::blocker::preload();
         }
         self.engine.loader.fetcher.accept_language = self.settings.accept_language.clone();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.refresh_embedded_cookies();
         if let Ok(mut jar) = self.cookies.lock() {
             jar.block_third_party = self.settings.block_third_party_cookies;
@@ -783,7 +819,7 @@ impl App {
 
     /// Start a content thread for a tab.
     fn spawn_content(&mut self, tab_id: u64, view: ViewSize) -> ContentHandle {
-        let site = self.site_for_new_tab(tab_id, None, None);
+        let site = self.site_for_new_tab(tab_id, None, None, true);
         self.spawn_context_content(tab_id, view, None, site).expect("normal context reservation")
     }
 
@@ -791,7 +827,8 @@ impl App {
     /// None otherwise). `hint`: the page the tab is about to show, none means
     /// a page of the browser's own. A popup starts with the site inherited
     /// at reservation, even if its opener has since moved to another site.
-    fn site_for_new_tab(&self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>) -> Option<String> {
+    /// `evict`: a full pool may discard a background tab to make room.
+    fn site_for_new_tab(&mut self, tab_id: u64, reserved: Option<u64>, hint: Option<&Url>, evict: bool) -> Option<String> {
         if !sites::active() {
             return None;
         }
@@ -807,7 +844,14 @@ impl App {
         // A tab which cannot yet be admitted starts with the browser's
         // internal binding. The navigation is checked before any send.
         let key = hint.map(sites::key_for_url).unwrap_or_else(|| sites::INTERNAL.to_string());
-        Some(if sites::can_start(tab_id, self.next_epoch, Some(&key)) { key } else { sites::INTERNAL.to_string() })
+        if sites::can_start(tab_id, self.next_epoch, Some(&key)) || (evict && self.make_room(tab_id, &key)) {
+            return Some(key);
+        }
+        // Make room for the internal binding too before refusing it.
+        if evict && key != sites::INTERNAL {
+            let _ = self.make_room(tab_id, sites::INTERNAL);
+        }
+        Some(sites::INTERNAL.to_string())
     }
 
     /// `site`: the process key (`site_for_new_tab`, or the one a swap needs).
@@ -819,7 +863,7 @@ impl App {
             None => self.browsing_contexts.reserve_tab(tab_id, epoch),
         };
         let config = ContentConfig {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embedding: None,
             window_context: Some(binding),
             loader: self.engine.loader.clone(),
@@ -929,7 +973,7 @@ impl App {
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
-        let site = self.site_for_new_tab(id, context, hint);
+        let site = self.site_for_new_tab(id, context, hint, true);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
@@ -985,12 +1029,14 @@ impl App {
         }
         self.scrollbar_drag = None;
         if idx != self.active {
-            if let Some(old) = self.tabs.get(self.active) {
+            if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
+                old.last_used = tab::next_use_stamp();
             }
             self.scroll_anim = None;
         }
         self.active = idx;
+        self.tabs[idx].last_used = tab::next_use_stamp();
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -1012,7 +1058,7 @@ impl App {
     /// Memory held by the UI thread for painted frames and its own canvas.
     fn ui_buffer_bytes(&self) -> (usize, usize) {
         let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
         (self.canvas.data.capacity() * 4, frames)
     }
@@ -1044,7 +1090,7 @@ impl App {
             self.canvas.resize(0, 0);
             self.canvas.data.shrink_to_fit();
             for tab in &mut self.tabs {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 tab.embeds.drop_rasters();
                 if let Some(f) = &mut tab.frame {
                     // The content thread repaints when the tab is shown again.
@@ -1293,11 +1339,16 @@ impl App {
         let id = tab.id;
         let view = self.view_for(idx);
         let hint = tab.history.get(tab.index).or(tab.current_url.as_ref()).cloned();
-        let site = self.site_for_new_tab(id, None, hint.as_ref());
+        // A tab stopped by a native isolation notice retries its own address.
+        #[cfg(target_os = "android")]
+        let hint = if tab.isolation_notice.is_some() { tab.current_url.clone() } else { hint };
+        let site = self.site_for_new_tab(id, None, hint.as_ref(), idx == self.active);
         let Some(handle) = self.spawn_context_content(id, view, None, site) else { return };
         let tab = &mut self.tabs[idx];
         tab.discarded = false;
         tab.isolation_notice = None;
+        #[cfg(target_os = "android")]
+        { tab.embeds = Default::default(); }
         tab.content = Some(handle);
         tab.view = Some(view);
         tab.send(ToContent::SetActive(idx == self.active));
@@ -1819,7 +1870,7 @@ impl App {
             }
             ("show", Some(id)) => {
                 #[cfg(target_os = "android")]
-                if !android::show_downloads() {
+                if self.downloads.get(id).is_some() && !android::show_downloads() {
                     self.set_status("No app shows the Downloads folder");
                 }
                 #[cfg(not(target_os = "android"))]
@@ -1880,6 +1931,11 @@ impl App {
         {
             let tab = &mut self.tabs[idx];
             tab.reset_page_state();
+            #[cfg(target_os = "android")]
+            {
+                tab.handoffs = 0;
+                tab.initial_get = None;
+            }
             if let Some(frame) = &mut tab.frame { frame.video.clear(); }
             // A consent click that navigated (consent pages) keeps its
             // indicator on the page it led to.
@@ -2220,7 +2276,7 @@ impl App {
     fn on_content(&mut self, event_loop: Option<&ActiveEventLoop>, tab_id: u64, epoch: u64, msg: FromContent) {
         // Embedded handles use a disjoint namespace, including after detach.
         // Consume them before *any* tab or download side effects.
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if embedded::child_id(tab_id) {
             self.on_embedded(tab_id, epoch, msg);
             return;
@@ -2263,9 +2319,9 @@ impl App {
         }
         let active = idx == self.active;
         match msg {
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(snapshot) => self.on_remote_frames(idx, tab_id, epoch, snapshot),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => self.on_remote_message(idx, tab_id, epoch, message),
             FromContent::ContextHandoff { site, command } => self.on_context_handoff(idx, tab_id, epoch, site, command),
             FromContent::VideoReady => {
@@ -2275,6 +2331,16 @@ impl App {
                 }
             }
             FromContent::Frame(frame) => {
+                #[cfg(target_os = "android")]
+                if active && self.tabs[idx].frame.is_none() {
+                    if crate::lab::enabled() {
+                        log::info!("lab UI received first frame for tab={idx}");
+                    } else if crate::lab::preview() {
+                        log::info!("preview UI received first frame for tab={idx}");
+                    } else if crate::lab::isolated_browser() {
+                        log::info!("browser UI received first frame for tab={idx}");
+                    }
+                }
                 if let Some(content) = &mut self.tabs[idx].content {
                     content.recovery_url = None;
                 }
@@ -2378,7 +2444,7 @@ impl App {
                 }
             }
             FromContent::State(s) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
             }
@@ -2396,6 +2462,17 @@ impl App {
                 self.request_redraw();
             }
             FromContent::Navigate { request, push_history } => {
+                // This link is only an invitation to show a native prompt.
+                // Keep it out of the omnibox, new-tab and settings/set paths.
+                #[cfg(target_os = "android")]
+                if request.url.scheme == "rabbithole" && request.url.host == "security" {
+                    if active && !self.is_backgrounded() && !self.options.private && crate::lab::regular()
+                        && request.method == "GET" && pages::isolation_prompt(self.tabs[idx].current_url.as_ref(), &request.url)
+                    {
+                        android::confirm_isolation_change();
+                    }
+                    return;
+                }
                 // Internal actions are for internal pages only: a web page
                 // linking to or scripting `rabbithole://` does nothing.
                 if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
@@ -2444,12 +2521,16 @@ impl App {
             }
             FromContent::ContextMenu { link, image, has_selection } => {
                 if active {
+                    #[cfg(target_os = "android")]
+                    if !self.accepts_page_popup() { return; }
                     let (x, y) = self.context_pos;
                     self.open_context_menu(link, image, has_selection, x, y);
                 }
             }
             FromContent::SelectDropdown { node, options, rect } => {
                 if active {
+                    #[cfg(target_os = "android")]
+                    if !self.accepts_page_popup() { return; }
                     self.open_select_dropdown(node, options, rect);
                 }
             }
@@ -2506,13 +2587,35 @@ impl App {
             FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
             FromContent::Consent(ev) => self.on_consent(idx, ev),
             FromContent::Crashed(reason) => {
-                crash::event(format_args!("tab crash tab={idx}: {reason}"));
-                crash::save_tab_crash(&reason);
+                #[cfg(target_os = "android")]
+                let report = reason != ipc::recovery::FULL;
+                #[cfg(not(target_os = "android"))]
+                let report = true;
+                if report {
+                    crash::event(format_args!("tab crash tab={idx}: {reason}"));
+                    crash::save_tab_crash(&reason);
+                }
                 // A failed launch queues another crash synchronously. If the
                 // error page itself cannot start, wait for a user navigation
                 // rather than spawning replacements in an unbounded loop.
                 let tab = &mut self.tabs[idx];
-                if let Some(url) = tab.content.as_mut().and_then(|c| c.recovery_url.take()) {
+                let recovery = tab.content.as_mut().and_then(|c| c.recovery_url.take());
+                #[cfg(target_os = "android")]
+                if crate::lab::isolated_browser() {
+                    let pending = if tab.nav_not_replayable { None } else { tab.loading.clone() };
+                    let push = tab.retry_push && pending.is_some() && recovery.is_none();
+                    let retry = recovery.or_else(|| pending.map(|url| tab.initial_get.take().unwrap_or(url)));
+                    self.stop_site_navigation(idx, site_navigation::Notice::from_reason(&reason), retry, push);
+                    return;
+                }
+                // On Android the browser itself can paint a recovery message.
+                // Never start a renderer just to describe a failed binding.
+                #[cfg(target_os = "android")]
+                let recovery = recovery.or_else(|| crate::lab::isolated().then(|| {
+                    let pending = if tab.nav_not_replayable { None } else { tab.loading.as_ref() };
+                    pending.or(tab.current_url.as_ref()).cloned().unwrap_or_else(about_url)
+                }));
+                if let Some(url) = recovery {
                     self.replace_renderer(idx, None);
                     let tab = &mut self.tabs[idx];
                     tab.current_url = Some(url);
@@ -2520,6 +2623,9 @@ impl App {
                     if active {
                         self.sync_url_field();
                         self.update_title();
+                        #[cfg(target_os = "android")]
+                        self.request_redraw();
+                        #[cfg(not(target_os = "android"))]
                         self.set_status(format!("Renderer unavailable. Use Reload to try again. {reason}"));
                     }
                 } else {
@@ -2809,6 +2915,17 @@ impl App {
             let ok = self.clipboard_write(&text);
             self.set_status(if ok { "Report copied" } else { "Clipboard unavailable" }.to_string());
         }
+    }
+
+    /// The Retry button under a native isolation notice (Android).
+    #[cfg(target_os = "android")]
+    pub(crate) fn isolation_retry_button(&self) -> Option<Rect> {
+        self.tab()?.isolation_notice?;
+        let area = self.chrome().page_area();
+        let s = self.ui_scale();
+        let (w, h) = (130.0 * s, 44.0 * s);
+        // Two text lines of 26 px sit above the middle of the page.
+        Some(Rect::new(area.x + (area.w - w) * 0.5, area.y + area.h * 0.5 + 26.0 * s + 12.0 * s, w, h))
     }
 
     /// Geometry of the "closed unexpectedly" bar: (bar, copy, dismiss).
@@ -3109,6 +3226,18 @@ impl App {
         event_loop.exit();
     }
 
+    #[cfg(target_os = "android")]
+    fn open_pending_web_links(&mut self) {
+        // Android can dispatch an Intent before the first Resumed event.
+        // Leave it queued until the launch link and session are restored.
+        if self.window.is_none() { return; }
+        for url in android::take_pending_urls() {
+            crash::event(format_args!("intent view"));
+            let target = self.resolve_input(&url);
+            self.new_tab(Some(&target), false);
+        }
+    }
+
     fn open_initial_tabs(&mut self) {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
@@ -3190,15 +3319,31 @@ impl App {
     }
 }
 
+/// Page frames, video pictures, hover, scripts' state and scrolling, status
+/// text, network events, console lines and embedded frame updates do not
+/// change the toolbar. Titles, favicons and the loading state are part of its
+/// cache key where it shows them. Any other message may (downloads,
+/// settings...) and draws it again.
+fn keeps_toolbar(event: &UserEvent) -> bool {
+    let UserEvent::Content { msg, .. } = event else { return false };
+    #[cfg(target_os = "android")]
+    if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
+        return true;
+    }
+    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.forget_android_window();
         crash::event(format_args!("app resumed"));
         // Android destroys the native window whenever the app goes to the
         // background: a new surface is made for the same window.
         #[cfg(target_os = "android")]
         if let (Some(window), None) = (self.window.clone(), self.surface.as_ref()) {
             match softbuffer::Context::new(window.clone()).and_then(|c| softbuffer::Surface::new(&c, window.clone())) {
-                Ok(s) => self.surface = Some(s),
+                Ok(s) => { self.surface = Some(s); self.surface_geometry = None; }
                 Err(e) => log_error(&format!("could not recreate the surface: {e}")),
             }
             self.enter_foreground();
@@ -3249,6 +3394,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.window = Some(window);
         self.apply_theme();
         self.open_initial_tabs();
+        #[cfg(target_os = "android")]
+        self.open_pending_web_links();
         self.request_redraw();
     }
 
@@ -3256,7 +3403,14 @@ impl ApplicationHandler<UserEvent> for App {
     /// the surface and save state, since the process may be killed.
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+        self.forget_android_window();
+        self.cancel_touch();
+        // The native window goes away when this returns: let the present
+        // thread finish a frame it may still be copying (a queued job keeps
+        // its own window reference, so the wait is bounded).
+        self.presenter.drain(&mut self.canvas, true, std::time::Duration::from_millis(250));
         self.surface = None;
+        self.surface_geometry = None;
         self.enter_background("app suspended, surface lost");
     }
 
@@ -3284,22 +3438,33 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         let t = Instant::now();
-        // Page frames, video pictures, hover, scripts' state and scrolling, status text,
-        // network events and console lines do not change the toolbar; any other
-        // message may (titles, loading state, downloads, settings...).
-        if !matches!(&event, UserEvent::Content { msg: FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_), .. }) {
+        #[cfg(target_os = "android")]
+        if matches!(event, UserEvent::PresentDone) {
+            self.presenter.unpark();
+            self.request_redraw();
+            return;
+        }
+        if !keeps_toolbar(&event) {
             self.toolbar_cache.invalidate();
         }
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
+            #[cfg(target_os = "android")]
+            UserEvent::PresentDone => {}
             UserEvent::Task(f) => f(self),
+            #[cfg(target_os = "android")]
+            UserEvent::IsolationConfirmed => {
+                if crate::lab::regular() && !self.options.private && !self.is_backgrounded() {
+                    if android::save_isolation_change() {
+                        self.shutdown(event_loop);
+                    } else {
+                        self.push_toast("Could not save site isolation. Current mode unchanged.".into());
+                    }
+                }
+            }
             UserEvent::Intent => {
                 #[cfg(target_os = "android")]
-                for url in android::take_pending_urls() {
-                    crash::event(format_args!("intent view"));
-                    let target = self.resolve_input(&url);
-                    self.new_tab(Some(&target), false);
-                }
+                self.open_pending_web_links();
             }
             UserEvent::Visibility => {
                 #[cfg(target_os = "android")]
@@ -3344,7 +3509,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         #[cfg(target_os = "android")]
-        self.tick_touch(event_loop);
+        {
+            self.forget_android_window();
+            self.tick_touch(event_loop);
+        }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
@@ -3365,7 +3533,7 @@ impl ApplicationHandler<UserEvent> for App {
         #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
         let wakeup = self.next_wakeup();
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
@@ -3396,6 +3564,13 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                #[cfg(target_os = "android")]
+                {
+                    self.forget_android_window();
+                    if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                        self.dismiss_resized_popup();
+                    }
+                }
                 self.scrollbar_drag = None;
                 self.request_redraw();
             }
@@ -3406,6 +3581,9 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::RedrawRequested => {
+                if !self.frame_ready() {
+                    return;
+                }
                 self.tick_scroll();
                 self.redraw();
                 if scrollstats::on() {
@@ -3429,7 +3607,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.handle_cursor_moved();
             }
             WindowEvent::CursorLeft { .. } => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if let Some(tab) = self.tab() {
                     tab.send(ToContent::PointerLeave { mods: self.pointer_modifiers() });
                 }
@@ -3450,12 +3628,14 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(delta),
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             WindowEvent::Focused(true) => {
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
-                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                #[cfg(target_os = "android")]
+                self.cancel_touch();
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 {
                     if self.dropdown.as_ref().and_then(Menu::embedded_select).is_some() {
                         self.dropdown = None;

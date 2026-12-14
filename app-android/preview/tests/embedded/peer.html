@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Site B frame</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="peer">
+<h2><span class="badge">B</span> Remote frame</h2>
+<button id="tap" type="button">Tap B</button>
+<b id="count">0 taps</b>
+<script>
+const outerOrigin = '{{A_ORIGIN}}';
+let taps = 0;
+document.getElementById('tap').onclick = () => {
+    document.getElementById('count').textContent = ++taps + ' taps';
+    window.parent.postMessage('peer-tap', outerOrigin);
+    recordEmbedded('peer-tap');
+};
+window.addEventListener('message', event => {
+    if (event.origin !== outerOrigin) return;
+    const leaf = document.getElementById('leaf');
+    if (leaf && event.source === leaf.contentWindow && event.data === 'leaf-ready') {
+        window.parent.postMessage('leaf-ready', outerOrigin);
+    } else if (event.source === window.parent && event.data === 'correct-probe') {
+        window.parent.postMessage('correct-reply', outerOrigin);
+    } else if (event.source === window.parent && event.data === 'wrong-probe') {
+        recordEmbedded('wrong-target-delivered');
+        window.parent.postMessage('wrong-target-received', outerOrigin);
+    }
+});
+window.parent.postMessage('peer-ready', outerOrigin);
+recordEmbedded(canReadEmbeddedDocument(window.parent) ? 'parent-dom-readable' : 'parent-dom-denied');
+</script>
+<iframe id="leaf" title="Nested site A" src="{{A_ORIGIN}}/embedded/leaf" style="height:72px;border-color:#33458b"></iframe>
+<p class="row">Inner scroll row 1</p>
+<p class="row">Inner scroll row 2</p>
+<p class="row">Inner scroll row 3</p>
+<p class="row">Inner scroll row 4</p>
+<p class="row">Inner scroll row 5</p>
+<p class="row">Inner scroll end</p>
+</body>
+</html>

@@ -1,11 +1,11 @@
 package dev.i234.rabbithole;
 
 import android.Manifest;
+import android.app.AlertDialog;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Context;
@@ -15,15 +15,20 @@ import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.view.MotionEvent;
 import android.webkit.MimeTypeMap;
+import android.widget.Button;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -32,9 +37,9 @@ import java.util.concurrent.TimeUnit;
  * The browser's activity: a NativeActivity that also forwards links sent
  * by other apps (onNewIntent) and memory pressure (onTrimMemory) to the
  * native library. The natives are registered from Rust at startup
- * (RegisterNatives), so a callback that arrives before that is ignored.
+ * (RegisterNatives). Keep early VIEW links until that handoff.
  */
-public class MainActivity extends NativeActivity {
+public class MainActivity extends RendererActivity {
     private static native void nativeIntent(String url);
 
     private static native void nativeTrim(int level);
@@ -42,6 +47,91 @@ public class MainActivity extends NativeActivity {
     private static native void nativeVisible(boolean visible);
 
     private static native void nativeBack();
+
+    private static native void nativeIsolationConfirmed();
+
+    private final ArrayDeque<String> launchLinks = new ArrayDeque<>();
+    private boolean linksReady;
+    private AlertDialog isolationDialog;
+
+    private static final String BROWSER_PACKAGE = "dev.i234.rabbithole";
+    private static final String RENDERER_PREFS = "renderer_mode";
+    private static final String ALLOW_IN_PROCESS = "allow_in_process_content";
+
+    /** Called once by the browser at startup. Lab and Preview use build flags. */
+    public final boolean allowInProcessContent() {
+        if (!BROWSER_PACKAGE.equals(getPackageName())) return false;
+        try {
+            return getSharedPreferences(RENDERER_PREFS, MODE_PRIVATE).getBoolean(ALLOW_IN_PROCESS, false);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** The current process never switches mode. All tabs use the new mode
+     * together on the next launch, even when restoring the previous session. */
+    public final void confirmIsolationChange(boolean isolated) {
+        runOnUiThread(() -> {
+            if (!BROWSER_PACKAGE.equals(getPackageName()) || isFinishing() || isDestroyed()
+                    || !hasWindowFocus() || isolationDialog != null) return;
+            String change = isolated
+                    ? "Web pages and embedded sites will run inside the browser process. "
+                        + "This reduces protection for all tabs. Use this mode only for testing."
+                    : "Web pages and cross-site frames will run in isolated processes again.";
+            AlertDialog dialog = new AlertDialog.Builder(this)
+                    .setTitle(isolated ? "Turn off site isolation?" : "Turn on site isolation?")
+                    .setMessage(change + "\n\nRabbitHole will close. Unsaved work and active downloads "
+                            + "may be lost. Reopen the app to apply the change.")
+                    .setNegativeButton(android.R.string.cancel, null)
+                    .setPositiveButton(isolated ? "Turn off and close" : "Turn on and close", (d, button) -> {
+                        if (isolationDialog != d || isFinishing() || isDestroyed()) return;
+                        try {
+                            // Quit through winit first. Direct finish() would block
+                            // NativeActivity.onDestroy waiting for android_main.
+                            nativeIsolationConfirmed();
+                        } catch (UnsatisfiedLinkError e) {
+                            Toast.makeText(this, "Could not change site isolation.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    })
+                    .create();
+            isolationDialog = dialog;
+            dialog.setOnDismissListener(d -> {
+                if (isolationDialog == d) isolationDialog = null;
+            });
+            dialog.show();
+            Button confirm = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            confirm.setFilterTouchesWhenObscured(true);
+            if (Build.VERSION.SDK_INT >= 29) {
+                confirm.setOnTouchListener((v, event) ->
+                        (event.getFlags() & MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0);
+            }
+        });
+    }
+
+    /** Called on the browser event thread after native confirmation. */
+    public final boolean saveRendererMode(boolean isolate) {
+        if (!BROWSER_PACKAGE.equals(getPackageName())) return false;
+        try {
+            // onDestroy ends this process. Persist before finishing the task.
+            android.content.SharedPreferences.Editor edit =
+                    getSharedPreferences(RENDERER_PREFS, MODE_PRIVATE).edit();
+            if (isolate) edit.remove(ALLOW_IN_PROCESS);
+            else edit.putBoolean(ALLOW_IN_PROCESS, true);
+            return edit.commit();
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle state) {
+        // NativeActivity needs an explicit component, but no incoming extras
+        // or URI grants are needed to open an ordinary web link.
+        forwardLink(getIntent());
+        setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
+        super.onCreate(state);
+    }
 
     @Override
     protected void onStart() {
@@ -55,6 +145,10 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onStop() {
+        if (isolationDialog != null) {
+            isolationDialog.dismiss();
+            isolationDialog = null;
+        }
         try {
             nativeVisible(false);
         } catch (UnsatisfiedLinkError e) {
@@ -206,21 +300,38 @@ public class MainActivity extends NativeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
-        super.onNewIntent(intent);
-        setIntent(intent);
-        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) {
-            return;
+        super.onNewIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
+        forwardLink(intent);
+    }
+
+    private void forwardLink(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())
+                || (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+        Uri uri = intent.getData();
+        if (uri == null) return;
+        uri = uri.normalizeScheme();
+        String scheme = uri.getScheme();
+        if (!("http".equals(scheme) || "https".equals(scheme)) || !uri.isHierarchical()
+                || uri.getHost() == null || uri.getHost().isEmpty()) return;
+        String link = uri.toString();
+        if (link.length() > 65536) return;
+        synchronized (launchLinks) {
+            if (!linksReady) {
+                if (launchLinks.size() < 16) launchLinks.addLast(link);
+                return;
+            }
         }
-        String data = intent.getDataString();
-        if (data == null || data.isEmpty()) {
-            return;
-        }
-        try {
-            nativeIntent(data);
-            // Handled: a recreated activity must not open it again.
-            setIntent(new Intent());
-        } catch (UnsatisfiedLinkError e) {
-            // The native side is not up yet: it reads getIntent() when it starts.
+        nativeIntent(link);
+    }
+
+    // Called once after RegisterNatives. A link belongs to either this
+    // startup queue or the live JNI callback, even during cold startup.
+    public final String takeLaunchUrl() {
+        synchronized (launchLinks) {
+            String first = launchLinks.pollFirst();
+            while (!launchLinks.isEmpty()) nativeIntent(launchLinks.removeFirst());
+            linksReady = true;
+            return first;
         }
     }
 
@@ -501,7 +612,7 @@ public class MainActivity extends NativeActivity {
                 Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 Intent chooser = Intent.createChooser(view, "Open with");
                 // Not offered back to ourselves (API 24+; minSdk is 26).
-                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, MainActivity.class)});
+                chooser.putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new android.content.ComponentName[] {new android.content.ComponentName(this, getClass())});
                 startActivity(chooser);
             } catch (ActivityNotFoundException e) {
                 // No app handles it.
@@ -551,7 +662,7 @@ public class MainActivity extends NativeActivity {
                 }
                 android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(argbPixels, w, h, android.graphics.Bitmap.Config.ARGB_8888);
                 Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
-                open.setClass(this, MainActivity.class);
+                open.setClass(this, getClass());
                 android.content.pm.ShortcutInfo info = new android.content.pm.ShortcutInfo.Builder(this, id)
                     .setShortLabel(label)
                     .setLongLabel(label)

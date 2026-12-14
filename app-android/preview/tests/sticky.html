@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sticky scroll · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<style>
+.group{margin:28px 0}
+.group h2{position:sticky;top:0;z-index:1;margin:0;padding:13px 20px;border-radius:12px;background:#125748;color:white;font-size:19px}
+article{min-height:110px}
+article p{margin-top:7px;color:#143d34}
+footer{margin-top:24px}
+</style>
+<header id="top">
+  <h1>Sticky scroll</h1>
+  <p>Fling through four groups of six cards. Each group heading stays at the top until the next group takes its place.</p>
+</header>
+<main id="groups"></main>
+<footer>
+  <a href="#top">Back to the top</a>
+  <a href="/session">Open session checks</a>
+</footer>
+<script>
+const groups=[
+    ['Woodland','Fern bed','Birch grove','Moss bank','Pine ridge','Oak clearing','Fallen branch'],
+    ['Meadow','Clover patch','Tall grass','Wild thyme','Thistle bloom','Seed heads','Sedge border'],
+    ['Riverbank','Gravel bar','Shallow pool','Willow shade','Reed bed','Driftwood','Sandy bend'],
+    ['Hillside','Stone wall','Heather slope','Wind gap','Lichen slab','Rock ledge','Trail marker']
+];
+const notes=[
+    'Look near the shaded edge where the ground stays cool.',
+    'A thin strip of sunlight crosses the ground in the afternoon.',
+    'Walk around the patch to see it from the other side.',
+    'After rain, water collects in the shallow dips.',
+    'A gentle slope leads uphill from this spot.',
+    'Follow the nearby path to the next group of field notes.'
+];
+document.getElementById('groups').innerHTML=groups.map(([name,...stops])=>{
+    const cards=stops.map((stop,index)=>'<article><b>'+stop+'</b><p>'+notes[index]+'</p></article>').join('');
+    return '<div class="group"><h2>'+name+'</h2>'+cards+'</div>';
+}).join('');
+</script>
+</html>

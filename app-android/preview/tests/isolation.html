@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Site A · Process limit</title>
+<link rel="stylesheet" href="/checks.css">
+<header>
+  <h1>Site A</h1>
+  <p>These controls target the second loopback site.</p>
+</header>
+<form action="{{peer}}/submitted" method="post">
+  <input type="hidden" name="sample" value="one">
+  <label><input type="checkbox" id="keep"> Preserve this local choice</label>
+  <button type="submit">Submit once to site B</button>
+</form>
+<button id="open" type="button">Open site B in a named tab</button>
+<button id="reuse" type="button">Reuse the tab for site A</button>
+<p id="result"></p>
+<a href="/session">Stay on site A</a>
+<form action="/keep-post" method="post">
+  <input type="hidden" name="sample" value="one">
+  <button type="submit">Follow a 307 with POST</button>
+</form>
+<form action="/become-get" method="post">
+  <input type="hidden" name="sample" value="one">
+  <button type="submit">Follow a 303 with GET</button>
+</form>
+<script>
+let child;
+document.getElementById("open").onclick = function () {
+  child = window.open("{{peer}}/session", "controlled-window");
+  document.getElementById("result").textContent = child ? "Named tab opened" : "Popup blocked";
+};
+document.getElementById("reuse").onclick = function () {
+  const reused = window.open("/session", "controlled-window");
+  document.getElementById("result").textContent =
+    child && reused === child ? "Reused named tab" : "Named tab reuse failed";
+};
+</script>
+</html>

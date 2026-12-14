@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media · RabbitHole</title>
+<link rel="stylesheet" href="/checks.css">
+<header>
+<strong>LOCAL MEDIA</strong>
+<h1>Video and audio</h1>
+<p>Check for blue video and advancing clocks.</p>
+</header>
+<video id="v" src="/blue.webm" muted playsinline></video>
+<audio id="a" src="/tone.ogg"></audio>
+<button id="play">Play both samples</button>
+<section>VP9 video <b id="video">Ready</b></section>
+<section>Ogg audio <b id="audio">Ready</b></section>
+<small>The tone plays once at low volume.</small>
+<script>
+const v=document.getElementById('v'), a=document.getElementById('a');
+function show(sample, label) {
+    const time=sample.currentTime;
+    document.getElementById(label).textContent=sample.error?'Error':(time.toFixed(2)+' s'+(sample.ended?' · ended':''));
+}
+document.getElementById('play').onclick=function(){
+    v.muted=true;
+    a.volume=0.02;
+    v.play();
+    a.play();
+    const clock=setInterval(function(){ show(v,'video'); show(a,'audio'); },100);
+    setTimeout(function(){ clearInterval(clock); },5000);
+};
+</script>
+</html>

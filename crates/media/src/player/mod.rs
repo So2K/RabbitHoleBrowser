@@ -267,7 +267,12 @@ impl Player {
             video: Mutex::new(VideoOut::default()),
         });
         let s2 = shared.clone();
+        // The tab a browser-side decoder is bound to (isolated Android renderer).
+        #[cfg(target_os = "android")]
+        let owner = crate::android_avc::thread_owner();
         let spawned = std::thread::Builder::new().name("rh-media".into()).spawn(move || {
+            #[cfg(target_os = "android")]
+            crate::android_avc::inherit(owner);
             match source {
                 PlayerSource::Url { url, fetcher } => match RangedSource::open(fetcher, &url) {
                     Ok(src) => run_file(&s2, src, &url, video_element),
@@ -1041,7 +1046,11 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
     let (tx, rx) = std::sync::mpsc::sync_channel::<VideoInput>(capacity);
     let (ready, started) = std::sync::mpsc::sync_channel(0);
     let s2 = shared.clone();
+    #[cfg(target_os = "android")]
+    let owner = crate::android_avc::thread_owner();
     std::thread::Builder::new().name("rh-video".into()).spawn(move || {
+        #[cfg(target_os = "android")]
+        crate::android_avc::inherit(owner);
         let Some(dec) = crate::video::new_decoder(&codec, &config) else { return };
         if ready.send(()).is_ok() {
             run_video(&s2, rx, mse, dec, (codec, config));

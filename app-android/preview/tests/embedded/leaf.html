@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Nested site A</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<body class="leaf">
+<h2><span class="badge">A</span> Nested inside B</h2>
+<p id="status">Checking B DOM</p>
+<script>
+const read = canReadEmbeddedDocument(window.parent);
+document.getElementById('status').textContent = read ? 'B DOM was readable' : 'B DOM denied';
+recordEmbedded(read ? 'leaf-parent-dom-readable' : 'leaf-parent-dom-denied');
+window.parent.postMessage('leaf-ready', '{{B_ORIGIN}}');
+</script>
+</body>
+</html>

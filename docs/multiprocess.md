@@ -4,7 +4,11 @@ The GUI uses renderer processes by default on Linux, macOS and Windows
 x64 MSVC. Set `RH_MULTIPROCESS=0` for thread mode or `RH_MULTIPROCESS=1`
 to select processes explicitly. An unset, empty or invalid value selects
 the platform default. Windows x64 MSVC switched from threads in 0.2.68.
-Other Windows targets default to threads. Android always uses threads.
+Other Windows targets default to threads. Android 0.2.67 used threads.
+In this tree the regular Android APK starts [isolated services](android-frames.md)
+by default. The regular package has a
+[Site isolation setting](android-frames.md#site-isolation-setting)
+that applies on the next launch. Android Lab and Preview use build flags.
 The GUI start-up log and `about:version`
 show the selected mode. `ui-session` reports the same selection, and
 `ui-bench` reports the renderer PID and applied sandbox layers when available.
@@ -99,8 +103,9 @@ list at runtime.
 
 ### Renderer limits and navigation
 
-`RH_RENDERER_LIMIT` defaults to 12 on desktop (4 on Android, which has no
-renderer processes yet). On desktop, top-level web, file and opaque
+`RH_RENDERER_LIMIT` defaults to 12 on desktop. Android uses a fixed
+limit of four per pool, internal pages included (see [Android](#android)).
+On desktop, top-level web, file and opaque
 processes share one budget. Embedded processes across all trees share a
 second budget of the same size. Internal pages count against neither.
 At capacity, a tab or frame alone in its process can
@@ -284,7 +289,7 @@ per renderer that requests one.
 | Linux | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | macOS | `socketpair(AF_UNIX, SOCK_STREAM)`, child end as fd 3 | `SCM_RIGHTS` |
 | Windows (experimental) | local duplex named pipe, client handle inherited | `DuplicateHandle` into the child only |
-| Android (later) | bound service; `ParcelFileDescriptor` of a socketpair passed over Binder once, then the same stream protocol | `SCM_RIGHTS` on the socket |
+| Android browser, lab and preview | bound service with a one-time `ParcelFileDescriptor` transfer over Binder, then the same stream protocol | `SCM_RIGHTS` on the socket |
 
 One channel connects the browser to each renderer. A reader thread
 receives messages and a writer thread drains the outgoing queue. The frame
@@ -418,6 +423,48 @@ only a renderer sets it, so thread mode is unchanged.
   the device.
 - The forced `RH_AUDIO=null` of sandboxed renderers is gone: the renderer
   never opens a device (CoreAudio crashed under Seatbelt), only the browser does.
+
+**H.264 across processes (Android isolated renderer).** The isolated
+service has no platform codec, hardware access or extra permission, so the
+browser decodes H.264 for it, in the way Chrome brokers MediaCodec. The
+renderer keeps demuxing (MP4 and MSE), A/V sync, seeking and the video layer
+path; only the decoder object differs (`app/src/gui/ipc/android/avc.rs`,
+`crates/media/src/android_avc.rs`, messages in `protocol/avc.rs`).
+
+- The browser probes `AMediaCodec` once, on a thread started with the host,
+  and passes the result in `Hello { avc }`. The renderer answers
+  `canPlayType` and `MediaSource.isTypeSupported` from it and never queries
+  the platform itself.
+- A player's decoder sends `AvcRequest::Open { tab, epoch, decoder, config }`
+  (the avcC record), then one `Decode { seq, pts_us, data }` per access unit
+  and waits for `AvcReply::Pictures` with the same `seq`; `End` drains the
+  reordered pictures, `Flush` follows a seek and `Close` ends the decoder.
+  The tab comes from the content thread that created the player.
+- The browser runs one thread per decoder with the same `AMediaCodec` code as
+  thread mode, asking for NV12 or I420 output, and returns only the visible
+  rectangle as compact 4:2:0 (1.5 bytes per pixel, at most 8 pictures and
+  40 MiB per answer). The renderer converts it to RGBA and hands the frames to
+  its player, which shares them with the UI like any decoded picture.
+- Everything from the renderer is untrusted. Decoding caps a configuration
+  at 64 KiB and an access unit at 4 MiB. The browser accepts a coded size up
+  to 4096 per side and 4096 × 2304 pixels, at most 4 decoders and two 2160p
+  streams of pixels per process, 8 platform decoders in all, 4 queued
+  requests per decoder and 32 access units the codec has not taken; a
+  replay history keeps at most 8 MiB and a decoder holds at most 16
+  pictures (48 MiB) between answers. Exceeding a budget is a refusal
+  (`Opened { ok: false }`, or `failed` in the answer). Reusing a decoder
+  number, a request for a decoder of another tab or epoch, or more queued
+  work than a waiting renderer produces is a protocol violation and ends the
+  process.
+- Decoders belong to one process and one tab, and are never shared. They end
+  on `Close`, when their tab leaves the process (tab closed or navigated to
+  another process) and when the renderer exits or crashes; the thread then
+  stops and deletes the codec.
+- Audio is unchanged: the renderer decodes AAC-LC and the LC core of HE-AAC
+  with Symphonia and sends PCM. It no longer tries the `AMediaCodec` AAC
+  fallback, so an AAC stream Symphonia refuses is unsupported there.
+- A timeout (8 s to open, 5 s per access unit) marks the decoder failed and
+  the element reports a decode error.
 
 **Remaining gaps of video and audio.**
 
@@ -914,19 +961,30 @@ On Windows, `ui-session` counts browser refusal log lines directly. Each
 renderer contributes at most one line per refusal category. The report
 counts rejected renderer messages and crashes separately.
 
-### Android (later milestone)
+<a id="android-later-milestone"></a>
+### Android
 
-Renderers are `<service android:isolatedProcess="true"
-android:process=":renderer0">` entries in `app-android/android/AndroidManifest.xml`
-(a fixed number of slots, as Chrome does). An isolated process has no
-permissions, no network and no app data directory. The service loads the same
-`librabbithole.so` and calls a renderer entry over JNI with the
-`ParcelFileDescriptor` of the IPC socket it receives through Binder. Memory:
-the phones in use have 3–4 GB; with ~60–120 MB per renderer measured on
-desktop (to be confirmed on the phones), the default limit is 4 renderers, and
-the browser shares renderers before that when `onTrimMemory` reports pressure.
-The thread-local key budget (`docs/android-tls-keys.md`) is per process, so a
-renderer gets its own 128 keys.
+The regular package enables isolated renderers by default. The
+[Android renderer lab](android-isolation.md) and the
+[browser preview](android-preview.md) are separate test packages. Each
+manifest declares ten non-exported isolated services. After a Binder identity check, a
+service loads `librabbithole.so`, takes the socket over JNI and runs
+the same renderer protocol. Only the lab uses a private probe file and
+a loopback server owned by the browser. The browser grants fixed-size
+shared images and takes bounded private snapshots. Every service gets
+its own [thread-local key budget](android-tls-keys.md).
+
+Android allows four active top-level site processes, internal pages
+included, and four for [embedded documents](android-frames.md). It uses
+the desktop admission rules (`app/src/gui/ipc/host/admission.rs`) without
+a reserved internal process. Both pools
+require an exact single-site grant for reuse. A sole tab may borrow a
+transition slot when leaving a dedicated process. A draining binding stays
+unavailable until shutdown. Other new sites must wait for a slot.
+See the [preview checks](android-preview.md). Loss of a
+top-level service leaves a native retry panel in the lab. In the preview
+and ordinary browser the UI paints a message and waits for Reload or
+another navigation. A lost embedded service clears the affected frames.
 
 ## Milestones
 
@@ -941,14 +999,15 @@ renderer gets its own 128 keys.
    browser; tests that a sandboxed renderer cannot open a file or a socket.
    *Implemented (2026-12-10).* Historical checks include Linux x86-64 on
    WSL2 and macOS on an Apple M5.
-3. **Android**: isolated-process renderer services, memory policy.
+3. **Android** uses isolated services by default in this tree, with a
+   separate embedded process pool and memory pressure handling.
 4. **Windows** uses named pipes, a restricted token, a single-process job,
    LPAC and Win32k lockdown. Enabled by default on x64 MSVC. Native tests
    cover the security restrictions, navigation and renderer recovery.
    [Single-machine measurements on 13 December 2026](benchmarks/windows-2026-12-13.md)
    cover the earlier validation candidate. See the [media limitations](media.md#video).
 5. **Out-of-process iframes** are implemented for supported cross-site
-   HTTP and HTTPS documents on desktop. [Session, input and rendering
+   HTTP and HTTPS documents on desktop and Android. [Session, input and rendering
    limits](#out-of-process-iframes) still apply.
 6. **Default process mode** is enabled on Linux, macOS and Windows x64
    MSVC with an explicit thread-mode override.

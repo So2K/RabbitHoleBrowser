@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Site B occlusion controls</title>
+<link rel="stylesheet" href="/embedded/style.css">
+<script src="/embedded/check.js"></script>
+<style>
+  body { margin: 0 }
+  button { position: absolute; left: 10px; width: 142px; height: 42px; margin: 0 }
+  #visible { top: 10px }
+  #covered { top: 62px }
+  label { position: absolute; top: 118px; left: 10px }
+  input { position: absolute; top: 135px; left: 10px; width: 180px; height: 34px; font: inherit }
+</style>
+<body class="peer">
+<button id="visible" type="button">Tap B</button>
+<button id="covered" type="button">Tap B</button>
+<label for="text">B text input</label>
+<input id="text" type="text" autocomplete="off" placeholder="Type sample" maxlength="24">
+<script>
+function report(event) {
+    recordEmbedded(event);
+    window.parent.postMessage(event, '{{A_ORIGIN}}');
+}
+document.getElementById('visible').onclick = () => report('occlusion-visible');
+document.getElementById('covered').onclick = () => report('occlusion-covered');
+document.getElementById('text').addEventListener('focus', () => report('occlusion-field-focus'), {once: true});
+document.getElementById('text').addEventListener('input', () => report('occlusion-field-edit'), {once: true});
+report('occlusion-ready');
+</script>
+</body>
+</html>

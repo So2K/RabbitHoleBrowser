@@ -61,5 +61,15 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+        <service android:name=".IsolatedRenderer$R0" android:process=":renderer0" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R1" android:process=":renderer1" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R2" android:process=":renderer2" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R3" android:process=":renderer3" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R4" android:process=":renderer4" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R5" android:process=":renderer5" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R6" android:process=":renderer6" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R7" android:process=":renderer7" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R8" android:process=":renderer8" android:isolatedProcess="true" android:exported="false" />
+        <service android:name=".IsolatedRenderer$R9" android:process=":renderer9" android:isolatedProcess="true" android:exported="false" />
     </application>
 </manifest>

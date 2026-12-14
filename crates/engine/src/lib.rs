@@ -1979,6 +1979,10 @@ pub struct Link {
 /// the app's scroll statistics.
 pub static IMAGE_INSTALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static IMAGE_INSTALL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Time in timer callbacks and their jobs run by the tick (µs), and the
+/// longest such run; read by the app's scroll statistics.
+pub static SCRIPT_TIMER_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SCRIPT_TIMER_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A loaded, styled and laid out document.
 /// Pages (documents and frames) alive in the process.

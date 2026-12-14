@@ -1,13 +1,16 @@
-//! Cross-site subframes on desktop. A tab owns a bounded tree of content
+//! Cross-site subframes (desktop and Android). A tab owns a bounded tree of content
 //! handles. All routing keys, process selection, storage, composition and
 //! user input remain in the browser. The parent renderer gets a WindowProxy,
 //! a load notification and checked messages, never the child's raster or DOM.
 
 mod controls;
 mod input;
+mod placeholder;
 mod view;
 
 pub(super) use controls::Select;
+pub(super) use placeholder::Kind;
+use placeholder::{load_failure, Stopped};
 
 use super::App;
 use super::content::{ContentConfig, ContentHandle, Frame, FromContent, PageState, ToContent, ViewSize};
@@ -99,6 +102,8 @@ struct Document {
     state: PageState,
     revision: u64,
     handoffs: u8,
+    /// The GET that started this document, for a placeholder retry.
+    retry: Option<Request>,
 }
 
 /// The owner's navigation identifies its src or form submission. An
@@ -136,6 +141,8 @@ struct Node {
     /// update geometry but must never trigger another POST or restart loop.
     document: Option<Document>,
     load: FrameLoad,
+    /// Why there is no document, when a placeholder should say so.
+    stopped: Option<Stopped>,
 }
 
 impl Node {
@@ -195,6 +202,14 @@ fn next_epoch(app: &mut App) -> u64 {
     let epoch = app.next_epoch;
     app.next_epoch += 1;
     epoch
+}
+
+/// The Android lab reads these lines. Desktop has no log backend here.
+fn skipped(node: &Node, reason: &str) {
+    #[cfg(target_os = "android")]
+    log::info!("isolation embedded skipped reason={reason} owner={} id={}", node.owner.tab, node.spec.id);
+    #[cfg(not(target_os = "android"))]
+    let _ = (node, reason);
 }
 
 fn pixels(view: ViewSize) -> u64 {
@@ -259,7 +274,15 @@ impl Tree {
         }
     }
 
+    /// Stop and remember why. The tombstone semantics are unchanged.
+    fn fail(&mut self, app: &App, idx: usize, pos: usize, kind: Kind, request: Option<&Request>) {
+        let retry = request.or(self.nodes[pos].document.as_ref().and_then(|d| d.retry.as_ref())).cloned();
+        self.stop(app, idx, pos);
+        self.nodes[pos].stopped = Some(Stopped::new(kind, retry.as_ref()));
+    }
+
     fn stop(&mut self, app: &App, idx: usize, pos: usize) {
+        self.nodes[pos].stopped = None;
         self.complete(app, idx, pos);
         if let Some(previous) = self.nodes[pos].document.take() {
             self.detach(Route::of(&previous.handle));
@@ -284,14 +307,17 @@ impl Tree {
         let site = sites::key_for_url(&request.url);
         if (spec.forms_disabled && request.method != "GET")
             || !rabbithole_engine::allows_frame_target(&spec.frame_policy, &spec.ancestors[0], &request.url, handoffs != 0) {
+            skipped(&self.nodes[pos], "policy");
             self.stop(app, idx, pos);
             return;
         }
         let Some(view) = frame_view(spec, app.view_for(idx).scale).filter(|v| self.fits(pos, *v)) else {
+            skipped(&self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
         };
         if !self.resources.contains_key(&site) && self.resources.len() >= MAX_PARTITIONS {
+            skipped(&self.nodes[pos], "partitions");
             self.stop(app, idx, pos);
             return;
         }
@@ -316,16 +342,34 @@ impl Tree {
         };
         let bucket = self.resources.entry(site.clone())
             .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
+        // The visible page may take the pool share of background pages.
+        if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
+            app.make_room_for_frame(tab, epoch, &site, self.partition);
+        }
         let config = bucket.config(app, site, embedding, view);
         let handle = ContentHandle::spawn(tab, epoch, config, app.sink.clone());
-        if handle.renderer_pid().is_none() {
-            self.stop(app, idx, pos);
+        let Some(binding) = handle.binding_id() else {
+            let full = handle.admission_rejected();
+            #[cfg(target_os = "android")]
+            if full {
+                log::info!("isolation embedded admission rejected tab={tab} epoch={epoch} site-limit");
+            } else {
+                log::info!("isolation embedded start failed tab={tab} epoch={epoch}");
+            }
+            let kind = if full { Kind::ProcessLimit } else { Kind::Unavailable };
+            self.fail(app, idx, pos, kind, Some(&request));
             return;
         };
         let visible = idx == app.active && !app.in_background && !spec.clip.is_empty();
+        // The Android lab reads these lines. Desktop has no log backend here.
+        #[cfg(target_os = "android")]
+        log::info!("isolation embedded start id={binding} tab={tab} epoch={epoch} owner={} depth={} visible={visible}",
+            self.nodes[pos].owner.tab, spec.ancestors.len());
+        #[cfg(not(target_os = "android"))]
+        let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
-            frame: None, revision: 0, handoffs,
+            frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
@@ -440,7 +484,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()) });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -520,15 +564,27 @@ impl Tree {
                 }
                 doc.url = Some(url);
                 doc.handoffs = 0;
+                #[cfg(target_os = "android")]
+                log::info!("isolation embedded committed tab={} epoch={}", sender.tab, sender.epoch);
             }
             FromContent::Loading(None) => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
                 } else {
-                    self.stop(app, idx, pos);
+                    #[cfg(target_os = "android")]
+                    log::info!("isolation embedded load failed tab={} epoch={}", sender.tab, sender.epoch);
+                    match load_failure(false) {
+                        Some(kind) => self.fail(app, idx, pos, kind, None),
+                        None => self.stop(app, idx, pos),
+                    }
+                    self.retry_one_blocked(app, idx);
                 }
             }
             FromContent::Frame(frame) if doc.url.is_some() => {
+                #[cfg(target_os = "android")]
+                if doc.frame.is_none() {
+                    log::info!("isolation embedded frame tab={} epoch={}", sender.tab, sender.epoch);
+                }
                 doc.frame = Some(frame);
                 if active { app.request_redraw(); }
                 return;
@@ -546,7 +602,13 @@ impl Tree {
             FromContent::ScrollBy { dx, dy } if active => self.scroll_by(app, pos, dx, dy),
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
             FromContent::Crashed(_) => {
-                self.stop(app, idx, pos);
+                #[cfg(target_os = "android")]
+                log::info!("isolation embedded stopped tab={} epoch={}", sender.tab, sender.epoch);
+                match load_failure(doc.url.is_some()) {
+                    Some(kind) => self.fail(app, idx, pos, kind, None),
+                    None => self.stop(app, idx, pos),
+                }
+                self.retry_one_blocked(app, idx);
             }
             // No access to top-level actions, clipboard, dialogs, downloads,
             // history, chrome, external intents or orientation control.
@@ -612,6 +674,10 @@ impl App {
         self.tabs[idx].embeds = tree;
         if idx == self.active {
             if let Some((dx, dy)) = self.tabs[idx].embeds.take_root_scroll() {
+                // During an Android drag or fling the rest of the gesture
+                // latches to the page, as for an inner scroll container.
+                #[cfg(target_os = "android")]
+                if self.chain_touch_scroll(dx, dy) { return; }
                 self.scroll_by(dx, dy);
             }
         }

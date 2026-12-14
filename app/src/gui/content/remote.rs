@@ -42,10 +42,29 @@ pub(super) struct State {
 }
 
 impl State {
+    #[cfg(target_os = "android")]
+    pub(super) fn has_fixed_child(&self) -> bool {
+        self.sent.iter().any(|frame| frame.anchor == RemoteAnchor::Viewport && !frame.clip.is_empty())
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn has_sticky_child(&self) -> bool {
+        self.sent.iter().any(|frame| matches!(frame.anchor, RemoteAnchor::Sticky(_)) && !frame.clip.is_empty())
+    }
+
     pub(super) fn configure(engine: &mut Engine, config: &ContentConfig) -> Self {
-        let Some(site) = &config.site else { return Self::default() };
-        if config.loader.fetcher.network_broker.is_none() { return Self::default(); }
-        engine.isolate_frames(site.clone());
+        #[cfg(target_os = "android")]
+        {
+            if !crate::lab::isolated() { return Self::default(); }
+            // A missing grant must still not allow local HTTP(S) frames.
+            engine.isolate_frames(config.site.clone().unwrap_or_default());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let Some(site) = &config.site else { return Self::default() };
+            if config.loader.fetcher.network_broker.is_none() { return Self::default(); }
+            engine.isolate_frames(site.clone());
+        }
         if let Some(parent) = &config.embedding {
             engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, false);
             if parent.forms_disabled { engine.disable_remote_forms(); }

@@ -4,14 +4,17 @@
 //! unsupported and the player shows the poster. Output is read from
 //! `ByteBuffer`s (no surface) and converted to RGBA on the CPU.
 
-use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, semi_planar_to_rgba_rows, yuv_to_rgba, Matrix, Planes, VideoDecoder, VideoFrame};
+use crate::android_avc::{planar_to_rgba, semi_planar_to_rgba};
+use crate::video::{avcc_parameter_sets, h264_sps_dimensions, h264_to_annexb, Matrix, VideoDecoder, VideoFrame};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_long, c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 mod aac;
 pub use aac::AndroidAacDecoder;
+use crate::android_avc as remote;
 
 const INFO_TRY_AGAIN_LATER: isize = -1;
 const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
@@ -44,6 +47,8 @@ const COLOR_FORMAT_QCOM_NV12_32M: i32 = 0x7FA3_0C04;
 const COLOR_REQUESTS: [i32; 3] = [COLOR_FORMAT_NV12, COLOR_FORMAT_FLEXIBLE, COLOR_FORMAT_I420];
 /// Access units kept while no picture has come out, to replay after a reopen.
 const REPLAY_LIMIT: usize = 64;
+/// Bytes of access units kept for a replay.
+const REPLAY_BYTES: usize = 8 << 20;
 /// Interval of the periodic timing line in logcat.
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -132,13 +137,47 @@ fn api() -> Option<&'static Api> {
 const PROBE_SPS: [u8; 23] = [0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x04, 0x7b, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00, 0x03, 0x01, 0x40, 0xf1, 0x22, 0x64, 0x80];
 const PROBE_PPS: [u8; 5] = [0x68, 0xcb, 0x83, 0xcb, 0x20];
 
-/// Can a hardware or software H.264 `AMediaCodec` be created? (Probed once:
+static AVC_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Called once at startup in the isolated Android browser renderer, before
+/// any media user. Never wait for platform AVC services there, including on
+/// the first synchronous capability query. This process cannot opt back in:
+/// it can only use the browser's decoder (see [`remote`]).
+pub fn disable_avc_in_isolated_renderer() {
+    AVC_DISABLED.store(true, Ordering::Release);
+}
+
+/// May this process open `AMediaCodec` itself? Not in the isolated renderer.
+pub(crate) fn local_codecs_allowed() -> bool {
+    !AVC_DISABLED.load(Ordering::Acquire)
+}
+
+/// Can H.264 be decoded? In the isolated renderer: the capability the browser
+/// probed and passed at start-up (no platform query here). Elsewhere: can a
+/// hardware or software H.264 `AMediaCodec` be created? (Probed once:
 /// create, configure at 640x360, start, stop, delete.)
 pub fn h264_available() -> bool {
+    if let Some(available) = remote::capability() { return available; }
+    if AVC_DISABLED.load(Ordering::Acquire) { return false; }
+    local_h264_available()
+}
+
+/// The platform probe itself, for the browser process and thread mode.
+pub(crate) fn local_h264_available() -> bool {
+    if AVC_DISABLED.load(Ordering::Acquire) { return false; }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         std::thread::spawn(|| AndroidH264Decoder::open(640, 360, &[PROBE_SPS.to_vec(), PROBE_PPS.to_vec()]).is_some()).join().unwrap_or(false)
     })
+}
+
+/// A decoder for `video::new_decoder`: the browser's decoder in the isolated
+/// renderer, the local `AMediaCodec` elsewhere.
+pub(crate) fn new_h264_decoder(config: &[u8]) -> Option<Box<dyn VideoDecoder>> {
+    if let Some(decoder) = remote::open_remote(config) {
+        return decoder;
+    }
+    AndroidH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>)
 }
 
 fn log_once(flag: &std::sync::atomic::AtomicBool, msg: &str) {
@@ -302,6 +341,14 @@ pub struct AndroidH264Decoder {
     stats: Stats,
     /// Decoder name and output layout, for `about:media`.
     note: String,
+    /// Hand out compact YUV pictures (for a renderer) instead of RGBA frames.
+    compact: bool,
+}
+
+/// One decoded picture: RGBA for this process, or compact YUV for a renderer.
+enum Output {
+    Frame(VideoFrame),
+    Yuv(remote::YuvPicture),
 }
 
 /// One access unit (or the end-of-stream marker) on its way to the codec.
@@ -371,6 +418,8 @@ static OVERSIZE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 impl AndroidH264Decoder {
     /// A decoder for the stream described by the container's avcC record.
     pub fn new(avcc: &[u8]) -> Option<AndroidH264Decoder> {
+        // A direct file or an untyped source can skip the capability query.
+        if AVC_DISABLED.load(Ordering::Acquire) { return None; }
         let param_sets = avcc_parameter_sets(avcc);
         let (w, h) = param_sets.iter().find(|p| p.first().is_some_and(|b| b & 0x1f == 7)).and_then(|sps| h264_sps_dimensions(sps)).unwrap_or((1280, 720));
         Self::open(w as usize, h as usize, &param_sets)
@@ -395,6 +444,7 @@ impl AndroidH264Decoder {
             unsupported: false,
             stats: Stats::new(),
             note: String::new(),
+            compact: false,
         })
     }
 
@@ -473,27 +523,37 @@ impl AndroidH264Decoder {
         }
     }
 
-    /// Convert one output buffer to RGBA.
-    fn convert(&mut self, data: &[u8], pts_us: i64) -> Option<VideoFrame> {
+    /// Convert one output buffer to RGBA, or copy its visible part into a
+    /// compact YUV picture for a renderer.
+    fn convert(&mut self, data: &[u8], pts_us: i64) -> Option<Output> {
         let l = self.layout?;
         let (cl, ct, w, h) = l.crop;
         let conversion = crate::video_stats::clock();
         let (stride, sh) = (l.stride, l.slice_height);
-        let rgba = match l.color_format {
-            COLOR_FORMAT_NV12 | COLOR_FORMAT_NV12_PACKED | COLOR_FORMAT_TI_NV12 | COLOR_FORMAT_QCOM_NV12_32M | COLOR_FORMAT_FLEXIBLE => semi_planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range, false),
-            COLOR_FORMAT_I420 | COLOR_FORMAT_I420_PACKED => planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range),
+        let planar = match l.color_format {
+            COLOR_FORMAT_NV12 | COLOR_FORMAT_NV12_PACKED | COLOR_FORMAT_TI_NV12 | COLOR_FORMAT_QCOM_NV12_32M | COLOR_FORMAT_FLEXIBLE => false,
+            COLOR_FORMAT_I420 | COLOR_FORMAT_I420_PACKED => true,
             other => {
                 log_once(&UNSUPPORTED_FORMAT_LOGGED, &format!("unsupported output color format {other:#x}; trying the next requested format"));
                 self.unsupported = true;
                 return None;
             }
+        };
+        if self.compact {
+            let yuv = remote::compact(data, stride, sh, (cl, ct, w, h), planar)?;
+            return Some(Output::Yuv(remote::YuvPicture { pts_us, width: w as u32, height: h as u32, planar, matrix: remote::matrix_code(l.matrix), full_range: l.full_range, data: yuv }));
+        }
+        let rgba = if planar {
+            planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range)
+        } else {
+            semi_planar_to_rgba(data, stride, sh, (cl, ct, w, h), l.matrix, l.full_range, false)
         }?;
-        Some(VideoFrame { timing: crate::video_stats::FrameTiming::converted(conversion), pts: pts_us as f64 / 1e6, width: w as u32, height: h as u32, rgba: Arc::new(rgba) })
+        Some(Output::Frame(VideoFrame { timing: crate::video_stats::FrameTiming::converted(conversion), pts: pts_us as f64 / 1e6, width: w as u32, height: h as u32, rgba: Arc::new(rgba) }))
     }
 
     /// Pull every picture that is ready (`first_wait_us` for the first
     /// dequeue only). Returns true when the end-of-stream flag was seen.
-    fn drain(&mut self, out: &mut Vec<VideoFrame>, first_wait_us: i64) -> bool {
+    fn drain(&mut self, out: &mut Vec<Output>, first_wait_us: i64) -> bool {
         let api = self.api;
         let mut wait = first_wait_us;
         let started = Instant::now();
@@ -567,7 +627,7 @@ impl AndroidH264Decoder {
     /// that finds no free input buffer stays pending and is retried on the
     /// next call; units are never dropped for lack of a buffer (a missing
     /// reference breaks every following picture up to the next key frame).
-    fn pump(&mut self, out: &mut Vec<VideoFrame>, budget: Duration) {
+    fn pump(&mut self, out: &mut Vec<Output>, budget: Duration) {
         let api = self.api;
         let started = Instant::now();
         while !self.pending.is_empty() {
@@ -613,7 +673,8 @@ impl AndroidH264Decoder {
             let ok = (api.queue_input)(self.codec, idx, 0, unit.data.len(), unit.pts_us, unit.flags) == 0;
             if ok {
                 self.stats.queued += 1;
-                if !self.got_picture && unit.flags == 0 && self.history.len() < REPLAY_LIMIT {
+                let kept: usize = self.history.iter().map(|u| u.data.len()).sum();
+                if !self.got_picture && unit.flags == 0 && self.history.len() < REPLAY_LIMIT && kept + unit.data.len() <= REPLAY_BYTES {
                     self.history.push(unit);
                 }
             }
@@ -635,6 +696,50 @@ impl Drop for AndroidH264Decoder {
 
 impl VideoDecoder for AndroidH264Decoder {
     fn decode(&mut self, data: &[u8], pts: f64) -> Vec<VideoFrame> {
+        frames(self.decode_any(data, pts))
+    }
+
+    fn end_of_stream(&mut self) -> Vec<VideoFrame> {
+        frames(self.end_any())
+    }
+
+    fn flush(&mut self) {
+        self.reset();
+    }
+}
+
+fn frames(out: Vec<Output>) -> Vec<VideoFrame> {
+    out.into_iter().filter_map(|o| match o { Output::Frame(f) => Some(f), Output::Yuv(_) => None }).collect()
+}
+
+impl AndroidH264Decoder {
+    /// A decoder whose pictures go to a renderer as compact YUV.
+    pub(crate) fn new_compact(avcc: &[u8]) -> Option<AndroidH264Decoder> {
+        let param_sets = avcc_parameter_sets(avcc);
+        let (w, h) = param_sets.iter().find(|p| p.first().is_some_and(|b| b & 0x1f == 7)).and_then(|sps| h264_sps_dimensions(sps))?;
+        let mut d = Self::open(w as usize, h as usize, &param_sets)?;
+        d.compact = true;
+        Some(d)
+    }
+
+    pub(crate) fn decode_yuv(&mut self, data: &[u8], pts: f64) -> Vec<remote::YuvPicture> {
+        yuv(self.decode_any(data, pts))
+    }
+
+    pub(crate) fn end_yuv(&mut self) -> Vec<remote::YuvPicture> {
+        yuv(self.end_any())
+    }
+
+    pub(crate) fn flush_codec(&mut self) {
+        self.reset();
+    }
+
+    /// Access units waiting for a free input buffer: (count, bytes).
+    pub(crate) fn backlog(&self) -> (usize, usize) {
+        (self.pending.len(), self.pending.iter().map(|u| u.data.len()).sum())
+    }
+
+    fn decode_any(&mut self, data: &[u8], pts: f64) -> Vec<Output> {
         let mut out = Vec::new();
         let annexb = h264_to_annexb(data, &self.param_sets);
         if annexb.is_empty() {
@@ -661,7 +766,7 @@ impl VideoDecoder for AndroidH264Decoder {
         out
     }
 
-    fn end_of_stream(&mut self) -> Vec<VideoFrame> {
+    fn end_any(&mut self) -> Vec<Output> {
         let mut frames = Vec::new();
         self.pending.push_back(Unit { data: Vec::new(), pts_us: 0, flags: BUFFER_FLAG_END_OF_STREAM });
         self.pump(&mut frames, Duration::from_secs(1));
@@ -676,10 +781,10 @@ impl VideoDecoder for AndroidH264Decoder {
         self.reset();
         frames
     }
+}
 
-    fn flush(&mut self) {
-        self.reset();
-    }
+fn yuv(out: Vec<Output>) -> Vec<remote::YuvPicture> {
+    out.into_iter().filter_map(|o| match o { Output::Yuv(p) => Some(p), Output::Frame(_) => None }).collect()
 }
 
 impl AndroidH264Decoder {
@@ -692,71 +797,5 @@ impl AndroidH264Decoder {
         self.history.clear();
         self.got_picture = false;
         self.awaiting_first = true;
-    }
-}
-
-/// A `w`x`h` picture cropped at (`cl`, `ct`) out of an NV12 / NV21 buffer
-/// with the given stride and slice height, as RGBA. Chroma is read in place.
-fn semi_planar_to_rgba(data: &[u8], stride: usize, slice_height: usize, crop: (usize, usize, usize, usize), m: Matrix, full: bool, swap_uv: bool) -> Option<Vec<u8>> {
-    let (cl, ct, w, h) = crop;
-    let uv_base = stride * slice_height;
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    if w == 0 || h == 0 || stride < cl + w || data.len() < uv_base + stride * (ct / 2 + ch).saturating_sub(1) + (cl & !1) + cw * 2 {
-        return None;
-    }
-    let y = data.get(ct * stride + cl..)?;
-    let uv = data.get(uv_base + (ct / 2) * stride + (cl & !1)..)?;
-    semi_planar_to_rgba_rows(y, stride, uv, stride, w, h, m, full, swap_uv)
-}
-
-/// As `semi_planar_to_rgba` for a planar I420 buffer.
-fn planar_to_rgba(data: &[u8], stride: usize, slice_height: usize, crop: (usize, usize, usize, usize), m: Matrix, full: bool) -> Option<Vec<u8>> {
-    let (cl, ct, w, h) = crop;
-    let (cstride, cslice) = (stride / 2, slice_height.div_ceil(2));
-    let u_base = stride * slice_height;
-    let v_base = u_base + cstride * cslice;
-    let ch = h.div_ceil(2);
-    if w == 0 || h == 0 || cstride == 0 || stride < cl + w || data.len() < v_base + cstride * (ct / 2 + ch) {
-        return None;
-    }
-    let y = data.get(ct * stride + cl..)?;
-    let u = data.get(u_base + (ct / 2) * cstride + cl / 2..)?;
-    let v = data.get(v_base + (ct / 2) * cstride + cl / 2..)?;
-    Some(yuv_to_rgba(&Planes { y, u, v, strides: [stride, cstride, cstride], hbd: false, shift: 0 }, w, h, 1, 1, m, full))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn gray_nv12(w: usize, h: usize, stride: usize, slice: usize) -> Vec<u8> {
-        let mut d = vec![0u8; stride * slice * 3 / 2];
-        for y in 0..h {
-            for x in 0..w {
-                d[y * stride + x] = 235;
-            }
-        }
-        for b in &mut d[stride * slice..] {
-            *b = 128;
-        }
-        d
-    }
-
-    #[test]
-    fn nv12_with_padding_and_crop_converts_to_white() {
-        let d = gray_nv12(66, 42, 80, 48);
-        let rgba = semi_planar_to_rgba(&d, 80, 48, (0, 0, 66, 42), Matrix::Bt709, false, false).unwrap();
-        assert_eq!(rgba.len(), 66 * 42 * 4);
-        assert!(rgba.chunks(4).all(|p| p[0] > 250 && p[1] > 250 && p[2] > 250));
-        assert!(semi_planar_to_rgba(&d[..100], 80, 48, (0, 0, 66, 42), Matrix::Bt709, false, false).is_none());
-    }
-
-    #[test]
-    fn i420_with_padding_converts_to_white() {
-        let (w, h, stride, slice) = (64, 48, 64, 48);
-        let mut d = vec![128u8; stride * slice * 3 / 2];
-        d[..stride * slice].fill(235);
-        let rgba = planar_to_rgba(&d, stride, slice, (0, 0, w, h), Matrix::Bt601, false).unwrap();
-        assert!(rgba.chunks(4).all(|p| p[0] > 250 && p[1] > 250 && p[2] > 250));
     }
 }

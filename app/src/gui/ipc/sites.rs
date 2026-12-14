@@ -17,9 +17,9 @@ pub const OPAQUE: &str = "opaque:";
 
 /// Are site-bound renderer processes enabled?
 pub fn active() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     return super::host::site_mode();
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     false
 }
 
@@ -32,10 +32,38 @@ pub fn is_opaque(key: &str) -> bool {
 pub const FULL: &str = "Site process limit reached";
 
 pub fn can_start(tab: u64, epoch: u64, key: Option<&str>) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     return super::host::can_start_site(tab, epoch, key);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
     { let _ = (tab, epoch, key); true }
+}
+
+/// `can_start` for an embedded document of page `partition`.
+pub fn can_start_frame(tab: u64, epoch: u64, key: &str, partition: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    return super::host::can_start_frame(tab, epoch, key, partition);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+    { let _ = (tab, epoch, key, partition); true }
+}
+
+/// Poll `can_start` until it holds or `timeout` passes. A renderer that lost
+/// its last tab leaves the pool asynchronously, in the host's forwarder thread.
+pub fn wait_admission(tab: u64, epoch: u64, key: Option<&str>, timeout: std::time::Duration) -> bool {
+    wait_until(timeout, || can_start(tab, epoch, key))
+}
+
+/// Poll `admitted` every few milliseconds until it holds or `timeout` passes.
+pub fn wait_until(timeout: std::time::Duration, mut admitted: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + timeout;
+    loop {
+        if admitted() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Each cross-process handoff starts a new fetch. Bound the total number
@@ -72,6 +100,21 @@ pub fn key_for_url(url: &Url) -> String {
     }
 }
 
+/// Explicit Android VIEW navigation must include a web scheme and authority.
+/// Reject ambiguous forms before using the browser's canonical representation.
+#[cfg(any(target_os = "android", test))]
+pub fn external_web_link(input: &str) -> Option<String> {
+    let (scheme, rest) = input.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || rest.starts_with('/') || input.contains('\\')
+        || input.chars().any(|c| c.is_ascii_control() || c == ' ')
+    {
+        return None;
+    }
+    let url = Url::parse_absolute(input)?;
+    (url.is_http() && url.has_host && !url.host.is_empty()).then(|| url.to_string())
+}
+
 /// Does a navigation to `target` need a new process, and for which key?
 /// `current` is the key the tab's renderer was started for (`None`: a process
 /// without a key, like an opaque one); `loaded` says the tab already showed a
@@ -104,6 +147,36 @@ mod tests {
 
     fn u(s: &str) -> Url {
         Url::parse_absolute(s).unwrap()
+    }
+
+    #[test]
+    fn preview_view_links_require_explicit_web_addresses() {
+        assert_eq!(external_web_link("HTTPS://EXAMPLE.TEST").as_deref(), Some("https://example.test/"));
+        let link = "http://127.0.0.1:8765/test?q=a%20b#x";
+        assert_eq!(external_web_link(link).as_deref(), Some(link));
+        for raw in ["", "example.test", "https:", "https:///example.test", "https://", "http://?q",
+            "https://ex ample.test", "https://ex\nample.test", "http://a\\b", "file:///test",
+            "about:settings", "rabbithole://internal/", "javascript:void(0)", "data:text/plain,x"] {
+            assert_eq!(external_web_link(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn same_document_changes_keep_the_committed_origin_and_credentials() {
+        let current = u("https://a.example.test/app");
+        assert!(same_document_url(Some(&current), &u("https://a.example.test/next?q=1#c")));
+        assert!(!same_document_url(None, &current));
+        for other in ["http://a.example.test/", "https://a.example.test:8443/", "https://b.example.test/",
+            "https://user@a.example.test/", "about:settings", "rabbithole://internal/"] {
+            assert!(!same_document_url(Some(&current), &u(other)));
+        }
+        let mut malformed = current.clone();
+        malformed.path = "?not-a-path".to_string();
+        assert!(!same_document_url(Some(&current), &malformed));
+        let internal = u("about:home");
+        assert!(same_document_url(Some(&internal), &u("about:home#features")));
+        assert!(!same_document_url(Some(&internal), &u("about:settings")));
+        assert!(!same_document_url(Some(&u("data:text/plain,x")), &u("data:text/plain,y")));
     }
 
     #[test]
