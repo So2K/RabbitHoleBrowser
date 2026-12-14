@@ -539,15 +539,12 @@ impl App {
     // ------------------------------------------------------------ geometry
 
     pub(crate) fn window_size(&self) -> PhysicalSize<u32> {
-        let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800));
-        // The UI lives in the part not covered by system bars or the
-        // soft keyboard.
         #[cfg(target_os = "android")]
-        let size = {
-            let (l, t, r, b) = android::content_rect(size);
-            PhysicalSize::new((r - l) as u32, (b - t) as u32)
-        };
-        size
+        if self.window.is_some() {
+            let (l, t, r, b) = self.android_window().rect;
+            return PhysicalSize::new((r - l) as u32, (b - t) as u32);
+        }
+        self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(1200, 800))
     }
 
     /// UI scale (device pixels per logical pixel).
@@ -3341,6 +3338,8 @@ impl App {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.forget_android_window();
         crash::event(format_args!("app resumed"));
         // Android destroys the native window whenever the app goes to the
         // background: a new surface is made for the same window.
@@ -3407,7 +3406,7 @@ impl ApplicationHandler<UserEvent> for App {
     /// the surface and save state, since the process may be killed.
     #[cfg(target_os = "android")]
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        #[cfg(target_os = "android")]
+        self.forget_android_window();
         self.cancel_touch();
         self.surface = None;
         self.enter_background("app suspended, surface lost");
@@ -3493,7 +3492,10 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
         #[cfg(target_os = "android")]
-        self.tick_touch(event_loop);
+        {
+            self.forget_android_window();
+            self.tick_touch(event_loop);
+        }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
         if matches!(cause, StartCause::ResumeTimeReached { .. }) {
@@ -3544,8 +3546,11 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.shutdown(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 #[cfg(target_os = "android")]
-                if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
-                    self.dismiss_resized_popup();
+                {
+                    self.forget_android_window();
+                    if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+                        self.dismiss_resized_popup();
+                    }
                 }
                 self.scrollbar_drag = None;
                 self.request_redraw();

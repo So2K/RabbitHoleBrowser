@@ -6,6 +6,16 @@
 //! stop a finger from scrolling, and a busy content thread must not delay
 //! every finger move.
 
+/// Clip the Android content rectangle to the current native surface.
+/// Insets can be empty or stale during a keyboard or orientation change.
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn window_rect(width: u32, height: u32, bounds: Option<(i32, i32, i32, i32)>) -> (i32, i32, i32, i32) {
+    let full = (0, 0, width as i32, height as i32);
+    let Some((l, t, r, b)) = bounds else { return full };
+    let rect = (l.max(0), t.max(0), r.min(full.2), b.min(full.3));
+    if rect.2.saturating_sub(rect.0) < 64 || rect.3.saturating_sub(rect.1) < 64 { full } else { rect }
+}
+
 /// The path a touch drag or fling takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TouchRoute {
@@ -68,6 +78,16 @@ pub fn stale_scroll(held: bool, painted: (f32, f32), current: (f32, f32), scale:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_bounds_follow_the_keyboard_and_clip_after_rotation() {
+        let above_keyboard = (0, 72, 1080, 1220);
+        assert_eq!(window_rect(1080, 2340, Some(above_keyboard)), above_keyboard);
+        assert_eq!(window_rect(2340, 1080, Some((60, -8, 2260, 2300))), (60, 0, 2260, 1080));
+        assert_eq!(window_rect(2340, 1080, Some((0, 1100, 1080, 1220))), (0, 0, 2340, 1080));
+        assert_eq!(window_rect(1080, 2340, None), (0, 0, 1080, 2340));
+        assert_eq!(window_rect(0, 0, Some(above_keyboard)), (0, 0, 0, 0));
+    }
 
     #[test]
     fn embedded_drag_does_not_chain_due_to_finger_drift() {

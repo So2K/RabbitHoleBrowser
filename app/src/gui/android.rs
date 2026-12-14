@@ -76,6 +76,8 @@ struct Finger {
 
 #[derive(Debug, Default)]
 pub struct TouchState {
+    /// One native window measurement for the current batch of events.
+    window: std::cell::Cell<Option<WindowGeometry>>,
     finger: Option<Finger>,
     /// The tap's click is being delivered (its hover is still wanted).
     clicking: bool,
@@ -105,20 +107,39 @@ pub struct TouchState {
     rect: Option<(i32, i32, i32, i32)>,
 }
 
-/// The part of the window not covered by system bars or the soft
-/// keyboard, as (left, top, right, bottom) physical px.
-pub fn content_rect(window: PhysicalSize<u32>) -> (i32, i32, i32, i32) {
-    let full = (0, 0, window.width as i32, window.height as i32);
-    let Some(app) = app() else { return full };
-    let r = app.content_rect();
-    let (l, t, rr, b) = (r.left.max(0), r.top.max(0), r.right.min(full.2), r.bottom.min(full.3));
-    if rr - l < 64 || b - t < 64 {
-        return full;
-    }
-    (l, t, rr, b)
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WindowGeometry {
+    pub full: PhysicalSize<u32>,
+    /// Bounds inside the system bars and keyboard, in physical pixels.
+    pub rect: (i32, i32, i32, i32),
 }
 
 impl App {
+    /// Native width and height queries can cross a process boundary. Read
+    /// them once for input, hit testing, chrome, layout and presentation.
+    /// Invalidate even on an ordinary wakeup: an IME inset change need
+    /// not generate a winit Resized event.
+    pub(super) fn android_window(&self) -> WindowGeometry {
+        if let Some(window) = self.touch.window.get() {
+            return window;
+        }
+        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+        let insets = app().map(|a| {
+            let r = a.content_rect();
+            (r.left, r.top, r.right, r.bottom)
+        });
+        let rect = touch::window_rect(full.width, full.height, insets);
+        let window = WindowGeometry { full, rect };
+        if full.width > 0 && full.height > 0 {
+            self.touch.window.set(Some(window));
+        }
+        window
+    }
+
+    pub(super) fn forget_android_window(&self) {
+        self.touch.window.set(None);
+    }
+
     fn popup_open(&self) -> bool {
         self.menu.is_some() || self.dropdown.is_some() || self.context_menu.is_some()
     }
@@ -146,8 +167,7 @@ impl App {
     }
 
     fn inset_origin(&self) -> (f64, f64) {
-        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
-        let (l, t, _, _) = content_rect(full);
+        let (l, t, _, _) = self.android_window().rect;
         (l as f64, t as f64)
     }
 
@@ -419,8 +439,7 @@ impl App {
                 self.request_redraw();
             }
         }
-        let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(PhysicalSize::new(0, 0));
-        let rect = content_rect(full);
+        let rect = self.android_window().rect;
         if self.touch.rect != Some(rect) {
             // Menus are laid out once. An orientation change can otherwise
             // leave their bottom unreachable. A keyboard hiding only makes

@@ -20,9 +20,9 @@ impl App {
         // content rect (below the status bar, above the keyboard).
         #[cfg(target_os = "android")]
         let (full, origin) = {
-            let full = self.window.as_ref().map(|w| w.inner_size()).unwrap_or(size);
-            let (l, t, _, _) = super::android::content_rect(full);
-            (full, (l.max(0) as usize, t.max(0) as usize))
+            let window = self.android_window();
+            let (l, t, _, _) = window.rect;
+            (window.full, (l as usize, t as usize))
         };
         #[cfg(not(target_os = "android"))]
         let full = size;
