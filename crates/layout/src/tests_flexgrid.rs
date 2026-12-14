@@ -1164,3 +1164,15 @@ fn grid_item_with_aspect_ratio_does_not_stretch_into_its_area() {
     assert_near!(fx.by_id(&t, "b").rect.w, 100.0);
     assert_near!(fx.by_id(&t, "b").rect.h, 100.0);
 }
+
+#[test]
+fn flex_container_with_aspect_ratio_grows_to_its_items() {
+    // The automatic minimum height is the contents': a 2:1 box 100px wide
+    // holding a 100px tall item is 100px tall, not 50px.
+    let fx = Fx::new(
+        "<div id=f><div style='width:100%;height:100px'></div></div>",
+        "body { margin: 0 } #f { display: flex; width: 100px; aspect-ratio: 2 / 1 }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
+}

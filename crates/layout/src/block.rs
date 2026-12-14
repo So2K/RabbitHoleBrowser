@@ -1253,7 +1253,16 @@ impl<'a> Layouter<'a> {
             && style.aspect_ratio.is_some_and(|ratio| ratio > 0.0)
             && !matches!(style.overflow_y, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
         {
-            let minimum = if style.contain_size || style.container_size { self.contain_intrinsic(b, &style, false).unwrap_or(0.0) } else { content_h };
+            let minimum = if style.contain_size || style.container_size {
+                self.contain_intrinsic(b, &style, false).unwrap_or(0.0)
+            } else if b.formatting == Formatting::Flex && !style.writing_mode.is_vertical() && matches!(style.flex_direction, rabbithole_style::FlexDirection::Row | rabbithole_style::FlexDirection::RowReverse) {
+                // The ratio's height was definite for the lines (they were
+                // stretched to it): the items' own cross sizes show the
+                // contents' extent.
+                b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).fold(content_h, f32::max)
+            } else {
+                content_h
+            };
             h = h.max(minimum);
         }
         if explicit_h.is_none() {
