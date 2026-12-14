@@ -2231,6 +2231,7 @@ impl Worker {
         self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
         scrollstats::end(Stat::TailUs, tail2_t);
         self.send(FromContent::Frame(frame));
+        scrollstats::content_report();
         #[cfg(target_os = "android")]
         if let Some(at) = self.commit_at.take() {
             crate::gui::memlog::log_line(&format!("first_paint commit_to_frame={:?}", at.elapsed()));
@@ -3464,7 +3465,7 @@ fn trace_layer(kind: LayerKind, how: &str, items: usize, took: Duration, profile
     if let Some(p) = profile.filter(|p| !p.by_kind.is_empty()) {
         let mut v: Vec<_> = p.by_kind.iter().collect();
         v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-        for (name, (n, us)) in v.into_iter().take(5) {
+        for (name, (n, us)) in v.into_iter().take(8) {
             line += &format!(" | {name} n={n} ms={:.1}", *us as f64 / 1000.0);
         }
         for (us, name, dbg) in &p.slowest {

@@ -770,14 +770,23 @@ impl PageLayer {
         if w == 0 || h == 0 {
             return Self { bands: Vec::new(), solids: Vec::new(), motion };
         }
+        let profile = item_profile_on();
         let render = |bg| {
+            let t = std::time::Instant::now();
             let mut canvas = Canvas::new(w, h);
             canvas.clear(bg);
+            if profile { record_phase("~canvas", t); }
             paint(&mut canvas);
             canvas.data
         };
-        let (layer, _, _) = RasterForeground::from_backdrops(w, render(Color::BLACK), render(Color::WHITE));
-        Self { bands: Self::bands(w as usize, top, &layer.pixels), solids: Vec::new(), motion }
+        let (black, white) = (render(Color::BLACK), render(Color::WHITE));
+        let t = std::time::Instant::now();
+        let (layer, _, _) = RasterForeground::from_backdrops(w, black, white);
+        if profile { record_phase("~alpha", t); }
+        let t = std::time::Instant::now();
+        let bands = Self::bands(w as usize, top, &layer.pixels);
+        if profile { record_phase("~bands", t); }
+        Self { bands, solids: Vec::new(), motion }
     }
 
     /// The runs of rows of `pixels` with any ink, `top` rows down.
@@ -1412,6 +1421,42 @@ fn item_kind_name(item: &DisplayItem) -> String {
     name.0
 }
 
+/// The first `limit` characters of `item`'s `Debug` text. Formatting
+/// stops there: an image item would otherwise write every pixel value
+/// (megabytes of text and hundreds of milliseconds on a phone).
+fn debug_prefix(item: &DisplayItem, limit: usize) -> String {
+    use std::fmt::Write;
+    struct Prefix(String, usize);
+    impl Write for Prefix {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            for c in s.chars() {
+                if self.1 == 0 {
+                    return Err(std::fmt::Error);
+                }
+                self.0.push(c);
+                self.1 -= 1;
+            }
+            Ok(())
+        }
+    }
+    let mut out = Prefix(String::new(), limit);
+    let _ = write!(out, "{item:?}");
+    out.0
+}
+
+/// Add a raster step outside the display items (allocation, alpha
+/// recovery, band scan) to the profile, as `name`.
+fn record_phase(name: &str, since: std::time::Instant) {
+    let us = since.elapsed().as_micros() as u64;
+    ITEM_PROFILE.with(|p| {
+        if let Some(p) = p.borrow_mut().as_mut() {
+            let e = p.by_kind.entry(name.to_string()).or_default();
+            e.0 += 1;
+            e.1 += us;
+        }
+    });
+}
+
 fn record_item(item: &DisplayItem, d: std::time::Duration) {
     let us = d.as_micros() as u64;
     ITEM_PROFILE.with(|p| {
@@ -1422,8 +1467,7 @@ fn record_item(item: &DisplayItem, d: std::time::Duration) {
         e.0 += 1;
         e.1 += us;
         if us >= 20_000 {
-            let dbg = format!("{item:?}");
-            p.slowest.push((us, name, dbg.chars().take(200).collect()));
+            p.slowest.push((us, name, debug_prefix(item, 200)));
             p.slowest.sort_by(|a, b| b.0.cmp(&a.0));
             p.slowest.truncate(6);
         }

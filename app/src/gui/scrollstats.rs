@@ -77,6 +77,60 @@ pub fn trace(line: &str) {
     }
 }
 
+static CONTENT_PROCESS: AtomicBool = AtomicBool::new(false);
+static CONTENT_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Mark this process as a renderer: no UI report collects its content
+/// counters, so [`content_report`] logs them.
+pub fn content_process() {
+    CONTENT_PROCESS.store(true, Relaxed);
+}
+
+/// Renderer processes: log the content counters (`rh-scroll content
+/// ...`, same fields as the UI line) at most once per second. Called by
+/// the content thread after a paint. Re-reads the switch like [`refresh`].
+pub fn content_report() {
+    if !CONTENT_PROCESS.load(Relaxed) {
+        return;
+    }
+    refresh();
+    if !on() {
+        return;
+    }
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    let last = CONTENT_LAST_MS.load(Relaxed);
+    if last == 0 {
+        CONTENT_LAST_MS.store(now, Relaxed);
+        return;
+    }
+    if now.saturating_sub(last) < 1000 || CONTENT_LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let ms = |c: C| take(c) as f32 / 1000.0;
+    let line = format!(
+        "content dt={:.1}s full={} part={} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} present={:.1} plan={:.1} tail={:.1}",
+        (now - last) as f32 / 1000.0,
+        take(C::Full),
+        take(C::Partial),
+        ms(C::PaintUs),
+        take(C::PaintMaxUs) as f32 / 1000.0,
+        ms(C::LayoutUs),
+        ms(C::BaseUs),
+        ms(C::LayersUs),
+        ms(C::CopyUs),
+        take(C::ScrollEvN),
+        ms(C::ScrollEvUs),
+        take(C::TickN),
+        ms(C::TickUs),
+        ms(C::RenderUs),
+        ms(C::PresentUs),
+        ms(C::PlanUs),
+        ms(C::TailUs),
+    );
+    log_line(&line);
+}
+
 /// Content-side counters.
 #[derive(Clone, Copy)]
 pub enum C {

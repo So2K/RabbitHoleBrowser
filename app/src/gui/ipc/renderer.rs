@@ -1892,6 +1892,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     if crate::lab::isolated_browser() {
         rabbithole_engine::script::disable_avc_in_isolated_renderer();
     }
+    crate::gui::scrollstats::content_process();
     // Renderers keep no disk cache (the browser owns it, and runs every request):
     // set before any Fetcher or renderer worker exists.
     std::env::set_var("RH_DISK_CACHE", "0");
