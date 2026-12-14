@@ -3398,9 +3398,16 @@ mod item_profile_tests {
             assert_eq!(show(&moved), show(&fresh), "{at:?}");
             assert_eq!(moved.motion, motion);
         }
-        // A quarter device pixel of phase cannot be moved: paint again.
-        let (_, motion) = layer((0.0, 170.0), (0.0, 120.125));
-        assert!(old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, (0.0, 120.125), h, motion, scale).is_none());
+        // A stuck box keeps its exact viewport phase whatever the canvas
+        // origin: a quarter-pixel origin still moves it.
+        let (fresh, motion) = layer((0.0, 170.0), (0.0, 120.125));
+        let moved = old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, (0.0, 120.125), h, motion, scale).expect("stuck");
+        assert_eq!(show(&moved), show(&fresh));
+        // Not stuck, it scrolls with the canvas: a quarter device pixel of
+        // phase cannot be moved, paint again.
+        let (unstuck, _) = layer((0.0, 40.0), (0.0, 0.0));
+        let (_, motion) = layer((0.0, 41.0), (0.0, 0.125));
+        assert!(unstuck.sticky_moved(&run((0.0, 40.0)), (0.0, 0.0), h, (0.0, 0.125), h, motion, scale).is_none());
         // Ink cut by the old canvas cannot be moved into view.
         assert!(old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), 150, (0.0, 120.0), h, layer((0.0, 170.0), (0.0, 120.0)).1, scale).is_none());
     }
