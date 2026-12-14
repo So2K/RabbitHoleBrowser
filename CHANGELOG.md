@@ -14,11 +14,17 @@ cross-site HTTP(S) frames. The browser process assigns sites to services,
 brokers network access, routes input and composes the visible frame
 surfaces. Four services serve top documents and four serve embedded
 sites. When they are exhausted a frame can stay blank; it never falls
-back to running in its parent. Embedded sites get temporary storage
+back to running in its parent. When a pool is full, the browser frees the
+least recently used background tab or its frames, keeping its URL and
+scroll position for a reload on return. A frame that still cannot start
+shows a tappable placeholder that distinguishes the process limit from a
+load failure. Embedded sites get temporary storage
 scoped to the top document. Turning off
 [Site isolation](docs/android-frames.md#site-isolation-setting) in
 Settings requires a native confirmation and runs web content in the
 browser process.
+
+Crash notices ignore isolated renderer exits and app reinstalls.
 
 For isolated pages, H.264 is decoded with `AMediaCodec` in the browser
 process. See [media codec support](docs/media.md).
