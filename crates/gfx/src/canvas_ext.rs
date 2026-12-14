@@ -890,7 +890,10 @@ impl Canvas {
             }
             Some(columns)
         };
-        let columns = if smooth && downscale && sx <= 3.0 && sy <= 3.0 && b.y1 - b.y0 >= 4 {
+        // Every filter returns the colour of a single-colour image (a
+        // placeholder pixel stretched over a box): sample it once.
+        let uniform = uniform_color(image);
+        let columns = if uniform.is_none() && smooth && downscale && sx <= 3.0 && sy <= 3.0 && b.y1 - b.y0 >= 4 {
             prepare_columns()
         } else {
             None
@@ -908,7 +911,9 @@ impl Canvas {
             for px in b.x0..b.x1 {
                 let u0 = src.x + (px as f32 - d.x) * sx;
                 let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
-                let [r, g, bl, a] = if !smooth {
+                let [r, g, bl, a] = if let Some(color) = uniform {
+                    color
+                } else if !smooth {
                     crate::canvas::sample_nearest(image, (u0 + u1) * 0.5, (v0 + v1) * 0.5)
                 } else if let Some((columns, row)) = &prepared {
                     crate::canvas::sample_prepared_box(image, &columns[(px - b.x0) as usize], row)
@@ -1569,3 +1574,16 @@ fn clamp_center(c: f32, lo: f32, hi: f32) -> f32 {
         c.clamp(lo + 0.5, hi - 0.5)
     }
 }
+
+/// The sample of a small image whose pixels are all the same: straight
+/// colour and alpha as the samplers return them (zero when transparent).
+fn uniform_color(image: crate::canvas::Samples<'_>) -> Option<[f32; 4]> {
+    let px = image.pixels;
+    if px.len() < 4 || px.len() > 4 * 1024 || px.len() % 4 != 0 { return None; }
+    let first = &px[..4];
+    if !px.chunks_exact(4).all(|p| p == first) { return None; }
+    if first[3] == 0 { return Some([0.0; 4]); }
+    Some([first[0] as f32, first[1] as f32, first[2] as f32, first[3] as f32])
+}
+
+

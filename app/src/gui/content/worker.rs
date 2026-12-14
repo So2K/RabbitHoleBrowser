@@ -2171,7 +2171,8 @@ impl Worker {
                 layers = merge_scroll_layers(&mut canvas, std::mem::take(&mut layers), s, nested_sticky);
                 if let Some(t) = t {
                     let after: usize = layers.iter().map(|l| l.approx_bytes()).sum();
-                    scrollstats::trace(&format!("merge layers={} kib={}->{} nested={nested_sticky} ms={:.1}", layers.len(), before >> 10, after >> 10, t.elapsed().as_secs_f64() * 1000.0));
+                    let kept: Vec<String> = layers.iter().map(|l| format!("{}:{}", match l.motion { LayerMotion::Fixed => "F", LayerMotion::Scroll => "S", LayerMotion::Sticky { .. } => "K" }, l.approx_bytes() >> 10)).collect();
+                    scrollstats::trace(&format!("merge layers={} kib={}->{} kept={} nested={nested_sticky} ms={:.1}", layers.len(), before >> 10, after >> 10, kept.join(","), t.elapsed().as_secs_f64() * 1000.0));
                 }
                 Some(Pixels::from_canvas(&mut canvas))
             }
@@ -3253,12 +3254,14 @@ fn has_nested_sticky(list: &DisplayList) -> bool {
 }
 
 /// How far a sticky layer painted at its `at` scroll can move (device px,
-/// up then down): its box stays inside its containing block.
+/// up then down): its box stays inside its containing block, on the
+/// sides its insets pull it to.
 #[cfg(any(test, target_os = "android"))]
 fn sticky_travel(patch: &rabbithole_engine::layout::StickyPatch, viewport: (f32, f32), at: (f32, f32), scale: f32) -> Option<(i64, i64)> {
     let now = patch.offset(Rect::new(at.0, at.1, viewport.0, viewport.1)).1;
-    let low = (patch.cb.y - patch.margin_rect.y).min(0.0);
-    let high = (patch.cb.bottom() - patch.margin_rect.bottom()).max(0.0);
+    // A top inset moves it down, a bottom inset up.
+    let low = if patch.inset.bottom.resolve(viewport.1).is_some() { (patch.cb.y - patch.margin_rect.y).min(0.0) } else { 0.0 };
+    let high = if patch.inset.top.resolve(viewport.1).is_some() { (patch.cb.bottom() - patch.margin_rect.bottom()).max(0.0) } else { 0.0 };
     let (up, down) = ((low.min(now) - now) * scale, (high.max(now) - now) * scale);
     (up.is_finite() && down.is_finite() && up.abs() < 1e7 && down.abs() < 1e7).then(|| (up.floor() as i64, down.ceil() as i64))
 }
@@ -3375,12 +3378,12 @@ fn merged_scroll_rows_compose_like_their_layers_at_every_scroll() {
     let base = Canvas::from_pixels(w, h, (0..w * h).map(|i| i.wrapping_mul(2654435761) & 0xffffff).collect());
     let mut canvas = Canvas::from_pixels(w, h, base.data.clone());
     let merged = merge_scroll_layers(&mut canvas, layers.clone(), 1.0, false);
-    // The sticky box can reach rows -2..62 (its travel within the
-    // containing block, either way, plus rounding): those rows of the
-    // first scroll layer stay a layer, the others joined the canvas.
-    // Nothing above the fixed layer moved into the canvas.
+    // The sticky box can reach rows 8..62 (down to the end of its
+    // containing block, plus rounding): those rows of the first scroll
+    // layer stay a layer, the others joined the canvas. Nothing above
+    // the fixed layer moved into the canvas.
     assert_eq!(merged.len(), 4);
-    assert_eq!(merged[1].ink_rows(), vec![(0, 4), (40, 46)]);
+    assert_eq!(merged[1].ink_rows(), vec![(40, 46)]);
     assert!(Arc::ptr_eq(&merged[3], &layers[3]));
     let total = |l: &[Arc<PageLayer>]| l.iter().map(|l| l.approx_bytes()).sum::<usize>();
     assert!(total(&merged) < total(&layers));
