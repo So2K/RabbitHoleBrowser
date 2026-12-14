@@ -1917,7 +1917,6 @@ impl Worker {
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
-        #[cfg(target_os = "android")]
         let nested_sticky = has_nested_sticky(&page.display_list);
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
@@ -2121,9 +2120,22 @@ impl Worker {
                         canvas.pop_transform();
                     })))
                 };
+                // The same sticky run, only moved with the page: the old
+                // raster at its new place when that gives the same pixels.
+                let sticky_moved = || -> Option<Arc<PageLayer>> {
+                    let LayerKind::Sticky(n) = kind else { return None };
+                    if nested_sticky || page.display_list.sticky.get(n)?.item != range.start { return None; }
+                    let old = self.layer_cache.iter().find(|c| c.kind == kind && c.key.0 == w && c.key.2 == s && c.key.3 == fonts)?;
+                    let same = items.len() == old.items.len() && !items.is_empty()
+                        && matches!(items[0], DisplayItem::PushTransform(_)) && matches!(old.items[0], DisplayItem::PushTransform(_))
+                        && DisplayList::same_fixed_items(&old.items[1..], &items[1..]);
+                    if !same { return None; }
+                    old.layer.sticky_moved(&old.items, old.key.4, old.key.1, origin, h, motion, s).map(Arc::new)
+                };
                 let trace_t = scrollstats::start();
                 if trace_t.is_some() { rabbithole_engine::layout::paint::start_item_profile(); }
                 let mut how = "reuse";
+                let reuse = reuse.or_else(|| { let moved = sticky_moved(); if moved.is_some() { how = "sticky-moved"; } moved });
                 let layer = match reuse {
                     Some(layer) => layer,
                     None if motion == LayerMotion::Fixed => { how = "fixed"; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
@@ -3260,7 +3272,6 @@ const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
 /// its ancestor's.
-#[cfg(target_os = "android")]
 fn has_nested_sticky(list: &DisplayList) -> bool {
     use rabbithole_engine::layout::HitScope;
     list.sticky.iter().any(|p| !matches!(list.hits.scopes.get(p.scope as usize).map(|n| n.scope), Some(HitScope::Sticky { ancestor: None, .. })))
@@ -3478,8 +3489,8 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
     }];
     let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached).unwrap();
     assert!(Arc::ptr_eq(&reused[0], &last));
-    // Both layers individually fit. Together they would exceed 4 MiB.
-    let larger = make(400.0);
+    // Both layers individually fit. Together they would exceed 8 MiB.
+    let larger = make(900.0);
     assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
     assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
     let opaque = make(960.0);

@@ -805,7 +805,7 @@ impl Canvas {
                 crate::video_scale::paint(self, image.pixels(), image.width as usize, image.height as usize, src, d, b);
                 return;
             }
-            self.draw_sampled_image(image.into(), src, d, b, self.image_smoothing, op, mask.as_deref());
+            self.draw_sampled_image(image.into(), src, d, b, self.image_smoothing, op, mask.as_deref(), true);
             return;
         }
         // General transform: inverse-map each device pixel.
@@ -869,8 +869,9 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_sampled_image(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect,
-        b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>) {
+        b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>, reusable: bool) {
         let (sx, sy) = (src.w / d.w, src.h / d.h);
         let downscale = sx > 1.0 || sy > 1.0;
         // A column has the same source footprint on every row. Cache only the
@@ -899,6 +900,27 @@ impl Canvas {
             None
         };
         let w = self.width as usize;
+        // A layer is painted twice (over black and over white) with the same
+        // draws: the second time, blend the samples of the first.
+        // (Decoder buffers can be rewritten between draws: only images.)
+        let key = if reusable && mask.is_none() { SampleKey::new(image, src, d, b, smooth, op) } else { None };
+        if let Some(tile) = key.as_ref().and_then(SampleReuse::find) {
+            let mut i = 0;
+            for py in b.y0..b.y1 {
+                let drow = py as usize * w;
+                for px in b.x0..b.x1 {
+                    let p = tile[i];
+                    i += 1;
+                    let alpha = p & 255;
+                    if alpha == 0 { continue; }
+                    let idx = drow + px as usize;
+                    self.data[idx] = blend_image(self.data[idx], [(p >> 24) as f32, ((p >> 16) & 255) as f32, ((p >> 8) & 255) as f32], alpha);
+                }
+            }
+            return;
+        }
+        let area = (b.x1 - b.x0) as usize * (b.y1 - b.y0) as usize;
+        let mut record = key.as_ref().filter(|_| SampleReuse::wants(area)).map(|_| Vec::with_capacity(area));
         for py in b.y0..b.y1 {
             let drow = py as usize * w;
             let v0 = src.y + (py as f32 - d.y) * sy;
@@ -928,12 +950,20 @@ impl Canvas {
                 if let Some(mk) = mask {
                     alpha = (alpha * mk.get(px, py) as u32 + 127) / 255;
                 }
+                if let Some(record) = record.as_mut() {
+                    // The channels blend_image rounds, and the alpha.
+                    let q = |c: f32| c.round().clamp(0.0, 255.0) as u32;
+                    record.push(q(r) << 24 | q(g) << 16 | q(bl) << 8 | alpha.min(255));
+                }
                 if alpha == 0 {
                     continue;
                 }
                 let idx = drow + px as usize;
                 self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
             }
+        }
+        if let (Some(key), Some(record)) = (key, record) {
+            SampleReuse::keep(key, record);
         }
     }
 
@@ -976,7 +1006,7 @@ impl Canvas {
         if [dest.x, dest.y, dest.w, dest.h].iter().any(|v| v.fract() != 0.0) {
             restore(self);
             self.draw_sampled_image(crate::canvas::Samples { width: size.0, height: size.1, pixels },
-                src, dest, b, !pixelated, 1.0, None);
+                src, dest, b, !pixelated, 1.0, None, false);
             return true;
         }
         let exact = sx == 1.0 && sy == 1.0 && src.x.fract() == 0.0 && src.y.fract() == 0.0;
@@ -1586,4 +1616,80 @@ fn uniform_color(image: crate::canvas::Samples<'_>) -> Option<[f32; 4]> {
     Some([first[0] as f32, first[1] as f32, first[2] as f32, first[3] as f32])
 }
 
+/// What a sampled image draw depends on besides the canvas below.
+#[derive(PartialEq)]
+struct SampleKey {
+    pixels: (usize, usize, u32, u32),
+    geometry: [u32; 8],
+    bounds: (i32, i32, i32, i32),
+    smooth: bool,
+    opacity: u32,
+}
 
+impl SampleKey {
+    fn new(image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, smooth: bool, op: f32) -> Option<Self> {
+        SampleReuse::active().then(|| SampleKey {
+            pixels: (image.pixels.as_ptr() as usize, image.pixels.len(), image.width, image.height),
+            geometry: [src.x, src.y, src.w, src.h, d.x, d.y, d.w, d.h].map(f32::to_bits),
+            bounds: (b.x0, b.y0, b.x1, b.y1),
+            smooth,
+            opacity: op.to_bits(),
+        })
+    }
+}
+
+std::thread_local! {
+    static SAMPLES: std::cell::RefCell<Option<(Vec<(SampleKey, std::rc::Rc<Vec<u32>>)>, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, sampled image draws on this thread keep their samples
+/// (straight colour and alpha per device pixel), so the same draw again
+/// only blends. A layer raster paints its items over black and over
+/// white. The images must stay alive and unchanged meanwhile: keep it
+/// around one paint of one display list. Nested guards share the first.
+pub struct SampleReuse {
+    owner: bool,
+}
+
+impl SampleReuse {
+    /// Most bytes of samples kept at once.
+    const BYTES: usize = 48 << 20;
+
+    pub fn begin() -> Self {
+        SAMPLES.with(|s| {
+            let mut s = s.borrow_mut();
+            let owner = s.is_none();
+            if owner { *s = Some((Vec::new(), 0)); }
+            SampleReuse { owner }
+        })
+    }
+
+    fn active() -> bool {
+        SAMPLES.with(|s| s.borrow().is_some())
+    }
+
+    fn find(key: &SampleKey) -> Option<std::rc::Rc<Vec<u32>>> {
+        SAMPLES.with(|s| s.borrow().as_ref()?.0.iter().find(|(k, _)| k == key).map(|(_, t)| t.clone()))
+    }
+
+    fn wants(pixels: usize) -> bool {
+        SAMPLES.with(|s| s.borrow().as_ref().is_some_and(|(_, bytes)| bytes + pixels * 4 <= Self::BYTES))
+    }
+
+    fn keep(key: SampleKey, samples: Vec<u32>) {
+        SAMPLES.with(|s| {
+            if let Some((tiles, bytes)) = s.borrow_mut().as_mut() {
+                *bytes += samples.len() * 4;
+                tiles.push((key, std::rc::Rc::new(samples)));
+            }
+        });
+    }
+}
+
+impl Drop for SampleReuse {
+    fn drop(&mut self) {
+        if self.owner {
+            SAMPLES.with(|s| *s.borrow_mut() = None);
+        }
+    }
+}

@@ -659,6 +659,7 @@ impl RasterForeground {
         };
         // Source-over onto black gives the premultiplied colour. Onto white
         // it adds (1 - alpha). This also preserves antialiased glyphs.
+        let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
         let (layer, any, transparent) = Self::from_backdrops(w, render(Color::BLACK), render(Color::WHITE));
         if std::env::var("RH_MEDIA_STATS").as_deref() == Ok("1") {
             eprintln!("rh_video foreground {w} {h} visible={transparent} ink={any}");
@@ -771,6 +772,8 @@ impl PageLayer {
             return Self { bands: Vec::new(), solids: Vec::new(), motion };
         }
         let profile = item_profile_on();
+        // The second pass blends the image samples of the first.
+        let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
         let render = |bg| {
             let t = std::time::Instant::now();
             let mut canvas = Canvas::new(w, h);
@@ -1040,6 +1043,41 @@ impl PageLayer {
             .collect();
         rows.sort_unstable();
         rows
+    }
+
+    /// This sticky layer, painted on a canvas at `from` (`from_h` rows),
+    /// moved to a canvas at `to` (`to_h` rows) for the page scroll of
+    /// `motion` without painting it again. `items` are the run it was
+    /// painted from. Only when the box moves by whole device rows with
+    /// the same sub-pixel phase, horizontally not at all, and its ink lay
+    /// wholly inside the old canvas: then a fresh raster has the same
+    /// pixels at the new place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sticky_moved(&self, items: &[DisplayItem], from: (f32, f32), from_h: u32, to: (f32, f32), to_h: u32, motion: LayerMotion, scale: f32) -> Option<Self> {
+        let (LayerMotion::Sticky { patch: p0, viewport: v0, at: a0 }, LayerMotion::Sticky { patch: p1, viewport: v1, at: a1 }) = (self.motion, motion) else { return None };
+        if p0 != p1 || v0 != v1 || !self.solids.is_empty() || p0.port.is_some() { return None; }
+        let d0 = p0.offset(Rect::new(a0.0, a0.1, v0.0, v0.1));
+        let d1 = p1.offset(Rect::new(a1.0, a1.1, v1.0, v1.1));
+        let (s0, s1) = (sticky_shift(self.motion, from, scale), sticky_shift(motion, to, scale));
+        let dx = ((d1.0 - d0.0) - (to.0 - from.0)) * scale + s1.0 - s0.0;
+        let dy = ((d1.1 - d0.1) - (to.1 - from.1)) * scale + s1.1 - s0.1;
+        let rows = dy.round();
+        if !(dx.abs() < 1e-3 && (dy - rows).abs() < 1e-3 && rows.abs() < 16384.0) { return None; }
+        let b = crate::damage::run_bounds(items, from)?;
+        if !(b.y * scale + s0.1 - 2.0 >= 0.0 && b.bottom() * scale + s0.1 + 2.0 <= from_h as f32) { return None; }
+        let rows = rows as i64;
+        let mut bands = Vec::new();
+        for (bounds, band) in &self.bands {
+            let width = band.width.max(1);
+            let y0 = bounds.y as i64 + rows;
+            let y1 = y0 + (band.pixels.len() / width) as i64;
+            let (a, b) = (y0.max(0), y1.min(i64::from(to_h)));
+            if a < b {
+                let pixels = band.pixels[(a - y0) as usize * width..(b - y0) as usize * width].to_vec();
+                bands.push((Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32), RasterForeground { width, pixels }));
+            }
+        }
+        Some(Self { bands, solids: Vec::new(), motion })
     }
 
     /// The same layer with each raster band narrowed to its columns with
@@ -3321,6 +3359,50 @@ mod item_profile_tests {
         assert_eq!(name, "Filtered");
         assert_eq!(text.chars().count(), 200);
         assert!(text.starts_with("Filtered {"));
+    }
+
+    #[test]
+    fn a_stuck_sticky_layer_moved_with_the_page_matches_a_fresh_raster() {
+        use rabbithole_style::computed::{Edges, Length};
+        let fonts = FontContext::new();
+        let patch = crate::display_list::StickyPatch {
+            item: 0, scope: 0,
+            margin_rect: Rect::new(10.0, 100.0, 80.0, 40.0), border_rect: Rect::new(10.0, 100.0, 80.0, 40.0), cb: Rect::new(0.0, 0.0, 200.0, 1000.0),
+            inset: Edges { top: Length::Px(0.0), right: Length::Auto, bottom: Length::Auto, left: Length::Auto },
+            bounds: Rect::new(10.0, 100.0, 80.0, 40.0), port: None,
+        };
+        let viewport = (200.0, 300.0);
+        let (w, h, scale) = (400u32, 1200u32, 2.0f32);
+        let run = |at: (f32, f32)| {
+            let (dx, dy) = patch.offset(Rect::new(at.0, at.1, viewport.0, viewport.1));
+            vec![
+                DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, dx, dy]),
+                DisplayItem::Rect { rect: Rect::new(10.0, 100.0, 80.0, 40.0), color: Color::rgba(20, 90, 200, 200), radius: 6.0 },
+                DisplayItem::Rect { rect: Rect::new(30.3, 110.6, 20.0, 7.5), color: Color::rgb(250, 10, 10), radius: 0.0 },
+                DisplayItem::PopTransform,
+            ]
+        };
+        let layer = |at: (f32, f32), origin: (f32, f32)| {
+            let motion = LayerMotion::Sticky { patch, viewport, at };
+            (PageLayer::scrolling(&run(at), w, h, scale, &fonts, origin, (0.0, 0.0), motion), motion)
+        };
+        let show = |l: &PageLayer| {
+            let mut c = Canvas::new(w, h);
+            l.paint(&mut c, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            c.data
+        };
+        let (old, _) = layer((0.0, 150.0), (0.0, 100.0));
+        for (at, origin) in [((0.0, 170.0), (0.0, 120.0)), ((0.0, 171.5), (0.0, 121.5)), ((0.0, 260.0), (0.0, 200.0))] {
+            let (fresh, motion) = layer(at, origin);
+            let moved = old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, origin, h, motion, scale).expect("moved");
+            assert_eq!(show(&moved), show(&fresh), "{at:?}");
+            assert_eq!(moved.motion, motion);
+        }
+        // A quarter device pixel of phase cannot be moved: paint again.
+        let (_, motion) = layer((0.0, 170.0), (0.0, 120.125));
+        assert!(old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), h, (0.0, 120.125), h, motion, scale).is_none());
+        // Ink cut by the old canvas cannot be moved into view.
+        assert!(old.sticky_moved(&run((0.0, 150.0)), (0.0, 100.0), 150, (0.0, 120.0), h, layer((0.0, 170.0), (0.0, 120.0)).1, scale).is_none());
     }
 
     #[test]

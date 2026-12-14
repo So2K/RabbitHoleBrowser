@@ -765,6 +765,32 @@ mod tests {
     }
 
     #[test]
+    fn reused_image_samples_blend_exactly_like_a_fresh_draw() {
+        // A photo-like image scaled close to 1:1 at a fractional offset,
+        // down and up, translucent, over black then white (a layer raster).
+        let (iw, ih) = (37u32, 23u32);
+        let rgba: Vec<u8> = (0..iw * ih * 4).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 | if i % 4 == 3 { 0x40 } else { 0 }).collect();
+        let img = Image::new(iw, ih, rgba);
+        for (dest, op, smooth) in [(Rect::new(3.25, 1.6, 36.9, 23.1), 1.0, true), (Rect::new(0.5, 0.5, 52.3, 30.7), 0.7, true), (Rect::new(1.3, 2.2, 20.0, 11.0), 1.0, false)] {
+            let paint = |bg: Color| {
+                let mut c = Canvas::new(60, 40);
+                c.clear(bg);
+                c.image_smoothing = smooth;
+                c.push_clip(Rect::new(2.0, 0.0, 50.0, 38.0));
+                c.draw_image(&img, dest, op);
+                c.pop_clip();
+                c.data
+            };
+            let fresh = (paint(Color::BLACK), paint(Color::WHITE));
+            let reused = {
+                let _reuse = crate::canvas_ext::SampleReuse::begin();
+                (paint(Color::BLACK), paint(Color::WHITE))
+            };
+            assert_eq!(fresh, reused);
+        }
+    }
+
+    #[test]
     fn stretched_single_colour_image_matches_the_filtered_result() {
         // A 2x2 placeholder and a large image of the same colour, stretched
         // to fractional boxes, up and down, with opacity: the same pixels
