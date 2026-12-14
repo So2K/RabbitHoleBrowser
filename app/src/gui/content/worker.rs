@@ -1854,7 +1854,10 @@ impl Worker {
         // The canvas origin sits on a whole device pixel, so moving it
         // shifts the old pixels exactly.
         let oy = ((sy - margin_top).max(0.0) * s).floor() / s;
-        let bottom = (sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
+        // Near the top the margin that does not fit above goes below, so
+        // the canvas keeps its height and its pixels stay reusable.
+        let span = vp.height + margin_top + margin_bottom;
+        let bottom = (oy + span).max(sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
         let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
         let h = (((bottom - oy) * s).ceil()).clamp(1.0, max_h.min(16384.0)) as u32;
         let w = self.view.width.max(1);
@@ -1910,6 +1913,8 @@ impl Worker {
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
+        #[cfg(target_os = "android")]
+        let nested_sticky = has_nested_sticky(&page.display_list);
         let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
             Some(plan) => layers_are_scroll_free(&page.display_list, plan),
@@ -2148,23 +2153,62 @@ impl Worker {
                 if !overlays.is_empty() { layers.push(Arc::new(overlays)); }
             }
         }
+        // Content above sticky boxes moves with the canvas. Where no
+        // fixed or sticky layer below it can ever draw, it joins the
+        // frame's pixels: the same picture at every scroll, with fewer
+        // layer pixels to send and to composite on each UI frame.
+        #[cfg(target_os = "android")]
+        let no_layers = layers.is_empty();
+        #[cfg(target_os = "android")]
+        let mut merged = false;
+        #[cfg(target_os = "android")]
+        let frame_pixels = match frame_pixels {
+            Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
+                merged = true;
+                let t = scrollstats::start();
+                let before: usize = layers.iter().map(|l| l.approx_bytes()).sum();
+                let mut canvas = Canvas::from_pixels(width, height, data);
+                layers = merge_scroll_layers(&mut canvas, std::mem::take(&mut layers), s, nested_sticky);
+                if let Some(t) = t {
+                    let after: usize = layers.iter().map(|l| l.approx_bytes()).sum();
+                    scrollstats::trace(&format!("merge layers={} kib={}->{} nested={nested_sticky} ms={:.1}", layers.len(), before >> 10, after >> 10, t.elapsed().as_secs_f64() * 1000.0));
+                }
+                Some(Pixels::from_canvas(&mut canvas))
+            }
+            other => other,
+        };
         // Several smaller layers can also exceed a mobile frame budget.
         // Flatten them at the painted scroll offset before encoding. Leave
         // the base cache clean and force repaint when the viewport moves.
         #[cfg(target_os = "android")]
-        let (frame_pixels, scroll_dependent) = if crate::lab::isolated() && !mobile_layers_fit(&layers) {
-            drop(frame_pixels);
-            let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
+        let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        #[cfg(target_os = "android")]
+        let (frame_pixels, scroll_dependent) = if flattened {
+            // Over the merged rows when there are any.
+            let mut canvas = match frame_pixels {
+                Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if merged => {
+                    let mut canvas = Canvas::from_pixels(width, height, data);
+                    paint_layers_at_scroll(&mut canvas, fixed_origin, s, (sx, sy), &layers);
+                    canvas
+                }
+                _ => canvas_below(&cv, fixed_origin, s, (sx, sy), &layers),
+            };
             layers.clear();
-            // A flattened raster supersedes the individual layers. Do
-            // not keep an over-budget set alive across the next paint.
-            self.layer_cache.clear();
+            // The flattened raster supersedes the layers in this frame.
+            // The cached rasters still let the next paint move or reuse
+            // them instead of painting every layer again, within a bound
+            // on what this process keeps between paints.
+            if self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>() > FLATTENED_CACHE_BYTES {
+                self.layer_cache.clear();
+            }
             (Some(Pixels::from_canvas(&mut canvas)), true)
         } else {
             (frame_pixels, scroll_dependent)
         };
+        // Merged rows move with the canvas exactly as their layers did:
+        // only a flattened frame (or one without layers) is held.
         #[cfg(target_os = "android")]
-        let hold_scroll = crate::lab::isolated() && has_page_fixed && layers.is_empty() && scroll_dependent;
+        let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
         self.cache = Some(PaintCache { fixed_split, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
@@ -3195,6 +3239,74 @@ enum Overlays {
     Fixed,
 }
 
+/// Most layer raster bytes kept between paints after a frame had to be
+/// flattened (Android).
+#[cfg(target_os = "android")]
+const FLATTENED_CACHE_BYTES: usize = 64 << 20;
+
+/// Does a sticky box sit inside another one? Its own travel then adds to
+/// its ancestor's.
+#[cfg(target_os = "android")]
+fn has_nested_sticky(list: &DisplayList) -> bool {
+    use rabbithole_engine::layout::HitScope;
+    list.sticky.iter().any(|p| !matches!(list.hits.scopes.get(p.scope as usize).map(|n| n.scope), Some(HitScope::Sticky { ancestor: None, .. })))
+}
+
+/// How far a sticky layer painted at its `at` scroll can move (device px,
+/// up then down): its box stays inside its containing block.
+#[cfg(any(test, target_os = "android"))]
+fn sticky_travel(patch: &rabbithole_engine::layout::StickyPatch, viewport: (f32, f32), at: (f32, f32), scale: f32) -> Option<(i64, i64)> {
+    let now = patch.offset(Rect::new(at.0, at.1, viewport.0, viewport.1)).1;
+    let low = (patch.cb.y - patch.margin_rect.y).min(0.0);
+    let high = (patch.cb.bottom() - patch.margin_rect.bottom()).max(0.0);
+    let (up, down) = ((low.min(now) - now) * scale, (high.max(now) - now) * scale);
+    (up.is_finite() && down.is_finite() && up.abs() < 1e7 && down.abs() < 1e7).then(|| (up.floor() as i64, down.ceil() as i64))
+}
+
+/// Composite the rows of scroll-motion layers into `canvas` (the frame's
+/// pixels) wherever no layer below them can draw at any scroll, and keep
+/// the other rows as layers. A fixed layer can reach every row. A sticky
+/// layer reaches the rows of its ink moved by its possible travel, plus
+/// rounding. The z-order of every pixel is unchanged.
+#[cfg(any(test, target_os = "android"))]
+fn merge_scroll_layers(canvas: &mut Canvas, layers: Vec<Arc<PageLayer>>, scale: f32, nested_sticky: bool) -> Vec<Arc<PageLayer>> {
+    let mut covered: Vec<(i64, i64)> = Vec::new();
+    let mut everywhere = false;
+    let mut out = Vec::with_capacity(layers.len());
+    for layer in layers {
+        let motion = layer.motion;
+        match motion {
+            LayerMotion::Scroll if !everywhere => {
+                covered.sort_unstable();
+                let mut joined: Vec<(i64, i64)> = Vec::with_capacity(covered.len());
+                for &(a, b) in &covered {
+                    match joined.last_mut() {
+                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                        _ => joined.push((a, b)),
+                    }
+                }
+                covered = joined;
+                match layer.merge_rows_outside(canvas, &covered) {
+                    Some(kept) => if !kept.is_empty() { out.push(Arc::new(kept)) },
+                    None => out.push(layer),
+                }
+            }
+            LayerMotion::Sticky { patch, viewport, at } if !everywhere && !nested_sticky && patch.port.is_none() => {
+                match sticky_travel(&patch, viewport, at, scale) {
+                    Some((up, down)) => covered.extend(layer.ink_rows().into_iter().map(|(a, b)| (a + up - 2, b + down + 2))),
+                    None => everywhere = true,
+                }
+                out.push(layer);
+            }
+            _ => {
+                everywhere = true;
+                out.push(layer);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(any(test, target_os = "android"))]
 fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
     let mut budget = super::MobileLayerBudget::new();
@@ -3232,6 +3344,64 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
     }
     staged.reverse();
     Ok(staged)
+}
+
+#[test]
+fn merged_scroll_rows_compose_like_their_layers_at_every_scroll() {
+    use rabbithole_engine::layout::StickyPatch;
+    use rabbithole_engine::layout::paint::RasterForeground;
+    use rabbithole_engine::style::{Edges, Length};
+    let (w, h) = (8u32, 120u32);
+    // Rows `rows` of a full-width layer, opaque or half transparent.
+    let layer = |motion, rows: &[(u32, u32, u32)]| {
+        let bands = rows.iter().map(|&(top, n, color)| (Rect::new(0.0, top as f32, w as f32, n as f32),
+            RasterForeground::from_parts(w as usize, vec![color; (w * n) as usize]).unwrap())).collect();
+        Arc::new(PageLayer::from_bands(motion, bands).unwrap())
+    };
+    // A box stuck to the top of a 30 px viewport inside rows 0..60.
+    let patch = StickyPatch {
+        item: 0, scope: 0,
+        margin_rect: Rect::new(0.0, 10.0, 8.0, 10.0), border_rect: Rect::new(0.0, 10.0, 8.0, 10.0), cb: Rect::new(0.0, 0.0, 8.0, 60.0),
+        inset: Edges { top: Length::Px(0.0), right: Length::Auto, bottom: Length::Auto, left: Length::Auto },
+        bounds: Rect::new(0.0, 10.0, 8.0, 10.0), port: None,
+    };
+    let sticky = LayerMotion::Sticky { patch, viewport: (8.0, 30.0), at: (0.0, 0.0) };
+    let layers = vec![
+        layer(sticky, &[(10, 10, 0xffff_0000)]),
+        layer(LayerMotion::Scroll, &[(0, 4, 0x8000_8000), (40, 6, 0xff00_ff00), (70, 10, 0xff00_00ff), (100, 5, 0x8010_1010)]),
+        layer(LayerMotion::Fixed, &[(0, 3, 0xff12_3456)]),
+        layer(LayerMotion::Scroll, &[(90, 4, 0xff65_4321)]),
+    ];
+    let base = Canvas::from_pixels(w, h, (0..w * h).map(|i| i.wrapping_mul(2654435761) & 0xffffff).collect());
+    let mut canvas = Canvas::from_pixels(w, h, base.data.clone());
+    let merged = merge_scroll_layers(&mut canvas, layers.clone(), 1.0, false);
+    // The sticky box can reach rows -2..62 (its travel within the
+    // containing block, either way, plus rounding): those rows of the
+    // first scroll layer stay a layer, the others joined the canvas.
+    // Nothing above the fixed layer moved into the canvas.
+    assert_eq!(merged.len(), 4);
+    assert_eq!(merged[1].ink_rows(), vec![(0, 4), (40, 46)]);
+    assert!(Arc::ptr_eq(&merged[3], &layers[3]));
+    let total = |l: &[Arc<PageLayer>]| l.iter().map(|l| l.approx_bytes()).sum::<usize>();
+    assert!(total(&merged) < total(&layers));
+    let show = |canvas: &Canvas, layers: &[Arc<PageLayer>], scroll: f32| {
+        let mut out = Canvas::new(w, 30);
+        let area = Rect::new(0.0, 0.0, w as f32, 30.0);
+        out.blit(canvas, 0, -(scroll as i32));
+        for l in layers {
+            l.paint(&mut out, area, l.position(area, (0.0, -scroll), (0.0, 0.0), (0.0, scroll), 1.0));
+        }
+        out.data
+    };
+    for scroll in [0.0, 5.0, 12.0, 25.0, 38.0, 41.0, 50.0, 64.0, 77.0, 90.0] {
+        assert_eq!(show(&canvas, &merged, scroll), show(&base, &layers, scroll), "scroll {scroll}");
+    }
+    // A nested sticky box can move further: nothing joins the canvas
+    // above it.
+    let mut other = Canvas::from_pixels(w, h, base.data.clone());
+    let kept = merge_scroll_layers(&mut other, layers.clone(), 1.0, true);
+    assert_eq!(other.data, base.data);
+    assert!(kept.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
 }
 
 #[test]
@@ -3436,13 +3606,19 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
 fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) -> Canvas {
     let mut below = Canvas::new(cv.width, cv.height);
     below.data.copy_from_slice(&cv.data);
-    let area = Rect::new(0.0, 0.0, cv.width as f32, cv.height as f32);
+    paint_layers_at_scroll(&mut below, fixed_origin, s, scroll, layers);
+    below
+}
+
+/// Composite `layers` onto a page canvas where they show at the frame's
+/// own scroll (canvas coordinates).
+fn paint_layers_at_scroll(below: &mut Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) {
+    let area = Rect::new(0.0, 0.0, below.width as f32, below.height as f32);
     let fixed_at = ((fixed_origin.0 * s).round(), (fixed_origin.1 * s).round());
     for layer in layers {
         let at = if layer.motion == LayerMotion::Fixed { fixed_at } else { layer.position(area, (0.0, 0.0), (0.0, 0.0), scroll, s) };
-        layer.paint(&mut below, area, at);
+        layer.paint(below, area, at);
     }
-    below
 }
 
 /// `RH_LEGACY_SCROLL_PAINT` paints scrolling pages with fixed content as

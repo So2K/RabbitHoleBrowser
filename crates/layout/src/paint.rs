@@ -1032,6 +1032,52 @@ impl PageLayer {
         self.bands.is_empty() && self.solids.is_empty()
     }
 
+    /// The device rows with ink, as sorted `(top, bottom)` ranges of the
+    /// layer's own coordinates (compact fills excluded).
+    pub fn ink_rows(&self) -> Vec<(i64, i64)> {
+        let mut rows: Vec<(i64, i64)> = self.bands.iter()
+            .map(|(b, f)| (b.y as i64, b.y as i64 + (f.pixels.len() / f.width.max(1)) as i64))
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    /// Composite the rows of a raster-only layer outside `keep` onto
+    /// `canvas`, with the layer's origin at the canvas origin, and return
+    /// the rows inside `keep` as a layer of the same motion. `keep` holds
+    /// sorted, disjoint device row ranges. `None` (nothing composited) if
+    /// the layer has compact fills.
+    pub fn merge_rows_outside(&self, canvas: &mut Canvas, keep: &[(i64, i64)]) -> Option<Self> {
+        if !self.solids.is_empty() {
+            return None;
+        }
+        let mut bands = Vec::new();
+        for (bounds, band) in &self.bands {
+            let width = band.width;
+            let y0 = bounds.y as i64;
+            let y1 = y0 + (band.pixels.len() / width.max(1)) as i64;
+            let mut merge = |a: i64, b: i64, canvas: &mut Canvas| {
+                if a < b {
+                    band.paint(canvas, *bounds, Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32));
+                }
+            };
+            let mut at = y0;
+            for &(k0, k1) in keep {
+                let (a, b) = (k0.max(at), k1.min(y1));
+                if a >= b {
+                    if k0 >= y1 { break; }
+                    continue;
+                }
+                merge(at, a, canvas);
+                let pixels = band.pixels[(a - y0) as usize * width..(b - y0) as usize * width].to_vec();
+                bands.push((Rect::new(bounds.x, a as f32, width as f32, (b - a) as f32), RasterForeground { width, pixels }));
+                at = b;
+            }
+            merge(at, y1, canvas);
+        }
+        Some(Self { bands, solids: Vec::new(), motion: self.motion })
+    }
+
     /// Where the layer's top-left corner goes (device px) when the page is
     /// presented at `scroll`. `canvas` is where the page canvas goes and
     /// `painted` where it went at the frame's own scroll.
@@ -3239,5 +3285,45 @@ mod item_profile_tests {
         assert_eq!(profile.by_kind["Filtered"].0, 2000);
         assert!(profile.slowest.is_empty());
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "profiling formatted whole items: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn slow_items_keep_a_bounded_prefix_of_their_text() {
+        // A slow item's text stops at the limit instead of listing every
+        // value of a large group first.
+        let big = filtered(200_000);
+        start_item_profile();
+        record_item(&big, std::time::Duration::from_millis(30));
+        let profile = take_item_profile().unwrap();
+        let (_, name, text) = &profile.slowest[0];
+        assert_eq!(name, "Filtered");
+        assert_eq!(text.chars().count(), 200);
+        assert!(text.starts_with("Filtered {"));
+    }
+
+    #[test]
+    fn rows_outside_kept_ranges_are_composited_and_the_rest_stays_a_layer() {
+        let w = 4usize;
+        let pixels: Vec<u32> = (0..10u32).flat_map(|row| [0xff00_0000 | row; 4]).collect();
+        let band = RasterForeground::from_parts(w, pixels).unwrap();
+        let layer = PageLayer::from_bands(LayerMotion::Scroll, vec![(Rect::new(0.0, 5.0, 4.0, 10.0), band)]).unwrap();
+        let mut canvas = Canvas::new(4, 20);
+        let kept = layer.merge_rows_outside(&mut canvas, &[(0, 3), (7, 9), (13, 30)]).unwrap();
+        assert_eq!(kept.ink_rows(), vec![(7, 9), (13, 15)]);
+        for y in 0..20u32 {
+            let expected = match y { 5 | 6 | 9..=12 => y - 5, _ => 0xffffff };
+            assert_eq!(canvas.data[(y * 4) as usize], expected, "row {y}");
+        }
+        // The kept rows hold the layer's own pixels at the same place.
+        let mut a = Canvas::new(4, 20);
+        let mut b = Canvas::new(4, 20);
+        layer.paint(&mut a, Rect::new(0.0, 0.0, 4.0, 20.0), (0.0, 0.0));
+        b.data.copy_from_slice(&canvas.data);
+        kept.paint(&mut b, Rect::new(0.0, 0.0, 4.0, 20.0), (0.0, 0.0));
+        assert_eq!(a.data, b.data);
+        // Compact fills are not split.
+        let solid = PageLayer::from_bands(LayerMotion::Fixed, Vec::new()).unwrap()
+            .with_solids(vec![SolidBand::new(0, 1, 4, 0xff00_0000).unwrap()]).unwrap();
+        assert!(solid.merge_rows_outside(&mut canvas, &[]).is_none());
     }
 }
