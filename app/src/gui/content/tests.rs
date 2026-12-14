@@ -1292,3 +1292,46 @@ fn hidden_overflow_on_the_root_or_body_locks_the_viewport() {
         assert_eq!(lock, want, "{page}");
     }
 }
+
+/// An MSE video that is never played shows its first picture in what the
+/// UI presents for the latest frame, with the video layers on (the
+/// default) as well as off.
+#[test]
+fn paused_mse_video_shows_its_first_picture() {
+    std::env::set_var("RH_AUDIO", "null");
+    for (fixture, mime) in [("red-av1-frag.mp4", "video/mp4; codecs=\"av01.0.00M.08\""), ("blue-h264-bframes-frag.mp4", "video/mp4; codecs=\"avc1.64000a\"")] {
+        let data = std::fs::read(format!("{}/../crates/media/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+        let html = format!("<html><body style='margin:0;background:#fff'>\
+            <video id=v muted playsinline style='display:block;width:320px;height:180px;background:#808080'></video>\
+            <script>\
+            const hex = '{hex}'; const bytes = new Uint8Array(hex.length / 2);\
+            for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);\
+                        if (!MediaSource.isTypeSupported('{mime}')) {{ document.getElementById('v').style.background = '#00ff00'; }} else {{\
+              const v = document.getElementById('v'); const ms = new MediaSource();\
+              ms.addEventListener('sourceopen', () => {{\
+                const sb = ms.addSourceBuffer('{mime}');\
+                sb.addEventListener('updateend', () => {{ if (ms.readyState === 'open') {{ ms.endOfStream(); }} }});\
+                sb.appendBuffer(bytes);\
+              }});\
+              v.src = URL.createObjectURL(ms);\
+            }}\
+            </script></body></html>");
+        let (sink, rx) = sink();
+        let h = spawn(1, &sink);
+        load(&h, &html);
+        let mut last: Option<Frame> = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut ok = false;
+        while Instant::now() < deadline && !ok {
+            while let Ok((_, _, msg)) = rx.recv_timeout(Duration::from_millis(100)) {
+                if let FromContent::Frame(f) = msg { last = Some(f); }
+            }
+            let Some(f) = &last else { continue };
+            let px = shown(f, 0.0, 800, 600, 1.0)[90 * 800 + 160] & 0xffffff;
+            // A picture, or the page's marker for a codec this build cannot decode.
+            ok = px != 0x808080 && px != 0xffffff;
+        }
+        assert!(ok, "{fixture}: the paused video never showed a picture");
+    }
+}

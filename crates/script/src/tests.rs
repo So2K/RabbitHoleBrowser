@@ -31,6 +31,8 @@ pub(crate) struct MockEnv {
     /// Real network client for WebSocket / EventSource tests.
     pub(crate) net: Option<rabbithole_net::Fetcher>,
     pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
+    /// Video pictures the page took from players.
+    pub(crate) video_images: u32,
 }
 
 impl MockEnv {
@@ -56,6 +58,7 @@ impl MockEnv {
             random_failure: false,
             net: None,
             service_worker_registry: None,
+            video_images: 0,
         }
     }
 
@@ -66,6 +69,9 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
+    fn set_video_image(&mut self, _node: NodeId, _width: u32, _height: u32, _rgba: Vec<u8>, _reader: crate::VideoReader) {
+        self.video_images += 1;
+    }
     fn service_worker_registry(&self) -> Option<ServiceWorkerRegistry> {
         self.service_worker_registry.clone()
     }

@@ -375,3 +375,58 @@ fn detached_media_element_releases_its_player() {
     pump(&mut env, &mut host, 11.0, "false", "0");
     assert_eq!(host.state.borrow().media_player_count(), 0);
 }
+
+/// A paused MSE video that was never played still hands its first picture
+/// to the page when the decoder delivers it after the element reached
+/// HAVE_ENOUGH_DATA and the stream ended (the poll must not stop before).
+#[test]
+fn paused_mse_video_hands_over_its_first_picture_after_the_poll_would_idle() {
+    null_audio();
+    for (fixture, mime, codec) in [
+        ("blue-h264-bframes-frag.mp4", "video/mp4; codecs=\"avc1.64000a\"", "h264"),
+        ("red-av1-frag.mp4", "video/mp4; codecs=\"av01.0.00M.08\"", "av1"),
+    ] {
+        if !rabbithole_media::video::can_decode_video(codec) {
+            continue;
+        }
+        let data = std::fs::read(format!("{}/tests/fixtures/{fixture}", concat!(env!("CARGO_MANIFEST_DIR"), "/../media"))).unwrap();
+        let (mut env, mut host) = setup("<html><body><video id=v muted playsinline></video></body></html>");
+        if host.eval_for_console(&mut env, &format!("MediaSource.isTypeSupported('{mime}')")) != "true" {
+            continue;
+        }
+        let buf = crate::fetch::make_array_buffer(host.realm(), data);
+        host.realm().define_global("DATA", buf);
+        run(&mut env, &mut host, &format!(r#"
+            const v = document.getElementById('v');
+            const ms = new MediaSource();
+            ms.addEventListener('sourceopen', () => {{
+              const sb = ms.addSourceBuffer('{mime}');
+              sb.addEventListener('updateend', () => {{ if (ms.readyState === 'open') ms.endOfStream(); }});
+              sb.appendBuffer(new Uint8Array(DATA));
+            }});
+            v.src = URL.createObjectURL(ms);
+        "#));
+        // Let the page's timers run without waiting for the decoder: the
+        // element reaches HAVE_ENOUGH_DATA and the stream ends at once.
+        let mut now = env.now.max(1000.0);
+        let start = Instant::now();
+        let mut settled = 0;
+        while settled < 400 && start.elapsed().as_secs() < 10 {
+            now += 30.0;
+            env.now = now;
+            host.run_timers(&mut env, now);
+            host.run_jobs(&mut env);
+            if host.eval_for_console(&mut env, "ms.readyState === 'ended' && v.readyState === 4") == "true" { settled += 1; }
+        }
+        // Then real time passes while the decoder works.
+        let begin = Instant::now();
+        while env.video_images == 0 && begin.elapsed().as_secs() < 20 {
+            std::thread::sleep(Duration::from_millis(5));
+            now += 5.0;
+            env.now = now;
+            host.run_timers(&mut env, now);
+            host.run_jobs(&mut env);
+        }
+        assert!(env.video_images > 0, "{fixture}: the paused video's first picture never reached the page");
+    }
+}

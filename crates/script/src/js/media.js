@@ -74,7 +74,7 @@
         error: null, currentSrc: '', time: 0, duration: NaN, defaultStart: 0, rate: 1, defaultRate: 1, volume: 1, muted: null,
         pending: [], autoplaying: true, seekSerial: 0, seekTarget: 0, lastTimeupdate: 0, lastProgress: 0, waiting: false,
         loadeddata: false, played: [], playStart: null, sources: null, srcIdx: 0, deferred: false, width: 0, height: 0, status: null,
-        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false,
+        lastTime: 0, buffered: [], seekable: [], idleSent: false, preloadNone: false, pictures: false, waits: 0,
       };
       states.set(el, s);
     }
@@ -123,8 +123,15 @@
   // --------------------------------------------------------------- polling
   let pollTimer = 0;
   function wake() { if (!pollTimer && active.size) pollTimer = setTimeout(poll, 30); }
+  // A video whose decoder has not delivered a picture yet keeps the poll
+  // going (a paused element that was never played shows its first picture
+  // when it arrives, however late), for at most 20 s of polls.
+  const PICTURE_POLLS = 400;
+  function waitsForPicture(el, s) {
+    return el.localName === 'video' && !s.pictures && s.waits < PICTURE_POLLS && s.status && s.status.hasVideo && !s.status.error;
+  }
   function needsPolling(el, s) {
-    return s.id && (!s.paused || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
+    return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
   }
   function poll() {
     pollTimer = 0;
@@ -138,7 +145,7 @@
         syncUi(el, s);
         if (el.localName === 'video' && s.status && s.status.hasVideo) {
           const r = N.mediaFrame(s.id, el);
-          if (r === 2) off = true; else if (r) s.frames = (s.frames || 0) + 1;
+          if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) { s.frames = (s.frames || 0) + 1; s.pictures = true; } else if (!s.pictures) s.waits++;
         }
       } catch (e) { console.error(e); }
       if (needsPolling(el, s)) again = true;
@@ -326,6 +333,8 @@
     s.buffered = [];
     s.seekable = [];
     s.idleSent = false;
+    s.pictures = false;
+    s.waits = 0;
     s.status = null;
     s.width = s.height = 0;
     selectResource(el, s);
