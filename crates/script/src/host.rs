@@ -157,6 +157,9 @@ pub struct HostState {
     pub root_array: ObjectId,
     /// Scripts already executed (so dynamic insertion doesn't rerun them).
     pub ran_scripts: HashSet<NodeId>,
+    /// Script elements of the document made by scripts (not the parser),
+    /// with their "force async" flag.
+    pub force_async_scripts: HashMap<NodeId, bool>,
     /// Connected script elements prepared without a source or text: they
     /// are prepared again when they get children (HTML script "children
     /// changed steps").

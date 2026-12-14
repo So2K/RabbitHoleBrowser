@@ -527,6 +527,7 @@ impl ScriptHost {
             document_obj: realm.global(),
             root_array: realm.new_array(Vec::new()),
             ran_scripts: HashSet::default(),
+            force_async_scripts: HashMap::default(),
             unprepared_scripts: HashSet::default(),
             inline_handlers: HashMap::default(),
             observers: Vec::new(),

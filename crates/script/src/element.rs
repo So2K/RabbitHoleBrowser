@@ -105,6 +105,12 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    if value.is_some() && name == "async" && n.doc == 0 {
+        // An added `async` attribute clears "force async".
+        if let Some(flag) = state().borrow_mut().force_async_scripts.get_mut(&n.node) {
+            *flag = false;
+        }
+    }
     if value.is_some() && matches!(name.as_ref(), "src" | "href" | "xlink:href") {
         crate::node::script_reference_changed(realm, n, &name);
     }
@@ -3507,6 +3513,25 @@ fn script_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     Ok(Value::str(&with_doc(n.doc, |doc| doc.text_content(n.node))))
 }
 
+/// `async`: true while "force async" is set, else the content attribute.
+fn script_async_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "async")?;
+    let forced = n.doc == 0 && state().borrow().force_async_scripts.get(&n.node) == Some(&true);
+    Ok(Value::Bool(forced || get_attribute(n, "async").is_some()))
+}
+
+fn script_async_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "async")?;
+    let on = realm.to_boolean(&arg(args, 0));
+    if n.doc == 0 {
+        if let Some(flag) = state().borrow_mut().force_async_scripts.get_mut(&n.node) {
+            *flag = false;
+        }
+    }
+    set_attribute(realm, n, "async", on.then_some(""));
+    Ok(Value::Undefined)
+}
+
 fn script_text_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "text")?;
     let v = crate::csp::trusted_string(realm, "TrustedScript", arg(args, 0), "HTMLScriptElement text")?;
@@ -4070,9 +4095,10 @@ pub(crate) fn install(realm: &mut Realm) {
         reflect(realm, script, p, at, Reflect::Str);
     }
     crate::reflect::reflect_trusted(realm, script, "src", "src", Reflect::Url);
-    for (p, at) in [("async", "async"), ("defer", "defer"), ("noModule", "nomodule")] {
+    for (p, at) in [("defer", "defer"), ("noModule", "nomodule")] {
         reflect(realm, script, p, at, Reflect::Bool);
     }
+    realm.define_accessor(script, "async", Some(script_async_get), Some(script_async_set), ACC);
     // --- HTMLStyleElement / HTMLLinkElement
     let style = define_class(realm, "HTMLStyleElement", Some("HTMLElement"), crate::host::html_element_ctor);
     realm.define_accessor(style, "sheet", Some(style_sheet), None, ACC);

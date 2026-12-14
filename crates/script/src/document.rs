@@ -311,6 +311,13 @@ fn d_create_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
     crate::agent::around_foreign_native(realm, &mut |realm| create_element_in_document(realm, d, &tag, args))
 }
 
+/// A script element made by a script has its "force async" flag set.
+fn note_script_created(n: NodeRef, tag: &str) {
+    if n.doc == 0 && tag.eq_ignore_ascii_case("script") {
+        state().borrow_mut().force_async_scripts.insert(n.node, true);
+    }
+}
+
 fn create_element_in_document(realm: &mut Realm, d: u32, tag: &str, args: &[Value]) -> JsResult<Value> {
     // XML documents keep the name as given (null namespace, or HTML for
     // application/xhtml+xml documents).
@@ -324,6 +331,7 @@ fn create_element_in_document(realm: &mut Realm, d: u32, tag: &str, args: &[Valu
             node
         });
         let n = NodeRef { doc: d, node };
+        note_script_created(n, tag);
         if xhtml && matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_)) {
             if let Some(def) = crate::shadow::definition_for(n) {
                 let element = crate::host::upgrade_custom_element(realm, n, &def, true);
@@ -345,6 +353,7 @@ fn create_element_in_document(realm: &mut Realm, d: u32, tag: &str, args: &[Valu
         doc.set_custom_element_registry(node, registry);
         node
     });
+    note_script_created(NodeRef { doc: d, node }, tag);
     // Defined custom elements are created by running their constructor.
     if let Some(def) = (d == 0 || matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_)))
         .then(|| crate::shadow::definition_for(NodeRef { doc: d, node })).flatten() {
@@ -422,6 +431,9 @@ fn d_create_element_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
         node
     });
     let node = NodeRef { doc: d, node: node_id };
+    if html {
+        note_script_created(node, &local);
+    }
     if html && (d == 0 || matches!(registry, rabbithole_dom::CustomElementRegistry::Scoped(_))) {
         if let Some(def) = crate::shadow::definition_for(node) {
             let el = crate::host::upgrade_custom_element(realm, node, &def, true);

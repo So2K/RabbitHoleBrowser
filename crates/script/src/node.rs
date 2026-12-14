@@ -1091,8 +1091,12 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
+                    // A script-made script with "force async" cleared and no
+                    // `async` attribute runs in insertion order.
+                    let ordered = state().borrow().force_async_scripts.get(&n.node) == Some(&false)
+                        && with_doc(0, |doc| doc.attr(n.node, "async").is_none());
                     state().borrow_mut().pending_script_fetches.push(PendingScriptFetch {
-                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity,
+                        node: n, url: url.to_string(), is_module, script_encoding, rx, guard, integrity, ordered, result: None,
                     });
                     return;
                 }
@@ -1270,6 +1274,10 @@ pub(crate) struct PendingScriptFetch {
     rx: std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>,
     guard: Option<crate::csp::RedirectGuard>,
     integrity: Option<ScriptIntegrity>,
+    /// In the "list of scripts that will execute in order as soon as possible".
+    ordered: bool,
+    /// The finished download, kept while earlier ordered scripts are pending.
+    result: Option<Result<rabbithole_net::Response, String>>,
 }
 
 /// Run dynamically inserted scripts whose background download finished.
@@ -1279,17 +1287,29 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         let st = state();
         let mut st = st.borrow_mut();
         let mut ready = Vec::new();
+        for fetch in st.pending_script_fetches.iter_mut().filter(|f| f.result.is_none()) {
+            fetch.result = match fetch.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("download failed".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            };
+        }
+        // Ordered scripts wait for every earlier ordered script.
+        let mut ordered_blocked = false;
         let mut i = 0;
         while i < st.pending_script_fetches.len() {
-            let result = match st.pending_script_fetches[i].rx.try_recv() {
-                Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("download failed".into()),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    i += 1;
-                    continue;
-                }
-            };
-            ready.push((st.pending_script_fetches.remove(i), result));
+            let f = &st.pending_script_fetches[i];
+            let finished = f.result.is_some();
+            if f.ordered && (ordered_blocked || !finished) {
+                ordered_blocked = true;
+                i += 1;
+            } else if !finished {
+                i += 1;
+            } else {
+                let mut f = st.pending_script_fetches.remove(i);
+                let result = f.result.take().unwrap();
+                ready.push((f, result));
+            }
         }
         ready
     };
