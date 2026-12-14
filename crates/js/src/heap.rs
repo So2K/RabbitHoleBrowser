@@ -2393,4 +2393,21 @@ mod slot_tests {
         heap.collect(&keep.iter().copied().chain([a, b, c]).collect::<Vec<_>>());
         assert_eq!(heap.live_count, keep.len() + 3);
     }
+
+    /// The size of a table slot is what the memory report multiplies by the
+    /// table length: keep it from growing unnoticed.
+    #[test]
+    fn object_slot_size_does_not_grow() {
+        use std::mem::size_of;
+        eprintln!(
+            "Object={} Option<Object>={} PropertyMap={} ObjectKind={} Property={} Value={}",
+            size_of::<Object>(),
+            size_of::<Option<Object>>(),
+            size_of::<crate::shape::PropertyMap>(),
+            size_of::<ObjectKind>(),
+            size_of::<Property>(),
+            size_of::<Value>()
+        );
+        assert!(size_of::<Option<Object>>() <= 96);
+    }
 }
