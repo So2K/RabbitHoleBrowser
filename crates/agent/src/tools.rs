@@ -1621,18 +1621,22 @@ fn screenshot(agent: &mut Agent, a: &Value) -> Result<Out, String> {
     agent.engine.restyle(&mut agent.tabs[ti].frames[0]);
     let scale = n(a, "scale").unwrap_or(1.0).clamp(0.25, 3.0) as f32;
     let marks = b(a, "marks").unwrap_or(true);
-    // Images were skipped while loading: fetch them now (bounded wait).
-    if !agent.engine.loader.load_images {
+    // Images and web fonts were skipped while loading: fetch them now
+    // (one bounded wait for everything the viewport needs).
+    if !agent.cfg.images {
         agent.engine.loader.load_images = true;
-        let tab = &mut agent.tabs[ti];
-        let page = &mut tab.frames[0];
-        agent.engine.restyle(page);
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        while page.images_in_flight() > 0 && std::time::Instant::now() < deadline {
+        agent.engine.loader.load_fonts = true;
+        let page = &mut agent.tabs[ti].frames[0];
+        agent.engine.fetch_skipped_resources(page);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (page.images_in_flight() > 0 || page.resources_in_flight()) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
             let _ = agent.engine.tick(page);
         }
-        agent.engine.loader.load_images = agent.cfg.images;
+        let _ = agent.engine.tick(page);
+        agent.engine.restyle(page);
+        agent.engine.loader.load_images = false;
+        agent.engine.loader.load_fonts = false;
     }
     let area = match s(a, "ref") {
         Some(r) => {
