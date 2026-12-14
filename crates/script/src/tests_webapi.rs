@@ -5205,3 +5205,92 @@ fn video_fullscreen_and_the_orientation_lock() {
     assert_eq!(run(&mut env, &mut host, "console.log(document.fullscreenElement, v.webkitDisplayingFullscreen)"), vec!["null false"]);
     crate::set_orientation_supported(false);
 }
+
+fn console_errors(env: &crate::tests::MockEnv, from: usize) -> Vec<String> {
+    env.logs[from..].iter().filter(|(l, _)| l == "error").map(|(_, m)| m.clone()).collect()
+}
+
+#[test]
+fn unhandledrejection_listener_receives_promise_and_reason() {
+    let (mut env, mut host) = setup("<body></body>");
+    let from = env.logs.len();
+    let out = run(&mut env, &mut host, r#"
+        window.addEventListener('unhandledrejection', e => {
+          console.log('ur', e instanceof PromiseRejectionEvent, e.type, e.reason.message, e.promise === window.p, e.cancelable);
+        });
+        window.p = Promise.reject(new Error('x1'));
+    "#);
+    assert_eq!(out, vec!["ur true unhandledrejection x1 true true"]);
+    // Not canceled: still logged as before (message, then the stack).
+    let errors = console_errors(&env, from);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].starts_with("Uncaught (in promise) Error: x1"), "{errors:?}");
+}
+
+#[test]
+fn unhandledrejection_prevent_default_suppresses_console_line() {
+    let (mut env, mut host) = setup("<body></body>");
+    let from = env.logs.len();
+    run(&mut env, &mut host, r#"
+        addEventListener('unhandledrejection', e => e.preventDefault());
+        Promise.reject(new Error('quiet'));
+    "#);
+    assert!(console_errors(&env, from).is_empty(), "{:?}", console_errors(&env, from));
+}
+
+#[test]
+fn rejection_handled_in_same_checkpoint_is_not_reported() {
+    let (mut env, mut host) = setup("<body></body>");
+    let from = env.logs.len();
+    let out = run(&mut env, &mut host, r#"
+        addEventListener('unhandledrejection', () => console.log('reported'));
+        addEventListener('rejectionhandled', () => console.log('handled'));
+        const p = Promise.reject(new Error('soon'));
+        Promise.resolve().then(() => p.catch(() => console.log('caught')));
+    "#);
+    assert_eq!(out, vec!["caught"]);
+    assert!(console_errors(&env, from).is_empty());
+}
+
+#[test]
+fn rejectionhandled_fires_after_late_catch() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        addEventListener('unhandledrejection', e => console.log('ur', e.reason));
+        addEventListener('rejectionhandled', e => console.log('rh', e.type, e.reason, e.promise === window.p, e.cancelable));
+        window.p = Promise.reject('late');
+    "#);
+    assert_eq!(out, vec!["ur late"]);
+    let out = run(&mut env, &mut host, "window.p.catch(() => {});");
+    assert_eq!(out, vec!["rh rejectionhandled late true false"]);
+    // A second handler is not announced again.
+    assert!(run(&mut env, &mut host, "window.p.catch(() => {});").is_empty());
+}
+
+#[test]
+fn onunhandledrejection_attribute_handler_runs() {
+    let (mut env, mut host) = setup("<body></body>");
+    let from = env.logs.len();
+    let out = run(&mut env, &mut host, r#"
+        window.onunhandledrejection = e => { console.log('attr', e.reason); e.preventDefault(); };
+        window.onrejectionhandled = e => console.log('attr-handled', e.reason);
+        window.q = Promise.reject(7);
+    "#);
+    assert_eq!(out, vec!["attr 7"]);
+    assert!(console_errors(&env, from).is_empty());
+    let out = run(&mut env, &mut host, "window.q.catch(() => {});");
+    assert_eq!(out, vec!["attr-handled 7"]);
+}
+
+#[test]
+fn promise_rejection_event_constructor_requires_promise() {
+    let (mut env, mut host) = setup("<body></body>");
+    let out = run(&mut env, &mut host, r#"
+        let msg = '';
+        try { new PromiseRejectionEvent('x', {}); } catch (e) { msg = e.constructor.name; }
+        const p = Promise.resolve(1);
+        const e = new PromiseRejectionEvent('x', { promise: p });
+        console.log(msg, e.promise === p, e.reason);
+    "#);
+    assert_eq!(out, vec!["TypeError true undefined"]);
+}

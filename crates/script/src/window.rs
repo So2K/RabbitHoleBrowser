@@ -1394,6 +1394,51 @@ pub(crate) fn storage_event(realm: &mut Realm, key: Option<&str>, old: Option<&s
     Ok(())
 }
 
+/// HTML "notify about rejected promises": fire `unhandledrejection` (cancelable)
+/// for each promise still unhandled at this checkpoint, and `rejectionhandled`
+/// for reported promises that have since received a handler. An uncanceled
+/// `unhandledrejection` is logged to the console. Returns whether anything
+/// was notified (the listeners may have queued more jobs).
+pub(crate) fn notify_rejections(realm: &mut Realm) -> bool {
+    let rejected = realm.take_unhandled_rejection_promises();
+    let handled = realm.take_rejections_handled_late();
+    if rejected.is_empty() && handled.is_empty() {
+        return false;
+    }
+    let roots: Vec<_> = rejected.iter().chain(handled.iter()).map(|&p| realm.root(Value::Object(p))).collect();
+    for &p in &rejected {
+        let reason = realm.promise_reason(p);
+        let _reason_root = realm.root(reason.clone());
+        match fire_rejection_event(realm, "unhandledrejection", p, reason.clone(), true) {
+            Ok(true) | Err(_) => {
+                let msg = realm.error_to_string(&reason);
+                crate::host::log("error", &format!("Uncaught (in promise) {msg}"));
+            }
+            Ok(false) => {}
+        }
+    }
+    for &p in &handled {
+        let reason = realm.promise_reason(p);
+        let _reason_root = realm.root(reason.clone());
+        let _ = fire_rejection_event(realm, "rejectionhandled", p, reason, false);
+    }
+    drop(roots);
+    true
+}
+
+/// Dispatch a PromiseRejectionEvent at the global; false when canceled.
+fn fire_rejection_event(realm: &mut Realm, ty: &str, promise: rabbithole_js::ObjectId, reason: Value, cancelable: bool) -> JsResult<bool> {
+    let g = Value::Object(realm.global());
+    let ctor = realm.get_str(g.clone(), "PromiseRejectionEvent")?;
+    let init = object_from(realm, vec![("promise", Value::Object(promise)), ("reason", reason), ("cancelable", Value::Bool(cancelable))]);
+    let _init_root = realm.root(init.clone());
+    let ev = realm.construct(ctor.clone(), &[Value::str(ty), init], ctor)?;
+    let _ev_root = realm.root(ev.clone());
+    let dispatch = realm.get_str(g.clone(), "dispatchEvent")?;
+    let r = realm.call(dispatch, g, &[ev])?;
+    Ok(!matches!(r.v(), V::Bool(false)))
+}
+
 fn make_storage(realm: &mut Realm, local: bool) -> Value {
     let p = proto("Storage");
     let target = realm.new_object_with_proto(Some(p));

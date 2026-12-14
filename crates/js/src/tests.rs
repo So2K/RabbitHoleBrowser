@@ -1681,6 +1681,20 @@ fn late_rejection_handlers_are_not_reported_unhandled() {
 }
 
 #[test]
+fn handler_after_report_queues_rejection_handled() {
+    let mut realm = Realm::new();
+    realm.eval("var p = Promise.reject(new Error('r')); var q = Promise.reject(1); q.catch(() => {});", "t.js").unwrap();
+    realm.run_jobs();
+    let reported = realm.take_unhandled_rejection_promises();
+    assert_eq!(reported.len(), 1);
+    assert!(realm.take_rejections_handled_late().is_empty());
+    realm.eval("p.catch(() => {}); p.catch(() => {});", "t2.js").unwrap();
+    realm.run_jobs();
+    assert_eq!(realm.take_rejections_handled_late(), reported);
+    assert!(realm.take_unhandled_rejection_promises().is_empty());
+}
+
+#[test]
 fn named_function_expression_binding_is_immutable() {
     // Acid3 test 93.
     eq("var vartest = 0; var functest; var value = (function functest(arg) { if (arg) return 1; vartest = 1; functest = function (arg) { return 2; }; return functest(true); })(false); [vartest, value, typeof functest].join()", "1,1,undefined");
