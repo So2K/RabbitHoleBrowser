@@ -976,6 +976,9 @@ fn set_slot(realm: &mut Realm, o: ObjectId, name: &str, value: Value) {
     realm.define_property(o, slot_key(name), value, rabbithole_js::WRITABLE | CONFIGURABLE);
 }
 
+/// Host-side write of a Request slot (service worker dispatch).
+pub(crate) fn set_request_slot(realm: &mut Realm, o: ObjectId, name: &str, value: Value) { set_slot(realm, o, name, value); }
+
 fn slot_value(realm: &mut Realm, this: &Value, class: &str, name: &str) -> JsResult<Value> {
     let Some(o) = this.as_object().filter(|o| realm.obj(*o).class_name() == Some(class)) else {
         return realm.type_error(&format!("Illegal invocation: {name} of a non-{class}"));
@@ -985,6 +988,17 @@ fn slot_value(realm: &mut Realm, this: &Value, class: &str, name: &str) -> JsRes
         "keepalive" => Value::Bool(false),
         _ => Value::str(""),
     }))
+}
+
+/// Internal-slot read of a Request's field, never observable through script
+/// overrides on the instance. Same defaults as the prototype getters.
+fn request_slot(realm: &Realm, o: ObjectId, name: &str) -> Value {
+    let key = slot_key(name);
+    realm.obj(o).props.get(&key).map(|p| p.value.clone()).unwrap_or_else(|| match name {
+        "keepalive" => Value::Bool(false),
+        "signal" => Value::Undefined,
+        _ => Value::str(""),
+    })
 }
 
 macro_rules! slot_getters {
@@ -1621,7 +1635,7 @@ fn navigation_of(realm: &mut Realm, input: &Value) -> JsResult<Option<Request>> 
     let Some(mut source) = source else { return Ok(None) };
     // The native slot protects navigation authority, not the mutable header
     // list. Copy its current Headers before cloning or forwarding the request.
-    let headers = realm.get_str(input.clone(), "headers")?;
+    let headers = request_slot(realm, input.as_object().unwrap(), "headers");
     realm.native_root(headers.clone());
     source.headers = byte_string_headers(headers_from_init(realm, &headers)?)
         .map_err(|error| realm.throw_type_error(&error))?;
@@ -1681,9 +1695,9 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<Req
     let source = request_id(realm, input);
     let (mut url, mut method, mut headers, mut body) = match source {
         Some(o) => {
-            let u = realm.get_str(input.clone(), "url")?;
-            let m = realm.get_str(input.clone(), "method")?;
-            let h = realm.get_str(input.clone(), "headers")?;
+            let u = request_slot(realm, o, "url");
+            let m = request_slot(realm, o, "method");
+            let h = request_slot(realm, o, "headers");
             let list = h.as_object().and_then(|h| realm.host_data::<HeadersData>(h).map(|d| d.list.clone())).unwrap_or_default();
             let source_body = realm.host_data::<BodyData>(o).unwrap();
             let b = source_body.present.then(|| source_body.bytes.clone());
@@ -1747,8 +1761,10 @@ fn request_parts(realm: &mut Realm, input: &Value, init: &Value) -> JsResult<Req
 
 fn request_init_member(realm: &mut Realm, init: &Value, input: &Value, name: &str) -> JsResult<Value> {
     let value = dict_value(realm, init, name)?;
-    if value.is_undefined() && request_id(realm, input).is_some() {
-        return realm.get_str(input.clone(), name);
+    if value.is_undefined() {
+        if let Some(o) = request_id(realm, input) {
+            return Ok(request_slot(realm, o, name));
+        }
     }
     Ok(value)
 }
@@ -1816,7 +1832,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let prototype = realm.proto_from_new_target(proto("Request"));
     realm.obj_mut(id).set_proto(Some(prototype));
     let mut signal = if init.as_object().is_some() { realm.get_str(init.clone(), "signal")? } else { Value::Undefined };
-    if signal.is_undefined() && request_id(realm, &input).is_some() { signal = realm.get_str(input.clone(), "signal")?; }
+    if signal.is_undefined() { if let Some(o) = request_id(realm, &input) { signal = request_slot(realm, o, "signal"); } }
     if !signal.is_nullish() {
         let Some(source) = signal.as_object().filter(|id| realm.obj(*id).class_name() == Some("AbortSignal")) else {
             return realm.type_error("Request init signal must be an AbortSignal");
@@ -1830,7 +1846,7 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
         if value.is_undefined() {
             if let Some(source) = &navigation {
                 value = Value::str(match name { "mode" => if overridden { "same-origin" } else { "navigate" }, "credentials" => credentials_name(source.credentials), _ => redirect_name(source.redirect) });
-            } else if input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) { value = realm.get_str(input.clone(), name)?; }
+            } else if let Some(o) = request_id(realm, &input) { value = request_slot(realm, o, name); }
         }
         if !value.is_undefined() {
             let text = realm.to_rust_string(value.clone())?;
@@ -1846,8 +1862,8 @@ fn request_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let mut policy = if init.is_object() { realm.get_str(init.clone(), "referrerPolicy")? } else { Value::Undefined };
     if policy.is_undefined() && navigation.is_some() && !overridden {
         policy = Value::str(navigation.as_ref().unwrap().referrer_policy.as_str());
-    } else if policy.is_undefined() && navigation.is_none() && input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) {
-        policy = realm.get_str(input.clone(), "referrerPolicy")?;
+    } else if let (true, true, Some(o)) = (policy.is_undefined(), navigation.is_none(), request_id(realm, &input)) {
+        policy = request_slot(realm, o, "referrerPolicy");
     }
     if !policy.is_undefined() {
         let text = realm.to_rust_string(policy.clone())?;
@@ -1900,7 +1916,7 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     }
     if let Some(source) = navigation_of(realm, &this)? {
         let request = make_navigation_request(realm, &source);
-        let signal = realm.get_str(this, "signal")?;
+        let signal = request_slot(realm, this.as_object().unwrap(), "signal");
         if let Some(source) = signal.as_object() {
             let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
             set_slot(realm, request.as_object().unwrap(), "signal", Value::Object(signal));
@@ -1912,15 +1928,15 @@ fn request_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     realm.native_root(request.clone());
     if let Some(o) = request.as_object() {
         for name in ["mode", "credentials", "redirect", "referrer", "referrerPolicy", "cache", "keepalive", "integrity"] {
-            let value = realm.get_str(this.clone(), name)?;
+            let value = request_slot(realm, this.as_object().unwrap(), name);
             if !value.is_undefined() { set_slot(realm, o, name, value); }
         }
-        let signal = realm.get_str(this.clone(), "signal")?;
+        let signal = request_slot(realm, this.as_object().unwrap(), "signal");
         if let Some(source) = signal.as_object() {
             let signal = crate::misc::dependent_abort_signal(realm, &[source])?;
             set_slot(realm, o, "signal", Value::Object(signal));
         }
-        let old_headers = realm.get_str(this, "headers")?;
+        let old_headers = request_slot(realm, this.as_object().unwrap(), "headers");
         if let Some(guard) = old_headers.as_object().and_then(|id| realm.host_data::<HeadersData>(id)).map(|d| d.guard) {
             set_owner_header_guard(realm, &request, guard)?;
         }
@@ -2196,7 +2212,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let explicit = !v.is_undefined();
             if v.is_undefined() {
                 if let Some(source) = &navigation { v = Value::str(match name { "mode" => if overridden { "same-origin" } else { "navigate" }, "credentials" => credentials_name(source.credentials), _ => redirect_name(source.redirect) }); }
-                else if input.as_object().is_some_and(|o| realm.obj(o).class_name() == Some("Request")) { v = realm.get_str(input.clone(), name)?; }
+                else if let Some(o) = request_id(realm, &input) { v = request_slot(realm, o, name); }
             }
             if v.is_undefined() { Ok(None) } else { Ok(Some((realm.to_rust_string(v)?, explicit))) }
         };

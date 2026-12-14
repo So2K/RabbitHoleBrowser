@@ -471,13 +471,14 @@
   // Abort rejects with the original reason. Transport cancellation remains an
   // environment concern; dropping the native SW receiver cancels interception.
   const fetchNative = g.fetch;
+  const requestSignal = Object.getOwnPropertyDescriptor(g.Request.prototype, 'signal').get;
   hidden(g, 'fetch', function fetch(input, init) {
     if (!arguments.length) return Promise.reject(new TypeError('fetch requires a URL'));
     let signal;
     try {
       init = snapshotRequestInit(init);
       const fromInit = init ? init.signal : undefined;
-      signal = fromInit !== undefined ? fromInit : (input instanceof g.Request ? input.signal : undefined);
+      signal = fromInit !== undefined ? fromInit : (input instanceof g.Request ? Reflect.apply(requestSignal, input, []) : undefined);
       if (signal !== undefined && signal !== null && !(signal instanceof g.AbortSignal)) throw new TypeError('Invalid fetch signal.');
       const inheritsBody = input instanceof g.Request && init?.body == null;
       if (inheritsBody && bodyUnusable(input)) throw new TypeError('Request body is already used or locked');

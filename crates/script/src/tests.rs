@@ -2634,3 +2634,95 @@ fn submitting_an_invalid_form_sets_user_validity_and_stops() {
     // Only the novalidate form was submitted.
     assert_eq!(env.submitted.len(), 1);
 }
+
+/// Insert two external scripts that log `name` on run and `name load` or
+/// `name error` on their events, then complete the downloads in `order`
+/// (request index, whether it succeeds).
+fn dynamic_script_run(prelude: &str, order: [(usize, bool); 2]) -> Vec<String> {
+    let (mut env, mut host) = setup("<body></body>");
+    env.background_requests = Some(Vec::new());
+    let out = run(
+        &mut env,
+        &mut host,
+        &format!(
+            r#"
+        for (const name of ['a', 'b']) {{
+            const s = document.createElement('script');
+            {prelude}
+            s.src = name + '.js';
+            s.onload = () => console.log(name + ' load');
+            s.onerror = () => console.log(name + ' error');
+            document.head.appendChild(s);
+        }}
+    "#
+        ),
+    );
+    assert!(out.is_empty(), "{out:?}");
+    let mut requests: Vec<_> = env.background_requests.take().unwrap().into_iter().map(Some).collect();
+    assert_eq!(requests.len(), 2);
+    let before = env.logs.len();
+    for (i, ok) in order {
+        let (req, tx) = requests[i].take().unwrap();
+        let name = req.url.path.rsplit('/').next().unwrap().trim_end_matches(".js").to_string();
+        let result = if ok {
+            Ok(Response {
+                url: req.url.clone(),
+                status: 200,
+                content_type: "application/javascript".into(),
+                charset: None,
+                headers: Vec::new(),
+                body: format!("console.log('{name} run')").into_bytes(),
+                status_text: None,
+            })
+        } else {
+            Err("network error".to_string())
+        };
+        tx.send(result).unwrap();
+        host.run_timers(&mut env, 2000.0);
+        host.run_jobs(&mut env);
+    }
+    env.logs[before..].iter().filter(|(l, _)| l == "log").map(|(_, m)| m.clone()).collect()
+}
+
+#[test]
+fn async_false_scripts_run_in_insertion_order() {
+    let out = dynamic_script_run("s.async = false;", [(1, true), (0, true)]);
+    // Load events are queued tasks, delivered after the run that finished both.
+    assert_eq!(out, ["a run", "b run", "a load", "b load"]);
+}
+
+#[test]
+fn default_dynamic_scripts_run_in_completion_order() {
+    let out = dynamic_script_run("", [(1, true), (0, true)]);
+    assert_eq!(out, ["b run", "b load", "a run", "a load"]);
+}
+
+#[test]
+fn script_async_flag_and_attribute() {
+    let (mut env, mut host) = setup(r#"<script id="p">1</script><script id="q" async></script>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const s = document.createElement('script');
+        console.log(s.async, s.hasAttribute('async'));
+        s.async = false;
+        console.log(s.async, s.hasAttribute('async'));
+        s.async = true;
+        console.log(s.async, s.getAttribute('async'));
+        const t = document.createElement('script');
+        t.setAttribute('async', '');
+        console.log(t.async);
+        t.removeAttribute('async');
+        console.log(t.async);
+        console.log(document.getElementById('p').async, document.getElementById('q').async);
+    "#,
+    );
+    assert_eq!(out, ["true false", "false false", "true ", "true", "false", "false true"]);
+}
+
+#[test]
+fn failed_ordered_script_does_not_block_the_next() {
+    let out = dynamic_script_run("s.async = false;", [(1, true), (0, false)]);
+    assert_eq!(out, ["b run", "a error", "b load"]);
+}

@@ -83,7 +83,7 @@
   Object.defineProperty(g, 'FetchEvent', { value: FetchEvent, configurable: true, writable: true });
   N.registerProto('__sw_fetch', function (id, request, clientId, resultingClientId, hasPreload) {
     const controller = new g.AbortController();
-    Object.defineProperty(request, 'signal', { value: controller.signal, configurable: true, enumerable: true });
+    N.swRequestSignal(request, controller.signal);
     fetchSignals.set(id, controller);
     const event = new FetchEvent('fetch', { request, clientId, resultingClientId, cancelable: true });
     const state = fetchState.get(event), life = lifetime.get(event);

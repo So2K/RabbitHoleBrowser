@@ -494,10 +494,10 @@ fn navigation_mode_cannot_be_acquired_through_public_request_properties_or_init(
         try { new Request('forbidden', {mode:'navigate'}); } catch(error) { console.log('constructor', error.name); }
         const forged=new Request('forbidden');
         Object.defineProperty(forged,'mode',{value:'navigate',configurable:true});
-        fetch(forged).then(()=>console.log('unexpected success'),error=>console.log('forged',error.name));
+        fetch(forged).then(()=>console.log('forged ignored'),error=>console.log('forged',error.name));
         fetch('forbidden',{mode:'navigate'}).then(()=>console.log('unexpected success'),error=>console.log('init',error.name));
     "#);
-    assert_eq!(output, ["constructor TypeError", "init TypeError", "forged TypeError"]);
+    assert_eq!(output, ["constructor TypeError", "init TypeError", "forged ignored"]);
 }
 
 #[test]
