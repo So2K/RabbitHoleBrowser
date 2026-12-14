@@ -11,6 +11,9 @@ use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, R
 use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
+mod solid;
+pub use solid::{SolidBand, SolidBudget};
+
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
 
@@ -720,18 +723,19 @@ pub enum LayerMotion {
 /// scrolling content painted above them.
 pub struct PageLayer {
     bands: Vec<(Rect, RasterForeground)>,
+    solids: Vec<SolidBand>,
     pub motion: LayerMotion,
 }
 
 impl std::fmt::Debug for PageLayer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageLayer").field("motion", &self.motion).field("bands", &self.bands.iter().map(|b| b.0).collect::<Vec<_>>()).finish()
+        f.debug_struct("PageLayer").field("motion", &self.motion).field("bands", &self.bands.iter().map(|b| b.0).collect::<Vec<_>>()).field("solids", &self.solids.len()).finish()
     }
 }
 
 impl PageLayer {
-    /// The occupied bands (bounds in canvas device px, pixels), for
-    /// serialization between processes.
+    /// The raster bands (bounds in canvas device px, pixels). Bounded
+    /// fixed layers can also contain disjoint [`Self::solid_bands`].
     pub fn band_list(&self) -> &[(Rect, RasterForeground)] {
         &self.bands
     }
@@ -746,12 +750,12 @@ impl PageLayer {
             let rows = pixels.len() / width;
             if !(r.x.is_finite() && r.y.is_finite()) || r.w != width as f32 || r.h != rows as f32 { return None; }
         }
-        Some(Self { bands, motion })
+        Some(Self { bands, solids: Vec::new(), motion })
     }
 
-    /// Rough pixel bytes of the layer's bands (device px × 4), for diagnostics.
+    /// Pixel storage including the compact fixed descriptors.
     pub fn approx_bytes(&self) -> usize {
-        self.bands.iter().map(|(r, _)| (r.w.max(0.0) * r.h.max(0.0)) as usize * 4).sum()
+        self.bands.iter().map(|(_, b)| b.pixels.len() * 4).sum::<usize>() + self.solids.len() * SolidBand::BYTES
     }
 
     /// Only the occupied rows of what `paint` draws on a `w`×`h` canvas
@@ -764,7 +768,7 @@ impl PageLayer {
     /// taller canvas (`paint` draws them at the top of its canvas).
     pub fn from_rows(w: u32, top: u32, h: u32, motion: LayerMotion, paint: impl Fn(&mut Canvas)) -> Self {
         if w == 0 || h == 0 {
-            return Self { bands: Vec::new(), motion };
+            return Self { bands: Vec::new(), solids: Vec::new(), motion };
         }
         let render = |bg| {
             let mut canvas = Canvas::new(w, h);
@@ -773,7 +777,7 @@ impl PageLayer {
             canvas.data
         };
         let (layer, _, _) = RasterForeground::from_backdrops(w, render(Color::BLACK), render(Color::WHITE));
-        Self { bands: Self::bands(w as usize, top, &layer.pixels), motion }
+        Self { bands: Self::bands(w as usize, top, &layer.pixels), solids: Vec::new(), motion }
     }
 
     /// The runs of rows of `pixels` with any ink, `top` rows down.
@@ -807,7 +811,7 @@ impl PageLayer {
     /// Return `None` if it needs the single-canvas path instead.
     pub fn fixed_bounded(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, mut bytes: usize) -> Option<Self> {
         if w == 0 || h == 0 {
-            return Some(Self { bands: Vec::new(), motion: LayerMotion::Fixed });
+            return Some(Self { bands: Vec::new(), solids: Vec::new(), motion: LayerMotion::Fixed });
         }
         // An effect can sample on the other side of a strip boundary.
         // Keep its full input, including pixels in earlier layers.
@@ -820,6 +824,8 @@ impl PageLayer {
         let rows = (256 * 1024 / w).min(256);
         if rows == 0 { return None; }
         let mut bands = Vec::new();
+        let mut solids = Vec::new();
+        let mut work = SolidBudget::default();
         let mut top = 0;
         while top < h {
             let count = rows.min(h - top);
@@ -831,11 +837,20 @@ impl PageLayer {
                 paint_items(items, canvas, fonts, 0.0, 0.0, view, (0.0, 0.0));
                 canvas.pop_transform();
             });
-            bytes = bytes.checked_sub(strip.approx_bytes())?;
-            bands.extend(strip.bands);
+            for (bounds, band) in strip.bands {
+                // Once the compact work allowance is full, a final
+                // strip may still fit as ordinary pre-rendered pixels.
+                if let Some(fill) = SolidBand::uniform(bounds, &band).filter(|b| work.charge(*b).is_some()) {
+                    bytes = bytes.checked_sub(SolidBand::BYTES)?;
+                    solids.push(fill);
+                } else {
+                    bytes = bytes.checked_sub(band.pixels.len() * 4)?;
+                    bands.push((bounds, band));
+                }
+            }
             top += count;
         }
-        Some(Self { bands, motion: LayerMotion::Fixed })
+        Some(Self { bands, solids, motion: LayerMotion::Fixed })
     }
 
     /// Viewport-fixed items that read the pixels below them, painted over
@@ -861,7 +876,7 @@ impl PageLayer {
         if regions.iter().any(covers) {
             // (A full-viewport overlay: the snapshot is all there is.)
             for p in &mut page.data { *p |= 0xff00_0000; }
-            return Self { bands: vec![(full, RasterForeground { width, pixels: page.data })], motion: LayerMotion::Fixed };
+            return Self { bands: vec![(full, RasterForeground { width, pixels: page.data })], solids: Vec::new(), motion: LayerMotion::Fixed };
         }
         // Effects only change their regions, which the snapshot replaces:
         // the transparent layer is painted without them.
@@ -957,7 +972,7 @@ impl PageLayer {
                 }
             }
         }
-        Self { bands: Self::bands(width, 0, &pixels), motion }
+        Self { bands: Self::bands(width, 0, &pixels), solids: Vec::new(), motion }
     }
 
     /// A document-anchored layer (see [`LayerMotion::Scroll`]) after its
@@ -968,6 +983,11 @@ impl PageLayer {
     /// to painting the whole layer when `rows` covers everything that
     /// changed or came into view.
     pub fn shifted(&self, w: u32, h: u32, dy: i64, rows: &[(u32, u32)], paint: impl Fn(&mut Canvas, u32, u32)) -> Self {
+        // Only scrolling layers are shifted. If a fixed layer is ever
+        // repurposed, repaint it instead of dropping its uniform rows.
+        if !self.solids.is_empty() {
+            return Self::from_paint(w, h, self.motion, |canvas| paint(canvas, 0, h));
+        }
         let width = w as usize;
         // The row ranges that keep their old pixels.
         let mut keep: Vec<(i64, i64)> = Vec::new();
@@ -996,11 +1016,11 @@ impl PageLayer {
                 bands.extend(Self::from_rows(w, a, b - a, self.motion, |canvas| paint(canvas, a, b)).bands);
             }
         }
-        Self { bands, motion: self.motion }
+        Self { bands, solids: Vec::new(), motion: self.motion }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bands.is_empty()
+        self.bands.is_empty() && self.solids.is_empty()
     }
 
     /// Where the layer's top-left corner goes (device px) when the page is
@@ -1025,6 +1045,9 @@ impl PageLayer {
     /// Composite the layer with its top-left corner at `at` (whole device
     /// px), clipped to `area`.
     pub fn paint(&self, dst: &mut Canvas, area: Rect, at: (f32, f32)) {
+        for band in &self.solids {
+            band.paint(dst, area, at);
+        }
         for (bounds, band) in &self.bands {
             band.paint(dst, bounds.translate(at.0, at.1), area);
         }

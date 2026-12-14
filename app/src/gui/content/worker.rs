@@ -2149,9 +2149,7 @@ impl Worker {
         // Flatten them at the painted scroll offset before encoding. Leave
         // the base cache clean and force repaint when the viewport moves.
         #[cfg(target_os = "android")]
-        let (frame_pixels, scroll_dependent) = if crate::lab::isolated()
-            && layers.iter().fold(0usize, |n, layer| n.saturating_add(layer.approx_bytes())) > MOBILE_LAYER_BYTES
-        {
+        let (frame_pixels, scroll_dependent) = if crate::lab::isolated() && !mobile_layers_fit(&layers) {
             drop(frame_pixels);
             let mut canvas = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
             layers.clear();
@@ -3194,7 +3192,10 @@ enum Overlays {
 }
 
 #[cfg(any(test, target_os = "android"))]
-const MOBILE_LAYER_BYTES: usize = 4 << 20;
+fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
+    let mut budget = super::MobileLayerBudget::new();
+    layers.iter().all(|layer| budget.charge(layer).is_some())
+}
 
 /// Budget the fixed runs of potentially large overlays before painting
 /// the base. Keep the runs in reverse order for popping, including cache hits.
@@ -3211,7 +3212,7 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
         return Ok(Vec::new());
     }
     let key = (view.width.max(1), view.height, view.scale, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0));
-    let mut remaining = MOBILE_LAYER_BYTES;
+    let mut budget = super::MobileLayerBudget::new();
     let mut staged = Vec::new();
     for (kind, range) in &plan.layers {
         if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
@@ -3220,13 +3221,38 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
         let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
         let layer = match reuse {
             Some(c) => c.layer.clone(),
-            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, remaining).ok_or("large-overlay")?),
+            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
         };
-        remaining = remaining.checked_sub(layer.approx_bytes()).ok_or("large-overlay")?;
+        budget.charge(&layer).ok_or("large-overlay")?;
         staged.push(layer);
     }
     staged.reverse();
     Ok(staged)
+}
+
+#[test]
+fn large_fixed_tint_keeps_scrollable_layers_with_bounded_composition_work() {
+    let view = ViewSize::new(1080, 2000, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let rect = Rect::new(0.0, 0.0, 540.0, 1000.0);
+    let list = DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect, color: Color::rgba(15, 35, 23, 102), radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![rect],
+        ..Default::default()
+    };
+    let plan = list.layer_plan().unwrap();
+    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[]).unwrap();
+    assert_eq!(layers.len(), 1);
+    let tint = &layers[0];
+    assert!(!tint.is_empty() && tint.approx_bytes() < 1024);
+    assert!(mobile_layers_fit(&layers));
+    // Both layers together would exceed the fill area, including when
+    // a cache hit makes the second layer inexpensive to store.
+    assert!(!mobile_layers_fit(&[tint.clone(), tint.clone()]));
 }
 
 #[test]

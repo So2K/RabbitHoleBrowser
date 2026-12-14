@@ -98,11 +98,16 @@ own Android memory callbacks on the existing sampler thread.
 
 The isolated renderer checks large fixed elements in horizontal strips.
 Transparent rows cost no layer pixels, so a nearly empty full-screen
-container can coexist with a sticky header. Effects that require a full
-backdrop or layers exceeding the combined 4 MiB pixel allowance can use
-a single canvas. This allowance excludes the base canvas and working
-memory. A flattened frame with fixed content stays at its painted scroll
-position until a fresh frame arrives. The UI can keep scrolling and use
+container can coexist with a sticky header. When every pixel in a fixed
+band matches, the renderer can send its premultiplied colour and bounds.
+The browser blends it directly into the clipped page area. It checks row
+order, disjointness and dimensions before accepting compact layers.
+The combined overlay storage limit is 4 MiB, excluding the base canvas
+and working memory. Across a frame, at most 64 compact bands can cover
+4,194,304 pixels in total. Raster layers have a separate limit of 16,384
+bands. Effects that require a full backdrop or layers beyond the limits
+can use a single canvas. A flattened frame with fixed content stays at
+its painted scroll position until a fresh frame arrives. The UI can keep scrolling and use
 browser controls while it suppresses page taps on stale pixels. The
 transport checks the metadata limit before reserving a shared buffer.
 

@@ -45,6 +45,10 @@ use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/layers.rs"]
+mod mobile;
+
 /// Largest width or height accepted for a frame canvas or an icon.
 pub const MAX_DIMENSION: u32 = 16384;
 
@@ -746,20 +750,26 @@ impl Encode for PageLayer {
 }
 impl Decode for PageLayer {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        let motion = LayerMotion::decode(r)?;
-        // Each band takes at least a rect (16 bytes), a width and a length.
-        let n = r.len(32)?;
-        let mut bands = Vec::with_capacity(n.min(64));
-        for _ in 0..n {
-            let bounds = Rect::decode(r)?;
-            let width = r.len(0)?;
-            let pixels = r.u32_vec()?;
-            if width > MAX_DIMENSION as usize { return Err(WireError::Invalid("layer width")); }
-            let band = RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("layer band"))?;
-            bands.push((bounds, band));
-        }
-        PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
+        read_layer(r, usize::MAX, usize::MAX)
     }
+}
+
+fn read_layer(r: &mut Reader, mut bytes: usize, max_bands: usize) -> Result<PageLayer, WireError> {
+    let motion = LayerMotion::decode(r)?;
+    // Each band takes at least a rect (16 bytes), a width and a length.
+    let n = r.len(32)?;
+    if n > max_bands { return Err(WireError::Length(n as u64)); }
+    let mut bands = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        let bounds = Rect::decode(r)?;
+        let width = r.len(0)?;
+        if width == 0 || width > MAX_DIMENSION as usize { return Err(WireError::Invalid("layer width")); }
+        let pixels = r.u32_vec_bounded(bytes / 4)?;
+        bytes -= pixels.len() * 4;
+        let band = RasterForeground::from_parts(width, pixels).ok_or(WireError::Invalid("layer band"))?;
+        bands.push((bounds, band));
+    }
+    PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
 }
 
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
@@ -772,14 +782,21 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.scale.encode(w);
     frame.scroll.encode(w);
     #[cfg(target_os = "android")]
-    frame.hold_scroll.encode(w);
+    let mode = mobile::Mode::for_frame(frame.hold_scroll, &frame.layers);
+    #[cfg(target_os = "android")]
+    mode.encode(w);
     #[cfg(target_os = "android")]
     frame.remote_revision.encode(w);
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
-    w.len(frame.layers.len());
-    for layer in &frame.layers { layer.encode(w); }
+    #[cfg(target_os = "android")]
+    mode.write_layers(&frame.layers, w);
+    #[cfg(not(target_os = "android"))]
+    {
+        w.len(frame.layers.len());
+        for layer in &frame.layers { layer.encode(w); }
+    }
     w.u32(frame.canvas.width);
     w.u32(frame.canvas.height);
     pixels.encode(w);
@@ -811,18 +828,22 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let scale = f32::decode(r)?;
     let scroll = <(f32, f32)>::decode(r)?;
     #[cfg(target_os = "android")]
-    let hold_scroll = bool::decode(r)?;
+    let mode = mobile::Mode::decode(r)?;
     #[cfg(target_os = "android")]
     let remote_revision = u64::decode(r)?;
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
-    // Each layer takes at least a tag, a count and (below) nothing more.
-    let n = r.len(12)?;
     #[cfg(target_os = "android")]
-    if hold_scroll && n != 0 { return Err(WireError::Invalid("layers in flattened frame")); }
-    let mut layers = Vec::with_capacity(n.min(64));
-    for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
+    let layers = mode.read_layers(r)?;
+    #[cfg(not(target_os = "android"))]
+    let layers = {
+        // Each layer takes at least a tag and a count.
+        let n = r.len(12)?;
+        let mut layers = Vec::with_capacity(n.min(64));
+        for _ in 0..n { layers.push(Arc::new(PageLayer::decode(r)?)); }
+        layers
+    };
     let (width, height) = (r.u32()?, r.u32()?);
     if width > MAX_DIMENSION || height > MAX_DIMENSION { return Err(WireError::Invalid("frame size")); }
     let canvas = if bool::decode(r)? {
@@ -839,7 +860,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     };
     Ok(Frame {
         #[cfg(target_os = "android")]
-        hold_scroll,
+        hold_scroll: mode == mobile::Mode::Held,
         #[cfg(target_os = "android")]
         remote_revision,
         seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
@@ -1542,6 +1563,7 @@ mod tests {
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
             assert_eq!(x.motion, y.motion);
+            assert_eq!(x.solid_bands(), y.solid_bands());
             assert_eq!(x.band_list().len(), y.band_list().len());
             for ((rx, fx), (ry, fy)) in x.band_list().iter().zip(y.band_list()) {
                 assert_eq!(rx, ry);

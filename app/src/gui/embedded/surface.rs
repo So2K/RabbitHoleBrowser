@@ -21,16 +21,25 @@ pub(super) struct Surface {
     width: usize,
     height: usize,
     ownership: Vec<u8>,
+    /// Full rows that may carry ownership tags from the last composition.
+    written: Option<std::ops::Range<usize>>,
 }
 
 impl Surface {
     pub(super) fn reset(&mut self, canvas: &Canvas) -> bool {
         let Some(len) = (canvas.width as usize).checked_mul(canvas.height as usize) else { return false };
         if len == 0 || len > 16 * 1024 * 1024 || len > canvas.data.len() { return false; }
-        self.width = canvas.width as usize;
-        self.height = canvas.height as usize;
-        self.ownership.clear();
-        self.ownership.resize(len, 0);
+        if self.width == canvas.width as usize && self.height == canvas.height as usize {
+            if let Some(rows) = self.written.take() {
+                self.ownership[rows].fill(0);
+            }
+        } else {
+            self.width = canvas.width as usize;
+            self.height = canvas.height as usize;
+            self.ownership.clear();
+            self.ownership.resize(len, 0);
+            self.written = None;
+        }
         true
     }
 
@@ -59,6 +68,13 @@ impl Surface {
         let x1 = (clip.right().floor() as i64).min(x.saturating_add(i64::from(src.width))).min(self.width as i64);
         let y1 = (clip.bottom().floor() as i64).min(y.saturating_add(i64::from(src.height))).min(self.height as i64);
         if x1 <= x0 || y1 <= y0 { return false; }
+        // Clear all possibly written rows on the next reset, including
+        // those of clipped siblings, before using any tags for input.
+        let rows = y0 as usize * self.width..y1 as usize * self.width;
+        self.written = Some(match self.written.take() {
+            Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
+            None => rows,
+        });
         let mut any = false;
         for dy in y0..y1 {
             let at = dy as usize * self.width + x0 as usize;
@@ -137,6 +153,26 @@ mod tests {
         assert_eq!(map.hit(f32::NAN, 1.0), None);
         assert_eq!(map.hit(-0.2, 1.0), None);
         assert_eq!(map.hit(9.0, 1.0), None);
+    }
+
+    #[test]
+    fn ownership_is_erased_between_frames_with_disjoint_children_and_after_resize() {
+        let mut dst = fill(9, 8, 99);
+        let child = fill(3, 2, 55);
+        let mut map = Surface::default();
+        let full = Rect::new(0.0, 0.0, 9.0, 8.0);
+        assert!(map.reset(&dst));
+        assert!(map.put(&mut dst, &child, (4.0, 6.0), full, 99, 0, 1));
+        assert!(map.put(&mut dst, &child, (0.0, 0.0), full, 99, 0, 2));
+        assert_eq!(map.hit(0., 0.), Some(2));
+        assert_eq!(map.hit(6., 7.), Some(1));
+        assert!(map.reset(&dst));
+        assert!(map.ownership.iter().all(|&b| b == 0));
+        assert!(map.put(&mut dst, &child, (4.0, 3.0), full, 99, 0, 3));
+        assert!(map.reset(&fill(8, 9, 99)));
+        assert!(map.ownership.iter().all(|&b| b == 0));
+        assert_eq!(map.hit(8., 1.), None);
+        assert_eq!(map.hit(1., 8.), Some(0));
     }
 
     #[test]

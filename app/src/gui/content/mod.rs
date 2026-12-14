@@ -23,6 +23,9 @@ mod tests;
 
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
+#[cfg(any(test, target_os = "android"))]
+pub(super) use frame::MobileLayerBudget;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};

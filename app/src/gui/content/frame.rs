@@ -200,6 +200,34 @@ impl Pixels {
     }
 }
 
+/// The same overlay storage and compositing limits apply during initial
+/// staging, when combining cached and new layers, and in the browser.
+#[cfg(any(test, target_os = "android"))]
+pub(crate) struct MobileLayerBudget {
+    remaining: usize,
+    bands: usize,
+    work: rabbithole_engine::layout::paint::SolidBudget,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl MobileLayerBudget {
+    pub(crate) fn new() -> Self {
+        // Even many single-pixel runs must fit an independent limit on
+        // per-band allocations and dispatches across the whole frame.
+        Self { remaining: 4 << 20, bands: 16384, work: Default::default() }
+    }
+
+    pub(crate) fn remaining(&self) -> usize { self.remaining }
+    pub(crate) fn remaining_bands(&self) -> usize { self.bands }
+
+    pub(crate) fn charge(&mut self, layer: &PageLayer) -> Option<()> {
+        self.remaining = self.remaining.checked_sub(layer.approx_bytes())?;
+        self.bands = self.bands.checked_sub(layer.band_list().len())?;
+        for &band in layer.solid_bands() { self.work.charge(band)?; }
+        Some(())
+    }
+}
+
 /// A painted region of the page, taller than the viewport (overscan) so
 /// the UI can scroll it before the content thread repaints.
 #[derive(Clone)]
@@ -374,10 +402,19 @@ pub fn blit_clipped(dst: &mut Canvas, src: &Pixels, x: i32, y: i32, clip: Rect) 
     let sw = src.width as usize;
     let dw = dst.width as usize;
     let n = (x1 - x0) as usize;
+    let pixels: &[u32] = &src.data;
+    if n == sw && n == dw {
+        // A vertical scroll usually copies whole scanlines. Resolve the
+        // shared snapshot once and pass one contiguous range to memcpy.
+        let start = (y0 - y) as usize * sw;
+        let count = (y1 - y0) as usize * sw;
+        dst.data[y0 as usize * dw..y1 as usize * dw].copy_from_slice(&pixels[start..start + count]);
+        return;
+    }
     for py in y0..y1 {
         let srow = (py - y) as usize * sw + (x0 - x) as usize;
         let drow = py as usize * dw + x0 as usize;
-        dst.data[drow..drow + n].copy_from_slice(&src.data[srow..srow + n]);
+        dst.data[drow..drow + n].copy_from_slice(&pixels[srow..srow + n]);
     }
 }
 
@@ -402,6 +439,28 @@ mod container_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_width_blit_reads_one_snapshot_and_only_the_visible_rows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Source(Vec<u32>, AtomicUsize);
+        impl PixelSource for Source {
+            fn pixels(&self) -> &[u32] {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                &self.0
+            }
+        }
+        let source = Arc::new(Source((0..32).collect(), AtomicUsize::new(0)));
+        let src = Pixels { width: 4, height: 8, data: PixelData::shared(source.clone(), 32) };
+        let mut dst = Canvas::new(4, 6);
+        dst.data.fill(99);
+        source.1.store(0, Ordering::Relaxed);
+        blit_clipped(&mut dst, &src, 0, -2, Rect::new(0.0, 1.0, 4.0, 4.0));
+        assert_eq!(source.1.load(Ordering::Relaxed), 1);
+        assert_eq!(&dst.data[..4], &[99; 4]);
+        assert_eq!(&dst.data[4..20], &source.0[12..28]);
+        assert_eq!(&dst.data[20..], &[99; 4]);
+    }
 
     #[test]
     fn blit_respects_clip_and_offsets() {
