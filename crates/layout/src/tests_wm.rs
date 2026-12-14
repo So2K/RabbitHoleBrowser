@@ -20,7 +20,7 @@ struct Fx {
 
 impl Fx {
     fn new(html: &str, css: &str) -> Fx {
-        let doc = rabbithole_html::parse(html);
+        let doc = rabbithole_html::parse(&format!("<!DOCTYPE html>{html}"));
         let env = MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
         let styles = style_tree(&doc, &[parse_stylesheet(css)], &env);
         Fx { doc, styles, fonts: FontContext::new() }

@@ -84,7 +84,7 @@ fn sibling_margins_collapse_with_mixed_signs() {
 #[test]
 fn empty_block_collapses_through_with_children() {
     let fx = Fx::new(
-        "<div id=a style='height:10px;margin-bottom:48px'></div><div class=empty><div></div></div><div id=b style='height:10px;margin-top:20px'></div>",
+        "<!DOCTYPE html><div id=a style='height:10px;margin-bottom:48px'></div><div class=empty><div></div></div><div id=b style='height:10px;margin-top:20px'></div>",
         &format!("{RESET} .empty {{ margin: 75px; height: 10%; }} .empty div {{ margin: 0 24px -72px 48px; }}"),
     );
     let t = fx.layout();
@@ -95,7 +95,7 @@ fn empty_block_collapses_through_with_children() {
 #[test]
 fn percentage_height_in_auto_parent_is_auto() {
     let fx = Fx::new(
-        "<div id=p><div id=c style='height:50%'><div style='height:30px'></div></div></div>",
+        "<!DOCTYPE html><div id=p><div id=c style='height:50%'><div style='height:30px'></div></div></div>",
         RESET,
     );
     let t = fx.layout();
@@ -159,7 +159,7 @@ fn negative_clearance_acid2_smile() {
          .smile {{ margin: 5em 3em; clear: both; }} .smile div {{ margin-top: 0.25em; height: 2em }}"
     );
     let fx = Fx::new(
-        "<div style='border-top:12px solid'><div class=forehead id=f></div><div class=nose id=n></div><div class=empty><div></div></div><div class=smile id=s><div id=sd></div></div></div>",
+        "<!DOCTYPE html><div style='border-top:12px solid'><div class=forehead id=f></div><div class=nose id=n></div><div class=empty><div></div></div><div class=smile id=s><div id=sd></div></div></div>",
         &css,
     );
     let t = fx.layout();
@@ -925,4 +925,30 @@ fn replaced_min_width_and_max_height_violations_follow_the_css21_table() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "c").w, 150.0, t);
     assert_px!(fx.rect(&t, "c").h, 30.0, t);
+}
+
+#[test]
+fn quirks_percentage_height_resolves_through_auto_height_blocks() {
+    // No doctype: the image's `height: 100%` skips the auto-height float and
+    // block and resolves against the 100px container.
+    let fx = Fx::new(
+        "<div style='height:100px'><div style='float:left'><div><canvas id=c width=10 height=10 style='height:100%'></canvas></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").h, 100.0, t);
+    // Standards mode keeps the percentage indefinite (auto height).
+    let fx = Fx::new(
+        "<!DOCTYPE html><div style='height:100px'><div style='float:left'><div><canvas id=c width=10 height=10 style='height:100%'></canvas></div></div></div>",
+        RESET,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "c").h, 10.0, t);
+}
+
+#[test]
+fn quirks_body_fills_the_viewport() {
+    let fx = Fx::new("<body style='margin:10px'><div id=d style='height:50%'></div></body>", RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "d").h, 290.0, t);
 }

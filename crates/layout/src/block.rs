@@ -125,6 +125,9 @@ pub(crate) struct Layouter<'a> {
     pub(crate) intrinsic_cb_used: bool,
     /// Measuring the contents of a float (see `passthrough` in `intrinsic`).
     pub(crate) intrinsic_in_float: bool,
+    /// The document is in quirks mode (percentage height calculation quirk,
+    /// `html` and `body` filling the viewport).
+    pub(crate) quirks: bool,
     /// Intrinsic sizing: the stretched definite height of the next box
     /// measured (a flex item in a container with a definite height).
     pub(crate) intrinsic_forced_h: Option<f32>,
@@ -548,6 +551,7 @@ impl<'a> Layouter<'a> {
             width_intrinsic: None,
             intrinsic_cb_used: false,
             intrinsic_in_float: false,
+            quirks: ctx.doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks,
             intrinsic_forced_h: None,
             float_band: None,
             refitting: false,
@@ -1104,12 +1108,42 @@ impl<'a> Layouter<'a> {
             && cb.height.is_some()
             && matches!(b.formatting, Formatting::Block | Formatting::Inline)
             && b.children.iter().any(|c| c.style.height.has_percent() || c.style.min_height.has_percent() || c.style.max_height.has_percent());
+        // Quirks mode: the `html` and `body` elements with an automatic height
+        // fill the viewport (HTML quirks §3.x), their contents resolving
+        // percentage heights against that; other automatic-height blocks
+        // let percentage heights through to the nearest definite height
+        // (the percentage height calculation quirk).
+        let quirk_fill = if self.quirks
+            && explicit_h.is_none()
+            && forced_h.is_none()
+            && b.kind == BoxKind::Block
+            && b.flow.is_in_flow()
+            && b.formatting == Formatting::Block
+            && style.height.is_auto()
+            && self.is_root_or_body(b)
+        {
+            cb.height.map(|h| (h - mt - mb - pb_v).max(0.0))
+        } else {
+            None
+        };
+        let quirk_pass = self.quirks
+            && quirk_fill.is_none()
+            && cb.height.is_some()
+            && explicit_h.is_none()
+            && forced_h.is_none()
+            && !b.wm_wrapper
+            && b.flow != Flow::Absolute
+            && style.height.is_auto()
+            && matches!(b.formatting, Formatting::Block | Formatting::Inline)
+            && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock | BoxKind::AnonymousBlock);
         let inner_cb = Cb {
             x: b.content_rect.x,
             width: content_w,
             height: if forced_indefinite {
                 None
-            } else if explicit_h.is_none() && anonymous {
+            } else if quirk_fill.is_some() {
+                quirk_fill
+            } else if explicit_h.is_none() && (anonymous || quirk_pass) {
                 cb.height
             } else {
                 explicit_h
@@ -1312,6 +1346,9 @@ impl<'a> Layouter<'a> {
             if kw(style.min_height) {
                 h = h.max(auto);
             }
+        }
+        if let Some(fill) = quirk_fill {
+            h = h.max(fill);
         }
         h = self.clamp_height(&style, h, cb.height, pb_v);
         b.rect.h = h + pb_v;

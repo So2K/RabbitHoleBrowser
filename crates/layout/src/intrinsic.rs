@@ -123,8 +123,9 @@ impl<'a> Layouter<'a> {
         // blocks as if against the nearest definite height (the tests of
         // CSS Sizing 3 §5.2.1 shrink-wrap such a float to its ratio width).
         let in_float = self.intrinsic_in_float || b.flow.is_float();
+        let passes_height = in_float || self.quirks;
         let passthrough = forced_h.is_none()
-            && in_float
+            && passes_height
             && style.aspect_ratio.is_none()
             && outer_h.is_some()
             && style.height.is_auto()
