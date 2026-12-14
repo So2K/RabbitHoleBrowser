@@ -136,6 +136,8 @@ static CONFIG: OnceLock<HostConfig> = OnceLock::new();
 /// What renderers need from this browser's profile (the first call wins).
 pub fn configure(profile_dir: Option<PathBuf>, lists_dir: Option<PathBuf>, private: bool) {
     let _ = CONFIG.set(HostConfig { profile_dir, lists_dir, private });
+    #[cfg(target_os = "android")]
+    super::avc::start_probe();
 }
 
 #[cfg(test)]
@@ -431,6 +433,9 @@ struct Process {
     video_bytes: ChunkBudget,
     /// The audio output opened for this renderer, if any.
     audio: Mutex<Option<Arc<AudioStream>>>,
+    /// The H.264 decoders the browser runs for this renderer.
+    #[cfg(target_os = "android")]
+    avc: super::avc::AvcBroker,
     /// What a test build's renderer self-check reported.
     #[cfg(test)]
     reports: Mutex<Vec<String>>,
@@ -925,6 +930,9 @@ impl Host {
         let mut procs = lock(&self.procs);
         let mut tabs = lock(&process.tabs);
         tabs.remove(&(tab, epoch));
+        // The tab's H.264 decoders end with it (closed or navigated away).
+        #[cfg(target_os = "android")]
+        process.avc.close_tab(tab, epoch);
         let last = tabs.is_empty();
         if last {
             process.closing.store(true, Ordering::SeqCst);
@@ -947,6 +955,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
+    #[cfg(target_os = "android")]
+    let avc = super::avc::AvcBroker::new(Arc::new(super::avc::Platform), out.clone());
     #[cfg(windows)]
     let (monitor, events) = std::sync::mpsc::channel();
     #[cfg(windows)]
@@ -996,6 +1006,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         #[cfg(target_os = "macos")]
         video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
         audio: Mutex::new(None),
+        #[cfg(target_os = "android")]
+        avc,
         #[cfg(test)]
         reports: Mutex::new(Vec::new()),
     });
@@ -1003,6 +1015,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     process.send(&ToRenderer::Hello {
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
         private: host.is_some_and(|h| h.private),
+        #[cfg(target_os = "android")]
+        avc: super::avc::capability(),
     });
     // The font catalog (one scan in the browser, shared by every renderer).
     if config.system_fonts {
@@ -1239,6 +1253,9 @@ fn reader_loop(process: Arc<Process>) {
     if let Some(audio) = lock(&process.audio).take() {
         audio.close();
     }
+    // The renderer ended or crashed: free every decoder it had.
+    #[cfg(target_os = "android")]
+    process.avc.close_all();
     process.channel.shutdown();
     #[cfg(target_os = "android")]
     lock(&process.child).take();
@@ -1480,6 +1497,16 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
                 BUFFER_VIDEO => entry.videos.free(stream, buffer),
                 _ => return false,
+            }
+        }
+        ToBrowser::Avc(request) => {
+            // Only the isolated Android renderer uses the browser's decoder.
+            #[cfg(target_os = "android")]
+            return process.avc.handle(request, |tab, epoch| process.entry(tab, epoch).is_some());
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = request;
+                return false;
             }
         }
         ToBrowser::FontOpen { id, file } => {

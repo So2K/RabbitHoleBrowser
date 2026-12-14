@@ -19,6 +19,8 @@ use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
 
 mod cache;
+pub mod avc;
+pub use avc::{AvcPicture, AvcReply, AvcRequest};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 pub(super) use cache::{cache_call_fits, cache_reply_fits};
 
@@ -44,6 +46,11 @@ pub enum ToRenderer {
         /// filtering in the renderer; the bundled lists are the base).
         filter_lists: Vec<(String, String)>,
         private: bool,
+        /// The browser can decode H.264 for this renderer (its own platform
+        /// probe, run once in the browser process). The isolated renderer
+        /// answers `canPlayType` and `isTypeSupported` from it.
+        #[cfg(target_os = "android")]
+        avc: bool,
     },
     /// Start a content worker for a tab.
     StartTab {
@@ -98,6 +105,8 @@ pub enum ToRenderer {
     /// renderer scans nothing and learns no path; it asks for a file's
     /// descriptor with [`ToBrowser::FontOpen`].
     FontCatalog { faces: Vec<FontFace> },
+    /// Answer of the browser's H.264 decoder (isolated Android renderer).
+    Avc(AvcReply),
 }
 
 /// One face of the system font catalog (see [`ToRenderer::FontCatalog`]).
@@ -285,6 +294,9 @@ pub enum ToBrowser {
     /// Ask for a read-only descriptor of font file `file` of the catalog the
     /// browser sent. Never a path. The answer is `Granted`.
     FontOpen { id: u64, file: u32 },
+    /// Work for an H.264 decoder the browser runs for this renderer
+    /// (isolated Android renderer; a violation on other platforms).
+    Avc(AvcRequest),
 }
 
 /// Most samples (all channels) of one `AudioData` message.
@@ -374,7 +386,13 @@ pub enum RpcReply {
 impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
-            ToRenderer::Hello { filter_lists, private } => { w.tag(0); filter_lists.encode(w); private.encode(w); }
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc } => {
+                w.tag(0);
+                filter_lists.encode(w);
+                private.encode(w);
+                #[cfg(target_os = "android")]
+                avc.encode(w);
+            }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
                 #[cfg(target_os = "android")] site,
                 #[cfg(target_os = "android")] embedding,
@@ -406,6 +424,7 @@ impl Encode for ToRenderer {
             ToRenderer::VideoRelease { tab, epoch, stream, buffer } => { w.tag(12); tab.encode(w); epoch.encode(w); stream.encode(w); buffer.encode(w); }
             ToRenderer::Granted { id, buffer } => { w.tag(14); id.encode(w); buffer.encode(w); }
             ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
+            ToRenderer::Avc(reply) => { w.tag(16); reply.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
         }
     }
@@ -414,7 +433,12 @@ impl Encode for ToRenderer {
 impl Decode for ToRenderer {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(match r.tag()? {
-            0 => ToRenderer::Hello { filter_lists: Vec::<(String, String)>::decode(r)?, private: bool::decode(r)? },
+            0 => ToRenderer::Hello {
+                filter_lists: Vec::<(String, String)>::decode(r)?,
+                private: bool::decode(r)?,
+                #[cfg(target_os = "android")]
+                avc: bool::decode(r)?,
+            },
             1 => ToRenderer::StartTab {
                 tab: u64::decode(r)?,
                 epoch: u64::decode(r)?,
@@ -442,6 +466,7 @@ impl Decode for ToRenderer {
             13 => ToRenderer::AudioCredit { stream: u32::decode(r)?, frames: u32::decode(r)?, latency_s: f32::decode(r)? },
             14 => ToRenderer::Granted { id: u64::decode(r)?, buffer: u32::decode(r)? },
             15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
+            16 => ToRenderer::Avc(AvcReply::decode(r)?),
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -520,6 +545,7 @@ impl Encode for ToBrowser {
                 buffer.encode(w);
             }
             ToBrowser::FontOpen { id, file } => { w.tag(20); id.encode(w); file.encode(w); }
+            ToBrowser::Avc(request) => { w.tag(21); request.encode(w); }
             ToBrowser::AudioData { stream, samples } => {
                 w.tag(15);
                 stream.encode(w);
@@ -594,6 +620,7 @@ impl ToBrowser {
             18 => ToBrowser::AllocBuffer { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, len: u64::decode(r)? },
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
+            21 => ToBrowser::Avc(AvcRequest::decode(r)?),
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -1069,7 +1096,7 @@ mod tests {
 
     #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
-        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true };
+        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true, #[cfg(target_os = "android")] avc: true };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
         let busy = ToBrowser::Busy { tab: 1, epoch: 2, since_ms_ago: Some(30) };
         assert_eq!(format!("{:?}", from_bytes::<ToBrowser>(&to_bytes(&busy)).unwrap()), format!("{busy:?}"));

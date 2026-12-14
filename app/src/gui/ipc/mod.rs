@@ -19,6 +19,9 @@ pub(crate) mod embedding;
 #[cfg(any(test, target_os = "android"))]
 #[path = "android/recovery.rs"]
 pub(crate) mod recovery;
+#[cfg(any(test, target_os = "android"))]
+#[path = "android/avc.rs"]
+pub(crate) mod avc;
 
 // Out-of-process renderers (socketpairs on Unix, named pipes on Windows):
 // the transport and shared memory primitives, the browser side (`host`) and

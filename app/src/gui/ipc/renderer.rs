@@ -1953,10 +1953,16 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             return 3;
         }
         match decoded {
-            ToRenderer::Hello { filter_lists, private } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
                 if let Some(rx) = pending_threads.take() {
                     proc.hello(filter_lists, private);
+                    // H.264 is decoded by the browser; `avc` is its capability.
+                    #[cfg(target_os = "android")]
+                    if crate::lab::isolated_browser() {
+                        let out = proc.out.clone();
+                        super::avc::install(Arc::new(move |m: &ToBrowser| out.send(m)), avc);
+                    }
                     if let Err(code) = warm_up_and_sandbox(&proc.out) {
                         return code;
                     }
@@ -2027,6 +2033,13 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
             if let Some(link) = AUDIO_LINK.get() {
                 link.credit(stream, frames, latency_s);
             }
+        }
+        // Answers of the browser's H.264 decoders (isolated Android renderer).
+        ToRenderer::Avc(reply) => {
+            #[cfg(target_os = "android")]
+            super::avc::deliver(reply);
+            #[cfg(not(target_os = "android"))]
+            let _ = reply;
         }
         ToRenderer::Hello { .. }
         | ToRenderer::StartTab { .. }

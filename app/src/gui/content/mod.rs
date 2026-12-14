@@ -457,6 +457,9 @@ pub(crate) fn spawn_worker_thread(
         // reservation runs out.
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
+            // Media players created here bind browser-side decoders to this tab.
+            #[cfg(target_os = "android")]
+            rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
             worker::run(tab_id, epoch, config, sink, rx, tx, busy);
             on_exit();
         })

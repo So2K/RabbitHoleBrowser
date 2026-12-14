@@ -23,6 +23,10 @@ unsafe impl Send for AndroidAacDecoder {}
 impl AndroidAacDecoder {
     /// `asc`: the AudioSpecificConfig; `rate` / `channels` from the container.
     pub fn new(asc: &[u8], rate: u32, channels: u32) -> Option<AndroidAacDecoder> {
+        // The isolated renderer never opens a platform codec itself.
+        if !super::local_codecs_allowed() {
+            return None;
+        }
         let api = api()?;
         // SAFETY: NDK calls with valid C strings and live handles; every
         // handle created here is deleted on each failure path.

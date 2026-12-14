@@ -206,7 +206,7 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
         #[cfg(target_os = "macos")]
         "h264" => crate::vt::VtH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(target_os = "android")]
-        "h264" => crate::android_codec::AndroidH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
+        "h264" => crate::android_codec::new_h264_decoder(config),
         _ => {
             let _ = config;
             None
