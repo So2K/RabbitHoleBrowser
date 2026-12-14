@@ -681,6 +681,9 @@ impl<'a> Layouter<'a> {
                                     } else {
                                         self.measurer.width(font, size, &part) + ls * part.chars().count() as f32
                                     };
+                                    // Word-spacing also adds to the non-collapsible
+                                    // separators (no-break spaces, preserved spaces).
+                                    let width = if style.word_spacing != 0.0 { width + style.word_spacing * part.chars().filter(|c| crate::tree::is_word_separator(*c)).count() as f32 } else { width };
                                     // A break opportunity before a word comes from the
                                     // preceding whitespace (owned by whatever element
                                     // produced it); `nowrap` on this word only forbids
@@ -702,13 +705,19 @@ impl<'a> Layouter<'a> {
                                 }
                             }
                             Seg::Space => {
-                                let width = self.measurer.space_width(font, size) + style.word_spacing;
+                                let width = self.measurer.space_width(font, size) + style.word_spacing + ls;
                                 pieces.push(Piece::Space { width, item: i });
                                 prev_break_opp = wraps;
                                 if wraps {
                                     space_opp = Some(last_char);
                                 }
                                 prev_char = Some(' ');
+                            }
+                            Seg::CollapsedSpace => {
+                                if wraps {
+                                    prev_break_opp = true;
+                                    space_opp = Some(last_char);
+                                }
                             }
                             Seg::Opportunity => {
                                 prev_break_opp = wraps;

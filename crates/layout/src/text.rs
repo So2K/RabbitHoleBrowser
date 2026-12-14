@@ -17,6 +17,9 @@ pub(crate) enum Seg {
     Break,
     /// A break opportunity without width (U+200B, `<wbr>`).
     Opportunity,
+    /// A space collapsed into the previous element's trailing space: it
+    /// leaves no width but is still a break opportunity of its own element.
+    CollapsedSpace,
 }
 
 /// Tracks collapsible-space state across adjacent text items.
@@ -359,6 +362,8 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
     let preserve_newlines = ws.preserves_newlines();
     // Segment breaks may vanish only in texts that have one.
     let collapses_nl = !preserve_newlines && text.as_bytes().contains(&b'\n');
+    let entry_len = out.len();
+    let after_content = st.prev_space && st.last.is_some() && !preserve_spaces;
     for (i, ch) in text.char_indices() {
         match ch {
             '\u{ad}' => {
@@ -415,6 +420,8 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
                         out.push(Seg::Space);
                     }
                     st.prev_space = true;
+                } else if after_content && out.len() == entry_len {
+                    out.push(Seg::CollapsedSpace);
                 }
             }
             c => {

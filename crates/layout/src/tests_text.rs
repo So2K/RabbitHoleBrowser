@@ -254,3 +254,25 @@ fn ideographic_space_at_a_line_end_hangs() {
     let ls = lines(fx.block(&t, "d"));
     assert_eq!(ls.len(), 2, "{ls:?}");
 }
+
+#[test]
+fn collapsed_space_after_a_nowrap_span_is_a_break_opportunity() {
+    // "AA " is unbreakable inside the span, but the space collapsed after it
+    // belongs to the wrapping parent: BB goes to the next line.
+    let fx = Fx::new("<div id=d style='width:0'><span style='white-space:nowrap'>AA </span> BB</div>");
+    let t = fx.layout();
+    assert_eq!(lines(fx.block(&t, "d")).len(), 2);
+}
+
+#[test]
+fn word_spacing_applies_to_no_break_spaces_and_letter_spacing_to_spaces() {
+    let a = Fx::new("<div id=d style='white-space:nowrap'>a&nbsp;b</div>");
+    let b = Fx::new("<div id=d style='white-space:nowrap;word-spacing:10px'>a&nbsp;b</div>");
+    let end = |fx: &Fx| lines(fx.block(&fx.layout(), "d"))[0].last().unwrap().1.right();
+    assert!((end(&b) - end(&a) - 10.0).abs() < 0.5);
+    let c = Fx::new("<div id=d style='white-space:nowrap;letter-spacing:3px'>a b</div>");
+    let d = Fx::new("<div id=d style='white-space:nowrap'>a b</div>");
+    // Three characters, the last one's spacing dropped at the line end... the
+    // space itself carries its 3px: width grows by two spacings.
+    assert!((end(&c) - end(&d) - 6.0).abs() < 0.5, "{} {}", end(&c), end(&d));
+}
