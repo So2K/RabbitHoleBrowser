@@ -109,6 +109,8 @@ fn js_json(label: &str, c: &rabbithole_script::js::heap::HeapCensus) -> Value {
         "accounted_bytes": c.accounted(),
         "live_objects": c.table_len - c.free_slots,
         "slots": c.table_len,
+        "slots_capacity": c.table_capacity,
+        "live_slot_pct": c.live_slot_pct,
         "object_table_bytes": c.table_bytes + c.marks_bytes + c.side_bytes,
         "property_vector_bytes": c.shaped_values_bytes,
         "property_slack_bytes": (c.shaped_values_cap - c.shaped_values_len) * c.size_property,

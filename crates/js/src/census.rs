@@ -96,6 +96,9 @@ pub struct HeapCensus {
     pub table_len: usize,
     pub table_capacity: usize,
     pub free_slots: usize,
+    /// Slot index (plus one) below which 50%, 90%, 99% and 100% of the live
+    /// objects sit: how far the live objects reach into the table.
+    pub live_slot_pct: [usize; 4],
     pub slot_bytes: usize,
     pub table_bytes: usize,
     pub marks_bytes: usize,
@@ -477,11 +480,20 @@ impl Heap {
         let mut st = Strings::default();
         let mut sh = Shared::default();
         let mut kinds: HashMap<&'static str, CB> = HashMap::new();
-        for slot in self.objects.iter() {
+        let total_live = self.objects.iter().filter(|o| o.is_some()).count();
+        let marks = [total_live / 2, total_live * 9 / 10, total_live * 99 / 100, total_live.saturating_sub(1)];
+        let mut seen = 0usize;
+        for (slot_index, slot) in self.objects.iter().enumerate() {
             let Some(o) = slot else {
                 c.free_slots += 1;
                 continue;
             };
+            for (k, m) in marks.iter().enumerate() {
+                if seen == *m {
+                    c.live_slot_pct[k] = slot_index + 1;
+                }
+            }
+            seen += 1;
             let mut payload = 0usize;
             // properties
             match o.props.census_view() {
