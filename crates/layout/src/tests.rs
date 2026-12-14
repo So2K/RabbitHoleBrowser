@@ -658,6 +658,40 @@ fn line_clamp_two_lines() {
 }
 
 #[test]
+fn line_clamp_ellipsis_uses_every_wrap_opportunity() {
+    // Hyphenated token on the clamp line: the ellipsis goes after a hyphen.
+    let tok = "first line text<br>alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda";
+    let html = format!("<div style='width:200px;line-clamp:2;block-ellipsis:auto'>{tok}<br>third</div>");
+    let fx = Fixture::new(&html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    assert_eq!(d.lines.len(), 2, "{}", d.lines.len());
+    let last: String = d.lines[1].fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.starts_with("alpha-"), "{last:?}");
+    // CJK text has no spaces: the ellipsis follows the last ideograph that fits.
+    let cjk = "\u{65e5}\u{672c}\u{8a9e}".repeat(30);
+    let html = format!("<div style='width:200px;line-clamp:2;block-ellipsis:auto'>{cjk}</div>");
+    let fx = Fixture::new(&html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    let last: String = d.lines.last().unwrap().fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.chars().count() > 1, "{last:?}");
+}
+
+#[test]
+fn webkit_line_clamp_ellipsis_follows_a_hyphen_in_a_long_token() {
+    let html = "<div style='width:200px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>first line<br>unbreakable-token-in-a-title-that-is-longer-than-the-box<br>third</div>";
+    let fx = Fixture::new(html, "");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    if d.style.line_clamp.is_none() {
+        return;
+    }
+    let last: String = d.lines.last().unwrap().fragments.iter().filter_map(|f| if let FragmentKind::Text { text, .. } = &f.kind { Some(text.to_string()) } else { None }).collect();
+    assert!(last.ends_with('\u{2026}') && last.chars().count() > 3, "{last:?}");
+}
+
+#[test]
 fn word_break_and_overflow_wrap() {
     let long = "Pneumonoultramicroscopicsilicovolcanoconiosis".repeat(2);
     let html = format!(

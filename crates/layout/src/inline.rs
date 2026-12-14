@@ -2150,7 +2150,32 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 // Text that does not wrap (`nowrap`, `pre`) has no soft
                 // wrap opportunities to place the ellipsis at.
                 let wraps = item_style(self.items, self.cstyle, item).white_space.wraps();
-                let breaks: Vec<usize> = if wraps { t.char_indices().filter(|&(i, ch)| ch == ' ' && !t[..i].trim_end().is_empty()).map(|(i, _)| i).collect() } else { Vec::new() };
+                // Every soft wrap opportunity counts (UAX #14: spaces,
+                // hyphens, between ideographs, ZWSP ...).
+                let breaks: Vec<usize> = if wraps {
+                    let st = self.style(item).clone();
+                    let rules = line_rules(&st);
+                    let (mut pts, mut inner) = (Vec::new(), Vec::new());
+                    let mut start = 0;
+                    for (i, ch) in t.char_indices().chain(std::iter::once((t.len(), ' '))) {
+                        if ch != ' ' {
+                            continue;
+                        }
+                        // Opportunities inside the word before this space.
+                        lb::split_points(&rules, &t[start..i], &mut inner);
+                        pts.extend(inner.iter().map(|p| start + p));
+                        if i < t.len() {
+                            pts.push(i);
+                        }
+                        start = i + 1;
+                    }
+                    pts.retain(|&p| p > 0 && p < t.len() && t.is_char_boundary(p) && !t[..p].trim_end().is_empty());
+                    pts.sort_unstable();
+                    pts.dedup();
+                    pts
+                } else {
+                    Vec::new()
+                };
                 let (mut lo, mut hi) = (0usize, breaks.len());
                 while lo < hi {
                     let mid = (lo + hi) / 2;
