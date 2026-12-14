@@ -209,43 +209,69 @@ impl App {
     fn draw_hang_bar(&mut self) {
         let Some((bar, wait, stop)) = self.hang_bar() else { return };
         let p = pal();
-        let s = self.chrome().s;
-        let fonts = self.engine.fonts.clone();
-        let size = UI_FONT * s;
-        self.canvas.fill_rect(bar, p.notice_bg);
-        self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");
-        let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        let label = ellipsize(&fonts, self.ui_font, size, &text, (wait.x - bar.x - 24.0 * s).max(10.0));
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
-        for (r, label) in [(wait, "Wait"), (stop, "Stop")] {
-            self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
-            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Stop" { p.accent } else { p.text });
-        }
+        self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
     /// "RabbitHole closed unexpectedly" with Copy report / Dismiss buttons.
     fn draw_crash_bar(&mut self) {
         let Some((bar, copy, dismiss)) = self.crash_bar() else { return };
         let p = pal();
+        // The short text on narrow (phone) bars.
+        self.draw_notice_bar(bar, &["RabbitHole closed unexpectedly", "RabbitHole crashed"], [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
+    }
+
+    /// A notice bar over the top of the page: the first of `texts` that
+    /// fits (ellipsized otherwise) and two buttons. The pixel rows are
+    /// reused while nothing they show changed (text is slow to draw).
+    fn draw_notice_bar(&mut self, bar: Rect, texts: &[&str], buttons: [(Rect, &str, Color); 2]) {
+        use std::hash::{Hash, Hasher};
+        let p = pal();
         let s = self.chrome().s;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        texts.hash(&mut h);
+        for r in std::iter::once(bar).chain(buttons.iter().map(|b| b.0)) {
+            [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
+        }
+        for (_, label, color) in &buttons {
+            (label, color.to_u32()).hash(&mut h);
+        }
+        [p.notice_bg, p.separator, p.field_bg, p.text].map(|c| c.to_u32()).hash(&mut h);
+        (s.to_bits(), self.canvas.width, self.canvas.height).hash(&mut h);
+        // Saved rows span the canvas: only a full-width bar can use them.
+        let key = (bar.x <= 0.0 && bar.right() >= self.canvas.width as f32).then(|| h.finish());
+        let background = |canvas: &mut rabbithole_engine::gfx::Canvas| {
+            canvas.fill_rect(bar, p.notice_bg);
+            canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        };
+        if key.is_some_and(|key| self.notice_cache.restore(&mut self.canvas, key)) {
+            // The partly covered edge rows blend with the page below.
+            for y in [bar.y, bar.bottom()] {
+                let strip = Rect::new(bar.x, y.floor(), bar.w, y.ceil() - y.floor());
+                if !strip.is_empty() {
+                    self.canvas.push_clip(strip);
+                    background(&mut self.canvas);
+                    self.canvas.pop_clip();
+                }
+            }
+            return;
+        }
         let fonts = self.engine.fonts.clone();
         let size = UI_FONT * s;
-        self.canvas.fill_rect(bar, p.notice_bg);
-        self.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        background(&mut self.canvas);
         let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        let room = (copy.x - bar.x - 24.0 * s).max(10.0);
-        // The short text on narrow (phone) bars.
-        let full = "RabbitHole closed unexpectedly";
-        let text = if fonts.measure(self.ui_font, size, full) <= room { full } else { "RabbitHole crashed" };
+        let room = (buttons[0].0.x - bar.x - 24.0 * s).max(10.0);
+        let text = texts.iter().copied().find(|t| fonts.measure(self.ui_font, size, t) <= room).or(texts.last().copied()).unwrap_or("");
         let label = ellipsize(&fonts, self.ui_font, size, text, room);
         self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
-        for (r, label) in [(copy, "Copy report"), (dismiss, "Dismiss")] {
+        for (r, label, color) in buttons {
             self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
             self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if label == "Dismiss" { p.text } else { p.accent });
+            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, color);
+        }
+        if let Some(key) = key {
+            self.notice_cache.store(&self.canvas, key, &[bar]);
         }
     }
 
@@ -487,7 +513,14 @@ impl App {
     fn toolbar_key(&self) -> Option<u64> {
         use std::hash::{Hash, Hasher};
         let chrome = self.chrome();
-        if !chrome.mobile || self.ui_focus == UiFocus::Url || self.hang_bar().is_some() || self.crash_bar().is_some() {
+        if !chrome.mobile || self.ui_focus == UiFocus::Url {
+            return None;
+        }
+        // The notice bars sit over the page, below the toolbar: only one
+        // reaching into the bars' rows makes them draw every time.
+        let bars = [chrome.toolbar(), chrome.bottom_bar()];
+        let notices = [self.hang_bar(), self.crash_bar()];
+        if notices.iter().flatten().any(|(n, _, _)| bars.iter().any(|b| !b.intersect(n).is_empty())) {
             return None;
         }
         let tab = self.tab();
@@ -878,6 +911,12 @@ impl ToolbarCache {
     /// Something other than the page changed: draw the bars again.
     pub(crate) fn invalidate(&mut self) {
         self.key = None;
+    }
+
+    /// Rows are saved (for tests).
+    #[cfg(test)]
+    pub(crate) fn holds(&self) -> bool {
+        self.key.is_some()
     }
 
     /// Copy the saved rows back when they were drawn for `key`.

@@ -290,6 +290,8 @@ pub struct App {
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
     /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
     pub(crate) toolbar_cache: render::ToolbarCache,
+    /// Pixels of the crash or hang notice bar, reused while it shows the same.
+    pub(crate) notice_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
@@ -451,6 +453,7 @@ impl App {
             #[cfg(target_os = "android")]
             surface_geometry: None,
             toolbar_cache: Default::default(),
+            notice_cache: Default::default(),
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
