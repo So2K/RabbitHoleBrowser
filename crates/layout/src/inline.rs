@@ -552,6 +552,10 @@ impl<'a> Layouter<'a> {
         let mut space_opp: Option<Option<char>> = None;
         let mut points = Vec::new();
         let mut after_atomic = false;
+        // After an atomic inline: the depth of its parent and whether that
+        // parent wraps (it owns a break before the next character when it
+        // is the common ancestor).
+        let mut atomic_ctx: Option<(Option<usize>, bool)> = None;
         let mut segs = Vec::new();
         // `hyphens: auto`: the texts with soft hyphens at the hyphenation
         // points of their English words (which may span inline elements).
@@ -615,6 +619,12 @@ impl<'a> Layouter<'a> {
                                 }
                                 if std::mem::take(&mut after_atomic) && w.chars().next().is_some_and(glues_atomic) {
                                     prev_break_opp = false;
+                                }
+                                if let Some((parent, parent_wraps)) = atomic_ctx.take() {
+                                    // (The parent is still open: it is the common ancestor.)
+                                    if !parent_wraps && parent.is_some() && stack.contains(&parent.unwrap_or(0)) {
+                                        prev_break_opp = false;
+                                    }
                                 }
                                 let prev_before = prev_char;
                                 prev_char = w.chars().rev().find(|&c| !attaches_to_previous(c)).or(w.chars().last());
@@ -713,6 +723,7 @@ impl<'a> Layouter<'a> {
                             Seg::Space => {
                                 let width = self.measurer.space_width(font, size) + style.word_spacing + ls;
                                 pieces.push(Piece::Space { width, item: i });
+                                atomic_ctx = None;
                                 prev_break_opp = wraps;
                                 if wraps {
                                     space_opp = Some(last_char);
@@ -720,12 +731,14 @@ impl<'a> Layouter<'a> {
                                 prev_char = Some(' ');
                             }
                             Seg::CollapsedSpace => {
+                                atomic_ctx = None;
                                 if wraps {
                                     prev_break_opp = true;
                                     space_opp = Some(last_char);
                                 }
                             }
                             Seg::Opportunity => {
+                                atomic_ctx = None;
                                 prev_break_opp = wraps;
                                 prev_char = None;
                                 space_opp = None;
@@ -772,6 +785,7 @@ impl<'a> Layouter<'a> {
                     pieces.push(Piece::Atomic(*c, before));
                     prev_break_opp = container_wraps;
                     after_atomic = true;
+                    atomic_ctx = Some((stack.last().copied(), stack.last().map_or(container_wraps, |&o| item_style(items, container, o).white_space.wraps())));
                     // An atomic box interrupts the whitespace sequence, so a
                     // following space is not collapsed away.
                     col.prev_space = false;
@@ -785,6 +799,7 @@ impl<'a> Layouter<'a> {
                     });
                     col.prev_space = true;
                     prev_break_opp = true;
+                    atomic_ctx = None;
                     space_opp = None;
                     last_char = None;
                 }
