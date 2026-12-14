@@ -658,6 +658,24 @@ fn empty_list_item_is_one_marker_line_tall() {
 }
 
 #[test]
+fn empty_list_item_marker_sits_beside_a_float() {
+    let fx = Fx::new(
+        "<div style='float: left; width: 100px; height: 100px'></div><div id=a style='display: list-item; list-style: square'></div>",
+        "body { margin: 0 }",
+    );
+    let t = fx.layout();
+    fn find(b: &LayoutBox, n: usize) -> Option<&LayoutBox> {
+        if b.node == Some(n) && b.kind == BoxKind::Block {
+            return Some(b);
+        }
+        b.children.iter().find_map(|c| find(c, n))
+    }
+    let a = find(&t.root, fx.doc.element_by_id("a").unwrap()).expect("box");
+    let m = a.marker.as_ref().expect("marker");
+    assert!(m.x + m.width <= 100.0 && m.x + m.width > 80.0, "{} {}", m.x, m.width);
+}
+
+#[test]
 fn calc_margins_resolve_against_zero_in_content_sizes() {
     let fx = Fx::new("<div id=a><div style='margin-left: calc(10% + 100px)'></div></div>", "body { margin: 0 } #a { width: min-content; height: 10px }");
     let t = fx.layout();

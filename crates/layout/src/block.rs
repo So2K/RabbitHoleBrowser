@@ -1334,7 +1334,7 @@ impl<'a> Layouter<'a> {
             b.bottom_margins = Margins::of(mb).pair();
         }
 
-        self.place_marker(b);
+        self.place_marker(b, bfc);
 
         // The baseline only serves inline-level (atomic) boxes; block-level
         // boxes export theirs through `first/last_baseline` when asked.
@@ -3080,12 +3080,12 @@ impl<'a> Layouter<'a> {
     }
 
     /// Position an outside list marker next to the first line.
-    fn place_marker(&mut self, b: &mut LayoutBox) {
+    fn place_marker(&mut self, b: &mut LayoutBox, bfc: &Bfc) {
         // The marker of a previous layout must not place this one (the
         // first baseline of a box without lines is its marker's).
         b.marker = None;
         if let Some(img) = b.marker_image.clone() {
-            return self.place_image_marker(b, img);
+            return self.place_image_marker(b, img, bfc);
         }
         let text = match &b.marker_text {
             Some(t) => t.clone(),
@@ -3111,7 +3111,7 @@ impl<'a> Layouter<'a> {
         // Next to the first line (which may have been pushed by a float).
         // (An indented first line carries its marker along.)
         let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };
-        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x) + indent;
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or_else(|| marker_line_x(b, bfc, size)) + indent;
         b.marker = Some(Marker {
             text,
             font,
@@ -3127,7 +3127,7 @@ impl<'a> Layouter<'a> {
 
     /// An outside `list-style-image` marker: the image at its natural size
     /// before the first line, its bottom on the first baseline.
-    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>) {
+    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>, bfc: &Bfc) {
         let style = b.style.clone();
         let font = self.font_for(&style);
         let size = style.font_size;
@@ -3138,9 +3138,18 @@ impl<'a> Layouter<'a> {
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
         let gap = size * 0.45;
-        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or(b.content_rect.x);
+        let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or_else(|| marker_line_x(b, bfc, size));
         b.marker = Some(Marker { text: std::rc::Rc::from(""), font, size, color: style.color, x: line_x - w - gap, baseline, width: w, image: Some(img), height: h });
     }
+}
+
+/// Where the line of a list item without lines starts: its marker still
+/// makes one line, which floats beside the item shorten.
+fn marker_line_x(b: &LayoutBox, bfc: &Bfc, size: f32) -> f32 {
+    if bfc.is_empty() {
+        return b.content_rect.x;
+    }
+    bfc.inline_available(b.content_rect.y, b.style.line_height.unwrap_or(size).max(1.0), b.content_rect.x, b.content_rect.w).0
 }
 
 /// Does an element whose inline fragments are flattened into lines contain
