@@ -552,7 +552,7 @@ pub fn tokens_to_string(tokens: &[Token]) -> String {
                 out.push('@');
                 out.push_str(a);
             }
-            Token::Hash(h) => {
+            Token::Hash(h) | Token::HashUnrestricted(h) => {
                 out.push('#');
                 out.push_str(h);
             }

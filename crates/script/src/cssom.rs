@@ -32,7 +32,7 @@ pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
                 out.push('@');
                 out.push_str(s);
             }
-            Token::Hash(s) => {
+            Token::Hash(s) | Token::HashUnrestricted(s) => {
                 out.push('#');
                 out.push_str(s);
             }

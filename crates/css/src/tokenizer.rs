@@ -6,6 +6,9 @@ pub enum Token {
     Function(String),
     AtKeyword(String),
     Hash(String),
+    /// A `#name` whose name would not start an identifier (`#1a2b3c`): a
+    /// valid color but not an ID selector.
+    HashUnrestricted(String),
     String(String),
     Url(String),
     Number(f32),
@@ -295,8 +298,10 @@ impl<'a> Tokenizer<'a> {
             }
             b'#' => {
                 if matches!(self.peek(1), Some(n) if is_name(n)) || self.peek(1) == Some(b'\\') {
+                    let id = self.would_start_ident(1);
                     self.pos += 1;
-                    Token::Hash(self.consume_name())
+                    let name = self.consume_name();
+                    if id { Token::Hash(name) } else { Token::HashUnrestricted(name) }
                 } else {
                     self.pos += 1;
                     Token::Delim('#')
@@ -398,6 +403,17 @@ impl<'a> Tokenizer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hash_tokens_distinguish_identifier_starts() {
+        let toks = Tokenizer::tokenize("#a #1a #-1a #-\\31 a #-a");
+        let hashes: Vec<&Token> = toks.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+        assert_eq!(hashes[0], &Token::Hash("a".into()));
+        assert_eq!(hashes[1], &Token::HashUnrestricted("1a".into()));
+        assert_eq!(hashes[2], &Token::HashUnrestricted("-1a".into()));
+        assert_eq!(hashes[3], &Token::Hash("-1a".into()));
+        assert_eq!(hashes[4], &Token::Hash("-a".into()));
+    }
+
     #[test]
     fn basics() {
         let toks = Tokenizer::tokenize("a.b#c > d { color: #fff; width: 10px; x: url(foo.png) 1.5em -2% }");
