@@ -138,8 +138,41 @@ fn js_json(label: &str, c: &rabbithole_script::js::heap::HeapCensus) -> Value {
         "bytecode_functions": c.codes,
         "bytecode_source_bytes": c.code_source_bytes,
         "jit_code_bytes": c.jit_code_bytes,
+        "bytecode_detail": code_detail(c),
         "kinds": c.kinds.iter().take(8).map(|(n, cb)| json!({"kind": n, "count": cb.count, "bytes": cb.bytes})).collect::<Vec<_>>(),
     })
+}
+
+fn code_detail(c: &rabbithole_script::js::heap::HeapCensus) -> Value {
+    let k = &c.code;
+    let cb = |x: &rabbithole_script::js::heap::CB| json!([x.count, x.bytes]);
+    let mut m = serde_json::Map::new();
+    let mut put = |name: &str, v: Value| {
+        m.insert(name.to_string(), v);
+    };
+    put("compiled", json!(k.compiled));
+    put("stubs", json!(k.stubs));
+    put("ops_bytes", json!(k.ops_bytes));
+    put("positions_bytes", json!(k.positions_bytes));
+    put("constants_bytes", json!(k.constants_bytes));
+    put("ic_bytes", json!(k.ic_bytes));
+    put("misc_bytes", json!(k.misc_bytes));
+    put("stub_bytes", json!(k.stub_bytes));
+    put("scope_views", json!(k.scope_views));
+    put("scope_view_bytes", json!(k.scope_view_bytes));
+    put("sources", json!(k.sources));
+    put("jitted", json!(k.jitted));
+    put("jitted_bytes", json!(k.jitted_bytes));
+    put("calls_zero", cb(&k.calls_zero));
+    put("calls_one", cb(&k.calls_one));
+    put("calls_2_9", cb(&k.calls_few));
+    put("calls_10p", cb(&k.calls_many));
+    put("age0", cb(&k.age0));
+    put("age1", cb(&k.age1));
+    put("age2_3", cb(&k.age2_3));
+    put("age4p", cb(&k.age4p));
+    put("flushable", cb(&k.flushable));
+    Value::Object(m)
 }
 
 fn tab_json(label: &str, url: &str, c: &census::PageCensus) -> Value {

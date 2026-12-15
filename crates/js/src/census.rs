@@ -42,6 +42,46 @@ impl CB {
     }
 }
 
+/// Where the bytecode bytes go (reporting only).
+#[derive(Debug, Default, Clone)]
+pub struct CodeCensus {
+    /// Functions compiled (have instructions) / lazy stubs never compiled.
+    pub compiled: usize,
+    pub stubs: usize,
+    /// Bytes: instruction arrays, position tables, constant vectors,
+    /// inline-cache and call-cache arrays (with the key table), the
+    /// remaining per-function vectors, the lazy stubs (struct + snapshot).
+    pub ops_bytes: usize,
+    pub positions_bytes: usize,
+    pub constants_bytes: usize,
+    pub ic_bytes: usize,
+    pub misc_bytes: usize,
+    pub stub_bytes: usize,
+    /// Scope views kept by lazy stubs (count, estimated bytes; counted once).
+    pub scope_views: usize,
+    pub scope_view_bytes: usize,
+    /// Bytes of the compiled functions' struct headers (included in misc).
+    pub header_bytes: usize,
+    /// Distinct kept source texts (count; bytes are `code_source_bytes`).
+    pub sources: usize,
+    /// Compiled functions with native code (and their bytecode bytes).
+    pub jitted: usize,
+    pub jitted_bytes: usize,
+    /// Compiled functions by calls since load (jit counter; saturates
+    /// at the jit threshold): never entered, once, 2-9, more; bytecode bytes.
+    pub calls_zero: CB,
+    pub calls_one: CB,
+    pub calls_few: CB,
+    pub calls_many: CB,
+    /// Compiled functions by GC cycles since they last started (0, 1, 2-3, 4+).
+    pub age0: CB,
+    pub age1: CB,
+    pub age2_3: CB,
+    pub age4p: CB,
+    /// Compiled functions that could be flushed right now (see `flush`).
+    pub flushable: CB,
+}
+
 /// Result of [`crate::realm::Realm::heap_census`].
 #[derive(Debug, Default, Clone)]
 pub struct HeapCensus {
@@ -115,6 +155,7 @@ pub struct HeapCensus {
     pub code_ops: usize,
     pub code_source_bytes: usize,
     pub jit_code_bytes: usize,
+    pub code: CodeCensus,
     // allocator
     pub thread_bytes: isize,
     /// Live bytes of the whole process (see `alloc::process_bytes_in_use`).
@@ -298,9 +339,10 @@ struct Shared {
     natives_data: HashSet<usize>,
     codes: HashSet<usize>,
     srcs: HashSet<usize>,
+    scope_views: HashSet<usize>,
 }
 
-fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh: &mut Shared) {
+fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh: &mut Shared, epoch: u32) {
     let mut stack: Vec<Rc<FunctionCode>> = vec![code.clone()];
     while let Some(f) = stack.pop() {
         if !sh.codes.insert(Rc::as_ptr(&f) as usize) {
@@ -308,24 +350,76 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
         }
         c.codes += 1;
         c.code_ops += f.ops.len();
-        let mut b = size_of::<FunctionCode>() + 2 * size_of::<usize>();
-        b += f.ops.capacity() * size_of::<crate::bytecode::Op>();
-        b += f.positions.capacity() * size_of::<crate::ast::Pos>();
-        b += f.constants.capacity() * size_of::<Value>();
-        b += f.functions.capacity() * size_of::<Rc<FunctionCode>>();
-        b += f.handlers.capacity() * size_of::<crate::bytecode::Handler>();
-        b += (f.reg_names.capacity() + f.slot_names.capacity()) * size_of::<JsStr>();
-        b += f.param_locs.capacity() * size_of::<crate::bytecode::VarLoc>();
-        b += std::mem::size_of_val(&*f.ics) + std::mem::size_of_val(&*f.call_ics) + std::mem::size_of_val(&*f.ic_keys);
-        b += f.depths.capacity() * 2;
-        b += f.templates.capacity() * size_of::<(Vec<Option<JsStr>>, Vec<JsStr>)>();
-        b += f.eval_sites.capacity() * size_of::<usize>();
-        b += f.block_names.capacity() * size_of::<usize>();
+        let header = size_of::<FunctionCode>() + 2 * size_of::<usize>();
+        let ops = f.ops.capacity() * size_of::<crate::bytecode::Op>();
+        let pos = f.positions.capacity() * size_of::<crate::ast::Pos>();
+        let cons = f.constants.capacity() * size_of::<Value>();
+        let ic = std::mem::size_of_val(&*f.ics) + std::mem::size_of_val(&*f.call_ics) + std::mem::size_of_val(&*f.ic_keys);
+        let mut misc = header;
+        misc += f.functions.capacity() * size_of::<Rc<FunctionCode>>();
+        misc += f.handlers.capacity() * size_of::<crate::bytecode::Handler>();
+        misc += (f.reg_names.capacity() + f.slot_names.capacity()) * size_of::<JsStr>();
+        misc += f.param_locs.capacity() * size_of::<crate::bytecode::VarLoc>();
+        misc += f.depths.capacity() * 2;
+        misc += f.templates.capacity() * size_of::<(Vec<Option<JsStr>>, Vec<JsStr>)>();
+        misc += f.eval_sites.capacity() * size_of::<usize>();
+        misc += f.block_names.capacity() * size_of::<usize>();
+        let mut stub = 0usize;
+        if let Some(lz) = &f.lazy {
+            stub = lz.census_bytes();
+            if let Some(scope) = lz.census_scope() {
+                let (n, bytes) = scope.census_chain(&mut sh.scope_views);
+                c.code.scope_views += n;
+                c.code.scope_view_bytes += bytes;
+            }
+        }
+        let b = ops + pos + cons + ic + misc + stub;
+        let cc = &mut c.code;
+        if f.lazy.is_some() {
+            cc.stubs += 1;
+            cc.stub_bytes += header + stub;
+        } else {
+            cc.compiled += 1;
+            cc.ops_bytes += ops;
+            cc.positions_bytes += pos;
+            cc.constants_bytes += cons;
+            cc.ic_bytes += ic;
+            cc.misc_bytes += misc;
+            cc.header_bytes += header;
+            #[cfg(feature = "jit")]
+            if f.jit.s.entry.get() != 0 {
+                cc.jitted += 1;
+                cc.jitted_bytes += b;
+            }
+            #[cfg(feature = "jit")]
+            {
+                let n = f.jit.s.counter.get();
+                let cb = match n {
+                    0 => &mut cc.calls_zero,
+                    1 => &mut cc.calls_one,
+                    2..=9 => &mut cc.calls_few,
+                    _ => &mut cc.calls_many,
+                };
+                cb.add(1, b);
+            }
+            let age = epoch.wrapping_sub(f.last_run.get());
+            let ab = match age {
+                0 => &mut cc.age0,
+                1 => &mut cc.age1,
+                2..=3 => &mut cc.age2_3,
+                _ => &mut cc.age4p,
+            };
+            ab.add(1, b);
+            if crate::heap::code_is_cold(&f, epoch) {
+                cc.flushable.add(1, b);
+            }
+        }
         c.code_bytes += b;
         if let Some(src) = &f.source {
             if sh.srcs.insert(src.as_ptr() as usize) {
                 c.code_source_bytes += src.len();
                 c.code_bytes += src.len();
+                c.code.sources += 1;
             }
         }
         for k in &f.constants {
@@ -338,7 +432,10 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
         for n in f.functions.iter() {
             stack.push(n.clone());
         }
-        if let Some(n) = f.compiled.get() {
+        if let Some(n) = f.compiled_code() {
+            stack.push(n);
+        }
+        if let Some(n) = f.shared_code.get() {
             stack.push(n.clone());
         }
     }
@@ -432,7 +529,7 @@ impl Heap {
                             st.value(v, &mut c);
                         }
                     }
-                    visit_code(&cl.code, &mut c, &mut st, &mut sh);
+                    visit_code(&cl.code, &mut c, &mut st, &mut sh, self.collections);
                 }
                 ObjectKind::Native(n) => {
                     payload = size_of::<NativeFunction>() + n.captures.capacity() * size_of::<Value>();

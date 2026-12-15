@@ -634,8 +634,16 @@ pub struct FunctionCode {
     /// Set for a function not compiled yet (see `compiler::compile_lazy`);
     /// only the name, flags, parameter count and source are meaningful.
     pub lazy: Option<Box<crate::compiler::LazyCode>>,
-    /// The compiled code of a lazy function, once compiled.
-    pub compiled: std::cell::OnceCell<Rc<FunctionCode>>,
+    /// The compiled code of a lazy function while some closure keeps it
+    /// (the closures own it; when the last one lets go, or code flushing
+    /// puts them back on this lazy function, the next call compiles again).
+    pub compiled: std::cell::RefCell<std::rc::Weak<FunctionCode>>,
+    /// For a lazy function whose code is shared with fresh copies of its
+    /// owner (see `LazyCode::shared`): that compilation, kept for the copies.
+    pub shared_code: std::cell::OnceCell<Rc<FunctionCode>>,
+    /// For compiled code made from a lazy function: that function, which
+    /// code flushing puts closures back on.
+    pub origin: std::cell::OnceCell<Rc<FunctionCode>>,
     /// Baseline compiler state (hotness counter, native code).
     pub jit: JitSlot,
     /// Direct `eval` call sites (see `Op::EvalSite`).
@@ -643,6 +651,9 @@ pub struct FunctionCode {
     /// Index of the realm the code was compiled for (see
     /// `Realm::current_realm`): its frames run in that realm.
     pub realm: std::cell::Cell<u16>,
+    /// `Heap::collections` when a frame last started running this code (or
+    /// when it was compiled): how long ago it ran, for flushing cold code.
+    pub last_run: std::cell::Cell<u32>,
 }
 
 /// Names a script declares in the global environment.
@@ -692,6 +703,32 @@ pub const CALL_ARROW: u8 = 32;
 pub const CALL_SIMPLE: u8 = 64;
 
 impl FunctionCode {
+    /// Whether native code was generated for this function.
+    #[inline]
+    pub fn has_native_code(&self) -> bool {
+        #[cfg(feature = "jit")]
+        {
+            self.jit.s.entry.get() != 0 || self.jit.s.code.get().is_some()
+        }
+        #[cfg(not(feature = "jit"))]
+        {
+            false
+        }
+    }
+
+    /// The compiled code of this lazy function, if a closure still keeps it.
+    #[inline]
+    pub fn compiled_code(&self) -> Option<Rc<FunctionCode>> {
+        self.compiled.borrow().upgrade()
+    }
+
+    /// Remember `code` as this lazy function's compiled code (weakly: the
+    /// closures running it own it) and `self` as its origin.
+    pub fn set_compiled(self: &Rc<Self>, code: &Rc<FunctionCode>) {
+        *self.compiled.borrow_mut() = Rc::downgrade(code);
+        let _ = code.origin.set(self.clone());
+    }
+
     /// A copy of `code` and of every function nested in it without what
     /// running it filled in: empty inline caches, no native code, no
     /// compiled lazy functions. Lazy functions of the copy compile through
@@ -734,7 +771,9 @@ impl FunctionCode {
             depths: c.depths.clone(),
             max_depth: c.max_depth,
             lazy,
-            compiled: std::cell::OnceCell::new(),
+            compiled: Default::default(),
+            shared_code: Default::default(),
+            origin: Default::default(),
             jit: Default::default(),
             eval_sites: c.eval_sites.clone(),
             source: c.source.clone(),
@@ -742,6 +781,7 @@ impl FunctionCode {
             filename: c.filename.clone(),
             module: c.module,
             realm: std::cell::Cell::new(c.realm.get()),
+            last_run: std::cell::Cell::new(0),
         })
     }
 

@@ -606,7 +606,8 @@ mod literal_tests {
             // A nested function can start as a lazy placeholder. Inspect the
             // actual compiled function and its live image after invocation.
             let function = &script.functions[0];
-            let code = function.compiled.get().unwrap_or(function);
+            let compiled = function.compiled_code();
+            let code = compiled.as_ref().unwrap_or(function);
             let literal_index = |value| code.constants.iter().position(|v| v.as_number() == Some(value)).unwrap();
             let (local_index, right_index) = (literal_index(local), literal_index(right));
             assert!(code.ops.iter().any(|op| matches!(op, Op::LoadK(_, index) if *index as usize == local_index)));

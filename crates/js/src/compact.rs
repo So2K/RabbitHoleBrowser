@@ -22,6 +22,8 @@
 //! engine goes by contents (`JsStr: PartialEq` compares units after the
 //! handle bits), and identity (`bits()` / `ptr_eq`) is used only as a fast
 //! path for property keys and inline-cache keys, which are not touched here.
+//! The same walk also flushes cold compiled code (see [`flush_closure`]).
+//!
 //! An interned string (the thread's unique instance of its text) is never
 //! replaced, and is preferred as the canonical instance of its text.
 
@@ -47,11 +49,75 @@ pub struct CompactStats {
     pub props_bytes: usize,
     /// Bytes released from array element vectors.
     pub array_bytes: usize,
+    /// Closures put back on their lazy function (cold code flushed).
+    pub code_flushed: usize,
+}
+
+/// Compiled code that did not start for this many full collections is cold.
+pub const FLUSH_AGE: u32 = 2;
+
+/// Whether cold code is flushed (`RH_NO_FLUSH` turns it off).
+pub fn flush_enabled() -> bool {
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_NO_FLUSH").is_none());
+    ON.with(|o| *o)
+}
+
+/// Whether `code`, which closures run, can go back to its lazy function:
+/// compiled from one, not run for [`FLUSH_AGE`] collections, with nothing
+/// that outlives a recompilation (generator and async frames suspended
+/// anywhere point into their closure's code; template objects are keyed by
+/// the code; native code can run without the interpreter noticing).
+pub(crate) fn code_is_cold(code: &FunctionCode, now: u32) -> bool {
+    code.lazy.is_none()
+        && code.origin.get().is_some()
+        && !code.flags.is_generator
+        && !code.flags.is_async
+        && code.templates.is_empty()
+        && code.eval_sites.is_empty()
+        && !code.has_native_code()
+        && now.wrapping_sub(code.last_run.get()) >= FLUSH_AGE
+}
+
+/// Put closure `cl` back on its lazy function when its code is cold: the
+/// next call compiles it again, and the bytecode (with its caches) is freed
+/// once no closure keeps it. Only valid while no frame runs (the idle
+/// collector and explicit trims) and followed by a bump of
+/// `Heap::collections` (call-site caches point at the code).
+pub(crate) fn flush_closure(cl: &mut Closure, now: u32) -> bool {
+    if !code_is_cold(&cl.code, now) {
+        return false;
+    }
+    let Some(origin) = cl.code.origin.get().cloned() else { return false };
+    cl.code = origin;
+    true
+}
+
+impl Heap {
+    /// Flush the cold code of every closure (see [`flush_closure`]); returns
+    /// how many closures went back to their lazy function. No frame may be
+    /// running.
+    pub fn flush_cold_code(&mut self) -> usize {
+        let now = self.gc_cycles;
+        let mut n = 0;
+        for o in self.objects.iter_mut().flatten() {
+            if let ObjectKind::Function(cl) = &mut o.kind {
+                if flush_closure(cl, now) {
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            self.collections = self.collections.wrapping_add(1).max(1);
+        }
+        n
+    }
 }
 
 /// State of a pass in progress (kept by the realm between slices).
 pub struct Compactor {
     cursor: usize,
+    /// Also flush cold code (only when no frame runs at any slice).
+    pub flush: bool,
     table: HashMap<u64, JsStr, FxBuild>,
     pub stats: CompactStats,
 }
@@ -64,7 +130,7 @@ impl Default for Compactor {
 
 impl Compactor {
     pub fn new() -> Compactor {
-        Compactor { cursor: 0, table: HashMap::default(), stats: CompactStats::default() }
+        Compactor { cursor: 0, flush: false, table: HashMap::default(), stats: CompactStats::default() }
     }
 }
 
@@ -102,6 +168,16 @@ impl Heap {
     /// Compact objects from the cursor on until the budget is spent;
     /// returns whether the whole table was walked.
     pub(crate) fn compact_step(&mut self, c: &mut Compactor, budget: &mut GcBudget) -> bool {
+        let mut flushed = false;
+        let done = self.compact_walk(c, budget, &mut flushed);
+        if flushed {
+            self.collections = self.collections.wrapping_add(1).max(1);
+        }
+        done
+    }
+
+    fn compact_walk(&mut self, c: &mut Compactor, budget: &mut GcBudget, flushed: &mut bool) -> bool {
+        let now = self.gc_cycles;
         while c.cursor < self.objects.len() {
             let i = c.cursor;
             c.cursor += 1;
@@ -111,7 +187,7 @@ impl Heap {
                 }
                 continue;
             };
-            let Compactor { table, stats, .. } = c;
+            let Compactor { table, stats, flush, .. } = c;
             stats.objects += 1;
             let mut work = 1 + o.props.len() / 8;
             o.props.compact_values(&mut |v| share(table, stats, v));
@@ -126,6 +202,13 @@ impl Heap {
                     if cap > len + len / 2 && cap - len >= 4 {
                         elements.shrink_to_fit();
                         stats.array_bytes += (cap - elements.capacity()) * std::mem::size_of::<Value>();
+                    }
+                }
+                ObjectKind::Function(cl) => {
+                    if *flush && flush_closure(cl, now) {
+                        stats.code_flushed += 1;
+                        // Call-site caches point at the code just let go.
+                        *flushed = true;
                     }
                 }
                 ObjectKind::Scope(s) => {

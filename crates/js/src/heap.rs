@@ -1212,10 +1212,11 @@ fn freed_object(id: ObjectId) -> ! {
 
 #[path = "census.rs"]
 mod census;
-pub use census::{HeapCensus, CB};
+pub use census::{CodeCensus, HeapCensus, CB};
 #[path = "compact.rs"]
 mod compact;
-pub use compact::{CompactStats, Compactor};
+pub use compact::{flush_enabled, CompactStats, Compactor};
+pub(crate) use compact::{code_is_cold, flush_closure};
 
 pub const SLOT_BYTES: usize = std::mem::size_of::<Option<Object>>();
 
@@ -1323,6 +1324,9 @@ pub struct Heap {
     pub last_freed: usize,
     /// Collections finished so far (object ids are only reused after one).
     pub collections: u32,
+    /// Full collections finished so far (never bumped otherwise): the clock
+    /// of code flushing (`FunctionCode::last_run`).
+    pub gc_cycles: u32,
     /// Roots of the realms that live only while one of their functions
     /// does (see [`Heap::set_weak_realms`]), by realm index; taken (and
     /// marked) when the marker reaches a function of that realm.
@@ -1384,6 +1388,7 @@ impl Heap {
             allocated_total: 0,
             last_freed: 0,
             collections: 1,
+            gc_cycles: 0,
             weak_realms: Vec::new(),
             dead_realms: Vec::new(),
         }
@@ -1846,6 +1851,7 @@ impl Heap {
         self.swept.reverse();
         self.free.append(&mut self.swept);
         self.collections = self.collections.saturating_add(1);
+        self.gc_cycles = self.gc_cycles.wrapping_add(1);
         self.phase = GcPhase::Idle;
         true
     }

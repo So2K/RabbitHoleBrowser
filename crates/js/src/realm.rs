@@ -1234,8 +1234,19 @@ impl Realm {
     /// Collect, then shrink the object table (memory trim).
     pub fn gc_and_shrink(&mut self) -> usize {
         let freed = self.gc();
+        self.flush_cold_code();
         self.heap.shrink_slots();
         freed
+    }
+
+    /// Put the cold compiled code of closures back on their lazy functions
+    /// (see `heap::flush_closure`), when no script runs; returns the closures
+    /// affected.
+    pub fn flush_cold_code(&mut self) -> usize {
+        if !crate::heap::flush_enabled() || !self.frames.is_empty() || self.native_depth > 0 {
+            return 0;
+        }
+        self.heap.flush_cold_code()
     }
 
     /// (live objects, heap slots, bytes this thread has allocated and not freed).
@@ -1547,7 +1558,9 @@ impl Realm {
                 }
                 self.gc_idle_requested = false;
                 self.heap.shrink_slots();
-                self.compactor = Some(Box::default());
+                let mut c = crate::heap::Compactor::new();
+                c.flush = crate::heap::flush_enabled();
+                self.compactor = Some(Box::new(c));
             }
         }
     }
@@ -1570,6 +1583,7 @@ impl Realm {
     pub fn compact_now(&mut self) -> crate::heap::CompactStats {
         self.gc_and_shrink();
         let mut c = crate::heap::Compactor::new();
+        c.flush = crate::heap::flush_enabled() && self.frames.is_empty() && self.native_depth == 0;
         self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::unlimited());
         self.last_compaction = Some(c.stats);
         c.stats

@@ -561,6 +561,7 @@ impl Realm {
         // SAFETY: the closure `id` owns the code and stays alive (it is
         // in the caller's slots or argument list, then rooted by the frame).
         let cr: &FunctionCode = unsafe { &*code.as_ptr() };
+        cr.last_run.set(self.heap.gc_cycles);
         let cf = cr.call_flags;
         if let (true, Some(scope)) = (cf & CALL_SIMPLE != 0, parent_scope) {
             return self.push_simple_frame(id, cr, scope, args, argc, this, new_target, ret_slot, is_construct, entry);
@@ -847,8 +848,8 @@ impl Realm {
             ObjectKind::Function(c) if c.code.lazy.is_some() => c.code.clone(),
             _ => return Ok(()),
         };
-        let compiled = match code.compiled.get() {
-            Some(c) => c.clone(),
+        let compiled = match code.compiled_code() {
+            Some(c) => c,
             None => {
                 let c = match crate::compiler::compile_lazy(&code) {
                     Ok(c) => c,
@@ -858,7 +859,8 @@ impl Realm {
                 if c.realm.get() != code.realm.get() {
                     c.set_realm(code.realm.get());
                 }
-                let _ = code.compiled.set(c.clone());
+                c.last_run.set(self.heap.gc_cycles);
+                code.set_compiled(&c);
                 c
             }
         };
@@ -5646,8 +5648,8 @@ impl Realm {
     /// Create a function object for `code` in the context of frame `fi`.
     pub(crate) fn make_closure(&mut self, fi: usize, code: Rc<FunctionCode>) -> ObjectId {
         // A lazy function compiled through another closure: use its code.
-        let code = match code.compiled.get() {
-            Some(c) => c.clone(),
+        let code = match code.compiled_code() {
+            Some(c) => c,
             None => code,
         };
         let frame = &self.frames[fi];

@@ -407,7 +407,34 @@ fn lazy_enabled() -> bool {
     LAZY.with(|l| *l)
 }
 
+impl LazyScope {
+    /// Count this scope view and its parents not seen yet (reporting).
+    pub(crate) fn census_chain(self: &Rc<Self>, seen: &mut std::collections::HashSet<usize>) -> (usize, usize) {
+        let (mut n, mut bytes) = (0, 0);
+        let mut cur = Some(self.clone());
+        while let Some(s) = cur {
+            if !seen.insert(Rc::as_ptr(&s) as usize) {
+                break;
+            }
+            n += 1;
+            // Entry: key String header + heap text + (u16, kind) + hash slot.
+            bytes += std::mem::size_of::<LazyScope>() + 2 * std::mem::size_of::<usize>();
+            bytes += s.names.capacity() * (std::mem::size_of::<(String, (u16, BindKind))>() + 1);
+            bytes += s.names.keys().map(|k| k.capacity()).sum::<usize>();
+            cur = s.parent.clone();
+        }
+        (n, bytes)
+    }
+}
+
 impl LazyCode {
+    /// Bytes this stub keeps of its own (reporting): the struct and name.
+    pub(crate) fn census_bytes(&self) -> usize {
+        std::mem::size_of::<LazyCode>() + self.name.capacity()
+    }
+    pub(crate) fn census_scope(&self) -> Option<&Rc<LazyScope>> {
+        self.env.as_ref()
+    }
     /// This lazy function's state for a fresh copy of `code` (its owner).
     pub(crate) fn shared_with(&self, code: &Rc<FunctionCode>) -> LazyCode {
         LazyCode { shared: Some(self.shared.clone().unwrap_or_else(|| code.clone())), ..self.clone() }
@@ -420,14 +447,15 @@ impl LazyCode {
 pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
     let lz = code.lazy.as_ref().expect("not a lazy function");
     if let Some(shared) = &lz.shared {
-        let compiled = match shared.compiled.get() {
-            Some(c) => c.clone(),
+        let compiled = match shared.shared_code.get().cloned().or_else(|| shared.compiled_code()) {
+            Some(c) => c,
             None => {
                 let c = compile_lazy(shared)?;
-                let _ = shared.compiled.set(c.clone());
+                shared.set_compiled(&c);
                 c
             }
         };
+        let _ = shared.shared_code.set(compiled.clone());
         return Ok(FunctionCode::fresh_copy(&compiled));
     }
     let mut c = Compiler {
@@ -960,9 +988,12 @@ impl Compiler {
             module: self.module,
             lazy: Some(Box::new(lazy)),
             eval_sites: Vec::new(),
-            compiled: std::cell::OnceCell::new(),
+            compiled: Default::default(),
+            shared_code: Default::default(),
+            origin: Default::default(),
             jit: Default::default(),
             realm: Default::default(),
+            last_run: Default::default(),
         };
         let parent = self.fs();
         parent.functions.push(Rc::new(code));
@@ -5291,7 +5322,9 @@ fn finish(mut fs: FnState, module: Option<u32>) -> FunctionCode {
         call_ics: (0..ncalls).map(|_| std::cell::Cell::new(crate::bytecode::CallIc::default())).collect(),
         lazy: None,
         eval_sites: std::mem::take(&mut fs.eval_sites),
-        compiled: std::cell::OnceCell::new(),
+        compiled: Default::default(),
+        shared_code: Default::default(),
+        origin: Default::default(),
         jit: Default::default(),
         ic_keys: ic_keys.into(),
         depths: tr.depths,
@@ -5301,6 +5334,7 @@ fn finish(mut fs: FnState, module: Option<u32>) -> FunctionCode {
         filename: fs.filename,
         module,
         realm: Default::default(),
+        last_run: Default::default(),
     };
     code.call_flags = code.compute_call_flags();
     code
