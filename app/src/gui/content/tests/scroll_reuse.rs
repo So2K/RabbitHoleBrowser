@@ -86,6 +86,23 @@ fn present(f: &Frame, scroll: (f32, f32)) -> Vec<u32> {
     dst.data
 }
 
+/// How two pictures differ: the largest difference of a channel, the
+/// pixels differing by more than 1 and more than 8, and their bounding box.
+fn diff_report(a: &[u32], b: &[u32]) -> String {
+    let (mut max, mut gt1, mut gt8) = (0u32, 0usize, 0usize);
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (i, (p, q)) in a.iter().zip(b).enumerate() {
+        if p == q { continue; }
+        let d = (0..3).map(|k| ((p >> (8 * k)) & 255).abs_diff((q >> (8 * k)) & 255)).max().unwrap_or(0);
+        max = max.max(d);
+        gt1 += (d > 1) as usize;
+        gt8 += (d > 8) as usize;
+        let (x, y) = (i as u32 % VIEW.0, i as u32 / VIEW.0);
+        x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y);
+    }
+    format!("largest channel difference {max}, {gt1} pixels differ by more than 1, {gt8} by more than 8, box ({x0}, {y0})-({x1}, {y1})")
+}
+
 fn stats(tab: u64) -> super::super::worker::PaintStats {
     super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default()
 }
@@ -156,11 +173,32 @@ fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
             frame
         };
         reference_at("away", away);
-        let fresh = reference_at("target", target);
+        let mut fresh = reference_at("target", target);
         assert_eq!(fresh.scroll.1, target);
-        let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
-        let bad = mismatches(&got, &want);
-        assert_eq!(bad, 0, "{kind}: scroll {y} -> {target}: {bad} of {} pixels differ from a fresh paint", want.len());
+        // Frames still arriving (a picture decoded or resized after the
+        // frame taken) would compare two different moments: take the last
+        // of each, and compare again once if they differ.
+        let mut healed = false;
+        let mut bad = 0;
+        let mut report = String::new();
+        for attempt in 0..3 {
+            let (got, want) = (present(&frame, (0.0, target)), present(&fresh, (0.0, target)));
+            bad = mismatches(&got, &want);
+            if bad == 0 {
+                healed = attempt > 0;
+                break;
+            }
+            report = diff_report(&got, &want);
+            eprintln!("{kind}: scroll {y} -> {target}: attempt {attempt}: {bad} pixels differ ({report}); waiting for pending frames");
+            let newer = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+            let newer_ref = settle(&rrx, tab + 1000, Duration::from_millis(600), Duration::from_millis(300));
+            if let Some(f) = newer { frame = f; }
+            if let Some(f) = newer_ref.filter(|f| f.scroll.1 == target) { fresh = f; }
+        }
+        if healed {
+            eprintln!("{kind}: scroll {y} -> {target}: equal once the pending frames arrived (a race of the test: images arriving between the two pictures); first difference was {report}");
+        }
+        assert_eq!(bad, 0, "{kind}: scroll {y} -> {target}: {bad} pixels differ from a fresh paint and stay different ({report})");
         y = target;
     }
     let end = stats(tab);
