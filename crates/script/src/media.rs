@@ -156,14 +156,14 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     Ok(Value::Bool(true))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// The tab this thread runs is in the background (set by the embedder).
     static PAGE_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Counters at the previous statistics line: (decoded pictures, time).
     static STATS_LAST: std::cell::Cell<Option<(u64, std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Video may start without a tap on this page (the site is on the
     /// autoplay allow list).
     static AUTOPLAY_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
