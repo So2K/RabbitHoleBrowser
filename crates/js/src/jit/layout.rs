@@ -286,7 +286,8 @@ mod tests {
     /// The probed offsets address the same bytes the Rust accessors use.
     #[test]
     fn probed_offsets_read_object_fields() {
-        use crate::heap::{Object, ObjectKind};
+        use crate::heap::{Object, ObjectKind, Property};
+        use crate::value::{PropertyKey, Value};
         let l = super::probe().expect("layout probe");
         let c = super::call_probe().expect("call layout probe");
         let mut e = Some(Object::new(None, ObjectKind::Ordinary));
@@ -297,6 +298,19 @@ mod tests {
             assert_eq!(std::ptr::read((base + c.htmldda as usize) as *const u8), 1);
             let sid = std::ptr::read((base + l.sid as usize) as *const u32);
             assert_eq!(sid, e.as_ref().unwrap().props.shape_id());
+        }
+        // The values vector of a populated map: pointer and length.
+        {
+            let o = e.as_mut().unwrap();
+            for i in 0..3 {
+                o.props.insert(PropertyKey::str(&format!("p{i}")), Property::data(Value::Number(i as f64), 0));
+            }
+            let ptr = o.props.slot(0).unwrap() as *const Property as usize;
+            // SAFETY: reading words of the live probe entry at probed offsets.
+            unsafe {
+                assert_eq!(std::ptr::read((base + l.vals_ptr as usize) as *const usize), ptr);
+                assert_eq!(std::ptr::read((base + l.vals_len as usize) as *const usize), 3);
+            }
         }
         e.as_mut().unwrap().set_htmldda(false);
         // SAFETY: as above.

@@ -687,12 +687,19 @@ impl PropertyMap {
     }
 
     /// Install `new` as the keys and values, keeping the object's own
-    /// flags (extensible, indexed, [[IsHTMLDDA]], class tag).
+    /// flags (extensible, indexed, [[IsHTMLDDA]], class tag) and its
+    /// watched state: a watched map that changes key set advances the
+    /// prototype epoch, as every other key-set change does.
     pub fn replace_keeping_flags(&mut self, new: PropertyMap) {
         let mut new = new;
-        new.bits.set((new.bits.get() & !OBJECT_BITS) | (self.bits.get() & OBJECT_BITS));
+        let watched = self.in_chain();
+        let keep = OBJECT_BITS | if watched { BIT_IN_CHAIN } else { 0 };
+        new.bits.set((new.bits.get() & !keep) | (self.bits.get() & keep));
         new.htmldda = self.htmldda;
         new.class_tag = self.class_tag;
+        if watched {
+            bump_proto_epoch();
+        }
         *self = new;
     }
 
@@ -1236,5 +1243,86 @@ mod tests {
         m.insert(k("rep_s0"), prop(5));
         d.insert(k("rep_d0"), prop(5));
         assert_eq!(proto_epoch(), e, "replacing a value must keep the caches");
+    }
+
+    /// Every transition of the storage union with all flags set: shape
+    /// mode, the 128 to 129 switch to a dictionary, clones of both,
+    /// replacement of one variant by the other, take/swap/recycle. Meant
+    /// to be run under Miri (`cargo +nightly miri test -p rabbithole-js
+    /// --lib shape::`); under a plain run it checks the flags.
+    #[test]
+    fn union_transitions_under_miri() {
+        let mut m = PropertyMap::new();
+        m.set_extensible(false);
+        m.set_indexed(true);
+        m.set_htmldda(true);
+        m.set_class_tag(u16::MAX);
+        m.mark_in_chain();
+        for i in 0..=MAX_SHAPED {
+            m.insert(key(i), prop(i));
+            if i == MAX_SHAPED - 1 {
+                // The last shape-mode state, and its clone.
+                assert!(!m.is_dict());
+                let c = m.clone();
+                assert!(!c.is_dict() && c.len() == MAX_SHAPED && c.in_chain());
+            }
+            if i % 32 == 0 {
+                let c = m.clone();
+                assert_eq!(c.len(), i + 1);
+            }
+        }
+        // The 129th key switched to a dictionary: flags unchanged.
+        assert!(m.is_dict() && m.len() == MAX_SHAPED + 1);
+        assert!(!m.extensible() && m.indexed() && m.htmldda() && m.in_chain());
+        assert_eq!(m.class_tag(), u16::MAX);
+        let mut c = m.clone();
+        assert!(c.is_dict() && !c.extensible() && c.indexed() && c.htmldda() && c.in_chain());
+        assert_eq!(c.class_tag(), u16::MAX);
+        c.remove(&key(3));
+        assert!(m.contains(&key(3)) && !c.contains(&key(3)));
+        let old = std::mem::take(&mut c);
+        drop(old);
+        assert!(c.is_empty() && !c.is_dict());
+        std::mem::swap(&mut c, &mut m);
+        assert!(c.is_dict() && !m.is_dict());
+        // A dictionary replaced by a shape (and then by a dictionary again).
+        c.set_shaped(Shape::root());
+        c.resync(true);
+        assert!(!c.is_dict());
+        c.set_dict(Box::new(Dict { id: fresh_id(), entries: Vec::new(), index: HashMap::default() }));
+        assert!(c.is_dict());
+        c.set_shaped(Shape::root());
+        m.insert(key(0), prop(0));
+        m.remove(&key(0));
+        m.recycle();
+        // Dictionary switch by request, then a replacement keeps the flags.
+        let mut d = PropertyMap::new();
+        d.set_extensible(false);
+        d.mark_in_chain();
+        d.insert(key(1), prop(1));
+        d.use_dictionary_storage();
+        assert!(d.is_dict() && d.in_chain() && !d.extensible());
+        let e = proto_epoch();
+        d.replace_keeping_flags(PropertyMap::new());
+        assert!(!d.is_dict() && d.in_chain() && !d.extensible());
+        assert_ne!(proto_epoch(), e);
+    }
+
+    /// The watched bit survives clone, the dictionary switch and a
+    /// replacement; an unwatched map stays unwatched.
+    #[test]
+    fn watched_bit_survives_clone_switch_and_replace() {
+        let mut m = PropertyMap::new();
+        m.insert(key(0), prop(0));
+        assert!(!m.in_chain() && !m.clone().in_chain());
+        m.mark_in_chain();
+        assert!(m.clone().in_chain());
+        m.use_dictionary_storage();
+        assert!(m.in_chain() && m.clone().in_chain());
+        m.replace_keeping_flags(PropertyMap::with_shape(Shape::root(), &[]));
+        assert!(m.in_chain());
+        let mut u = PropertyMap::new();
+        u.replace_keeping_flags(PropertyMap::new());
+        assert!(!u.in_chain());
     }
 }
