@@ -6,6 +6,16 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.72
+
+Fixes in the JavaScript engine's property and call caches. A cached
+prototype lookup is now discarded whenever the set of properties or the
+storage of an object it depends on changes, including when a collection
+compacts that storage. The counters that mark caches as out of date stop at
+their maximum instead of starting again, and no cache is filled from then
+on. This closes cases in which a cache could still be used after the data
+it referred to had changed. Updating is recommended.
+
 ## 0.2.71
 
 Android no longer discards background tabs when the app is hidden; only
