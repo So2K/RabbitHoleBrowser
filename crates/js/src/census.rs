@@ -100,7 +100,11 @@ pub struct HeapCensus {
     /// objects sit: how far the live objects reach into the table.
     pub live_slot_pct: [usize; 4],
     pub slot_bytes: usize,
+    /// Bytes of the table's capacity (what the allocator holds).
     pub table_bytes: usize,
+    /// Bytes of the table's length (slots in use plus free ones), for
+    /// comparison with the capacity.
+    pub table_len_bytes: usize,
     pub marks_bytes: usize,
     /// free list + grey stack + other side vectors of the heap.
     pub side_bytes: usize,
@@ -464,6 +468,7 @@ impl Heap {
             table_capacity: self.objects.capacity(),
             slot_bytes: SLOT_BYTES,
             table_bytes: self.objects.capacity() * SLOT_BYTES,
+            table_len_bytes: self.objects.len() * SLOT_BYTES,
             marks_bytes: self.marks.capacity(),
             side_bytes: self.free.capacity() * 4 + self.grey.capacity() * 4 + self.weak.capacity() * 4 + self.swept.capacity() * 4,
             size_object: size_of::<Object>(),

@@ -104,13 +104,14 @@ impl Loader {
 
 fn js_json(label: &str, c: &rabbithole_script::js::heap::HeapCensus) -> Value {
     let shapes = c.shapes.shape_bytes + c.shapes.key_bytes + c.shapes.index_bytes + c.shapes.transition_bytes;
-    json!({
+    let mut v = json!({
         "realm": label,
         "accounted_bytes": c.accounted(),
         "live_objects": c.table_len - c.free_slots,
         "slots": c.table_len,
         "slots_capacity": c.table_capacity,
         "live_slot_pct": c.live_slot_pct,
+        // Capacity (what the allocator holds), then the length part of the slot table alone.
         "object_table_bytes": c.table_bytes + c.marks_bytes + c.side_bytes,
         "property_vector_bytes": c.shaped_values_bytes,
         "property_slack_bytes": (c.shaped_values_cap - c.shaped_values_len) * c.size_property,
@@ -142,7 +143,11 @@ fn js_json(label: &str, c: &rabbithole_script::js::heap::HeapCensus) -> Value {
         "jit_code_bytes": c.jit_code_bytes,
         "bytecode_detail": code_detail(c),
         "kinds": c.kinds.iter().take(8).map(|(n, cb)| json!({"kind": n, "count": cb.count, "bytes": cb.bytes})).collect::<Vec<_>>(),
-    })
+    });
+    // `object_table_bytes` above is capacity; the length part is reported beside it.
+    v["object_table_slots_bytes"] = json!(c.table_bytes);
+    v["object_table_len_bytes"] = json!(c.table_len_bytes);
+    v
 }
 
 fn code_detail(c: &rabbithole_script::js::heap::HeapCensus) -> Value {
@@ -273,6 +278,9 @@ impl Engine {
                 "mse_buffered_bytes": mse,
                 "video_queued_frame_bytes": video_queued,
                 "js_live_objects": js_objects, "js_slots": js_slots,
+                // Tables of heaps parked for teardown (counted by no realm's census).
+                "teardown_table_bytes": rabbithole_script::js::heap::teardown_table_bytes().0,
+                "teardown_heaps": rabbithole_script::js::heap::teardown_table_bytes().1,
             },
             "tabs": tab_values,
             "shared": {
