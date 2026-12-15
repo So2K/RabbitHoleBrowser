@@ -1366,6 +1366,8 @@ fn check_isolated_video(first: (&str, usize), second: (&str, usize), avc_lab: bo
             // Some desktop builds prefer the native AVC decoder in MSE.
             // Keep the advertised AV1 path available to this probe.
             command.env("RH_VIDEO_CODECS", "all");
+            // The page plays without a tap: video starts by itself only where allowed.
+            command.env("RH_AUTOPLAY", "1");
             if avc_lab {
                 command.env("RH_H264_LAB", "1");
             }
