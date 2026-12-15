@@ -582,7 +582,10 @@ fn page_files_load_and_defer() {
 // ------------------------------------------------------------ dropped pixels
 
 fn big_png(color: [u8; 4]) -> String {
-    let path = std::env::temp_dir().join(format!("rh-big-{}-{}.png", std::process::id(), color[0]));
+    // One file per call: tests run in parallel threads of one process and one
+    // test must not rewrite the file another is still decoding.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!("rh-big-{}-{}.png", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let mut img = image::RgbaImage::new(600, 600);
     for p in img.pixels_mut() {
         *p = image::Rgba(color);
