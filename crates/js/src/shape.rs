@@ -576,13 +576,18 @@ impl PropertyMap {
         self.sid
     }
 
+    /// Take the new shape or dictionary id. A watched map (see
+    /// [`PropertyMap::mark_in_chain`]) advances the prototype epoch when its
+    /// id changed or when `moved`: the key set changed or the storage may
+    /// have been reallocated. The epoch must not depend on the ids differing,
+    /// because caches keep raw pointers into the storage.
     #[inline]
-    fn resync(&mut self) {
+    fn resync(&mut self, moved: bool) {
         let sid = match &self.repr {
             Repr::Shaped(shape) => shape.id,
             Repr::Dict(d) => d.id,
         };
-        if sid != self.sid && self.in_chain.get() {
+        if (moved || sid != self.sid) && self.in_chain.get() {
             bump_proto_epoch();
         }
         self.sid = sid;
@@ -618,7 +623,7 @@ impl PropertyMap {
         debug_assert!(self.is_lazy_fn() && full.len() == self.values.len() + 1);
         self.repr = Repr::Shaped(full);
         self.values.push(prototype);
-        self.resync();
+        self.resync(true);
     }
 
     /// Checks (debug builds) that a pending function map is not asked about
@@ -726,8 +731,12 @@ impl PropertyMap {
     }
 
     pub fn insert(&mut self, key: PropertyKey, prop: Property) {
+        // Replacing the value of an existing key moves nothing and keeps the
+        // caches; a new key (or the switch to a dictionary) does.
+        let before = (self.len(), self.is_dict());
         self.insert_inner(key, prop);
-        self.resync();
+        let moved = (self.len(), self.is_dict()) != before;
+        self.resync(moved);
     }
 
     fn insert_inner(&mut self, key: PropertyKey, prop: Property) {
@@ -804,7 +813,8 @@ impl PropertyMap {
 
     pub fn remove(&mut self, key: &PropertyKey) -> Option<Property> {
         let r = self.remove_inner(key);
-        self.resync();
+        let moved = r.is_some();
+        self.resync(moved);
         r
     }
 
@@ -859,7 +869,7 @@ impl PropertyMap {
     /// Give an exotic object a key-set identity no ordinary shape can share.
     pub(crate) fn use_dictionary_storage(&mut self) {
         self.to_dict();
-        self.resync();
+        self.resync(true);
     }
 
     /// Keys in spec order: integer indices ascending, then strings in
@@ -1011,5 +1021,41 @@ mod tests {
         let e = proto_epoch();
         assert!(m.trim_values() > 0);
         assert_ne!(proto_epoch(), e);
+    }
+
+    /// A watched map advances the epoch whenever its key set or storage
+    /// changes, even if the new id happens to equal the old one (the id
+    /// counter wrapped to the same value). Replacing the value of an existing
+    /// key still does not advance it. Run alone (`--exact`): the epoch is
+    /// process-wide.
+    #[test]
+    fn watched_map_advances_the_epoch_when_the_id_repeats() {
+        let k = |s: &str| PropertyKey::str(s);
+        // Dictionary mode: the next id handed out is the map's own.
+        let mut d = PropertyMap::new();
+        d.insert(k("rep_d0"), prop(0));
+        d.use_dictionary_storage();
+        d.mark_in_chain();
+        let id = d.shape_id();
+        super::NEXT_ID.with(|n| n.set(id));
+        let e = proto_epoch();
+        d.insert(k("rep_d1"), prop(1));
+        assert_eq!(d.shape_id(), id, "the id repeated");
+        assert_ne!(proto_epoch(), e, "dictionary: a new key must advance the epoch");
+        // Shape mode: a new child shape gets the current shape's id.
+        let mut m = PropertyMap::new();
+        m.insert(k("rep_s0"), prop(0));
+        m.mark_in_chain();
+        let id = m.shape_id();
+        super::NEXT_ID.with(|n| n.set(id));
+        let e = proto_epoch();
+        m.insert(k("rep_s1"), prop(1));
+        assert_eq!(m.shape_id(), id, "the id repeated");
+        assert_ne!(proto_epoch(), e, "shape mode: a new key must advance the epoch");
+        // An existing key's value changes without moving anything.
+        let e = proto_epoch();
+        m.insert(k("rep_s0"), prop(5));
+        d.insert(k("rep_d0"), prop(5));
+        assert_eq!(proto_epoch(), e, "replacing a value must keep the caches");
     }
 }
