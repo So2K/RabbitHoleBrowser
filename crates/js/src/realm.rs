@@ -325,6 +325,37 @@ struct GcStarted {
     other: u64,
 }
 
+/// What keeps a template-cache key's address from being reused.
+pub enum TemplatePin {
+    Source(std::rc::Weak<str>, std::rc::Weak<str>),
+    Code(std::rc::Weak<FunctionCode>),
+}
+
+/// A tagged-template site (see [`Realm::template_cache`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TemplateKey {
+    /// Address of the source text and of the file name of the load, or of
+    /// the code when it has no span.
+    pub source: usize,
+    pub file: usize,
+    /// Start of the function's span in the source, or `u32::MAX`.
+    pub start: u32,
+    pub site: u32,
+    pub realm: u16,
+    /// Syntactic kind of the function (arrow, async, generator, constructor,
+    /// field initializer): synthesized functions can share a span.
+    pub kind: u8,
+}
+
+impl TemplatePin {
+    pub fn alive(&self) -> bool {
+        match self {
+            TemplatePin::Source(a, b) => a.strong_count() > 0 && b.strong_count() > 0,
+            TemplatePin::Code(w) => w.strong_count() > 0,
+        }
+    }
+}
+
 pub struct Realm {
     live: LiveRealm,
     pub heap: Heap,
@@ -341,8 +372,16 @@ pub struct Realm {
     pub console_sink: Option<ConsoleSink>,
     /// See [`CompileStringsHook`]; `None`: always allowed.
     pub compile_strings_hook: Option<CompileStringsHook>,
-    /// Template objects by (code, site), with the realm of the code.
-    pub template_cache: HashMap<(usize, u32), (ObjectId, u16)>,
+    /// Tagged-template objects by site: (address of the source text or, for
+    /// code without a known span, of the code; start of the function's span;
+    /// site index; realm). A site belongs to the function it is written in,
+    /// not to one compilation of it: code flushed or freed with its closures
+    /// (and its parents, whose compiled code holds the nested functions) compiles
+    /// again, from the same source. The pin keeps the address from being
+    /// reused and tells when the source is gone (the entry is then dropped).
+    /// Each load of a script (a fresh copy of cached code has its own file
+    /// name allocation, which nested functions inherit) has its own sites.
+    pub template_cache: HashMap<TemplateKey, (ObjectId, u16, TemplatePin)>,
     /// Depth of native calls currently on the Rust stack.
     pub native_depth: usize,
     /// Natives on the Rust stack that are not `gc_safe`: no collection
@@ -1231,7 +1270,7 @@ impl Realm {
         roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
         let weak = |r: u16| self.weak_realms.get(r as usize).is_some_and(Option::is_some) && r != self.current_realm;
-        roots.extend(self.template_cache.values().filter(|(_, r)| !weak(*r)).map(|(o, _)| *o));
+        roots.extend(self.template_cache.values().filter(|(_, r, w)| !weak(*r) && w.alive()).map(|(o, _, _)| *o));
         self.modules.trace(&mut tmp, |r| !weak(r));
         if let Some(c) = self.current_callee {
             roots.push(c);
@@ -1326,6 +1365,8 @@ impl Realm {
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
         self.flush_stress();
+        // Sites of sources that died are forgotten (their arrays are no longer roots).
+        self.template_cache.retain(|_, (_, _, w)| w.alive());
         let freed = self.heap.last_freed;
         let g = self.gcx.growth;
         // The objects allocated while an incremental cycle ran are all kept

@@ -4346,9 +4346,20 @@ impl Realm {
                     push!(r);
                 }
                 Op::TemplateObject(idx) => {
-                    let key = (frame!().code.as_ptr() as usize, idx);
+                    // A site belongs to the function it is written in, not to one
+                    // compilation of it (see `Realm::template_cache`).
+                    let code_ptr = frame!().code.as_ptr() as *const FunctionCode;
+                    let key = {
+                        let c = frame!().code();
+                        let f = c.flags;
+                        let kind = f.is_arrow as u8 | (f.is_async as u8) << 1 | (f.is_generator as u8) << 2 | (f.is_class_constructor as u8) << 3 | (f.is_field_init as u8) << 4;
+                        match (&c.source, c.source_span) {
+                            (Some(src), Some((start, _))) => crate::realm::TemplateKey { source: src.as_ptr() as usize, file: c.filename.as_ptr() as usize, start, site: idx, realm: c.realm.get(), kind },
+                            _ => crate::realm::TemplateKey { source: code_ptr as usize, file: 0, start: u32::MAX, site: idx, realm: c.realm.get(), kind },
+                        }
+                    };
                     let v = match self.template_cache.get(&key) {
-                        Some((o, _)) => Value::Object(*o),
+                        Some((o, _, _)) => Value::Object(*o),
                         None => {
                             let (cooked, raws) = frame!().code().templates[idx as usize].clone();
                             let raw_arr = self.new_array(raws.into_iter().map(Value::String).collect());
@@ -4357,7 +4368,23 @@ impl Realm {
                             self.define_property(arr, "raw", Value::Object(raw_arr), 0);
                             crate::builtins::object::freeze(self, Value::Undefined, &[Value::Object(arr)])?;
                             let r = frame!().code().realm.get();
-                            self.template_cache.insert(key, (arr, r));
+                            let pin = match (&frame!().code().source, key.start != u32::MAX) {
+                                (Some(src), true) => crate::realm::TemplatePin::Source(Rc::downgrade(src), Rc::downgrade(&frame!().code().filename)),
+                                _ => {
+                                    // SAFETY: a frame's code is the value of an `Rc` (its
+                                    // closure's or `FrameExtra::code`), alive while the frame runs.
+                                    unsafe {
+                                        Rc::increment_strong_count(code_ptr);
+                                        crate::realm::TemplatePin::Code(Rc::downgrade(&Rc::from_raw(code_ptr)))
+                                    }
+                                }
+                            };
+                            // Sites of sources that are gone are dropped now and then.
+                            let n = self.template_cache.len();
+                            if n >= 64 && n.is_power_of_two() {
+                                self.template_cache.retain(|_, (_, _, w)| w.alive());
+                            }
+                            self.template_cache.insert(key, (arr, r, pin));
                             Value::Object(arr)
                         }
                     };

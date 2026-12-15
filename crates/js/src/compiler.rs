@@ -516,7 +516,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
             }
         };
         let _ = shared.shared_code.set(compiled.clone());
-        return Ok(FunctionCode::fresh_copy(&compiled));
+        return Ok(FunctionCode::fresh_copy_in(&compiled, &code.filename));
     }
     let func = lz.function(code)?;
     let mut c = Compiler {

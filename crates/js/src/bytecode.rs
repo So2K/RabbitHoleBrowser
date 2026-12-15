@@ -616,6 +616,12 @@ pub struct FunctionCode {
     pub source: Option<Rc<str>>,
     /// Byte range of this function's text in `source`.
     pub source_span: Option<(u32, u32)>,
+    /// Name of the script, and, by the identity of this allocation, its
+    /// load: one parse, or one fresh copy of cached code, shares one `Rc`
+    /// with every function compiled from it (also lazily, after a flush or
+    /// a reparse), and no other load does. Tagged-template sites are keyed by
+    /// its address (`Realm::template_cache`): never replace a function's
+    /// `filename` with another allocation (interning, an "anonymous" fallback).
     pub filename: Rc<str>,
     /// Module this code belongs to (`None` for classic scripts / eval).
     pub module: Option<u32>,
@@ -740,6 +746,15 @@ impl FunctionCode {
     /// and numbers), only caches tied to the heap that ran it, so a copy
     /// can run in another realm or heap of the same thread.
     pub fn fresh_copy(code: &Rc<FunctionCode>) -> Rc<FunctionCode> {
+        // The copy's own file name allocation tells its load apart from others
+        // of the same source (tagged-template sites, see `Realm::template_cache`).
+        let file: Rc<str> = Rc::from(&*code.filename);
+        FunctionCode::fresh_copy_in(code, &file)
+    }
+
+    /// [`FunctionCode::fresh_copy`] for the load whose file name is `filename`
+    /// (a lazy function of a copy compiles into that copy's load).
+    pub fn fresh_copy_in(code: &Rc<FunctionCode>, filename: &Rc<str>) -> Rc<FunctionCode> {
         let c = &**code;
         let lazy = c.lazy.as_ref().map(|l| Box::new(l.shared_with(code)));
         Rc::new(FunctionCode {
@@ -747,7 +762,7 @@ impl FunctionCode {
             ops: c.ops.clone(),
             positions: c.positions.clone(),
             constants: c.constants.clone(),
-            functions: c.functions.iter().map(FunctionCode::fresh_copy).collect(),
+            functions: c.functions.iter().map(|f| FunctionCode::fresh_copy_in(f, filename)).collect(),
             handlers: c.handlers.clone(),
             param_count: c.param_count,
             scope_slots: c.scope_slots,
@@ -778,7 +793,7 @@ impl FunctionCode {
             eval_sites: c.eval_sites.clone(),
             source: c.source.clone(),
             source_span: c.source_span,
-            filename: c.filename.clone(),
+            filename: filename.clone(),
             module: c.module,
             realm: std::cell::Cell::new(c.realm.get()),
             last_run: std::cell::Cell::new(0),

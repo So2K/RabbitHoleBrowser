@@ -118,3 +118,117 @@ fn recompile_cost() {
     let after = call_all(&mut r);
     eprintln!("functions=2000 first_call={first:.2}ms warm={warm:.2}ms flushed={flushed} call_after_flush={after:.2}ms recompile_per_function={:.4}ms", (after - warm) / 2000.0);
 }
+
+#[test]
+fn template_identity_survives_closure_death() {
+    if std::env::var_os("RH_EAGER_COMPILE").is_some() {
+        return;
+    }
+    let mut r = Realm::new();
+    r.eval("function tag(s){return s} function outer(){return (()=>tag`a${1}b`)()} var first=outer();", "t.js").unwrap();
+    for i in 0..50 {
+        // The arrow of `outer` died with the call: its code may be freed.
+        r.gc();
+        r.eval(&format!("var other{i}=(()=>tag`x{i}${{1}}y`)();"), "t.js").unwrap();
+        assert_eq!(run(&mut r, "String(outer()===first)"), "true", "round {i}");
+        assert_eq!(run(&mut r, &format!("other{i}[0]")), format!("x{i}"), "round {i}");
+    }
+}
+
+#[test]
+fn template_identity_survives_flush_of_enclosing_functions() {
+    if std::env::var_os("RH_EAGER_COMPILE").is_some() || std::env::var_os("RH_NO_FLUSH").is_some() {
+        return;
+    }
+    let stress = std::env::var_os("RH_FLUSH_STRESS").is_some();
+    let eager_jit = std::env::var_os("RABBITHOLE_JIT_THRESHOLD").is_some();
+    let mut r = Realm::new();
+    r.eval(
+        "function tag(s){return s}
+         function outer(i){ return (() => tag`a${i}`)(); }
+         function outer2(i){ return (() => (() => tag`b${i}`)())(); }
+         var first = outer(1), first2 = outer2(1);",
+        "t.js",
+    )
+    .unwrap();
+    for round in 0..4 {
+        for _ in 0..3 {
+            r.gc();
+        }
+        let before = r.heap_census().code.compiled;
+        let flushed = r.flush_cold_code();
+        if !stress && !eager_jit {
+            // `outer` and `outer2` themselves went cold: their code is gone.
+            assert!(flushed > 0, "round {round}: the enclosing functions were flushed");
+            assert!(r.heap_census().code.compiled < before, "round {round}: compiled code was freed");
+        }
+        assert_eq!(run(&mut r, "String(outer(1) === first)"), "true", "round {round}");
+        assert_eq!(run(&mut r, "String(outer2(1) === first2)"), "true", "round {round}");
+        assert_eq!(run(&mut r, "String(first[0] + first2[0])"), "ab", "round {round}");
+    }
+}
+
+#[test]
+fn template_sites_of_different_functions_never_collide() {
+    let mut r = Realm::new();
+    r.eval(
+        "function tag(s){return s}
+         class A { x = tag`fa`; y = tag`fb`; static z = tag`fc`; constructor(){ this.c = tag`ctor`; } }
+         function d(p = tag`dp`){ return [p, tag`body`]; }
+         var nest = () => () => tag`n1`;
+         function two(){ return [tag`p1`, tag`p2`]; }
+         var a = new A();
+         var out = [a.x[0], a.y[0], A.z[0], a.c[0], d()[0][0], d()[1][0], nest()()[0], two()[0][0], two()[1][0]].join(',');
+         var ev1 = eval('tag`ev`'), ev2 = eval('tag`ev`');
+         var nf1 = new Function('t', 'return t`nf`')(tag), nf2 = new Function('t', 'return t`nf`')(tag);",
+        "t.js",
+    )
+    .unwrap();
+    assert_eq!(run(&mut r, "out"), "fa,fb,fc,ctor,dp,body,n1,p1,p2");
+    // Two evaluations of the same text are two parses: two template objects.
+    assert_eq!(run(&mut r, "String(ev1 === ev2) + String(nf1 === nf2) + ev1[0] + nf1[0]"), "falsefalseevnf");
+    for round in 0..3 {
+        for _ in 0..3 {
+            r.gc();
+        }
+        r.flush_cold_code();
+        assert_eq!(run(&mut r, "[new A().x === a.x, new A().c === a.c, d()[0] === d()[0], d()[1] === d()[1], nest()() === nest()(), two()[0] === two()[0], two()[0] === two()[1]].join()"), "true,true,true,true,true,true,false", "round {round}");
+        assert_eq!(run(&mut r, "[a.x[0], a.y[0], A.z[0], d()[0][0], d()[1][0], nest()()[0]].join(',')"), "fa,fb,fc,dp,body,n1", "round {round}");
+    }
+}
+
+#[test]
+fn separate_loads_of_a_cached_script_have_separate_templates() {
+    let mut src = String::from("globalThis.arrs = globalThis.arrs || []; function tag(s){return s} function site(){ return tag`s`; } arrs.push(site());\n");
+    while src.len() < 20_000 {
+        src.push_str("// padding so that the script is large enough to be cached\n");
+    }
+    let mut r = Realm::new();
+    let copies = Realm::script_cache_copies();
+    r.eval(&src, "same.js").unwrap();
+    r.eval(&src, "same.js").unwrap();
+    r.eval(&src, "same.js").unwrap();
+    assert!(Realm::script_cache_copies() >= copies + 2, "the later loads are fresh copies of cached code");
+    assert_eq!(run(&mut r, "String(arrs.length) + String(arrs[0] === arrs[1]) + String(arrs[1] === arrs[2]) + String(arrs[0] === arrs[2])"), "3falsefalsefalse");
+    // The second load keeps its own object across calls (and the first its own).
+    assert_eq!(run(&mut r, "String(site() === arrs[2]) + String(site() === site())"), "truetrue");
+}
+
+#[test]
+fn template_sites_are_released_with_their_sources() {
+    let mut r = Realm::new();
+    r.eval("function tag(s){return s}", "t.js").unwrap();
+    r.gc();
+    let (objects, _, _) = r.heap_report();
+    for i in 0..600 {
+        // Every eval is its own parse with its own site.
+        r.eval(&format!("eval('tag`site{i}`')"), "t.js").unwrap();
+        if i % 100 == 99 {
+            r.gc();
+        }
+    }
+    r.gc();
+    assert!(r.template_cache_len() < 20, "sites of dead sources were forgotten: {}", r.template_cache_len());
+    let (after, _, _) = r.heap_report();
+    assert!(after < objects + 200, "their arrays were collected: {objects} -> {after}");
+}

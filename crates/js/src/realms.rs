@@ -306,7 +306,7 @@ impl Realm {
             let Some(rec) = self.realms.get(r).and_then(Option::as_ref) else { continue };
             let mut roots = extra.clone();
             rec.trace(&mut roots);
-            roots.extend(self.template_cache.values().filter(|(_, tr)| *tr as usize == r).map(|(o, _)| *o));
+            roots.extend(self.template_cache.values().filter(|(_, tr, w)| *tr as usize == r && w.alive()).map(|(o, _, _)| *o));
             self.modules.trace_realm(r as u16, &mut roots);
             list.push((r as u16, roots));
         }
@@ -327,7 +327,7 @@ impl Realm {
             if let Some(w) = self.weak_realms.get_mut(i) {
                 *w = None;
             }
-            self.template_cache.retain(|_, (_, tr)| *tr != r);
+            self.template_cache.retain(|_, (_, tr, _)| *tr != r);
             {
                 #[cfg(feature = "jit")]
                 let _defer = crate::jit::DeferCode::begin();
