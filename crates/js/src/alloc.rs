@@ -278,7 +278,19 @@ fn live_add(c: &mut Cache, delta: isize) {
 /// stacks, strings) is collected before it piles up.
 pub fn thread_bytes_in_use() -> isize {
     // SAFETY: the cache is only touched by its own thread.
-    CACHE.try_with(|c| unsafe { (*c.get()).net }).unwrap_or(0)
+    let net = CACHE.try_with(|c| unsafe { (*c.get()).net }).unwrap_or(0);
+    clamp_to_process(net, process_bytes_in_use())
+}
+
+/// A thread cannot hold more than the process does: blocks this thread
+/// allocated and other threads freed (see [`LIVE`]) keep raising its net
+/// for good, so the reading is bounded by the process total instead of
+/// growing past what the whole process ever held.
+fn clamp_to_process(net: isize, live: isize) -> isize {
+    if live <= 0 {
+        return net;
+    }
+    net.clamp(-live, live)
 }
 
 #[inline]
@@ -1487,6 +1499,15 @@ mod tests {
 
     /// The reclaim tests share the pool: chunks must hold one test's blocks only.
     static RECLAIM_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn thread_reading_is_bounded_by_the_process_total() {
+        assert_eq!(clamp_to_process(3_500_000_000, 800_000_000), 800_000_000);
+        assert_eq!(clamp_to_process(-3_500_000_000, 800_000_000), -800_000_000);
+        assert_eq!(clamp_to_process(123, 800_000_000), 123);
+        // No process total (allocator not installed): unchanged.
+        assert_eq!(clamp_to_process(42, 0), 42);
+    }
 
     /// Blocks allocated on one thread and freed on another: the allocating
     /// thread's own counter keeps them (it only means anything as a
