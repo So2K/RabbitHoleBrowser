@@ -1189,6 +1189,8 @@ impl App {
             return;
         }
         self.in_background = true;
+        // No sampler wake-ups while the app is not in view.
+        self.apply_perf_overlay();
         crash::event(format_args!("{what}"));
         // "suspended" is a label the IPC codec knows (MemReport).
         self.log_memory("suspended");
@@ -1222,6 +1224,7 @@ impl App {
             return;
         }
         self.in_background = false;
+        self.apply_perf_overlay();
         self.suspended_at = None;
         // A discarded active tab reloads; otherwise it repaints (its
         // caches were dropped when the app went away). The canvas is

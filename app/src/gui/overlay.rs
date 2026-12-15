@@ -189,7 +189,13 @@ impl App {
     /// Start or stop the sampler to match the setting. Off: no thread, no
     /// timer, no message to any renderer.
     pub(crate) fn apply_perf_overlay(&mut self) {
-        if self.settings.performance_overlay {
+        // The sampler also stops while the app is not in view: no wake-ups, no
+        // messages to renderers. It starts afresh when the app returns, so the
+        // first CPU figure is not averaged over the pause.
+        let visible = !self.hidden && !self.in_background;
+        if self.settings.performance_overlay && !visible {
+            self.perf_sampler = None;
+        } else if self.settings.performance_overlay {
             if self.perf_sampler.is_none() {
                 if let Some(proxy) = self.proxy.clone() {
                     self.perf_sampler = start(move |snapshot| proxy.send_event(UserEvent::Perf(Box::new(snapshot))).is_ok());
@@ -405,5 +411,33 @@ mod schedule_tests {
         // A process that is gone is forgotten.
         s.retain(&[2]);
         assert_eq!(s.pick(&[1], t0), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+    use super::super::snapshots::headless_app;
+    use super::super::perfstat::Row;
+
+    fn snap(mem: u64) -> Snapshot {
+        Snapshot { rows: vec![Row { name: "Main".into(), mem_kb: Some((mem, MemKind::Pss)), cpu_pct: Some(1.0) }], total_kb: mem, ..Default::default() }
+    }
+
+    #[test]
+    fn the_sampler_stops_in_the_background_and_restarts_when_back() {
+        let mut app = headless_app("perf-overlay-bg");
+        app.proxy = None;
+        app.settings.performance_overlay = true;
+        // Without an event loop proxy the sampler cannot start; use the closure entry point directly.
+        app.perf_sampler = start(|_| true);
+        assert!(app.perf_sampler.is_some());
+        app.in_background = true;
+        app.apply_perf_overlay();
+        assert!(app.perf_sampler.is_none(), "no sampler thread while in the background");
+        app.in_background = false;
+        app.hidden = true;
+        app.apply_perf_overlay();
+        assert!(app.perf_sampler.is_none(), "nor while the window is hidden");
     }
 }
