@@ -979,7 +979,7 @@ impl Realm {
     pub fn set_indexed_host_data(&mut self, obj: ObjectId, data: Box<dyn Any>) {
         let o = self.obj_mut(obj);
         o.kind = ObjectKind::Host(data);
-        o.indexed = true;
+        o.set_indexed(true);
     }
 
     pub fn host_data<T: 'static>(&self, obj: ObjectId) -> Option<&T> {

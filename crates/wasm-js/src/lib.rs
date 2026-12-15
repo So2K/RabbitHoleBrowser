@@ -344,7 +344,7 @@ fn any_to_js(realm: &mut Realm, bits: u64) -> Value {
     }
     let o = realm.new_object_with_proto(None);
     realm.set_host_data(o, Box::new(WGcObject(bits)));
-    realm.obj_mut(o).extensible = false;
+    realm.obj_mut(o).set_extensible(false);
     let r = realm.root_object(o);
     st(realm).gc_objs.insert(bits, r);
     Value::Object(o)
@@ -593,7 +593,7 @@ fn instance_obj(realm: &mut Realm, inst: Rc<Instance>, proto: Option<ObjectId>) 
         let v = extern_to_js(realm, &e);
         realm.define_property(exports, PropertyKey::from(JsStr::new(&name)), v, ENUMERABLE);
     }
-    realm.obj_mut(exports).extensible = false;
+    realm.obj_mut(exports).set_extensible(false);
     let p = proto.unwrap_or(st(realm).protos.instance);
     let id = new_host_object(realm, p, Box::new(WInstance(inst)));
     let key = st(realm).key_exports;

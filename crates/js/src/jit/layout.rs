@@ -283,6 +283,26 @@ mod tests {
         assert!(super::probe().is_ok(), "{:?}", super::probe().err());
     }
 
+    /// The probed offsets address the same bytes the Rust accessors use.
+    #[test]
+    fn probed_offsets_read_object_fields() {
+        use crate::heap::{Object, ObjectKind};
+        let l = super::probe().expect("layout probe");
+        let c = super::call_probe().expect("call layout probe");
+        let mut e = Some(Object::new(None, ObjectKind::Ordinary));
+        e.as_mut().unwrap().set_htmldda(true);
+        let base = &e as *const Option<Object> as usize;
+        // SAFETY: reading bytes of the live probe entry at probed offsets.
+        unsafe {
+            assert_eq!(std::ptr::read((base + c.htmldda as usize) as *const u8), 1);
+            let sid = std::ptr::read((base + l.sid as usize) as *const u32);
+            assert_eq!(sid, e.as_ref().unwrap().props.shape_id());
+        }
+        e.as_mut().unwrap().set_htmldda(false);
+        // SAFETY: as above.
+        assert_eq!(unsafe { std::ptr::read((base + c.htmldda as usize) as *const u8) }, 0);
+    }
+
     #[test]
     fn call_layout_probe_succeeds() {
         assert!(super::call_probe().is_ok(), "{:?}", super::call_probe().err());
@@ -386,7 +406,7 @@ fn vec_words3<T>(mut v: Vec<T>, one: T) -> Option<(usize, usize, usize)> {
 /// Compile-time check of the types of the `Realm` fields native calls use.
 #[allow(dead_code)]
 fn _realm_field_types(r: &Realm) -> (u16, usize, ObjectId, bool, bool, u64, &[crate::value::Value; 8], bool) {
-    (r.current_realm, r.max_frames, r.global, r.jit.on, r.jit.stats.enabled, r.jit.stats.switches, &r.jit.typeof_strs, r.heap.get(ObjectId(0)).htmldda)
+    (r.current_realm, r.max_frames, r.global, r.jit.on, r.jit.stats.enabled, r.jit.stats.switches, &r.jit.typeof_strs, r.heap.get(ObjectId(0)).htmldda())
 }
 
 fn call_probe() -> Result<CallLayout, u32> {
@@ -650,7 +670,7 @@ fn call_probe() -> Result<CallLayout, u32> {
         closure_box: i32_of(closure_box)?,
         ordinary_tag,
         native_tag,
-        htmldda: i32_of(obj + std::mem::offset_of!(crate::heap::Object, htmldda))?,
+        htmldda: i32_of(obj + std::mem::offset_of!(crate::heap::Object, props) + PropertyMap::HTMLDDA_OFFSET)?,
         typeof_strs: i32_of(std::mem::offset_of!(Realm, jit) + std::mem::offset_of!(super::State, typeof_strs))?,
         cl_code: i32_of(cl_code)?,
         code_adj: i32_of(code_adj)?,

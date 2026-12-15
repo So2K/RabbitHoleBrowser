@@ -782,7 +782,7 @@ fn webidl_enumerable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
             continue;
         }
         let V::Object(cid) = c.v() else { continue };
-        if !realm.is_callable(&c) || realm.obj(cid).htmldda || is_proxy(realm, cid) {
+        if !realm.is_callable(&c) || realm.obj(cid).htmldda() || is_proxy(realm, cid) {
             if is_proxy(realm, cid) {
                 return Ok(Value::Bool(false));
             }
@@ -793,7 +793,7 @@ fn webidl_enumerable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
         if is_proxy(realm, pid) {
             return Ok(Value::Bool(false));
         }
-        if realm.is_callable(&p) || realm.obj(pid).htmldda {
+        if realm.is_callable(&p) || realm.obj(pid).htmldda() {
             continue;
         }
         if realm.get_own_property(pid, &PropertyKey::Symbol(rabbithole_js::realm::SYM_TO_STRING_TAG)).is_none() {
@@ -823,7 +823,7 @@ fn webidl_enumerable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
             let wanted = if p.is_accessor() {
                 p.getter().is_some_and(|v| !v.is_undefined()) || p.setter().is_some_and(|v| !v.is_undefined())
             } else {
-                matches!(p.value.v(), V::Object(f) if !realm.obj(f).htmldda) && realm.is_callable(&p.value)
+                matches!(p.value.v(), V::Object(f) if !realm.obj(f).htmldda()) && realm.is_callable(&p.value)
             };
             if wanted {
                 wanted_slots.push(i);

@@ -146,7 +146,7 @@ impl Realm {
     fn plain_prop_desc(&self, id: ObjectId) -> Option<PropDesc> {
         let o = self.obj(id);
         let op = self.intrinsics.object_proto;
-        if !matches!(o.kind, ObjectKind::Ordinary) || o.indexed || o.proto != Some(op) {
+        if !matches!(o.kind, ObjectKind::Ordinary) || o.indexed() || o.proto != Some(op) {
             return None;
         }
         let p = self.obj(op);
@@ -271,7 +271,7 @@ impl Realm {
     /// kind of object.
     pub fn define_own_desc(&mut self, id: ObjectId, key: PropertyKey, desc: PropDesc) -> JsResult<bool> {
         self.unlazy(id);
-        if self.obj(id).indexed && key.as_array_index().is_some() {
+        if self.obj(id).indexed() && key.as_array_index().is_some() {
             return Ok(false);
         }
         match &self.obj(id).kind {
@@ -338,7 +338,7 @@ impl Realm {
     fn ordinary_define_own(&mut self, id: ObjectId, key: PropertyKey, desc: PropDesc) -> JsResult<bool> {
         self.unlazy(id);
         let current = self.get_own_property(id, &key);
-        let extensible = self.obj(id).extensible;
+        let extensible = self.obj(id).extensible();
         if !self.desc_is_compatible(extensible, &desc, current.as_ref()) {
             return Ok(false);
         }
@@ -467,7 +467,7 @@ impl Realm {
             }
             return Ok(r);
         }
-        Ok(self.obj(id).extensible)
+        Ok(self.obj(id).extensible())
     }
 
     /// O.[[PreventExtensions]]().
@@ -481,7 +481,7 @@ impl Realm {
             }
             return Ok(r);
         }
-        self.obj_mut(id).extensible = false;
+        self.obj_mut(id).set_extensible(false);
         Ok(true)
     }
 
@@ -506,7 +506,7 @@ impl Realm {
         if self.obj(id).proto == proto {
             return Ok(true);
         }
-        if !self.obj(id).extensible {
+        if !self.obj(id).extensible() {
             return Ok(false);
         }
         let mut p = proto;

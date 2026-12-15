@@ -294,7 +294,7 @@ fn dense(realm: &Realm, id: ObjectId) -> Option<Vec<Value>> {
 fn simple_dense(realm: &Realm, id: ObjectId) -> bool {
     let o = realm.obj(id);
     match &o.kind {
-        ObjectKind::Array { elements, length } if o.extensible && o.props.is_empty() && *length as usize == elements.len() => {
+        ObjectKind::Array { elements, length } if o.extensible() && o.props.is_empty() && *length as usize == elements.len() => {
             !elements.iter().any(|v| v.is_empty()) || o.proto.is_none_or(|p| realm.no_index_properties(p))
         }
         _ => false,
@@ -573,7 +573,7 @@ fn species_create(realm: &mut Realm, original: ObjectId, len: usize) -> JsResult
 /// possible.
 fn push_result(realm: &mut Realm, arr: ObjectId, index: usize, v: Value) -> JsResult<()> {
     let obj = realm.obj_mut(arr);
-    let plain = obj.extensible && obj.props.is_empty();
+    let plain = obj.extensible() && obj.props.is_empty();
     if let ObjectKind::Array { elements, length } = &mut obj.kind {
         if index == elements.len() && plain && index < u32::MAX as usize - 1 {
             elements.push(v);
@@ -1103,7 +1103,7 @@ fn protos_index_free(realm: &mut Realm, id: ObjectId) -> bool {
 }
 
 fn growable(o: &Object) -> bool {
-    o.extensible && matches!(&o.kind, ObjectKind::Array { elements, length } if *length as usize == elements.len()) && !o.props.contains(&crate::value::names::length())
+    o.extensible() && matches!(&o.kind, ObjectKind::Array { elements, length } if *length as usize == elements.len()) && !o.props.contains(&crate::value::names::length())
 }
 
 fn pop(realm: &mut Realm, this: Value, _args: &[Value]) -> JsResult<Value> {

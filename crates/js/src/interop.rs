@@ -81,7 +81,7 @@ impl Realm {
                     return Some(p);
                 }
             }
-            ObjectKind::Host(_) if obj.indexed => {
+            ObjectKind::Host(_) if obj.indexed() => {
                 // Index keys are never stored: in range, the item.
                 if let Some(i) = key.as_array_index() {
                     return obj.indexed_item(i).map(|v| Property::data(v, ENUMERABLE | CONFIGURABLE));
@@ -206,7 +206,7 @@ impl Realm {
                             None => Ok(Value::Undefined),
                         };
                     }
-                    if obj.indexed {
+                    if obj.indexed() {
                         if let Some(v) = key.as_array_index().and_then(|i| obj.indexed_item(i)) {
                             return Ok(v);
                         }
@@ -324,19 +324,19 @@ impl Realm {
                         let i = i as usize;
                         if i < elements.len() {
                             if !elements[i].is_empty() || (protos_free && !obj.props.contains(&key)) {
-                                if obj.extensible || !elements[i].is_empty() {
+                                if obj.props.extensible() || !elements[i].is_empty() {
                                     elements[i] = value;
                                     return Ok(true);
                                 }
                             }
-                        } else if i == elements.len() && obj.extensible && obj.proto == array_proto && i < (1 << 28) && (*length as usize) <= i && (obj.props.is_empty() || !obj.props.contains(&key)) {
+                        } else if i == elements.len() && obj.props.extensible() && obj.proto == array_proto && i < (1 << 28) && (*length as usize) <= i && (obj.props.is_empty() || !obj.props.contains(&key)) {
                             let frozen_len = obj.props.get(&crate::value::names::length()).map(|p| p.flags & WRITABLE == 0).unwrap_or(false);
                             if !frozen_len {
                                 elements.push(value);
                                 *length = (i + 1) as u32;
                                 return Ok(true);
                             }
-                        } else if i > elements.len() && i - elements.len() <= 4096 && obj.extensible && obj.proto == array_proto && i < (1 << 28) && !obj.props.iter().any(|(k, _)| k.as_array_index().is_some_and(|j| j as usize >= elements.len())) {
+                        } else if i > elements.len() && i - elements.len() <= 4096 && obj.props.extensible() && obj.proto == array_proto && i < (1 << 28) && !obj.props.iter().any(|(k, _)| k.as_array_index().is_some_and(|j| j as usize >= elements.len())) {
                             let frozen_len = obj.props.get(&crate::value::names::length()).map(|p| p.flags & WRITABLE == 0).unwrap_or(false);
                             if !frozen_len {
                                 // Fill holes (only if no sparse props exist in between).
@@ -431,7 +431,7 @@ impl Realm {
             self.obj_mut(rid).props.insert(key, Property::data(value, existing.flags));
             return Ok(true);
         }
-        if !self.obj(rid).extensible {
+        if !self.obj(rid).extensible() {
             return Ok(false);
         }
         if let ObjectKind::Array { length, .. } = &mut self.obj_mut(rid).kind {
@@ -457,7 +457,7 @@ impl Realm {
     /// Create or replace an own property; returns false if not allowed.
     pub fn define_own(&mut self, id: ObjectId, key: PropertyKey, prop: Property) -> JsResult<bool> {
         self.unlazy(id);
-        if self.obj(id).indexed && key.as_array_index().is_some() {
+        if self.obj(id).indexed() && key.as_array_index().is_some() {
             // No indexed setter: index keys cannot be defined.
             return Ok(false);
         }
@@ -496,7 +496,7 @@ impl Realm {
                     }
                 }
             }
-        } else if !self.obj(id).extensible {
+        } else if !self.obj(id).extensible() {
             return Ok(false);
         }
         self.obj_mut(id).props.insert(key, prop);
@@ -515,7 +515,7 @@ impl Realm {
                 return Ok(crate::builtins::typed_array::ta_valid_index(self, t, n).is_none());
             }
         }
-        if self.obj(id).indexed {
+        if self.obj(id).indexed() {
             if let Some(i) = key.as_array_index() {
                 return Ok(self.obj(id).indexed_item(i).is_none());
             }
@@ -616,7 +616,7 @@ impl Realm {
                     out.push(PropertyKey::index(i as u32));
                 }
             }
-            ObjectKind::Host(_) if obj.indexed => {
+            ObjectKind::Host(_) if obj.indexed() => {
                 for i in 0..obj.indexed_len() {
                     out.push(PropertyKey::index(i));
                 }
@@ -886,7 +886,7 @@ impl Realm {
 
     /// Mark `id` as an [[IsHTMLDDA]] object (Annex B: `document.all`).
     pub fn make_htmldda(&mut self, id: ObjectId) {
-        self.obj_mut(id).htmldda = true;
+        self.obj_mut(id).set_htmldda(true);
         HTMLDDA_EXISTS.with(|e| e.set(true));
     }
 
@@ -894,7 +894,7 @@ impl Realm {
     #[inline]
     pub fn is_htmldda(&self, v: &Value) -> bool {
         match v.as_object() {
-            Some(o) if HTMLDDA_EXISTS.with(|e| e.get()) => self.heap.try_get(o).map(|x| x.htmldda).unwrap_or(false),
+            Some(o) if HTMLDDA_EXISTS.with(|e| e.get()) => self.heap.try_get(o).map(|x| x.htmldda()).unwrap_or(false),
             _ => false,
         }
     }

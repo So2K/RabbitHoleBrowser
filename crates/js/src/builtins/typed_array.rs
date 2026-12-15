@@ -3034,7 +3034,7 @@ pub fn check_integrity(realm: &mut Realm, id: ObjectId, seal_or_freeze: bool) ->
     if seal_or_freeze && typed_array_length(realm, &t) > 0 {
         // SetIntegrityLevel prevents extensions first; making the elements
         // non-configurable is what fails.
-        realm.obj_mut(id).extensible = false;
+        realm.obj_mut(id).set_extensible(false);
         return realm.type_error("Cannot freeze or seal a typed array with elements");
     }
     Ok(true)

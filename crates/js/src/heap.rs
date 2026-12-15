@@ -1029,21 +1029,14 @@ impl ObjectKind {
     }
 }
 
+/// An object table entry's payload. The flags every object has
+/// (`extensible`, `class_tag`, `htmldda`, `indexed`) live in the padding of
+/// [`PropertyMap`], reached through the accessors below, so the object is
+/// 80 bytes (see the `object_size` test).
 pub struct Object {
     pub proto: Option<ObjectId>,
     pub props: PropertyMap,
-    pub extensible: bool,
     pub kind: ObjectKind,
-    /// `Object.prototype.toString` tag override for host objects (an
-    /// index into the interned class names, 0 for none; see
-    /// [`Object::class_name`]).
-    pub class_tag: u16,
-    /// [[IsHTMLDDA]] (`document.all`): falsy, `typeof` "undefined", loosely
-    /// equal to null and undefined (see [`crate::Realm::make_htmldda`]).
-    pub htmldda: bool,
-    /// A host object that supports indexed properties (see
-    /// [`IndexedHostHook`]); only consulted for array-index keys.
-    pub indexed: bool,
 }
 
 /// Indexed property getter for host objects (WebIDL legacy platform
@@ -1072,7 +1065,7 @@ impl Object {
     #[cold]
     pub fn indexed_item(&self, i: u32) -> Option<Value> {
         match (&self.kind, INDEXED_HOST_HOOK.get()) {
-            (ObjectKind::Host(d), Some(h)) if self.indexed => (h.get)(&**d, i),
+            (ObjectKind::Host(d), Some(h)) if self.indexed() => (h.get)(&**d, i),
             _ => None,
         }
     }
@@ -1080,7 +1073,7 @@ impl Object {
     #[cold]
     pub fn indexed_len(&self) -> u32 {
         match (&self.kind, INDEXED_HOST_HOOK.get()) {
-            (ObjectKind::Host(d), Some(h)) if self.indexed => (h.len)(&**d),
+            (ObjectKind::Host(d), Some(h)) if self.indexed() => (h.len)(&**d),
             _ => 0,
         }
     }
@@ -1120,15 +1113,44 @@ impl Object {
         }
     }
 
+    /// [[Extensible]].
+    #[inline(always)]
+    pub fn extensible(&self) -> bool {
+        self.props.extensible()
+    }
+    #[inline]
+    pub fn set_extensible(&mut self, on: bool) {
+        self.props.set_extensible(on);
+    }
+    /// [[IsHTMLDDA]] (`document.all`): falsy, `typeof` "undefined", loosely
+    /// equal to null and undefined (see [`crate::Realm::make_htmldda`]).
+    #[inline(always)]
+    pub fn htmldda(&self) -> bool {
+        self.props.htmldda()
+    }
+    #[inline]
+    pub fn set_htmldda(&mut self, on: bool) {
+        self.props.set_htmldda(on);
+    }
+    /// A host object that supports indexed properties (see
+    /// [`IndexedHostHook`]); only consulted for array-index keys.
+    #[inline(always)]
+    pub fn indexed(&self) -> bool {
+        self.props.indexed()
+    }
+    #[inline]
+    pub fn set_indexed(&mut self, on: bool) {
+        self.props.set_indexed(on);
+    }
     pub fn new(proto: Option<ObjectId>, kind: ObjectKind) -> Object {
-        Object { proto, props: PropertyMap::new(), extensible: true, kind, class_tag: 0, htmldda: false, indexed: false }
+        Object { proto, props: PropertyMap::new(), kind }
     }
     /// `Object.prototype.toString` tag override for host objects.
     pub fn class_name(&self) -> Option<&'static str> {
-        class_name_of(self.class_tag)
+        class_name_of(self.props.class_tag())
     }
     pub fn set_class_name(&mut self, name: &str) {
-        self.class_tag = intern_class_name(name);
+        self.props.set_class_tag(intern_class_name(name));
     }
     /// Change the prototype (`[[SetPrototypeOf]]` without checks); keeps
     /// prototype-chain inline caches honest.
@@ -2222,4 +2244,38 @@ pub fn teardown_finish() {
 /// since the last call).
 pub fn take_teardown_stats() -> Option<TeardownStats> {
     GRAVEYARD.try_with(|g| g.try_borrow_mut().ok().and_then(|mut g| g.finished.take())).ok().flatten()
+}
+
+#[cfg(test)]
+mod object_layout_tests {
+    use super::*;
+    use crate::shape::PropertyMap;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn object_slot_size() {
+        assert_eq!(std::mem::size_of::<PropertyMap>(), 40);
+        assert_eq!(std::mem::size_of::<Object>(), 80);
+        assert_eq!(std::mem::size_of::<Option<Object>>(), 80);
+    }
+
+    #[test]
+    fn object_flags_live_in_the_property_map() {
+        let mut o = Object::new(None, ObjectKind::Ordinary);
+        assert!(o.extensible() && !o.indexed() && !o.htmldda() && o.class_name().is_none());
+        o.set_extensible(false);
+        o.set_indexed(true);
+        o.set_htmldda(true);
+        o.set_class_name("Probe");
+        assert!(!o.extensible() && o.indexed() && o.htmldda());
+        assert_eq!(o.class_name(), Some("Probe"));
+        // Switching to dictionary storage and back to other keys keeps them.
+        o.props.use_dictionary_storage();
+        assert!(o.props.is_dict() && !o.extensible() && o.indexed() && o.htmldda());
+        let copy = o.props.clone();
+        assert!(copy.is_dict() && !copy.extensible() && copy.class_tag() == o.props.class_tag());
+        o.props.replace_keeping_flags(PropertyMap::new());
+        assert!(!o.props.is_dict() && !o.extensible() && o.indexed() && o.htmldda());
+        assert_eq!(o.class_name(), Some("Probe"));
+    }
 }

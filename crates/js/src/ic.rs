@@ -548,7 +548,7 @@ impl Realm {
                     Some(o) => o,
                     None => return Err(v),
                 };
-                if o.props.shape_id() != ic.shape || !o.extensible || o.proto.map(|p| p.0) != Some(ic.holder) || crate::shape::proto_epoch() != ic.mid_shape || !cacheable_receiver(o) {
+                if o.props.shape_id() != ic.shape || !o.extensible() || o.proto.map(|p| p.0) != Some(ic.holder) || crate::shape::proto_epoch() != ic.mid_shape || !cacheable_receiver(o) {
                     return Err(v);
                 }
                 let Some(next) = o.props.shape().and_then(|s| s.transition_to(ic.slot)) else { return Err(v) };
@@ -597,7 +597,7 @@ impl Realm {
     #[inline]
     fn ic_add_valid(&self, ic: &PropIc, id: ObjectId) -> bool {
         let Some(o) = self.heap.try_get(id) else { return false };
-        if o.props.shape_id() != ic.shape || !o.extensible || !cacheable_receiver(o) {
+        if o.props.shape_id() != ic.shape || !o.extensible() || !cacheable_receiver(o) {
             return false;
         }
         if ic.holder == NO_OBJ {

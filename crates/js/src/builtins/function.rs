@@ -22,7 +22,7 @@ pub fn register(realm: &mut Realm) {
     let tte = realm.new_native_function("", 0, throw_type_error);
     realm.define_property(tte, "length", Value::Number(0.0), 0);
     realm.define_property(tte, "name", Value::str(""), 0);
-    realm.obj_mut(tte).extensible = false;
+    realm.obj_mut(tte).set_extensible(false);
     realm.intrinsics.others.insert("ThrowTypeError", tte);
     for name in ["caller", "arguments"] {
         realm.define_accessor_values(fp, name, Some(Value::Object(tte)), Some(Value::Object(tte)), CONFIGURABLE);

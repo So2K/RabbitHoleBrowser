@@ -54,7 +54,7 @@ fn raw_json(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     if let Some(k) = raw_json_key(realm) {
         realm.define_property(obj, k, Value::Bool(true), 0);
     }
-    realm.obj_mut(obj).extensible = false;
+    realm.obj_mut(obj).set_extensible(false);
     Ok(Value::Object(obj))
 }
 

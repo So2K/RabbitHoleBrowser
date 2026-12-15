@@ -20,6 +20,7 @@ use crate::heap::Property;
 use crate::value::{FxBuild, JsStr, PropertyKey};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
 
 rabbithole_tls::thread_local! {
@@ -362,10 +363,82 @@ struct Dict {
     index: HashMap<PropertyKey, usize, FxBuild>,
 }
 
-#[derive(Debug, Clone)]
-enum Repr {
-    Shaped(Rc<Shape>),
-    Dict(Box<Dict>),
+/// The storage of a map: a shape (shape mode) or a dictionary, behind one
+/// pointer word. Which one is held is a bit of [`PropertyMap::bits`]
+/// (`BIT_DICT`); this union is only read through [`ReprPtr::get`] and
+/// [`ReprPtr::get_mut`] with that bit.
+union ReprPtr {
+    shaped: ManuallyDrop<Rc<Shape>>,
+    dict: ManuallyDrop<Box<Dict>>,
+}
+
+/// Shared view of the storage of a map.
+enum Repr<'a> {
+    Shaped(&'a Rc<Shape>),
+    Dict(&'a Box<Dict>),
+}
+
+/// Mutable view of the storage of a map.
+enum ReprMut<'a> {
+    Shaped(&'a mut Rc<Shape>),
+    Dict(&'a mut Box<Dict>),
+}
+
+impl ReprPtr {
+    #[inline(always)]
+    fn get(&self, dict: bool) -> Repr<'_> {
+        // SAFETY: `dict` is the tag kept in step with the variant written.
+        unsafe {
+            if dict {
+                Repr::Dict(&self.dict)
+            } else {
+                Repr::Shaped(&self.shaped)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self, dict: bool) -> ReprMut<'_> {
+        // SAFETY: as in `get`.
+        unsafe {
+            if dict {
+                ReprMut::Dict(&mut self.dict)
+            } else {
+                ReprMut::Shaped(&mut self.shaped)
+            }
+        }
+    }
+
+    /// Drop the variant `dict` names; the caller overwrites or forgets
+    /// the union afterwards.
+    #[inline]
+    unsafe fn drop_variant(&mut self, dict: bool) {
+        // SAFETY: the caller passes the tag of the variant held.
+        unsafe {
+            if dict {
+                ManuallyDrop::drop(&mut self.dict);
+            } else {
+                ManuallyDrop::drop(&mut self.shaped);
+            }
+        }
+    }
+}
+
+/// `PropertyMap::bits`: a cached prototype chain relies on the map.
+const BIT_IN_CHAIN: u8 = 1;
+/// The storage is a dictionary.
+const BIT_DICT: u8 = 2;
+/// The object is extensible.
+const BIT_EXTENSIBLE: u8 = 4;
+/// A host object with indexed properties.
+const BIT_INDEXED: u8 = 8;
+/// The bits that belong to the object rather than to the storage.
+const OBJECT_BITS: u8 = BIT_EXTENSIBLE | BIT_INDEXED;
+
+macro_rules! dict {
+    ($s:expr) => {
+        ($s.bits.get() & BIT_DICT != 0)
+    };
 }
 
 /// Read-only view of a property map's storage for the memory census.
@@ -376,7 +449,7 @@ pub(crate) enum MapView<'a> {
 
 impl PropertyMap {
     pub(crate) fn census_view(&self) -> MapView<'_> {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(s) => MapView::Shaped { shape: s, values: &self.values, capacity: self.values.capacity() },
             Repr::Dict(d) => MapView::Dict { entries: &d.entries, entries_capacity: d.entries.capacity(), index_capacity: d.index.capacity() },
         }
@@ -478,18 +551,50 @@ impl<'a> Iterator for PropIter<'a> {
 }
 
 /// Insertion-ordered property storage (shape mode or dictionary mode).
-#[derive(Debug, Clone)]
+///
+/// The object's own flags (extensible, indexed host object, [[IsHTMLDDA]],
+/// class tag) share this struct's padding, which keeps an object table
+/// entry small; see [`crate::heap::Object`].
 pub struct PropertyMap {
-    repr: Repr,
+    repr: ReprPtr,
     /// Values of a shape-mode map (empty in dictionary mode). Outside the
     /// enum so that native code can find them at a fixed offset.
     values: Vec<Property>,
     /// Copy of the shape / dictionary id (read by every inline cache
     /// check without dereferencing the shape).
     sid: u32,
-    /// Some inline cache relies on this object as a member of a prototype
-    /// chain: key-set changes advance [`proto_epoch`].
-    in_chain: Cell<bool>,
+    /// `BIT_IN_CHAIN` (some inline cache relies on this object as a member
+    /// of a prototype chain: key-set changes advance [`proto_epoch`]),
+    /// `BIT_DICT`, `BIT_EXTENSIBLE`, `BIT_INDEXED`.
+    bits: Cell<u8>,
+    /// [[IsHTMLDDA]] (a byte of its own: native code tests it).
+    htmldda: bool,
+    /// `Object.prototype.toString` tag override (see `Object::class_name`).
+    class_tag: u16,
+}
+
+impl Drop for PropertyMap {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: the tag says which variant is held; it is dropped once.
+        unsafe { self.repr.drop_variant(dict!(self)) }
+    }
+}
+
+impl Clone for PropertyMap {
+    fn clone(&self) -> PropertyMap {
+        let repr = match self.repr.get(dict!(self)) {
+            Repr::Shaped(s) => ReprPtr { shaped: ManuallyDrop::new(Rc::clone(s)) },
+            Repr::Dict(d) => ReprPtr { dict: ManuallyDrop::new(d.clone()) },
+        };
+        PropertyMap { repr, values: self.values.clone(), sid: self.sid, bits: self.bits.clone(), htmldda: self.htmldda, class_tag: self.class_tag }
+    }
+}
+
+impl std::fmt::Debug for PropertyMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PropertyMap").field("len", &self.len()).field("sid", &self.sid).field("dict", &dict!(self)).finish()
+    }
 }
 
 /// Advanced whenever an object that a deep prototype-chain inline cache
@@ -551,11 +656,81 @@ impl PropertyMap {
     pub(crate) const SID_OFFSET: usize = std::mem::offset_of!(PropertyMap, sid);
     #[cfg(feature = "jit")]
     pub(crate) const VALUES_OFFSET: usize = std::mem::offset_of!(PropertyMap, values);
+    /// Offset of the [[IsHTMLDDA]] byte.
+    #[cfg(feature = "jit")]
+    pub(crate) const HTMLDDA_OFFSET: usize = std::mem::offset_of!(PropertyMap, htmldda);
+
+    #[inline]
+    fn set_dict_bit(&mut self, on: bool) {
+        let b = self.bits.get();
+        self.bits.set(if on { b | BIT_DICT } else { b & !BIT_DICT });
+    }
+
+    /// Replace the storage by `shape` (dropping the previous one).
+    fn set_shaped(&mut self, shape: Rc<Shape>) {
+        // SAFETY: the old variant is dropped once, then overwritten.
+        unsafe { self.repr.drop_variant(dict!(self)) };
+        self.repr = ReprPtr { shaped: ManuallyDrop::new(shape) };
+        self.set_dict_bit(false);
+    }
+
+    /// Replace the storage by a dictionary (dropping the previous one).
+    fn set_dict(&mut self, d: Box<Dict>) {
+        // SAFETY: as in `set_shaped`.
+        unsafe { self.repr.drop_variant(dict!(self)) };
+        self.repr = ReprPtr { dict: ManuallyDrop::new(d) };
+        self.set_dict_bit(true);
+    }
+
+    /// Install `new` as the keys and values, keeping the object's own
+    /// flags (extensible, indexed, [[IsHTMLDDA]], class tag).
+    pub fn replace_keeping_flags(&mut self, new: PropertyMap) {
+        let mut new = new;
+        new.bits.set((new.bits.get() & !OBJECT_BITS) | (self.bits.get() & OBJECT_BITS));
+        new.htmldda = self.htmldda;
+        new.class_tag = self.class_tag;
+        *self = new;
+    }
+
+    #[inline(always)]
+    pub fn extensible(&self) -> bool {
+        self.bits.get() & BIT_EXTENSIBLE != 0
+    }
+    #[inline]
+    pub fn set_extensible(&mut self, on: bool) {
+        let b = self.bits.get();
+        self.bits.set(if on { b | BIT_EXTENSIBLE } else { b & !BIT_EXTENSIBLE });
+    }
+    #[inline(always)]
+    pub fn indexed(&self) -> bool {
+        self.bits.get() & BIT_INDEXED != 0
+    }
+    #[inline]
+    pub fn set_indexed(&mut self, on: bool) {
+        let b = self.bits.get();
+        self.bits.set(if on { b | BIT_INDEXED } else { b & !BIT_INDEXED });
+    }
+    #[inline(always)]
+    pub fn htmldda(&self) -> bool {
+        self.htmldda
+    }
+    #[inline]
+    pub fn set_htmldda(&mut self, on: bool) {
+        self.htmldda = on;
+    }
+    #[inline(always)]
+    pub fn class_tag(&self) -> u16 {
+        self.class_tag
+    }
+    #[inline]
+    pub fn set_class_tag(&mut self, tag: u16) {
+        self.class_tag = tag;
+    }
 
     pub fn new() -> PropertyMap {
         let shape = Shape::root();
         let sid = shape.id;
-        PropertyMap { repr: Repr::Shaped(shape), values: Vec::new(), sid, in_chain: Cell::new(false) }
+        PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values: Vec::new(), sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
     }
 
     /// A map in shape mode with `values` for the keys of `shape`, in order
@@ -565,7 +740,7 @@ impl PropertyMap {
         let mut values = fresh_values();
         values.extend_from_slice(props);
         let sid = shape.id;
-        PropertyMap { repr: Repr::Shaped(shape), values, sid, in_chain: Cell::new(false) }
+        PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values, sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
     }
 
     /// Shape id (shape mode) or key-set id (dictionary mode). Inline caches
@@ -583,11 +758,11 @@ impl PropertyMap {
     /// because caches keep raw pointers into the storage.
     #[inline]
     fn resync(&mut self, moved: bool) {
-        let sid = match &self.repr {
+        let sid = match self.repr.get(dict!(self)) {
             Repr::Shaped(shape) => shape.id,
             Repr::Dict(d) => d.id,
         };
-        if (moved || sid != self.sid) && self.in_chain.get() {
+        if (moved || sid != self.sid) && self.bits.get() & BIT_IN_CHAIN != 0 {
             bump_proto_epoch();
         }
         self.sid = sid;
@@ -597,17 +772,17 @@ impl PropertyMap {
     /// [`proto_epoch`]).
     #[inline]
     pub fn mark_in_chain(&self) {
-        self.in_chain.set(true);
+        self.bits.set(self.bits.get() | BIT_IN_CHAIN);
     }
 
     #[inline]
     pub fn in_chain(&self) -> bool {
-        self.in_chain.get()
+        self.bits.get() & BIT_IN_CHAIN != 0
     }
 
     #[inline]
     pub fn is_dict(&self) -> bool {
-        matches!(self.repr, Repr::Dict(_))
+        dict!(self)
     }
 
     /// A plain function's map whose `prototype` is still pending (see
@@ -621,7 +796,7 @@ impl PropertyMap {
     /// `prototype`) with `prototype` as the new last value.
     pub fn end_lazy_fn(&mut self, full: Rc<Shape>, prototype: Property) {
         debug_assert!(self.is_lazy_fn() && full.len() == self.values.len() + 1);
-        self.repr = Repr::Shaped(full);
+        self.set_shaped(full);
         self.values.push(prototype);
         self.resync(true);
     }
@@ -634,14 +809,14 @@ impl PropertyMap {
     }
 
     pub fn shape(&self) -> Option<&Rc<Shape>> {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(shape) => Some(shape),
             Repr::Dict(_) => None,
         }
     }
 
     pub fn len(&self) -> usize {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(_) => self.values.len(),
             Repr::Dict(d) => d.index.len(),
         }
@@ -655,7 +830,7 @@ impl PropertyMap {
     #[inline]
     pub fn find_slot(&self, key: &PropertyKey) -> Option<u32> {
         self.check_lazy_key(key);
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(shape) => shape.find(key),
             Repr::Dict(d) => d.index.get(key).map(|&i| i as u32),
         }
@@ -664,7 +839,7 @@ impl PropertyMap {
     /// The property in `slot` (a slot obtained for the current shape id).
     #[inline(always)]
     pub fn slot(&self, slot: u32) -> Option<&Property> {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(_) => self.values.get(slot as usize),
             Repr::Dict(d) => d.entries.get(slot as usize).and_then(|e| e.as_ref()).map(|(_, p)| p),
         }
@@ -672,9 +847,9 @@ impl PropertyMap {
 
     #[inline]
     pub fn slot_mut(&mut self, slot: u32) -> Option<&mut Property> {
-        match &mut self.repr {
-            Repr::Shaped(_) => self.values.get_mut(slot as usize),
-            Repr::Dict(d) => d.entries.get_mut(slot as usize).and_then(|e| e.as_mut()).map(|(_, p)| p),
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Shaped(_) => self.values.get_mut(slot as usize),
+            ReprMut::Dict(d) => d.entries.get_mut(slot as usize).and_then(|e| e.as_mut()).map(|(_, p)| p),
         }
     }
 
@@ -683,7 +858,7 @@ impl PropertyMap {
     /// cached index without hashing).
     #[inline]
     pub fn dict_slot_if(&self, slot: u32, key: &JsStr) -> Option<&Property> {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Dict(d) => match d.entries.get(slot as usize) {
                 Some(Some((PropertyKey::String(k), p))) if k == key => Some(p),
                 _ => None,
@@ -694,19 +869,19 @@ impl PropertyMap {
 
     #[inline]
     pub fn dict_slot_if_mut(&mut self, slot: u32, key: &JsStr) -> Option<&mut Property> {
-        match &mut self.repr {
-            Repr::Dict(d) => match d.entries.get_mut(slot as usize) {
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Dict(d) => match d.entries.get_mut(slot as usize) {
                 Some(Some((PropertyKey::String(k), p))) if k == key => Some(p),
                 _ => None,
             },
-            Repr::Shaped(_) => None,
+            ReprMut::Shaped(_) => None,
         }
     }
 
     #[inline]
     pub fn get(&self, key: &PropertyKey) -> Option<&Property> {
         self.check_lazy_key(key);
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(shape) => shape.find(key).map(|i| &self.values[i as usize]),
             Repr::Dict(d) => d.index.get(key).and_then(|&i| d.entries[i].as_ref().map(|(_, p)| p)),
         }
@@ -714,12 +889,12 @@ impl PropertyMap {
 
     pub fn get_mut(&mut self, key: &PropertyKey) -> Option<&mut Property> {
         self.check_lazy_key(key);
-        match &mut self.repr {
-            Repr::Shaped(shape) => match shape.find(key) {
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Shaped(shape) => match shape.find(key) {
                 Some(i) => Some(&mut self.values[i as usize]),
                 None => None,
             },
-            Repr::Dict(d) => match d.index.get(key) {
+            ReprMut::Dict(d) => match d.index.get(key) {
                 Some(&i) => d.entries[i].as_mut().map(|(_, p)| p),
                 None => None,
             },
@@ -741,8 +916,8 @@ impl PropertyMap {
 
     fn insert_inner(&mut self, key: PropertyKey, prop: Property) {
         let values = &mut self.values;
-        match &mut self.repr {
-            Repr::Shaped(shape) => {
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Shaped(shape) => {
                 if let Some(i) = shape.find(&key) {
                     values[i as usize] = prop;
                     return;
@@ -759,7 +934,7 @@ impl PropertyMap {
                 self.to_dict();
                 self.insert_inner(key, prop);
             }
-            Repr::Dict(d) => {
+            ReprMut::Dict(d) => {
                 if let Some(&i) = d.index.get(&key) {
                     // Same key set: cached entry indices stay valid.
                     d.entries[i] = Some((key, prop));
@@ -778,9 +953,9 @@ impl PropertyMap {
     #[inline]
     pub fn push_with_shape(&mut self, next: Rc<Shape>, prop: Property) {
         debug_assert!(!self.is_lazy_fn(), "property added to a function before its `prototype`");
-        if let Repr::Shaped(shape) = &mut self.repr {
+        if let ReprMut::Shaped(shape) = self.repr.get_mut(dict!(self)) {
             let values = &mut self.values;
-            if self.in_chain.get() {
+            if self.bits.get() & BIT_IN_CHAIN != 0 {
                 bump_proto_epoch();
             }
             self.sid = next.id;
@@ -795,7 +970,7 @@ impl PropertyMap {
     /// Give the storage of a dead object back for reuse (the map is left
     /// empty).
     pub fn recycle(&mut self) {
-        if let Repr::Shaped(_) = &mut self.repr {
+        if let ReprMut::Shaped(_) = self.repr.get_mut(dict!(self)) {
             let values = &mut self.values;
             let cap = values.capacity();
             if (4..=16).contains(&cap) {
@@ -820,7 +995,7 @@ impl PropertyMap {
 
     fn remove_inner(&mut self, key: &PropertyKey) -> Option<Property> {
         debug_assert!(!self.is_lazy_fn(), "property deleted from a function before its `prototype` exists");
-        if let Repr::Shaped(shape) = &mut self.repr {
+        if let ReprMut::Shaped(shape) = self.repr.get_mut(dict!(self)) {
             let values = &mut self.values;
             let i = shape.find(key)? as usize;
             // Deleting the last added property returns to the parent layout.
@@ -833,8 +1008,8 @@ impl PropertyMap {
             }
             self.to_dict();
         }
-        match &mut self.repr {
-            Repr::Dict(d) => {
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Dict(d) => {
                 let i = d.index.remove(key)?;
                 d.id = fresh_id();
                 let out = d.entries[i].take().map(|(_, p)| p);
@@ -848,12 +1023,12 @@ impl PropertyMap {
                 }
                 out
             }
-            Repr::Shaped(_) => None,
+            ReprMut::Shaped(_) => None,
         }
     }
 
     fn to_dict(&mut self) {
-        if let Repr::Shaped(shape) = &mut self.repr {
+        if let ReprMut::Shaped(shape) = self.repr.get_mut(dict!(self)) {
             let keys = shape.keys();
             let values = std::mem::take(&mut self.values);
             let mut index = HashMap::with_capacity_and_hasher(keys.len(), FxBuild::default());
@@ -862,7 +1037,7 @@ impl PropertyMap {
                 index.insert(k.clone(), entries.len());
                 entries.push(Some((k, p)));
             }
-            self.repr = Repr::Dict(Box::new(Dict { id: fresh_id(), entries, index }));
+            self.set_dict(Box::new(Dict { id: fresh_id(), entries, index }));
         }
     }
 
@@ -904,7 +1079,7 @@ impl PropertyMap {
     }
 
     pub fn iter(&self) -> PropIter<'_> {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(shape) => {
                 let values = &self.values;
                 // The shared key storage is append-only: keys[..len] stay valid
@@ -925,7 +1100,7 @@ impl PropertyMap {
     /// Visit every property value (insertion order).
     #[inline]
     pub fn for_each_value(&self, mut f: impl FnMut(&Property)) {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(_) => self.values.iter().for_each(f),
             Repr::Dict(d) => {
                 for (_, p) in d.entries.iter().flatten() {
@@ -938,7 +1113,7 @@ impl PropertyMap {
     /// Start loading the property storage (collector look-ahead).
     #[inline(always)]
     pub(crate) fn prefetch(&self) {
-        match &self.repr {
+        match self.repr.get(dict!(self)) {
             Repr::Shaped(_) => {
                 if self.values.capacity() != 0 {
                     crate::alloc::prefetch(self.values.as_ptr());
@@ -951,9 +1126,9 @@ impl PropertyMap {
     /// Idle compaction: visit every stored property value mutably (the
     /// values of accessors are not visited).
     pub(crate) fn compact_values(&mut self, f: &mut dyn FnMut(&mut crate::value::Value)) {
-        match &mut self.repr {
-            Repr::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
-            Repr::Dict(d) => {
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Shaped(_) => self.values.iter_mut().for_each(|p| f(&mut p.value)),
+            ReprMut::Dict(d) => {
                 for (_, p) in d.entries.iter_mut().flatten() {
                     f(&mut p.value);
                 }
@@ -970,14 +1145,14 @@ impl PropertyMap {
     /// map advances the prototype epoch when its buffer shrinks, because
     /// caches keep pointers into it.
     pub(crate) fn trim_values(&mut self) -> usize {
-        if !matches!(self.repr, Repr::Shaped(_)) || self.is_lazy_fn() {
+        if dict!(self) || self.is_lazy_fn() {
             return 0;
         }
         let (len, cap) = (self.values.len(), self.values.capacity());
         if cap >= len + 2 || (cap > len && len >= 4) {
             self.values.shrink_to_fit();
             let freed = cap - self.values.capacity();
-            if freed > 0 && self.in_chain.get() {
+            if freed > 0 && self.bits.get() & BIT_IN_CHAIN != 0 {
                 // The buffer may have moved: native caches hold raw pointers
                 // into the values of a watched map (the global object) and
                 // validate them only against this epoch.
@@ -989,9 +1164,9 @@ impl PropertyMap {
     }
 
     pub fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Property> + '_> {
-        match &mut self.repr {
-            Repr::Shaped(_) => Box::new(self.values.iter_mut()),
-            Repr::Dict(d) => Box::new(d.entries.iter_mut().flatten().map(|(_, p)| p)),
+        match self.repr.get_mut(dict!(self)) {
+            ReprMut::Shaped(_) => Box::new(self.values.iter_mut()),
+            ReprMut::Dict(d) => Box::new(d.entries.iter_mut().flatten().map(|(_, p)| p)),
         }
     }
 }

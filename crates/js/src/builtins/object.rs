@@ -455,7 +455,7 @@ pub(crate) fn freeze(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
                 realm.obj_mut(id).props.insert(k, p);
             }
         }
-        realm.obj_mut(id).extensible = false;
+        realm.obj_mut(id).set_extensible(false);
     }
     Ok(v)
 }
@@ -499,7 +499,7 @@ fn seal(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
                 realm.obj_mut(id).props.insert(k, p);
             }
         }
-        realm.obj_mut(id).extensible = false;
+        realm.obj_mut(id).set_extensible(false);
     }
     Ok(v)
 }

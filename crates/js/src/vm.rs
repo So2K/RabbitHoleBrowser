@@ -975,7 +975,7 @@ impl Realm {
                 let plain = match &o.kind {
                     ObjectKind::Ordinary | ObjectKind::Error | ObjectKind::Native(_) | ObjectKind::Bound(_) => true,
                     ObjectKind::Function(_) => !o.props.is_lazy_fn(),
-                    ObjectKind::Host(_) => !o.indexed,
+                    ObjectKind::Host(_) => !o.indexed(),
                     _ => false,
                 };
                 if !plain {
@@ -4691,7 +4691,7 @@ impl Realm {
                     }
                     let g = self.global;
                     if !self.has_own_property(g, &key) {
-                        if !self.obj(g).extensible {
+                        if !self.obj(g).extensible() {
                             let k = self.key_display(&key);
                             return self.type_error(&format!("Cannot declare global variable '{k}'"));
                         }
@@ -4930,7 +4930,7 @@ impl Realm {
         let no_props = o.props.is_empty();
         // Appends need the plain prototype (a typed array prototype decides)
         // known to have no indexed properties (see `array_protos_index_free`).
-        let extensible = o.extensible && o.proto == array_proto && self.array_protos_index_free == crate::shape::proto_epoch();
+        let extensible = o.extensible() && o.proto == array_proto && self.array_protos_index_free == crate::shape::proto_epoch();
         match &mut o.kind {
             ObjectKind::Array { elements, length } => {
                 let i = i as usize;
@@ -5537,7 +5537,7 @@ impl Realm {
             let _pending = self.root(pending.clone());
             self.is_extensible_any(id)?
         } else {
-            self.obj(id).extensible
+            self.obj(id).extensible()
         };
         if !extensible {
             return self.type_error("Cannot install private elements on a non-extensible object");
@@ -5685,12 +5685,12 @@ impl Realm {
             // no transitions per closure.
             let shapes = self.closure_shapes();
             let mut obj = Object::new(Some(proto), ObjectKind::Function(Box::new(closure)));
-            obj.props = PropertyMap::with_shape(shapes.lazy.clone(), &[length, name]);
+            obj.props.replace_keeping_flags(PropertyMap::with_shape(shapes.lazy.clone(), &[length, name]));
             self.alloc(obj)
         } else {
             let shapes = self.closure_shapes();
             let mut obj = Object::new(Some(proto), ObjectKind::Function(Box::new(closure)));
-            obj.props = PropertyMap::with_shape(shapes.ln.clone(), &[length, name]);
+            obj.props.replace_keeping_flags(PropertyMap::with_shape(shapes.ln.clone(), &[length, name]));
             self.alloc(obj)
         }
     }
@@ -5726,7 +5726,7 @@ impl Realm {
             (s.lnp.clone(), s.constructor.clone())
         };
         let p = self.alloc(Object::new(Some(object_proto), ObjectKind::Ordinary));
-        self.obj_mut(p).props = PropertyMap::with_shape(constructor, &[Property::data(Value::Object(id), HIDDEN)]);
+        self.obj_mut(p).props.replace_keeping_flags(PropertyMap::with_shape(constructor, &[Property::data(Value::Object(id), HIDDEN)]));
         self.obj_mut(id).props.end_lazy_fn(lnp, Property::data(Value::Object(p), WRITABLE));
     }
 
@@ -5783,7 +5783,7 @@ impl Realm {
             ObjectKind::Proxy { .. } | ObjectKind::Array { .. } | ObjectKind::String(_) | ObjectKind::TypedArray(_) | ObjectKind::ModuleNamespace(_) | ObjectKind::MappedArguments(_) => {
                 Ok(self.get_own_property_any(c, k)?.map(|p| p.enumerable()).unwrap_or(false))
             }
-            _ if obj.indexed => Ok(self.get_own_property(c, k).map(|p| p.enumerable()).unwrap_or(false)),
+            _ if obj.indexed() => Ok(self.get_own_property(c, k).map(|p| p.enumerable()).unwrap_or(false)),
             _ => Ok(obj.props.get(k).map(|p| p.enumerable()).unwrap_or(false)),
         }
     }

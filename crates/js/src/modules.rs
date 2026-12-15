@@ -776,7 +776,7 @@ impl Realm {
         }
         let tag = if deferred { "Deferred Module" } else { "Module" };
         self.define_property(ns, PropertyKey::Symbol(SYM_TO_STRING_TAG), Value::str(tag), 0);
-        self.obj_mut(ns).extensible = false;
+        self.obj_mut(ns).set_extensible(false);
         let object = self.obj_mut(ns);
         object.kind = ObjectKind::ModuleNamespace(deferred.then_some(id));
         if deferred {
