@@ -226,6 +226,8 @@ const GC_GROWTH: usize = 200;
 const GC_SLICE_OBJECTS: usize = 2048;
 const GC_SLICE_BYTES: isize = 512 << 10;
 /// Idle time shorter than this is left alone.
+/// A cycle that frees at least this many objects, leaving at most an eighth of the table alive, is followed by one more.
+const GC_FOLLOWUP_MIN_FREED: usize = 200_000;
 const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// `RH_GC_STRESS=1`: a whole collection at every safe point.
@@ -417,6 +419,10 @@ pub struct Realm {
     /// An idle-time cycle was requested ([`Realm::request_idle_gc`]); read
     /// only by `gc_idle`.
     gc_idle_requested: bool,
+    /// Collect once more after a big cycle that freed most of a large table (see
+    /// [`Realm::gc_followup_pending`]); only for realms that ask (`gc_followup_enabled`).
+    pub gc_followup_enabled: bool,
+    gc_followup: bool,
     /// A cycle finished since the object table was last trimmed
     /// ([`Heap::trim_slots`], done in idle time).
     gc_trim_pending: bool,
@@ -755,6 +761,8 @@ impl Realm {
             gc_external_bytes: 0,
             gc_external_due: false,
             gc_idle_requested: false,
+            gc_followup_enabled: false,
+            gc_followup: false,
             compactor: None,
             last_compaction: None,
             gc_bytes_budget: GC_MIN_BYTES,
@@ -1397,6 +1405,15 @@ impl Realm {
         // Sites of sources that died are forgotten (their arrays are no longer roots).
         self.template_cache.retain(|_, (_, _, w)| w.alive());
         let freed = self.heap.last_freed;
+        // A cycle that freed most of a large table leaves its survivors spread over
+        // slot numbers that were just in use (the objects made at the end of the
+        // burst, mostly garbage by the time the next cycle runs): one more cycle
+        // then lets the table's empty tail go. Never a second one for that, and
+        // none once a follow-up has run.
+        let was_followup = std::mem::take(&mut self.gc_followup);
+        if self.gc_followup_enabled && !was_followup && freed >= GC_FOLLOWUP_MIN_FREED && self.heap.live_count * 8 <= self.heap.len() {
+            self.gc_followup = true;
+        }
         let g = self.gcx.growth;
         // The objects allocated while an incremental cycle ran are all kept
         // by it (allocated black), so a busy page's count after the cycle
@@ -1650,7 +1667,7 @@ impl Realm {
                     self.gc_trim_pending = false;
                     self.heap.trim_slots();
                 }
-                if !self.gc_idle_requested && !self.gc_due(1, 2) {
+                if !self.gc_idle_requested && !self.gc_followup && !self.gc_due(1, 2) {
                     return false;
                 }
             }
@@ -1677,6 +1694,13 @@ impl Realm {
     /// pause). The request is dropped when that cycle finishes.
     pub fn request_idle_gc(&mut self) {
         self.gc_idle_requested = true;
+    }
+
+    /// One more cycle is wanted after the last one, which freed most of a large
+    /// table (see `gc_cycle_done`); run by `gc_idle`. The host should offer idle
+    /// slices until this is false again.
+    pub fn gc_followup_pending(&self) -> bool {
+        self.gc_followup
     }
 
     /// Result of the last finished compaction pass.

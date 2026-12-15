@@ -350,6 +350,12 @@ impl ScriptHost {
         self.agent.realm_mut().heap.phase() != rabbithole_js::heap::GcPhase::Idle
     }
 
+    /// Collector work is left for this worker's heap: a cycle under way, or the
+    /// one more cycle that follows a big one (it needs ticks to be offered).
+    pub(crate) fn gc_work_pending(&self) -> bool {
+        self.gc_cycle_running() || self.agent.realm_mut().gc_followup_pending()
+    }
+
     /// Idle-time collector work for the workers' heaps (see `Realm::gc_idle`,
     /// which refuses a realm with a frame or a native on its stack); returns
     /// whether collector work remains. Pending cycles and the table trim that
@@ -441,7 +447,7 @@ impl ScriptHost {
                     if ran_task {
                         w.host.gc_between_tasks(std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
                         w.gc_last = Some(std::time::Instant::now());
-                    } else if w.host.gc_cycle_running() {
+                    } else if w.host.gc_work_pending() {
                         // A cycle that has started goes on from the ordinary tick, not only
                         // from the page's idle time (a busy page has none): a slice of about a
                         // tenth of the time since the last one, between 1 and 8 ms. At most
@@ -645,7 +651,7 @@ impl ScriptHost {
     pub(crate) fn workers_next_due(&self) -> Option<f64> {
         let startup_poll = (!self.pending_workers.is_empty()).then(|| self.state.borrow().last_tick + 10.0);
         // A worker collection under way needs ticks to go on (see `pump_workers`).
-        let collecting = self.workers.iter().any(|w| w.host.gc_cycle_running()).then(|| self.state.borrow().last_tick + 16.0);
+        let collecting = self.workers.iter().any(|w| w.host.gc_work_pending()).then(|| self.state.borrow().last_tick + 16.0);
         let startup_poll = match (startup_poll, collecting) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

@@ -476,6 +476,7 @@ impl ScriptHost {
 
     /// `worker`: (name, shared, id) for a worker realm.
     pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>, shared: Option<&Agent>) -> ScriptHost {
+        let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
         let service_scope = service_worker::is_worker(&service_context);
         let (agent, index) = match shared {
@@ -634,6 +635,8 @@ impl ScriptHost {
             });
         }
         let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), service_workers: service_registry };
+        // A worker's heap gets one more cycle after a big burst (see `Realm::gc_followup_pending`).
+        host.agent.realm_mut().gc_followup_enabled = is_worker;
         {
             let _h = HostGuard::enter(env, &host);
             let realm = host.agent.realm_mut();

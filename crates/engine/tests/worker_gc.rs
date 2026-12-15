@@ -220,6 +220,24 @@ fn executor_garbage_is_collected(drive: Drive) {
     let h = worker_heap(&engine, &mut page);
     eprintln!("worker heap clean after {ticks} ticks in {:?}: live {} slots {}", started.elapsed(), h["live_objects"], h["slots"]);
     assert!(clean, "the garbage of the executor was collected after the task ({ticks} ticks, {:?}): {h}", started.elapsed());
+    // The table follows: one more cycle after the big one lets its empty tail go.
+    let shrinking = Instant::now();
+    let mut table_ticks = 0;
+    loop {
+        let _ = engine.tick(&mut page);
+        if drive == Drive::WithIdleTime {
+            engine.idle_gc(&mut page, Instant::now() + Duration::from_millis(4));
+        }
+        table_ticks += 1;
+        let h = worker_heap(&engine, &mut page);
+        let (live, slots) = (h["live_objects"].as_u64().unwrap(), h["slots"].as_u64().unwrap());
+        if slots <= live * 4 + 50_000 {
+            eprintln!("worker table near its live size after {table_ticks} more ticks in {:?}: live {live} slots {slots}", shrinking.elapsed());
+            break;
+        }
+        assert!(shrinking.elapsed() < Duration::from_secs(30), "the table of the quiet worker shrank: live {live}, slots {slots}: {h}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 2 2"));
     if drive != Drive::BusyPage {
         // Once the heap is clean nothing keeps the page ticking for the worker's sake.
