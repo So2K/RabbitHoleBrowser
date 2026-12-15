@@ -706,8 +706,8 @@ impl PropertyMap {
 
     /// Install `new` as the keys and values, keeping the object's own
     /// flags (extensible, indexed, [[IsHTMLDDA]], class tag) and its
-    /// watched state: a watched map that changes key set advances the
-    /// prototype epoch, as every other key-set change does.
+    /// watched state. The values buffer is always a new one, so a watched
+    /// map advances the prototype epoch whatever the new id is.
     pub fn replace_keeping_flags(&mut self, new: PropertyMap) {
         let mut new = new;
         let watched = self.in_chain();
@@ -1205,6 +1205,18 @@ mod tests {
     use super::*;
     use crate::value::Value;
 
+    /// Whether `f` leaves the epoch alone at least once in many tries. The
+    /// epoch is process-wide and other tests of the suite advance it, so a
+    /// single comparison could fail for a reason that is not `f`; code that
+    /// advanced it on every call would fail all the tries.
+    fn epoch_stays(mut f: impl FnMut()) -> bool {
+        (0..1000).any(|_| {
+            let e = proto_epoch();
+            f();
+            proto_epoch() == e
+        })
+    }
+
     fn key(i: usize) -> PropertyKey {
         PropertyKey::str(&format!("k{i}"))
     }
@@ -1214,7 +1226,7 @@ mod tests {
 
     /// Native caches keep raw pointers into a watched map's values: moving
     /// them (a trim) must advance the epoch those caches check.
-    /// Run alone (`--exact`): other tests advance the same counter.
+    /// Other tests advance the same counter, so this only checks that it moved.
     #[test]
     fn trim_of_a_watched_map_advances_the_epoch() {
         let mut m = PropertyMap::new();
@@ -1347,8 +1359,7 @@ mod tests {
     /// A watched map advances the epoch whenever its key set or storage
     /// changes, even if the new id happens to equal the old one (the id
     /// counter wrapped to the same value). Replacing the value of an existing
-    /// key still does not advance it. Run alone (`--exact`): the epoch is
-    /// process-wide.
+    /// key still does not advance it.
     #[test]
     fn watched_map_advances_the_epoch_when_the_id_repeats() {
         let k = |s: &str| PropertyKey::str(s);
@@ -1374,9 +1385,25 @@ mod tests {
         assert_eq!(m.shape_id(), id, "the id repeated");
         assert_ne!(proto_epoch(), e, "shape mode: a new key must advance the epoch");
         // An existing key's value changes without moving anything.
+        assert!(
+            epoch_stays(|| {
+                m.insert(k("rep_s0"), prop(5));
+                d.insert(k("rep_d0"), prop(5));
+            }),
+            "replacing a value must keep the caches"
+        );
+    }
+
+    /// Replacing a watched map by one with the same shape still advances the
+    /// epoch (its values buffer is new); an unwatched map does not.
+    #[test]
+    fn replacing_a_watched_map_advances_the_epoch_even_with_the_same_shape() {
+        let mut w = PropertyMap::new();
+        w.mark_in_chain();
         let e = proto_epoch();
-        m.insert(k("rep_s0"), prop(5));
-        d.insert(k("rep_d0"), prop(5));
-        assert_eq!(proto_epoch(), e, "replacing a value must keep the caches");
+        w.replace_keeping_flags(PropertyMap::new());
+        assert_ne!(proto_epoch(), e, "watched: the epoch must advance");
+        let mut u = PropertyMap::new();
+        assert!(epoch_stays(|| u.replace_keeping_flags(PropertyMap::new())), "unwatched: nothing to invalidate");
     }
 }
