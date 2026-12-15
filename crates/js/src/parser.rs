@@ -184,6 +184,7 @@ fn parse_lazy_body_with(f: &Function, lb: &LazyBody, validation: Option<std::syn
         skipped: false,
         lazy_src: Some(lb.source.clone()),
         no_skip_until: 0,
+        eager_end: 0,
         in_job: validation.is_some(),
         known_blocks,
         skip_blocks: None,
@@ -201,6 +202,67 @@ fn parse_lazy_body_with(f: &Function, lb: &LazyBody, validation: Option<std::syn
     }
     crate::early::check_lazy_body(f, lb, &r.0, r.1)?;
     Ok(r)
+}
+
+/// Parse again the function whose text is `source[span]`, parsed before
+/// in the context `info` describes (the function's tree was not kept, see
+/// [`crate::compiler::LazyCode`]). The body is parsed in full. Early
+/// errors are not checked again: the first parse of the script did. `pos`
+/// and `is_async` are the function's own; the result must match them and
+/// the span exactly, else the source is not the one that was parsed.
+pub fn reparse_function(source: &std::rc::Rc<str>, span: (u32, u32), pos: Pos, is_async: bool, info: ReparseInfo) -> Result<std::rc::Rc<Function>, ParseError> {
+    let bad = |what: &str| ParseError { message: format!("Cannot parse the function again ({what})"), line: pos.line, column: pos.column };
+    if info.kind == ReparseKind::None || span.0 >= span.1 || span.1 as usize > source.len() || !source.is_char_boundary(span.0 as usize) {
+        return Err(bad("no source"));
+    }
+    let f = info.flags;
+    let mut p = Parser::new(source, f & REPARSE_MODULE != 0)?;
+    p.lx.restore(&crate::lexer::LexerState::at(span.0 as usize, info.line, info.line_start as usize));
+    p.tok = p.lx.next_token()?;
+    p.prev_end = span.0 as usize;
+    p.prev_line = info.line;
+    p.ctx = Context {
+        in_function: f & REPARSE_IN_FUNCTION != 0,
+        in_generator: f & REPARSE_GENERATOR != 0,
+        in_async: f & REPARSE_ASYNC != 0,
+        in_loop: false,
+        in_switch: false,
+        strict: f & REPARSE_STRICT != 0,
+        is_module: f & REPARSE_MODULE != 0,
+        labels: Vec::new(),
+        in_class_body: f & REPARSE_CLASS_BODY != 0,
+        super_call_ok: f & REPARSE_SUPER_CALL != 0,
+        super_prop_ok: f & REPARSE_SUPER_PROP != 0,
+    };
+    p.no_in = f & REPARSE_NO_IN != 0;
+    p.lazy = f & REPARSE_LAZY != 0 && lazy_parse_enabled();
+    p.lazy_src = Some(source.clone());
+    p.eager_end = span.1 as usize;
+    let func: std::rc::Rc<Function> = match info.kind {
+        ReparseKind::FunctionDecl | ReparseKind::FunctionExpr => {
+            if p.is_ident("async") && p.tok.start == span.0 as usize {
+                p.advance()?;
+            }
+            std::rc::Rc::new(p.parse_function(is_async, info.kind == ReparseKind::FunctionExpr, info.kind == ReparseKind::FunctionDecl)?)
+        }
+        ReparseKind::Arrow => match p.parse_assignment()?.kind {
+            ExprKind::Arrow(f) => f,
+            _ => return Err(bad("not an arrow function")),
+        },
+        ReparseKind::ObjectMethod => match p.parse_object_property()? {
+            ObjectProperty::Property { value: PropertyValue::Method(f) | PropertyValue::Getter(f) | PropertyValue::Setter(f), .. } => f,
+            _ => return Err(bad("not a method")),
+        },
+        ReparseKind::ClassMethod => match p.parse_class_member_rest(pos, f & REPARSE_STATIC != 0, f & REPARSE_DERIVED != 0)? {
+            ClassMember::Method { value, .. } | ClassMember::Getter { value, .. } | ClassMember::Setter { value, .. } => value,
+            _ => return Err(bad("not a method")),
+        },
+        ReparseKind::None => unreachable!(),
+    };
+    if p.prev_end != span.1 as usize || func.span != span || func.pos != pos || func.is_async != is_async {
+        return Err(bad("source mismatch"));
+    }
+    Ok(func)
 }
 
 /// Parse a standalone expression (used by the engine for `eval`-like
@@ -282,6 +344,9 @@ pub struct Parser<'a> {
     /// End of the last body found too short to skip: the bodies nested in
     /// it are shorter still, no need to pre-scan them.
     no_skip_until: usize,
+    /// Reparsing a function (see [`reparse_function`]): the body ending at
+    /// this offset is parsed in full, never skipped (0: none).
+    eager_end: usize,
     /// Skipped bodies are handed to the parallel early-error check of
     /// this script (see [`crate::validate`]).
     validation: Option<std::sync::Arc<crate::validate::Batch>>,
@@ -444,6 +509,7 @@ impl<'a> Parser<'a> {
             skipped: false,
             lazy_src: None,
                 no_skip_until: 0,
+            eager_end: 0,
             in_job: false,
             known_blocks: Vec::new(),
             skip_blocks: None,
@@ -2064,6 +2130,7 @@ impl<'a> Parser<'a> {
             super_prop_ok: self.ctx.super_prop_ok,
         };
         let no_in = self.no_in;
+        let reparse = self.reparse_info(ReparseKind::Arrow, &self.ctx, span_start as usize, pos, 0);
         let simple = params.iter().all(|p| matches!(p.pattern, Pattern::Identifier(_)) && !p.rest);
         let (body, strict) = self.with_ctx(ctx, |p| {
             if p.is_punct("{") {
@@ -2085,6 +2152,7 @@ impl<'a> Parser<'a> {
             pos,
             span: (span_start, self.prev_end as u32),
             self_binding: false,
+            reparse,
         };
         self.submit_skipped(&f);
         Ok(Expr { pos, kind: ExprKind::Arrow(std::rc::Rc::new(f)) })
@@ -2847,8 +2915,10 @@ impl<'a> Parser<'a> {
             return Err(self.error_at(pos, "Private names are not allowed in object literals"));
         }
         if self.is_punct("(") {
+            let outer = self.ctx.clone();
             let mut f = self.parse_method_function(pos, is_async, is_generator, accessor, false)?;
             f.span = (start, self.prev_end as u32);
+            f.reparse = self.reparse_info(ReparseKind::ObjectMethod, &outer, start as usize, pos, 0);
             let value = match accessor {
                 Some(true) => PropertyValue::Getter(std::rc::Rc::new(f)),
                 Some(false) => PropertyValue::Setter(std::rc::Rc::new(f)),
@@ -2939,10 +3009,37 @@ impl<'a> Parser<'a> {
                 pos,
                 span: (0, 0),
                 self_binding: false,
+                reparse: ReparseInfo::NONE,
             };
             p.submit_skipped(&f);
             Ok(f)
         })
+    }
+
+    /// How to parse the function starting at `start` (token position `pos`)
+    /// again: see [`ReparseInfo`]. `outer` is the context around it.
+    fn reparse_info(&self, kind: ReparseKind, outer: &Context, start: usize, pos: Pos, extra: u16) -> ReparseInfo {
+        let mut flags = extra;
+        let mut set = |c: bool, bit: u16| {
+            if c {
+                flags |= bit;
+            }
+        };
+        set(outer.strict, REPARSE_STRICT);
+        set(outer.is_module, REPARSE_MODULE);
+        set(outer.in_class_body, REPARSE_CLASS_BODY);
+        set(outer.super_call_ok, REPARSE_SUPER_CALL);
+        set(outer.super_prop_ok, REPARSE_SUPER_PROP);
+        set(outer.in_generator, REPARSE_GENERATOR);
+        set(outer.in_async, REPARSE_ASYNC);
+        set(outer.in_function, REPARSE_IN_FUNCTION);
+        set(self.no_in, REPARSE_NO_IN);
+        set(self.lazy, REPARSE_LAZY);
+        let col = pos.column as usize;
+        if col == 0 || col > start + 1 || start > u32::MAX as usize {
+            return ReparseInfo::NONE;
+        }
+        ReparseInfo { kind, flags, line: pos.line, line_start: (start + 1 - col) as u32 }
     }
 
     /// `{ body }` of a function: skipped by the pre-parser when lazy
@@ -3000,7 +3097,7 @@ impl<'a> Parser<'a> {
             None => self.lx.skip_function_body(),
         };
         let Some(sk) = sk else { return Ok(None) };
-        if sk.end.pos() - open_start < LAZY_MIN_BODY || (sk.use_strict && !simple_params) {
+        if sk.end.pos() == self.eager_end || sk.end.pos() - open_start < LAZY_MIN_BODY || (sk.use_strict && !simple_params) {
             // Small (or an early error to report): parse it now.
             if sk.end.pos() - open_start < LAZY_MIN_BODY {
                 self.no_skip_until = sk.end.pos();
@@ -3074,6 +3171,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_async: bool, is_expression: bool, is_declaration: bool) -> PResult<Function> {
         let pos = self.tok.pos;
         let mut start = self.tok.start as u32;
+        let tok_start = start;
         if is_async {
             // The source text (toString) starts at `async`.
             let before = self.lx.source()[..start as usize].trim_end();
@@ -3107,6 +3205,24 @@ impl<'a> Parser<'a> {
             Some(n?)
         };
         let name_is_some = name.is_some();
+        let kind = if is_declaration {
+            ReparseKind::FunctionDecl
+        } else if is_expression {
+            ReparseKind::FunctionExpr
+        } else {
+            ReparseKind::None
+        };
+        let reparse = if kind == ReparseKind::None || (start != tok_start && self.lx.source()[start as usize..tok_start as usize].contains(['\n', '\r', '\u{2028}', '\u{2029}'])) {
+            ReparseInfo::NONE
+        } else {
+            // (`pos` is the `function` token: its line start is the one of
+            // `async` too when no line break lies between them.)
+            let mut ri = self.reparse_info(kind, &self.ctx, tok_start as usize, pos, 0);
+            if ri.kind != ReparseKind::None && start != tok_start && (ri.line_start as usize) > start as usize {
+                ri = ReparseInfo::NONE;
+            }
+            ri
+        };
         let ctx = Context {
             in_function: true,
             in_generator: is_generator,
@@ -3136,6 +3252,7 @@ impl<'a> Parser<'a> {
                 pos,
                 span: (start, p.prev_end as u32),
                 self_binding: is_expression && name_is_some,
+                reparse,
             };
             p.submit_skipped(&f);
             Ok(f)
@@ -3218,7 +3335,14 @@ impl<'a> Parser<'a> {
                 self.restore(snap);
             }
         }
+        self.parse_class_member_rest(pos, is_static, derived)
+    }
+
+    /// A class element after its `static` modifier. `pos` is where the
+    /// element starts, `static` included.
+    fn parse_class_member_rest(&mut self, pos: Pos, is_static: bool, derived: bool) -> PResult<ClassMember> {
         let start = self.tok.start as u32;
+        let start_pos = self.tok.pos;
         let mut is_async = false;
         let mut is_generator = false;
         let mut accessor: Option<bool> = None;
@@ -3257,8 +3381,11 @@ impl<'a> Parser<'a> {
                 let f = self.parse_method_function(pos, false, false, None, derived)?;
                 return Ok(ClassMember::Constructor(f));
             }
+            let outer = self.ctx.clone();
             let mut f = self.parse_method_function(pos, is_async, is_generator, accessor, false)?;
             f.span = (start, self.prev_end as u32);
+            let extra = (if is_static { REPARSE_STATIC } else { 0 }) | (if derived { REPARSE_DERIVED } else { 0 });
+            f.reparse = self.reparse_info(ReparseKind::ClassMethod, &outer, start as usize, start_pos, extra);
             return Ok(match accessor {
                 Some(true) => ClassMember::Getter { key, value: std::rc::Rc::new(f), is_static },
                 Some(false) => ClassMember::Setter { key, value: std::rc::Rc::new(f), is_static },

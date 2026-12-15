@@ -57,6 +57,13 @@ pub struct CodeCensus {
     pub ic_bytes: usize,
     pub misc_bytes: usize,
     pub stub_bytes: usize,
+    /// Lazy stubs that keep only a source span to parse their function
+    /// again (count), and those that keep a tree (the parameters and the
+    /// skipped body's record: count, estimated bytes, included in
+    /// `stub_bytes`).
+    pub stub_spans: usize,
+    pub stub_trees: usize,
+    pub stub_tree_bytes: usize,
     /// Scope views kept by lazy stubs (count, estimated bytes; counted once).
     pub scope_views: usize,
     pub scope_view_bytes: usize,
@@ -367,6 +374,11 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
         let mut stub = 0usize;
         if let Some(lz) = &f.lazy {
             stub = lz.census_bytes();
+            let (spans, tree) = lz.census_func();
+            stub += tree;
+            c.code.stub_spans += spans;
+            c.code.stub_trees += 1 - spans;
+            c.code.stub_tree_bytes += tree;
             if let Some(scope) = lz.census_scope() {
                 let (n, bytes) = scope.census_chain(&mut sh.scope_views);
                 c.code.scope_views += n;

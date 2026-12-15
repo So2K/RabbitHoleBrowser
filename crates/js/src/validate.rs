@@ -104,7 +104,7 @@ impl BodyJob {
             strict: self.strict,
             pos: self.pos,
             span: (0, 0),
-            self_binding: self.self_binding,
+            self_binding: self.self_binding, reparse: crate::ast::ReparseInfo::NONE,
         };
         crate::parser::validate_lazy_body(&f, &lb, batch, self.blocks)
     }

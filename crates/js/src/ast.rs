@@ -525,7 +525,57 @@ pub struct Function {
     /// inside its own body. A declaration's name lives in the enclosing
     /// scope and is an ordinary (assignable) binding.
     pub self_binding: bool,
+    /// How to parse this function again from its source text (see
+    /// [`ReparseInfo`]); `ReparseInfo::NONE` when that is not possible.
+    pub reparse: ReparseInfo,
 }
+
+/// What the parser needs to parse one function again from the source text
+/// at its span, given the same context it was parsed in. Lets lazily
+/// compiled code drop the tree of a function that was parsed in full and
+/// rebuild it on its first call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReparseInfo {
+    pub kind: ReparseKind,
+    /// `REPARSE_*` bits of the enclosing parse context.
+    pub flags: u16,
+    /// Line, and byte offset of the start of that line, at `span.0`.
+    pub line: u32,
+    pub line_start: u32,
+}
+
+impl ReparseInfo {
+    pub const NONE: ReparseInfo = ReparseInfo { kind: ReparseKind::None, flags: 0, line: 0, line_start: 0 };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseKind {
+    None,
+    /// `function` declaration (also `async` / generator forms).
+    FunctionDecl,
+    /// `function` expression.
+    FunctionExpr,
+    Arrow,
+    /// Object literal method, getter or setter.
+    ObjectMethod,
+    /// Class method, getter or setter (not the constructor).
+    ClassMethod,
+}
+
+pub const REPARSE_STRICT: u16 = 1;
+pub const REPARSE_MODULE: u16 = 2;
+pub const REPARSE_CLASS_BODY: u16 = 4;
+pub const REPARSE_SUPER_CALL: u16 = 8;
+pub const REPARSE_SUPER_PROP: u16 = 16;
+pub const REPARSE_GENERATOR: u16 = 32;
+pub const REPARSE_ASYNC: u16 = 64;
+pub const REPARSE_IN_FUNCTION: u16 = 128;
+pub const REPARSE_NO_IN: u16 = 256;
+/// The class method is `static`; `derived`: its class has a superclass.
+pub const REPARSE_STATIC: u16 = 512;
+pub const REPARSE_DERIVED: u16 = 1024;
+/// The source was parsed lazily (long script): nested bodies are skipped.
+pub const REPARSE_LAZY: u16 = 2048;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {

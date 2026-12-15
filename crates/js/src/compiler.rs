@@ -172,7 +172,7 @@ pub struct LazyCode {
     /// The function this one is a [`FunctionCode::fresh_copy`] of: it
     /// compiles there (once for all copies) and the result is copied.
     shared: Option<Rc<FunctionCode>>,
-    func: Rc<Function>,
+    func: LazyFn,
     name: String,
     env: Option<Rc<LazyScope>>,
     parent_strict: bool,
@@ -183,6 +183,31 @@ pub struct LazyCode {
     /// See [`Compiler::outer_ctx`].
     outer_ctx: (bool, bool, bool, bool),
 }
+
+/// The syntax tree of a lazy function, or how to get it again.
+#[derive(Debug, Clone)]
+enum LazyFn {
+    /// Kept: its body is itself lazy (the tree is just the parameters and
+    /// a [`crate::ast::LazyBody`]), or it cannot be parsed again.
+    Tree(Rc<Function>),
+    /// Dropped: the function is parsed again from the source at the span
+    /// of its code when it is first called (or called again after code
+    /// flushing). Early errors were found by the first parse.
+    Span { span: (u32, u32), pos: Pos, is_async: bool, self_binding: bool, info: crate::ast::ReparseInfo },
+}
+
+/// Functions parsed in full are dropped from lazy stubs and parsed again
+/// when they run (on unless `RH_KEEP_AST` is set).
+fn reparse_enabled() -> bool {
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_KEEP_AST").is_none());
+    ON.with(|l| *l)
+}
+
+/// Number of functions parsed again from source (reporting, tests).
+pub fn reparse_count() -> u64 {
+    REPARSES.load(std::sync::atomic::Ordering::Relaxed)
+}
+static REPARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl CScope {
     fn new(materialized: bool, is_function: bool) -> CScope {
@@ -432,6 +457,41 @@ impl LazyCode {
     pub(crate) fn census_bytes(&self) -> usize {
         std::mem::size_of::<LazyCode>() + self.name.capacity()
     }
+    /// What the stub keeps of its function: `(span records, tree bytes)`.
+    /// A tree is only the parameters and the skipped body's record (name
+    /// list included); estimated from the sizes of the nodes.
+    pub(crate) fn census_func(&self) -> (usize, usize) {
+        match &self.func {
+            LazyFn::Span { .. } => (1, 0),
+            LazyFn::Tree(f) => {
+                let mut b = std::mem::size_of::<Function>() + 2 * std::mem::size_of::<usize>();
+                b += f.params.capacity() * std::mem::size_of::<Param>();
+                if let FunctionBody::Lazy(lb) = &f.body {
+                    b += std::mem::size_of::<crate::ast::LazyBody>() + 2 * std::mem::size_of::<usize>();
+                    b += lb.names.len() * std::mem::size_of::<crate::ast::Name>();
+                }
+                (0, b)
+            }
+        }
+    }
+    /// The function to compile: its kept tree, or parsed again from source.
+    fn function(&self, code: &FunctionCode) -> CResult<Rc<Function>> {
+        match &self.func {
+            LazyFn::Tree(f) => Ok(f.clone()),
+            LazyFn::Span { span, pos, is_async, self_binding, info } => {
+                REPARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut f = crate::parser::reparse_function(&self.source, *span, *pos, *is_async, *info).map_err(|e| CompileError {
+                    message: format!("{} ({}:{}:{})", e.message, code.filename, e.line, e.column),
+                    pos: Pos { line: e.line, column: e.column },
+                })?;
+                // (The `Function` constructor clears it after parsing.)
+                if f.self_binding != *self_binding {
+                    Rc::make_mut(&mut f).self_binding = *self_binding;
+                }
+                Ok(f)
+            }
+        }
+    }
     pub(crate) fn census_scope(&self) -> Option<&Rc<LazyScope>> {
         self.env.as_ref()
     }
@@ -458,6 +518,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         let _ = shared.shared_code.set(compiled.clone());
         return Ok(FunctionCode::fresh_copy(&compiled));
     }
+    let func = lz.function(code)?;
     let mut c = Compiler {
         completion: false,
         fns: Vec::new(),
@@ -470,7 +531,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         captures: CaptureMap::default(),
         internal_error: None,
         outer: lz.env.clone(),
-        eager_root: Rc::as_ptr(&lz.func),
+        eager_root: Rc::as_ptr(&func),
         lazy: true,
         outer_ctx: lz.outer_ctx,
     };
@@ -484,7 +545,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         // Known while compiling the body (direct eval's `super` checks).
         c.pending_tweak = Some(Box::new(|fl: &mut CodeFlags| fl.is_method = true));
     }
-    let idx = c.compile_function(&lz.func, Some(&lz.name))?;
+    let idx = c.compile_function(&func, Some(&lz.name))?;
     c.check_internal()?;
     let mut parent = c.fns.pop().unwrap();
     if code.flags.is_method {
@@ -942,9 +1003,23 @@ impl Compiler {
             param_count += 1;
         }
         let env = self.env_snapshot();
+        // A function parsed in full is dropped and parsed again on its
+        // first call; one whose body is skipped keeps only its parameters
+        // and the skipped body's record (its names).
+        let span = f.span;
+        let func = if reparse_enabled()
+            && f.reparse.kind != crate::ast::ReparseKind::None
+            && span.1 > span.0
+            && span.1 as usize <= self.source.len()
+            && !matches!(f.body, FunctionBody::Lazy(_))
+        {
+            LazyFn::Span { span, pos: f.pos, is_async: f.is_async, self_binding: f.self_binding, info: f.reparse }
+        } else {
+            LazyFn::Tree(f.clone())
+        };
         let lazy = LazyCode {
             shared: None,
-            func: f.clone(),
+            func,
             name: fname.clone(),
             env,
             parent_strict,
@@ -5027,7 +5102,7 @@ impl Compiler {
                         strict: true,
                         pos: c.pos,
                         span: (0, 0),
-                        self_binding: false,
+                        self_binding: false, reparse: crate::ast::ReparseInfo::NONE,
                     };
                     self.emit(Op::Swap); // proto ctor
                     self.emit(Op::Dup); // proto ctor ctor
@@ -5074,7 +5149,7 @@ impl Compiler {
                     optional: false,
                 } }) });
             }
-            let f = Function { name: None, params: vec![], body: FunctionBody::Block(stmts), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false };
+            let f = Function { name: None, params: vec![], body: FunctionBody::Block(stmts), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false, reparse: crate::ast::ReparseInfo::NONE };
             let idx = self.compile_function_with(&f, Some(""), |fl| {
                 fl.is_field_init = true;
                 fl.is_method = true;
@@ -5125,7 +5200,7 @@ impl Compiler {
             strict: true,
             pos: e.pos,
             span: (0, 0),
-            self_binding: false,
+            self_binding: false, reparse: crate::ast::ReparseInfo::NONE,
         });
         let idx = self.compile_function_rc(&f, None)?;
         self.emit(Op::MakeClosure(idx));
@@ -5148,7 +5223,7 @@ impl Compiler {
         // initializer as method called with this=ctor
         let pos = self.fs_ref().cur_pos;
         let value_expr = value.clone().unwrap_or(Expr { pos, kind: ExprKind::Undefined });
-        let f = Function { name: None, params: vec![], body: FunctionBody::Expr(Box::new(value_expr)), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false };
+        let f = Function { name: None, params: vec![], body: FunctionBody::Expr(Box::new(value_expr)), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false, reparse: crate::ast::ReparseInfo::NONE };
         let key_name = match key {
             PropertyKey::Identifier(n) | PropertyKey::String(n) => Some(n.clone()),
             _ => None,
@@ -5246,10 +5321,10 @@ fn synth_constructor(derived: bool, pos: Pos) -> Function {
             strict: true,
             pos,
             span: (0, 0),
-            self_binding: false,
+            self_binding: false, reparse: crate::ast::ReparseInfo::NONE,
         }
     } else {
-        Function { name: None, params: vec![], body: FunctionBody::Block(vec![]), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false }
+        Function { name: None, params: vec![], body: FunctionBody::Block(vec![]), is_arrow: false, is_async: false, is_generator: false, strict: true, pos, span: (0, 0), self_binding: false, reparse: crate::ast::ReparseInfo::NONE }
     }
 }
 

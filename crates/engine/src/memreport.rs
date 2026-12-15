@@ -158,6 +158,10 @@ fn code_detail(c: &rabbithole_script::js::heap::HeapCensus) -> Value {
     put("ic_bytes", json!(k.ic_bytes));
     put("misc_bytes", json!(k.misc_bytes));
     put("stub_bytes", json!(k.stub_bytes));
+    put("stub_spans", json!(k.stub_spans));
+    put("reparses", json!(rabbithole_script::js::compiler::reparse_count()));
+    put("stub_trees", json!(k.stub_trees));
+    put("stub_tree_bytes", json!(k.stub_tree_bytes));
     put("scope_views", json!(k.scope_views));
     put("scope_view_bytes", json!(k.scope_view_bytes));
     put("sources", json!(k.sources));
