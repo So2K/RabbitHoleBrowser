@@ -251,6 +251,36 @@ pub fn about_text() -> String {
     out
 }
 
+/// Bytes of decoded pictures held in the video queues of this process.
+static QUEUED_FRAME_BYTES: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// One video thread's share of [`queued_frame_bytes`].
+#[derive(Default)]
+pub struct FrameBytes(i64);
+
+impl FrameBytes {
+    /// The thread's queue holds `bytes` now.
+    pub fn set(&mut self, bytes: usize) {
+        let b = bytes as i64;
+        if b != self.0 {
+            QUEUED_FRAME_BYTES.fetch_add(b - self.0, Relaxed);
+            self.0 = b;
+        }
+    }
+}
+
+impl Drop for FrameBytes {
+    fn drop(&mut self) {
+        QUEUED_FRAME_BYTES.fetch_sub(self.0, Relaxed);
+    }
+}
+
+/// Decoded pictures queued in this process's video players (not counting each
+/// element's current picture, which the page holds).
+pub fn queued_frame_bytes() -> usize {
+    QUEUED_FRAME_BYTES.load(Relaxed).max(0) as usize
+}
+
 /// Video decoders alive in this process (each `run_video` thread holds one).
 static LIVE_DECODERS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 

@@ -1063,6 +1063,7 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
 
 fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Option<MseHandle>, mut dec: Box<dyn crate::video::VideoDecoder>, mut built: (String, Vec<u8>)) {
     let mut decode_work = Duration::ZERO;
+    let mut frame_bytes = crate::perf::FrameBytes::default();
     let mut queue: VecDeque<VideoFrame> = VecDeque::new();
     let mut gen = u64::MAX;
     let mut need_key = true;
@@ -1128,7 +1129,12 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             drop(v);
             if let Some(wake) = wake { wake(); }
         }
-        if queue.len() >= 4 {
+        // A paused video that shows its picture keeps only the next one: full
+        // size pictures are megabytes each (a parked or paused video holds
+        // little memory; playback restarts from the decoder's position).
+        frame_bytes.set(queue.iter().map(|f| f.rgba.len()).sum());
+        let hold = if presented && !shared.ctl().playing { 1 } else { 4 };
+        if queue.len() >= hold {
             std::thread::sleep(Duration::from_millis(4));
             continue;
         }

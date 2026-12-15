@@ -254,10 +254,11 @@ impl Engine {
         let fonts = self.fonts.memory_detail();
         let caches = self.loader.cache_detail();
         let mse = rabbithole_script::media_mse::buffered_bytes();
+        let video_queued = rabbithole_script::perf::queued_frame_bytes();
         let fonts_acc = fonts.distinct_sfnt_bytes + fonts.bundled.fontdue_estimate + fonts.web.fontdue_estimate + fonts.system.fontdue_estimate + fonts.glyph_bytes + fonts.shaping_run_bytes + fonts.color_glyph_bytes;
         // Cached images a page holds are in that page's census already.
         let caches_acc = caches.css_bytes + caches.font_unshared_bytes + caches.integrity_bytes + caches.http_mem_bytes + caches.image_unreferenced_bytes;
-        let shared_acc = fonts_acc + caches_acc + mse;
+        let shared_acc = fonts_acc + caches_acc + mse + video_queued;
         let process = ProcessMemory::read();
         let live = rabbithole_script::js::alloc::process_bytes_in_use().max(0) as usize;
         let accounted = tab_accounted + shared_acc;
@@ -269,6 +270,7 @@ impl Engine {
                 "allocator_live_bytes": live,
                 "thread_net_bytes": rabbithole_script::js::alloc::thread_bytes_in_use(),
                 "mse_buffered_bytes": mse,
+                "video_queued_frame_bytes": video_queued,
                 "js_live_objects": js_objects, "js_slots": js_slots,
             },
             "tabs": tab_values,
