@@ -507,15 +507,20 @@ impl LazyCode {
 pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
     let lz = code.lazy.as_ref().expect("not a lazy function");
     if let Some(shared) = &lz.shared {
-        let compiled = match shared.shared_code.get().cloned().or_else(|| shared.compiled_code()) {
-            Some(c) => c,
+        let compiled = match shared.shared_code.get() {
+            Some(c) => c.clone(),
             None => {
-                let c = compile_lazy(shared)?;
-                shared.set_compiled(&c);
-                c
+                let c = match shared.compiled_code() {
+                    Some(c) => c,
+                    None => compile_lazy(shared)?,
+                };
+                // The code kept for the copies carries no origin: with one it
+                // would own `shared`, which owns it, and neither would free.
+                let master = if c.origin.get().is_some() { FunctionCode::fresh_copy(&c) } else { c };
+                let _ = shared.shared_code.set(master.clone());
+                master
             }
         };
-        let _ = shared.shared_code.set(compiled.clone());
         return Ok(FunctionCode::fresh_copy_in(&compiled, &code.filename));
     }
     let func = lz.function(code)?;

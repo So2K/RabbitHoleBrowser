@@ -136,6 +136,22 @@ fn template_identity_survives_closure_death() {
 }
 
 #[test]
+fn shared_lazy_function_and_its_code_free_together() {
+    use rabbithole_js::bytecode::FunctionCode;
+    if std::env::var_os("RH_EAGER_COMPILE").is_some() {
+        return;
+    }
+    let mut r = Realm::new();
+    let script = r.compile("(function () { return 1; })", "s.js", false).unwrap();
+    let stub = std::rc::Rc::downgrade(&script.functions[0]);
+    assert!(script.functions[0].lazy.is_some(), "a lazy function");
+    let copy = FunctionCode::fresh_copy(&script);
+    let compiled = rabbithole_js::compiler::compile_lazy(&copy.functions[0]).unwrap();
+    drop((script, copy, compiled));
+    assert!(stub.upgrade().is_none(), "the shared function was freed with its code");
+}
+
+#[test]
 fn template_identity_survives_flush_of_enclosing_functions() {
     if std::env::var_os("RH_EAGER_COMPILE").is_some() || std::env::var_os("RH_NO_FLUSH").is_some() {
         return;
