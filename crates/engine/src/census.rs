@@ -340,6 +340,17 @@ impl Page {
                 c.js.push((label.clone(), realm.heap_census()));
                 c.gc.push(realm.gc_pacing_report());
             }
+            // Workers run in heaps of their own, which no page's realm reaches.
+            // Each heap is listed once (`heaps`), under its page's label. The
+            // census sizes objects with per-kind formulas, so the page total
+            // can exceed the allocator's live bytes by a few MB (about 1-2 % of
+            // a big worker heap in practice) without any heap being counted twice.
+            host.for_each_worker_realm(&mut |id, realm| {
+                if heaps.insert(&realm.heap as *const _ as usize) {
+                    c.js.push((format!("{label}/worker{id}"), realm.heap_census()));
+                    c.gc.push(realm.gc_pacing_report());
+                }
+            });
         }
         for (i, child) in self.frames.children.iter_mut().enumerate() {
             if let Some(p) = child.page.as_mut() {

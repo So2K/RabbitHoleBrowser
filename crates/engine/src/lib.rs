@@ -227,6 +227,13 @@ impl Page {
                 m.js_slots += slots;
                 m.thread_bytes = m.thread_bytes.max(bytes);
             }
+            host.for_each_worker_realm(&mut |_, realm| {
+                if heaps.insert(&realm.heap as *const _ as usize) {
+                    let (live, slots, _) = realm.heap_report();
+                    m.js_live_objects += live;
+                    m.js_slots += slots;
+                }
+            });
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {

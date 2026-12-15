@@ -317,6 +317,16 @@ impl ScriptHost {
         ScriptHost::new_inner(env, Some((name.to_string(), shared, id)), None)
     }
 
+    /// Call `f` with the id and realm of every dedicated or shared worker
+    /// this host runs, nested workers included (their heaps are no page's
+    /// realms, so the memory report reaches them through here).
+    pub fn for_each_worker_realm(&mut self, f: &mut dyn FnMut(u32, &mut Realm)) {
+        for w in self.workers.iter_mut() {
+            f(w.id, w.host.realm());
+            w.host.for_each_worker_realm(f);
+        }
+    }
+
     /// Start requested workers, deliver messages in both directions and run
     /// the workers' timers. Returns whether anything ran.
     pub fn pump_workers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
