@@ -56,6 +56,15 @@ pub struct PageCensus {
     pub sheet_declarations: usize,
     pub sheet_tokens: usize,
     pub sheet_bytes: usize,
+    /// Rule index (`RuleIndex`): indexed rules (one per selector), bytes of
+    /// the index records and lookup tables, and bytes of the selectors and
+    /// declaration blocks the index shares with sheets that the sheet pass
+    /// did not see (the UA sheet). Shared data is counted once.
+    pub index_rules: usize,
+    pub index_bytes: usize,
+    pub index_shared_bytes: usize,
+    /// Pointers already counted (selector lists, declaration blocks).
+    pub(crate) seen_css: HashSet<usize>,
     /// Script sources the page keeps (inline and fetched): count and the
     /// capacity of their strings.
     pub scripts: usize,
@@ -78,6 +87,8 @@ impl PageCensus {
         self.dom_bytes
             + self.style_bytes
             + self.sheet_bytes
+            + self.index_bytes
+            + self.index_shared_bytes
             + self.script_source_bytes
             + self.layout_bytes
             + self.display_bytes
@@ -98,6 +109,12 @@ impl PageCensus {
         }
         v.push(format!("dom nodes={} bytes={} text={} attrs={} (Node={}B)", self.dom_nodes, self.dom_bytes, self.dom_text_bytes, self.dom_attr_bytes, self.size_dom_node));
         v.push(format!("style unique={} bytes={} (ComputedStyle={}B)", self.styles, self.style_bytes, self.size_computed_style));
+        v.push(format!(
+            "css sizes Rule={}B StyleRule={}B Selector={}B Compound={}B Pseudo={}B AttrSelector={}B Declaration={}B Token={}B",
+            size_of::<Rule>(), size_of::<rabbithole_css::StyleRule>(), size_of::<rabbithole_css::Selector>(), size_of::<rabbithole_css::selector::Compound>(),
+            size_of::<rabbithole_css::selector::Pseudo>(), size_of::<rabbithole_css::selector::AttrSelector>(), size_of::<rabbithole_css::Declaration>(), size_of::<rabbithole_css::Token>()
+        ));
+        v.push(format!("cssindex rules={} bytes={} shared_with_ua_sheet={}", self.index_rules, self.index_bytes, self.index_shared_bytes));
         v.push(format!(
             "sheets={} rules={} selectors={} declarations={} tokens={} bytes~{}; scripts={} source_bytes={}; background_images={} bytes={}",
             self.sheets, self.sheet_rules, self.sheet_selectors, self.sheet_declarations, self.sheet_tokens, self.sheet_bytes, self.scripts, self.script_source_bytes, self.background_images, self.background_image_bytes
@@ -124,26 +141,80 @@ impl PageCensus {
     }
 }
 
-fn count_rules(rules: &[Rule], c: &mut PageCensus) {
-    use rabbithole_css::{Declaration, Token};
-    let decls = |d: &[Declaration], c: &mut PageCensus| {
-        c.sheet_bytes += d.len() * size_of::<Declaration>();
-        for x in d {
-            c.sheet_declarations += 1;
-            c.sheet_tokens += x.value.len();
-            c.sheet_bytes += x.name.capacity() + x.value.capacity() * size_of::<Token>();
+fn selectors_heap(sels: &[rabbithole_css::Selector], cap: usize, seen: &mut HashSet<usize>) -> usize {
+    use rabbithole_css::selector::{Compound, Combinator, Pseudo};
+    fn compound(c: &Compound, seen: &mut HashSet<usize>) -> usize {
+        let strings = |v: &[String]| v.iter().map(String::capacity).sum::<usize>();
+        let mut b = c.tag.as_ref().map_or(0, String::capacity) + c.id.as_ref().map_or(0, String::capacity);
+        b += c.classes.capacity() * size_of::<String>() + strings(&c.classes);
+        b += c.attrs.capacity() * size_of::<rabbithole_css::selector::AttrSelector>();
+        b += c.attrs.iter().map(|a| a.name.capacity() + a.value.capacity()).sum::<usize>();
+        b += c.pseudos.capacity() * size_of::<Pseudo>();
+        for p in &c.pseudos {
+            b += match p {
+                Pseudo::NthChildOf(_, _, l) | Pseudo::NthLastChildOf(_, _, l) | Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(l) | Pseudo::HostContext(l) | Pseudo::Slotted(l) => list(l, l.capacity(), seen),
+                Pseudo::Nesting(a) => {
+                    if seen.insert(Arc::as_ptr(a) as usize) { size_of::<Vec<rabbithole_css::Selector>>() + 16 + list(a, a.capacity(), seen) } else { 0 }
+                }
+                Pseudo::Has(v) => v.capacity() * size_of::<(Combinator, rabbithole_css::Selector)>() + v.iter().map(|(_, s)| one(s, seen)).sum::<usize>(),
+                Pseudo::Lang(v) | Pseudo::Part(v) => v.capacity() * size_of::<String>() + strings(v),
+                Pseudo::Heading(v) => v.capacity() * size_of::<i32>(),
+                _ => 0,
+            };
         }
+        b
+    }
+    fn one(s: &rabbithole_css::Selector, seen: &mut HashSet<usize>) -> usize {
+        s.compounds.capacity() * size_of::<Compound>() + s.combinators.capacity() * size_of::<Combinator>() + s.compounds.iter().map(|c| compound(c, seen)).sum::<usize>()
+    }
+    fn list(l: &[rabbithole_css::Selector], cap: usize, seen: &mut HashSet<usize>) -> usize {
+        cap * size_of::<rabbithole_css::Selector>() + l.iter().map(|s| one(s, seen)).sum::<usize>()
+    }
+    list(sels, cap, seen)
+}
+
+fn token_heap(t: &rabbithole_css::Token) -> usize {
+    use rabbithole_css::Token;
+    match t {
+        Token::Ident(s) | Token::Function(s) | Token::AtKeyword(s) | Token::Hash(s) | Token::String(s) | Token::Url(s) | Token::Dimension(_, s) => s.capacity(),
+        _ => 0,
+    }
+}
+
+fn decl_block_heap(d: &[rabbithole_css::Declaration]) -> usize {
+    use rabbithole_css::{Declaration, Token};
+    d.len() * size_of::<Declaration>() + d.iter().map(|x| x.name.capacity() + x.value.capacity() * size_of::<Token>() + x.value.iter().map(token_heap).sum::<usize>()).sum::<usize>()
+}
+
+/// Count a selector list and a declaration block once, whoever shares them.
+fn count_shared(sels: &Arc<Vec<rabbithole_css::Selector>>, decls: &Arc<[rabbithole_css::Declaration]>, c: &mut PageCensus) -> usize {
+    let mut bytes = 0;
+    if c.seen_css.insert(Arc::as_ptr(sels) as usize) {
+        c.sheet_selectors += sels.len();
+        bytes += size_of::<Vec<rabbithole_css::Selector>>() + 16 + selectors_heap(&sels[..], sels.capacity(), &mut c.seen_css);
+    }
+    if c.seen_css.insert(Arc::as_ptr(decls) as *const rabbithole_css::Declaration as usize) {
+        c.sheet_declarations += decls.len();
+        c.sheet_tokens += decls.iter().map(|d| d.value.len()).sum::<usize>();
+        bytes += 16 + decl_block_heap(decls);
+    }
+    bytes
+}
+
+fn count_rules(rules: &[Rule], c: &mut PageCensus) {
+    use rabbithole_css::Declaration;
+    let decls = |d: &[Declaration], c: &mut PageCensus| {
+        c.sheet_declarations += d.len();
+        c.sheet_tokens += d.iter().map(|x| x.value.len()).sum::<usize>();
+        c.sheet_bytes += decl_block_heap(d);
     };
     c.sheet_bytes += rules.len() * size_of::<Rule>();
     for r in rules {
         match r {
             Rule::Style(st) => {
                 c.sheet_rules += 1;
-                c.sheet_selectors += st.selectors.len();
-                for sel in &st.selectors {
-                    c.sheet_bytes += size_of::<rabbithole_css::Selector>() + sel.compounds.capacity() * (size_of::<rabbithole_css::selector::Compound>() + 64) + sel.combinators.capacity();
-                }
-                decls(&st.declarations, c);
+                let b = count_shared(&st.selectors, &st.declarations, c);
+                c.sheet_bytes += b;
             }
             Rule::Media { rules, .. } | Rule::Supports { rules, .. } => count_rules(rules, c),
             Rule::FontFace(d) | Rule::ColorProfile { declarations: d, .. } | Rule::PositionTry { declarations: d, .. } | Rule::Property { declarations: d, .. } => decls(d, c),
@@ -226,6 +297,23 @@ impl Page {
             if seen_sheets.insert(Arc::as_ptr(&sh.rules) as usize) {
                 count_rules(&sh.rules, c);
             }
+        }
+        if let Some(engine) = self.incr.style_engine() {
+            let mut shared = 0;
+            let seen = std::mem::take(&mut c.seen_css);
+            let mut fresh: Vec<(Arc<Vec<rabbithole_css::Selector>>, Arc<[rabbithole_css::Declaration]>)> = Vec::new();
+            let (rules, bytes) = engine.index_memory(&mut |s, d| {
+                if !seen.contains(&(Arc::as_ptr(s) as usize)) || !seen.contains(&(Arc::as_ptr(d) as *const rabbithole_css::Declaration as usize)) {
+                    fresh.push((s.clone(), d.clone()));
+                }
+            });
+            c.seen_css = seen;
+            for (s, d) in &fresh {
+                shared += count_shared(s, d, c);
+            }
+            c.index_rules += rules;
+            c.index_bytes += bytes;
+            c.index_shared_bytes += shared;
         }
         for sc in &self.scripts {
             c.scripts += 1;

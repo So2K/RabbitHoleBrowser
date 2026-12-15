@@ -494,7 +494,10 @@ impl<'a> SelectorParser<'a> {
                 Some(Token::Comma) => {
                     self.pos += 1;
                 }
-                None => return Some(list),
+                None => {
+                    list.shrink_to_fit();
+                    return Some(list);
+                }
                 _ => return None,
             }
         }
@@ -546,6 +549,8 @@ impl<'a> SelectorParser<'a> {
             }
         }
         let pseudo_element = compounds.last_mut().and_then(|c| c.pseudo_element.take());
+        compounds.shrink_to_fit();
+        combinators.shrink_to_fit();
         Some(Selector {
             compounds,
             combinators,
@@ -656,6 +661,9 @@ impl<'a> SelectorParser<'a> {
             return None;
         }
         self.vt_last = vt != 0;
+        c.classes.shrink_to_fit();
+        c.attrs.shrink_to_fit();
+        c.pseudos.shrink_to_fit();
         Some(c)
     }
 

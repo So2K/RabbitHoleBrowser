@@ -44,11 +44,27 @@ enum Rank {
     UaImportant = 7,
 }
 
+/// One selector of a parsed rule's list, shared with the sheet instead of
+/// cloned.
+pub(crate) struct SharedSelector {
+    list: std::sync::Arc<Vec<Selector>>,
+    idx: u32,
+}
+
+impl SharedSelector {
+    pub(crate) fn list(&self) -> &std::sync::Arc<Vec<Selector>> { &self.list }
+}
+
+impl std::ops::Deref for SharedSelector {
+    type Target = Selector;
+    fn deref(&self) -> &Selector { &self.list[self.idx as usize] }
+}
+
 pub(crate) struct IndexedRule {
     pub(crate) is_ua: bool,
-    pub(crate) selector: Selector,
+    pub(crate) selector: SharedSelector,
     pub(crate) specificity: Specificity,
-    pub(crate) decls: Rc<[Declaration]>,
+    pub(crate) decls: std::sync::Arc<[Declaration]>,
     /// Base URL of the sheet the rule came from.
     pub(crate) base: Option<Rc<str>>,
     /// Bloom-filter hashes of compounds that must match ancestors of the
@@ -161,6 +177,22 @@ pub(crate) struct RuleIndex {
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
+impl RuleIndex {
+    /// Bytes owned by the index itself (rule records, lookup tables); the
+    /// selectors and declarations it points at belong to the sheets.
+    fn own_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let table = |m: &FxMap<String, Vec<usize>>| -> usize {
+            m.capacity() * (size_of::<(String, Vec<usize>)>() + 1)
+                + m.iter().map(|(k, v)| k.capacity() + v.capacity() * size_of::<usize>()).sum::<usize>()
+        };
+        self.rules.capacity() * size_of::<IndexedRule>()
+            + table(&self.by_id) + table(&self.by_class) + table(&self.by_tag) + table(&self.by_attr)
+            + (self.universal.capacity() + self.top_layer.capacity() + self.host.capacity() + self.slotted.capacity() + self.part.capacity()) * size_of::<usize>()
+            + self.functions.capacity() * size_of::<(String, (u32, std::sync::Arc<FunctionRule>))>()
+    }
+}
+
 /// What [`ScopeIndex::insert_doc_sheets`] changed.
 pub(crate) struct InsertedSheets {
     /// The subject of every new rule has one of these.
@@ -179,7 +211,7 @@ fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
     if style.layer.is_some() || style.scopes.is_some() {
         return false;
     }
-    for sel in &style.selectors {
+    for sel in style.selectors.iter() {
         if is_slotted_selector(sel) || is_part_selector(sel) || is_host_selector(sel) || rabbithole_css::selector::may_match_host(sel) {
             return false;
         }
@@ -281,15 +313,15 @@ impl RuleIndex {
     fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize) {
         for rule in rules {
             let layer = rule.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(0);
-            let decls: Rc<[Declaration]> = Rc::from(rule.declarations.as_slice());
+            let decls = rule.declarations.clone();
             let uses_attr = rule.flags & rabbithole_css::RULE_USES_ATTR != 0;
             let uses_rollback = rule.flags & rabbithole_css::RULE_USES_ROLLBACK != 0;
             let uses_custom_function = rule.flags & rabbithole_css::RULE_USES_CUSTOM_FUNCTION != 0;
-            for sel in &rule.selectors {
+            for (sel_idx, sel) in rule.selectors.iter().enumerate() {
                 let idx = self.rules.len();
                 self.rules.push(IndexedRule {
                     is_ua,
-                    selector: sel.clone(),
+                    selector: SharedSelector { list: rule.selectors.clone(), idx: sel_idx as u32 },
                     specificity: sel.specificity(),
                     decls: decls.clone(),
                     base: base.clone(),
@@ -422,6 +454,21 @@ pub(crate) struct ScopeIndex {
 }
 
 impl ScopeIndex {
+    /// Rule records and tables of every index, and a visit of the shared
+    /// selector list and declaration block of each indexed rule.
+    pub(crate) fn memory(&self, visit: &mut dyn FnMut(&std::sync::Arc<Vec<Selector>>, &std::sync::Arc<[Declaration]>)) -> (usize, usize) {
+        let (mut rules, mut bytes) = (0, 0);
+        for ix in std::iter::once(&self.doc).chain(std::iter::once(&self.ua_only)).chain(self.shadow.iter()) {
+            rules += ix.rules.len();
+            bytes += ix.own_bytes();
+            for r in &ix.rules {
+                visit(r.selector.list(), &r.decls);
+            }
+        }
+        bytes += self.by_root.capacity() * (std::mem::size_of::<(NodeId, usize)>() + 1);
+        (rules, bytes)
+    }
+
     /// Index the document-level sheets of `author` (plus the UA sheet) for
     /// `env`: the rule index and the source ids of the sheets in order.
     fn build_doc(author: &[Stylesheet], env: &MediaEnv, ua_rules: &[&StyleRule]) -> (RuleIndex, Vec<u64>, Vec<(std::sync::Arc<Vec<Rule>>, Option<String>)>) {

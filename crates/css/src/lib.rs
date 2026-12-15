@@ -22,8 +22,10 @@ pub struct Declaration {
 
 #[derive(Debug, Clone)]
 pub struct StyleRule {
-    pub selectors: Vec<Selector>,
-    pub declarations: Vec<Declaration>,
+    /// Shared with the nesting context and with the style engine's rule index.
+    pub selectors: std::sync::Arc<Vec<Selector>>,
+    /// Exact-size block shared with the style engine's rule index.
+    pub declarations: std::sync::Arc<[Declaration]>,
     /// Cascade layer (`@layer`, dotted for nested layers); `None` for
     /// unlayered rules. A rule without selectors only records a layer's
     /// place in the layer order (`@layer a, b;`).
@@ -745,7 +747,7 @@ impl<'a> Parser<'a> {
                                         format!("#anon{n}")
                                     });
                                     // Register the layer even when it is empty.
-                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }));
+                                    rules.push(Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }));
                                     assign_layer(&mut inner_rules, &name);
                                     rules.extend(inner_rules);
                                 }
@@ -846,7 +848,7 @@ impl<'a> Parser<'a> {
                             if name == "layer" && parent.is_none() {
                                 // `@layer a, b;` fixes the order of layers.
                                 for n in layer_names(prelude) {
-                                    rules.push(Rule::Style(StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: Some(std::sync::Arc::from(n.as_str())), container: None, scopes: None, flags: 0 }));
+                                    rules.push(Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(n.as_str())), container: None, scopes: None, flags: 0 }));
                                 }
                             }
                         }
@@ -939,7 +941,7 @@ impl<'a> Parser<'a> {
                 if !declarations.is_empty() {
                     let declarations = std::mem::take(&mut declarations);
                     let flags = rule_flags(&declarations);
-                    rules.push(Rule::Style(StyleRule { selectors: parent.selectors.as_ref().clone(), declarations, layer: None, container: None, scopes: None, flags }));
+                    rules.push(Rule::Style(StyleRule { selectors: parent.selectors.clone(), declarations: declarations.into(), layer: None, container: None, scopes: None, flags }));
                 }
                 rules.extend(sub.parse_rule_context(false, Some(parent.clone()), depth + 1));
             } else {
@@ -948,7 +950,7 @@ impl<'a> Parser<'a> {
         }
         if !declarations.is_empty() {
             let flags = rule_flags(&declarations);
-            rules.push(Rule::Style(StyleRule { selectors: parent.selectors.as_ref().clone(), declarations, layer: None, container: None, scopes: None, flags }));
+            rules.push(Rule::Style(StyleRule { selectors: parent.selectors.clone(), declarations: declarations.into(), layer: None, container: None, scopes: None, flags }));
         }
         rules
     }
@@ -1034,6 +1036,7 @@ impl<'a> Parser<'a> {
                     if value.is_empty() || !function::valid_calls(&value) {
                         continue;
                     }
+                    value.shrink_to_fit();
                     decls.push(Declaration {
                         name,
                         value,

@@ -1212,6 +1212,15 @@ pub struct RestyleOutcome {
     pub previous: Vec<Option<Rc<ComputedStyle>>>,
 }
 
+impl StyleEngine {
+    /// Memory of the rule index: (rules, bytes of the index itself). `visit`
+    /// sees the selector list and declaration block each rule shares with
+    /// its sheet, so a caller can count them once.
+    pub fn index_memory(&self, visit: &mut dyn FnMut(&std::sync::Arc<Vec<Selector>>, &std::sync::Arc<[rabbithole_css::Declaration]>)) -> (usize, usize) {
+        self.index.memory(visit)
+    }
+}
+
 /// Persistent style resolution state for one document.
 pub struct StyleEngine {
     index: ScopeIndex,

@@ -3348,7 +3348,7 @@ fn discovery_groups(doc: &Document, sheets: &[Stylesheet]) -> Option<[bool; 7]> 
         for r in rules {
             match r {
                 Rule::Style(sr) => {
-                    for d in &sr.declarations {
+                    for d in sr.declarations.iter() {
                         if let Some(g) = discovery_group(&d.name) {
                             if !res[g as usize] && may_reference_resource(&d.value) {
                                 res[g as usize] = true;
@@ -3456,9 +3456,9 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
                 Rule::Style(sr) => {
                     let declarations: Vec<rabbithole_css::Declaration> = sr.declarations.iter().filter(|d| keep(&d.name) || (vars && d.name.starts_with("--"))).cloned().collect();
                     if !declarations.is_empty() {
-                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: sr.selectors.clone(), declarations, layer: sr.layer.clone(), container: sr.container.clone(), scopes: sr.scopes.clone(), flags: sr.flags }));
+                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: sr.selectors.clone(), declarations: declarations.into(), layer: sr.layer.clone(), container: sr.container.clone(), scopes: sr.scopes.clone(), flags: sr.flags }));
                     } else if sr.layer.is_some() {
-                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Vec::new(), declarations: Vec::new(), layer: sr.layer.clone(), container: None, scopes: None, flags: 0 }));
+                        out.push(Rule::Style(rabbithole_css::StyleRule { selectors: Default::default(), declarations: Default::default(), layer: sr.layer.clone(), container: None, scopes: None, flags: 0 }));
                     }
                 }
                 Rule::Media { query, rules } => out.push(Rule::Media { query: query.clone(), rules: filter(rules, vars, keep) }),
@@ -3519,7 +3519,9 @@ fn rebase_rules(rules: Vec<Rule>, base: &str) -> Vec<Rule> {
         .into_iter()
         .map(|r| match r {
             Rule::Style(mut s) => {
-                rewrite(&mut s.declarations, base);
+                let mut declarations = s.declarations.to_vec();
+                rewrite(&mut declarations, base);
+                s.declarations = declarations.into();
                 Rule::Style(s)
             }
             Rule::Media { query, rules } => Rule::Media { query, rules: rebase_rules(rules, base) },

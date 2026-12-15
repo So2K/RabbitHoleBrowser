@@ -312,7 +312,7 @@ impl<'a> Builder<'a> {
         let mut matched: Vec<(Specificity, usize, &StyleRule)> = Vec::new();
         for (order, rule) in self.rules.iter().enumerate() {
             let mut best: Option<Specificity> = None;
-            for sel in &rule.selectors {
+            for sel in rule.selectors.iter() {
                 if sel.pseudo_element.is_some() {
                     continue;
                 }
@@ -330,7 +330,7 @@ impl<'a> Builder<'a> {
         matched.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut important: Vec<(&str, String)> = Vec::new();
         for (_, _, rule) in &matched {
-            for d in &rule.declarations {
+            for d in rule.declarations.iter() {
                 let v = tokens_to_string(&d.value);
                 if d.important {
                     important.push((d.name.as_str(), v));
@@ -1184,7 +1184,7 @@ pub fn root_background(doc: &Document, root: NodeId) -> Option<Color> {
     }
     for rule in &rules {
         if rule.selectors.iter().any(|sel| sel.pseudo_element.is_none() && matches(sel, doc, root)) {
-            for d in &rule.declarations {
+            for d in rule.declarations.iter() {
                 take(&d.name, tokens_to_string(&d.value));
             }
         }
