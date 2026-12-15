@@ -1755,6 +1755,39 @@ mod scrollbar_tests {
         app
     }
 
+    fn overlay_app(tag: &str) -> App {
+        let mut app = app(tag, 1.0);
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(Default::default());
+        app
+    }
+
+    #[test]
+    fn performance_overlay_lets_scrolling_through_and_sits_below_the_banner() {
+        let _guard = lock();
+        let mut plain = app("overlay-input-off", 1.0);
+        let mut on = overlay_app("overlay-input-on");
+        let area = on.chrome().page_area();
+        let (rect, _, _) = on.perf_overlay_layout(area).expect("box laid out");
+        assert!(rect.x >= area.x && rect.right() <= area.right() && rect.y >= area.y && rect.bottom() <= area.bottom(), "inside the page area");
+        // The pointer is over the box: the wheel scrolls the page exactly as without the box.
+        let (x, y) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        for a in [&mut plain, &mut on] {
+            a.cursor = winit::dpi::PhysicalPosition::new(x as f64, y as f64);
+            a.handle_wheel(winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -120.0)));
+        }
+        assert!(on.tabs[0].scroll.1 > 0.0);
+        assert_eq!(on.tabs[0].scroll, plain.tabs[0].scroll, "the box takes no scrolling");
+        // The scrollbar track under the box's row is still the page's.
+        let track = |a: &App| a.page_scrollbar().map(|b| (b.track.x, b.track.y, b.track.w, b.track.h));
+        assert_eq!(track(&on), track(&plain));
+        // A crash banner has buttons: the box goes below it.
+        on.crash_banner = Some("report".into());
+        let bar = on.crash_bar().expect("banner").0;
+        let (below, _, _) = on.perf_overlay_layout(area).unwrap();
+        assert!(below.y >= bar.bottom(), "the banner's buttons stay visible");
+    }
+
     fn move_to(app: &mut App, x: f32, y: f32) {
         app.cursor = winit::dpi::PhysicalPosition::new(x as f64, y as f64);
         app.handle_cursor_moved();

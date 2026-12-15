@@ -43,6 +43,9 @@ impl App {
             #[cfg(target_os = "android")]
             { self.surface_geometry = Some((nw, nh)); }
         }
+        if self.settings.performance_overlay && self.real_redraw.replace(false) {
+            self.perf_frames.record(std::time::Instant::now());
+        }
         use rabbithole_engine::script::perf::{self, Counter};
         // Android: the present thread copies the canvas into the window
         // buffer. Otherwise (or after it failed) the UI does it below.
@@ -210,6 +213,7 @@ impl App {
         self.draw_toasts(area);
         self.draw_status_bar();
         self.draw_stats(area);
+        self.draw_perf_overlay(area);
         self.draw_popups();
         scrollstats::end(Stat::UiChromeUs, st);
         picture

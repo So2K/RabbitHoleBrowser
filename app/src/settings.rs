@@ -113,6 +113,8 @@ pub struct Settings {
     pub smooth_scrolling: bool,
     /// Automatic handling of cookie-consent dialogs.
     pub cookie_consent: ConsentMode,
+    /// Show memory, CPU and frame rate over the page (off by default).
+    pub performance_overlay: bool,
 }
 
 impl Default for Settings {
@@ -133,6 +135,7 @@ impl Default for Settings {
             show_bookmarks_bar: false,
             smooth_scrolling: true,
             cookie_consent: ConsentMode::Off,
+            performance_overlay: false,
         }
     }
 }
@@ -145,7 +148,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -161,6 +164,7 @@ impl Settings {
             b(self.show_bookmarks_bar),
             b(self.smooth_scrolling),
             self.cookie_consent.id(),
+            b(self.performance_overlay),
         )
     }
 
@@ -210,6 +214,7 @@ impl Settings {
             }
             "show_bookmarks_bar" => self.show_bookmarks_bar = on,
             "smooth_scrolling" => self.smooth_scrolling = on,
+            "performance_overlay" => self.performance_overlay = on,
             "cookie_consent" => match ConsentMode::from_id(v) {
                 Some(m) => self.cookie_consent = m,
                 None => return false,
@@ -250,6 +255,7 @@ mod tests {
             show_bookmarks_bar: true,
             smooth_scrolling: false,
             cookie_consent: ConsentMode::Reject,
+            performance_overlay: true,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());

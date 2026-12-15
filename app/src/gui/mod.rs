@@ -44,6 +44,7 @@ mod site_navigation;
 pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
+mod overlay;
 pub mod scrollstats;
 pub mod stats;
 pub mod tab;
@@ -151,6 +152,8 @@ pub enum UserEvent {
     /// redraw waited for (nothing else changed).
     #[cfg(target_os = "android")]
     PresentDone,
+    /// The performance overlay's sampler has a new snapshot.
+    Perf(Box<perfstat::Snapshot>),
     /// A background job finished; the closure runs on the UI thread.
     Task(Box<dyn FnOnce(&mut App) + Send>),
 }
@@ -233,6 +236,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
     let mut app = App::new(start_urls, options, profile, proxy_sink(proxy.clone()));
     app.lists_dir = lists_dir;
     app.proxy = Some(proxy);
+    app.apply_perf_overlay();
     #[cfg(target_os = "android")]
     {
         memlog::apply_device_limits(&app.engine.loader);
@@ -390,6 +394,13 @@ pub struct App {
     pub(crate) stats: UiStats,
     /// Show the frame-time overlay (Ctrl+Shift+U).
     pub(crate) show_stats: bool,
+    /// The performance overlay's sampler (running only while the setting is on).
+    pub(crate) perf_sampler: Option<overlay::Sampler>,
+    pub(crate) perf_snapshot: Option<perfstat::Snapshot>,
+    /// Frames presented, for the overlay's FPS.
+    pub(crate) perf_frames: perfstat::FrameMeter,
+    /// A redraw other than the overlay's own was asked for since the last one.
+    pub(crate) real_redraw: std::cell::Cell<bool>,
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
@@ -526,6 +537,10 @@ impl App {
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
+            perf_sampler: None,
+            perf_snapshot: None,
+            perf_frames: Default::default(),
+            real_redraw: std::cell::Cell::new(false),
             evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
@@ -695,6 +710,7 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        self.real_redraw.set(true);
         // Android: a parked redraw runs when the present thread returns a
         // canvas buffer. Asking again before that would spin the loop.
         #[cfg(target_os = "android")]
@@ -816,6 +832,7 @@ impl App {
                 let i = self.active;
                 self.sync_view(i);
             }
+            "performance_overlay" => self.apply_perf_overlay(),
             _ => {}
         }
         self.request_redraw();
@@ -3380,6 +3397,9 @@ impl App {
 /// cache key where it shows them. Any other message may (downloads,
 /// settings...) and draws it again.
 fn keeps_toolbar(event: &UserEvent) -> bool {
+    if matches!(event, UserEvent::Perf(_)) {
+        return true;
+    }
     let UserEvent::Content { msg, .. } = event else { return false };
     #[cfg(target_os = "android")]
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
@@ -3507,6 +3527,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "android")]
             UserEvent::PresentDone => {}
             UserEvent::Task(f) => f(self),
+            UserEvent::Perf(snapshot) => self.on_perf_snapshot(*snapshot),
             #[cfg(target_os = "android")]
             UserEvent::IsolationConfirmed => {
                 if crate::lab::regular() && !self.options.private && !self.is_backgrounded() {
