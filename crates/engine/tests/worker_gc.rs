@@ -178,22 +178,64 @@ fn worker_garbage_is_collected_between_tasks_and_state_survives() {
     run(false, false);
 }
 
-#[test]
-fn garbage_made_inside_a_promise_executor_is_collected_after_the_task() {
+/// What drives the page after a worker task made 1.6 million objects of garbage.
+#[derive(Clone, Copy, PartialEq)]
+enum Drive {
+    /// Only `engine.tick` (no idle time at all).
+    TicksOnly,
+    /// `engine.tick` and `engine.idle_gc` between ticks (what the app does when idle).
+    WithIdleTime,
+    /// `engine.tick` only, while a page script keeps the thread busy with short tasks back to back.
+    BusyPage,
+}
+
+/// Run the executor churn in the worker and wait for its heap to get clean.
+fn executor_garbage_is_collected(drive: Drive) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let origin = serve();
     let mut engine = new_engine();
     let mut page = open(&mut engine, &origin, "/page");
     tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
     say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 1 1"));
+    if drive == Drive::BusyPage {
+        // Short tasks back to back, never idle: the thread is saturated.
+        engine.eval_in_page(&mut page, "(function spin() { var t = Date.now(); while (Date.now() - t < 3) {} setTimeout(spin, 0); })();");
+    }
     say(&mut engine, &mut page, false, "churnp", &|t| t.contains("churnedp 800000 1"));
-    for _ in 0..60 {
+    let started = Instant::now();
+    let mut ticks = 0;
+    let mut clean = false;
+    while started.elapsed() < Duration::from_secs(60) {
         let _ = engine.tick(&mut page);
-        std::thread::sleep(Duration::from_millis(5));
+        if drive == Drive::WithIdleTime {
+            engine.idle_gc(&mut page, Instant::now() + Duration::from_millis(4));
+        }
+        ticks += 1;
+        if worker_heap(&engine, &mut page)["live_objects"].as_u64().unwrap() < 100_000 {
+            clean = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
     let h = worker_heap(&engine, &mut page);
-    assert!(h["live_objects"].as_u64().unwrap() < 100_000, "the garbage of the executor was collected once the task ended: {h}");
+    eprintln!("worker heap clean after {ticks} ticks in {:?}: live {} slots {}", started.elapsed(), h["live_objects"], h["slots"]);
+    assert!(clean, "the garbage of the executor was collected after the task ({ticks} ticks, {:?}): {h}", started.elapsed());
     say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 2 2"));
+}
+
+#[test]
+fn garbage_made_inside_a_promise_executor_is_collected_after_the_task() {
+    executor_garbage_is_collected(Drive::TicksOnly);
+}
+
+#[test]
+fn executor_garbage_is_collected_with_idle_time() {
+    executor_garbage_is_collected(Drive::WithIdleTime);
+}
+
+#[test]
+fn executor_garbage_is_collected_on_a_busy_page_without_idle_time() {
+    executor_garbage_is_collected(Drive::BusyPage);
 }
 
 #[test]

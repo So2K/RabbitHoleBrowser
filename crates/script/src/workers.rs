@@ -62,6 +62,8 @@ pub(crate) struct WorkerInstance {
     doc: Document,
     inbox: Vec<String>,
     errors: Rc<RefCell<Vec<String>>>,
+    /// When the collector last worked for this worker's heap (see `ScriptHost::gc_between_tasks`).
+    gc_last: Option<std::time::Instant>,
 }
 
 struct WorkerStart {
@@ -313,6 +315,8 @@ fn error_message(message: &str, url: &str) -> String {
 
 /// How long the collector may work for a worker between two of its tasks.
 const WORKER_GC_SLICE_MS: u64 = 4;
+/// The most the collector works for a worker's heap in one go (the longest pause it adds).
+const WORKER_GC_MAX_SLICE_MS: u64 = 8;
 
 impl ScriptHost {
     /// Create the realm of a worker whose script is at `url`.
@@ -331,14 +335,19 @@ impl ScriptHost {
     /// by the worker's own safe points). `Realm::gc_idle` itself refuses to
     /// run with a frame or a native on the worker's stack or the collector
     /// blocked.
-    pub(crate) fn gc_between_tasks(&mut self) {
+    pub(crate) fn gc_between_tasks(&mut self, budget: std::time::Duration) {
         let realm = self.agent.realm_mut();
         // Checked, not assumed: a task that left a frame or a native behind
         // (it should not) is left alone.
         if !realm.frames.is_empty() || realm.native_depth != 0 || realm.gc_block != 0 {
             return;
         }
-        realm.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
+        realm.gc_idle(std::time::Instant::now() + budget);
+    }
+
+    /// A collection cycle of this worker's heap has started and is not over.
+    pub(crate) fn gc_cycle_running(&self) -> bool {
+        self.agent.realm_mut().heap.phase() != rabbithole_js::heap::GcPhase::Idle
     }
 
     /// Idle-time collector work for the workers' heaps (see `Realm::gc_idle`,
@@ -428,8 +437,22 @@ impl ScriptHost {
                     out.append(&mut st.workers.to_owner);
                     closing = st.workers.closing;
                 }
-                if ran_task && !closing {
-                    w.host.gc_between_tasks();
+                if !closing {
+                    if ran_task {
+                        w.host.gc_between_tasks(std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
+                        w.gc_last = Some(std::time::Instant::now());
+                    } else if w.host.gc_cycle_running() {
+                        // A cycle that has started goes on from the ordinary tick, not only
+                        // from the page's idle time (a busy page has none): a slice of about a
+                        // tenth of the time since the last one, between 1 and 8 ms. At most
+                        // 8 ms is spent at a time (the longest pause); at 16 ms between ticks
+                        // that is a share of about 10 % of the thread while the backlog lasts.
+                        let now = std::time::Instant::now();
+                        let since = w.gc_last.map_or(std::time::Duration::from_millis(16), |t| now.saturating_duration_since(t));
+                        let budget = (since / 9).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(WORKER_GC_MAX_SLICE_MS));
+                        w.host.gc_between_tasks(budget);
+                        w.gc_last = Some(std::time::Instant::now());
+                    }
                 }
                 for e in w.errors.borrow_mut().drain(..) {
                     let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
@@ -610,7 +633,7 @@ impl ScriptHost {
                 }
             });
         }
-        self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors });
+        self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
     }
 
     /// Workers waiting to start or with messages to deliver.
@@ -621,6 +644,12 @@ impl ScriptHost {
     /// Earliest due time of the workers' timers.
     pub(crate) fn workers_next_due(&self) -> Option<f64> {
         let startup_poll = (!self.pending_workers.is_empty()).then(|| self.state.borrow().last_tick + 10.0);
+        // A worker collection under way needs ticks to go on (see `pump_workers`).
+        let collecting = self.workers.iter().any(|w| w.host.gc_cycle_running()).then(|| self.state.borrow().last_tick + 16.0);
+        let startup_poll = match (startup_poll, collecting) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.workers.iter().filter_map(|w| w.host.next_due()).fold(startup_poll, |acc, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)))
     }
 }
