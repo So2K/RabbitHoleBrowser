@@ -520,3 +520,86 @@ fn hidden_tab_parks_a_muted_video_and_resumes_it_with_the_page_still_playing() {
     assert_eq!(out.trim_matches('\''), "false|", "{out}");
     crate::set_page_hidden(false);
 }
+
+fn click_at(env: &mut MockEnv, host: &mut ScriptHost, node: rabbithole_dom::NodeId, x: f32, y: f32) -> crate::DispatchResult {
+    use crate::{EventDetail, EventInit};
+    host.dispatch_event(env, node, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x, y, button: 0, ctrl: false, shift: false, alt: false, meta: false }) })
+}
+
+/// A blocked autoplay video of `w`x`h` px inside a link; the page logs the
+/// clicks the link receives.
+fn linked_video_setup(w: u32, h: u32) -> (MockEnv, ScriptHost) {
+    null_audio();
+    crate::set_autoplay_allowed(false);
+    let (mut env, mut host) = setup("<html><body><a id=l href='http://example.test/next'><video id=v autoplay muted loop></video></a><div id=over></div></body></html>");
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        window.log = [];
+        const v = document.getElementById('v');
+        window.v = v;
+        v.getBoundingClientRect = () => ({{ left: 0, top: 0, width: {w}, height: {h}, right: {w}, bottom: {h} }});
+        document.getElementById('l').addEventListener('click', () => log.push('link-click'));
+        v.src = URL.createObjectURL(new Blob([wav(3, 8000)], {{ type: 'audio/wav' }}));
+        "#
+    ));
+    let _ = pump(&mut env, &mut host, 0.3, "false", "1");
+    (env, host)
+}
+
+#[test]
+fn tapping_the_play_button_of_a_linked_video_plays_it_and_does_not_follow_the_link() {
+    let (mut env, mut host) = linked_video_setup(400, 300);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 200.0, 150.0);
+    assert!(r.default_prevented && r.default_action == crate::DefaultAction::None, "{:?}", r.default_action);
+    let out = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3", "[v.paused, log.join('+')].join('|')");
+    // The page never saw the click.
+    assert_eq!(out.trim_matches('\''), "false|", "{out}");
+}
+
+#[test]
+fn tapping_elsewhere_on_a_linked_blocked_video_follows_the_link() {
+    let (mut env, mut host) = linked_video_setup(400, 300);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 20.0, 20.0);
+    assert!(matches!(r.default_action, crate::DefaultAction::Navigate(_)), "{:?}", r.default_action);
+    let out = pump(&mut env, &mut host, 0.5, "false", "[v.paused, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "true|link-click", "{out}");
+}
+
+#[test]
+fn the_play_button_touch_target_is_48px_even_when_the_circle_is_smaller() {
+    // 100x100: the circle is 32 px, the target 48 px (24 px from the centre).
+    let (mut env, mut host) = linked_video_setup(100, 100);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 50.0 + 22.0, 50.0);
+    assert!(r.default_prevented, "inside the 48 px target");
+    let (mut env, mut host) = linked_video_setup(100, 100);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 50.0 + 30.0, 50.0);
+    assert!(matches!(r.default_action, crate::DefaultAction::Navigate(_)), "outside the target follows the link");
+}
+
+#[test]
+fn a_small_video_is_all_play_button_and_a_tiny_one_has_none() {
+    // 30x30: the target is the whole box, kept inside it.
+    let (mut env, mut host) = linked_video_setup(30, 30);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 3.0, 3.0);
+    assert!(r.default_prevented);
+    // 12x12 is too small for the painter to draw a button: the link wins.
+    let (mut env, mut host) = linked_video_setup(12, 12);
+    let video = env.doc.find_element("video").unwrap();
+    let r = click_at(&mut env, &mut host, video, 6.0, 6.0);
+    assert!(matches!(r.default_action, crate::DefaultAction::Navigate(_)));
+}
+
+#[test]
+fn a_button_the_page_puts_over_the_video_gets_the_click_not_the_video() {
+    let (mut env, mut host) = linked_video_setup(400, 300);
+    run(&mut env, &mut host, "document.getElementById('over').addEventListener('click', () => log.push('page-button'));");
+    let over = env.doc.find_element("div").unwrap();
+    let _ = click_at(&mut env, &mut host, over, 200.0, 150.0);
+    let out = pump(&mut env, &mut host, 0.5, "false", "[v.paused, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "true|page-button", "{out}");
+}

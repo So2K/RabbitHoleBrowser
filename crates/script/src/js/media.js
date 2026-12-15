@@ -1135,15 +1135,37 @@
     N.mediaSetUi(el, paused, t, d, muted, vol, bend, blocked);
   }
   // A tap on a video the page wanted to start by itself (autoplay, or a
-  // refused play()) starts it: the user's activation is granted to that element.
+  // refused play()) starts it: the user's activation is granted to that
+  // element. The round play button the painter draws on a blocked video is
+  // ours: a tap on it starts the video and goes no further (no click event
+  // for the page, no default action such as an enclosing link opening, as
+  // with the native controls). Where the page puts its own button over the
+  // video, that element is the target and gets the click as before. A tap
+  // elsewhere on a blocked video inside a link follows the link; on a video
+  // that is not in a link it starts it. Once the video plays, the button is
+  // gone and taps behave as for any video; a video without controls has none
+  // to stop it, as in other browsers (it is parked when out of sight).
+  const PLAY_BUTTON_MIN = 48; // CSS px: the touch target, kept inside the box
+  function onPlayButton(el, e) {
+    const r = el.getBoundingClientRect();
+    const side = Math.min(r.width, r.height);
+    if (!(side >= 16)) return false; // too small for the painter to draw it
+    const d = Math.min(Math.max(Math.min(side * 0.3, 72), 32), side);
+    const t = Math.min(Math.max(d, PLAY_BUTTON_MIN), side);
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    return Math.abs(e.clientX - cx) <= t / 2 && Math.abs(e.clientY - cy) <= t / 2;
+  }
   g.addEventListener('click', (e) => {
     const el = e.target;
     if (!e.isTrusted || !(el instanceof ME) || el.localName !== 'video') return;
     const s = st(el);
-    if (!s.blockedPlay || el.hasAttribute('controls')) return;
+    if (!s.blockedPlay || el.hasAttribute('controls') || !s.paused) return;
+    const button = onPlayButton(el, e);
+    if (!button && el.closest('a[href]')) return;
     s.userGranted = true;
     s.blockedPlay = false;
-    if (s.paused) el.play().catch(() => {});
+    if (button) { e.preventDefault(); e.stopImmediatePropagation(); }
+    el.play().catch(() => {});
   }, true);
   // Clicks on the painted controls.
   g.addEventListener('click', (e) => {
