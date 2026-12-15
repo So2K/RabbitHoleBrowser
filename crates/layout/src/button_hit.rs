@@ -11,6 +11,10 @@ use rabbithole_gfx::{Matrix, Point, Rect, IDENTITY};
 
 /// Smallest touch target of the button, in CSS px (kept inside the video).
 pub const TARGET: f32 = 48.0;
+/// What is painted over the button hides it when it covers more than this
+/// much of it at the tapped point (a dark gradient over the video that is
+/// transparent where our button sits does not; text and opaque boxes do).
+pub const COVER_LIMIT: f32 = 0.5;
 
 /// The round button and its touch target for a video with content box
 /// `content`; `None` when the box is too small to draw a button.
@@ -41,8 +45,11 @@ struct Walk {
     clips: Vec<(Rect, Matrix)>,
     /// Depth of `PushFixed` (items in viewport coordinates).
     fixed: u32,
-    /// Offscreen layers: whether something painted over the button inside.
-    layers: Vec<bool>,
+    /// Offscreen layers: what is left of the button's visibility inside.
+    layers: Vec<f32>,
+    /// What is left of the button's visibility after what is painted over it
+    /// (1: nothing; 0: fully hidden).
+    trans: f32,
     doc_pt: Point,
     view_pt: Point,
     circle: Rect,
@@ -73,11 +80,13 @@ impl Walk {
         self.clips.iter().any(|(r, inv)| !contains(r, transform_point(inv, p)))
     }
 
-    fn cover(&mut self) {
+    /// Something painting with opacity `a` (0..=1) at the point lies over the button.
+    fn cover(&mut self, a: f32) {
+        let a = a.clamp(0.0, 1.0);
         if let Some(top) = self.layers.last_mut() {
-            *top = true;
+            *top *= 1.0 - a;
         } else {
-            self.visible = false;
+            self.trans *= 1.0 - a;
         }
     }
 
@@ -108,13 +117,11 @@ impl Walk {
             }
             D::PushFixed => self.fixed += 1,
             D::PopFixed => self.fixed = self.fixed.saturating_sub(1),
-            D::PushLayer(_) => self.layers.push(false),
+            D::PushLayer(_) => self.layers.push(1.0),
             D::PopLayer(alpha) => {
-                if let Some(covered) = self.layers.pop() {
-                    // A layer painted with (almost) no opacity covers nothing.
-                    if covered && *alpha > 0.02 {
-                        self.cover();
-                    }
+                if let Some(left) = self.layers.pop() {
+                    // The layer covers what its items cover, as much as its opacity.
+                    self.cover((1.0 - left) * alpha.clamp(0.0, 1.0));
                 }
             }
             D::Isolated { items, .. } => self.items(items),
@@ -145,43 +152,58 @@ impl Walk {
             _ if self.skip > 0 => self.skip -= 1,
             _ if !self.visible => {}
             _ => {
-                if self.paints_here(item) {
-                    self.cover();
+                let a = self.opacity_here(item);
+                if a > 0.0 {
+                    self.cover(a);
                 }
             }
         }
     }
 
-    /// Whether `item` (after the button in paint order) paints something at
-    /// the point. Unsure cases count as painting, so the page gets the tap.
-    fn paints_here(&self, item: &D) -> bool {
+    /// How opaque `item` (after the button in paint order) is at the point:
+    /// 0 where it paints nothing there. Gradients are evaluated at the point;
+    /// images, text, borders and effects count as opaque where their bounds
+    /// hold the point (what they draw there is not known), so unsure cases give
+    /// the tap to the page.
+    fn opacity_here(&self, item: &D) -> f32 {
         if self.clipped_out() {
-            return false;
+            return 0.0;
         }
         let p = self.local();
+        let alpha = |c: u8| c as f32 / 255.0;
         match item {
-            D::Rect { rect, color, .. } => color.a > 0 && contains(rect, p),
-            D::RectRadii { rect, .. } | D::Image { rect, .. } => contains(rect, p),
-            D::ImageTiled { area, .. } => contains(area, p),
+            D::Rect { rect, color, .. } => if contains(rect, p) { alpha(color.a) } else { 0.0 },
+            D::RectRadii { rect, paint, .. } => if contains(rect, p) { paint_alpha(paint, p) } else { 0.0 },
+            D::Image { rect, opacity, .. } => if contains(rect, p) { *opacity } else { 0.0 },
+            D::ImageTiled { area, opacity, .. } => if contains(area, p) { *opacity } else { 0.0 },
             D::Border { rect, widths, .. } => {
-                contains(rect, p)
-                    && !contains(&Rect::new(rect.x + widths[3], rect.y + widths[0], (rect.w - widths[1] - widths[3]).max(0.0), (rect.h - widths[0] - widths[2]).max(0.0)), p)
+                let inner = Rect::new(rect.x + widths[3], rect.y + widths[0], (rect.w - widths[1] - widths[3]).max(0.0), (rect.h - widths[0] - widths[2]).max(0.0));
+                if contains(rect, p) && !contains(&inner, p) { 1.0 } else { 0.0 }
             }
             D::Text { x, y, size, text, letter_spacing, .. } => {
                 let w = text.chars().count() as f32 * (size * 0.62 + letter_spacing.abs());
-                contains(&Rect::new(*x, *y - size, w, size * 1.3), p)
+                if contains(&Rect::new(*x, *y - size, w, size * 1.3), p) { 1.0 } else { 0.0 }
             }
             D::Line { x0, y0, x1, y1, width, .. } => {
-                contains(&Rect::new(x0.min(*x1) - width, y0.min(*y1) - width, (x0 - x1).abs() + 2.0 * width, (y0 - y1).abs() + 2.0 * width), p)
+                let r = Rect::new(x0.min(*x1) - width, y0.min(*y1) - width, (x0 - x1).abs() + 2.0 * width, (y0 - y1).abs() + 2.0 * width);
+                if contains(&r, p) { 1.0 } else { 0.0 }
             }
             // Effects over the button (a filter, a blend, a backdrop blur)
             // alter what is shown there: count them as painting.
-            D::Filtered { bounds, .. } | D::Blended { bounds, .. } => contains(bounds, p),
-            D::BackdropFilter { rect, .. } => contains(rect, p),
-            // A 3D group later in paint order is not projected here (its
-            // items are in its own space); it is taken as not covering.
-            _ => false,
+            D::Filtered { bounds, .. } | D::Blended { bounds, .. } => if contains(bounds, p) { 1.0 } else { 0.0 },
+            D::BackdropFilter { rect, .. } => if contains(rect, p) { 1.0 } else { 0.0 },
+            // Shadows are soft and mostly beside their box, and a 3D group
+            // later in paint order is not projected here: neither is counted.
+            _ => 0.0,
         }
+    }
+}
+
+/// How opaque `paint` is at `p` (the space the item was painted in).
+fn paint_alpha(paint: &rabbithole_gfx::Paint, p: Point) -> f32 {
+    match paint {
+        rabbithole_gfx::Paint::Solid(c) => c.a as f32 / 255.0,
+        other => rabbithole_gfx::paint::Shader::new(other, &IDENTITY).color_at_point(p).a as f32 / 255.0,
     }
 }
 
@@ -214,10 +236,11 @@ pub fn blocked_button_visible(items: &[D], content: Rect, doc_pt: (f32, f32), vi
         found: false,
         skip: 0,
         visible: true,
+        trans: 1.0,
         unsure: false,
     };
     w.items(items);
-    w.found && w.visible && !w.unsure
+    w.found && w.visible && !w.unsure && w.trans >= 1.0 - COVER_LIMIT
 }
 
 #[cfg(test)]
@@ -270,6 +293,40 @@ mod tests {
         let moved = [vec![D::PushTransform([1.0, 0.0, 0.0, 1.0, 100.0, 0.0])], items.clone(), vec![D::PopTransform]].concat();
         assert!(!blocked_button_visible(&moved, content, centre, centre));
         assert!(blocked_button_visible(&moved, content, (210.0, 60.0), (210.0, 60.0)));
+        // Gradients are read at the point: transparent there, nothing is covered.
+        let grad = |a0: u8, a1: u8| {
+            let g = rabbithole_gfx::Paint::Linear {
+                start: Point::new(0.0, 10.0),
+                end: Point::new(0.0, 110.0),
+                stops: vec![rabbithole_gfx::ColorStop { offset: 0.0, color: Color::rgba(0, 0, 0, a0) }, rabbithole_gfx::ColorStop { offset: 1.0, color: Color::rgba(0, 0, 0, a1) }],
+                repeat: false,
+            };
+            let mut l = button(content);
+            l.push(D::RectRadii { rect: content, radii: [(0.0, 0.0); 4], paint: g });
+            l
+        };
+        // Transparent at the button (alpha 0 up to the middle, dark at the bottom):
+        // the centre (y=60, t=0.5) is 0 here.
+        let bottom_only = {
+            let g = rabbithole_gfx::Paint::Linear {
+                start: Point::new(0.0, 10.0),
+                end: Point::new(0.0, 110.0),
+                stops: vec![
+                    rabbithole_gfx::ColorStop { offset: 0.0, color: Color::rgba(0, 0, 0, 0) },
+                    rabbithole_gfx::ColorStop { offset: 0.7, color: Color::rgba(0, 0, 0, 0) },
+                    rabbithole_gfx::ColorStop { offset: 1.0, color: Color::rgba(0, 0, 0, 220) },
+                ],
+                repeat: false,
+            };
+            let mut l = button(content);
+            l.push(D::RectRadii { rect: content, radii: [(0.0, 0.0); 4], paint: g });
+            l
+        };
+        assert!(blocked_button_visible(&bottom_only, content, centre, centre), "a gradient that is transparent at the button leaves it visible");
+        // 40% black at the button: our button is clearly visible below it.
+        assert!(blocked_button_visible(&grad(102, 102), content, centre, centre));
+        // 80% black over the whole box hides it.
+        assert!(!blocked_button_visible(&grad(204, 204), content, centre, centre));
         // A layer with no opacity covers nothing.
         items.push(D::PushLayer(Rect::new(0.0, 0.0, 300.0, 300.0)));
         items.push(D::Rect { rect: Rect::new(0.0, 0.0, 300.0, 300.0), color: Color::rgb(255, 255, 255), radius: 0.0 });

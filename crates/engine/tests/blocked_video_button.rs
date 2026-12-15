@@ -191,3 +191,54 @@ fn the_engine_sees_its_own_visible_button_and_not_one_that_is_off_target() {
     assert!(!page.video_button_visible_at(node, x + 5.0, y + 5.0), "a corner is outside the touch target");
     assert!(hit, "blocked={blocked:?} items={} box(content,rect)={content:?} circles={circles:?} video_box={:?}", page.display_list.items.len(), (x, y, w, h));
 }
+
+/// The second kind of hero card: the page paints over the whole video (a dark
+/// gradient from the bottom left that is transparent at the middle, its own small play
+/// sign and the duration) inside a link, the video and its wrappers
+/// click-through.
+fn hero_card(extra: &str) -> String {
+    let card = format!(
+        "{VIDEO}<div style='position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;background:linear-gradient(to top right,rgba(0,0,0,.85) 0%,rgba(0,0,0,0) 35%)'></div>{extra}"
+    );
+    LINKED.replace("$V", &card)
+}
+
+#[test]
+fn a_page_gradient_that_is_transparent_at_the_button_leaves_it_ours() {
+    let (e, mut page) = load(&hero_card(""));
+    let (x, y, w, h) = video_box(&e, &mut page);
+    let action = tap(&e, &mut page, x + w / 2.0, y + h / 2.0);
+    assert_eq!(action, ClickAction::None, "the link did not open");
+    assert!(!paused(&e, &mut page), "the video plays");
+}
+
+#[test]
+fn a_dark_page_gradient_over_the_button_gives_the_tap_to_the_page() {
+    let dark = LINKED.replace("$V", &format!("{VIDEO}<div style='position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;background:linear-gradient(rgba(0,0,0,.8),rgba(0,0,0,.8))'></div>"));
+    let (e, mut page) = load(&dark);
+    let (x, y, w, h) = video_box(&e, &mut page);
+    let action = tap(&e, &mut page, x + w / 2.0, y + h / 2.0);
+    assert!(matches!(action, ClickAction::Navigate { .. }), "{action:?}");
+    assert!(paused(&e, &mut page));
+}
+
+#[test]
+fn the_pages_own_play_sign_and_duration_text_over_the_button_take_the_tap() {
+    // A 24 px sign at the middle of the box and a duration label beside it.
+    let extra = "<div id=sign style='position:absolute;left:168px;top:78px;width:24px;height:24px;background:#fff;pointer-events:none'></div><div style='position:absolute;left:204px;top:80px;font-size:14px;color:#fff;pointer-events:none'>0:36</div>";
+    let (e, mut page) = load(&hero_card(extra));
+    let (x, y, w, h) = video_box(&e, &mut page);
+    // On the sign: the page's.
+    let action = tap(&e, &mut page, x + w / 2.0, y + h / 2.0);
+    assert!(matches!(action, ClickAction::Navigate { .. }), "{action:?}");
+    assert!(paused(&e, &mut page));
+    // On the label: the page's.
+    let (e, mut page) = load(&hero_card(extra));
+    let action = tap(&e, &mut page, x + 214.0, y + 88.0);
+    assert!(matches!(action, ClickAction::Navigate { .. }), "{action:?}");
+    // Beside both, still inside our target: the button is visible and ours.
+    let (e, mut page) = load(&hero_card(extra));
+    let action = tap(&e, &mut page, x + w / 2.0 - 20.0, y + h / 2.0 + 10.0);
+    assert_eq!(action, ClickAction::None);
+    assert!(!paused(&e, &mut page));
+}

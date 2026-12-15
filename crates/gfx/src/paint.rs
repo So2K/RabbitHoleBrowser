@@ -154,6 +154,16 @@ impl Shader {
         }
     }
 
+    /// Color at a point in the space the paint was built in (no device pixel
+    /// centring), for asking what a paint puts at a point.
+    pub fn color_at_point(&self, p: Point) -> Color {
+        let p = match self {
+            Shader::Solid(_) => p,
+            Shader::Linear { inv, .. } | Shader::Radial { inv, .. } | Shader::Conic { inv, .. } | Shader::Tiled { inv, .. } => transform_point(inv, p),
+        };
+        self.color_at_user(p)
+    }
+
     /// Color at a point in user space.
     fn color_at_user(&self, p: Point) -> Color {
         match self {
