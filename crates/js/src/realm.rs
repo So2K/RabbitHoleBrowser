@@ -229,6 +229,12 @@ const GC_SLICE_BYTES: isize = 512 << 10;
 const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// `RH_GC_STRESS=1`: a whole collection at every safe point.
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many collections each `test_collect_here` call site really made on this thread.
+    pub(crate) static HOOK_COLLECTS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
 pub(crate) const GC_STRESS_FULL: u8 = 1;
 /// `RH_GC_STRESS=inc`: a few units of incremental work at every safe point.
 pub(crate) const GC_STRESS_INCREMENTAL: u8 = 2;
@@ -1170,6 +1176,29 @@ impl Realm {
     /// Let the collector run while the built-in `holder[name]` calls back
     /// into JavaScript (it must follow the rules of
     /// [`NativeFunction::gc_safe`]).
+    /// Tests: a full collection now, if the realm runs in a collector stress
+    /// mode and a collection could really run here: `maybe_gc` does nothing
+    /// while a native that is not `gc_safe` is on the stack (`gc_block`), and
+    /// so does this. `point` numbers the call site (see `HOOK_COLLECTS`).
+    #[cfg(test)]
+    pub(crate) fn test_collect_here(&mut self, point: usize) {
+        if self.gcx.stress != 0 && self.gc_enabled && self.gc_block == 0 {
+            HOOK_COLLECTS.with(|c| {
+                let mut a = c.get();
+                a[point] += 1;
+                c.set(a);
+            });
+            self.gc();
+        }
+    }
+
+    /// Like [`Realm::mark_gc_safe`] for a native function object at hand.
+    pub fn set_gc_safe(&mut self, f: ObjectId) {
+        if let ObjectKind::Native(n) = &mut self.obj_mut(f).kind {
+            n.gc_safe = true;
+        }
+    }
+
     pub fn mark_gc_safe(&mut self, holder: ObjectId, name: &str) {
         let Some(V::Object(f)) = self.obj(holder).props.get(&PropertyKey::str(name)).map(|p| p.value.clone()).as_ref().map(Value::v) else { return };
         if let ObjectKind::Native(n) = &mut self.obj_mut(f).kind {

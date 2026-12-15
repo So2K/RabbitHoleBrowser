@@ -11,6 +11,9 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(pp, "finally", 1, finally);
     realm.define_property(pp, PropertyKey::Symbol(SYM_TO_STRING_TAG), Value::str("Promise"), CONFIGURABLE);
     let ctor = define_ctor(realm, "Promise", 1, promise_ctor, pp);
+    // The executor runs under the constructor: let the collector run there
+    // (see `promise_ctor` for what it holds).
+    realm.set_gc_safe(ctor);
     realm.intrinsics.promise_ctor = ctor;
     realm.define_method(ctor, "resolve", 1, promise_resolve_static);
     realm.define_method(ctor, "reject", 1, promise_reject_static);
@@ -298,6 +301,21 @@ impl Realm {
     }
 }
 
+/// GC-safe (see `NativeFunction::gc_safe`). What it holds across the call
+/// of the executor, and how each is kept alive:
+/// - the executor and `new.target`: the arguments and the new-target stack,
+///   rooted for the call;
+/// - the new promise `p`, which it returns, and the two resolving functions
+///   `res` and `rej`, the second of which it calls if the executor throws:
+///   the executor may keep none of them, so all three get native roots;
+/// - the thrown value `e`, which it passes to `rej`: native root, taken
+///   before anything else runs;
+/// - nothing else: `new.target`'s `prototype` (which may be a getter that runs
+///   code) is read before the promise exists and goes straight into it.
+/// Callers: a native that is not `gc_safe` above it keeps the collector
+/// blocked as before, so only JavaScript frames (whose registers and operand
+/// stack are roots) and `gc_safe` natives (which root their own) can be on
+/// the stack when a collection runs here.
 fn promise_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if !realm.is_construct_call() {
         return realm.type_error("Promise constructor cannot be invoked without 'new'");
@@ -306,13 +324,31 @@ fn promise_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     if !realm.is_callable(&executor) {
         return realm.type_error("Promise resolver is not a function");
     }
+    // Tests: a collection with only the arguments and `new.target` held.
+    #[cfg(test)]
+    realm.test_collect_here(0);
     let default_proto = realm.intrinsics.promise_proto;
     let proto = realm.proto_from_new_target_checked(default_proto)?;
     let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false }))));
+    realm.native_root(Value::Object(p));
     let (res, rej) = create_resolving_functions(realm, p);
+    realm.native_root(Value::Object(res));
+    realm.native_root(Value::Object(rej));
+    // Tests: a collection with the promise and both functions held only by native roots.
+    #[cfg(test)]
+    realm.test_collect_here(1);
     if let Err(e) = realm.call(executor, Value::Undefined, &[Value::Object(res), Value::Object(rej)]) {
+        // The thrown value is rooted before anything else runs, so that this
+        // does not depend on there being no safe point before `rej` is called.
+        realm.native_root(e.clone());
+        // Tests: a collection between the executor's throw and the call.
+        #[cfg(test)]
+        realm.test_collect_here(2);
         realm.call(Value::Object(rej), Value::Undefined, &[e])?;
     }
+    // Tests: a collection between the executor's exit and the return.
+    #[cfg(test)]
+    realm.test_collect_here(3);
     Ok(Value::Object(p))
 }
 
