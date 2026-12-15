@@ -17,6 +17,11 @@ rabbithole_tls::thread_local! {
 
 /// Empty this thread's caches of compiled scripts and recycled property
 /// vectors (memory trim; they refill on use).
+rabbithole_tls::thread_local! {
+    /// Scripts run as a fresh copy of cached code (see `compile_script_cached`).
+    static SCRIPT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn trim_thread_caches() {
     let cache = SCRIPT_CODE.with(|c| std::mem::take(&mut *c.borrow_mut()));
     drop(cache);
@@ -1770,6 +1775,16 @@ impl Realm {
 
     // --------------------------------------------------------- evaluation
 
+    /// Tagged-template sites the realm remembers (see `template_cache`).
+    pub fn template_cache_len(&self) -> usize {
+        self.template_cache.len()
+    }
+
+    /// Scripts this thread ran as a fresh copy of cached code so far.
+    pub fn script_cache_copies() -> usize {
+        SCRIPT_COPIES.with(|n| n.get())
+    }
+
     /// Compile and run a script in the global scope.
     pub fn eval(&mut self, source: &str, filename: &str) -> Result<Value, Value> {
         let code = self.compile_script_cached(source, filename, true)?;
@@ -1792,6 +1807,7 @@ impl Realm {
             c.0.iter().rev().find(|(f, comp, src, _)| *comp == completion && &**f == filename && &**src == source).map(|e| e.3.clone())
         });
         if let Some(t) = hit {
+            SCRIPT_COPIES.with(|n| n.set(n.get() + 1));
             let code = FunctionCode::fresh_copy(&t);
             self.adopt_code(&code);
             return Ok(code);
