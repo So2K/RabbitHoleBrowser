@@ -1,0 +1,252 @@
+//! A worker's collector runs between its tasks: a worker that produces
+//! garbage does not keep it, and state kept across messages survives
+//! collections (also with the collector forced to run at every safe point).
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{teardown_finish, Engine, Page, Viewport, LIVE_REALMS};
+
+const VIEW: Viewport = Viewport { width: 800.0, height: 600.0 };
+
+/// The tests share the process-wide realm counter and the environment.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// A counter kept across messages, garbage made on every message and a
+/// busy loop on request.
+const WORKER: &str = "var count = 0;
+var kept = { items: [] };
+onmessage = function (e) {
+  var m = e.data;
+  if (m === 'ping') { count++; kept.items.push({ n: count }); postMessage('pong ' + count + ' ' + kept.items.length); }
+  else if (m === 'churn') {
+    var t = 0;
+    for (var round = 0; round < 40; round++) {
+      var junk = [];
+      for (var i = 0; i < 20000; i++) junk.push({ a: i, b: [i, i + 1] });
+      t += junk.length;
+    }
+    postMessage('churned ' + t + ' ' + kept.items.length);
+  }
+  else if (m === 'churnp') {
+    // The same garbage made inside a Promise executor: a native that is not
+    // collector-safe is on the stack for the whole task.
+    new Promise(function (resolve) {
+      var t = 0;
+      for (var round = 0; round < 40; round++) {
+        var junk = [];
+        for (var i = 0; i < 20000; i++) junk.push({ a: i, b: [i, i + 1] });
+        t += junk.length;
+      }
+      resolve(t);
+    }).then(function (t) { postMessage('churnedp ' + t + ' ' + kept.items.length); });
+  }
+  else if (m === 'bye') { postMessage('closing'); close(); }
+};
+postMessage('ready');";
+
+const PAGE: &str = "<!doctype html><script>
+var w = new Worker('/w');
+var log = [];
+w.onmessage = function (e) { log.push(e.data); document.title = log.length + ':' + e.data; };
+function send(m) { w.postMessage(m); }
+</script>";
+
+const FRAME_PAGE: &str = "<!doctype html><iframe src='/inner'></iframe>";
+
+const INNER: &str = "<!doctype html><script>
+var w = new Worker('/w');
+w.onmessage = function (e) { top.document.title = e.data; };
+function send(m) { w.postMessage(m); }
+</script>";
+
+fn serve() -> String {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { break };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let (ct, body) = match path.as_str() {
+                    "/page" => ("text/html", PAGE),
+                    "/framed" => ("text/html", FRAME_PAGE),
+                    "/inner" => ("text/html", INNER),
+                    "/w" => ("text/javascript", WORKER),
+                    _ => ("text/plain", ""),
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    origin
+}
+
+fn new_engine() -> Engine {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    engine
+}
+
+fn open(engine: &mut Engine, origin: &str, path: &str) -> Page {
+    let url = Url::parse(&format!("{origin}{path}")).unwrap();
+    let Ok(rabbithole_engine::Loaded::Page(loaded)) = engine.loader.load_request(&rabbithole_engine::Request::get(url), VIEW) else { panic!("page load failed") };
+    engine.build_page(loaded, VIEW)
+}
+
+fn title(page: &Page) -> String {
+    page.doc.title().unwrap_or_default()
+}
+
+fn tick_until(engine: &mut Engine, page: &mut Page, what: &str, done: &dyn Fn(&Page) -> bool) {
+    let end = Instant::now() + Duration::from_secs(60);
+    while !done(page) && Instant::now() < end {
+        let _ = engine.tick(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(done(page), "timed out waiting for {what}; title is {:?}", title(page));
+}
+
+/// Run `send('<m>')` in the page (or its first frame) and wait for the title to satisfy `done`.
+fn say(engine: &mut Engine, page: &mut Page, framed: bool, m: &str, done: &dyn Fn(&str) -> bool) {
+    let js = format!("send('{m}')");
+    if framed {
+        let child = page.frames.children[0].page.as_mut().expect("the frame's page");
+        engine.eval_in_page(child, &js);
+    } else {
+        engine.eval_in_page(page, &js);
+    }
+    tick_until(engine, page, m, &|p| done(&title(p)));
+}
+
+fn worker_heap(engine: &Engine, page: &mut Page) -> serde_json::Value {
+    let r = engine.memory_json(&mut [("tab".to_string(), page)], false);
+    let heaps = r["tabs"][0]["js"].as_array().unwrap().clone();
+    heaps.into_iter().find(|h| h["realm"].as_str().unwrap_or("").contains("worker")).expect("a worker heap in the report")
+}
+
+fn run(framed: bool, stress: bool) {
+    let origin = serve();
+    if stress {
+        // SAFETY: the tests of this file run one at a time (SERIAL), and the
+        // collector mode is read when a realm is made.
+        unsafe { std::env::set_var("RH_GC_STRESS", "inc") };
+    }
+    let mut engine = new_engine();
+    let mut page = open(&mut engine, &origin, if framed { "/framed" } else { "/page" });
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    // State kept across messages survives collections between them.
+    for n in 1..=5 {
+        say(&mut engine, &mut page, framed, "ping", &|t| t.ends_with(&format!("pong {n} {n}")));
+    }
+    // A busy loop making garbage: the answer is right, the garbage is not kept.
+    say(&mut engine, &mut page, framed, "churn", &|t| t.contains("churned 800000 5"));
+    for _ in 0..40 {
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Messages after the churn still see the state.
+    say(&mut engine, &mut page, framed, "ping", &|t| t.ends_with("pong 6 6"));
+    let h = worker_heap(&engine, &mut page);
+    let live = h["live_objects"].as_u64().unwrap();
+    assert!(live < 100_000, "the worker's garbage was collected between tasks: {h}");
+    if stress {
+        unsafe { std::env::remove_var("RH_GC_STRESS") };
+    }
+    drop(page);
+    teardown_finish();
+}
+
+#[test]
+fn worker_garbage_is_collected_between_tasks_and_state_survives() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    run(false, false);
+}
+
+#[test]
+fn garbage_made_inside_a_promise_executor_is_collected_after_the_task() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 1 1"));
+    say(&mut engine, &mut page, false, "churnp", &|t| t.contains("churnedp 800000 1"));
+    for _ in 0..60 {
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let h = worker_heap(&engine, &mut page);
+    assert!(h["live_objects"].as_u64().unwrap() < 100_000, "the garbage of the executor was collected once the task ended: {h}");
+    say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 2 2"));
+}
+
+#[test]
+fn worker_state_survives_collections_at_every_safe_point() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    run(false, true);
+}
+
+#[test]
+fn worker_in_an_iframe_is_collected_too() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    run(true, false);
+}
+
+#[test]
+fn worker_terminated_between_collection_slices_is_dropped() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let base = LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    // Garbage in the worker's heap, a collection under way when it ends.
+    engine.eval_in_page(&mut page, "send('churn'); setTimeout(function () { w.terminate(); document.title = 'gone'; }, 30);");
+    tick_until(&mut engine, &mut page, "terminate", &|p| title(p) == "gone");
+    for _ in 0..40 {
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    teardown_finish();
+    assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base + 1, "only the page's realm is left");
+    drop(page);
+    teardown_finish();
+    assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base);
+}
+
+#[test]
+fn worker_that_closes_itself_after_garbage_is_dropped() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let base = LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    say(&mut engine, &mut page, false, "churn", &|t| t.contains("churned"));
+    say(&mut engine, &mut page, false, "bye", &|t| t.ends_with("closing"));
+    for _ in 0..40 {
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    teardown_finish();
+    assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base + 1);
+    drop(page);
+    teardown_finish();
+    assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base);
+}

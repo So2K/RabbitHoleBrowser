@@ -311,10 +311,34 @@ fn error_message(message: &str, url: &str) -> String {
     format!("{{\"t\":\"error\",\"message\":{},\"filename\":{}}}", json_str(message), json_str(url))
 }
 
+/// How long the collector may work for a worker between two of its tasks.
+const WORKER_GC_SLICE_MS: u64 = 4;
+
 impl ScriptHost {
     /// Create the realm of a worker whose script is at `url`.
     pub(crate) fn new_worker(env: &mut dyn HostEnv, name: &str, shared: bool, id: u32) -> ScriptHost {
         ScriptHost::new_inner(env, Some((name.to_string(), shared, id)), None)
+    }
+
+    /// Collector work for this worker's heap between two of its tasks. The
+    /// worker's tasks run from the page thread with nothing of the worker on
+    /// the stack, so this is the one point where a worker can always collect,
+    /// whatever its code was running under (a native that is not `gc_safe`
+    /// blocks the collector for as long as it runs, see `Realm::maybe_gc`).
+    /// It paces like a page's idle collection: a cycle starts only once the
+    /// heap grew half way to its trigger, and each call works for at most a
+    /// few milliseconds (the rest of a cycle is picked up by the next call or
+    /// by the worker's own safe points). `Realm::gc_idle` itself refuses to
+    /// run with a frame or a native on the worker's stack or the collector
+    /// blocked.
+    pub(crate) fn gc_between_tasks(&mut self) {
+        let realm = self.agent.realm_mut();
+        // Checked, not assumed: a task that left a frame or a native behind
+        // (it should not) is left alone.
+        if !realm.frames.is_empty() || realm.native_depth != 0 || realm.gc_block != 0 {
+            return;
+        }
+        realm.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
     }
 
     /// Call `f` with the id and realm of every dedicated or shared worker
@@ -357,6 +381,7 @@ impl ScriptHost {
                 let mut w = self.workers.remove(i);
                 let inbox = std::mem::take(&mut w.inbox);
                 progress |= !inbox.is_empty();
+                let mut ran_task = !inbox.is_empty();
                 let mut out = Vec::new();
                 let closing;
                 {
@@ -371,11 +396,16 @@ impl ScriptHost {
                         });
                     }
                     if host.next_due().map(|d| d <= now_ms).unwrap_or(false) || host.has_worker_work() {
-                        progress |= host.run_timers(&mut wenv, now_ms);
+                        let ran = host.run_timers(&mut wenv, now_ms);
+                        progress |= ran;
+                        ran_task |= ran;
                     }
                     let mut st = host.state.borrow_mut();
                     out.append(&mut st.workers.to_owner);
                     closing = st.workers.closing;
+                }
+                if ran_task && !closing {
+                    w.host.gc_between_tasks();
                 }
                 for e in w.errors.borrow_mut().drain(..) {
                     let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
