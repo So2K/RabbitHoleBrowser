@@ -62,29 +62,58 @@ pub fn flush_enabled() -> bool {
     ON.with(|o| *o)
 }
 
+/// Whether cold code is flushed at every collection whatever its age
+/// (`RH_FLUSH_STRESS`, for tests): see [`Realm::flush_stress`].
+pub fn flush_stress_enabled() -> bool {
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_FLUSH_STRESS").is_some());
+    ON.with(|o| *o)
+}
+
+/// What decides whether a closure's code goes back to its lazy function.
+#[derive(Clone, Copy)]
+pub(crate) struct FlushRule<'a> {
+    /// `Heap::gc_cycles` now.
+    pub now: u32,
+    /// Collections the code must not have started for.
+    pub min_age: u32,
+    /// Also flush code that has native code (the age cannot be trusted for
+    /// it: inline native calls do not stamp it; stress mode only).
+    pub native: bool,
+    /// Code that frames run right now (never flushed).
+    pub running: &'a [usize],
+}
+
+impl<'a> FlushRule<'a> {
+    pub(crate) fn idle(now: u32) -> FlushRule<'static> {
+        FlushRule { now, min_age: FLUSH_AGE, native: false, running: &[] }
+    }
+}
+
 /// Whether `code`, which closures run, can go back to its lazy function:
-/// compiled from one, not run for [`FLUSH_AGE`] collections, with nothing
+/// compiled from one, not run for `min_age` collections, with nothing
 /// that outlives a recompilation (generator and async frames suspended
 /// anywhere point into their closure's code; template objects are keyed by
 /// the code; native code can run without the interpreter noticing).
-pub(crate) fn code_is_cold(code: &FunctionCode, now: u32) -> bool {
+pub(crate) fn code_is_cold(code: &FunctionCode, rule: FlushRule) -> bool {
     code.lazy.is_none()
         && code.origin.get().is_some()
         && !code.flags.is_generator
         && !code.flags.is_async
         && code.templates.is_empty()
         && code.eval_sites.is_empty()
-        && !code.has_native_code()
-        && now.wrapping_sub(code.last_run.get()) >= FLUSH_AGE
+        && (rule.native || !code.has_native_code())
+        && rule.now.wrapping_sub(code.last_run.get()) >= rule.min_age
+        && !rule.running.contains(&(code as *const FunctionCode as usize))
 }
 
 /// Put closure `cl` back on its lazy function when its code is cold: the
 /// next call compiles it again, and the bytecode (with its caches) is freed
-/// once no closure keeps it. Only valid while no frame runs (the idle
-/// collector and explicit trims) and followed by a bump of
-/// `Heap::collections` (call-site caches point at the code).
-pub(crate) fn flush_closure(cl: &mut Closure, now: u32) -> bool {
-    if !code_is_cold(&cl.code, now) {
+/// once no closure keeps it. Only valid when no frame runs the code (the
+/// idle collector and explicit trims run with none; stress mode passes the
+/// code of its frames) and followed by a bump of `Heap::collections`
+/// (call-site caches point at the code).
+pub(crate) fn flush_closure(cl: &mut Closure, rule: FlushRule) -> bool {
+    if !code_is_cold(&cl.code, rule) {
         return false;
     }
     let Some(origin) = cl.code.origin.get().cloned() else { return false };
@@ -97,11 +126,14 @@ impl Heap {
     /// how many closures went back to their lazy function. No frame may be
     /// running.
     pub fn flush_cold_code(&mut self) -> usize {
-        let now = self.gc_cycles;
+        self.flush_with(FlushRule::idle(self.gc_cycles))
+    }
+
+    pub(crate) fn flush_with(&mut self, rule: FlushRule) -> usize {
         let mut n = 0;
         for o in self.objects.iter_mut().flatten() {
             if let ObjectKind::Function(cl) = &mut o.kind {
-                if flush_closure(cl, now) {
+                if flush_closure(cl, rule) {
                     n += 1;
                 }
             }
@@ -205,7 +237,7 @@ impl Heap {
                     }
                 }
                 ObjectKind::Function(cl) => {
-                    if *flush && flush_closure(cl, now) {
+                    if *flush && flush_closure(cl, FlushRule::idle(now)) {
                         stats.code_flushed += 1;
                         // Call-site caches point at the code just let go.
                         *flushed = true;

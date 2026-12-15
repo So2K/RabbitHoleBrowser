@@ -1215,8 +1215,8 @@ mod census;
 pub use census::{CodeCensus, HeapCensus, CB};
 #[path = "compact.rs"]
 mod compact;
-pub use compact::{flush_enabled, CompactStats, Compactor};
-pub(crate) use compact::{code_is_cold, flush_closure};
+pub use compact::{flush_enabled, flush_stress_enabled, CompactStats, Compactor};
+pub(crate) use compact::{code_is_cold, flush_closure, FlushRule};
 
 pub const SLOT_BYTES: usize = std::mem::size_of::<Option<Object>>();
 

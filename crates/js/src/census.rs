@@ -410,7 +410,7 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
                 _ => &mut cc.age4p,
             };
             ab.add(1, b);
-            if crate::heap::code_is_cold(&f, epoch) {
+            if crate::heap::code_is_cold(&f, crate::heap::FlushRule::idle(epoch)) {
                 cc.flushable.add(1, b);
             }
         }

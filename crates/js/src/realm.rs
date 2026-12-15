@@ -1239,6 +1239,18 @@ impl Realm {
         freed
     }
 
+    /// `RH_FLUSH_STRESS` (tests): after every collection, send the code of
+    /// every closure that no frame is running back to its lazy function,
+    /// whatever its age, native code included. Off by default.
+    fn flush_stress(&mut self) {
+        if !crate::heap::flush_stress_enabled() || !crate::heap::flush_enabled() {
+            return;
+        }
+        let running: Vec<usize> = self.frames.iter().map(|f| f.code.as_ptr() as usize).collect();
+        let rule = crate::heap::FlushRule { now: self.heap.gc_cycles, min_age: 0, native: true, running: &running };
+        self.heap.flush_with(rule);
+    }
+
     /// Put the cold compiled code of closures back on their lazy functions
     /// (see `heap::flush_closure`), when no script runs; returns the closures
     /// affected.
@@ -1299,6 +1311,7 @@ impl Realm {
 
     /// Thresholds for the next cycle, from the heap left by this one.
     fn gc_cycle_done(&mut self, cycle_start: std::time::Instant) {
+        self.flush_stress();
         let freed = self.heap.last_freed;
         let g = self.gcx.growth;
         // The objects allocated while an incremental cycle ran are all kept
