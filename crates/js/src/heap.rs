@@ -1306,6 +1306,18 @@ impl GcBudget {
 
 /// Garbage collected arena with an incremental mark-and-sweep collector.
 ///
+/// The largest single growth step of the object table, in bytes: the table
+/// grows by half until half of it would pass this, then by this much (a
+/// 200 MB table is reached in a few steps, and no step leaves more than
+/// 64 MB of the new block unused).
+const MAX_GROW_BYTES: usize = 64 << 20;
+
+/// Slots to add to a table (of `slot_bytes` a slot) holding `cap`: half as
+/// many again, at least 1024, at most [`MAX_GROW_BYTES`] worth.
+fn grow_step(cap: usize, slot_bytes: usize) -> usize {
+    (cap / 2).max(1024).min((MAX_GROW_BYTES / slot_bytes.max(1)).max(1024))
+}
+
 /// A collection cycle ([`Heap::start_cycle`]) greys the roots, then marks
 /// in steps ([`Heap::mark_step`]) interleaved with the program, then sweeps
 /// in steps ([`Heap::sweep_step`]). Marking is snapshot-at-the-beginning:
@@ -1491,19 +1503,25 @@ impl Heap {
     #[cold]
     fn alloc_black(&mut self, i: usize) {
         if i >= self.marks.len() {
+            let need = i + 1 - self.marks.len();
+            if self.marks.capacity() - self.marks.len() < need {
+                self.marks.reserve_exact(need.max(grow_step(self.marks.capacity(), 1)));
+            }
             self.marks.resize(i + 1, WHITE);
         }
         self.marks[i] = BLACK;
     }
 
-    /// Make room for more slots: double, or (when that much memory is not
-    /// available) grow in smaller steps; out of memory, unwind with a panic
-    /// (a catchable error at the nearest native call or host entry point)
-    /// instead of aborting the process.
+    /// Make room for more slots: grow by half (at most [`MAX_GROW_BYTES`] of
+    /// table per step), or (when that much memory is not available) in
+    /// smaller steps; out of memory, unwind with a panic (a catchable error
+    /// at the nearest native call or host entry point) instead of aborting
+    /// the process.
     #[cold]
     fn grow(&mut self) {
         let cap = self.objects.capacity();
-        for extra in [cap.max(1024), cap / 4, cap / 16, 1024] {
+        let step = grow_step(cap, SLOT_BYTES);
+        for extra in [step, step / 4, step / 16, 1024] {
             if extra > 0 && self.objects.try_reserve_exact(extra).is_ok() {
                 return;
             }
@@ -1698,6 +1716,8 @@ impl Heap {
             self.finish_cycle();
         }
         self.marks.clear();
+        // Exactly the table's length (a plain `resize` would double).
+        self.marks.reserve_exact(self.objects.len().saturating_sub(self.marks.capacity()));
         self.marks.resize(self.objects.len(), WHITE);
         for &f in &self.free {
             self.marks[f as usize] = FREE;
@@ -2392,6 +2412,22 @@ mod slot_tests {
         assert_eq!(c.0, 3);
         heap.collect(&keep.iter().copied().chain([a, b, c]).collect::<Vec<_>>());
         assert_eq!(heap.live_count, keep.len() + 3);
+    }
+
+    /// The table grows by half (not double) and never by more than the cap
+    /// per step; the marks follow the table's length without doubling.
+    #[test]
+    fn table_grows_by_half() {
+        assert_eq!(grow_step(0, 80), 1024);
+        assert_eq!(grow_step(10_000, 80), 5_000);
+        assert_eq!(grow_step(100_000_000, 80), MAX_GROW_BYTES / 80);
+        let mut heap = Heap::new();
+        let ids: Vec<ObjectId> = (0..100_000).map(|_| plain(&mut heap)).collect();
+        let cap = heap.objects.capacity();
+        assert!(cap >= 100_000 && cap < 100_000 * 3 / 2 + 2048, "capacity {cap}");
+        heap.collect(&ids);
+        heap.start_cycle(&ids);
+        assert!(heap.marks.capacity() <= heap.objects.len() + heap.objects.len() / 8, "marks capacity {}", heap.marks.capacity());
     }
 
     /// The size of a table slot is what the memory report multiplies by the
