@@ -221,6 +221,13 @@ fn executor_garbage_is_collected(drive: Drive) {
     eprintln!("worker heap clean after {ticks} ticks in {:?}: live {} slots {}", started.elapsed(), h["live_objects"], h["slots"]);
     assert!(clean, "the garbage of the executor was collected after the task ({ticks} ticks, {:?}): {h}", started.elapsed());
     say(&mut engine, &mut page, false, "ping", &|t| t.ends_with("pong 2 2"));
+    if drive != Drive::BusyPage {
+        // Once the heap is clean nothing keeps the page ticking for the worker's sake.
+        for _ in 0..10 {
+            let _ = engine.tick(&mut page);
+        }
+        assert!(page.next_script_due().is_none(), "no tick is due once the worker heap is clean: {:?}", page.next_script_due());
+    }
 }
 
 #[test]
@@ -267,6 +274,7 @@ fn worker_terminated_between_collection_slices_is_dropped() {
     }
     teardown_finish();
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base + 1, "only the page's realm is left");
+    assert!(page.next_script_due().is_none(), "no tick is due for a terminated worker: {:?}", page.next_script_due());
     drop(page);
     teardown_finish();
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base);
@@ -288,6 +296,7 @@ fn worker_that_closes_itself_after_garbage_is_dropped() {
     }
     teardown_finish();
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base + 1);
+    assert!(page.next_script_due().is_none(), "no tick is due for a worker that closed itself: {:?}", page.next_script_due());
     drop(page);
     teardown_finish();
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base);
