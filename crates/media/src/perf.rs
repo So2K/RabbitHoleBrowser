@@ -281,9 +281,20 @@ pub fn live_decoders() -> i64 {
     LIVE_DECODERS.load(Relaxed)
 }
 
+static STATS_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The browser process tells an isolated renderer (which cannot read system
+/// properties) that statistics are wanted.
+pub fn set_stats_enabled(on: bool) {
+    STATS_FORCED.store(on, Relaxed);
+}
+
 /// Whether per-second media statistics are logged: `RH_MEDIA_STATS` on
 /// desktop, the system property `debug.rabbithole.mediastats` = 1 on Android.
 pub fn stats_enabled() -> bool {
+    if STATS_FORCED.load(Relaxed) {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         #[cfg(target_os = "android")]

@@ -959,6 +959,8 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         private: host.is_some_and(|h| h.private),
         #[cfg(target_os = "android")]
         avc: super::avc::capability(),
+        #[cfg(target_os = "android")]
+        media_stats: rabbithole_engine::script::perf::stats_enabled(),
     });
     // The font catalog (one scan in the browser, shared by every renderer).
     if config.system_fonts {

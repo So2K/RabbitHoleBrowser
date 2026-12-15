@@ -51,6 +51,10 @@ pub enum ToRenderer {
         /// answers `canPlayType` and `isTypeSupported` from it.
         #[cfg(target_os = "android")]
         avc: bool,
+        /// Per-second media statistics are on (`debug.rabbithole.mediastats`,
+        /// read by the browser: renderers cannot read system properties).
+        #[cfg(target_os = "android")]
+        media_stats: bool,
     },
     /// Start a content worker for a tab.
     StartTab {
@@ -386,12 +390,14 @@ pub enum RpcReply {
 impl Encode for ToRenderer {
     fn encode(&self, w: &mut Writer) {
         match self {
-            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats } => {
                 w.tag(0);
                 filter_lists.encode(w);
                 private.encode(w);
                 #[cfg(target_os = "android")]
                 avc.encode(w);
+                #[cfg(target_os = "android")]
+                media_stats.encode(w);
             }
             ToRenderer::StartTab { tab, epoch, settings, view, system_fonts, console_to_stderr, window,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] site,
@@ -438,6 +444,8 @@ impl Decode for ToRenderer {
                 private: bool::decode(r)?,
                 #[cfg(target_os = "android")]
                 avc: bool::decode(r)?,
+                #[cfg(target_os = "android")]
+                media_stats: bool::decode(r)?,
             },
             1 => ToRenderer::StartTab {
                 tab: u64::decode(r)?,
@@ -1118,7 +1126,7 @@ mod tests {
 
     #[test]
     fn envelopes_round_trip_and_reject_unknown_tags() {
-        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true, #[cfg(target_os = "android")] avc: true };
+        let hello = ToRenderer::Hello { filter_lists: vec![("easylist".into(), "! Version: 1\n".into())], private: true, #[cfg(target_os = "android")] avc: true, #[cfg(target_os = "android")] media_stats: false };
         assert_eq!(format!("{:?}", from_bytes::<ToRenderer>(&to_bytes(&hello)).unwrap()), format!("{hello:?}"));
         let busy = ToBrowser::Busy { tab: 1, epoch: 2, since_ms_ago: Some(30) };
         assert_eq!(format!("{:?}", from_bytes::<ToBrowser>(&to_bytes(&busy)).unwrap()), format!("{busy:?}"));

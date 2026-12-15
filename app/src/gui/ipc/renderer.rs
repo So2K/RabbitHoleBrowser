@@ -1965,9 +1965,11 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             return 3;
         }
         match decoded {
-            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
                 if let Some(rx) = pending_threads.take() {
+                    #[cfg(target_os = "android")]
+                    rabbithole_engine::script::perf::set_stats_enabled(media_stats);
                     proc.hello(filter_lists, private);
                     // H.264 is decoded by the browser; `avc` is its capability.
                     #[cfg(target_os = "android")]
