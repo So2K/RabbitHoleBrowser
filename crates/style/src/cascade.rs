@@ -58,6 +58,13 @@ pub(crate) struct SharedSelector {
 unsafe impl Send for SharedSelector {}
 unsafe impl Sync for SharedSelector {}
 
+// The `unsafe impl`s above rest on `Selector` itself being thread-safe: fail
+// to compile if a later change to `Selector` makes it otherwise.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Selector>();
+};
+
 impl SharedSelector {
     fn new(list: &std::sync::Arc<Vec<Selector>>, idx: usize) -> Self {
         let selector = std::ptr::NonNull::from(&list[idx]);
