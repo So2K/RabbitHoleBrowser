@@ -297,7 +297,7 @@ impl Realm {
     /// Remember a filled read cache record for `recv` / `key` in the
     /// megamorphic cache.
     pub(crate) fn mega_put(&mut self, recv: &Value, key: &PropertyKey, ic: PropIc) {
-        if ic.kind == IC_NONE || ic.kind == IC_LENGTH || ic.kind == IC_PRIM || ic_disabled(1) {
+        if ic.kind == IC_NONE || ic.kind == IC_LENGTH || ic.kind == IC_PRIM || ic_disabled(1) || crate::shape::ids_exhausted() {
             return;
         }
         let (Some(id), Some(kb)) = (recv.as_object(), mega_word(key)) else { return };
@@ -316,7 +316,7 @@ impl Realm {
     /// Remember a filled store cache record in the megamorphic cache, under
     /// the receiver's shape before the store.
     pub(crate) fn mega_put_set(&mut self, recv: &Value, key: &PropertyKey, before: Option<(u32, Option<u32>)>, ic: PropIc) {
-        if !matches!(ic.kind, IC_OWN | IC_ADD | IC_ADD_DEEP | IC_SETTER) || ic_disabled(1) {
+        if !matches!(ic.kind, IC_OWN | IC_ADD | IC_ADD_DEEP | IC_SETTER) || ic_disabled(1) || crate::shape::ids_exhausted() {
             return;
         }
         let (Some((shape, _)), Some(id), PropertyKey::String(k)) = (before, recv.as_object(), key) else { return };
@@ -383,6 +383,9 @@ impl Realm {
     /// Record how `key` was read from `recv` (after a successful slow read).
     pub(crate) fn ic_fill_get(&self, recv: &Value, key: &PropertyKey) -> PropIc {
         let mut ic = PropIc::default();
+        if crate::shape::ids_exhausted() {
+            return ic;
+        }
         // `length` is virtual on arrays and String objects: those are never
         // cached through their property maps (arrays and string primitives
         // get IC_LENGTH); other receivers (typed arrays, functions, plain
@@ -640,6 +643,9 @@ impl Realm {
     /// chain requirements).
     pub(crate) fn ic_fill_set(&self, recv: &Value, key: &PropertyKey, before: Option<(u32, Option<u32>)>, define: bool) -> PropIc {
         let mut ic = PropIc::default();
+        if crate::shape::ids_exhausted() {
+            return ic;
+        }
         let (Some((before_id, before_slot)), Some(id)) = (before, recv.as_object()) else { return ic };
         let o = self.obj(id);
         if o.props.is_dict() && before_slot.is_none() {
@@ -890,6 +896,9 @@ impl Realm {
             return PropIc::default();
         }
         let pk = PropertyKey::String(key.clone());
+        if crate::shape::ids_exhausted() {
+            return PropIc::default();
+        }
         if let Some(slot) = g.props.find_slot(&pk) {
             ic.kind = IC_GLOBAL_OBJ;
             ic.slot = slot;

@@ -67,14 +67,32 @@ rabbithole_tls::thread_local! {
     });
 }
 
-/// A fresh id for a shape or a dictionary key set (never reused; 0 is
-/// reserved as "no id").
+/// A fresh id for a shape or a dictionary key set (0 is reserved as "no
+/// id"). Ids are unique until they run out: the counter then stops at
+/// `u32::MAX` instead of wrapping, every map made from then on carries that
+/// id, and nothing is cached for any of them (see [`ids_exhausted`]), so no
+/// cache holds an id that two layouts share. This is only safe together with
+/// `PropertyMap::resync`, which advances the prototype epoch on key-set
+/// changes whatever the ids are: once the ids have stopped, every later
+/// change keeps the same id.
 pub fn fresh_id() -> u32 {
     NEXT_ID.with(|n| {
         let id = n.get();
-        n.set(if id == u32::MAX { FIRST_FRESH_ID } else { id + 1 });
+        n.set(id.saturating_add(1));
         id
     })
+}
+
+/// The ids have run out (see [`fresh_id`]): maps made from now on share one
+/// id, so the inline caches and the other shape-keyed memos do not fill.
+pub fn ids_exhausted() -> bool {
+    NEXT_ID.with(|n| n.get() == u32::MAX)
+}
+
+/// Test hook: set the next id. Callers run in a process of their own.
+#[doc(hidden)]
+pub fn set_next_id_for_tests(v: u32) {
+    NEXT_ID.with(|n| n.set(v));
 }
 
 struct Transitions {

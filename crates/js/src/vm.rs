@@ -5852,7 +5852,8 @@ impl Realm {
             all.extend(keys);
             keys = all;
         }
-        Some((keys, obj.props.shape_id()))
+        // Shape 0: every key is re-checked (no cached shape once ids ran out).
+        Some((keys, if crate::shape::ids_exhausted() { 0 } else { obj.props.shape_id() }))
     }
 
     fn for_in_start(&mut self, v: Value) -> JsResult<ObjectId> {

@@ -48,7 +48,7 @@ pub fn register(realm: &mut Realm) {
         }
     }
     if let Some((exec_slot, exec)) = exec {
-        if getters.len() == 9 {
+        if getters.len() == 9 && !crate::shape::ids_exhausted() {
             realm.regexp_pristine = Some(Box::new(Pristine { shape: p.shape_id(), exec_slot, exec, getters }));
         }
     }
