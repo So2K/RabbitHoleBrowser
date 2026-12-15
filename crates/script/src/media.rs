@@ -224,6 +224,14 @@ fn media_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     Ok(Value::Undefined)
 }
 
+/// `mediaButtonHit(el, x, y)`: the play button of the blocked video `el` is
+/// visible at the viewport point (`x`, `y`) (see `Env::video_button_hit`).
+fn media_button_hit(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let (x, y) = (num(realm, args, 1)? as f32, num(realm, args, 2)? as f32);
+    Ok(Value::Bool(n.doc == 0 && with_env(|env| env.video_button_hit(n.node, x, y))))
+}
+
 /// `mediaVideoStats(id)` -> [shown, dropped]
 fn media_video_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = id_arg(realm, args, 0)?;
@@ -795,6 +803,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaAutoplayEnv", 0, media_autoplay_env);
     realm.define_method(o, "mediaDebug", 1, media_debug);
     realm.define_method(o, "mediaPageHidden", 0, media_page_hidden);
+    realm.define_method(o, "mediaButtonHit", 3, media_button_hit);
     realm.define_method(o, "mediaAutoplayAllowed", 0, media_autoplay_allowed);
     realm.define_method(o, "mediaStatsOn", 0, media_stats_on);
     realm.define_method(o, "mediaStats", 1, media_stats);

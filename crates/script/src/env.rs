@@ -212,6 +212,11 @@ pub trait HostEnv {
     fn video_near_viewport(&mut self, _node: NodeId) -> bool {
         true
     }
+    /// The play button of the blocked video `node` is visible at the viewport
+    /// point (`x`, `y`), inside its touch target, with nothing painted over it.
+    fn video_button_hit(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {
+        false
+    }
     /// Render 2D surface `surface` (`width`×`height`) for `node`; the
     /// embedder takes its pixels when it shows them
     /// ([`ScriptHost::canvas_pixels`]). False: not supported (the caller

@@ -66,6 +66,8 @@
   // ---------------------------------------------------------------- state
   const states = new WeakMap();
   const active = new Set();
+  // Video that waits for a tap (autoplay blocked): see the click handler.
+  const blockedVideos = new Set();
   function st(el) {
     let s = states.get(el);
     if (!s) {
@@ -494,7 +496,7 @@
       // until it is tapped: the poster, if any, is all it shows.
       const blocked = el.localName === 'video' && !autoplayPermitted(el, s);
       if (!s.forceLoad && (blocked || (preload === 'none' && !el.hasAttribute('autoplay')))) {
-        if (blocked) { s.blockedPlay = true; syncUi(el, s); }
+        if (blocked) { s.blockedPlay = true; blockedVideos.add(el); syncUi(el, s); }
         s.preloadNone = true;
         s.networkState = NETWORK_IDLE;
         fireQueued(el, 'suspend');
@@ -560,7 +562,7 @@
   }
   const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
   function allowedToPlay(el, s) {
-    if (!mayStartVideo(el, s)) { s.blockedPlay = true; syncUi(el, s); return false; }
+    if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (el.localName === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
     if (N.mediaAutoplayEnv()) return true;
     const ua = g.navigator && g.navigator.userActivation;
@@ -1137,34 +1139,41 @@
   // A tap on a video the page wanted to start by itself (autoplay, or a
   // refused play()) starts it: the user's activation is granted to that
   // element. The round play button the painter draws on a blocked video is
-  // ours: a tap on it starts the video and goes no further (no click event
-  // for the page, no default action such as an enclosing link opening, as
-  // with the native controls). Where the page puts its own button over the
-  // video, that element is the target and gets the click as before. A tap
-  // elsewhere on a blocked video inside a link follows the link; on a video
-  // that is not in a link it starts it. Once the video plays, the button is
-  // gone and taps behave as for any video; a video without controls has none
-  // to stop it, as in other browsers (it is parked when out of sight).
-  const PLAY_BUTTON_MIN = 48; // CSS px: the touch target, kept inside the box
-  function onPlayButton(el, e) {
-    const r = el.getBoundingClientRect();
-    const side = Math.min(r.width, r.height);
-    if (!(side >= 16)) return false; // too small for the painter to draw it
-    const d = Math.min(Math.max(Math.min(side * 0.3, 72), 32), side);
-    const t = Math.min(Math.max(d, PLAY_BUTTON_MIN), side);
-    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
-    return Math.abs(e.clientX - cx) <= t / 2 && Math.abs(e.clientY - cy) <= t / 2;
-  }
+  // ours: a tap on it, where nothing else paints over it, starts the video
+  // and goes no further (no click event for the page, no default action such
+  // as an enclosing link opening, as with the native controls). That holds
+  // whatever element the tap hit: pages make the video click-through
+  // (`pointer-events: none`) or lay a transparent link over it, so the click
+  // target is some other element. Where the page paints its own button, an
+  // opaque dialog or any other content over ours, the tap is the page's.
+  // A tap elsewhere on a blocked video inside a link follows the link; on a
+  // video that is not in a link it starts it. Once the video plays, the
+  // button is gone and taps behave as for any video; a video without
+  // controls has none to stop it, as in other browsers (it is parked when out
+  // of sight).
   g.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
+    for (const v of blockedVideos) {
+      const s = st(v);
+      if (!s.blockedPlay || !s.paused || s.userGranted || !v.isConnected) { blockedVideos.delete(v); continue; }
+      if (v.hasAttribute('controls')) continue;
+      if (N.mediaButtonHit(v, e.clientX, e.clientY)) {
+        s.userGranted = true;
+        s.blockedPlay = false;
+        blockedVideos.delete(v);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        v.play().catch(() => {});
+        return;
+      }
+    }
     const el = e.target;
-    if (!e.isTrusted || !(el instanceof ME) || el.localName !== 'video') return;
+    if (!(el instanceof ME) || el.localName !== 'video') return;
     const s = st(el);
-    if (!s.blockedPlay || el.hasAttribute('controls') || !s.paused) return;
-    const button = onPlayButton(el, e);
-    if (!button && el.closest('a[href]')) return;
+    if (!s.blockedPlay || el.hasAttribute('controls') || !s.paused || el.closest('a[href]')) return;
     s.userGranted = true;
     s.blockedPlay = false;
-    if (button) { e.preventDefault(); e.stopImmediatePropagation(); }
+    blockedVideos.delete(el);
     el.play().catch(() => {});
   }, true);
   // Clicks on the painted controls.

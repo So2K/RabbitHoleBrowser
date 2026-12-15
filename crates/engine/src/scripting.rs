@@ -1003,6 +1003,9 @@ impl HostEnv for EngineEnv<'_> {
     fn video_near_viewport(&mut self, node: NodeId) -> bool {
         self.page.video_near_viewport(node)
     }
+    fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        self.page.video_button_visible_at(node, x, y)
+    }
     fn trace_video_frame(&mut self, node: NodeId, timing: rabbithole_script::FrameTiming) {
         self.page.trace_video_source(node, &timing);
         self.page.incr.video_timings.retain(|(n, _)| *n != node);

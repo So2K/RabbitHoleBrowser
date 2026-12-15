@@ -209,6 +209,17 @@ impl Page {
         }
     }
 
+    /// Is the play button drawn on the blocked video `node` visible at the
+    /// viewport point (`x`, `y`)? Nothing else painted there over it, and the
+    /// point inside its touch target.
+    pub fn video_button_visible_at(&self, node: NodeId, x: f32, y: f32) -> bool {
+        if self.frame_depth != 0 {
+            return false;
+        }
+        let Some(b) = self.layout.box_of(&self.doc, node) else { return false };
+        rabbithole_layout::button_hit::blocked_button_visible(&self.display_list.items, b.content_rect, (x + self.page_scroll.0, y + self.page_scroll.1), (x, y))
+    }
+
     /// Is the video `node` within a viewport of the visible area (or
     /// without a picture yet: layout needs the first one's size)? Pictures
     /// of videos farther away are not copied into the page.

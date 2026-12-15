@@ -3,6 +3,7 @@
 //! onto a `Canvas`.
 
 pub mod display_list;
+pub mod button_hit;
 pub mod paint;
 pub mod tree;
 pub mod selection;

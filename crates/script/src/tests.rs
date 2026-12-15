@@ -33,6 +33,8 @@ pub(crate) struct MockEnv {
     pub(crate) service_worker_registry: Option<ServiceWorkerRegistry>,
     /// Video pictures the page took from players.
     pub(crate) video_images: u32,
+    /// Touch targets of the play buttons of blocked videos (viewport coordinates).
+    pub(crate) button_hits: Vec<(NodeId, Rect)>,
 }
 
 impl MockEnv {
@@ -59,6 +61,7 @@ impl MockEnv {
             net: None,
             service_worker_registry: None,
             video_images: 0,
+            button_hits: Vec::new(),
         }
     }
 
@@ -69,6 +72,9 @@ impl MockEnv {
 }
 
 impl HostEnv for MockEnv {
+    fn video_button_hit(&mut self, node: NodeId, x: f32, y: f32) -> bool {
+        self.button_hits.iter().any(|(n, r)| *n == node && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+    }
     fn set_video_image(&mut self, _node: NodeId, _width: u32, _height: u32, _rgba: Vec<u8>, _reader: crate::VideoReader) {
         self.video_images += 1;
     }

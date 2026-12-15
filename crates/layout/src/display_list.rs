@@ -2613,14 +2613,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if !poster {
             self.list.push(DisplayItem::Rect { rect: r, color: Color::rgb(24, 24, 24), radius: 0.0 });
         }
-        let d = (r.w.min(r.h) * 0.3).clamp(32.0, 72.0).min(r.w.min(r.h));
-        if d < 16.0 {
-            return;
-        }
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        self.list.push(DisplayItem::Rect { rect: Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), color: Color::rgba(0, 0, 0, 160), radius: d / 2.0 });
-        let t = d * 0.4;
-        self.push_triangle(cx - t * 0.35, cy, t, Color::rgb(255, 255, 255));
+        let Some((circle, _)) = crate::button_hit::blocked_play_button(r) else { return };
+        self.list.push(DisplayItem::Rect { rect: circle, color: Color::rgba(0, 0, 0, 160), radius: circle.w / 2.0 });
+        let t = crate::button_hit::circle_triangle_size(&circle);
+        self.push_triangle(circle.x + circle.w / 2.0 - t * 0.35, circle.y + circle.h / 2.0, t, Color::rgb(255, 255, 255));
     }
 
     /// The image is unfetched/pending, not a failed resource. Show its label
