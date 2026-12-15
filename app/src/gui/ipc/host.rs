@@ -59,6 +59,7 @@ use super::media::{open_audio, AudioStream, VideoStreams};
 use super::policy::{self, Scope};
 use super::sites;
 use super::fonts;
+use crate::gui::perfstat::{MemKind, Reading};
 use super::protocol::{NetHeadData, RpcCall, RpcReply, ToBrowser, ToRenderer, WsInfo, BUFFER_FRAME, BUFFER_VIDEO, KIND_TO_BROWSER, KIND_TO_RENDERER, NET_CHUNK, NET_WINDOW};
 #[cfg(any(target_os = "linux", target_os = "android", windows, test))]
 use super::shm::SharedBuffer;
@@ -443,6 +444,8 @@ struct Process {
     frame_bytes: ChunkBudget,
     #[cfg(target_os = "macos")]
     video_bytes: ChunkBudget,
+    /// The performance overlay's latest answers from this renderer.
+    overlay: Mutex<OverlayStats>,
     /// The audio output opened for this renderer, if any.
     audio: Mutex<Option<Arc<AudioStream>>>,
     /// The H.264 decoders the browser runs for this renderer.
@@ -660,6 +663,46 @@ fn host() -> Arc<Host> {
         };
         Arc::new(Host::new(process_model(), limit))
     }).clone()
+}
+
+/// What a renderer last told the performance overlay.
+#[derive(Default)]
+struct OverlayStats {
+    seq: u32,
+    /// The newest reading and when it arrived.
+    reading: Option<(Reading, Instant)>,
+    /// The newest memory value (a CPU-only answer keeps it) and when it arrived.
+    memory: Option<((u64, MemKind), Instant)>,
+}
+
+/// A renderer as the performance overlay sees it.
+pub struct OverlayProcess {
+    pub pid: u32,
+    /// The site key it was started for (None: it takes no other tab).
+    pub key: Option<String>,
+    pub tabs: usize,
+    pub reading: Option<(Reading, Instant)>,
+    pub memory: Option<((u64, MemKind), Instant)>,
+}
+
+/// Ask every live renderer for its CPU reading and the ones in `memory_pids`
+/// for their memory too (the overlay's sampler). Messages
+/// go only to processes that exist; nothing is sent when the overlay is off.
+pub fn overlay_request(seq: u32, memory_pids: &[u32]) {
+    let procs: Vec<_> = lock(&host().procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst)).cloned().collect();
+    for p in procs {
+        let want_memory = memory_pids.contains(&p.pid);
+        p.send(&ToRenderer::StatsRequest { seq, want_memory });
+    }
+}
+
+/// The live renderers and what they last answered.
+pub fn overlay_processes() -> Vec<OverlayProcess> {
+    let procs: Vec<_> = lock(&host().procs).iter().filter(|p| !p.closing.load(Ordering::SeqCst) && !p.exited.load(Ordering::SeqCst)).cloned().collect();
+    procs.iter().map(|p| {
+        let s = lock(&p.overlay);
+        OverlayProcess { pid: p.pid, key: p.key.clone(), tabs: lock(&p.tabs).len(), reading: s.reading, memory: s.memory }
+    }).collect()
 }
 
 /// The sandbox layers renderer process `pid` reported entering: None before
@@ -947,6 +990,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
         #[cfg(target_os = "macos")]
         video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
+        overlay: Mutex::new(OverlayStats::default()),
         audio: Mutex::new(None),
         #[cfg(target_os = "android")]
         avc,
@@ -1546,6 +1590,19 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 if !audio.push(samples) {
                     process.refuse("audio data", "more than the queue holds, or not whole frames");
                     return false;
+                }
+            }
+        }
+        ToBrowser::Stats { seq, at_ms, cpu_ms, memory_kb, memory_is_rss, read_us } => {
+            // Only asked for by the overlay; an answer out of turn is dropped.
+            let mut stats = lock(&process.overlay);
+            if seq > stats.seq || stats.seq == 0 {
+                let now = Instant::now();
+                stats.seq = seq;
+                let mem = memory_kb.map(|kb| (kb, if memory_is_rss { MemKind::Rss } else { MemKind::Pss }));
+                stats.reading = Some((Reading { at_ms, cpu_ms, mem_kb: mem, read_us }, now));
+                if mem.is_some() {
+                    stats.memory = mem.map(|m| (m, now));
                 }
             }
         }
@@ -3196,6 +3253,7 @@ pub(crate) mod tests {
             frame_bytes: ChunkBudget::new(MAX_FRAME_PROCESS_BYTES),
             #[cfg(target_os = "macos")]
             video_bytes: ChunkBudget::new(crate::gui::ipc::media::MAX_VIDEO_PROCESS_BYTES),
+            overlay: Mutex::new(OverlayStats::default()),
             audio: Mutex::new(None),
             #[cfg(test)]
             reports: Mutex::new(Vec::new()),

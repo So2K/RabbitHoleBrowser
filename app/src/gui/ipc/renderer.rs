@@ -2013,6 +2013,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                 }
             }
             ToRenderer::FontCatalog { faces } => install_font_catalog(faces),
+            ToRenderer::StatsRequest { seq, want_memory } => stats_request(&proc.out, seq, want_memory),
             ToRenderer::VideoRelease { tab, epoch, stream, buffer } => {
                 let ctx = lock(&proc.tabs).get(&(tab, epoch)).cloned();
                 if let Some(ctx) = ctx {
@@ -2021,6 +2022,31 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             }
             other => deliver(&proc.rpc, &proc.net, other),
         }
+    }
+}
+
+/// The performance overlay's request: handed to a helper thread (started by
+/// the first request; reading `smaps` of a big process is slow, so the reader
+/// never does it) with at most one request waiting. A request that finds the
+/// helper busy is dropped: the browser's next one replaces it.
+fn stats_request(out: &Out, seq: u32, want_memory: bool) {
+    static HELPER: OnceLock<Option<std::sync::mpsc::SyncSender<(u32, bool)>>> = OnceLock::new();
+    let helper = HELPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, bool)>(1);
+        let out = out.clone();
+        std::thread::Builder::new().name("rabbithole-stats".into()).spawn(move || {
+            while let Ok((seq, want_memory)) = rx.recv() {
+                let r = crate::gui::perfstat::read_self(want_memory);
+                let (memory_kb, memory_is_rss) = match r.mem_kb {
+                    Some((kb, kind)) => (Some(kb), kind == crate::gui::perfstat::MemKind::Rss),
+                    None => (None, false),
+                };
+                out.send(&ToBrowser::Stats { seq, at_ms: r.at_ms, cpu_ms: r.cpu_ms, memory_kb, memory_is_rss, read_us: r.read_us });
+            }
+        }).ok().map(|_| tx)
+    });
+    if let Some(tx) = helper {
+        let _ = tx.try_send((seq, want_memory));
     }
 }
 
@@ -2062,7 +2088,8 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
         | ToRenderer::Release { .. }
         | ToRenderer::VideoRelease { .. }
         | ToRenderer::Granted { .. }
-        | ToRenderer::FontCatalog { .. } => {}
+        | ToRenderer::FontCatalog { .. }
+        | ToRenderer::StatsRequest { .. } => {}
     }
 }
 

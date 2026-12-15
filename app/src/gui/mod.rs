@@ -43,6 +43,7 @@ mod render;
 mod site_navigation;
 pub mod smooth;
 pub mod memlog;
+pub mod perfstat;
 pub mod scrollstats;
 pub mod stats;
 pub mod tab;

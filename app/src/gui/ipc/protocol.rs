@@ -111,6 +111,10 @@ pub enum ToRenderer {
     FontCatalog { faces: Vec<FontFace> },
     /// Answer of the browser's H.264 decoder (isolated Android renderer).
     Avc(AvcReply),
+    /// The performance overlay asks the process for its own memory and CPU
+    /// reading (`want_memory` false: CPU time only). The renderer answers
+    /// with [`ToBrowser::Stats`] from a helper thread, never a page thread.
+    StatsRequest { seq: u32, want_memory: bool },
 }
 
 /// One face of the system font catalog (see [`ToRenderer::FontCatalog`]).
@@ -301,6 +305,11 @@ pub enum ToBrowser {
     /// Work for an H.264 decoder the browser runs for this renderer
     /// (isolated Android renderer; a violation on other platforms).
     Avc(AvcRequest),
+    /// Answer to [`ToRenderer::StatsRequest`]: `at_ms` is the renderer's
+    /// `CLOCK_MONOTONIC` time of the reading, `cpu_ms` its CPU time (all
+    /// threads), `memory_kb` its PSS or, when the kernel gives none, RSS
+    /// (`memory_is_rss`), `read_us` what reading the memory took.
+    Stats { seq: u32, at_ms: u64, cpu_ms: u64, memory_kb: Option<u64>, memory_is_rss: bool, read_us: u32 },
 }
 
 /// Most samples (all channels) of one `AudioData` message.
@@ -431,6 +440,7 @@ impl Encode for ToRenderer {
             ToRenderer::Granted { id, buffer } => { w.tag(14); id.encode(w); buffer.encode(w); }
             ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
             ToRenderer::Avc(reply) => { w.tag(16); reply.encode(w); }
+            ToRenderer::StatsRequest { seq, want_memory } => { w.tag(17); seq.encode(w); want_memory.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
         }
     }
@@ -475,6 +485,7 @@ impl Decode for ToRenderer {
             14 => ToRenderer::Granted { id: u64::decode(r)?, buffer: u32::decode(r)? },
             15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
             16 => ToRenderer::Avc(AvcReply::decode(r)?),
+            17 => ToRenderer::StatsRequest { seq: u32::decode(r)?, want_memory: bool::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -554,6 +565,9 @@ impl Encode for ToBrowser {
             }
             ToBrowser::FontOpen { id, file } => { w.tag(20); id.encode(w); file.encode(w); }
             ToBrowser::Avc(request) => { w.tag(21); request.encode(w); }
+            ToBrowser::Stats { seq, at_ms, cpu_ms, memory_kb, memory_is_rss, read_us } => {
+                w.tag(22); seq.encode(w); at_ms.encode(w); cpu_ms.encode(w); memory_kb.encode(w); memory_is_rss.encode(w); read_us.encode(w);
+            }
             ToBrowser::AudioData { stream, samples } => {
                 w.tag(15);
                 stream.encode(w);
@@ -629,6 +643,7 @@ impl ToBrowser {
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
             21 => ToBrowser::Avc(AvcRequest::decode(r)?),
+            22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
     }
@@ -1137,6 +1152,18 @@ mod tests {
         assert!(from_bytes::<RpcCall>(&w.buf).is_err());
     }
 
+    #[test]
+    fn unknown_stats_tags_fail_cleanly() {
+        // A tag beyond the known ones is a decode error, never a panic.
+        assert!(from_bytes::<ToRenderer>(&[200, 0, 0, 0, 0]).is_err());
+        assert!(from_bytes::<ToBrowser>(&[200, 0, 0, 0, 0]).is_err());
+        // Truncated statistics messages are refused too.
+        let bytes = to_bytes(&ToBrowser::Stats { seq: 1, at_ms: 2, cpu_ms: 3, memory_kb: Some(4), memory_is_rss: false, read_us: 5 });
+        for n in 0..bytes.len() {
+            assert!(from_bytes::<ToBrowser>(&bytes[..n]).is_err());
+        }
+    }
+
     fn same<T: Encode + Decode + std::fmt::Debug>(v: &T) {
         assert_eq!(format!("{:?}", complete_message(v, from_bytes)), format!("{v:?}"));
     }
@@ -1331,6 +1358,8 @@ mod tests {
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
             ToBrowser::FontOpen { id: 8, file: 12 },
+            ToBrowser::Stats { seq: 3, at_ms: 123_456, cpu_ms: 987, memory_kb: Some(54_321), memory_is_rss: false, read_us: 4200 },
+            ToBrowser::Stats { seq: 4, at_ms: 1, cpu_ms: 0, memory_kb: None, memory_is_rss: true, read_us: 0 },
         ] {
             same(&m);
         }
@@ -1338,6 +1367,8 @@ mod tests {
             ToRenderer::VideoRelease { tab: 1, epoch: 2, stream: 3, buffer: 4 },
             ToRenderer::AudioCredit { stream: 1, frames: 480, latency_s: 0.02 },
             ToRenderer::Granted { id: 5, buffer: 7 },
+            ToRenderer::StatsRequest { seq: 9, want_memory: true },
+            ToRenderer::StatsRequest { seq: 10, want_memory: false },
             ToRenderer::FontCatalog { faces: vec![FontFace { file: 3, index: 1, family: "Example Sans".into(), full_name: "Example Sans Bold".into(), weight: 700, italic: false }] },
             ToRenderer::FontCatalog { faces: Vec::new() },
             ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Ok(AudioFormat { stream: 1, rate: 48000, channels: 2, name: "null".into(), latency_s: 0.0 })) },
