@@ -284,3 +284,29 @@ fn scroll_bench() {
     eprintln!("BENCH legacy={} steps=190 wall_s={:.2} paints={} full={full} partial={partial} paint_ms_total={ms:.0} paint_ms_mean={:.1}",
         std::env::var_os("RH_LEGACY_SCROLL_PAINT").is_some(), t0.elapsed().as_secs_f64(), full + partial, ms / (full + partial).max(1) as f64);
 }
+
+/// The app loads far-away images with the page: none is deferred or replaced
+/// by a placeholder, wherever the page is scrolled. (Deferral and dropping
+/// follow one loader flag, which the app clears for every tab engine: the
+/// content worker, in the browser process and in isolated renderers, is the
+/// only place the GUI builds an engine for page content.)
+#[test]
+fn far_away_images_are_neither_deferred_nor_dropped() {
+    let tab = 706;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    let html = page("images");
+    load(&h, &html);
+    let frame = wait_for(&rx, tab, Duration::from_secs(30), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
+    settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(300));
+    let doc_h = frame.content.1;
+    assert!(doc_h > 6000.0, "tall page ({doc_h})");
+    // Without scrolling: every image of the page is loading or loaded.
+    assert_eq!(rabbithole_engine::images::deferral_counts(), (0, 0), "nothing deferred or dropped at load");
+    // Far away and back, a screenful at a time.
+    for target in [doc_h - VIEW.1 as f32, 0.0, doc_h / 2.0, doc_h - VIEW.1 as f32, 0.0] {
+        h.send(ToContent::Scroll { x: 0.0, y: target });
+        settle(&rx, tab, Duration::from_millis(400), Duration::from_millis(200));
+    }
+    assert_eq!(rabbithole_engine::images::deferral_counts(), (0, 0), "nothing deferred or dropped after scrolling");
+}

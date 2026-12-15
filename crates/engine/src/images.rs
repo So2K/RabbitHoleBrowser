@@ -32,6 +32,17 @@ const DROP_PIXELS_VIEWPORTS: f32 = 5.0;
 /// Longest side of the placeholder an image shrinks to while far away.
 const DROPPED_SIDE: u32 = 16;
 
+/// Images deferred (waiting for scrolling) and images whose pixels were
+/// dropped for a placeholder, counted for the whole process (tests read them).
+static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (images deferred, images dropped to a placeholder) since the process started.
+pub fn deferral_counts() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DEFERRED.load(Relaxed), DROPPED.load(Relaxed))
+}
+
 /// Deferral of far-away images is on unless the loader's flag is turned
 /// off; its default follows `RH_NO_IMAGE_DEFER` (for before/after runs).
 pub(crate) fn image_defer_default() -> bool {
@@ -1068,6 +1079,7 @@ impl Engine {
                     !r.intersect(&view).is_empty() || r.is_empty() && r.y >= view.y && r.y <= view.bottom()
                 });
                 if !near {
+                    DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
                     continue;
                 }
@@ -1079,6 +1091,7 @@ impl Engine {
                     || page.layout.near_scrollports(&page.doc, n, auto_view, auto_margin)
                     || page.image_state.force_rect.is_some_and(|f| page.rect_of(n).is_some_and(|r| !r.intersect(&f).is_empty()));
                 if !near {
+                    DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
                     continue;
                 }
@@ -1467,6 +1480,7 @@ impl Engine {
                     let long = src.full_width.max(src.full_height).max(1) as f32;
                     let k = DROPPED_SIDE as f32 / long;
                     let (tw, th) = (((src.full_width as f32 * k).round() as u32).max(1), ((src.full_height as f32 * k).round() as u32).max(1));
+                    DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     jobs.push((1.0e9 + need.dist, img.clone(), tw, th));
                     continue;
                 }
