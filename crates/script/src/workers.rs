@@ -341,6 +341,30 @@ impl ScriptHost {
         realm.gc_idle(std::time::Instant::now() + std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
     }
 
+    /// Idle-time collector work for the workers' heaps (see `Realm::gc_idle`,
+    /// which refuses a realm with a frame or a native on its stack); returns
+    /// whether collector work remains. Pending cycles and the table trim that
+    /// follows one are carried on here when a worker has gone quiet.
+    pub fn gc_idle_workers(&mut self, deadline: std::time::Instant) -> bool {
+        let mut more = false;
+        self.for_each_worker_realm(&mut |_, realm| more |= realm.gc_idle(deadline));
+        more
+    }
+
+    /// A full collection and table trim of every worker heap that is at
+    /// rest (no frame, no native on its stack, collector not blocked), for a
+    /// memory trim or report. Returns the objects freed. Object ids do not
+    /// move (no compaction pass: see `Page::compact_garbage`).
+    pub fn collect_workers(&mut self) -> usize {
+        let mut freed = 0;
+        self.for_each_worker_realm(&mut |_, realm| {
+            if realm.frames.is_empty() && realm.native_depth == 0 && realm.gc_block == 0 {
+                freed += realm.gc_and_shrink();
+            }
+        });
+        freed
+    }
+
     /// Call `f` with the id and realm of every dedicated or shared worker
     /// this host runs, nested workers included (their heaps are no page's
     /// realms, so the memory report reaches them through here).

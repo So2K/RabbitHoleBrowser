@@ -250,3 +250,35 @@ fn worker_that_closes_itself_after_garbage_is_dropped() {
     teardown_finish();
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base);
 }
+
+#[test]
+fn idle_collection_reaches_a_quiet_worker() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    say(&mut engine, &mut page, false, "churn", &|t| t.contains("churned 800000 0"));
+    // No more messages: the page's idle time carries the worker's collection on.
+    let end = Instant::now() + Duration::from_secs(20);
+    while engine.idle_gc(&mut page, Instant::now() + Duration::from_millis(20)) && Instant::now() < end {}
+    let h = worker_heap(&engine, &mut page);
+    assert!(h["live_objects"].as_u64().unwrap() < 100_000, "the quiet worker's garbage was collected in idle time: {h}");
+}
+
+#[test]
+fn explicit_collection_reaches_the_workers() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let origin = serve();
+    let mut engine = new_engine();
+    let mut page = open(&mut engine, &origin, "/page");
+    tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
+    say(&mut engine, &mut page, false, "churn", &|t| t.contains("churned 800000 0"));
+    let freed = page.collect_garbage();
+    assert!(freed > 0, "the collection freed the worker's garbage");
+    let h = worker_heap(&engine, &mut page);
+    assert!(h["live_objects"].as_u64().unwrap() < 100_000, "the worker heap was collected: {h}");
+    let freed_again = page.compact_garbage();
+    let h = worker_heap(&engine, &mut page);
+    assert!(h["live_objects"].as_u64().unwrap() < 100_000, "and stays collected after a trim ({freed_again} more freed): {h}");
+}

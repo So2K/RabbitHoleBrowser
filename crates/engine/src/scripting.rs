@@ -2294,6 +2294,9 @@ impl Engine {
         let mut more = false;
         if let Some(h) = page.script.host.as_mut() {
             more |= h.gc_idle(deadline);
+            // Workers have no idle moments of their own: their heaps are
+            // collected and trimmed here, also when only they were active.
+            more |= h.gc_idle_workers(deadline);
         }
         for c in page.frames.children.iter_mut() {
             if let Some(child) = c.page.as_mut() {
