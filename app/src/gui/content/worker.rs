@@ -166,7 +166,10 @@ struct Find {
 /// paint: scrolling shifts them and only the exposed strip is rastered;
 /// page changes repaint only the damaged regions.
 struct PaintCache {
-    fixed_split: Option<usize>,
+    /// Items after the base of the layer plan (the fixed layers' part of
+    /// the list). Its length, not an index: images arriving before it
+    /// shift the index and leave the cached base pixels valid.
+    fixed_tail: Option<usize>,
     fixed_scroll: Option<(f32, f32)>,
     canvas: Canvas,
     origin: (f32, f32),
@@ -1974,6 +1977,7 @@ impl Worker {
         let backdrop = plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))));
         let scroll_dependent = fixed && (!reusable || backdrop);
         let fixed_split = plan.as_ref().map(|p| p.base);
+        let fixed_tail = fixed_split.map(|b| page.display_list.items.len().saturating_sub(b));
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
@@ -1996,7 +2000,7 @@ impl Worker {
         let mut old_origin = None;
         if let Some(c) = self.cache.take() {
             old_origin = Some(c.origin);
-            let can_reuse = c.fixed_split == fixed_split && c.fixed_scroll == fixed_scroll && (fixed_scroll.is_none() || (video_update && c.origin == origin));
+            let can_reuse = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (fixed_scroll.is_none() || (video_update && c.origin == origin));
             let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.canvas.height == h && c.origin.0 == origin.0;
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
@@ -2006,7 +2010,7 @@ impl Worker {
             if scrollstats::on() {
                 scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
                     page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
-                    fixed_scroll.is_some(), c.fixed_split == fixed_split, c.canvas.width, c.canvas.height, (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
+                    fixed_scroll.is_some(), c.fixed_tail == fixed_tail, c.canvas.width, c.canvas.height, (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
             }
             if scrollstats::on() && damage.is_none() && compatible && exact {
                 scrollstats::trace(&format!("damage-none {}", self.engine.paint_damage_diag(page, old_damage_origin)));
@@ -2281,7 +2285,7 @@ impl Worker {
         // only a flattened frame (or one without layers) is held.
         #[cfg(target_os = "android")]
         let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
-        self.cache = Some(PaintCache { fixed_split, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
+        self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
         let mut containers = Vec::new();

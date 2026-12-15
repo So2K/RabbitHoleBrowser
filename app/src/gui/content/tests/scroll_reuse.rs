@@ -31,12 +31,13 @@ fn picture(seed: u32) -> String {
     format!("data:image/png;base64,{}", base64(&png))
 }
 
-fn posts(images: bool, blur: bool) -> String {
+fn posts(images: bool, blur: bool, lazy: bool) -> String {
     let mut body = String::new();
     for i in 0..70 {
         // `blur`: some pictures are blurred (a CSS filter, painted as a `Filtered` item).
         let filter = if blur && i % 5 == 2 { "filter:blur(6px);" } else { "" };
-        let img = if images { format!("<img width=240 height=90 style='{filter}float:right' src='{}'>", picture(i % 6)) } else { String::new() };
+        let loading = if lazy { "loading=lazy " } else { "" };
+        let img = if images { format!("<img {loading}width=240 height=90 style='{filter}float:right' src='{}'>", picture(i % 6)) } else { String::new() };
         body.push_str(&format!("<div style='height:110px;margin:0 0 10px;background:rgb({},{},{});overflow:hidden'>{img}<p style='margin:4px'>post {i} some text to rasterize</p></div>", (i * 37) % 200 + 40, (i * 71) % 200 + 40, (i * 11) % 200 + 40));
     }
     body
@@ -44,7 +45,7 @@ fn posts(images: bool, blur: bool) -> String {
 
 fn page(kind: &str) -> String {
     let head = "<!doctype html><html><body style='margin:0;font:16px sans-serif'>";
-    let content = posts(true, kind == "filtered");
+    let content = posts(true, kind == "filtered", kind == "lazy-images");
     let (before, after) = match kind {
         "sticky-and-fixed" => (
             "<div style='position:sticky;top:0;height:50px;background:#336;color:#fff;z-index:5'>sticky header</div>",
@@ -62,7 +63,7 @@ fn page(kind: &str) -> String {
             "<div style='position:sticky;top:0;height:50px;background:#336;color:#fff;z-index:5'>sticky header</div>",
             "",
         ),
-        "images" => ("", "<div style='position:fixed;right:0;bottom:0;width:80px;height:40px;background:#393'>fab</div>"),
+        "images" | "lazy-images" => ("", "<div style='position:fixed;right:0;bottom:0;width:80px;height:40px;background:#393'>fab</div>"),
         _ => panic!("unknown page {kind}"),
     };
     format!("{head}{before}{content}{after}</body></html>")
@@ -234,6 +235,13 @@ fn blurred_images_under_a_sticky_header() {
 #[test]
 fn many_images_with_a_fixed_button() {
     run(704, "images", STEPS, true);
+}
+
+/// Lazy images load while scrolling and add display items before the fixed
+/// part: the painted rows are still reused.
+#[test]
+fn lazy_images_with_a_fixed_button() {
+    run(706, "lazy-images", STEPS, true);
 }
 
 /// Timing of a drag over an image-heavy feed with a sticky header and a fixed
