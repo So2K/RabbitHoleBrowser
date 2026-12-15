@@ -36,6 +36,9 @@ fn cold_code_is_flushed_and_recompiles() {
     // RH_FLUSH_STRESS flushes at every collection whatever the age, so the
     // age expectations below do not hold there (the results still must).
     let stress = std::env::var_os("RH_FLUSH_STRESS").is_some();
+    // With RABBITHOLE_JIT_THRESHOLD set (0 in the stress runs) every function
+    // has native code at once, which the normal rule never flushes.
+    let eager_jit = std::env::var_os("RABBITHOLE_JIT_THRESHOLD").is_some();
     let mut r = Realm::new();
     r.eval(SRC, "t.js").unwrap();
     assert_eq!(run(&mut r, "all()"), "1,105,8,true,string,2,plain");
@@ -47,7 +50,7 @@ fn cold_code_is_flushed_and_recompiles() {
         r.gc();
     }
     let flushed = r.flush_cold_code();
-    if !stress {
+    if !stress && !eager_jit {
         assert!(flushed > 0, "cold closures went back to their lazy functions");
     }
     let census = r.heap_census();
