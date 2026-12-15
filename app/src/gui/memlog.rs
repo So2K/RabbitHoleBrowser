@@ -50,7 +50,19 @@ extern "C" {
 pub fn heap_in_use() -> (usize, usize) {
     // SAFETY: plain libc query.
     let m = unsafe { mallinfo() };
-    (m.uordblks, m.fordblks)
+    (sane_mallinfo(m.uordblks), sane_mallinfo(m.fordblks))
+}
+
+/// The allocator derives some `mallinfo` fields by subtraction and can
+/// report a transient negative value as a huge unsigned one (a "free" of
+/// 17592186043267 MB in the log): treat anything past `isize::MAX` as zero.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn sane_mallinfo(v: usize) -> usize {
+    if v > isize::MAX as usize {
+        0
+    } else {
+        v
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -183,4 +195,18 @@ pub fn choose_allocator() {
         });
     }
     log_line(&format!("allocator: {} gc_growth=1/4 gc_max_objects={GC_MAX_OBJECTS}", if system { "system (debug.rabbithole.jspool=0)" } else { "size classes" }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sane_mallinfo;
+
+    #[test]
+    fn wrapped_allocator_counters_read_as_zero() {
+        assert_eq!(sane_mallinfo(8 << 20), 8 << 20);
+        assert_eq!(sane_mallinfo(0), 0);
+        // A small negative number seen as unsigned (what the log showed).
+        assert_eq!(sane_mallinfo(0usize.wrapping_sub(1 << 20)), 0);
+        assert_eq!(sane_mallinfo(usize::MAX), 0);
+    }
 }
