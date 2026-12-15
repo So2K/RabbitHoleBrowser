@@ -86,3 +86,32 @@ fn flush_while_hot_code_runs_between_collections() {
     }
     assert_eq!(run(&mut r, "cold(5)"), "15");
 }
+
+/// Rough cost of recompiling flushed functions:
+/// `cargo test --release -p rabbithole-js --test code_flush recompile_cost -- --ignored --nocapture`
+/// (run again with `RH_NO_FLUSH=1` for the calls without a flush).
+#[test]
+#[ignore]
+fn recompile_cost() {
+    let mut r = Realm::new();
+    let mut src = String::from("var fs = [];\n");
+    for i in 0..2000 {
+        src.push_str(&format!(
+            "fs.push(function f{i}(a, b) {{ var s = 0; for (var k = 0; k < 3; k++) {{ s += a * k + b; if (s > {i}) s -= 1; }} var o = {{ x: s, y: [a, b, s] }}; return o.x + o.y.length; }});\n"
+        ));
+    }
+    r.eval(&src, "t.js").unwrap();
+    let call_all = |r: &mut Realm| {
+        let t = std::time::Instant::now();
+        r.eval("var t = 0; for (var i = 0; i < fs.length; i++) t += fs[i](i, 2); t", "t.js").unwrap();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let first = call_all(&mut r);
+    let warm = call_all(&mut r);
+    for _ in 0..3 {
+        r.gc();
+    }
+    let flushed = r.flush_cold_code();
+    let after = call_all(&mut r);
+    eprintln!("functions=2000 first_call={first:.2}ms warm={warm:.2}ms flushed={flushed} call_after_flush={after:.2}ms recompile_per_function={:.4}ms", (after - warm) / 2000.0);
+}
