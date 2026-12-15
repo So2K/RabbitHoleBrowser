@@ -133,12 +133,12 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             remote_revision: 0,
             seq: 1,
-            canvas: Arc::new(Pixels::from_slice(1, 1, &[0xffffffff])),
+            canvas: Arc::new(Pixels::from_slice(1, 1, &[PAGE])),
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
             content: (1200.0, 3000.0),
-            background: Color::WHITE,
+            background: Color::rgb(0x20, 0x20, 0x20),
             #[cfg(target_os = "android")]
             hold_scroll: false,
             #[cfg(target_os = "android")]
@@ -163,6 +163,8 @@ mod tests {
         (app, id)
     }
 
+    /// A dark page, so that the translucent white disc shows on it.
+    const PAGE: u32 = 0xff202020;
     const BUTTON: Rect = Rect { x: 300.0, y: 200.0, w: 54.0, h: 54.0 };
 
     #[test]
@@ -217,7 +219,7 @@ mod tests {
         app.press_after_frame(id);
         assert!(app.button_press.is_some(), "kept while the video starts");
         // The page moved it a little: the ring follows.
-        let moved = Rect::new(300.0, 230.0, 54.0, 54.0);
+        let moved = Rect::new(300.0, 215.0, 54.0, 54.0);
         app.tabs[0].frame = Some(frame_with(vec![(moved, true)]));
         app.press_after_frame(id);
         assert_eq!(app.button_press.as_ref().map(|p| p.target), Some(moved));
@@ -236,15 +238,25 @@ mod tests {
     #[test]
     fn the_press_ends_when_the_page_takes_the_tap_navigates_or_dies() {
         use crate::gui::content::FromContent;
-        let (mut app, id) = app_with(vec![(BUTTON, false)]);
+        // Messages from a content thread count only with its current epoch.
+        let _guard = crate::gui::snapshots::lock();
+        let mut app = headless_app("press-ends");
+        let idx = app.new_tab(Some("data:text/html,x"), false);
+        app.active = idx;
+        let id = app.tabs[idx].id;
+        app.tabs[idx].frame = Some(frame_with(vec![(BUTTON, false)]));
+        let epoch = |app: &App| app.tabs[idx].content.as_ref().unwrap().epoch;
         app.begin_button_press(BUTTON);
-        app.on_content(None, id, 0, FromContent::PressRejected);
+        let e = epoch(&app);
+        app.on_content(None, id, e, FromContent::PressRejected);
         assert!(app.button_press.is_none(), "the page handled the tap itself");
         app.begin_button_press(BUTTON);
-        app.on_content(None, id, 0, FromContent::Crashed("renderer gone".into()));
+        app.on_content(None, id, e, FromContent::Crashed("renderer gone".into()));
         assert!(app.button_press.is_none(), "the renderer died");
+        // A crash replaces the content thread: the new epoch speaks now.
+        let e = epoch(&app);
         app.begin_button_press(BUTTON);
-        app.on_content(None, id, 0, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true });
+        app.on_content(None, id, e, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true });
         assert!(app.button_press.is_none(), "the page navigated");
     }
 

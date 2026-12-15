@@ -1559,7 +1559,6 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
-            F::PressRejected,
             F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
@@ -1611,6 +1610,7 @@ mod tests {
             F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
+            F::PressRejected,
         ]
     }
 
