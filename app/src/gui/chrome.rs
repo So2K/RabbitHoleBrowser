@@ -262,6 +262,8 @@ pub enum Action {
     ToggleTrackerBlocking,
     /// Ads and trackers on or off for the current site (reloads the tab).
     ToggleSiteAds,
+    /// Video autoplay allowed or blocked for the current site (reloads the tab).
+    ToggleSiteAutoplay,
     /// Android: pin the page to the home screen.
     AddToHomeScreen,
     /// Cycle the cookie-dialog mode (off → reject → accept).

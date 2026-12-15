@@ -472,6 +472,7 @@ impl Encode for ContentSettings {
         self.images.encode(w);
         self.block_trackers.encode(w);
         self.adblock_allowed.encode(w);
+        self.autoplay_allowed.encode(w);
         self.accept_language.encode(w);
         self.download_dir.encode(w);
         self.ask_download.encode(w);
@@ -485,6 +486,7 @@ impl Decode for ContentSettings {
             images: bool::decode(r)?,
             block_trackers: bool::decode(r)?,
             adblock_allowed: std::collections::BTreeSet::decode(r)?,
+            autoplay_allowed: std::collections::BTreeSet::decode(r)?,
             accept_language: String::decode(r)?,
             download_dir: std::path::PathBuf::decode(r)?,
             ask_download: bool::decode(r)?,
@@ -1404,6 +1406,7 @@ mod tests {
     fn settings() -> ContentSettings {
         let mut s = ContentSettings::new(true, false, true);
         s.adblock_allowed.insert("example.test".into());
+        s.autoplay_allowed.insert("example.test".into());
         s.download_dir = "/tmp/dl".into();
         s.ask_download = true;
         s.consent = ConsentPolicy { mode: ConsentMode::Reject, sites: [("a.test".to_string(), SiteRule::Never), ("b.test".to_string(), SiteRule::Accept)].into_iter().collect() };

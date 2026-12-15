@@ -1230,6 +1230,9 @@ impl Worker {
         self.blocker_ready = ready;
         self.engine.loader.fetcher.block_trackers = blocking;
         self.blocked_base = self.engine.loader.fetcher.blocked_requests.load(Ordering::Relaxed);
+        // Video autoplay follows the top-level site too.
+        let autoplay = url.is_http() && !s.autoplay_allowed.is_empty() && s.autoplay_allowed.contains(&rabbithole_engine::net::site_of(&url.host));
+        rabbithole_engine::script::set_autoplay_allowed(autoplay);
     }
 
     fn navigate(&mut self, request: Request, push_history: bool) {

@@ -64,6 +64,10 @@ impl Profile {
     pub fn adblock_sites_path(&self) -> PathBuf {
         self.dir.join("adblock_sites.txt")
     }
+    /// Sites where video may autoplay (one registrable site per line).
+    pub fn autoplay_sites_path(&self) -> PathBuf {
+        self.dir.join("autoplay_sites.txt")
+    }
     pub fn settings_path(&self) -> PathBuf {
         self.dir.join("settings.txt")
     }

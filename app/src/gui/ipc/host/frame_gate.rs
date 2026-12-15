@@ -23,6 +23,7 @@ pub(super) fn settings_for_site(mut settings: super::ContentSettings, key: Optio
     let site = key.and_then(|key| key.strip_prefix("https://").or_else(|| key.strip_prefix("http://")));
     settings.download_dir.clear();
     settings.adblock_allowed.retain(|allowed| Some(allowed.as_str()) == site);
+    settings.autoplay_allowed.retain(|allowed| Some(allowed.as_str()) == site);
     settings.consent.sites.retain(|host, _| {
         site.is_some_and(|s| rabbithole_engine::net::site_of(host) == s)
     });

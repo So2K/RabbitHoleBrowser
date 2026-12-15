@@ -217,6 +217,7 @@ pub fn run(start_urls: Vec<String>, options: GuiOptions) -> Result<(), String> {
         let _ = std::fs::copy(real.bookmarks_path(), p.bookmarks_path());
         let _ = std::fs::copy(real.autocookies_sites_path(), p.autocookies_sites_path());
         let _ = std::fs::copy(real.adblock_sites_path(), p.adblock_sites_path());
+        let _ = std::fs::copy(real.autoplay_sites_path(), p.autoplay_sites_path());
         p
     } else {
         Profile::locate()
@@ -267,6 +268,8 @@ pub struct App {
     pub(crate) zoom_levels: ZoomLevels,
     /// Sites where the ad and tracker blocker is off.
     pub(crate) adblock_sites: AdblockSites,
+    /// Sites where video may start without a tap (blocked everywhere else).
+    pub(crate) autoplay_sites: AdblockSites,
     /// Profile directory holding the downloaded filter lists.
     pub(crate) lists_dir: PathBuf,
     /// Wakes the event loop from worker threads.
@@ -414,6 +417,7 @@ impl App {
         let next_download_id = downloads.next_id();
         let zoom_levels = if options.private { ZoomLevels::default() } else { ZoomLevels::load(&profile.zoom_path()) };
         let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
+        let autoplay_sites = AdblockSites::load(&profile.autoplay_sites_path());
         let profile_dir_copy = profile.dir.clone();
         let mut autocookies = AutoCookies::load(&profile.autocookies_path(), &profile.autocookies_sites_path());
         if options.private {
@@ -440,6 +444,7 @@ impl App {
             bookmarks,
             zoom_levels,
             adblock_sites,
+            autoplay_sites,
             lists_dir: profile_dir_copy,
             proxy: None,
             adblock_updating: false,
@@ -737,6 +742,7 @@ impl App {
             images: self.settings.images,
             block_trackers: self.settings.block_trackers,
             adblock_allowed: self.adblock_sites.sites.clone(),
+            autoplay_allowed: self.autoplay_sites.sites.clone(),
             accept_language: self.settings.accept_language.clone(),
             download_dir: self.download_dir(),
             ask_download: self.settings.ask_download,

@@ -47,6 +47,32 @@ impl App {
         self.reload_tab(self.active);
     }
 
+    /// The main-menu entry for video autoplay on the current web page.
+    pub(crate) fn autoplay_menu_item(&self) -> MenuItem {
+        match self.active_web_site() {
+            Some(site) if self.autoplay_sites.sites.contains(&site) => MenuItem::new("Video autoplay: allowed on this site", Action::ToggleSiteAutoplay),
+            Some(_) => MenuItem::new("Video autoplay: blocked (tap to play)", Action::ToggleSiteAutoplay),
+            None => MenuItem::new("Video autoplay: blocked (tap to play)", Action::ToggleSiteAutoplay).disabled(true),
+        }
+    }
+
+    /// Allow or block video autoplay for the current site and reload the tab.
+    pub(crate) fn toggle_site_autoplay(&mut self) {
+        let Some(site) = self.active_web_site() else { return };
+        let allowed = if self.autoplay_sites.sites.remove(&site) {
+            false
+        } else {
+            self.autoplay_sites.sites.insert(site.clone());
+            true
+        };
+        if !self.options.private {
+            self.autoplay_sites.save(&self.profile.autoplay_sites_path());
+        }
+        self.broadcast_settings();
+        self.set_status(if allowed { format!("Video autoplay allowed on {site}") } else { format!("Video autoplay blocked on {site}") });
+        self.reload_tab(self.active);
+    }
+
     /// Private windows keep the list in memory only.
     fn save_adblock_sites(&self) {
         if !self.options.private {

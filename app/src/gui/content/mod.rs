@@ -71,6 +71,8 @@ pub struct ContentSettings {
     pub block_trackers: bool,
     /// Sites where blocking is off (registrable domains).
     pub adblock_allowed: std::collections::BTreeSet<String>,
+    /// Sites where video may start without a tap (registrable domains).
+    pub autoplay_allowed: std::collections::BTreeSet<String>,
     /// `Accept-Language` header.
     pub accept_language: String,
     /// Where downloads go.
@@ -88,6 +90,7 @@ impl ContentSettings {
             images,
             block_trackers,
             adblock_allowed: Default::default(),
+            autoplay_allowed: Default::default(),
             accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
             download_dir: std::env::temp_dir(),
             ask_download: false,
