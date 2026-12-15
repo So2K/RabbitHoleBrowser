@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 /// Files that keep `std::thread_local!`: the global allocator (the shared
 /// table allocates), Windows-only code and unit tests. `alloc_sample.rs` is
-/// called from inside the allocator: its thread-locals are const-initialised
-/// `Cell`s of `Copy` data without a destructor, so they register no
-/// destructor and take no pthread key on Android, and they cannot allocate.
+/// called from inside the allocator, so like `alloc.rs` it cannot use the
+/// shared table, which allocates. On Android its 5 variables take 5 pthread
+/// keys, but only when the diagnostic `alloc-sample` feature is compiled in
+/// (the file is empty otherwise); release builds do not enable it.
 const ALLOWED: [&str; 4] = ["crates/js/src/alloc.rs", "crates/js/src/alloc_sample.rs", "crates/js/src/jit/windows_unwind.rs", "crates/js/src/tests_vm.rs"];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
