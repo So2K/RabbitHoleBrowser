@@ -446,10 +446,12 @@ impl Realm {
         // (shape ids prove the absence stays true).
         let Some(p1) = o.proto else {
             if plain_kind(&o.kind) && !ic_disabled(2) {
-                ic.kind = IC_ABSENT;
-                ic.shape = o.props.shape_id();
-                ic.mid = NO_OBJ;
-                ic.mid_shape = crate::shape::proto_epoch();
+                if let Some(epoch) = crate::shape::cacheable_epoch() {
+                    ic.kind = IC_ABSENT;
+                    ic.shape = o.props.shape_id();
+                    ic.mid = NO_OBJ;
+                    ic.mid_shape = epoch;
+                }
             }
             return ic;
         };
@@ -471,7 +473,7 @@ impl Realm {
             // `Object.prototype`): the read is absent while the prototype's
             // key set stays (the walk marks it).
             let epoch = crate::shape::proto_epoch();
-            if plain_kind(&o.kind) && self.deep_absent(Some(p1), key) {
+            if epoch != crate::shape::PROTO_EPOCH_OFF && plain_kind(&o.kind) && self.deep_absent(Some(p1), key) {
                 ic.kind = IC_ABSENT;
                 ic.shape = o.props.shape_id();
                 ic.mid = p1.0;
@@ -496,6 +498,10 @@ impl Realm {
         // Deeper: class hierarchies, DOM interfaces (element -> HTMLElement
         // -> Element -> Node -> EventTarget).
         let epoch = crate::shape::proto_epoch();
+        if epoch == crate::shape::PROTO_EPOCH_OFF {
+            // The epoch has stopped: nothing is cached against it.
+            return ic;
+        }
         if let Some((holder, hs, slot)) = self.deep_find(p1, key) {
             // Marking may not have changed anything cached: the epoch only
             // moves on later changes.
@@ -661,6 +667,9 @@ impl Realm {
                 if !define && o.props.shape_id() == before_id && o.props.find_slot(key).is_none() {
                     // Not added: an inherited setter took it.
                     let epoch = crate::shape::proto_epoch();
+                    if epoch == crate::shape::PROTO_EPOCH_OFF {
+                        return ic;
+                    }
                     let Some(p1) = o.proto else { return ic };
                     if let Some((holder, hs, slot)) = self.deep_find(p1, key) {
                         let h = self.obj(holder);
@@ -713,7 +722,7 @@ impl Realm {
                         if h2.proto.is_some() {
                             // Longer chain: validated by the prototype epoch.
                             let epoch = crate::shape::proto_epoch();
-                            if define || !self.deep_absent(Some(p1), key) {
+                            if define || epoch == crate::shape::PROTO_EPOCH_OFF || !self.deep_absent(Some(p1), key) {
                                 return PropIc::default();
                             }
                             ic.kind = IC_ADD_DEEP;
@@ -784,8 +793,9 @@ impl Realm {
                     return None;
                 }
                 g.props.mark_in_chain();
+                let Some(epoch) = crate::shape::cacheable_epoch() else { return Some(&p.value) };
                 set_global_cell_ptr(&mut ic, p as *const Property as usize);
-                ic.holder = crate::shape::proto_epoch();
+                ic.holder = epoch;
                 cell.set(ic);
                 Some(&p.value)
             }
@@ -854,8 +864,9 @@ impl Realm {
                 match p {
                     Some(p) if p.flags & (ACCESSOR | WRITABLE) == WRITABLE => {
                         p.value = v;
+                        let Some(epoch) = crate::shape::cacheable_epoch() else { return Ok(()) };
                         set_global_cell_ptr(&mut ic, p as *mut Property as usize);
-                        ic.holder = crate::shape::proto_epoch();
+                        ic.holder = epoch;
                         cell.set(ic);
                         Ok(())
                     }
@@ -887,7 +898,8 @@ impl Realm {
                 // Key-set changes of the global object must advance the
                 // prototype epoch: they may move its property storage.
                 g.props.mark_in_chain();
-                ic.holder = crate::shape::proto_epoch();
+                let Some(epoch) = crate::shape::cacheable_epoch() else { return PropIc::default() };
+                ic.holder = epoch;
                 set_global_cell_ptr(&mut ic, p as *const Property as usize);
             }
         }

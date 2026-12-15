@@ -508,9 +508,34 @@ pub fn proto_epoch() -> u32 {
     PROTO_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The epoch value at which prototype-chain and global caches are off. The
+/// counter stops here instead of wrapping: no cache is ever filled while it
+/// reads this value, so none holds it and every epoch check fails from then
+/// on (the interpreter and native code compare it for equality only).
+pub const PROTO_EPOCH_OFF: u32 = u32::MAX;
+
+/// The epoch to stamp into a cache being filled, or `None` once the counter
+/// has stopped (see [`PROTO_EPOCH_OFF`]). Callers read it once and use that
+/// value, so a cache can never be stamped with the stopped value.
+#[inline(always)]
+pub fn cacheable_epoch() -> Option<u32> {
+    let e = proto_epoch();
+    (e != PROTO_EPOCH_OFF).then_some(e)
+}
+
 #[inline(never)]
 pub fn bump_proto_epoch() {
-    PROTO_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A compare-exchange loop: the increment is applied only to a value
+    // below the limit, so concurrent bumps cannot carry the counter past
+    // it (a plain `fetch_add` could wrap to 0 when threads race at the end).
+    let _ = PROTO_EPOCH.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |e| (e != PROTO_EPOCH_OFF).then(|| e + 1));
+}
+
+/// Test hook: put the counter at `v`. Caches filled earlier may validate
+/// against a repeated value, so callers run in a process of their own.
+#[doc(hidden)]
+pub fn set_proto_epoch_for_tests(v: u32) {
+    PROTO_EPOCH.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
 impl Default for PropertyMap {

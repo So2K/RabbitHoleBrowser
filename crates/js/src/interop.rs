@@ -1343,7 +1343,9 @@ impl Realm {
             self.obj(c).props.mark_in_chain();
             cur = self.obj(c).proto;
         }
-        self.array_protos_index_free = epoch;
+        if epoch != crate::shape::PROTO_EPOCH_OFF {
+            self.array_protos_index_free = epoch;
+        }
         true
     }
 
