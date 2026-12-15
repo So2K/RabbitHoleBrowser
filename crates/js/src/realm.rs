@@ -1265,6 +1265,11 @@ impl Realm {
         self.heap.flush_cold_code()
     }
 
+    /// Slots of object-table capacity (length is `heap_report().1`).
+    pub fn heap_slot_capacity(&self) -> usize {
+        self.heap.slot_capacity()
+    }
+
     /// (live objects, heap slots, bytes this thread has allocated and not freed).
     pub fn heap_report(&self) -> (usize, usize, isize) {
         (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
@@ -1566,7 +1571,7 @@ impl Realm {
                     self.compactor = Some(c);
                     return true;
                 }
-                if self.gc_trim_pending {
+                if self.gc_trim_pending || self.heap.trim_pending() {
                     self.gc_trim_pending = false;
                     self.heap.trim_slots();
                 }
@@ -1576,6 +1581,10 @@ impl Realm {
             }
             if self.gc_slice(crate::heap::GcBudget::until(deadline), true) {
                 if !self.gc_idle_requested {
+                    // The cycle is over: give the table's empty tail back now
+                    // (the next idle call would do it, but may not come).
+                    self.gc_trim_pending = false;
+                    self.heap.trim_slots();
                     return false;
                 }
                 self.gc_idle_requested = false;

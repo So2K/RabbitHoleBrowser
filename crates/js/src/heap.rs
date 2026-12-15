@@ -1333,6 +1333,9 @@ pub struct Heap {
     objects: Vec<Option<Object>>,
     free: Vec<u32>,
     marks: Vec<u8>,
+    /// A trim ([`Heap::shrink_slots`], [`Heap::trim_slots`]) was asked for
+    /// while a cycle was running and has not happened yet.
+    trim_pending: bool,
     /// The write barrier is armed (the cycle is marking); read by native
     /// code, which then leaves stores to the helpers.
     pub(crate) marking: bool,
@@ -1438,6 +1441,7 @@ impl Heap {
             objects: Vec::with_capacity(1024),
             free: Vec::new(),
             marks: Vec::new(),
+            trim_pending: false,
             marking: false,
             phase: GcPhase::Idle,
             grey: Vec::new(),
@@ -1618,6 +1622,11 @@ impl Heap {
         self.objects.len()
     }
 
+    /// Slots the object table has room for.
+    pub fn slot_capacity(&self) -> usize {
+        self.objects.capacity()
+    }
+
     /// Free the heap in pieces: drop objects from the end of the table
     /// until `deadline` (the clock is read every [`DRAIN_CHUNK`] slots) and
     /// return whether some are left. Objects refer to each other by id, so
@@ -1640,6 +1649,11 @@ impl Heap {
                 break;
             }
         }
+        // A heap draining in pieces would otherwise keep its whole table
+        // until the last piece: give back what the drained tail frees.
+        if self.objects.capacity() > 2 * self.objects.len() + 4 * DRAIN_CHUNK {
+            self.objects.shrink_to(self.objects.len() + self.objects.len() / 8);
+        }
         if self.objects.is_empty() {
             self.objects = Vec::new();
             self.marks = Vec::new();
@@ -1655,17 +1669,28 @@ impl Heap {
     /// idle/trim path).
     pub fn shrink_slots(&mut self) {
         if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            self.trim_pending = true;
             return;
         }
+        self.trim_pending = false;
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
         }
         let n = self.objects.len();
         self.free.retain(|&i| (i as usize) < n);
         self.free.shrink_to_fit();
+        self.swept = Vec::new();
+        self.grey = Vec::new();
+        self.weak = Vec::new();
         self.objects.shrink_to_fit();
         self.marks.truncate(n);
         self.marks.shrink_to_fit();
+    }
+
+    /// A trim was refused (a cycle was running) and is still owed: the host
+    /// retries it from its idle path.
+    pub fn trim_pending(&self) -> bool {
+        self.trim_pending
     }
 
     /// Drop the empty slots at the end of the object table and give back
@@ -1676,8 +1701,10 @@ impl Heap {
     /// bytes of table capacity released.
     pub fn trim_slots(&mut self) -> usize {
         if self.phase != GcPhase::Idle || !self.swept.is_empty() || self.marking {
+            self.trim_pending = true;
             return 0;
         }
+        self.trim_pending = false;
         let before = self.objects.capacity();
         while matches!(self.objects.last(), Some(None)) {
             self.objects.pop();
@@ -2273,6 +2300,14 @@ pub fn park_passive(p: Box<dyn Passive>) {
     });
 }
 
+/// Bytes of object-table capacity held by heaps parked for teardown on this
+/// thread (not part of any realm's census), and how many heaps.
+pub fn teardown_table_bytes() -> (usize, usize) {
+    GRAVEYARD
+        .try_with(|g| g.try_borrow().map_or((0, 0), |g| (g.heaps.iter().map(|h| h.objects.capacity() * SLOT_BYTES + h.marks.capacity()).sum(), g.heaps.len())))
+        .unwrap_or((0, 0))
+}
+
 /// Is something waiting to be freed?
 pub fn teardown_pending() -> bool {
     GRAVEYARD.try_with(|g| g.try_borrow().map_or(true, |g| !g.heaps.is_empty() || !g.passive.is_empty())).unwrap_or(false)
@@ -2412,6 +2447,29 @@ mod slot_tests {
         assert_eq!(c.0, 3);
         heap.collect(&keep.iter().copied().chain([a, b, c]).collect::<Vec<_>>());
         assert_eq!(heap.live_count, keep.len() + 3);
+    }
+
+    /// A trim asked for during a cycle is remembered and done afterwards;
+    /// it really gives the capacity back.
+    #[test]
+    fn refused_trim_is_retried_and_releases_capacity() {
+        let mut heap = Heap::new();
+        let ids: Vec<ObjectId> = (0..200_000).map(|_| plain(&mut heap)).collect();
+        let keep: Vec<ObjectId> = ids[..1000].to_vec();
+        heap.start_cycle(&keep);
+        assert_ne!(heap.phase(), GcPhase::Idle);
+        heap.shrink_slots();
+        assert!(heap.trim_pending());
+        assert_eq!(heap.trim_slots(), 0);
+        heap.finish_cycle();
+        assert!(heap.trim_pending());
+        let before = heap.slot_capacity();
+        heap.trim_slots();
+        assert!(!heap.trim_pending());
+        let n = heap.len();
+        assert!(heap.slot_capacity() < before / 10, "{} of {before}", heap.slot_capacity());
+        assert!(heap.slot_capacity() <= n + n / 4 + 8, "capacity {} for {n} slots", heap.slot_capacity());
+        assert!(heap.marks.capacity() <= n + n / 4 + 8);
     }
 
     /// The table grows by half (not double) and never by more than the cap

@@ -34,3 +34,29 @@ fn requested_idle_gc_runs_one_full_cycle() {
     // Nothing is pending afterwards.
     assert!(!realm.gc_idle(Instant::now() + Duration::from_millis(50)));
 }
+
+/// A burst of garbage grows the object table; once it is collected, the
+/// idle collector gives the capacity back (it does not stay at the peak).
+#[test]
+fn idle_collection_releases_the_table_after_a_burst() {
+    if ["RH_GC_STRESS", "RH_NO_GC"].iter().any(|k| std::env::var_os(k).is_some()) || std::env::var("RH_GC_INCREMENTAL").is_ok_and(|v| v == "0") {
+        eprintln!("skipped: idle collection is disabled by RH_GC_STRESS / RH_NO_GC / RH_GC_INCREMENTAL=0");
+        return;
+    }
+    let mut realm = rabbithole_js::Realm::new();
+    realm.eval("var keep = []; for (var i = 0; i < 300000; i++) { keep.push({ a: i }); } 0", "t").unwrap();
+    let peak = realm.heap_slot_capacity();
+    assert!(peak >= 300_000, "peak {peak}");
+    realm.eval("keep = null; 0", "t").unwrap();
+    realm.request_idle_gc();
+    let start = Instant::now();
+    while realm.gc_idle(Instant::now() + Duration::from_millis(20)) {
+        assert!(start.elapsed() < Duration::from_secs(20), "idle collection did not finish");
+    }
+    // One more idle call retries a trim that a running cycle refused.
+    realm.gc_idle(Instant::now() + Duration::from_millis(20));
+    let (_, len, _) = realm.heap_report();
+    let cap = realm.heap_slot_capacity();
+    assert!(cap * 4 < peak, "capacity {cap} (peak {peak}) after collecting the burst");
+    assert!(cap <= len + len / 4 + 64, "capacity {cap} for {len} slots");
+}
