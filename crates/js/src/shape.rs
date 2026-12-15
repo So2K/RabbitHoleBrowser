@@ -666,20 +666,24 @@ impl PropertyMap {
         self.bits.set(if on { b | BIT_DICT } else { b & !BIT_DICT });
     }
 
-    /// Replace the storage by `shape` (dropping the previous one).
+    /// Replace the storage by `shape`. The new variant and its tag are in
+    /// place before the old one is dropped, so a panicking drop cannot
+    /// leave the map naming a variant that is already gone.
     fn set_shaped(&mut self, shape: Rc<Shape>) {
-        // SAFETY: the old variant is dropped once, then overwritten.
-        unsafe { self.repr.drop_variant(dict!(self)) };
-        self.repr = ReprPtr { shaped: ManuallyDrop::new(shape) };
+        let was_dict = dict!(self);
+        let mut old = std::mem::replace(&mut self.repr, ReprPtr { shaped: ManuallyDrop::new(shape) });
         self.set_dict_bit(false);
+        // SAFETY: `old` holds the variant `was_dict` names and is dropped once.
+        unsafe { old.drop_variant(was_dict) };
     }
 
-    /// Replace the storage by a dictionary (dropping the previous one).
+    /// Replace the storage by a dictionary (see [`PropertyMap::set_shaped`]).
     fn set_dict(&mut self, d: Box<Dict>) {
-        // SAFETY: as in `set_shaped`.
-        unsafe { self.repr.drop_variant(dict!(self)) };
-        self.repr = ReprPtr { dict: ManuallyDrop::new(d) };
+        let was_dict = dict!(self);
+        let mut old = std::mem::replace(&mut self.repr, ReprPtr { dict: ManuallyDrop::new(d) });
         self.set_dict_bit(true);
+        // SAFETY: as in `set_shaped`.
+        unsafe { old.drop_variant(was_dict) };
     }
 
     /// Install `new` as the keys and values, keeping the object's own
