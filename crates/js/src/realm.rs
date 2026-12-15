@@ -232,7 +232,7 @@ const GC_IDLE_MIN: std::time::Duration = std::time::Duration::from_micros(300);
 
 /// `RH_GC_STRESS=1`: a whole collection at every safe point.
 #[cfg(test)]
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Tests: how many collections each `test_collect_here` call site really made on this thread.
     pub(crate) static HOOK_COLLECTS: std::cell::Cell<[usize; 4]> = const { std::cell::Cell::new([0; 4]) };
 }
