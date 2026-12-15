@@ -1957,6 +1957,11 @@ fn debug(agent: &mut Agent, a: &Value) -> Result<Out, String> {
         let engine = &agent.engine;
         let mut tabs: Vec<(String, &mut rabbithole_engine::Page)> = agent.tabs.iter_mut().filter_map(|t| { let id = t.id; t.frames.root_mut().map(|p| (format!("tab{id}"), p)) }).collect();
         parts.push(engine.memory_json(&mut tabs, gc).to_string());
+        if let Ok(path) = std::env::var("RH_ALLOC_SAMPLE_OUT") {
+            if rabbithole_js::alloc::dump_samples(&path) {
+                parts.push(format!("allocation samples written to {path}"));
+            }
+        }
     }
     if parts.is_empty() {
         return Err("debug needs eval, console, log, stats, memory or live".into());

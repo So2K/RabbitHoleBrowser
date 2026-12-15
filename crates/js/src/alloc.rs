@@ -1368,6 +1368,9 @@ mod bg {
 /// The allocator (see the module docs).
 pub struct RhAlloc;
 
+pub use sample::{dump_samples, sample_start};
+
+
 unsafe impl GlobalAlloc for RhAlloc {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -1394,13 +1397,16 @@ unsafe impl GlobalAlloc for RhAlloc {
             });
             if let Ok(p) = r {
                 if !p.is_null() {
+                    sample::on_alloc(p, layout.size());
                     return p;
                 }
             }
         }
         check_large(layout.size());
         account(layout.size() as isize);
-        System.alloc(layout)
+        let p = System.alloc(layout);
+        sample::on_alloc(p, layout.size());
+        p
     }
 
     #[inline]
@@ -1416,11 +1422,14 @@ unsafe impl GlobalAlloc for RhAlloc {
         // pages are already zero and are not touched until used).
         check_large(layout.size());
         account(layout.size() as isize);
-        System.alloc_zeroed(layout)
+        let p = System.alloc_zeroed(layout);
+        sample::on_alloc(p, layout.size());
+        p
     }
 
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        sample::on_free(p);
         if layout.size() <= MAX_SMALL && layout.align() <= 16 && is_ours(p) {
             let k = class_of(layout.size());
             let done = CACHE.try_with(|c| {
@@ -1462,9 +1471,15 @@ unsafe impl GlobalAlloc for RhAlloc {
         // A system block stays one (`dealloc` tells them apart by address).
         check_large(new_size);
         account(new_size as isize - layout.size() as isize);
-        System.realloc(p, layout, new_size)
+        sample::on_free(p);
+        let q = System.realloc(p, layout, new_size);
+        sample::on_alloc(q, new_size);
+        q
     }
 }
+
+#[path = "alloc_sample.rs"]
+mod sample;
 
 #[cfg(test)]
 mod tests {

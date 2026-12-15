@@ -2195,6 +2195,7 @@ version = "0.2.73"
 dependencies = [
  "image",
  "rabbithole-engine",
+ "rabbithole-js",
  "serde_json",
 ]
 

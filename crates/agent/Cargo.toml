@@ -13,5 +13,6 @@ jit = ["rabbithole-engine/jit"]
 
 [dependencies]
 rabbithole-engine.workspace = true
+rabbithole-js.workspace = true
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }

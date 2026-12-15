@@ -13,6 +13,8 @@ authors.workspace = true
 jit = ["dep:rabbithole-jit"]
 # TC39 Stage 3: check object extensibility when installing private elements.
 experimental-private-extensibility = []
+# Diagnostic: sample live allocations by call site (RH_ALLOC_SAMPLE=<bytes>, dump with debug memory).
+alloc-sample = []
 
 [dependencies]
 rabbithole-tls.workspace = true

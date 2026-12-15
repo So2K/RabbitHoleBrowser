@@ -91,6 +91,9 @@ fn main() -> ExitCode {
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         rabbithole_js::alloc::trap_large_allocations(mb << 20);
     }
+    if let Some(n) = std::env::var("RH_ALLOC_SAMPLE").ok().and_then(|v| v.parse::<usize>().ok()) {
+        rabbithole_js::alloc::sample_start(n);
+    }
     // Match the internal renderer entry point before GUI setup or thread starts.
     if std::env::args().nth(1).as_deref() == Some("--renderer") {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
