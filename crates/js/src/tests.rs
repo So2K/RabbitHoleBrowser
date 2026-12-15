@@ -763,7 +763,10 @@ fn host_embedding() {
     let r = realm.call(cb, Value::Undefined, &[Value::Number(5.0)]).unwrap();
     assert_eq!(r.as_number(), Some(15.0));
     // Host-driven promise
-    let (p, resolve, _reject) = realm.new_promise();
+    let (p, resolve, reject) = realm.new_promise();
+    // The resolving functions are held only by this Rust code across the evals
+    // below: root them (a collection at every safe point frees them otherwise).
+    let _resolving_roots = (realm.root(Value::Object(resolve)), realm.root(Value::Object(reject)));
     realm.define_global("hostPromise", Value::Object(p));
     realm.eval("hostPromise.then(v => globalThis.got = v)", "hp.js").unwrap();
     realm.call(Value::Object(resolve), Value::Undefined, &[Value::str("resolved")]).unwrap();
