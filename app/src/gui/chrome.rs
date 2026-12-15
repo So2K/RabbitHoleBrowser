@@ -390,7 +390,7 @@ impl Menu {
             let mobile = Some(MobileRows { tops, height, offset: 0.0 });
             return Menu { rect, items, hover: None, item_h, sep_h, pad_top, first_visible: 0, max_visible, mobile };
         }
-        let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 24);
+        let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 26);
         let visible = items.len().min(max_visible);
         let seps = items.iter().take(visible).filter(|i| i.separator_before).count() as f32;
         let h = visible as f32 * item_h + seps * sep_h + 8.0 * s;

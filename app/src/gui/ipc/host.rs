@@ -4540,6 +4540,8 @@ pub(crate) mod tests {
     /// a picture whose middle pixel satisfies `want`. Returns the pixel and
     /// the pictures received.
     fn play_video(file: &str, want: impl Fn((u8, u8, u8)) -> bool) -> Result<((u8, u8, u8), usize), String> {
+        // The page autoplays: video starts by itself only where it is allowed.
+        let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
         let port = media_server();
         let t = TestHost::new(ProcessModel::Site, 12);
         let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
@@ -4716,6 +4718,8 @@ pub(crate) mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn h264_plays_in_a_sandboxed_renderer_on_macos() {
+        // The page autoplays: video starts by itself only where it is allowed.
+        let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
         assert_eq!(h264_outcome(), "played");
     }
 
@@ -4723,7 +4727,7 @@ pub(crate) mod tests {
     /// without a system decoder (Linux) the page fails gracefully.
     #[test]
     fn h264_fails_gracefully_where_the_sandbox_has_no_decoder() {
-        let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0")]);
+        let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0"), ("RH_AUTOPLAY", "1")]);
         assert_eq!(h264_outcome(), "unsupported");
     }
 
