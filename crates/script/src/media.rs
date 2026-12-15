@@ -155,6 +155,55 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     Ok(Value::Bool(true))
 }
 
+thread_local! {
+    /// The tab this thread runs is in the background (set by the embedder).
+    static PAGE_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Counters at the previous statistics line: (decoded pictures, time).
+    static STATS_LAST: std::cell::Cell<Option<(u64, std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The embedder tells the script thread whether its tab is visible. Muted
+/// autoplay video is not decoded while the tab is hidden.
+pub fn set_page_hidden(hidden: bool) {
+    PAGE_HIDDEN.with(|h| h.set(hidden));
+}
+
+/// Utime + stime ticks of the calling thread (Linux and Android; 0 elsewhere).
+fn thread_cpu_ticks() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/thread-self/stat") else { return 0 };
+    let Some(rest) = text.rsplit_once(')').map(|(_, r)| r) else { return 0 };
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    let tick = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    tick(11) + tick(12)
+}
+
+/// `mediaPageHidden()`: the tab is in the background.
+fn media_page_hidden(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(PAGE_HIDDEN.with(|h| h.get())))
+}
+
+/// `mediaStatsOn()`: per-second statistics are wanted.
+fn media_stats_on(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(rabbithole_media::perf::stats_enabled()))
+}
+
+/// `mediaStats(text)`: log the script side's counters with the pictures
+/// decoded since the previous line, the live decoders and the thread's CPU.
+fn media_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    use rabbithole_media::perf::{live_decoders, stats_log, total, Counter};
+    let now = std::time::Instant::now();
+    let decoded = total(Counter::Decoded);
+    let ticks = thread_cpu_ticks();
+    let (d_dec, secs, d_ticks) = match STATS_LAST.with(|l| l.get()) {
+        Some((d, t, c)) => (decoded.saturating_sub(d), now.duration_since(t).as_secs_f64().max(1e-3), ticks.saturating_sub(c)),
+        None => (0, 1.0, 0),
+    };
+    STATS_LAST.with(|l| l.set(Some((decoded, now, ticks))));
+    stats_log(&format!("{text} | decoded {:.1}/s decoders {} thread-cpu {:.0}%", d_dec as f64 / secs, live_decoders(), d_ticks as f64 / secs));
+    Ok(Value::Undefined)
+}
+
 /// `mediaVideoStats(id)` -> [shown, dropped]
 fn media_video_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = id_arg(realm, args, 0)?;
@@ -725,6 +774,9 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaSourceFamily", 1, media_source_family);
     realm.define_method(o, "mediaAutoplayEnv", 0, media_autoplay_env);
     realm.define_method(o, "mediaDebug", 1, media_debug);
+    realm.define_method(o, "mediaPageHidden", 0, media_page_hidden);
+    realm.define_method(o, "mediaStatsOn", 0, media_stats_on);
+    realm.define_method(o, "mediaStats", 1, media_stats);
     realm.define_method(o, "audioStats", 0, audio_stats);
     realm.define_method(o, "msIsTypeSupported", 1, ms_is_type_supported);
     realm.define_method(o, "msCreate", 0, ms_create);

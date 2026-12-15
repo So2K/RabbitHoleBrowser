@@ -1052,6 +1052,7 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
         #[cfg(target_os = "android")]
         crate::android_avc::inherit(owner);
         let Some(dec) = crate::video::new_decoder(&codec, &config) else { return };
+        let _live = crate::perf::DecoderGuard::new();
         if ready.send(()).is_ok() {
             run_video(&s2, rx, mse, dec, (codec, config));
         }

@@ -251,6 +251,66 @@ pub fn about_text() -> String {
     out
 }
 
+/// Video decoders alive in this process (each `run_video` thread holds one).
+static LIVE_DECODERS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Counts a live video decoder until dropped.
+pub struct DecoderGuard;
+
+impl DecoderGuard {
+    pub fn new() -> DecoderGuard {
+        LIVE_DECODERS.fetch_add(1, Relaxed);
+        DecoderGuard
+    }
+}
+
+impl Default for DecoderGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DecoderGuard {
+    fn drop(&mut self) {
+        LIVE_DECODERS.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Video decoders alive in this process.
+pub fn live_decoders() -> i64 {
+    LIVE_DECODERS.load(Relaxed)
+}
+
+/// Whether per-second media statistics are logged: `RH_MEDIA_STATS` on
+/// desktop, the system property `debug.rabbithole.mediastats` = 1 on Android.
+pub fn stats_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_os = "android")]
+        {
+            extern "C" {
+                fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
+            }
+            let mut buf = [0 as std::ffi::c_char; 92];
+            // SAFETY: valid NUL-terminated name; `buf` is PROP_VALUE_MAX bytes and gets NUL-terminated.
+            let n = unsafe { __system_property_get(c"debug.rabbithole.mediastats".as_ptr(), buf.as_mut_ptr()) };
+            n == 1 && buf[0] as u8 == b'1'
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            std::env::var_os("RH_MEDIA_STATS").is_some()
+        }
+    })
+}
+
+/// One statistics line: logcat on Android (tag `RabbitHoleMedia`), stderr elsewhere.
+pub fn stats_log(line: &str) {
+    #[cfg(target_os = "android")]
+    crate::android_codec::logcat(line);
+    #[cfg(not(target_os = "android"))]
+    eprintln!("rh-media-stats {line}");
+}
+
 /// Whether the video fast paths are on. They are unless `RH_MEDIA_FAST=0`
 /// (desktop) or the system property `debug.rabbithole.mediafast` is `0`
 /// (Android); the switch exists to compare against the previous behaviour.

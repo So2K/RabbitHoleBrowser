@@ -133,24 +133,53 @@
   function needsPolling(el, s) {
     return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
   }
+  // Per-second statistics (RH_MEDIA_STATS, or debug.rabbithole.mediastats on
+  // Android): what the poll loop costs. Off: the counters are never touched.
+  const STATS = N.mediaStatsOn();
+  const stat = { polls: 0, pollMs: 0, updMs: 0, uiMs: 0, frames: 0, frameMs: 0, hits: 0, vids: 0, shown: new Map(), at: 0 };
+  function statsTick() {
+    const now = performance.now();
+    const secs = Math.max(0.001, (now - stat.at) / 1000);
+    stat.at = now;
+    const per = [];
+    for (const el of active) {
+      const s = st(el);
+      if (!s.id || el.localName !== 'video') continue;
+      const v = N.mediaVideoStats(s.id);
+      const prev = stat.shown.get(s.id) || 0;
+      stat.shown.set(s.id, v[0]);
+      per.push(`${s.id}:${((v[0] - prev) / secs).toFixed(0)}${s.parked ? 'P' : ''}`);
+    }
+    const f = (n) => (n / secs).toFixed(1);
+    N.mediaStats(`media polls ${f(stat.polls)}/s poll-ms ${f(stat.pollMs)} (update ${f(stat.updMs)} syncUi ${f(stat.uiMs)} frame ${f(stat.frameMs)}) mediaFrame ${f(stat.frames)}/s hits ${f(stat.hits)}/s active ${active.size} videos [id:fps] ${per.join(' ')}`);
+    stat.polls = stat.pollMs = stat.updMs = stat.uiMs = stat.frames = stat.frameMs = stat.hits = 0;
+  }
+  if (STATS) { stat.at = performance.now(); setInterval(statsTick, 1000); }
   function poll() {
     pollTimer = 0;
     let again = false, fast = false;
+    const t0 = STATS ? performance.now() : 0;
     for (const el of active) {
       let off = false;
       const s = st(el);
       if (!s.id) { active.delete(el); continue; }
       try {
+        const a = STATS ? performance.now() : 0;
         update(el, s);
+        const b = STATS ? performance.now() : 0;
         syncUi(el, s);
+        const c = STATS ? performance.now() : 0;
+        if (STATS) { stat.updMs += b - a; stat.uiMs += c - b; }
         if (el.localName === 'video' && s.status && s.status.hasVideo) {
           const r = N.mediaFrame(s.id, el);
+          if (STATS) { stat.frames++; stat.frameMs += performance.now() - c; if (r === 1 || r === true) stat.hits++; }
           if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) { s.frames = (s.frames || 0) + 1; s.pictures = true; } else if (!s.pictures) s.waits++;
         }
       } catch (e) { console.error(e); }
       if (needsPolling(el, s)) again = true;
       if (el.localName === 'video' && s.status && s.status.hasVideo && !s.paused && !off) fast = true;
     }
+    if (STATS) { stat.polls++; stat.pollMs += performance.now() - t0; }
     if (again) pollTimer = setTimeout(poll, fast ? 16 : 50);
   }
 

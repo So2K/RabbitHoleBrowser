@@ -189,7 +189,7 @@ fn log_once(flag: &std::sync::atomic::AtomicBool, msg: &str) {
 
 /// Write a line to logcat (tag `RabbitHoleMedia`) through liblog, which
 /// is loaded at run time like libmediandk.
-fn logcat(msg: &str) {
+pub(crate) fn logcat(msg: &str) {
     type WriteFn = unsafe extern "C" fn(i32, *const c_char, *const c_char) -> i32;
     static WRITE: OnceLock<Option<WriteFn>> = OnceLock::new();
     let write = WRITE.get_or_init(|| {

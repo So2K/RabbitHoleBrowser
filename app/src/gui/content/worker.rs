@@ -935,6 +935,7 @@ impl Worker {
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
+                rabbithole_engine::script::set_page_hidden(!active);
                 if active {
                     self.dirty = true;
                 }

@@ -37,6 +37,7 @@ pub use live::SharedRange;
 pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
+pub use media::set_page_hidden;
 #[cfg(target_os = "android")]
 pub use rabbithole_media::disable_avc_in_isolated_renderer;
 /// H.264 decoded by the browser for the isolated Android renderer.
