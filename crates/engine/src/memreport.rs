@@ -194,13 +194,14 @@ fn tab_json(label: &str, url: &str, c: &census::PageCensus) -> Value {
             "due_by_objects": g[4], "due_by_bytes": g[5], "due_by_bytes_only": g[6], "due_by_external": g[7], "idle_or_explicit": g[8]})).collect::<Vec<_>>(),
         "dom": {"nodes": c.dom_nodes, "bytes": c.dom_bytes, "text_bytes": c.dom_text_bytes, "attr_bytes": c.dom_attr_bytes},
         "style": {"computed_styles": c.styles, "bytes": c.style_bytes,
-                  "sheets": c.sheets, "rules": c.sheet_rules, "selectors": c.sheet_selectors, "declarations": c.sheet_declarations, "tokens": c.sheet_tokens, "sheet_bytes_estimate": c.sheet_bytes},
+                  "sheets": c.sheets, "rules": c.sheet_rules, "selectors": c.sheet_selectors, "declarations": c.sheet_declarations, "tokens": c.sheet_tokens, "sheet_bytes_estimate": c.sheet_bytes,
+                  "index_rules": c.index_rules, "index_bytes": c.index_bytes, "index_shared_bytes": c.index_shared_bytes},
         "scripts": {"count": c.scripts, "source_bytes": c.script_source_bytes},
         "layout": {"boxes": c.layout_boxes, "bytes": c.layout_bytes, "inline_items": c.layout_items, "lines": c.layout_lines},
         "display_list": {"items": c.display_items, "bytes": c.display_bytes, "hit_bytes": c.display_hit_bytes},
         "images": {"count": c.memory.images, "pixel_bytes": c.memory.image_bytes, "animation_frame_bytes": c.memory.anim_bytes,
                    "background_images": c.background_images, "background_image_bytes": c.background_image_bytes},
-        "sizes": {"dom_node": c.size_dom_node, "computed_style": c.size_computed_style, "layout_box": c.size_layout_box, "display_item": c.size_display_item},
+        "sizes": {"css_rule": std::mem::size_of::<rabbithole_css::Rule>(), "css_style_rule": std::mem::size_of::<rabbithole_css::StyleRule>(), "css_selector": std::mem::size_of::<rabbithole_css::Selector>(), "css_compound": std::mem::size_of::<rabbithole_css::selector::Compound>(), "css_pseudo": std::mem::size_of::<rabbithole_css::selector::Pseudo>(), "css_attr_selector": std::mem::size_of::<rabbithole_css::selector::AttrSelector>(), "css_declaration": std::mem::size_of::<rabbithole_css::Declaration>(), "css_token": std::mem::size_of::<rabbithole_css::Token>(), "dom_node": c.size_dom_node, "computed_style": c.size_computed_style, "layout_box": c.size_layout_box, "display_item": c.size_display_item},
     })
 }
 
