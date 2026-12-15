@@ -931,7 +931,9 @@ impl PropertyMap {
     /// or any spare slot in a map of four or more). Functions still waiting
     /// for their `prototype` keep their room. Returns the bytes released.
     /// Nothing relies on the capacity: additions push through `Vec` (the
-    /// native fast paths only read the pointer and the length).
+    /// native fast paths only read the pointer and the length); a watched
+    /// map advances the prototype epoch when its buffer shrinks, because
+    /// caches keep pointers into it.
     pub(crate) fn trim_values(&mut self) -> usize {
         if !matches!(self.repr, Repr::Shaped(_)) || self.is_lazy_fn() {
             return 0;
@@ -939,7 +941,14 @@ impl PropertyMap {
         let (len, cap) = (self.values.len(), self.values.capacity());
         if cap >= len + 2 || (cap > len && len >= 4) {
             self.values.shrink_to_fit();
-            return (cap - self.values.capacity()) * std::mem::size_of::<Property>();
+            let freed = cap - self.values.capacity();
+            if freed > 0 && self.in_chain.get() {
+                // The buffer may have moved: native caches hold raw pointers
+                // into the values of a watched map (the global object) and
+                // validate them only against this epoch.
+                bump_proto_epoch();
+            }
+            return freed * std::mem::size_of::<Property>();
         }
         0
     }
@@ -949,5 +958,33 @@ impl PropertyMap {
             Repr::Shaped(_) => Box::new(self.values.iter_mut()),
             Repr::Dict(d) => Box::new(d.entries.iter_mut().flatten().map(|(_, p)| p)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::Value;
+
+    fn key(i: usize) -> PropertyKey {
+        PropertyKey::str(&format!("k{i}"))
+    }
+    fn prop(i: usize) -> Property {
+        Property::data(Value::Number(i as f64), 0)
+    }
+
+    /// Native caches keep raw pointers into a watched map's values: moving
+    /// them (a trim) must advance the epoch those caches check.
+    /// Run alone (`--exact`): other tests advance the same counter.
+    #[test]
+    fn trim_of_a_watched_map_advances_the_epoch() {
+        let mut m = PropertyMap::new();
+        for i in 0..5 {
+            m.insert(key(i), prop(i));
+        }
+        m.mark_in_chain();
+        let e = proto_epoch();
+        assert!(m.trim_values() > 0);
+        assert_ne!(proto_epoch(), e);
     }
 }
