@@ -47,17 +47,31 @@ enum Rank {
 /// One selector of a parsed rule's list, shared with the sheet instead of
 /// cloned.
 pub(crate) struct SharedSelector {
+    /// Keeps the list alive; the list is never mutated while shared.
     list: std::sync::Arc<Vec<Selector>>,
-    idx: u32,
+    /// Points into `list`'s buffer (one indirection less than indexing).
+    selector: std::ptr::NonNull<Selector>,
 }
 
+// SAFETY: `selector` points into the heap buffer of the immutable `Vec`
+// that `list` shares; `Selector` is `Send + Sync`.
+unsafe impl Send for SharedSelector {}
+unsafe impl Sync for SharedSelector {}
+
 impl SharedSelector {
+    fn new(list: &std::sync::Arc<Vec<Selector>>, idx: usize) -> Self {
+        let selector = std::ptr::NonNull::from(&list[idx]);
+        SharedSelector { list: list.clone(), selector }
+    }
     pub(crate) fn list(&self) -> &std::sync::Arc<Vec<Selector>> { &self.list }
 }
 
 impl std::ops::Deref for SharedSelector {
     type Target = Selector;
-    fn deref(&self) -> &Selector { &self.list[self.idx as usize] }
+    fn deref(&self) -> &Selector {
+        // SAFETY: see the `Send`/`Sync` note; `list` outlives `self`.
+        unsafe { self.selector.as_ref() }
+    }
 }
 
 pub(crate) struct IndexedRule {
@@ -321,7 +335,7 @@ impl RuleIndex {
                 let idx = self.rules.len();
                 self.rules.push(IndexedRule {
                     is_ua,
-                    selector: SharedSelector { list: rule.selectors.clone(), idx: sel_idx as u32 },
+                    selector: SharedSelector::new(&rule.selectors, sel_idx),
                     specificity: sel.specificity(),
                     decls: decls.clone(),
                     base: base.clone(),
