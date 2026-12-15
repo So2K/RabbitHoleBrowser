@@ -535,6 +535,9 @@ pub struct MediaUi {
     pub volume: f64,
     /// End of the buffered range containing the position (seconds).
     pub buffered_end: f64,
+    /// The video may not start by itself and waits for a tap: it shows a
+    /// play button over its poster (or a dark box).
+    pub blocked: bool,
 }
 
 impl Default for Document {

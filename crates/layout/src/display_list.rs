@@ -2601,7 +2601,26 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // fallback image) shows, as in browsers.
         if is_media && (controls || tag == "audio") {
             self.paint_media_controls(b, tag == "audio");
+        } else if tag == "video" && b.node.and_then(|n| self.ctx.doc.media_ui.get(&n)).is_some_and(|u| u.blocked) {
+            self.paint_blocked_play(b, poster);
         }
+    }
+
+    /// A video that waits for a tap: a dark box when it has no poster, and a
+    /// round play button in the middle.
+    fn paint_blocked_play(&mut self, b: &LayoutBox, poster: bool) {
+        let r = b.content_rect;
+        if !poster {
+            self.list.push(DisplayItem::Rect { rect: r, color: Color::rgb(24, 24, 24), radius: 0.0 });
+        }
+        let d = (r.w.min(r.h) * 0.3).clamp(32.0, 72.0).min(r.w.min(r.h));
+        if d < 16.0 {
+            return;
+        }
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        self.list.push(DisplayItem::Rect { rect: Rect::new(cx - d / 2.0, cy - d / 2.0, d, d), color: Color::rgba(0, 0, 0, 160), radius: d / 2.0 });
+        let t = d * 0.4;
+        self.push_triangle(cx - t * 0.35, cy, t, Color::rgb(255, 255, 255));
     }
 
     /// The image is unfetched/pending, not a failed resource. Show its label

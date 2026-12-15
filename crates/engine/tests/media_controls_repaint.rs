@@ -15,7 +15,7 @@ fn controls_repaint_when_the_media_state_changes() {
     let before = e.snapshot(&page).rgba;
     let node = page.doc.element_by_id("a").expect("audio element");
     // What `mediaSetUi` does once the metadata is known and playback runs.
-    page.doc.media_ui.insert(node, MediaUi { paused: false, time: 2.0, duration: 8.0, muted: false, volume: 1.0, buffered_end: 8.0 });
+    page.doc.media_ui.insert(node, MediaUi { paused: false, time: 2.0, duration: 8.0, muted: false, volume: 1.0, buffered_end: 8.0, blocked: false });
     // Scripts mark the document dirty after reporting the state.
     e.restyle(&mut page);
     let after = e.snapshot(&page).rgba;

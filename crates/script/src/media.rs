@@ -109,7 +109,8 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let muted = realm.to_boolean(&arg(args, 4));
     let volume = num(realm, args, 5)?;
     let buffered_end = num(realm, args, 6)?;
-    let ui = rabbithole_dom::MediaUi { paused, time, duration, muted, volume, buffered_end };
+    let blocked = realm.to_boolean(&arg(args, 7));
+    let ui = rabbithole_dom::MediaUi { paused, time, duration, muted, volume, buffered_end, blocked };
     let changed = with_doc(n.doc, |d| d.media_ui.insert(n.node, ui) != Some(ui));
     if changed && n.doc == 0 {
         mark_dirty();
@@ -162,6 +163,25 @@ thread_local! {
     static STATS_LAST: std::cell::Cell<Option<(u64, std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Video may start without a tap on this page (the site is on the
+    /// autoplay allow list).
+    static AUTOPLAY_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The embedder tells the script thread whether the current page may
+/// autoplay video. Blocked is the default: a video starts only after the
+/// user taps it (or the page, inside the tap's transient activation).
+pub fn set_autoplay_allowed(allowed: bool) {
+    AUTOPLAY_ALLOWED.with(|a| a.set(allowed));
+}
+
+/// `mediaAutoplayAllowed()`: video may start without user activation
+/// (`RH_AUTOPLAY=1`, headless runs, or an allowed site).
+fn media_autoplay_allowed(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(AUTOPLAY_ALLOWED.with(|a| a.get()) || std::env::var("RH_AUTOPLAY").is_ok_and(|v| v == "1")))
+}
+
 /// The embedder tells the script thread whether its tab is visible. Muted
 /// autoplay video is not decoded while the tab is hidden.
 pub fn set_page_hidden(hidden: bool) {
@@ -200,7 +220,7 @@ fn media_stats(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         None => (0, 1.0, 0),
     };
     STATS_LAST.with(|l| l.set(Some((decoded, now, ticks))));
-    stats_log(&format!("{text} | decoded {:.1}/s decoders {} thread-cpu {:.0}%", d_dec as f64 / secs, live_decoders(), d_ticks as f64 / secs));
+    stats_log(&format!("{text} | decoded {:.1}/s decoders {} queued-frames {:.1}MB thread-cpu {:.0}%", d_dec as f64 / secs, live_decoders(), rabbithole_media::perf::queued_frame_bytes() as f64 / 1048576.0, d_ticks as f64 / secs));
     Ok(Value::Undefined)
 }
 
@@ -763,7 +783,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaTime", 1, media_time);
     realm.define_method(o, "mediaFrame", 2, media_frame);
     realm.define_method(o, "mediaVideoStats", 1, media_video_stats);
-    realm.define_method(o, "mediaSetUi", 7, media_set_ui);
+    realm.define_method(o, "mediaSetUi", 8, media_set_ui);
     realm.define_method(o, "mediaSetMutationHook", 1, media_set_mutation_hook);
     realm.define_method(o, "mediaPlay", 1, media_play);
     realm.define_method(o, "mediaPause", 1, media_pause);
@@ -775,6 +795,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaAutoplayEnv", 0, media_autoplay_env);
     realm.define_method(o, "mediaDebug", 1, media_debug);
     realm.define_method(o, "mediaPageHidden", 0, media_page_hidden);
+    realm.define_method(o, "mediaAutoplayAllowed", 0, media_autoplay_allowed);
     realm.define_method(o, "mediaStatsOn", 0, media_stats_on);
     realm.define_method(o, "mediaStats", 1, media_stats);
     realm.define_method(o, "audioStats", 0, audio_stats);

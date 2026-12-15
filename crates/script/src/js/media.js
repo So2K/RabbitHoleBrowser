@@ -155,15 +155,36 @@
     stat.polls = stat.pollMs = stat.updMs = stat.uiMs = stat.frames = stat.frameMs = stat.hits = 0;
   }
   if (STATS) { stat.at = performance.now(); setInterval(statsTick, 1000); }
+  // Muted video that nobody can see is not decoded: the player is
+  // paused underneath (the element stays "playing" for the page: `paused` is
+  // false and no events fire) and resumed when the video is near the
+  // viewport again or the tab is shown. An unmuted video with sound (music, a podcast in a background tab) and
+  // one fed by a MediaSource are never parked.
+  const PARK_AFTER_MS = 500;
+  function parkable(el, s) {
+    return !s.paused && !s.ms && s.id && el.localName === 'video' && (isMuted(el, s) || !(s.status && s.status.hasAudio));
+  }
+  function unpark(s) {
+    s.parked = false;
+    s.farSince = 0;
+    if (s.id && !s.paused) N.mediaPlay(s.id);
+  }
   function poll() {
     pollTimer = 0;
-    let again = false, fast = false;
+    let again = false, fast = false, live = false;
+    const hidden = N.mediaPageHidden();
     const t0 = STATS ? performance.now() : 0;
     for (const el of active) {
       let off = false;
       const s = st(el);
       if (!s.id) { active.delete(el); continue; }
       try {
+        if (s.parked) {
+          // Only probe where the video is: nothing else changes while parked.
+          if (!parkable(el, s)) unpark(s);
+          else if (hidden || N.mediaFrame(s.id, el) === 2) { again = true; continue; }
+          else unpark(s);
+        }
         const a = STATS ? performance.now() : 0;
         update(el, s);
         const b = STATS ? performance.now() : 0;
@@ -172,15 +193,29 @@
         if (STATS) { stat.updMs += b - a; stat.uiMs += c - b; }
         if (el.localName === 'video' && s.status && s.status.hasVideo) {
           const r = N.mediaFrame(s.id, el);
-          if (STATS) { stat.frames++; stat.frameMs += performance.now() - c; if (r === 1 || r === true) stat.hits++; }
+          if (STATS) { stat.frames++; stat.frameMs += performance.now() - c; if (r === true) stat.hits++; }
           if (r === 2) { off = true; s.waits = PICTURE_POLLS; } else if (r) { s.frames = (s.frames || 0) + 1; s.pictures = true; } else if (!s.pictures) s.waits++;
+          if (hidden) off = true;
+          if (off && s.readyState >= HAVE_FUTURE_DATA && parkable(el, s)) {
+            const now = performance.now();
+            if (!s.farSince) s.farSince = now;
+            else if (now - s.farSince >= PARK_AFTER_MS) {
+              // Pause, then seek to where it stands: the seek drops the decoded
+              // pictures queued ahead, and the paused player keeps one.
+              s.parked = true;
+              N.mediaPause(s.id);
+              const t = N.mediaTime(s.id);
+              if (typeof t === 'number') N.mediaSeek(s.id, t);
+            }
+          } else s.farSince = 0;
         }
       } catch (e) { console.error(e); }
       if (needsPolling(el, s)) again = true;
+      if (!s.parked) live = true;
       if (el.localName === 'video' && s.status && s.status.hasVideo && !s.paused && !off) fast = true;
     }
     if (STATS) { stat.polls++; stat.pollMs += performance.now() - t0; }
-    if (again) pollTimer = setTimeout(poll, fast ? 16 : 50);
+    if (again) pollTimer = setTimeout(poll, fast ? 16 : hidden ? 250 : live ? 50 : 100);
   }
 
   function setReady(el, s, ready) {
@@ -209,9 +244,10 @@
       if (old < HAVE_FUTURE_DATA) { /* canplay queued above */ }
       fireQueued(el, 'canplaythrough');
       // Autoplay.
-      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && allowedToPlay(el, s)) {
+      if (s.autoplaying && s.paused && el.hasAttribute('autoplay') && autoplayPermitted(el, s) && allowedToPlay(el, s)) {
         s.paused = false;
         s.autoplaying = false;
+        s.autoStarted = true;
         fireQueued(el, 'play');
         startPlayer(s);
         notifyPlaying(el, s);
@@ -303,6 +339,8 @@
     if (!s.id) return;
     N.mediaVolume(s.id, s.volume, 0);
     N.mediaPlay(s.id);
+    s.parked = false;
+    s.farSince = 0;
     s.playStart = s.time;
     wake();
   }
@@ -452,7 +490,11 @@
       if (object) return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, 'Unsupported srcObject');
       // preload=none: wait for play() (or a later load).
       const preload = (el.getAttribute('preload') || '').toLowerCase();
-      if (preload === 'none' && !el.hasAttribute('autoplay') && !s.forceLoad) {
+      // A video that may not start loads nothing (no decoder, no pictures)
+      // until it is tapped: the poster, if any, is all it shows.
+      const blocked = el.localName === 'video' && !autoplayPermitted(el, s);
+      if (!s.forceLoad && (blocked || (preload === 'none' && !el.hasAttribute('autoplay')))) {
+        if (blocked) { s.blockedPlay = true; syncUi(el, s); }
         s.preloadNone = true;
         s.networkState = NETWORK_IDLE;
         fireQueued(el, 'suspend');
@@ -508,7 +550,17 @@
   }
 
   // -------------------------------------------------------- autoplay policy
+  // Video does not start by itself: without a tap (the element's own, or the
+  // page's transient activation around the call) play() is refused and the
+  // `autoplay` attribute is ignored, unless the site is allowed to autoplay.
+  function mayStartVideo(el, s) {
+    if (el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed()) return true;
+    const ua = g.navigator && g.navigator.userActivation;
+    return !!(ua && ua.isActive);
+  }
+  const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
   function allowedToPlay(el, s) {
+    if (!mayStartVideo(el, s)) { s.blockedPlay = true; syncUi(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
     if (N.mediaAutoplayEnv()) return true;
     const ua = g.navigator && g.navigator.userActivation;
@@ -617,6 +669,7 @@
     else if (s.preloadNone && !s.id) { s.forceLoad = true; const url = s.currentSrc; s.networkState = NETWORK_LOADING; startFetch(el, s, url, null); }
     if (s.ended && s.playbackRate !== -1) { seek(el, s, 0); }
     s.autoplaying = false;
+    { const ua = g.navigator && g.navigator.userActivation; s.autoStarted = !(ua && ua.isActive); }
     if (s.paused) {
       s.paused = false;
       s.ended = false;
@@ -635,6 +688,8 @@
     const s = st(el);
     if (s.networkState === NETWORK_EMPTY) loadAlgorithm(el);
     s.autoplaying = false;
+    s.autoStarted = false;
+    s.parked = false;
     if (!s.paused) {
       if (s.id) { N.mediaPause(s.id); const t = N.mediaTime(s.id); if (typeof t === 'number') s.time = t; }
       recordPlayed(s);
@@ -1073,11 +1128,23 @@
     let bend = 0;
     for (const r of s.buffered || []) if (r[0] <= t + 0.5 && r[1] > bend) bend = r[1];
     const vol = s.volume, muted = isMuted(el, s);
-    const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}` : `${paused}`;
+    const blocked = el.localName === 'video' && !!s.blockedPlay && s.paused && !s.userGranted;
+    const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}` : `${paused}|${blocked}`;
     if (key === s.uiKey) return;
     s.uiKey = key;
-    N.mediaSetUi(el, paused, t, d, muted, vol, bend);
+    N.mediaSetUi(el, paused, t, d, muted, vol, bend, blocked);
   }
+  // A tap on a video the page wanted to start by itself (autoplay, or a
+  // refused play()) starts it: the user's activation is granted to that element.
+  g.addEventListener('click', (e) => {
+    const el = e.target;
+    if (!e.isTrusted || !(el instanceof ME) || el.localName !== 'video') return;
+    const s = st(el);
+    if (!s.blockedPlay || el.hasAttribute('controls')) return;
+    s.userGranted = true;
+    s.blockedPlay = false;
+    if (s.paused) el.play().catch(() => {});
+  }, true);
   // Clicks on the painted controls.
   g.addEventListener('click', (e) => {
     const el = e.target;

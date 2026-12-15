@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 fn null_audio() {
     std::env::set_var("RH_AUDIO", "null");
+    // The pipeline tests start video without a tap; the blocking policy has
+    // its own tests (`blocked_video_setup`).
+    crate::set_autoplay_allowed(true);
 }
 
 /// Run the event loop in real time until `cond` (a JS expression) is
@@ -429,4 +432,91 @@ fn paused_mse_video_hands_over_its_first_picture_after_the_poll_would_idle() {
         }
         assert!(env.video_images > 0, "{fixture}: the paused video's first picture never reached the page");
     }
+}
+
+const BLOCKED_VIDEO_PAGE: &str = "<html><body><video id=v autoplay muted loop></video><button id=b>Go</button></body></html>";
+
+fn blocked_video_setup() -> (MockEnv, ScriptHost) {
+    null_audio();
+    crate::set_autoplay_allowed(false);
+    let (mut env, mut host) = setup(BLOCKED_VIDEO_PAGE);
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        window.log = [];
+        const v = document.getElementById('v');
+        window.v = v;
+        for (const e of ['play', 'playing', 'pause']) v.addEventListener(e, () => log.push(e));
+        v.src = URL.createObjectURL(new Blob([wav(3, 8000)], {{ type: 'audio/wav' }}));
+        "#
+    ));
+    (env, host)
+}
+
+#[test]
+fn video_without_a_tap_stays_paused_and_loads_nothing() {
+    let (mut env, mut host) = blocked_video_setup();
+    // `autoplay` is ignored: nothing is fetched or decoded.
+    let out = pump(&mut env, &mut host, 0.6, "false", "[v.paused, v.networkState, v.readyState, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "true|1|0|", "{out}");
+    run(&mut env, &mut host, "v.play().then(() => log.push('resolved'), (e) => log.push('rejected:' + e.name));");
+    let out = pump(&mut env, &mut host, 5.0, "log.some(e => e.startsWith('rejected'))", "[v.paused, v.networkState, v.readyState, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "true|1|0|rejected:NotAllowedError", "{out}");
+    let errors = env.errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn video_play_from_the_pages_button_works_inside_the_taps_activation() {
+    let (mut env, mut host) = blocked_video_setup();
+    let button = env.doc.find_element("button").unwrap();
+    // A trusted tap grants transient activation; the page's handler plays.
+    run(&mut env, &mut host, "document.getElementById('b').addEventListener('mousedown', () => v.play().then(() => log.push('resolved'), (e) => log.push('rejected:' + e.name)));");
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    let out = pump(&mut env, &mut host, 30.0, "log.includes('resolved') || log.some(e => e.startsWith('rejected'))", "[v.paused, log.filter(e => e === 'play' || e === 'resolved' || e.startsWith('rejected')).join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "false|play+resolved", "{out}");
+}
+
+#[test]
+fn tapping_an_autoplay_video_starts_it() {
+    let (mut env, mut host) = blocked_video_setup();
+    let video = env.doc.find_element("video").unwrap();
+    let _ = pump(&mut env, &mut host, 0.3, "false", "1");
+    host.dispatch_event(&mut env, video, "click", crate::EventInit::simple(true, true));
+    let out = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3", "[v.paused, log.includes('play'), log.includes('playing')].join('|')");
+    assert_eq!(out.trim_matches('\''), "false|true|true", "{out}");
+}
+
+#[test]
+fn hidden_tab_parks_a_muted_video_and_resumes_it_with_the_page_still_playing() {
+    null_audio();
+    if !rabbithole_media::video::can_decode_video("h264") {
+        return;
+    }
+    let data = include_bytes!("../../media/tests/fixtures/green-h264-frag.mp4").to_vec();
+    let (mut env, mut host) = setup("<html><body><video id=v autoplay muted loop></video></body></html>");
+    let buf = crate::fetch::make_array_buffer(host.realm(), data);
+    host.realm().define_global("MP4", buf);
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        const v = document.getElementById('v');
+        window.v = v;
+        for (const e of ['pause', 'play', 'emptied']) v.addEventListener(e, () => log.push(e));
+        v.src = URL.createObjectURL(new Blob([MP4], { type: 'video/mp4' }));
+    "#);
+    let _ = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3", "1");
+    assert_eq!(pump(&mut env, &mut host, 0.0, "true", "String(v.paused)").trim_matches('\''), "false");
+    run(&mut env, &mut host, "log.length = 0;");
+    crate::set_page_hidden(true);
+    // The poll parks it after half a second out of sight.
+    let _ = pump(&mut env, &mut host, 2.0, "false", "1");
+    let t1 = pump(&mut env, &mut host, 0.0, "true", "String(v.currentTime)");
+    let _ = pump(&mut env, &mut host, 0.8, "false", "1");
+    let t2 = pump(&mut env, &mut host, 0.0, "true", "String(v.currentTime)");
+    assert_eq!(t1, t2, "a parked video's clock stands still");
+    // The page sees nothing: still playing, no pause or play events.
+    assert_eq!(pump(&mut env, &mut host, 0.0, "true", "[v.paused, log.join('+')].join('|')").trim_matches('\''), "false|");
+    crate::set_page_hidden(false);
+    let out = pump(&mut env, &mut host, 5.0, &format!("String(v.currentTime) !== '{}'", t1.trim_matches('\'')), "[v.paused, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "false|", "{out}");
+    crate::set_page_hidden(false);
 }
