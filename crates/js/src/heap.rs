@@ -1845,7 +1845,7 @@ impl Heap {
         // Reuse low slots first.
         self.swept.reverse();
         self.free.append(&mut self.swept);
-        self.collections = self.collections.wrapping_add(1).max(1);
+        self.collections = self.collections.saturating_add(1);
         self.phase = GcPhase::Idle;
         true
     }

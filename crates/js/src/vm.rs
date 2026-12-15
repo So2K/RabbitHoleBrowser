@@ -5621,6 +5621,11 @@ impl Realm {
         if c.code.call_flags & (CALL_PLAIN | CALL_ARROW) != CALL_PLAIN || c.code.realm.get() != self.current_realm {
             return;
         }
+        // The count stops at its maximum instead of wrapping: no record is
+        // filled there, and the records filled before it stay unequal.
+        if self.heap.collections == u32::MAX {
+            return;
+        }
         cell.set(crate::bytecode::CallIc {
             callee,
             epoch: self.heap.collections,
