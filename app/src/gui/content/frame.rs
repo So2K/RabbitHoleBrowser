@@ -269,6 +269,10 @@ pub struct Frame {
     /// the page instead of scrolling it on the UI side, and so do touch
     /// drags along an axis they can scroll.
     pub scroll_containers: Arc<Vec<ScrollContainer>>,
+    /// Play buttons of blocked videos the page waits on a tap for: (touch
+    /// target in document CSS px, starting). The UI shows a pressed state on
+    /// a tap there at once, without asking the page.
+    pub blocked_buttons: Arc<Vec<(Rect, bool)>>,
 }
 
 impl std::fmt::Debug for Frame {
@@ -514,7 +518,7 @@ mod tests {
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
         };
         let mut dst = Canvas::new(2, 20);
         // Scrolled to 70: the frame row 20 (doc y=70) is at the top.
@@ -543,7 +547,7 @@ mod tests {
             hold_scroll: false,
             #[cfg(target_os = "android")]
             remote_revision: 0,
-            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+            layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
         };
         // A fractional area whose whole pixels the frame covers: stale pixels
         // inside are overwritten without the (slow) background fill.

@@ -318,6 +318,9 @@ pub enum FromContent {
     RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
     VideoReady,
+    /// A release on the play button of a blocked video was handled by the
+    /// page without starting the video: the UI drops its pressed state.
+    PressRejected,
     /// A new document replaced the old one (first paint follows).
     Committed { url: Url, title: String, push_history: bool },
     /// Load progress after the commit (None = finished).

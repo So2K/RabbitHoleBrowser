@@ -813,6 +813,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
+    frame.blocked_buttons.as_slice().encode(w);
     #[cfg(target_os = "android")]
     mode.write_layers(&frame.layers, w);
     #[cfg(not(target_os = "android"))]
@@ -857,6 +858,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
+    let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
     #[cfg(target_os = "android")]
     let layers = mode.read_layers(r)?;
     #[cfg(not(target_os = "android"))]
@@ -886,7 +888,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         hold_scroll: mode == mobile::Mode::Held,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision,
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
 
@@ -1311,6 +1313,7 @@ impl Encode for FromContent {
             FromContent::NodeDetails(details) => { w.tag(31); details.encode(w); }
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
+            FromContent::PressRejected => w.tag(37),
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
@@ -1365,6 +1368,7 @@ impl FromContent {
             31 => FromContent::NodeDetails(NodeDetails::decode(r)?),
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
+            37 => FromContent::PressRejected,
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
@@ -1449,10 +1453,11 @@ mod tests {
             F::ShortcutLinks(_) => 34,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
+            F::PressRejected => 37,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 37 } else { 35 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 38 } else { 36 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1545,6 +1550,7 @@ mod tests {
             #[cfg(target_os = "android")]
             remote_revision: 0,
             scroll_containers: Arc::new(vec![(Rect::new(1.0, 2.0, 3.0, 4.0), true, false, true), (Rect::new(0.0, 0.0, 9.0, 9.0), false, true, false)]),
+            blocked_buttons: Arc::new(vec![(Rect::new(10.0, 20.0, 48.0, 48.0), false), (Rect::new(5.0, 6.0, 30.0, 30.0), true)]),
         }
     }
 
@@ -1553,6 +1559,7 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
+            F::PressRejected,
             F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
@@ -1616,6 +1623,7 @@ mod tests {
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
+        assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
         assert_eq!(a.layers.len(), b.layers.len());
         for (x, y) in a.layers.iter().zip(&b.layers) {
             assert_eq!(x.motion, y.motion);

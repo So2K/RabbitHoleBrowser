@@ -66,6 +66,7 @@
   // ---------------------------------------------------------------- state
   const states = new WeakMap();
   const active = new Set();
+  const START_LIMIT_MS = 60000;
   // Video that waits for a tap (autoplay blocked): see the click handler.
   const blockedVideos = new Set();
   function st(el) {
@@ -1130,11 +1131,16 @@
     let bend = 0;
     for (const r of s.buffered || []) if (r[0] <= t + 0.5 && r[1] > bend) bend = r[1];
     const vol = s.volume, muted = isMuted(el, s);
-    const blocked = el.localName === 'video' && !!s.blockedPlay && s.paused && !s.userGranted;
-    const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}` : `${paused}|${blocked}`;
+    // After the tap on our play button the video is "starting" until its
+    // first picture shows (or it fails, pauses, or 60 s pass): the button
+    // stays and the app shows that the tap was received.
+    if (s.starting && (s.pictures || s.error || s.paused || performance.now() - s.startingAt > START_LIMIT_MS)) s.starting = false;
+    const starting = el.localName === 'video' && !!s.starting;
+    const blocked = el.localName === 'video' && (starting || (!!s.blockedPlay && s.paused && !s.userGranted));
+    const key = controls ? `${paused}|${Math.floor(t)}|${d}|${muted}|${vol}|${Math.floor(bend)}|${blocked}|${starting}` : `${paused}|${blocked}|${starting}`;
     if (key === s.uiKey) return;
     s.uiKey = key;
-    N.mediaSetUi(el, paused, t, d, muted, vol, bend, blocked);
+    N.mediaSetUi(el, paused, t, d, muted, vol, bend, blocked, starting);
   }
   // A tap on a video the page wanted to start by itself (autoplay, or a
   // refused play()) starts it: the user's activation is granted to that
@@ -1160,10 +1166,13 @@
       if (N.mediaButtonHit(v, e.clientX, e.clientY)) {
         s.userGranted = true;
         s.blockedPlay = false;
+        s.starting = true;
+        s.startingAt = performance.now();
         blockedVideos.delete(v);
         e.preventDefault();
         e.stopImmediatePropagation();
         v.play().catch(() => {});
+        syncUi(v, s);
         return;
       }
     }

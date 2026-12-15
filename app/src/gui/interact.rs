@@ -580,6 +580,17 @@ impl App {
             self.context_pos = (x, y);
         }
         let mods = self.pointer_modifiers();
+        // The play button of a blocked video: a second press while the first
+        // waits for the page is not sent (it would queue a second click).
+        self.press_candidate = None;
+        if button == MouseButton::Left {
+            if let Some(target) = self.blocked_button_at(css) {
+                if self.press_pending_at(target) {
+                    return;
+                }
+                self.press_candidate = Some(target);
+            }
+        }
         self.send_active(ToContent::PointerDown { x: css.0, y: css.1, button: button_code(button), mods, click_count });
         // A remote worker may prevent the context menu and need the release.
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -643,6 +654,13 @@ impl App {
         let css = self.to_css_clamped(self.cursor);
         let mods = self.pointer_modifiers();
         let _ = md.pos;
+        // A tap that started and ended on the play button of a blocked video:
+        // show at once that it was received.
+        if let Some(target) = self.press_candidate.take() {
+            if button == MouseButton::Left && inside && self.blocked_button_at(css) == Some(target) {
+                self.begin_button_press(target);
+            }
+        }
         self.send_active(ToContent::PointerUp { x: css.0, y: css.1, button: button_code(button), mods, inside });
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.run_embedded_retry();
@@ -1747,7 +1765,7 @@ mod scrollbar_tests {
                 hold_scroll: false,
                 #[cfg(target_os = "android")]
                 remote_revision: 0,
-                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+                background: Color::WHITE, layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
             });
             app.tabs.push(tab);
         }

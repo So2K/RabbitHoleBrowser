@@ -1837,6 +1837,8 @@ fn sane(frame: &Frame) -> bool {
         && finite(frame.scroll)
         && finite(frame.content)
         && frame.scroll_containers.iter().all(|(r, ..)| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite())
+        && frame.blocked_buttons.len() <= 64
+        && frame.blocked_buttons.iter().all(|(r, _)| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite())
 }
 
 /// Save a download the renderer asked for, with the browser's own loader and
@@ -3145,6 +3147,7 @@ pub(crate) mod tests {
             #[cfg(target_os = "android")]
             remote_revision: 0,
             scroll_containers: Arc::new(Vec::new()),
+            blocked_buttons: Arc::new(Vec::new()),
         };
         assert!(sane(&frame));
         for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0] {

@@ -45,6 +45,7 @@ pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
 mod overlay;
+mod press;
 pub mod scrollstats;
 pub mod stats;
 pub mod tab;
@@ -396,6 +397,10 @@ pub struct App {
     pub(crate) show_stats: bool,
     /// The performance overlay's sampler (running only while the setting is on).
     pub(crate) perf_sampler: Option<overlay::Sampler>,
+    /// A tap on the play button of a blocked video that the page has not answered yet.
+    pub(crate) button_press: Option<press::ButtonPress>,
+    /// The touch target a left press started on (to start `button_press` on release).
+    pub(crate) press_candidate: Option<rabbithole_engine::gfx::Rect>,
     pub(crate) perf_snapshot: Option<perfstat::Snapshot>,
     /// Text and place of the box as last drawn (an unchanged box needs no redraw).
     pub(crate) perf_drawn: Option<(Vec<String>, [u32; 4])>,
@@ -540,6 +545,8 @@ impl App {
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
             perf_sampler: None,
+            button_press: None,
+            press_candidate: None,
             perf_snapshot: None,
             perf_drawn: None,
             perf_frames: Default::default(),
@@ -2402,6 +2409,11 @@ impl App {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteMessage(message) => self.on_remote_message(idx, tab_id, epoch, message),
             FromContent::ContextHandoff { site, command } => self.on_context_handoff(idx, tab_id, epoch, site, command),
+            FromContent::PressRejected => {
+                if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
+                    self.clear_button_press();
+                }
+            }
             FromContent::VideoReady => {
                 if active {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsVideo, 1);
@@ -2427,6 +2439,7 @@ impl App {
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
                 }
                 self.tabs[idx].frame = Some(frame);
+                self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
                     let vp = self.css_viewport();
@@ -2442,6 +2455,9 @@ impl App {
                 }
             }
             FromContent::Committed { url, title, push_history } => {
+                if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
+                    self.clear_button_press();
+                }
                 if self.commit_needs_swap(idx, &url, push_history) {
                     return;
                 }
@@ -2665,6 +2681,9 @@ impl App {
             FromContent::OpenContext(_) | FromContent::FocusContext(_) | FromContent::CloseContext(_) => {}
             FromContent::Consent(ev) => self.on_consent(idx, ev),
             FromContent::Crashed(reason) => {
+                if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
+                    self.clear_button_press();
+                }
                 #[cfg(target_os = "android")]
                 let report = reason != ipc::recovery::FULL;
                 #[cfg(not(target_os = "android"))]
@@ -3387,8 +3406,9 @@ impl App {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.animating() || self.show_stats {
             Some(Instant::now() + Duration::from_millis(50))
-        } else if busy {
-            Some(Instant::now() + Duration::from_millis(250))
+        } else if busy || self.button_press.is_some() {
+            // (A pending press moves its ring a step each time.)
+            Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })
         } else if transient || self.session_dirty {
             Some(Instant::now() + Duration::from_millis(500))
         } else {

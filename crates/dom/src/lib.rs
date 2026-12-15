@@ -538,6 +538,9 @@ pub struct MediaUi {
     /// The video may not start by itself and waits for a tap: it shows a
     /// play button over its poster (or a dark box).
     pub blocked: bool,
+    /// The user tapped the button and the video is starting: the button
+    /// stays until the first picture shows (`blocked` is still set).
+    pub starting: bool,
 }
 
 impl Default for Document {

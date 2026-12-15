@@ -56,8 +56,13 @@ fn a_tap_on_the_button_of_a_click_through_linked_video_plays_it_and_does_not_ope
     let (e, mut page) = load(&linked());
     assert!(paused(&e, &mut page), "autoplay is blocked");
     let (x, y, w, h) = video_box(&e, &mut page);
-    let action = tap(&e, &mut page, x + w / 2.0, y + h / 2.0);
-    assert_eq!(action, ClickAction::None, "the link did not open");
+    let up = e.click_at(&mut page, x + w / 2.0, y + h / 2.0, Default::default());
+    assert_eq!(up.action, ClickAction::None, "the link did not open");
+    // The page-side state the UI mirrors: the button stays, now "starting".
+    let node = page.doc.element_by_id("v").unwrap();
+    let ui = page.doc.media_ui.get(&node).copied().expect("media state");
+    assert!(ui.blocked && ui.starting, "{ui:?}");
+    settle(&e, &mut page);
     assert!(!paused(&e, &mut page), "the video plays");
 }
 

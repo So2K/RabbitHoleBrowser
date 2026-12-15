@@ -110,7 +110,8 @@ fn media_set_ui(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     let volume = num(realm, args, 5)?;
     let buffered_end = num(realm, args, 6)?;
     let blocked = realm.to_boolean(&arg(args, 7));
-    let ui = rabbithole_dom::MediaUi { paused, time, duration, muted, volume, buffered_end, blocked };
+    let starting = realm.to_boolean(&arg(args, 8));
+    let ui = rabbithole_dom::MediaUi { paused, time, duration, muted, volume, buffered_end, blocked, starting };
     let changed = with_doc(n.doc, |d| d.media_ui.insert(n.node, ui) != Some(ui));
     if changed && n.doc == 0 {
         mark_dirty();
@@ -791,7 +792,7 @@ pub(crate) fn install(realm: &mut Realm, o: ObjectId) {
     realm.define_method(o, "mediaTime", 1, media_time);
     realm.define_method(o, "mediaFrame", 2, media_frame);
     realm.define_method(o, "mediaVideoStats", 1, media_video_stats);
-    realm.define_method(o, "mediaSetUi", 8, media_set_ui);
+    realm.define_method(o, "mediaSetUi", 9, media_set_ui);
     realm.define_method(o, "mediaSetMutationHook", 1, media_set_mutation_hook);
     realm.define_method(o, "mediaPlay", 1, media_play);
     realm.define_method(o, "mediaPause", 1, media_pause);

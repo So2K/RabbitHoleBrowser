@@ -25,6 +25,7 @@ mod sso;
 mod scroll_events;
 mod scroll_reuse;
 mod spa;
+mod video_press;
 mod video_ring;
 
 /// Messages received by the fake UI: (when, tab id, message).

@@ -198,6 +198,7 @@ impl App {
             }
             self.canvas.pop_clip();
         }
+        self.draw_button_press(area);
         self.draw_hang_bar();
         self.draw_crash_bar();
         let t = scrollstats::start();

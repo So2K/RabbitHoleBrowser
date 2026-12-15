@@ -72,7 +72,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         hold_scroll: false,
         #[cfg(target_os = "android")]
         remote_revision: 0,
-        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()),
+        layers: Vec::new(), video: Vec::new(), raster_timing: None, scroll_containers: Arc::new(Vec::new()), blocked_buttons: Arc::new(Vec::new()),
     }
 }
 

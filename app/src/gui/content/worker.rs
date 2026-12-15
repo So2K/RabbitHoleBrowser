@@ -305,6 +305,8 @@ struct Worker {
     legacy_scroll: bool,
     dirty: bool,
     frame_seq: u64,
+    /// Play buttons of blocked videos listed in the last frame: (video, touch target in document px).
+    blocked_buttons: Vec<(NodeId, Rect)>,
     painted: Option<Painted>,
     cache: Option<PaintCache>,
     layer_cache: Vec<CachedLayer>,
@@ -398,6 +400,7 @@ impl Worker {
             legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
+            blocked_buttons: Vec::new(),
             painted: None,
             cache: None,
             layer_cache: Vec::new(),
@@ -2296,6 +2299,10 @@ impl Worker {
         self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
+        let mut buttons = Vec::new();
+        collect_blocked_buttons(page, &mut buttons);
+        self.blocked_buttons = buttons.iter().map(|(n, r, _)| (*n, *r)).collect();
+        let blocked_buttons: Vec<(Rect, bool)> = buttons.iter().map(|(_, r, s)| (*r, *s)).collect();
         let mut containers = Vec::new();
         collect_scroll_containers(&page.layout.root, false, &mut containers);
         collect_frame_containers(page, (0.0, 0.0), None, &mut containers);
@@ -2348,6 +2355,7 @@ impl Worker {
             content: (page.content_width(), page.content_height()),
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
+            blocked_buttons: Arc::new(blocked_buttons),
         };
         self.paint_stats.nanos += paint_start.elapsed().as_nanos() as u64;
         #[cfg(test)]
@@ -2723,6 +2731,25 @@ impl Worker {
     }
 
     fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, inside: bool) {
+        // A release on the play button of a blocked video: once the page has
+        // handled it, tell the UI whether our handler started the video (the
+        // UI keeps its pressed state until the first picture) or the page took
+        // the tap (the UI drops it).
+        let hit = (button == 0 && inside).then(|| {
+            let (sx, sy) = self.page.as_ref().map(|p| p.page_scroll).unwrap_or((0.0, 0.0));
+            let (dx, dy) = (x + sx, y + sy);
+            self.blocked_buttons.iter().find(|(_, r)| dx >= r.x && dx < r.x + r.w && dy >= r.y && dy < r.y + r.h).map(|(n, _)| *n)
+        }).flatten();
+        self.pointer_up_inner(x, y, button, mods, inside);
+        if let Some(node) = hit {
+            let starting = self.page.as_ref().and_then(|p| p.doc.media_ui.get(&node)).is_some_and(|u| u.starting);
+            if !starting {
+                self.send(FromContent::PressRejected);
+            }
+        }
+    }
+
+    fn pointer_up_inner(&mut self, x: f32, y: f32, button: u8, mods: Modifiers, inside: bool) {
         let Some(p) = self.press.take() else { return };
         if p.button != button {
             return;
@@ -3796,6 +3823,44 @@ fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
 #[cfg(test)]
 pub(super) fn coalesce_for_tests(batch: Vec<Inbox>) -> Vec<Inbox> {
     coalesce(batch)
+}
+
+/// The play buttons of blocked videos the UI may acknowledge at once: (video,
+/// touch target in document px, starting). Only buttons whose position the
+/// UI can follow from the page scroll alone are listed: none inside
+/// `position: fixed`, a scrolling container or a transform, and only where the
+/// button's centre is visible (nothing painted over it).
+fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
+    if page.doc.media_ui.values().all(|u| !u.blocked) {
+        return;
+    }
+    fn walk(b: &LayoutBox, off: bool, page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
+        if out.len() >= 16 {
+            return;
+        }
+        let mut off = off || b.fixed || !b.style.transform.is_empty();
+        if b.scroll_container {
+            let pr = b.padding_rect();
+            off = off || overflows(b.scroll_width, pr.w) || overflows(b.scroll_height, pr.h);
+        }
+        if let Some(n) = b.node.filter(|_| !off) {
+            if let Some(u) = page.doc.media_ui.get(&n).filter(|u| u.blocked) {
+                if page.doc.attr(n, "controls").is_none() {
+                    if let Some((_, target)) = rabbithole_engine::layout::button_hit::blocked_play_button(b.content_rect) {
+                        let (sx, sy) = page.page_scroll;
+                        let (cx, cy) = (target.x + target.w / 2.0 - sx, target.y + target.h / 2.0 - sy);
+                        if page.video_button_visible_at(n, cx, cy) {
+                            out.push((n, target, u.starting));
+                        }
+                    }
+                }
+            }
+        }
+        for c in &b.children {
+            walk(c, off, page, out);
+        }
+    }
+    walk(&page.layout.root, false, page, out);
 }
 
 /// Scroll containers that can scroll (for the UI's wheel routing).
