@@ -139,7 +139,7 @@ impl Heap {
             }
         }
         if n > 0 {
-            self.collections = self.collections.wrapping_add(1).max(1);
+            self.collections = self.collections.saturating_add(1);
         }
         n
     }
@@ -203,7 +203,7 @@ impl Heap {
         let mut flushed = false;
         let done = self.compact_walk(c, budget, &mut flushed);
         if flushed {
-            self.collections = self.collections.wrapping_add(1).max(1);
+            self.collections = self.collections.saturating_add(1);
         }
         done
     }
