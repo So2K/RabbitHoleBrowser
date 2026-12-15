@@ -204,6 +204,7 @@ impl App {
         } else {
             self.perf_sampler = None;
             self.perf_snapshot = None;
+            self.perf_drawn = None;
             self.perf_frames = Default::default();
         }
         self.request_redraw();
@@ -215,6 +216,13 @@ impl App {
             return;
         }
         self.perf_snapshot = Some(snapshot);
+        // A full-window redraw costs more than the sampler: skip it when the
+        // box would read the same as the last one drawn.
+        let area = self.chrome().page_area();
+        let text = self.perf_overlay_layout(area).map(|(r, t, _)| (t, [r.x, r.y, r.w, r.h].map(f32::to_bits)));
+        if text.is_some() && text == self.perf_drawn {
+            return;
+        }
         self.request_overlay_redraw();
     }
 
@@ -259,6 +267,7 @@ impl App {
     /// The box, drawn last over the page.
     pub(crate) fn draw_perf_overlay(&mut self, area: Rect) {
         let Some((r, text, size)) = self.perf_overlay_layout(area) else { return };
+        self.perf_drawn = Some((text.clone(), [r.x, r.y, r.w, r.h].map(f32::to_bits)));
         let s = self.chrome().s;
         let (line_h, pad) = (size * 1.3, 6.0 * s);
         let fonts = self.engine.fonts.clone();
@@ -439,5 +448,24 @@ mod cost_tests {
         app.hidden = true;
         app.apply_perf_overlay();
         assert!(app.perf_sampler.is_none(), "nor while the window is hidden");
+    }
+
+    #[test]
+    fn an_unchanged_box_is_not_redrawn() {
+        let mut app = headless_app("perf-overlay-same");
+        app.canvas.resize(1200, 800);
+        app.settings.performance_overlay = true;
+        app.on_perf_snapshot(snap(100_000));
+        app.paint(1200, 800);
+        assert!(app.perf_drawn.is_some());
+        let window_asked = |app: &App| app.perf_drawn.clone();
+        let before = window_asked(&app);
+        // Same text: the handler returns before asking for a redraw (it leaves the drawn record as it was).
+        app.on_perf_snapshot(snap(100_000));
+        assert_eq!(before, window_asked(&app));
+        // Different text: the record is replaced by the next paint.
+        app.on_perf_snapshot(snap(300_000));
+        app.paint(1200, 800);
+        assert_ne!(before, app.perf_drawn);
     }
 }

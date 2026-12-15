@@ -397,6 +397,8 @@ pub struct App {
     /// The performance overlay's sampler (running only while the setting is on).
     pub(crate) perf_sampler: Option<overlay::Sampler>,
     pub(crate) perf_snapshot: Option<perfstat::Snapshot>,
+    /// Text and place of the box as last drawn (an unchanged box needs no redraw).
+    pub(crate) perf_drawn: Option<(Vec<String>, [u32; 4])>,
     /// Frames presented, for the overlay's FPS.
     pub(crate) perf_frames: perfstat::FrameMeter,
     /// A redraw other than the overlay's own was asked for since the last one.
@@ -539,6 +541,7 @@ impl App {
             show_stats: false,
             perf_sampler: None,
             perf_snapshot: None,
+            perf_drawn: None,
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
             evict_on_full: cfg!(target_os = "android"),
