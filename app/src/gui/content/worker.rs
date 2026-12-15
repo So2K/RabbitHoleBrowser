@@ -339,6 +339,10 @@ impl Worker {
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
+        // Far-away images load with the page: deferring them repaints the page
+        // fully on scroll (the scroll reuse tests), so the app turns it off. The
+        // engine's own image tests switch it on where they need it.
+        engine.loader.defer_offscreen_images = false;
         // A counter of its own: the menu shows what this tab blocked.
         engine.loader.fetcher.blocked_requests = Arc::new(AtomicU64::new(0));
         // Progressive loading: paint before images and scripts arrive.
