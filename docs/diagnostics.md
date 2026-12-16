@@ -1,20 +1,23 @@
 # Diagnostics and measurement switches
 
-These switches are for developers and for measurement. Every one is off
-unless its environment variable is set when the process starts; none can be
-turned on by an Android system property, an intent or a setting in a normal
-install (the performance overlay is the one user-facing exception and is a
-Settings switch, see below). A switch that is off costs one cached
-environment read at start-up, or one read of a `OnceLock`/thread-local
-value, and no allocation on a hot path.
+These switches are for developers and for measurement. On desktop each one
+is an environment variable that is off unless set when the process starts.
+On Android an installed app cannot receive environment variables, so ten of
+them are system properties instead (below); `setprop debug.*` needs USB
+debugging (`adb shell`), so a normal install cannot set them. Network
+recording and replay (`RH_NET_RECORD`, `RH_NET_REPLAY`) are environment-only
+and no property reaches them. A switch that is off costs one cached read at
+start-up, or one read of a `OnceLock`/thread-local value, and no allocation
+on a hot path. The performance overlay is the one user-facing exception and
+is a Settings switch, see below.
 
 None of them logs URLs, hosts, page text or form data, except
 `RH_NET_RECORD`, which stores responses by design.
 
 | Variable | What it does | Cost |
 |---|---|---|
-| `RH_MEM_LOG` | Memory lines on stderr (desktop): process numbers, heap census when a memory report is requested, the overlay sampler's read-time line every 10 s while the overlay is on. On Android the census is off unless an older property (see the end) is set. | A check per line; the census walks the script heap when requested. |
-| `RH_MEDIA_STATS` | Per-second media statistics (poll loop, frames) on stderr. Renderers started by the browser get the browser's value. | Counters are touched only when on. |
+| `RH_MEM_LOG` | Memory lines on stderr (desktop): process numbers, heap census when a memory report is requested, the overlay sampler's read-time line every 10 s while the overlay is on. Android: `debug.rabbithole.census` and `debug.rabbithole.perfstats`. | A check per line; the census walks the script heap when requested. |
+| `RH_MEDIA_STATS` | Per-second media statistics (poll loop, frames) on stderr. Android: `debug.rabbithole.mediastats`. Renderers started by the browser get the browser's value. | Counters are touched only when on. |
 | `RH_NET_RECORD=<dir>` | Stores every network exchange in `<dir>`: status, reason, response headers and the decoded response body, one file per method and URL. `Set-Cookie` headers are dropped; request headers and request bodies are not stored. The directory and files are private to the user on Unix. | One `OnceLock` read per exchange when off; the response is copied once when on. |
 | `RH_NET_REPLAY=<dir>` | Serves only from such a directory and never opens a connection; a miss is a network error. | One `OnceLock` read per exchange when off. |
 | `RH_ALLOC_SAMPLE=<bytes>` | Samples live allocations by call site about every `<bytes>`; dumped with the agent `debug memory` tool (`RH_ALLOC_SAMPLE_OUT` names the file). Needs a build with the `alloc-sample` feature of `rabbithole-js` and frame pointers; without the feature the hooks compile away. | None without the feature. |
@@ -40,9 +43,20 @@ The agent tool `debug memory` returns per-tab and shared memory as JSON: heap
 sizes, object table length, caches and the rule index. See
 [script heap memory](js-memory.md).
 
-## Older Android properties
+## Android system properties
 
-Earlier builds read a few `debug.rabbithole.*` system properties for the
-heap census, allocator choice, GC trace, scroll statistics and the like.
-They only affect logging and comparison runs and can be set only through
-`adb shell`; the switches added in 0.2.74 do not use them.
+Set with `adb shell setprop <name> <value>`; read once per process. All are
+adb-only and affect logging or comparison runs, not normal use.
+
+| Property | Effect |
+|---|---|
+| `debug.rabbithole.perfstats` = 1 | Numbers-only timing line while the performance overlay is on. |
+| `debug.rabbithole.mediastats` = 1 | Per-second media statistics (also in isolated renderers, through the browser). |
+| `debug.rabbithole.census` = 1 | Heap census when a memory report is requested. |
+| `debug.rabbithole.jspool` = 0 | System allocator instead of the size-class allocator, for comparison. |
+| `debug.rabbithole.mse_mb` | Overrides the Media Source buffer budget (MB). |
+| `debug.rabbithole.gctrace` = 1 | Collector trace lines. |
+| `debug.rabbithole.presentsync` = 1 | Present on the draw thread, for comparison. |
+| `debug.rabbithole.scrollstats` = 1 | Scroll measurements. |
+| `debug.rabbithole.jslog` = 1 | Page console messages and fetch failures in logcat. |
+| `debug.rabbithole.mediafast` = 0 | Video fast paths off, for comparison. |
