@@ -15,6 +15,8 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(r, "defineProperty", 3, define_property);
     realm.define_method(r, "deleteProperty", 2, delete_property);
     realm.define_method(r, "get", 2, get);
+    // Holds only its arguments (the target, the key and the receiver) across the getters and traps it runs.
+    realm.mark_gc_safe(r, "get");
     realm.define_method(r, "getOwnPropertyDescriptor", 2, get_own_property_descriptor);
     realm.define_method(r, "getPrototypeOf", 1, get_prototype_of);
     realm.define_method(r, "has", 2, has);
@@ -75,6 +77,7 @@ fn get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = target_obj(realm, &arg(args, 0), "get")?;
     let key = realm.to_property_key(arg(args, 1))?;
     let receiver = if args.len() > 2 { arg(args, 2) } else { Value::Object(id) };
+    realm.test_collect_here(6);
     realm.get_from_object(id, &key, receiver)
 }
 

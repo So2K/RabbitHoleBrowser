@@ -67,3 +67,41 @@ fn event_tasks_run_their_listeners_with_the_collector_on() {
     // Each listener adds at least a few hundred safe points; without the marking the collector cannot run in them.
     assert!(counts[0].1 - bare_started > 100, "the collector ran inside the listeners: {counts:?}, without them {bare_started}");
 }
+
+/// MutationObserver callbacks run from the host's notification job; they allocate and mutate the document.
+fn observer_page(listeners: bool) -> String {
+    let wire = if listeners {
+        "var mo = new MutationObserver(function (recs) { var t = []; for (var q = 0; q < 400; q++) t.push({ q: q, a: [q] }); keep.push(t[13]); out.push('mo:' + recs.length + ':' + t[399].q); \
+         if (out.length < 12) document.getElementById('box').appendChild(document.createElement('b')); }); \
+         mo.observe(document.getElementById('box'), { childList: true }); \
+         for (var i = 0; i < 4; i++) document.getElementById('box').appendChild(document.createElement('i'));"
+    } else {
+        ""
+    };
+    format!(
+        "<!doctype html><body><div id=box></div><script>var keep = [], out = []; {wire}</script>\
+         <script>addEventListener('load', function() {{ setTimeout(function() {{ document.title = out.join(',') + '|' + keep.length + '|' + (keep[1] ? keep[1].q : 0) + '|' + document.getElementById('box').children.length; }}, 0); }});</script></body>"
+    )
+}
+
+#[test]
+fn mutation_observer_callbacks_run_with_the_collector_on() {
+    let html = observer_page(true);
+    std::env::remove_var("RH_GC_STRESS");
+    let (_e, plain_page) = load(&html);
+    let expected = plain_page.title.clone();
+    assert!(expected.starts_with("mo:"), "the page itself works: {expected}");
+    let mut counts = Vec::new();
+    for mode in ["full", "inc"] {
+        std::env::set_var("RH_GC_STRESS", mode);
+        let (_e, mut p) = load(&html);
+        let got = p.title.clone();
+        counts.push((mode, started(&mut p)));
+        assert_eq!(got, expected, "{mode} stress differs");
+    }
+    std::env::set_var("RH_GC_STRESS", "full");
+    let (_e, mut bare) = load(&observer_page(false));
+    let bare_started = started(&mut bare);
+    std::env::remove_var("RH_GC_STRESS");
+    assert!(counts[0].1 - bare_started > 100, "the collector ran inside the observer callbacks: {counts:?}, without them {bare_started}");
+}

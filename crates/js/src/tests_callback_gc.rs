@@ -174,3 +174,29 @@ fn a_mapper_error_survives_closing_a_generator_whose_finally_allocates() {
         7,
     );
 }
+
+#[test]
+fn reflect_get_keeps_its_target_key_and_receiver_while_getters_and_traps_allocate() {
+    same(
+        r#"
+        var out = [];
+        function junk(n) { var j = []; for (var q = 0; q < 250; q++) j.push({ q: q, n: [n] }); return j; }
+        var proto = { get viaProto() { junk(1); return this.tag + ':' + junk(2).length; } };
+        var target = Object.create(proto, { tag: { value: 't0' } });
+        Object.defineProperty(target, 'own', { get: function () { junk(3); return [this.tag, junk(4)[7].q]; } });
+        var px = new Proxy(target, { get: function (t, k, r) { junk(5); return k === 'p' ? junk(6)[9].n[0] + ':' + r.tag : Reflect.get(t, k, r); } });
+        for (var i = 0; i < 6; i++) {
+          var recv = { tag: 'r' + i + ':' + junk(7).length };
+          out.push(Reflect.get(target, 'viaProto', recv));
+          out.push(Reflect.get(target, 'own', recv).join('/'));
+          out.push(Reflect.get(px, 'p', recv));
+          out.push(Reflect.get(px, 'viaProto'));
+          var key = { toString: function () { junk(8); return 'own'; } };
+          out.push(Reflect.get(target, key).length);
+        }
+        console.log(out.join('|'));
+        "done"
+        "#,
+        6,
+    );
+}
