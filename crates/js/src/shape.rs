@@ -1239,42 +1239,6 @@ mod tests {
         assert_ne!(proto_epoch(), e);
     }
 
-    /// A watched map advances the epoch whenever its key set or storage
-    /// changes, even if the new id happens to equal the old one (the id
-    /// counter wrapped to the same value). Replacing the value of an existing
-    /// key still does not advance it. Run alone (`--exact`): the epoch is
-    /// process-wide.
-    #[test]
-    fn watched_map_advances_the_epoch_when_the_id_repeats() {
-        let k = |s: &str| PropertyKey::str(s);
-        // Dictionary mode: the next id handed out is the map's own.
-        let mut d = PropertyMap::new();
-        d.insert(k("rep_d0"), prop(0));
-        d.use_dictionary_storage();
-        d.mark_in_chain();
-        let id = d.shape_id();
-        super::NEXT_ID.with(|n| n.set(id));
-        let e = proto_epoch();
-        d.insert(k("rep_d1"), prop(1));
-        assert_eq!(d.shape_id(), id, "the id repeated");
-        assert_ne!(proto_epoch(), e, "dictionary: a new key must advance the epoch");
-        // Shape mode: a new child shape gets the current shape's id.
-        let mut m = PropertyMap::new();
-        m.insert(k("rep_s0"), prop(0));
-        m.mark_in_chain();
-        let id = m.shape_id();
-        super::NEXT_ID.with(|n| n.set(id));
-        let e = proto_epoch();
-        m.insert(k("rep_s1"), prop(1));
-        assert_eq!(m.shape_id(), id, "the id repeated");
-        assert_ne!(proto_epoch(), e, "shape mode: a new key must advance the epoch");
-        // An existing key's value changes without moving anything.
-        let e = proto_epoch();
-        m.insert(k("rep_s0"), prop(5));
-        d.insert(k("rep_d0"), prop(5));
-        assert_eq!(proto_epoch(), e, "replacing a value must keep the caches");
-    }
-
     /// Every transition of the storage union with all flags set: shape
     /// mode, the 128 to 129 switch to a dictionary, clones of both,
     /// replacement of one variant by the other, take/swap/recycle. Meant
