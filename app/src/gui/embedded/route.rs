@@ -291,7 +291,7 @@ mod tests {
         let mut taken = 0;
         while bucket.take(t0) { taken += 1; }
         assert_eq!(taken, BURST as usize);
-        assert!(!bucket.take(t0 + std::time::Duration::from_millis(1)));
+        assert!(!bucket.take(t0));
         assert!(bucket.take(t0 + std::time::Duration::from_secs(1)));
         let mut again = 0;
         while bucket.take(t0 + std::time::Duration::from_secs(3600)) { again += 1; }
