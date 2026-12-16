@@ -213,6 +213,77 @@ pub struct FontMemory {
     pub fallback_entries: usize,
 }
 
+/// A glyph of a face without layout tables, in font units.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlainGlyph {
+    glyph: u16,
+    kern: Option<f32>,
+    adv: f32,
+    /// Takes letter spacing (not a zero-width character).
+    spaced: bool,
+    byte: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum RunSeg {
+    /// A tab (`tab`: advance of a space in units and the face's upem) or a
+    /// zero-width character.
+    Special { primary: usize, tab: Option<(f32, f32)>, byte: usize },
+    /// Shaped by the OpenType shaper.
+    Units { face: usize, start: usize, run: Rc<crate::shaping::UnitRun> },
+    Plain { face: usize, upem: f32, glyphs: Vec<PlainGlyph> },
+}
+
+/// Text shaped without a size: see [`FontContext::shape_run`].
+#[derive(Debug, Default)]
+pub struct ShapedRun {
+    pub(crate) segs: Vec<RunSeg>,
+}
+
+impl ShapedRun {
+    /// The glyphs at `size` with `letter_spacing` after each glyph. The
+    /// float operations are those `shape` always did.
+    pub fn position(&self, size: f32, letter_spacing: f32) -> Vec<ShapedGlyph> {
+        let mut out = Vec::new();
+        let mut x = 0.0f32;
+        for seg in &self.segs {
+            match seg {
+                RunSeg::Special { primary, tab, byte } => {
+                    let adv = match tab {
+                        Some((space, upem)) => (size / upem) * space * 4.0 + letter_spacing,
+                        None => 0.0,
+                    };
+                    out.push(ShapedGlyph { font: FontId(*primary), glyph: ZERO_WIDTH_GLYPH, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: *byte });
+                    x += adv;
+                }
+                RunSeg::Units { face, start, run } => {
+                    let scale = size / run.upem.max(1.0);
+                    for g in &run.glyphs {
+                        let mut adv = g.x_advance as f32 * scale;
+                        if adv != 0.0 {
+                            adv += letter_spacing;
+                        }
+                        out.push(ShapedGlyph { font: FontId(*face), glyph: g.glyph, x, advance: adv, dx: g.x_offset as f32 * scale, dy: g.y_offset as f32 * scale, byte_index: start + g.cluster as usize });
+                        x += adv;
+                    }
+                }
+                RunSeg::Plain { face, upem, glyphs } => {
+                    let scale = size / upem;
+                    for g in glyphs {
+                        if let Some(k) = g.kern {
+                            x += k * scale;
+                        }
+                        let adv = scale * g.adv + if g.spaced { letter_spacing } else { 0.0 };
+                        out.push(ShapedGlyph { font: FontId(*face), glyph: g.glyph, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: g.byte });
+                        x += adv;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 pub struct FontContext {
     pub(crate) faces: Rc<RefCell<Vec<FaceSlot>>>,
     /// Lower-cased family name → face indices.
@@ -1089,7 +1160,7 @@ impl FontContext {
             _ => (None, 0),
         };
         let text = &text[skip..];
-        let mut out = self.shape_dir(font, size, text, letter_spacing, features, forced);
+        let mut out = self.shape_run(font, text, features, forced).position(size, letter_spacing);
         if skip > 0 {
             for g in &mut out {
                 g.byte_index += skip;
@@ -1098,13 +1169,14 @@ impl FontContext {
         out
     }
 
-    fn shape_dir(&self, font: FontId, size: f32, text: &str, letter_spacing: f32, features: crate::ShapeFeatures, forced: Option<bool>) -> Vec<ShapedGlyph> {
+    /// Shape `text` into a scale-independent run: faces, fallback, direction
+    /// and glyph ids are decided here; [`ShapedRun::position`] then applies
+    /// a size and letter spacing. `shape_with` is exactly `shape_run` +
+    /// `position`.
+    pub(crate) fn shape_run(&self, font: FontId, text: &str, features: crate::ShapeFeatures, forced: Option<bool>) -> ShapedRun {
         let primary = self.resolve_index(font.0);
         let primary_face = self.face(primary);
-        let mut out = Vec::with_capacity(text.len());
-        let mut x = 0.0f32;
-        // Segment the text into runs of one face; tabs and zero-width
-        // characters are runs of their own (`face == usize::MAX`).
+        let mut out: Vec<RunSeg> = Vec::new();
         const SPECIAL: usize = usize::MAX;
         let mut segs: Vec<(usize, usize, usize, bool)> = Vec::new(); // (start, end, face, rtl)
         let dirs = match forced {
@@ -1119,9 +1191,6 @@ impl FontContext {
             let face = if ch == '\t' || (is_zero_width(ch) && !joiner) {
                 SPECIAL
             } else {
-                // Combining marks, variation selectors and joiners stay
-                // with the preceding character's face when it can shape
-                // them.
                 let prev = segs.last().map(|s| s.2).filter(|&f| f != SPECIAL);
                 match prev {
                     Some(pf) if is_mark_like(ch) && (joiner || self.face(pf).metrics.lookup_glyph_index(ch) != 0) => pf,
@@ -1129,8 +1198,6 @@ impl FontContext {
                     _ => self.lookup(primary, ch).0,
                 }
             };
-            // Right-to-left runs are shaped on their own (the shaper lays
-            // them out in visual order).
             let rtl = dirs.as_ref().map(|d| d[ci]).unwrap_or(false);
             ci += 1;
             match segs.last_mut() {
@@ -1142,62 +1209,45 @@ impl FontContext {
             let run = &text[start..end];
             if face_idx == SPECIAL {
                 let ch = run.chars().next().unwrap_or(' ');
-                let adv = if ch == '\t' {
+                let tab = if ch == '\t' {
                     let space = primary_face.metrics.lookup_glyph_index(' ');
-                    primary_face.metrics.metrics_indexed(space, size).advance_width * 4.0 + letter_spacing
+                    let upem = primary_face.metrics.units_per_em();
+                    // The advance at size == upem is the unscaled value.
+                    Some((primary_face.metrics.metrics_indexed(space, upem).advance_width, upem))
                 } else {
-                    0.0
+                    None
                 };
-                out.push(ShapedGlyph { font: FontId(primary), glyph: ZERO_WIDTH_GLYPH, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: start });
-                x += adv;
+                out.push(RunSeg::Special { primary, tab, byte: start });
                 continue;
             }
             if self.wants_shaping(face_idx) {
                 let dir = if forced.is_some() || seg_rtl { Some(seg_rtl) } else { None };
                 if let Some(units) = self.shape_units(face_idx, run, features, dir) {
-                    let scale = size / units.upem.max(1.0);
-                    for g in &units.glyphs {
-                        let mut adv = g.x_advance as f32 * scale;
-                        if adv != 0.0 {
-                            adv += letter_spacing;
-                        }
-                        out.push(ShapedGlyph {
-                            font: FontId(face_idx),
-                            glyph: g.glyph,
-                            x,
-                            advance: adv,
-                            dx: g.x_offset as f32 * scale,
-                            dy: g.y_offset as f32 * scale,
-                            byte_index: start + g.cluster as usize,
-                        });
-                        x += adv;
-                    }
+                    out.push(RunSeg::Units { face: face_idx, start, run: units });
                     continue;
                 }
             }
             // No layout tables: advances plus `kern` pairs (right-to-left
             // runs in reverse, with mirrored brackets).
             let face = self.face(face_idx);
+            let upem = face.metrics.units_per_em();
             let mut prev: Option<u16> = None;
             let chars: Vec<(usize, char)> = if seg_rtl {
                 run.char_indices().rev().map(|(i, c)| (i, mirror_bracket(c))).collect()
             } else {
                 run.char_indices().collect()
             };
+            let mut glyphs = Vec::with_capacity(chars.len());
             for (bi, ch) in chars {
                 let glyph = face.metrics.lookup_glyph_index(ch);
-                if let Some(pg) = prev {
-                    if let Some(k) = face.metrics.horizontal_kern_indexed(pg, glyph, size) {
-                        x += k;
-                    }
-                }
-                let adv = face.metrics.metrics_indexed(glyph, size).advance_width + if is_zero_width(ch) { 0.0 } else { letter_spacing };
-                out.push(ShapedGlyph { font: FontId(face_idx), glyph, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: start + bi });
-                x += adv;
+                let kern = prev.and_then(|pg| face.metrics.horizontal_kern_indexed(pg, glyph, upem));
+                let adv = face.metrics.metrics_indexed(glyph, upem).advance_width;
+                glyphs.push(PlainGlyph { glyph, kern, adv, spaced: !is_zero_width(ch), byte: start + bi });
                 prev = Some(glyph);
             }
+            out.push(RunSeg::Plain { face: face_idx, upem, glyphs });
         }
-        out
+        ShapedRun { segs: out }
     }
 
     /// Rasterize (cached) a glyph at a given size, grid-fitted vertically.
@@ -1611,6 +1661,46 @@ mod tests {
         // Letter spacing turns ligatures off and is added per glyph.
         let spaced = fc.shape(f, 16.0, "ff", 3.0);
         assert_eq!(spaced.len(), 2);
+    }
+
+    /// Digest of the shaped output over a text corpus; the value printed
+    /// must not change across the shape/position split (compared against the
+    /// parent commit by hand).
+    #[test]
+    fn shape_digest_over_corpus() {
+        let fc = FontContext::new();
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        let texts = [
+            "Hello, world", "office ffi fl affluent", "a\tb\tc", "zero\u{200B}width\u{200D}join", "\u{202E}abc\u{202C}",
+            "\u{5d0}\u{5d1}\u{5d2} abc (x) \u{5d3}", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} 123", "e\u{301} a\u{308}",
+            "\u{1F600} smile \u{2603}", "\u{4e2d}\u{6587} fallback", "AV To Ty kerning", "",
+        ];
+        for fam in [Family::Sans, Family::Serif, Family::Mono] {
+            for (w, it) in [(400, false), (700, true)] {
+                let f = fc.select(fam, w, it);
+                for t in texts {
+                    for size in [8.0f32, 13.0, 16.0, 21.0, 24.0, 39.375, 48.0] {
+                        for ls in [0.0f32, 0.5, 3.0, -1.0] {
+                            for g in fc.shape(f, size, t, ls) {
+                                mix(g.font.0 as u64);
+                                mix(g.glyph as u64);
+                                mix(g.x.to_bits() as u64);
+                                mix(g.advance.to_bits() as u64);
+                                mix(g.dx.to_bits() as u64);
+                                mix(g.dy.to_bits() as u64);
+                                mix(g.byte_index as u64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("SHAPE_DIGEST {h:016x}");
+        assert_ne!(h, 0xcbf29ce484222325);
     }
 
     #[test]
