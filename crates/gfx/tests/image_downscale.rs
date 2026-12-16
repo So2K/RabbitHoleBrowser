@@ -6,6 +6,12 @@ use rabbithole_gfx::{Canvas, Rect};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+/// The switch is process-wide: tests that flip it run one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn image(w: u32, h: u32, alpha: &str) -> Image {
     let mut s = 0x1234_5678u32;
     let mut next = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
@@ -49,6 +55,7 @@ fn compare(a: &[u32], b: &[u32]) -> (u32, usize) {
 
 #[test]
 fn fast_downscale_matches_the_per_pixel_sampler_to_one_level() {
+    let _serial = serial();
     for alpha in ["opaque", "mixed", "translucent"] {
         let img = image(300, 260, alpha);
         for (w, h, x, y, op) in [(200.0, 170.0, 3.3, 5.7, 1.0), (150.0, 150.0, 0.0, 0.0, 1.0), (240.0, 200.0, 10.5, 2.25, 0.6), (180.0, 130.0, -4.0, -3.5, 1.0)] {
@@ -63,6 +70,7 @@ fn fast_downscale_matches_the_per_pixel_sampler_to_one_level() {
 #[test]
 #[ignore]
 fn downscale_bench() {
+    let _serial = serial();
     println!("source 1024x1024; canvas pixels written per draw; best of 7");
     println!("{:>8} {:>6} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>11}", "alpha", "scale", "opacity", "old ms", "new ms", "speedup", "old ns/px", "new ns/px", "max/mean/n diff");
     for alpha in ["opaque", "mixed"] {
@@ -104,6 +112,7 @@ fn smooth(w: u32, h: u32) -> Image {
 
 #[test]
 fn fast_bilinear_scaling_stays_close_on_smooth_images_and_off_is_unchanged() {
+    let _serial = serial();
     let img = smooth(300, 260);
     for (w, h, x, y, op) in [(200.0, 170.0, 3.3, 5.7, 1.0), (150.0, 150.0, 0.0, 0.0, 1.0), (240.0, 200.0, 10.5, 2.25, 0.6), (320.0, 280.0, 1.5, 1.5, 1.0)] {
         let dest = Rect::new(x, y, w, h);
@@ -118,6 +127,7 @@ fn fast_bilinear_scaling_stays_close_on_smooth_images_and_off_is_unchanged() {
 #[test]
 #[ignore]
 fn animated_scaling_bench() {
+    let _serial = serial();
     for kind in ["opaque", "mixed"] {
     let img = image(1024, 1024, kind);
     println!("{kind}: {:>6} {:>10} {:>10} {:>8} {:>9} {:>9}", "scale", "exact ms", "fast ms", "speedup", "exact ns/px", "fast ns/px");
@@ -136,6 +146,7 @@ fn animated_scaling_bench() {
 /// Inside a rounded clip (a mask): the two-pass downscale and the animated bilinear keep the mask.
 #[test]
 fn masked_draws_match_to_one_level_and_animated_stays_close() {
+    let _serial = serial();
     for alpha in ["opaque", "mixed"] {
         let img = if alpha == "opaque" { smooth(300, 260) } else { image(300, 260, alpha) };
         let dest = Rect::new(10.3, 12.7, 200.0, 170.0);
@@ -164,6 +175,7 @@ fn masked_draws_match_to_one_level_and_animated_stays_close() {
 /// meet in one output row are filtered by different branches.
 #[test]
 fn opaque_and_translucent_rows_meet_in_one_output_row() {
+    let _serial = serial();
     let (w, h) = (300u32, 260u32);
     let mut rgba = Vec::new();
     for y in 0..h {
@@ -186,6 +198,7 @@ fn opaque_and_translucent_rows_meet_in_one_output_row() {
 /// level of the per-pixel path; the animated bilinear never panics and stays within a loose bound of it.
 #[test]
 fn random_opacity_patterns_match_the_per_pixel_path() {
+    let _serial = serial();
     let mut state = 0x9e37_79b9u32;
     let mut next = move || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
     let mut rnd = move |n: u32| next() % n;
@@ -234,6 +247,7 @@ fn random_opacity_patterns_match_the_per_pixel_path() {
 /// The quicker scaling never reads outside the source rect (an atlas cell keeps its own colours).
 #[test]
 fn animated_scaling_stays_inside_the_source_rect() {
+    let _serial = serial();
     // Left half red, right half blue: drawing only the left half must never show blue.
     let (w, h) = (64u32, 32u32);
     let mut rgba = Vec::new();
