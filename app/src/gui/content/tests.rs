@@ -34,6 +34,15 @@ mod video_ring;
 /// Messages received by the fake UI: (when, tab id, message).
 type Received = Receiver<(Instant, u64, FromContent)>;
 
+/// A tab id that no other test uses (from 20000 up). Tests that read the
+/// process-wide paint statistics (`TEST_PAINT_STATS`, keyed by tab id) must
+/// take their id from here or from a range of their own: two tests with the
+/// same id add to each other's counts when they run in parallel.
+fn unique_tab() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(20_000);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn sink() -> (Sink, Received) {
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
