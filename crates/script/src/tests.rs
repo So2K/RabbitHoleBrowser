@@ -835,19 +835,21 @@ fn an_incoming_message_keeps_a_throttled_document_responsive_for_a_while() {
 fn a_throttled_document_waiting_for_a_fetch_is_not_batched() {
     let (mut env, mut host) = setup("<div></div>");
     host.document_ready(&mut env);
-    env.fetches.insert("https://example.test/a.json".into(), (200, "application/json".into(), "{}".into()));
-    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10); fetch('https://example.test/a.json').then(r => r.text()).then(() => log.push('f'));");
+    env.background_requests = Some(Vec::new());
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10); fetch('https://example.test/a.json').then(() => log.push('ok'), () => log.push('f'));");
+    // Holding the senders keeps the request open (nothing answers it).
+    let held = env.background_requests.take().unwrap();
+    assert_eq!(held.len(), 1);
     host.set_throttled(true);
-    // The response has not been read yet: the document is not throttled, its
-    // interval runs at the normal rate and the answer is not delayed.
     assert!(!host.throttling(), "a pending fetch exempts the document");
     env.now = 1100.0;
     host.run_timers(&mut env, 1100.0);
     env.now = 1120.0;
     host.run_timers(&mut env, 1120.0);
     let out = run(&mut env, &mut host, "console.log(log.join(','))");
-    assert!(out[0].matches('i').count() >= 2, "interval at the normal rate while the fetch is pending: {}", out[0]);
-    // Once the fetch has settled, the document is throttled again.
+    assert!(out[0].matches('i').count() >= 2, "the interval keeps its normal rate while the fetch is pending: {}", out[0]);
+    // The request ends (the senders go away): the document is throttled again.
+    drop(held);
     for t in [1140.0, 1160.0, 1180.0] {
         env.now = t;
         host.run_timers(&mut env, t);
