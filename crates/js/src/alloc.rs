@@ -1679,17 +1679,18 @@ mod tests {
         });
         back_rx.recv().unwrap();
         // The owner's cache holds the blocks: this thread's reclaim does not see them.
-        let before = std::thread::spawn(|| reclaim_stats().pool_free).join().unwrap();
+        // Free bytes the pool holds, counting what a reclaim returned meanwhile.
+        let seen = || {
+            let st = reclaim_stats();
+            st.pool_free + st.decommitted_pages * page_size() + st.released_chunks * CHUNK
+        };
+        // A first pass returns what leftovers of other tests can go, so the second one finds little to remove.
+        std::thread::spawn(seen).join().unwrap();
+        let before = std::thread::spawn(seen).join().unwrap();
         request_flush();
         tx.send(()).unwrap();
         back_rx.recv().unwrap();
-        let after = std::thread::spawn(|| {
-            // Take the stats before anything else touches the pool's lists.
-            let st = reclaim_stats();
-            st.pool_free + st.decommitted_pages * page_size() + st.released_chunks * CHUNK
-        })
-        .join()
-        .unwrap();
+        let after = std::thread::spawn(seen).join().unwrap();
         tx.send(()).unwrap();
         owner.join().unwrap();
         assert!(after >= before + 30_000 * 64, "pool saw {before} -> {after}");
