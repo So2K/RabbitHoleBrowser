@@ -28,8 +28,7 @@ restyles the elements that use it.
 
 Finished `fetch()` responses and body reads are delivered a time slice at a
 time, each with its own microtask checkpoint, so due timers still run
-during a burst of completions. Agent waits sleep until a page's next
-deadline instead of polling it every 10 ms. `content: url()` images near the
+during a burst of completions. `content: url()` images near the
 viewport load even after the page-load image limit, and painted rows are
 reused when images load before fixed layers are drawn.
 

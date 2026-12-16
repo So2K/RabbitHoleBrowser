@@ -1847,19 +1847,6 @@ fn debug_evaluate(agent: &mut Agent, args: &Value, source: &str) -> Result<(Stri
                     failed = true;
                     break if pending { format!("Promise still pending after {} ms", timeout.as_millis()) } else { format!("Evaluation timed out after {} ms", timeout.as_millis()) };
                 }
-                // Once the promise is pending, run due tasks before polling, so
-                // a timer that settles it is seen at once rather than after the
-                // next idle sleep. The first poll runs no page tasks.
-                if pending {
-                    let (pumped, out) = agent.engine.pump_console_tasks(&mut agent.tabs[ti].frames[0], deadline);
-                    merge_outcome(&mut outcome, out);
-                    if outcome.navigation.is_some() { continue; }
-                    if let Err(error) = pumped {
-                        if Instant::now() >= deadline { continue; }
-                        failed = true;
-                        break format!("Error: {error}");
-                    }
-                }
                 let (polled, out) = agent.engine.poll_console_evaluation(&mut agent.tabs[ti].frames[0], &evaluation, deadline);
                 merge_outcome(&mut outcome, out);
                 if outcome.navigation.is_some() { continue; }
@@ -1870,11 +1857,19 @@ fn debug_evaluate(agent: &mut Agent, args: &Value, source: &str) -> Result<(Stri
                     Err(error) => { failed = true; break format!("Error: {error}"); }
                     Ok(ConsolePoll::Pending) => pending = true,
                 }
+                let (pumped, out) = agent.engine.pump_console_tasks(&mut agent.tabs[ti].frames[0], deadline);
+                merge_outcome(&mut outcome, out);
+                if outcome.navigation.is_some() { continue; }
+                if let Err(error) = pumped {
+                    if Instant::now() >= deadline { continue; }
+                    failed = true;
+                    break format!("Error: {error}");
+                }
                 let now = Instant::now();
                 if now < deadline {
                     let page = &agent.tabs[ti].frames[0];
                     let now_ms = agent.engine.start.elapsed().as_secs_f64() * 1000.0;
-                    let delay = crate::wait::poll_delay(page.next_script_due(), now_ms, crate::wait::network_busy(&agent.tabs[ti].netlog));
+                    let delay = page.next_script_due().map(|due| Duration::from_secs_f64(((due - now_ms).max(0.0) / 1000.0).min(0.01))).unwrap_or(Duration::from_millis(10));
                     // Poll after a checkpoint before waiting, so a resolved
                     // microtask does not need a timer to become observable.
                     if !delay.is_zero() { std::thread::sleep(delay.min(deadline - now)); }
