@@ -385,3 +385,26 @@ fn placement_carries_no_body_and_denial_survives_free_capacity() {
     Arc::make_mut(&mut empty_post.request).method = "POST".into();
     assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![empty_post]))).is_err());
 }
+
+#[test]
+fn random_bytes_never_panic_the_message_decoder_and_valid_results_respect_the_route_rules() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || { state ^= state << 13; state ^= state >> 7; state ^= state << 17; state };
+    for round in 0..20_000 {
+        let len = (next() % 96) as usize;
+        let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+        // Half of the inputs keep sane little-endian lengths near the front.
+        if round % 2 == 0 && bytes.len() >= 24 { bytes[16..24].fill(0); bytes[4..8].fill(0); }
+        if let Ok(m) = from_bytes::<RemoteMessage>(&bytes) {
+            assert_eq!(m.id == 0, m.navigation == 0);
+            assert!((m.hop as usize) < MAX_DEPTH && (m.id != 0 || m.desc == 0));
+            assert!(m.data.len() <= MAX_MESSAGE && m.target_origin.len() <= policy::MAX_ORIGIN);
+        }
+    }
+    let ok = RemoteMessage { id: 3, navigation: 4, hop: 3, desc: 9, ..Default::default() };
+    assert!(from_bytes::<RemoteMessage>(&to_bytes(&ok)).is_ok());
+    for (hop, desc, id) in [(4u32, 0u64, 3u64), (u32::MAX, 0, 3), (0, 5, 0)] {
+        let bad = RemoteMessage { id, navigation: id, hop, desc, ..Default::default() };
+        assert!(from_bytes::<RemoteMessage>(&to_bytes(&bad)).is_err(), "{hop} {desc} {id}");
+    }
+}

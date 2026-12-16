@@ -1453,7 +1453,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
-        rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into(), hop: 1, desc: 0, origin: String::new() }
+        rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into(), hop: 1, desc: 7 }
     }
 
     fn to_samples() -> Vec<ToContent> {

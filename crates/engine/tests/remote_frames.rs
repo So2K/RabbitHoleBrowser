@@ -839,7 +839,7 @@ fn remote_children_of_local_frames_message_each_local_ancestor() {
 }
 
 #[test]
-fn local_frames_of_a_remote_child_post_to_remote_ancestors_with_their_own_origin() {
+fn local_frames_of_a_remote_child_post_to_remote_ancestors() {
     let (mut top, _) = isolated(OWNER);
     let mut top_page = top.load_html(r#"<iframe src='https://child.test'></iframe><script>var got=[];
         addEventListener('message',e=>got.push(e.data+'@'+e.origin));</script>"#, url(OWNER), VIEW);
@@ -853,10 +853,32 @@ fn local_frames_of_a_remote_child_post_to_remote_ancestors_with_their_own_origin
     let out = child.take_remote_messages();
     assert_eq!(out.len(), 2, "{out:?}");
     let by = |data: &str| out.iter().find(|m| m.data.contains(data)).unwrap().clone();
-    assert_eq!((by("root").hop, by("root").origin.as_str()), (0, ""));
-    assert_eq!((by("deep").hop, by("deep").origin.as_str()), (0, CHILD));
+    assert_eq!((by("root").hop, by("deep").hop), (0, 0));
     for m in out {
         top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, ..m }, CHILD.into());
     }
     check(&top, &mut top_page, "got.slice().sort().join()==='deep@https://child.test,root@https://child.test'");
+}
+
+#[test]
+fn remote_messages_with_wild_hops_or_tokens_are_ignored_without_panicking() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html("<iframe src='https://child.test'></iframe><script>var n=0;addEventListener('message',()=>n++)</script>", url(OWNER), VIEW);
+    let a = first(&top, &mut top_page);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(a.ancestors.clone(), false, false);
+    let mut child_page = child.load_html("<script>var n=0;addEventListener('message',()=>n++)</script>", url(CHILD), VIEW);
+    let data = r#"{"t":"msg","d":"1","ports":[]}"#;
+    for hop in [1, 2, 5, 100, i32::MAX as u32, 1 << 31, u32::MAX] {
+        for (id, navigation) in [(0, 0), (a.id, a.navigation)] {
+            for desc in [0, 1, u64::MAX] {
+                let m = RemoteMessage { id, navigation, data: data.into(), target_origin: "*".into(), hop, desc };
+                child.deliver_remote_message(&mut child_page, m.clone(), OWNER.into());
+                top.deliver_remote_message(&mut top_page, m, CHILD.into());
+            }
+        }
+    }
+    // Only hop 0 of the real frame could ever reach a page; descriptors above name none.
+    check(&child, &mut child_page, "n===0");
+    check(&top, &mut top_page, "n===0");
 }

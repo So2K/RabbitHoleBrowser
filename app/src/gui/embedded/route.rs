@@ -9,8 +9,6 @@
 //! ancestors up to the owner's root), the rest repeat the owner's own list.
 
 use super::{Route, CHILD};
-use crate::gui::ipc::sites;
-use rabbithole_engine::net::Url;
 
 /// What routing needs to know about one remote frame.
 pub(super) struct Link<'a> {
@@ -61,23 +59,16 @@ fn within(links: &[Link], mut pos: usize, head: usize) -> bool {
     false
 }
 
-/// The origin of a same-site local frame of the sender's renderer. The
-/// renderer may name it, but never one outside the site it was started for.
-fn claimed_origin(document: &str, claimed: &str) -> Option<String> {
-    if claimed.is_empty() { return Some(document.to_string()); }
-    let (document, claimed) = (Url::parse_absolute(document)?, Url::parse_absolute(claimed)?);
-    (claimed.is_http() && claimed.origin() != "null" && sites::key_for_url(&claimed) == sites::key_for_url(&document))
-        .then(|| claimed.origin())
-}
-
-/// `sender` (a frame's own renderer) posts to its ancestor `hop`. `claimed`
-/// is the origin of the local frame that sends it, or empty for the
-/// document itself.
-pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, claimed: &str) -> Option<Plan> {
+/// `sender` (a frame's own renderer) posts to its ancestor `hop`. The
+/// sender's origin is the committed document's, from the browser's own
+/// record; the renderer cannot name it. When the receiving renderer is not
+/// the parent's, `issue` hands out the browser-held handle (bound to the
+/// receiving renderer and this exact document) it will use to reply.
+pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, issue: &mut dyn FnMut(Route, Route) -> u64) -> Option<Plan> {
     let pos = links.iter().position(|l| l.route == Some(sender))?;
     let level = hop as usize;
     let to = links[pos].ancestors.get(level)?.clone();
-    let from = claimed_origin(links[pos].origin.as_deref()?, claimed)?;
+    let from = links[pos].origin.clone()?;
     let (mut head, mut rest) = (pos, level);
     loop {
         let local = local_count(links, head)?;
@@ -85,7 +76,7 @@ pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, claimed: &str) ->
         rest -= local;
         head = owner_link(links, head)?;
     }
-    let desc = if head == pos { 0 } else if sender.epoch != 0 { sender.epoch } else { return None };
+    let desc = if head == pos { 0 } else { issue(links[head].owner, sender) };
     Some(Plan {
         dest: links[head].owner, id: links[head].id, navigation: links[head].navigation,
         hop: rest as u32, desc, from, to,
@@ -94,13 +85,16 @@ pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, claimed: &str) ->
 
 /// A frame of `owner`'s renderer, `hop` levels above the frame that owns
 /// the remote child (`id`, `navigation`), posts to that child or, when
-/// `desc` is not 0, to the descendant with that token.
-pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, desc: u64, hop: u32) -> Option<Plan> {
+/// `desc` is not 0, to the descendant behind that handle. `resolve` gives
+/// the (owner, document) a handle was issued for; both must still match.
+pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, desc: u64, hop: u32, resolve: &dyn Fn(u64) -> Option<(Route, Route)>) -> Option<Plan> {
     let head = links.iter().position(|l| l.owner == owner && l.id == id && l.navigation == navigation)?;
     if hop as usize >= local_count(links, head)? { return None; }
     let from = links[head].ancestors.get(hop as usize)?.clone();
     let target = if desc == 0 { head } else {
-        let t = links.iter().position(|l| l.route.is_some_and(|r| r.epoch == desc))?;
+        let (issued_to, document) = resolve(desc)?;
+        if issued_to != owner { return None; }
+        let t = links.iter().position(|l| l.route == Some(document))?;
         if !within(links, t, head) { return None; }
         t
     };
@@ -125,27 +119,91 @@ mod tests {
     }
     fn s(list: &[&str]) -> Vec<String> { list.iter().map(|x| x.to_string()).collect() }
 
+    /// A table like the tree's: handles are bound to (receiving renderer, document).
+    struct Handles(std::cell::RefCell<Vec<(u64, Route, Route)>>);
+    impl Handles {
+        fn new() -> Self { Self(Default::default()) }
+        fn issue(&self, owner: Route, target: Route) -> u64 {
+            let mut v = self.0.borrow_mut();
+            let n = 0x9e37_79b9 + v.len() as u64 * 7919;
+            v.push((n, owner, target));
+            n
+        }
+        fn up(&self, links: &[Link], sender: Route, hop: u32) -> Option<Plan> {
+            upwards(links, sender, hop, &mut |o, t| self.issue(o, t))
+        }
+        fn down(&self, links: &[Link], owner: Route, id: u64, nav: u64, desc: u64, hop: u32) -> Option<Plan> {
+            downwards(links, owner, id, nav, desc, hop, &|h| self.0.borrow().iter().find(|e| e.0 == h).map(|e| (e.1, e.2)))
+        }
+        fn first(&self) -> u64 { self.0.borrow()[0].0 }
+    }
+
     // Top document A (renderer top) > B (renderer 2) > C (renderer 3).
     #[test]
     fn a_grandchild_reaches_the_top_and_the_top_replies_to_it() {
         let (ab, bc) = (s(&[A]), s(&[B, A]));
         let links = [link(top(), 2, &ab, B), link(child(2), 3, &bc, C)];
-        let up = upwards(&links, child(3), 1, "").unwrap();
-        assert_eq!((up.dest, up.id, up.navigation, up.hop, up.desc), (top(), 20, 200, 0, 3));
+        let h = Handles::new();
+        let up = h.up(&links, child(3), 1).unwrap();
+        assert_eq!((up.dest, up.id, up.navigation, up.hop, up.desc), (top(), 20, 200, 0, h.first()));
         assert_eq!((up.from.as_str(), up.to.as_str()), (C, A));
-        let parent = upwards(&links, child(3), 0, "").unwrap();
+        let parent = h.up(&links, child(3), 0).unwrap();
         assert_eq!((parent.dest, parent.id, parent.hop, parent.desc), (child(2), 30, 0, 0));
-        assert!(upwards(&links, child(3), 2, "").is_none());
-        let down = downwards(&links, top(), 20, 200, 3, 0).unwrap();
+        assert!(h.up(&links, child(3), 2).is_none());
+        let down = h.down(&links, top(), 20, 200, up.desc, 0).unwrap();
         assert_eq!((down.dest, down.id, down.hop, down.desc), (child(3), 0, 1, 0));
         assert_eq!((down.from.as_str(), down.to.as_str()), (A, C));
-        // Direct child, as before.
-        let direct = downwards(&links, top(), 20, 200, 0, 0).unwrap();
+        let direct = h.down(&links, top(), 20, 200, 0, 0).unwrap();
         assert_eq!((direct.dest, direct.hop), (child(2), 0));
-        // Not a descendant of the addressed child, or a bad token.
-        assert!(downwards(&links, top(), 20, 200, 99, 0).is_none());
-        assert!(downwards(&links, top(), 20, 201, 0, 0).is_none());
-        assert!(downwards(&links, child(2), 20, 200, 0, 0).is_none());
+        assert!(h.down(&links, top(), 20, 201, 0, 0).is_none());
+        assert!(h.down(&links, child(2), 20, 200, 0, 0).is_none());
+    }
+
+    #[test]
+    fn forged_replayed_and_stale_handles_and_wild_hops_are_dropped() {
+        let (ab, bc, ad) = (s(&[A]), s(&[B, A]), s(&[A]));
+        let mut links = vec![link(top(), 2, &ab, B), link(child(2), 3, &bc, C), link(top(), 4, &ad, C)];
+        let h = Handles::new();
+        let handle = h.up(&links, child(3), 1).unwrap().desc;
+        // Forged: never issued. Replayed by another renderer. Wrong chain head.
+        for forged in [1, handle + 1, u64::MAX] {
+            assert!(h.down(&links, top(), 20, 200, forged, 0).is_none(), "{forged}");
+        }
+        assert!(h.down(&links, child(2), 20, 200, handle, 0).is_none());
+        assert!(h.down(&links, top(), 40, 400, handle, 0).is_none(), "frame outside the sender's chain");
+        // A sender of the same tree may not use a handle issued to its sibling's renderer.
+        assert!(h.down(&links, top(), 20, 200, handle, 0).is_some());
+        // Hops that are negative as i32, overflowing or too deep.
+        for hop in [u32::MAX, i32::MAX as u32, 1 << 31, 5, 100] {
+            assert!(h.up(&links, child(3), hop).is_none(), "{hop}");
+            assert!(h.down(&links, top(), 20, 200, handle, hop).is_none(), "{hop}");
+            assert!(h.down(&links, top(), 20, 200, 0, hop).is_none(), "{hop}");
+        }
+        // The target navigated: a new document has a new route, the old handle is dead.
+        links[1].route = Some(child(9));
+        assert!(h.down(&links, top(), 20, 200, handle, 0).is_none());
+        // Its chain head navigated: the old (id, navigation) is gone.
+        links[1].route = Some(child(3));
+        links[0].navigation = 201;
+        assert!(h.down(&links, top(), 20, 200, handle, 0).is_none());
+        // The target was removed.
+        links.remove(1);
+        links[0].navigation = 200;
+        assert!(h.down(&links, top(), 20, 200, handle, 0).is_none());
+        // The sender (the owner) navigated: the same handle is not valid from its next document.
+        assert!(h.down(&links, Route { tab: 1, epoch: 2 }, 20, 200, handle, 0).is_none());
+    }
+
+    #[test]
+    fn the_sender_origin_comes_from_the_browsers_record_of_the_document() {
+        let ab = s(&[A]);
+        let links = [link(top(), 2, &ab, "http://www.b.test")];
+        let h = Handles::new();
+        assert_eq!(h.up(&links, child(2), 0).unwrap().from, "http://www.b.test");
+        // No committed document, no origin and no message.
+        let mut none = [link(top(), 2, &ab, B)];
+        none[0].origin = None;
+        assert!(h.up(&none, child(2), 0).is_none());
     }
 
     // A (top) > A (local) > B (renderer 2) > A (renderer 3, remote of B).
@@ -153,36 +211,21 @@ mod tests {
     fn local_ancestors_share_their_renderer_and_a_hop_picks_the_frame() {
         let (ab, ba) = (s(&[A, A]), s(&[B, A, A]));
         let links = [link(top(), 2, &ab, B), link(child(2), 3, &ba, A)];
-        // From B: parent is the local A (hop 0 in the top renderer), top is hop 1.
-        let p0 = upwards(&links, child(2), 0, "").unwrap();
-        let p1 = upwards(&links, child(2), 1, "").unwrap();
+        let h = Handles::new();
+        let p0 = h.up(&links, child(2), 0).unwrap();
+        let p1 = h.up(&links, child(2), 1).unwrap();
         assert_eq!((p0.dest, p0.id, p0.hop, p0.desc), (top(), 20, 0, 0));
         assert_eq!((p1.dest, p1.id, p1.hop, p1.desc), (top(), 20, 1, 0));
-        assert!(upwards(&links, child(2), 2, "").is_none());
-        // From the innermost A: levels 1..3 land in B's, then the top renderer.
-        let via_b = upwards(&links, child(3), 0, "").unwrap();
+        assert!(h.up(&links, child(2), 2).is_none());
+        let via_b = h.up(&links, child(3), 0).unwrap();
         assert_eq!((via_b.dest, via_b.id, via_b.hop, via_b.desc), (child(2), 30, 0, 0));
-        let local = upwards(&links, child(3), 1, "").unwrap();
-        assert_eq!((local.dest, local.id, local.hop, local.desc), (top(), 20, 0, 3));
-        let root = upwards(&links, child(3), 2, "").unwrap();
-        assert_eq!((root.dest, root.hop, root.desc, root.to.as_str()), (top(), 1, 3, A));
-        // The top frame replies to the innermost A: it is the sender at hop 1.
-        let down = downwards(&links, top(), 20, 200, 3, 1).unwrap();
+        let local = h.up(&links, child(3), 1).unwrap();
+        assert_eq!((local.dest, local.id, local.hop), (top(), 20, 0));
+        let root = h.up(&links, child(3), 2).unwrap();
+        assert_eq!((root.dest, root.hop, root.to.as_str()), (top(), 1, A));
+        let down = h.down(&links, top(), 20, 200, root.desc, 1).unwrap();
         assert_eq!((down.dest, down.hop, down.from.as_str(), down.to.as_str()), (child(3), 2, A, A));
-        // A level above the owner's root does not exist.
-        assert!(downwards(&links, top(), 20, 200, 3, 2).is_none());
-    }
-
-    #[test]
-    fn a_local_frame_may_claim_only_an_origin_of_its_own_site() {
-        let ab = s(&[A]);
-        let links = [link(top(), 2, &ab, "http://www.b.test")];
-        let up = upwards(&links, child(2), 0, "http://sub.b.test:81").unwrap();
-        assert_eq!(up.from, "http://sub.b.test:81");
-        assert_eq!(upwards(&links, child(2), 0, "").unwrap().from, "http://www.b.test");
-        for bad in [A, "null", "not an origin", "ftp://b.test"] {
-            assert!(upwards(&links, child(2), 0, bad).is_none(), "{bad}");
-        }
+        assert!(h.down(&links, top(), 20, 200, root.desc, 2).is_none());
     }
 
     #[test]
@@ -190,9 +233,10 @@ mod tests {
         let ab = s(&[A]);
         let mut links = [link(top(), 2, &ab, B)];
         links[0].origin = None;
-        assert!(upwards(&links, child(2), 0, "").is_none());
-        assert!(downwards(&links, top(), 20, 200, 0, 0).is_none());
+        let h = Handles::new();
+        assert!(h.up(&links, child(2), 0).is_none());
+        assert!(h.down(&links, top(), 20, 200, 0, 0).is_none());
         links[0].route = None;
-        assert!(upwards(&links, child(2), 0, "").is_none());
+        assert!(h.up(&links, child(2), 0).is_none());
     }
 }

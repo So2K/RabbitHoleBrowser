@@ -174,10 +174,6 @@ pub struct RemoteMessage {
     pub target_origin: String,
     pub hop: u32,
     pub desc: u64,
-    /// Only on a message from a child, and only when a same-site local
-    /// frame of that child's renderer is the sender. A claim the browser
-    /// validates against the renderer's site. Empty: the document itself.
-    pub origin: String,
 }
 
 /// A WindowProxy for a remote descendant that is not a direct child.
@@ -698,14 +694,10 @@ impl Engine {
     pub(super) fn route_remote_message(&self, page: &Page, message: &FrameMessage) -> bool {
         let Some(state) = &self.frame_isolation else { return false };
         // (id, navigation, hop, desc), see RemoteMessage.
-        let mut origin = String::new();
         let route = if let Some(index) = self.remote_ancestor_index(message.to) {
-            // The root or any local frame below it. Frames here share one
-            // site, so only the origin is claimed by this renderer.
-            if message.from != page.frame_id {
-                if page.local_chain(message.from).is_none() { return true; }
-                origin = message.from_origin.clone();
-            }
+            // The root or any local frame below it. The browser, not this
+            // renderer, names the origin it delivers: that of the document.
+            if message.from != page.frame_id && page.local_chain(message.from).is_none() { return true; }
             (0, 0, index as u32, 0)
         } else {
             let (head, desc) = match self.descendant_target(message.to) {
@@ -734,7 +726,7 @@ impl Engine {
         if queue.len() < 64 && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
             queue.push(RemoteMessage {
                 id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
-                hop: route.2, desc: route.3, origin,
+                hop: route.2, desc: route.3,
             });
         }
         true
