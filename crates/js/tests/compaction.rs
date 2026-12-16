@@ -198,32 +198,53 @@ fn only_a_requested_cycle_compacts() {
 }
 
 #[test]
-fn paced_cycles_of_a_big_heap_share_strings_between_tasks() {
+fn paced_compaction_between_tasks_survives_heavy_mutation() {
     if stress() || std::env::var_os("RH_NO_PACED_COMPACT").is_some() {
         return;
     }
     for jit in modes() {
         let mut r = realm(jit);
         let build = r#"
-var keep = [];
-for (var i = 0; i < 150000; i++) keep.push({ id: i, name: "nm" + (i % 10) + "-" + (i % 3) });
+var keep = [], arrs = [];
+for (var i = 0; i < 150000; i++) keep.push({ id: i, name: "nm" + (i % 10) + "-" + (i % 3), tags: [] });
+for (var i = 0; i < 2000; i++) arrs.push(["a" + (i % 5), "b" + (i % 7)]);
+var sum = 0;
 "built"
 "#;
         assert_eq!(show(&mut r, build), "built");
-        // Garbage makes paced cycles; the pass runs in slices between them.
-        let churn = r#"
-var junk = 0;
-for (var round = 0; round < 400; round++) { for (var j = 0; j < 5000; j++) { var o = { a: j, b: [j] }; junk += o.b[0]; } }
-junk
+        // Each task allocates garbage (paced cycles, then a compaction pass)
+        // and mutates strings, properties and arrays that the pass walks;
+        // idle slices run between the tasks.
+        let task = r#"
+for (var round = 0; round < 6; round++) {
+  for (var j = 0; j < 5000; j++) { var o = { a: j, b: [j] }; sum += o.b[0] & 1; }
+  for (var i = round; i < keep.length; i += 97) {
+    var k = keep[i];
+    k.name = "nm" + (i % 10) + "-" + (i % 3);
+    k.tags.push("t" + (i % 4)); if (k.tags.length > 3) k.tags.shift();
+    k["p" + (i % 5)] = "v" + (i % 6);
+  }
+  for (var i = 0; i < arrs.length; i++) { var a = arrs[i]; a.push("c" + (i % 3)); a[0] = a[0] + "!"; if (a.length > 6) a.length = 2; a[1] = a[1].slice(0, 2); }
+}
+sum
 "#;
-        let _ = show(&mut r, churn);
-        let stats = r.last_compaction().expect("a compaction pass finished");
-        assert!(stats.strings_shared > 0, "{stats:?}");
+        let mut shared = 0;
+        for _ in 0..40 {
+            let _ = show(&mut r, task);
+            let until = Instant::now() + Duration::from_millis(3);
+            while r.gc_idle(until) && Instant::now() < until {}
+            if let Some(s) = r.last_compaction() {
+                shared = s.strings_shared;
+            }
+        }
+        assert!(shared > 0, "no compaction pass finished");
         let check = r#"
 var same = keep[0].name === keep[30].name, ok = keep[7].name === "nm7-1";
 var distinct = {}; for (var i = 0; i < keep.length; i++) distinct[keep[i].name] = 1;
-[same, ok, Object.keys(distinct).length, keep[149999].name].join(",")
+var tl = 0; for (var i = 0; i < keep.length; i++) tl += keep[i].tags.length;
+var bad = 0; for (var i = 0; i < arrs.length; i++) { var a = arrs[i]; if (typeof a[0] !== "string" || a[0].charAt(0) !== "a" || a.length > 8) bad++; }
+[same, ok, Object.keys(distinct).length, tl > 0, bad, keep[149999].name].join(",")
 "#;
-        assert_eq!(show(&mut r, check), "true,true,30,nm9-2");
+        assert_eq!(show(&mut r, check), "true,true,30,true,0,nm9-2");
     }
 }

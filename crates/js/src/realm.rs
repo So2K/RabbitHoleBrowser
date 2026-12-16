@@ -1610,7 +1610,7 @@ impl Realm {
             self.gc_pace();
             return;
         }
-        if self.compactor.is_some() && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due(1, 1) {
+        if self.compactor.is_some() && self.frames.is_empty() && self.native_depth == 0 && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due(1, 1) {
             self.paced_compaction_slice();
         }
         if !self.gc_due(1, 1) || self.gcx.no_gc {
@@ -1626,7 +1626,14 @@ impl Realm {
 
     /// One short slice of the compaction pass started after a paced cycle
     /// (shares equal strings, trims vector slack). Runs only between
-    /// cycles, never flushes code.
+    /// cycles, only with no script frame and no native running (so no
+    /// Rust or native code holds a pointer into a property vector, element
+    /// vector or scope while it moves; the same condition as the idle
+    /// pass), and never flushes code. The pass keeps no reference across
+    /// slices except its table of canonical strings, whose entries are
+    /// strong handles (a string cannot be freed under them; strings are
+    /// immutable); everything else is re-read from the object table by
+    /// index at each slice.
     #[cold]
     fn paced_compaction_slice(&mut self) {
         let Some(mut c) = self.compactor.take() else { return };
