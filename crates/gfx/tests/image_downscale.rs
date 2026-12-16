@@ -1,0 +1,84 @@
+//! The two-pass smooth downscale gives the per-pixel sampler's pixels (to one level), and is faster.
+//! `cargo test --release -p rabbithole-gfx --test image_downscale -- --ignored --nocapture` prints the numbers.
+use rabbithole_gfx::canvas_ext::IMAGE_FAST_OFF;
+use rabbithole_gfx::image::Image;
+use rabbithole_gfx::{Canvas, Rect};
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Instant;
+
+fn image(w: u32, h: u32, alpha: &str) -> Image {
+    let mut s = 0x1234_5678u32;
+    let mut next = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let n = next();
+            let a = match alpha {
+                "opaque" => 255,
+                "mixed" => match n >> 29 { 0 => 0, 1 | 2 => (n >> 8) as u8, _ => 255 },
+                _ => 128 + ((x ^ y) & 63) as u8,
+            };
+            rgba.extend_from_slice(&[(x * 255 / w) as u8 ^ (n as u8 & 31), (y * 255 / h) as u8 ^ (n >> 5) as u8 & 31, ((x ^ y) & 255) as u8, a]);
+        }
+    }
+    Image::new(w, h, rgba)
+}
+
+fn draw(img: &Image, dest: Rect, opacity: f32, fast: bool, cw: u32, ch: u32) -> Vec<u32> {
+    IMAGE_FAST_OFF.store(!fast, Relaxed);
+    let mut c = Canvas::new(cw, ch);
+    c.clear(rabbithole_gfx::Color::rgb(30, 60, 90));
+    c.draw_image_region(img, Rect::new(0.0, 0.0, img.width as f32, img.height as f32), dest, opacity);
+    IMAGE_FAST_OFF.store(false, Relaxed);
+    c.data
+}
+
+fn compare(a: &[u32], b: &[u32]) -> (u32, usize) {
+    let mut max = 0;
+    let mut n = 0;
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            n += 1;
+            for sh in [0, 8, 16] {
+                max = max.max(((x >> sh) & 255).abs_diff((y >> sh) & 255));
+            }
+        }
+    }
+    (max, n)
+}
+
+#[test]
+fn fast_downscale_matches_the_per_pixel_sampler_to_one_level() {
+    for alpha in ["opaque", "mixed", "translucent"] {
+        let img = image(300, 260, alpha);
+        for (w, h, x, y, op) in [(200.0, 170.0, 3.3, 5.7, 1.0), (150.0, 150.0, 0.0, 0.0, 1.0), (240.0, 200.0, 10.5, 2.25, 0.6), (180.0, 130.0, -4.0, -3.5, 1.0)] {
+            let dest = Rect::new(x, y, w, h);
+            let (new, old) = (draw(&img, dest, op, true, 260, 220), draw(&img, dest, op, false, 260, 220));
+            let (max, n) = compare(&new, &old);
+            assert!(max <= 1, "{alpha} {w}x{h} at {x},{y} opacity {op}: max difference {max} in {n} pixels");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn downscale_bench() {
+    println!("source 1024x1024; canvas pixels written per draw; best of 7");
+    println!("{:>8} {:>6} {:>7} {:>10} {:>10} {:>8} {:>9} {:>9} {:>11}", "alpha", "scale", "opacity", "old ms", "new ms", "speedup", "old ns/px", "new ns/px", "max/mean/n diff");
+    for alpha in ["opaque", "mixed"] {
+        let img = image(1024, 1024, alpha);
+        for scale in [1.2f32, 1.46, 1.75, 2.0] {
+            for op in [1.0f32, 0.6] {
+                let side = 1024.0 / scale;
+                let dest = Rect::new(3.3, 5.7, side, side);
+                let (cw, ch) = (side as u32 + 12, side as u32 + 12);
+                let time = |fast: bool| (0..7).map(|_| { let t = Instant::now(); let v = draw(&img, dest, op, fast, cw, ch); let e = t.elapsed().as_secs_f64() * 1e3; std::hint::black_box(&v); e }).fold(f64::MAX, f64::min);
+                let (old_ms, new_ms) = (time(false), time(true));
+                let (new, old) = (draw(&img, dest, op, true, cw, ch), draw(&img, dest, op, false, cw, ch));
+                let (max, n) = compare(&new, &old);
+                let px = (side * side) as f64;
+                println!("{alpha:>8} {scale:>6} {op:>7} {old_ms:>10.2} {new_ms:>10.2} {:>7.2}x {:>9.1} {:>9.1} {max:>3}/{n:>8} px", old_ms / new_ms, old_ms * 1e6 / px, new_ms * 1e6 / px);
+            }
+        }
+    }
+}

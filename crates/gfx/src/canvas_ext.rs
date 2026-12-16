@@ -869,6 +869,196 @@ impl Canvas {
         }
     }
 
+    /// A modest smooth downscale (box filter of at most 4x4 source pixels per
+    /// device pixel) as two passes: each source row is filtered horizontally once
+    /// (opaque rows skip the alpha weighting), then the rows are combined
+    /// vertically. The same taps, weights and rounding as the per-pixel sampler
+    /// (`sample_prepared_box`); only the order of the float sums differs.
+    /// Returns false (nothing drawn) when a row or column footprint is wider
+    /// than the prepared taps allow: the caller uses the general path.
+    fn draw_box_separable(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32) -> bool {
+        use crate::canvas::{span_coverage, BoxTaps};
+        let (sx, sy) = (src.w / d.w, src.h / d.h);
+        let (width, height) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
+        if width == 0 || height == 0 || width > 16_384 {
+            return false;
+        }
+        let mut cols: Vec<BoxTaps> = Vec::new();
+        if cols.try_reserve_exact(width).is_err() {
+            return false;
+        }
+        for px in b.x0..b.x1 {
+            let u0 = src.x + (px as f32 - d.x) * sx;
+            let u1 = src.x + (px as f32 + 1.0 - d.x) * sx;
+            match BoxTaps::new(u0.max(src.x), u1.min(src.right()), image.width) {
+                Some(t) => cols.push(t),
+                None => return false,
+            }
+        }
+        let mut rows: Vec<BoxTaps> = Vec::with_capacity(height);
+        for py in b.y0..b.y1 {
+            let v0 = src.y + (py as f32 - d.y) * sy;
+            let v1 = src.y + (py as f32 + 1.0 - d.y) * sy;
+            match BoxTaps::new(v0.max(src.y), v1.min(src.bottom()), image.height) {
+                Some(t) => rows.push(t),
+                None => return false,
+            }
+        }
+        let col_weight: Vec<f32> = cols.iter().map(|c| c.weights[..c.count].iter().sum()).collect();
+        let col_inv: Vec<f32> = col_weight.iter().map(|w| if *w > 0.0 { 1.0 / *w } else { 0.0 }).collect();
+        let col_cover: Vec<f32> = (0..width).map(|i| span_coverage((b.x0 + i as i32) as f32, d.x, d.right())).collect();
+        let iw = image.width as usize;
+        let px = image.pixels;
+        // Source rows filtered horizontally, most recent few kept (rows are asked for in order).
+        // An opaque row keeps plain weighted sums (alpha 255 everywhere); others premultiplied ones.
+        struct Hrow { y: usize, opaque: bool, v: Vec<[f32; 4]>, flat: Vec<f32> }
+        let mut cache: Vec<Hrow> = Vec::with_capacity(8);
+        let filter_row = |y: usize| -> Hrow {
+            let row = &px[y * iw * 4..(y + 1) * iw * 4];
+            let first = cols[0].first;
+            let last = cols.last().map_or(0, |c| c.first + c.count);
+            let opaque = row[first * 4..last * 4].chunks_exact(4).all(|p| p[3] == 255);
+            let mut v = Vec::new();
+            let mut flat = Vec::new();
+            if opaque {
+                flat.resize(3 * width, 0.0f32);
+                let (fr, rest) = flat.split_at_mut(width);
+                let (fg, fb) = rest.split_at_mut(width);
+                for (i, c) in cols.iter().enumerate() {
+                    let (mut r, mut g, mut bl) = (0.0f32, 0.0f32, 0.0f32);
+                    for (p, &w) in row[c.first * 4..(c.first + c.count) * 4].chunks_exact(4).zip(&c.weights[..c.count]) {
+                        r += p[0] as f32 * w;
+                        g += p[1] as f32 * w;
+                        bl += p[2] as f32 * w;
+                    }
+                    fr[i] = r;
+                    fg[i] = g;
+                    fb[i] = bl;
+                }
+            } else {
+                v.reserve_exact(width);
+                for c in &cols {
+                    let mut acc = [0.0f32; 4];
+                    for (p, &w) in row[c.first * 4..(c.first + c.count) * 4].chunks_exact(4).zip(&c.weights[..c.count]) {
+                        let alpha = p[3] as f32 * w;
+                        acc[0] += p[0] as f32 * alpha;
+                        acc[1] += p[1] as f32 * alpha;
+                        acc[2] += p[2] as f32 * alpha;
+                        acc[3] += alpha;
+                    }
+                    v.push(acc);
+                }
+            }
+            Hrow { y, opaque, v, flat }
+        };
+        let dw = self.width as usize;
+        let mut used: Vec<usize> = Vec::with_capacity(4);
+        let (mut acc_r, mut acc_g, mut acc_b): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new());
+        // Columns where the destination pixel is fully covered (and the weights are positive).
+        let lo = col_cover.iter().position(|c| *c >= 1.0 && true).unwrap_or(width);
+        let hi = col_cover.iter().rposition(|c| *c >= 1.0).map_or(lo, |k| k + 1);
+        let interior = (lo, hi.max(lo));
+        for (r, py) in (b.y0..b.y1).enumerate() {
+            let t = &rows[r];
+            let cy = span_coverage(py as f32, d.y, d.bottom());
+            used.clear();
+            for j in 0..t.count {
+                let y = t.first + j;
+                let at = match cache.iter().position(|e| e.y == y) {
+                    Some(at) => at,
+                    None => {
+                        let h = filter_row(y);
+                        if cache.len() < 8 {
+                            cache.push(h);
+                            cache.len() - 1
+                        } else {
+                            let at = (0..cache.len()).min_by_key(|&k| cache[k].y).unwrap_or(0);
+                            cache[at] = h;
+                            at
+                        }
+                    }
+                };
+                used.push(at);
+            }
+            let wy = &t.weights[..t.count];
+            let wy_sum: f32 = wy.iter().sum();
+            let wy_inv = if wy_sum > 0.0 { 1.0 / wy_sum } else { 0.0 };
+            let drow = py as usize * dw;
+            let all_opaque = used.iter().all(|&k| cache[k].opaque);
+            if all_opaque {
+                // Every source pixel is opaque: alpha is 255 up to the edge coverage. The rows are
+                // combined as three flat arrays (vector-friendly), then packed.
+                acc_r.clear(); acc_r.resize(width, 0.0);
+                acc_g.clear(); acc_g.resize(width, 0.0);
+                acc_b.clear(); acc_b.resize(width, 0.0);
+                for (&k, &w) in used.iter().zip(wy) {
+                    let (fr, rest) = cache[k].flat.split_at(width);
+                    let (fg, fb) = rest.split_at(width);
+                    for (o, v) in acc_r.iter_mut().zip(fr) { *o += *v * w; }
+                    for (o, v) in acc_g.iter_mut().zip(fg) { *o += *v * w; }
+                    for (o, v) in acc_b.iter_mut().zip(fb) { *o += *v * w; }
+                }
+                let out = &mut self.data[drow + b.x0 as usize..drow + b.x0 as usize + width];
+                if op >= 1.0 && cy >= 1.0 && wy_sum > 0.0 {
+                    let (lo, hi) = interior;
+                    for i in lo..hi {
+                        let inv = col_inv[i] * wy_inv;
+                        let r = (acc_r[i] * inv).round().clamp(0.0, 255.0) as u32;
+                        let g = (acc_g[i] * inv).round().clamp(0.0, 255.0) as u32;
+                        let bl = (acc_b[i] * inv).round().clamp(0.0, 255.0) as u32;
+                        out[i] = (r << 16) | (g << 8) | bl;
+                    }
+                    for i in (0..lo).chain(hi..width) {
+                        let alpha = (255.0 * op * col_cover[i] * cy + 0.5) as u32;
+                        if alpha == 0 || col_weight[i] <= 0.0 { continue; }
+                        let inv = col_inv[i] * wy_inv;
+                        out[i] = blend_image(out[i], [acc_r[i] * inv, acc_g[i] * inv, acc_b[i] * inv], alpha);
+                    }
+                } else {
+                    for i in 0..width {
+                        let alpha = (255.0 * op * col_cover[i] * cy + 0.5) as u32;
+                        if alpha == 0 || col_weight[i] <= 0.0 || wy_sum <= 0.0 { continue; }
+                        let inv = col_inv[i] * wy_inv;
+                        out[i] = blend_image(out[i], [acc_r[i] * inv, acc_g[i] * inv, acc_b[i] * inv], alpha);
+                    }
+                }
+                continue;
+            }
+            for i in 0..width {
+                let mut acc = [0.0f32; 4];
+                for (&k, &w) in used.iter().zip(wy) {
+                    let h = &cache[k];
+                    let v = &h.v[i];
+                    if h.opaque {
+                        let w = w * 255.0;
+                        acc[0] += v[0] * w;
+                        acc[1] += v[1] * w;
+                        acc[2] += v[2] * w;
+                        acc[3] += col_weight[i] * w;
+                    } else {
+                        acc[0] += v[0] * w;
+                        acc[1] += v[1] * w;
+                        acc[2] += v[2] * w;
+                        acc[3] += v[3] * w;
+                    }
+                }
+                let total = col_weight[i] * wy_sum;
+                let a = acc[3];
+                if total <= 0.0 || a <= 0.0 {
+                    continue;
+                }
+                let alpha = ((a / total) * op * col_cover[i] * cy + 0.5) as u32;
+                if alpha == 0 {
+                    continue;
+                }
+                let idx = drow + (b.x0 as usize + i);
+                let inv = 1.0 / a;
+                self.data[idx] = blend_image(self.data[idx], [acc[0] * inv, acc[1] * inv, acc[2] * inv], alpha);
+            }
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_sampled_image(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect,
         b: Bounds, smooth: bool, op: f32, mask: Option<&Mask>, reusable: bool) {
@@ -917,6 +1107,9 @@ impl Canvas {
                     self.data[idx] = blend_image(self.data[idx], [(p >> 24) as f32, ((p >> 16) & 255) as f32, ((p >> 8) & 255) as f32], alpha);
                 }
             }
+            return;
+        }
+        if columns.is_some() && key.is_none() && mask.is_none() && image_fast_enabled() && self.draw_box_separable(image, src, d, b, op) {
             return;
         }
         let area = (b.x1 - b.x0) as usize * (b.y1 - b.y0) as usize;
@@ -1607,6 +1800,16 @@ fn clamp_center(c: f32, lo: f32, hi: f32) -> f32 {
 
 /// The sample of a small image whose pixels are all the same: straight
 /// colour and alpha as the samplers return them (zero when transparent).
+/// The two-pass downscale is on unless `RH_NO_IMAGE_FAST` is set (or a test turns it off).
+pub fn image_fast_enabled() -> bool {
+    static ENV_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*ENV_OFF.get_or_init(|| std::env::var_os("RH_NO_IMAGE_FAST").is_some()) && !IMAGE_FAST_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test hook: force the per-pixel path.
+#[doc(hidden)]
+pub static IMAGE_FAST_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn uniform_color(image: crate::canvas::Samples<'_>) -> Option<[f32; 4]> {
     let px = image.pixels;
     if px.len() < 4 || px.len() > 4 * 1024 || px.len() % 4 != 0 { return None; }

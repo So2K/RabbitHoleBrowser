@@ -625,9 +625,9 @@ impl<'a> From<&'a Image> for Samples<'a> {
 /// Source weights shared by every pixel in a column or row during a modest
 /// box reduction. Wider footprints continue through the general sampler.
 pub(crate) struct BoxTaps {
-    first: usize,
-    count: usize,
-    weights: [f32; 4],
+    pub(crate) first: usize,
+    pub(crate) count: usize,
+    pub(crate) weights: [f32; 4],
 }
 
 impl BoxTaps {
