@@ -188,7 +188,23 @@ impl std::ops::Deref for PixelData {
     }
 }
 
+/// A canvas buffer the paint cache and the frames sent from it can both
+/// hold: the content thread takes it back (no copy) once the frames are gone.
+pub struct SharedBuf(pub Vec<u32>);
+
+impl PixelSource for SharedBuf {
+    fn pixels(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 impl Pixels {
+    /// Pixels backed by `buf` (`width` x `height` device px), without a copy.
+    pub fn from_shared(width: u32, height: u32, buf: Arc<SharedBuf>) -> Pixels {
+        let len = buf.0.len();
+        Pixels { width, height, data: PixelData::Shared(buf, len) }
+    }
+
     /// A copy of `data` (`width` x `height` device px) in one pass.
     pub fn from_slice(width: u32, height: u32, data: &[u32]) -> Pixels {
         Pixels { width, height, data: data.to_vec().into() }

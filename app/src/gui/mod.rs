@@ -47,6 +47,7 @@ pub mod perfstat;
 mod overlay;
 mod press;
 pub mod scrollstats;
+pub(crate) mod tiles_flag;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
