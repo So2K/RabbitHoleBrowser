@@ -2039,6 +2039,8 @@ impl Worker {
         self.engine.present(page);
         pp.present_us = pp_t.elapsed().as_micros() as u64;
         scrollstats::end(Stat::PresentUs, present_t);
+        // Every region of this paint shows the same frame of an animated image.
+        let _frames = self.engine.paint_snapshot(page);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
         self.dirty = false;
