@@ -213,3 +213,66 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint of the changed page at the same scroll");
 }
 
+
+fn anim_page(visible: bool, script: &str) -> String {
+    let vis = if visible { "" } else { "visibility:hidden;" };
+    format!(
+        "<!doctype html><html><head><style>@keyframes slide{{from{{transform:translateX(0)}}to{{transform:translateX(200px)}}}}</style></head>\
+         <body style='margin:0;font:16px sans-serif'><div id=bar style='position:fixed;top:0;left:0;right:0;height:40px;background:#336;color:#fff'>bar</div>\
+         <div id=m style='{vis}position:absolute;top:100px;left:0;width:60px;height:40px;background:#c33;animation:slide 1s linear infinite'></div>\
+         <div style='height:3000px'></div><script>var n=0;{script}</script></body></html>"
+    )
+}
+
+fn paints(tab: u64) -> u64 { let s = stats(tab); s.full + s.partial }
+
+#[test]
+fn unseen_animations_repaint_a_few_times_a_second() {
+    let tab = 840;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &anim_page(false, ""));
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(1200));
+    let before = paints(tab);
+    frames_for(&rx, tab, Duration::from_millis(1500));
+    let n = paints(tab) - before;
+    assert!(n <= 30, "{n} paints in 1.5 s for an animation nobody sees");
+}
+
+#[test]
+fn seen_animations_are_not_throttled() {
+    let tab = 841;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &anim_page(true, ""));
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(1200));
+    let before = paints(tab);
+    let frames = frames_for(&rx, tab, Duration::from_millis(1500));
+    let n = paints(tab) - before;
+    assert!(n >= 25, "only {n} paints in 1.5 s for a visible animation");
+    let seen: std::collections::BTreeSet<u32> = frames.iter().map(|f| px(f, 100, 120)).collect();
+    assert!(seen.len() >= 2, "the visible animation never changed: {seen:x?}");
+}
+
+#[test]
+fn script_changes_and_input_paint_at_once_while_animations_are_throttled() {
+    let tab = 842;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &anim_page(false, "setTimeout(function(){setInterval(function(){document.getElementById('bar').textContent='bar '+(++n)},100)},2000)"));
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(1800));
+    // Input is answered at once.
+    h.send(ToContent::Scroll { x: 0.0, y: 2000.0 });
+    let at = Instant::now();
+    let f = wait_for(&rx, tab, Duration::from_millis(600), |m| matches!(m, FromContent::Frame(f) if f.scroll == (0.0, 2000.0)));
+    assert!(f.is_some(), "no frame for a scroll within 600 ms");
+    assert!(at.elapsed() < Duration::from_millis(600));
+    h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
+    wait_for(&rx, tab, Duration::from_millis(600), |m| matches!(m, FromContent::Frame(f) if f.scroll == (0.0, 0.0)));
+    // A script changing the page paints every change, not one in a hundred ms of animation steps.
+    let frames = frames_for(&rx, tab, Duration::from_millis(2000));
+    assert!(frames.len() >= 8, "only {} frames for a script that changes the page every 100 ms", frames.len());
+}

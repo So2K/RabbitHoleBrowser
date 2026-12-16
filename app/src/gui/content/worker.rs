@@ -327,6 +327,8 @@ struct Worker {
     blocked_buttons: Vec<(NodeId, Rect)>,
     painted: Option<Painted>,
     last_sent: Option<LastSent>,
+    /// Consecutive paints that changed no pixel.
+    quiet_paints: u32,
     cache: Option<PaintCache>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
@@ -422,6 +424,7 @@ impl Worker {
             blocked_buttons: Vec::new(),
             painted: None,
             last_sent: None,
+            quiet_paints: 0,
             cache: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
@@ -888,6 +891,14 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         // Whatever the UI asked, it gets a fresh frame for the next paint.
         self.last_sent = None;
+        // Input and navigation end the throttling of animations at once.
+        if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
+            | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Key(_) | ToContent::Text(_)
+            | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
+            | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
+            self.quiet_paints = 0;
+            if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
+        }
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2127,6 +2138,10 @@ impl Worker {
         // Partial paint with no device row to repaint and no shift: every base
         // pixel (and every fixed pixel) is as it was.
         let no_pixel_damage = !no_damage_off() && update.as_ref().is_some_and(|(dy, regions)| *dy == 0 && regions.is_empty());
+        // Paints that change no pixel: animations nobody can see. Let them advance
+        // less often until a paint changes something (or the UI sends a message).
+        self.quiet_paints = if no_pixel_damage && partial_paint { self.quiet_paints.saturating_add(1) } else { 0 };
+        page.anim.throttle_ms = if self.quiet_paints >= 2 && !anim_throttle_off() { ANIM_QUIET_MS } else { 0.0 };
         pp.partial = partial_paint;
         if pp.reason.is_empty() { pp.reason = "no-cache"; }
         let mut cv = match partial {
@@ -2155,7 +2170,14 @@ impl Worker {
         // With layers, UI highlights are layers too and the frame's pixels
         // are a plain copy of the page canvas; otherwise they are painted
         // over a copy.
+        // A paint with no pixel to change and nothing drawn over the page, after a frame
+        // the UI has, may need no frame at all: its pixels are copied only if it does.
+        let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
+            && Self::ring_node(self.focus, None, page).is_none();
+        let defer_copy = plan.is_none() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
+            && video_paint.is_none() && !video_update && self.last_sent.as_ref().is_some_and(|l| l.layers.is_empty());
         let (mut frame_canvas, frame_pixels) = match &plan {
+            _ if defer_copy => (Canvas::new(1, 1), None),
             Some(_) => (Canvas::new(1, 1), Some(Pixels::from_slice(w, h, &cv.data))),
             // One pass over the page canvas (no fill before the copy).
             None => (Canvas::from_pixels(w, h, cv.data.clone()), None),
@@ -2292,8 +2314,9 @@ impl Worker {
         // UI highlights and carets go above the page's own layers. A frame with
         // any of them, or with layers merged or flattened into its pixels, is
         // never taken for a repeat of the last one.
-        let mut pure_frame = plan.is_some();
-        if plan.is_none() {
+        let mut pure_frame = plan.is_some() || defer_copy;
+        if defer_copy {
+        } else if plan.is_none() {
             self.paint_overlays(&mut frame_canvas, Overlays::All, origin, (origin.0 - sx, origin.1 - sy));
         } else {
             // Rings of fixed elements stay with them; the rest scrolls.
@@ -2414,10 +2437,10 @@ impl Worker {
         };
         scrollstats::end(Stat::TailUs, tail_t);
         let pixels_t = scrollstats::start();
-        let canvas = Arc::new(frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)));
+        let canvas = Arc::new(if defer_copy { Pixels::from_slice(1, 1, &[0]) } else { frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)) });
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
-        let frame = Frame {
+        let mut frame = Frame {
             #[cfg(target_os = "android")]
             hold_scroll,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -2453,7 +2476,7 @@ impl Worker {
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
         };
-        let same_as_sent = pure_frame && no_pixel_damage && partial_paint && plan_is_some && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
+        let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
             && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
@@ -2471,6 +2494,11 @@ impl Worker {
             pp.total_us = paint_start.elapsed().as_micros() as u64;
             if pp_on { pp.emit(); }
             return;
+        }
+        if defer_copy {
+            // The frame differs from the last one in something besides pixels: it still carries them.
+            let mut copy = Canvas::from_pixels(w, h, self.cache.as_ref().map(|c| c.canvas.data.clone()).unwrap_or_default());
+            frame.canvas = Arc::new(Pixels::from_canvas(&mut copy));
         }
         self.last_sent = Some(sig);
         let pp_send_t = Instant::now();
@@ -4157,4 +4185,12 @@ fn frame_remote_revision(_: &Frame) -> u64 { 0 }
 fn no_fixed_scroll_reuse() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_FIXED_SCROLL_REUSE").is_some())
+}
+
+/// Longest interval between animation steps while the paints they cause change nothing (ms).
+const ANIM_QUIET_MS: f64 = 100.0;
+
+fn anim_throttle_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_ANIM_THROTTLE").is_some() || option_env!("RH_NO_ANIM_THROTTLE").is_some())
 }

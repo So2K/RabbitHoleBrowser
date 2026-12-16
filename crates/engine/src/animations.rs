@@ -3163,6 +3163,11 @@ pub struct AnimationState {
     events: Vec<QueuedEvent>,
     /// Engine time (ms) of the next frame needed.
     next_due: Option<f64>,
+    /// While more than 0, animations advance at most every this many ms (the
+    /// embedder sets it while the paints they cause change no pixel).
+    pub throttle_ms: f64,
+    /// Engine time (ms) of the last advance.
+    last_advance: f64,
     /// Elements whose computed style declares transitions: their styles
     /// are snapshotted before a restyle so a full restyle (which reports
     /// no per-element changes) can still start transitions.
@@ -3924,6 +3929,11 @@ impl Engine {
             return false;
         }
         let now = now_ms(self);
+        if page.anim.throttle_ms > 0.0 && now - page.anim.last_advance < page.anim.throttle_ms && page.anim.events.is_empty() {
+            page.anim.next_due = Some(page.anim.last_advance + page.anim.throttle_ms);
+            return false;
+        }
+        page.anim.last_advance = now;
         let mut nodes: Vec<NodeId> = Vec::new();
         // Effects created since the last frame start now.
         for c in page.anim.transitions.iter_mut().map(|t| &mut t.clock).chain(page.anim.animations.iter_mut().map(|a| &mut a.clock)) {
