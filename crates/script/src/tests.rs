@@ -834,12 +834,23 @@ fn a_throttled_document_waiting_for_a_fetch_is_not_batched() {
     env.fetches.insert("https://example.test/a.json".into(), (200, "application/json".into(), "{}".into()));
     run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10); fetch('https://example.test/a.json').then(r => r.text()).then(() => log.push('f'));");
     host.set_throttled(true);
+    // The response has not been read yet: the document is not throttled, its
+    // interval runs at the normal rate and the answer is not delayed.
+    assert!(!host.throttling(), "a pending fetch exempts the document");
     env.now = 1100.0;
     host.run_timers(&mut env, 1100.0);
     env.now = 1120.0;
     host.run_timers(&mut env, 1120.0);
     let out = run(&mut env, &mut host, "console.log(log.join(','))");
-    assert!(out[0].matches('i').count() >= 2 || out[0].contains('f'), "{}", out[0]);
+    assert!(out[0].matches('i').count() >= 2, "interval at the normal rate while the fetch is pending: {}", out[0]);
+    // Once the fetch has settled, the document is throttled again.
+    for t in [1140.0, 1160.0, 1180.0] {
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert!(out[0].contains('f'), "{}", out[0]);
+    assert!(host.throttling(), "throttled once nothing is pending");
 }
 
 #[test]
