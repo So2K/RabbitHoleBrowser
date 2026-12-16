@@ -487,6 +487,15 @@ impl ScopeIndex {
             return None;
         }
 
+        fn keyframe_blocks(rules: &[Rule], visit: &mut dyn FnMut(&str, String)) {
+            for rule in rules {
+                match rule {
+                    Rule::Keyframes { name, frames } => visit(name, format!("{frames:?}")),
+                    Rule::Media { rules, .. } | Rule::Supports { rules, .. } => keyframe_blocks(rules, visit),
+                    _ => {}
+                }
+            }
+        }
         type Flat<'a> = Vec<(&'a Rule, Option<&'a str>)>;
         fn flatten<'a>(rules: &'a [Rule], env: &MediaEnv, base: Option<&'a str>, out: &mut Flat<'a>) {
             for rule in rules {
@@ -520,19 +529,33 @@ impl ScopeIndex {
         for boundary in old_common.iter().map(Some).chain(std::iter::once(None)) {
             let mut old_gap: Flat = Vec::new();
             let mut new_gap: Flat = Vec::new();
+            let mut old_gap_rules: Vec<&[Rule]> = Vec::new();
+            let mut new_gap_rules: Vec<&[Rule]> = Vec::new();
             while oi < self.doc_sources.len() && Some(&self.doc_sources[oi]) != boundary {
                 let (rules, base) = &self.doc_rules[oi];
                 flatten(rules, env, base.as_deref(), &mut old_gap);
+                old_gap_rules.push(rules);
                 oi += 1;
             }
             while ni < doc_sheets.len() && Some(&new_sources[ni]) != boundary {
                 flatten(&doc_sheets[ni].rules, env, doc_sheets[ni].base_url.as_deref(), &mut new_gap);
+                new_gap_rules.push(&doc_sheets[ni].rules);
                 ni += 1;
             }
             if boundary.is_some() {
                 oi += 1;
                 ni += 1;
             }
+            // `@keyframes` count wherever they are, inactive `@media` /
+            // `@supports` groups included (see `Stylesheet::keyframes`): the
+            // names whose blocks differ between the old and new sheets.
+            let mut blocks: HashMap<(String, String), i32> = HashMap::new();
+            for (list, sign) in [(&old_gap_rules, -1), (&new_gap_rules, 1)] {
+                for rules in list {
+                    keyframe_blocks(rules, &mut |name, frames| *blocks.entry((name.to_string(), frames)).or_insert(0) += sign);
+                }
+            }
+            keyframes.extend(blocks.into_iter().filter(|(_, n)| *n != 0).map(|((name, _), _)| name));
             let prefix = old_gap.iter().zip(&new_gap).take_while(|(a, b)| same_rule(a, b)).count();
             let suffix = old_gap[prefix..].iter().rev().zip(new_gap[prefix..].iter().rev()).take_while(|(a, b)| same_rule(a, b)).count();
             let old_mid = &old_gap[prefix..old_gap.len() - suffix];
@@ -542,7 +565,8 @@ impl ScopeIndex {
                     Rule::Style(style) if style_rule_features(style, &mut features) => {}
                     // Read again with the other auxiliary data of the sheets.
                     Rule::FontFace(_) | Rule::ColorProfile { .. } => {}
-                    Rule::Keyframes { name, .. } => keyframes.push(name.clone()),
+                    // (Their names are found below, inactive groups included.)
+                    Rule::Keyframes { .. } => {}
                     _ => return None,
                 }
             }

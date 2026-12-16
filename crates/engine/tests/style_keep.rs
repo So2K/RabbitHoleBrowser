@@ -235,6 +235,36 @@ fn sheet_changes_keep_the_engine_and_match_a_full_restyle() {
     check(&engine, &mut page, "keyframes changed");
     assert_eq!(page.incr.stats.engine_drops_sheets, 0, "{:?}", page.incr.stats);
 
+    // @keyframes inside an inactive @media group still count for lookups: an
+    // element naming them must be styled again (a full pass).
+    let sp = page.doc.create_element("div", vec![]);
+    page.doc.set_attr(sp, "style", Some("animation: spin2 1s infinite; width: 3ch"));
+    let body_el = page.doc.element_by_id("p1").unwrap();
+    let parent = page.doc.parent(body_el).unwrap();
+    page.doc.insert_before(parent, sp, None);
+    check(&engine, &mut page, "animated element");
+    let full_before = page.incr.stats.style_full;
+    let ik = add_style(&mut page, "@media print { @keyframes spin2 { from { opacity: 1 } to { opacity: 0.3 } } }");
+    check(&engine, &mut page, "keyframes in an inactive group");
+    assert!(page.incr.stats.style_full > full_before, "keyframes of a used name in an inactive group restyle everything: {:?}", page.incr.stats);
+    let full_before = page.incr.stats.style_full;
+    set_style_text(&mut page, ik, "@media print { @keyframes spin2 { from { opacity: 1 } to { opacity: 0.6 } } }");
+    check(&engine, &mut page, "inactive keyframes edited");
+    assert!(page.incr.stats.style_full > full_before, "{:?}", page.incr.stats);
+    page.doc.detach(sp);
+    check(&engine, &mut page, "animated element removed");
+
+    // A descriptor change of an existing @font-face (unicode-range only)
+    // leaves styles equal to a full computation (`ch` units follow the font).
+    let ur = add_style(&mut page, "@font-face { font-family: 'Late C'; src: url(c.ttf); unicode-range: U+0-7F } .ur { font-family: 'Late C', monospace; width: 5ch }");
+    let urel = page.doc.create_element("div", vec![]);
+    page.doc.set_attr(urel, "class", Some("ur"));
+    page.doc.insert_before(parent, urel, None);
+    check(&engine, &mut page, "face with unicode-range");
+    set_style_text(&mut page, ur, "@font-face { font-family: 'Late C'; src: url(c.ttf); unicode-range: U+400-4FF } .ur { font-family: 'Late C', monospace; width: 5ch }");
+    check(&engine, &mut page, "unicode-range changed");
+    assert_eq!(page.incr.stats.engine_drops_sheets, 0, "{:?}", page.incr.stats);
+
     // Rules inside @container (CSS-in-JS emits them), added and changed.
     let cq = add_style(&mut page, ".box { container-type: inline-size; width: 300px } .in { color: olive }");
     check(&engine, &mut page, "container sheet");

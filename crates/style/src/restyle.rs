@@ -1582,6 +1582,8 @@ impl StyleEngine {
             let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.contains(&a.name)));
             if [&tree.styles, &tree.before, &tree.after].iter().any(|v| v.iter().any(names)) {
                 self.has_cache.clear();
+                self.forced.clear();
+                self.pending_roots.clear();
                 let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
                 return RestyleOutcome { full: true, previous, ..Default::default() };
             }
