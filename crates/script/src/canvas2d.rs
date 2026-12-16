@@ -148,7 +148,7 @@ enum Op {
     DrawImage { data: Vec<u8>, iw: i64, ih: i64, sr: [f64; 4], dr: [f64; 4], m: [f64; 6], smooth: bool, p: Params },
     /// Glyph coverage at device pixel positions (left, top); strokeText
     /// dilates the coverage by `stroke` pixels.
-    Text { glyphs: Vec<(Rc<GlyphBitmap>, i32, i32)>, stroke: Option<i32>, src: Src, p: Params },
+    Text { glyphs: Vec<(std::sync::Arc<GlyphBitmap>, i32, i32)>, stroke: Option<i32>, src: Src, p: Params },
 }
 
 #[derive(Default)]

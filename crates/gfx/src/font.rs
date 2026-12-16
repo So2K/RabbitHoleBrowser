@@ -108,18 +108,18 @@ pub(crate) enum FaceSource {
 pub(crate) struct ParsedFace {
     metrics: fontdue::Font,
     // Only populated if the outline painter cannot handle a glyph.
-    raster: std::cell::OnceCell<Option<fontdue::Font>>,
+    raster: std::sync::OnceLock<Option<fontdue::Font>>,
     source: FaceBytes,
 }
 
 impl ParsedFace {
-    pub(crate) fn new(source: FaceBytes) -> Option<Rc<Self>> {
+    pub(crate) fn new(source: FaceBytes) -> Option<Arc<Self>> {
         let tables = crate::font_ext::sfnt::metric_tables(&source, source.index);
         let metrics = match tables.as_deref() {
             Some(t) => fontdue::Font::from_bytes(t, fontdue_settings()).ok()?,
             None => fontdue::Font::from_bytes(source.as_slice(), fontdue_settings_at(source.index)).ok()?,
         };
-        Some(Rc::new(Self { metrics, raster: Default::default(), source }))
+        Some(Arc::new(Self { metrics, raster: Default::default(), source }))
     }
 
     fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
@@ -147,7 +147,7 @@ pub(crate) struct FaceSlot {
     /// `@font-face` metric override descriptors.
     pub metric_overrides: crate::MetricOverrides,
     pub source: FaceSource,
-    pub font: RefCell<Option<Rc<ParsedFace>>>,
+    pub font: RefCell<Option<Arc<ParsedFace>>>,
     pub failed: Cell<bool>,
 }
 
@@ -230,7 +230,7 @@ pub(crate) enum RunSeg {
     /// zero-width character.
     Special { primary: usize, tab: Option<(f32, f32)>, byte: usize },
     /// Shaped by the OpenType shaper.
-    Units { face: usize, start: usize, run: Rc<crate::shaping::UnitRun> },
+    Units { face: usize, start: usize, run: Arc<crate::shaping::UnitRun> },
     Plain { face: usize, upem: f32, glyphs: Vec<PlainGlyph> },
 }
 
@@ -298,7 +298,7 @@ pub struct FontContext {
     local_generation: Cell<u64>,
     /// (face, glyph, size×4, subpixel quarter | 0x80 when not grid-fitted)
     /// → bitmap
-    cache: Rc<RefCell<HashMap<(usize, u16, u32, u8), Rc<GlyphBitmap>>>>,
+    pub(crate) store: Arc<crate::glyph_store::GlyphStore>,
     /// (primary face, char) → face that has the char (None = nowhere)
     fallback_cache: RefCell<HashMap<(usize, char), Option<usize>>>,
     /// Android: (base generation, (generic, weight, italic) → the host's
@@ -316,11 +316,9 @@ pub struct FontContext {
     pub(crate) system_loaded: Rc<Cell<bool>>,
     /// OpenType shaping state (face data, shaped-run cache).
     pub(crate) shaping: Rc<crate::shaping::ShapingState>,
-    /// (face, glyph, size×4) → color rendering (None: not a color glyph).
-    pub(crate) color_cache: Rc<RefCell<HashMap<(usize, u16, u32), Option<Rc<crate::color_glyph::ColorGlyph>>>>>,
     /// Face → outline data for grid-fitted rasterization (None: rasterize
     /// with fontdue, unfitted).
-    hint_faces: Rc<RefCell<HashMap<usize, Option<Rc<crate::glyph_raster::HintFace>>>>>,
+    hint_faces: Rc<RefCell<HashMap<usize, Option<Arc<crate::glyph_raster::HintFace>>>>>,
     /// Lower-cased families whose web fonts are loading in their
     /// `font-display` block period: text asking for them first is laid out
     /// with the fallback but painted invisible.
@@ -438,9 +436,8 @@ impl FontContext {
     /// data, cached glyph bitmaps, bytes of those).
     pub fn memory_report(&self) -> (usize, usize, usize, usize) {
         let (faces, data) = self.shaping.data_report();
-        let cache = self.cache.borrow();
-        let glyph_bytes = cache.values().map(|g| g.coverage.len()).sum();
-        (faces, data, cache.len(), glyph_bytes)
+        let glyph_bytes = self.store.bitmaps.fold(0usize, |a, g| a + g.coverage.len());
+        (faces, data, self.store.bitmaps.len(), glyph_bytes)
     }
 
     /// Where the text memory goes, per kind of face (see [`FontMemory`]).
@@ -505,15 +502,16 @@ impl FontContext {
             m.sfnt_holder_bytes += bytes * holders;
             m.max_holders = m.max_holders.max(*holders);
         }
-        let g = self.cache.borrow();
-        m.glyph_count = g.len();
-        m.glyph_bytes = g.values().map(|b| b.coverage.capacity() + std::mem::size_of::<GlyphBitmap>() + 64).sum();
-        let c = self.color_cache.borrow();
-        m.color_glyph_count = c.len();
-        m.color_glyph_bytes = c.values().flatten().map(|cg| {
-            let (a, b) = cg.image.heap_bytes();
-            a + b
-        }).sum();
+        m.glyph_count = self.store.bitmaps.len();
+        m.glyph_bytes = self.store.bitmaps.fold(0usize, |a, b| a + b.coverage.capacity() + std::mem::size_of::<GlyphBitmap>() + 64);
+        m.color_glyph_count = self.store.colors.len();
+        m.color_glyph_bytes = self.store.colors.fold(0usize, |a, cg| match cg {
+            Some(cg) => {
+                let (x, y) = cg.image.heap_bytes();
+                a + x + y
+            }
+            None => a,
+        });
         m.hint_faces = self.hint_faces.borrow().values().filter(|h| h.is_some()).count();
         m.fallback_entries = self.fallback_cache.borrow().len();
         m.web_sfnt_charged = self.web_sfnt_bytes.get();
@@ -532,8 +530,7 @@ impl FontContext {
     /// Bundled and web fonts stay: their bytes exist nowhere else. Faces
     /// are parsed again on first use.
     pub fn trim_memory(&self) {
-        self.cache.borrow_mut().clear();
-        self.color_cache.borrow_mut().clear();
+        self.store.clear();
         self.hint_faces.borrow_mut().clear();
         self.shaping.trim();
         for slot in self.faces.borrow().iter() {
@@ -573,7 +570,7 @@ impl FontContext {
             web_sfnt_bytes: Rc::new(Cell::new(0)),
             seen_base_generation: Cell::new(0),
             local_generation: Cell::new(0),
-            cache: Rc::new(RefCell::new(HashMap::new())),
+            store: crate::glyph_store::GlyphStore::new(),
             fallback_cache: RefCell::new(HashMap::new()),
             host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
@@ -581,7 +578,6 @@ impl FontContext {
             cover_last: Cell::new(None),
             system_loaded: Rc::new(Cell::new(false)),
             shaping: Default::default(),
-            color_cache: Rc::new(RefCell::new(HashMap::new())),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
             blocked: RefCell::new(Vec::new()),
         };
@@ -629,7 +625,7 @@ impl FontContext {
             web_sfnt_bytes: self.web_sfnt_bytes.clone(),
             seen_base_generation: Cell::new(self.base_generation.get()),
             local_generation: Cell::new(0),
-            cache: self.cache.clone(),
+            store: self.store.clone(),
             fallback_cache: RefCell::new(HashMap::new()),
             host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
@@ -637,7 +633,6 @@ impl FontContext {
             cover_last: Cell::new(None),
             system_loaded: self.system_loaded.clone(),
             shaping: self.shaping.clone(),
-            color_cache: self.color_cache.clone(),
             hint_faces: self.hint_faces.clone(),
             blocked: RefCell::new(Vec::new()),
         }
@@ -770,7 +765,7 @@ impl FontContext {
 
     /// The parsed font for a face index, loading it on first use. Faces
     /// that fail to load (or out-of-range ids) resolve to the bundled sans.
-    pub(crate) fn face(&self, idx: usize) -> Rc<ParsedFace> {
+    pub(crate) fn face(&self, idx: usize) -> Arc<ParsedFace> {
         match self.try_face(idx) {
             Some(f) => f,
             None => self.try_face(SANS).expect("bundled sans"),
@@ -786,18 +781,18 @@ impl FontContext {
         }
     }
 
-    pub(crate) fn try_face(&self, idx: usize) -> Option<Rc<ParsedFace>> {
+    pub(crate) fn try_face(&self, idx: usize) -> Option<Arc<ParsedFace>> {
         let faces = self.faces.borrow();
         let slot = faces.get(idx)?;
         if let Some(f) = slot.font.borrow().as_ref() {
-            return Some(Rc::clone(f));
+            return Some(Arc::clone(f));
         }
         if slot.failed.get() {
             return None;
         }
         match self.face_bytes(idx).and_then(ParsedFace::new) {
             Some(face) => {
-                *slot.font.borrow_mut() = Some(Rc::clone(&face));
+                *slot.font.borrow_mut() = Some(Arc::clone(&face));
                 Some(face)
             }
             None => {
@@ -1251,13 +1246,13 @@ impl FontContext {
     }
 
     /// Rasterize (cached) a glyph at a given size, grid-fitted vertically.
-    pub fn rasterize(&self, font: FontId, glyph: u16, size: f32) -> Rc<GlyphBitmap> {
+    pub fn rasterize(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap> {
         self.rasterize_subpixel(font, glyph, size, 0)
     }
 
     /// Rasterize a glyph without grid fitting, for glyphs drawn rotated or
     /// skewed (the pixel grid is not the glyph's).
-    pub fn rasterize_unhinted(&self, font: FontId, glyph: u16, size: f32) -> Rc<GlyphBitmap> {
+    pub fn rasterize_unhinted(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap> {
         self.rasterize_key(font, glyph, size, 0, false)
     }
 
@@ -1265,15 +1260,15 @@ impl FontContext {
     /// positioning), grid-fitted vertically like FreeType's "slight"
     /// hinting: horizontal edges land on whole pixels relative to the
     /// baseline, horizontal positions are untouched.
-    pub fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Rc<GlyphBitmap> {
+    pub fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
         self.rasterize_key(font, glyph, size, quarter % 4, true)
     }
 
-    fn rasterize_key(&self, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Rc<GlyphBitmap> {
+    fn rasterize_key(&self, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Arc<GlyphBitmap> {
         let face_idx = self.resolve_index(font.0);
         let key = (face_idx, glyph, (size * 4.0).round().max(0.0) as u32, quarter | if hinted { 0 } else { 0x80 });
-        if let Some(b) = self.cache.borrow().get(&key) {
-            return Rc::clone(b);
+        if let Some(b) = self.store.bitmaps.get(&key) {
+            return b;
         }
         let bitmap = if glyph == ZERO_WIDTH_GLYPH || size <= 0.0 {
             GlyphBitmap {
@@ -1302,8 +1297,8 @@ impl FontContext {
                 shift_coverage(&base, quarter as f32 / 4.0)
             }
         };
-        let rc = Rc::new(bitmap);
-        self.cache.borrow_mut().insert(key, Rc::clone(&rc));
+        let rc = Arc::new(bitmap);
+        self.store.bitmaps.insert(key, Arc::clone(&rc));
         rc
     }
 
@@ -1318,7 +1313,7 @@ impl FontContext {
     }
 
     /// Outline data of a face (cached; None when its bytes do not parse).
-    fn hint_face(&self, face_idx: usize) -> Option<Rc<crate::glyph_raster::HintFace>> {
+    fn hint_face(&self, face_idx: usize) -> Option<Arc<crate::glyph_raster::HintFace>> {
         if let Some(h) = self.hint_faces.borrow().get(&face_idx) {
             return h.clone();
         }
@@ -1331,7 +1326,7 @@ impl FontContext {
             }
         };
         let bytes = bytes.or_else(|| self.face_bytes(face_idx));
-        let made = bytes.and_then(crate::glyph_raster::HintFace::new).map(Rc::new);
+        let made = bytes.and_then(crate::glyph_raster::HintFace::new).map(Arc::new);
         self.hint_faces.borrow_mut().insert(face_idx, made.clone());
         made
     }
@@ -1710,7 +1705,7 @@ mod tests {
         let g = fc.shape(f, 20.0, "A", 0.0)[0];
         let a = fc.rasterize(g.font, g.glyph, 20.0);
         let b = fc.rasterize(g.font, g.glyph, 20.0);
-        assert!(Rc::ptr_eq(&a, &b));
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert!(a.width > 5 && a.height > 10);
         assert!(a.top > 0);
         assert!(a.coverage.iter().any(|&c| c == 255));

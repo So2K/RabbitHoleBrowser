@@ -498,7 +498,7 @@ fn system_fonts_and_fallback() {
     // (Shifted outlines span at most one column more or less.)
     assert!(b2.width.abs_diff(b0.width) <= 1);
     assert_ne!(b2.coverage, b0.coverage);
-    assert!(std::rc::Rc::ptr_eq(&b2, &fonts.rasterize_subpixel(sans, g, 16.0, 2)));
+    assert!(std::sync::Arc::ptr_eq(&b2, &fonts.rasterize_subpixel(sans, g, 16.0, 2)));
 }
 
 #[test]

@@ -413,7 +413,7 @@ pub(crate) struct ShapingState {
     /// has layout tables worth shaping with (GSUB / GPOS / kern).
     data: RefCell<HashMap<usize, Option<(FaceBytes, bool, bool)>>>,
     /// Shaped runs by (face, features and direction key), then text.
-    cache: RefCell<HashMap<(usize, u8), HashMap<Box<str>, Rc<UnitRun>>>>,
+    cache: RefCell<HashMap<(usize, u8), HashMap<Box<str>, Arc<UnitRun>>>>,
     /// Runs in `cache`.
     cache_len: std::cell::Cell<usize>,
     /// Parsed shaper faces (their GSUB/GPOS accelerators are costly to
@@ -731,7 +731,7 @@ impl FontContext {
 
     /// Shape `text` with face `idx` (cached). None when the face cannot be
     /// parsed by the shaper.
-    pub(crate) fn shape_units(&self, idx: usize, text: &str, features: ShapeFeatures, rtl: Option<bool>) -> Option<Rc<UnitRun>> {
+    pub(crate) fn shape_units(&self, idx: usize, text: &str, features: ShapeFeatures, rtl: Option<bool>) -> Option<Arc<UnitRun>> {
         let dir_key = match rtl {
             None => 0u8,
             Some(false) => 4,
@@ -739,7 +739,7 @@ impl FontContext {
         };
         let key = (idx, features.key() | dir_key);
         if let Some(r) = self.shaping.cache.borrow().get(&key).and_then(|m| m.get(text)) {
-            return Some(Rc::clone(r));
+            return Some(Arc::clone(r));
         }
         let base = self.variant_base(idx);
         let shaper = {
@@ -832,13 +832,13 @@ impl FontContext {
             .zip(out.glyph_positions())
             .map(|(i, p)| UnitGlyph { glyph: i.glyph_id.min(u16::MAX as u32 - 1) as u16, cluster: i.cluster, x_advance: p.x_advance, x_offset: p.x_offset, y_offset: p.y_offset })
             .collect();
-        let run = Rc::new(UnitRun { glyphs, upem: face.units_per_em() as f32 });
+        let run = Arc::new(UnitRun { glyphs, upem: face.units_per_em() as f32 });
         let mut cache = self.shaping.cache.borrow_mut();
         if self.shaping.cache_len.get() > 60_000 {
             cache.clear();
             self.shaping.cache_len.set(0);
         }
-        cache.entry(key).or_default().insert(Box::from(text), Rc::clone(&run));
+        cache.entry(key).or_default().insert(Box::from(text), Arc::clone(&run));
         self.shaping.cache_len.set(self.shaping.cache_len.get() + 1);
         Some(run)
     }

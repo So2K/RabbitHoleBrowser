@@ -5,7 +5,6 @@
 use crate::font::{FontContext, FontId};
 use crate::image::Image;
 use rustybuzz::ttf_parser::{self, GlyphId, Tag};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// A rendered color glyph and where it goes relative to the glyph origin
@@ -75,17 +74,17 @@ fn colr_layers(face: &ttf_parser::Face, glyph: u16) -> Option<Vec<(u16, Option<[
 impl FontContext {
     /// The color rendering of `glyph` at `size`, if its face has one
     /// (cached).
-    pub fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Rc<ColorGlyph>> {
+    pub fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>> {
         let idx = self.resolve_index(font.0);
         if !self.has_color_tables(idx) || glyph == crate::font::ZERO_WIDTH_GLYPH {
             return None;
         }
         let key = (idx, glyph, (size * 4.0).round() as u32);
-        if let Some(c) = self.color_cache.borrow().get(&key) {
-            return c.clone();
+        if let Some(c) = self.store.colors.get(&key) {
+            return c;
         }
-        let made = self.make_color_glyph(idx, glyph, size).map(Rc::new);
-        self.color_cache.borrow_mut().insert(key, made.clone());
+        let made = self.make_color_glyph(idx, glyph, size).map(Arc::new);
+        self.store.colors.insert(key, made.clone());
         made
     }
 
