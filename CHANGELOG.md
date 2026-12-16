@@ -14,8 +14,9 @@ to the sender. The browser process, not the renderer, decides the origin
 reported to the receiver and which frame handles each renderer may use,
 checks that the sender's origin at posting time matches, and limits the
 rate of messages per renderer. A page queues at most 512 outgoing remote
-messages per task, within 4 MiB. This closes cases in which a local
-subframe could appear to post with another origin.
+messages per task, within 4 MiB. Pending cross-frame mail, such as a
+storage notice, no longer keeps idle nested frames re-rendering on every
+tick.
 
 Adding, removing or disabling style sheets updates the existing style rule
 index instead of rebuilding the style engine, including rules inside
