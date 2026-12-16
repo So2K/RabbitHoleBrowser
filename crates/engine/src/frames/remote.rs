@@ -185,6 +185,8 @@ struct DescendantProxy {
 }
 
 const MAX_DESCENDANT_PROXIES: usize = 32;
+const MAX_QUEUED_MESSAGES: usize = 512;
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct FrameIsolation {
@@ -723,7 +725,11 @@ impl Engine {
             }
         };
         let mut queue = state.messages.borrow_mut();
-        if queue.len() < 64 && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
+        // A script may post a few hundred messages in one task and expects
+        // all of them in order. Bound the count and the bytes held.
+        let queued: usize = queue.iter().map(|m| m.data.len()).sum();
+        if queue.len() < MAX_QUEUED_MESSAGES && queued + message.data.len() <= MAX_QUEUED_BYTES
+            && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
             queue.push(RemoteMessage {
                 id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
                 hop: route.2, desc: route.3,
