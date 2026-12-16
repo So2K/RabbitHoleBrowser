@@ -27,12 +27,17 @@ rabbithole_tls::thread_local! {
     /// Property vectors of collected objects, reused by new objects (saves
     /// an allocation per object for short-lived ones).
     static VALUE_POOL: RefCell<Vec<Vec<Property>>> = const { RefCell::new(Vec::new()) };
+    /// Exact-capacity vectors of functions (capacity 2 and 3), see
+    /// [`PropertyMap::with_shape_exact`].
+    static EXACT_POOL: RefCell<[Vec<Vec<Property>>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
 }
 
 /// Drop the recycled property vectors of this thread (memory trim).
 pub(crate) fn clear_value_pool() {
     let pool = VALUE_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
     drop(pool);
+    let exact = EXACT_POOL.with(|p| std::mem::take(&mut *p.borrow_mut()));
+    drop(exact);
 }
 
 /// An empty property vector, recycled when possible.
@@ -777,7 +782,8 @@ impl PropertyMap {
     /// layouts known in advance whose objects are numerous (functions).
     pub fn with_shape_exact(shape: Rc<Shape>, props: &[Property], spare: usize) -> PropertyMap {
         debug_assert_eq!(shape.len(), props.len());
-        let mut values = Vec::with_capacity(props.len() + spare);
+        let cap = props.len() + spare;
+        let mut values = if (2..=3).contains(&cap) { EXACT_POOL.with(|p| p.borrow_mut()[cap - 2].pop()) } else { None }.unwrap_or_else(|| Vec::with_capacity(cap));
         values.extend_from_slice(props);
         let sid = shape.id;
         PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values, sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
@@ -1013,7 +1019,16 @@ impl PropertyMap {
         if let ReprMut::Shaped(_) = self.repr.get_mut(dict!(self)) {
             let values = &mut self.values;
             let cap = values.capacity();
-            if (4..=16).contains(&cap) {
+            if (2..=3).contains(&cap) {
+                let mut v = std::mem::take(values);
+                v.clear();
+                EXACT_POOL.with(|p| {
+                    let mut p = p.borrow_mut();
+                    if p[cap - 2].len() < 4096 {
+                        p[cap - 2].push(v);
+                    }
+                });
+            } else if (4..=16).contains(&cap) {
                 let mut v = std::mem::take(values);
                 v.clear();
                 VALUE_POOL.with(|p| {
