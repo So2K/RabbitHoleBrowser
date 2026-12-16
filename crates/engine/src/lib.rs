@@ -31,6 +31,7 @@ mod resources;
 mod svg_filters;
 mod present;
 pub mod reftest;
+pub mod tile_golden;
 pub mod scripting;
 pub mod select;
 mod sizes;
