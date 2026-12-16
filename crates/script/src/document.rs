@@ -1173,8 +1173,14 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "elementFromPoint", 2, d_element_from_point);
     m(realm, "elementsFromPoint", 2, d_elements_from_point);
     m(realm, "caretRangeFromPoint", 2, d_null);
-    m(realm, "write", 1, d_write);
-    m(realm, "writeln", 1, d_writeln);
+    // `write` and `writeln` let the collector run while the scripts they write run (see
+    // `NativeFunction::gc_safe`): what they hold across those scripts is the document id and the text
+    // (Rust values) and their receiver and arguments (rooted by the call); the parser's state is DOM node
+    // ids in host state, and the script execution below is the one the host loop runs at top level.
+    for (name, f) in [("write", d_write as rabbithole_js::NativeFn), ("writeln", d_writeln as rabbithole_js::NativeFn)] {
+        let id = realm.define_method(d, name, 1, f);
+        realm.set_gc_safe(id);
+    }
     m(realm, "open", 0, d_open);
     m(realm, "close", 0, d_close);
     m(realm, "getSelection", 0, d_get_selection);
