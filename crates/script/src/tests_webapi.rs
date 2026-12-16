@@ -5348,3 +5348,89 @@ fn promise_rejection_event_constructor_requires_promise() {
     "#);
     assert_eq!(out, vec!["TypeError true undefined"]);
 }
+
+#[test]
+fn style_sheet_list_semantics_stay_live_and_stable() {
+    let (mut env, mut host) = setup("<html><head><style id=a>p { color: red }</style><link id=l rel=stylesheet href=x.css><style id=b media=print>q { color: blue }</style></head><body><div id=box></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const a = document.getElementById('a'), b = document.getElementById('b');
+        const list = document.styleSheets;
+        const log = [];
+        log.push(list === document.styleSheets);
+        const sa = a.sheet;
+        log.push(sa === a.sheet && sa === list[0] && sa === document.styleSheets[0]);
+        const n0 = list.length;
+        // insertion: length grows, order follows the tree
+        const c = document.createElement('style'); c.textContent = 'i { color: green }';
+        document.head.insertBefore(c, b);
+        const n1 = list.length;
+        log.push(n0 + ' ' + n1 + ' ' + (list[list.length - 2].ownerNode === c) + ' ' + (list[0] === sa));
+        // removal
+        c.remove();
+        log.push(list.length === n0 && list[0] === sa);
+        // text change creates a new sheet with the new rules
+        a.textContent = 'p { color: blue } r { color: red }';
+        const sa2 = a.sheet;
+        log.push((sa2 !== sa) + ' ' + sa2.cssRules.length + ' ' + (list[0] === sa2) + ' ' + (document.styleSheets[0] === sa2));
+        // CSSOM edits are visible through every path
+        sa2.insertRule('s { color: pink }', 0);
+        log.push(list[0].cssRules.length + ' ' + a.sheet.cssRules[0].selectorText);
+        sa2.deleteRule(0);
+        log.push(list[0].cssRules.length);
+        // disabled toggling keeps the sheet in the list
+        sa2.disabled = true;
+        log.push(list.length === n0 && list[0].disabled && a.disabled);
+        sa2.disabled = false;
+        // a subtree holding a sheet moves in and out
+        const wrap = document.createElement('div'); wrap.innerHTML = '<section><style>z { color: red }</style></section>';
+        document.getElementById('box').appendChild(wrap);
+        log.push(list.length === n0 + 1);
+        wrap.remove();
+        log.push(list.length === n0);
+        // type / rel changes
+        a.setAttribute('type', 'text/plain');
+        log.push(list.length === n0 - 1 && a.sheet === null);
+        a.removeAttribute('type');
+        log.push(list.length === n0);
+        const l = document.getElementById('l'); l.setAttribute('rel', 'alternate');
+        const n2 = list.length;
+        l.setAttribute('rel', 'stylesheet');
+        log.push(n2 + ' ' + list.length);
+        // iteration and indexing
+        log.push([...list].length === list.length && list.item(0) === list[0] && list.item(99) === null);
+        console.log(log.join('|'));
+    "#);
+    assert_eq!(
+        out,
+        vec!["true|true|3 4 true true|true|true 2 true true|3 s|2|true|true|true|true|true|2 3|true"]
+    );
+}
+
+#[test]
+fn style_sheet_list_reads_do_not_rescan_the_document() {
+    let (mut env, mut host) = setup("<html><head><style>a { color: red }</style><style>b { color: red }</style></head><body></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        let scans = 0;
+        const orig = Document.prototype.querySelectorAll;
+        Document.prototype.querySelectorAll = function (...a) { scans++; return orig.apply(this, a); };
+        const el = document.querySelector('style');
+        let sum = 0;
+        for (let i = 0; i < 2000; i++) {
+          sum += document.styleSheets.length + document.styleSheets[1].cssRules.length + (el.sheet ? 1 : 0);
+        }
+        const readScans = scans;
+        // unrelated mutations keep the cache
+        scans = 0;
+        const d = document.createElement('div'); document.body.appendChild(d); d.id = 'x'; d.textContent = 'hi';
+        const n = document.styleSheets.length;
+        const unrelated = scans;
+        // a sheet change rebuilds once
+        scans = 0;
+        document.head.appendChild(document.createElement('style'));
+        const m = document.styleSheets.length + document.styleSheets.length;
+        const related = scans;
+        Document.prototype.querySelectorAll = orig;
+        console.log(sum > 0, readScans <= 1, unrelated, n, related, m);
+    "#);
+    assert_eq!(out, vec!["true true 0 2 1 6"]);
+}
