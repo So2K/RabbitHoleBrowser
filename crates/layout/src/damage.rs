@@ -305,15 +305,64 @@ fn damage_by(old: &DisplayList, new: &DisplayList, scroll: (f32, f32), equal: im
         }
     }
     let mut out = Vec::new();
-    // A changed run that opens or closes a scope (clip, transform, layer)
-    // outside it grows to the whole enclosing scope.
-    let (Some((af, at)), Some((bf, bt))) = (balanced(a, pre, a.len() - suf), balanced(b, pre, b.len() - suf)) else { return None };
-    if !range_damage(a, af, at, scroll, &mut out) || !range_damage(b, bf, bt, scroll, &mut out) {
-        return None;
+    // Changes at several places of the list (an image arriving near the
+    // viewport, a filtered one far below, painted in a later group) are
+    // separate runs: one run from the first to the last would cover the
+    // page in between. Each run that opens or closes a scope outside it
+    // grows to the whole enclosing scope.
+    for (af, at, bf, bt) in changed_runs(a, b, pre, suf, &equal) {
+        let (Some((af, at)), Some((bf, bt))) = (balanced(a, af, at), balanced(b, bf, bt)) else { return None };
+        if !range_damage(a, af, at, scroll, &mut out) || !range_damage(b, bf, bt, scroll, &mut out) {
+            return None;
+        }
     }
     // Anti-aliasing margin, then merge into a few rectangles.
     let rects: Vec<Rect> = out.into_iter().map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
     Some(merge_rects(rects))
+}
+
+/// Items that must match again, and the furthest each list is searched for
+/// them, before two differing places count as separate changes.
+const RESYNC_RUN: usize = 8;
+const RESYNC_SKIP: usize = 64;
+
+/// The runs `(old from, old to, new from, new to)` where two lists differ
+/// between their common prefix and suffix. Insertions, removals and
+/// replacements of a few items apart make separate runs, so the items
+/// between them stay out of the damage. Nothing found to line the lists up
+/// again: the rest is one run.
+fn changed_runs(a: &[DisplayItem], b: &[DisplayItem], pre: usize, suf: usize, equal: &impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Vec<(usize, usize, usize, usize)> {
+    let (a_end, b_end) = (a.len() - suf, b.len() - suf);
+    let mut runs = Vec::new();
+    let (mut i, mut j) = (pre, pre);
+    loop {
+        while i < a_end && j < b_end && equal(&a[i], &b[j]) {
+            i += 1;
+            j += 1;
+        }
+        if i >= a_end && j >= b_end {
+            break;
+        }
+        // The smallest skip that lines the lists up again: the ends of the
+        // differing range, or RESYNC_RUN items that are equal.
+        let mut next = None;
+        'search: for skip in 1..=RESYNC_SKIP {
+            for di in 0..=skip {
+                let (ii, jj) = (i + di, j + skip - di);
+                if ii > a_end || jj > b_end {
+                    continue;
+                }
+                if ii == a_end && jj == b_end || (ii + RESYNC_RUN <= a.len() && jj + RESYNC_RUN <= b.len() && (0..RESYNC_RUN).all(|k| equal(&a[ii + k], &b[jj + k]))) {
+                    next = Some((ii, jj));
+                    break 'search;
+                }
+            }
+        }
+        let (ii, jj) = next.unwrap_or((a_end, b_end));
+        runs.push((i, ii, j, jj));
+        (i, j) = (ii, jj);
+    }
+    runs
 }
 
 /// Bounds of the items that differ between two equally long lists whose
@@ -588,5 +637,41 @@ mod scope_tests {
         let d = damage(&scaled(Color::WHITE), &scaled(Color::BLACK), (0.0, 0.0)).expect("bounded");
         assert!(d.iter().any(|r| r.y <= 200.0 && r.bottom() >= 300.0 && r.right() >= 200.0), "{d:?}");
         assert!(d.iter().all(|r| r.bottom() < 400.0), "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod separate_change_tests {
+    use super::*;
+    use rabbithole_gfx::Color;
+
+    fn rect(y: f32) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(0.0, y, 100.0, 10.0), color: Color::WHITE, radius: 0.0 }
+    }
+
+    /// 40 rows, then 40 more painted later (as filtered items are); `first`
+    /// and `second` add one extra item at the given row of each group.
+    fn list(first: Option<usize>, second: Option<usize>) -> DisplayList {
+        let mut l = DisplayList::default();
+        for group in 0..2 {
+            for row in 0..40 {
+                l.items.push(rect((group * 1000 + row * 20) as f32));
+                if (group == 0 && first == Some(row)) || (group == 1 && second == Some(row)) {
+                    l.items.push(rect((group * 1000 + row * 20 + 5) as f32));
+                }
+            }
+        }
+        l
+    }
+
+    /// Items inserted far apart in the list are separate damage: the rows
+    /// between them are not repainted.
+    #[test]
+    fn insertions_far_apart_do_not_damage_what_lies_between() {
+        let d = damage(&list(None, None), &list(Some(35), Some(3)), (0.0, 0.0)).expect("bounded");
+        assert!(!d.is_empty());
+        let covered = |y: f32| d.iter().any(|r| r.y <= y && r.bottom() >= y);
+        assert!(!covered(400.0) && !covered(1200.0), "unchanged rows between the changes: {d:?}");
+        assert!(covered(705.0) && covered(1065.0), "{d:?}");
     }
 }
