@@ -768,6 +768,21 @@ fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Im
             });
         }
     }
+    // `content: url()` shows an image in place of the element or pseudo-element;
+    // the page load fetches only a capped number of them up front.
+    if let rabbithole_style::Content::Items(items) = &b.style.content {
+        if items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Url(_) | rabbithole_style::ContentItem::ScaledUrl(..)))
+            // (Without its image the box can be empty: it counts when it lies in the band.)
+            && (!b.rect.intersect(view).is_empty() || b.rect.is_empty() && b.rect.y >= view.y && b.rect.y <= view.bottom()) {
+            for item in items {
+                if let rabbithole_style::ContentItem::Url(u) | rabbithole_style::ContentItem::ScaledUrl(u, _) = item {
+                    if !have.contains_key(u) && !out.contains(u) {
+                        out.push(u.clone());
+                    }
+                }
+            }
+        }
+    }
     for c in &b.children {
         collect_backgrounds(c, view, have, out);
     }
