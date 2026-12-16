@@ -1325,6 +1325,7 @@ impl Engine {
         let mut fixed = 0i32;
         let mut parked = false;
         let mut moving = 0i32;
+        let mut advanced: Vec<usize> = Vec::new();
         for it in &page.display_list.items {
             let (img, rect) = match it {
                 D::PushFixed => {
@@ -1361,6 +1362,7 @@ impl Engine {
             seen.insert(Arc::as_ptr(img));
             let (c, n) = img.update_animation(now);
             changed |= c;
+            if c { advanced.push(Arc::as_ptr(img) as usize); }
             if let Some(n) = n {
                 next = Some(next.map(|x| x.min(n)).unwrap_or(n));
             }
@@ -1369,9 +1371,8 @@ impl Engine {
         page.image_state.animation_parked = parked;
         if changed {
             // The list is the same but a picture behind an unchanged `Arc` shows
-            // another frame: keep the painted list, so the next paint's damage
-            // is the animated items (they never compare equal).
-            page.incr.display_list_will_change(&page.display_list);
+            // another frame: the next paint's damage is where those pictures are.
+            page.incr.animation_advanced(&advanced);
         }
         changed
     }

@@ -194,6 +194,58 @@ fn animated_gif_advances_on_tick() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A frame change of an animated picture damages the picture's box and
+/// nothing else, and repainting that box equals a fresh paint.
+#[test]
+fn animated_gif_frame_change_damages_only_its_box() {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let path = std::env::temp_dir().join(format!("rh-anim-damage-{}.gif", std::process::id()));
+    {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut bytes);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            for c in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+                let mut b = image::RgbaImage::new(40, 30);
+                for p in b.pixels_mut() {
+                    *p = image::Rgba(c);
+                }
+                enc.encode_frame(image::Frame::from_parts(b, 0, 0, image::Delay::from_numer_denom_ms(40, 1))).unwrap();
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+    }
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = format!(r#"<body style="margin:0"><p style="margin:0;height:200px">text</p><img id=g width=40 height=30 style="display:block;margin-left:100px" src="file://{}"><p style="margin:0">more text below</p>"#, path.display());
+    let mut page = engine.load_html(&html, base(), VP);
+    let g = by_id(&page, "g");
+    let img = page.images.get(&g).cloned().expect("gif loaded");
+    let _ = engine.tick(&mut page);
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    let first = engine.render_damage(&mut page, &mut canvas);
+    assert_eq!(first.len(), 1, "the first paint is whole");
+    assert!(engine.paint_damage_since(&mut page, (0.0, 0.0)).is_some_and(|d| d.is_empty()), "nothing changed yet");
+    let before = img.current_frame();
+    let t0 = std::time::Instant::now();
+    while img.current_frame() == before && t0.elapsed() < std::time::Duration::from_secs(2) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = engine.tick(&mut page);
+    }
+    assert_ne!(img.current_frame(), before);
+    let damage = engine.paint_damage_since(&mut page, (0.0, 0.0)).expect("the damage is known");
+    assert!(!damage.is_empty(), "the new frame must be repainted");
+    let area: f32 = damage.iter().map(|r| r.w * r.h).sum();
+    assert!(area <= 50.0 * 40.0, "damage {damage:?} is more than the picture's box");
+    let bx = rabbithole_engine::gfx::Rect::new(100.0, 200.0, 40.0, 30.0);
+    assert!(damage.iter().all(|r| r.x >= bx.x - 3.0 && r.y >= bx.y - 3.0 && r.right() <= bx.right() + 3.0 && r.bottom() <= bx.bottom() + 3.0), "{damage:?}");
+    let repainted = engine.render_damage(&mut page, &mut canvas);
+    assert!(repainted.iter().map(|r| r.w * r.h).sum::<f32>() <= 50.0 * 40.0);
+    let mut fresh = rabbithole_engine::gfx::Canvas::new(800, 600);
+    engine.render(&mut page, &mut fresh, 0.0, 0.0);
+    assert!(canvas.data == fresh.data, "the damage repaint differs from a fresh paint");
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn video_poster_and_picture_type() {
     let mut engine = Engine::new_bundled_fonts_only();

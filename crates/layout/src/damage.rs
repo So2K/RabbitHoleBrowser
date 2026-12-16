@@ -238,6 +238,32 @@ pub fn damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Optio
     damage_by(old, new, scroll, item_eq)
 }
 
+/// Device-space rectangles of the pictures of `list` for which `shown_new`
+/// holds (an animated picture that changed its frame in place, behind the
+/// same `Arc`): what to repaint when only those pictures changed. `None`
+/// when a picture sits where its place cannot be told (a 3D transform
+/// before it), "repaint everything".
+pub fn picture_damage(list: &DisplayList, scroll: (f32, f32), shown_new: impl Fn(&rabbithole_gfx::Image) -> bool) -> Option<Vec<Rect>> {
+    use DisplayItem as D;
+    let mut st = State::default();
+    let mut out = Vec::new();
+    for it in &list.items {
+        match it {
+            D::Transform3d(_) => return None,
+            D::Image { image, .. } | D::ImageTiled { image, .. } if shown_new(image) => {
+                for l in &st.layers {
+                    out.push(st.to_device(*l, scroll)?);
+                }
+                out.push(st.to_device(item_bounds(it)?, scroll)?);
+            }
+            _ => {}
+        }
+        st.step(it);
+    }
+    let rects: Vec<Rect> = out.into_iter().map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
+    Some(merge_rects(rects))
+}
+
 /// Diagnostics: where two lists differ and why [`damage`] gives up.
 pub fn diagnose(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> String {
     let (a, b) = (&old.items, &new.items);

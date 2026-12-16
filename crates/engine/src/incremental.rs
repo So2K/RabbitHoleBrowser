@@ -141,6 +141,10 @@ pub struct IncrementalState {
     canvas: CanvasSync,
     /// The display list the canvas shows when it is out of date.
     painted_dl: Option<rabbithole_layout::DisplayList>,
+    /// Animated pictures (by address) that showed another frame, behind the
+    /// same `Arc`, since the canvas was last painted: their places are
+    /// damage, whatever the list comparison says.
+    animated: Vec<usize>,
     /// A decoded video picture has changed since the last GUI paint.
     pub video_frame_pending: bool,
     pub(crate) video_timings: Vec<(NodeId, rabbithole_script::FrameTiming)>,
@@ -313,6 +317,25 @@ impl IncrementalState {
         }
     }
 
+    /// Animated pictures `pictures` (addresses of their images) showed
+    /// another frame in place: the next paint repaints where they are.
+    pub(crate) fn animation_advanced(&mut self, pictures: &[usize]) {
+        for p in pictures {
+            if !self.animated.contains(p) {
+                self.animated.push(*p);
+            }
+        }
+    }
+
+    /// Damage of the animated pictures that advanced since the last paint
+    /// (CSS px relative to `origin`): `None` when it cannot be told.
+    fn animated_damage(&self, list: &rabbithole_layout::DisplayList, origin: (f32, f32)) -> Option<Vec<rabbithole_gfx::Rect>> {
+        if self.animated.is_empty() {
+            return Some(Vec::new());
+        }
+        rabbithole_layout::picture_display_list_damage(list, origin, |img| self.animated.contains(&(img as *const rabbithole_gfx::Image as usize)))
+    }
+
     /// `node`'s image `old` was replaced by `new` in the page and in its
     /// box (same natural size): layout need not look at it again.
     pub(crate) fn image_replaced(&mut self, node: NodeId, old: &Arc<rabbithole_gfx::Image>, new: &Arc<rabbithole_gfx::Image>) {
@@ -349,6 +372,7 @@ impl IncrementalState {
     /// paint repaints everything.
     pub(crate) fn forget_canvas(&mut self) {
         self.painted_dl = None;
+        self.animated.clear();
         self.canvas = CanvasSync::Unknown;
     }
 
@@ -1137,6 +1161,7 @@ impl Engine {
         if !synced || !integral || dx.abs() >= w || dy.abs() >= h || page.incr.depends_on_page_scroll(&page.layout) {
             self.render(page, canvas, new.0, new.1);
             page.incr.painted_dl = None;
+            page.incr.animated.clear();
             page.incr.canvas = CanvasSync::Current(new);
             return vec![full];
         }
@@ -1196,7 +1221,12 @@ impl Engine {
                 None => damage = vec![full],
             }
         }
+        match page.incr.animated_damage(&page.display_list, new) {
+            Some(d) => damage.extend(d),
+            None => damage = vec![full],
+        }
         page.incr.painted_dl = None;
+        page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(new);
         let damage: Vec<Rect> = damage.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect();
         self.repaint_regions(page, canvas, &damage, 1.0);
@@ -1231,7 +1261,15 @@ impl Engine {
             },
             _ => vec![full],
         };
+        let damage = if damage.len() == 1 && damage[0] == full { damage } else {
+            match page.incr.animated_damage(&page.display_list, scroll) {
+                Some(d) => damage.into_iter().chain(d.into_iter().map(|r| r.intersect(&css_full)).filter(|r| !r.is_empty())
+                    .map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale))).collect(),
+                None => vec![full],
+            }
+        };
         page.incr.painted_dl = None;
+        page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(scroll);
         if damage.len() == 1 && damage[0] == full {
             self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
@@ -1250,13 +1288,18 @@ impl Engine {
     /// viewport scroll to both calls and translate the result to the canvas.
     pub fn paint_damage_since(&self, page: &mut Page, origin: (f32, f32)) -> Option<Vec<rabbithole_gfx::Rect>> {
         self.present(page);
-        match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
+        let list = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
             (CanvasSync::Current(s), _) if s == origin => Some(Vec::new()),
             (CanvasSync::Stale(s), Some(prev)) if s == origin && page.incr.video_frame_pending =>
                 rabbithole_layout::video_display_list_damage(prev, &page.display_list, origin),
             (CanvasSync::Stale(s), Some(prev)) if s == origin => rabbithole_layout::display_list_damage(prev, &page.display_list, origin),
             _ => None,
+        }?;
+        if list.is_empty() && page.incr.animated.is_empty() {
+            return Some(list);
         }
+        let pictures = page.incr.animated_damage(&page.display_list, origin)?;
+        Some(rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
@@ -1274,6 +1317,7 @@ impl Engine {
     /// with its top-left corner at document point `origin`.
     pub fn mark_painted(&self, page: &mut Page, origin: (f32, f32)) {
         page.incr.painted_dl = None;
+        page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(origin);
     }
 
