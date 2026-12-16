@@ -16,7 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 
 use super::content::ToContent;
 use super::crash;
-use super::touch::{self, touch_route, TouchRoute};
+use super::touch::{self, fling_step, fling_velocity, touch_route, TouchRoute};
 use super::{App, UiFocus};
 
 static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
@@ -51,10 +51,11 @@ pub fn normalize_key(event: &mut KeyEvent) {
 const TOUCH_SLOP: f32 = 8.0;
 /// Holding still this long opens the context menu.
 const LONG_PRESS: Duration = Duration::from_millis(550);
-/// Fling velocity decay time constant.
-const FLING_TAU: f32 = 0.33;
-/// Flings slower than this (physical px/s) stop.
-const FLING_MIN: f32 = 40.0;
+/// Release velocity from the recent drag samples (see `touch::fling_velocity`).
+fn release_velocity(samples: &[(Instant, f32, f32)], now: Instant) -> Option<(f32, f32)> {
+    let aged: Vec<_> = samples.iter().map(|s| (now.saturating_duration_since(s.0).as_secs_f32(), s.1, s.2)).collect();
+    fling_velocity(&aged)
+}
 
 /// One finger on the screen.
 #[derive(Debug, Clone, Copy)]
@@ -237,6 +238,11 @@ impl App {
                     self.start_drag_route(f.start, f.on_page, f.popup, vertical);
                 }
                 if f.dragging && f.popup {
+                    let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
+                    if dx != 0.0 || dy != 0.0 {
+                        self.touch.samples.push((now, dx, dy));
+                        self.touch.samples.retain(|s| now.duration_since(s.0) < Duration::from_millis(100));
+                    }
                     self.drag_popup(f.start, (f.last.y - pos.y) as f32);
                 } else if f.dragging && f.on_page {
                     let (dx, dy) = ((pos.x - f.last.x) as f32, (pos.y - f.last.y) as f32);
@@ -264,6 +270,15 @@ impl App {
                     if f.dragging || moved {
                         let from = if f.dragging { f.last } else { f.start };
                         self.drag_popup(f.start, (from.y - pos.y) as f32);
+                        // Menus, the tab list and sheets glide like pages.
+                        if f.dragging {
+                            if let Some(v) = release_velocity(&self.touch.samples, now) {
+                                crash::event(format_args!("fling start v={:.0},{:.0} route=popup", v.0, v.1));
+                                self.touch.fling = Some((v, now));
+                                self.cursor = f.start;
+                            }
+                        }
+                        self.touch.samples.clear();
                         return;
                     }
                     // A popup can disappear while the finger is down.
@@ -273,17 +288,11 @@ impl App {
                     crash::event(format_args!("drag end {:.0},{:.0} route={}", pos.x, pos.y, self.touch.route.name()));
                     self.clear_touch_hover();
                     if f.on_page {
-                        let recent: Vec<_> = self.touch.samples.iter().filter(|s| now.duration_since(s.0) < Duration::from_millis(80)).copied().collect();
-                        if let (Some(first), true) = (recent.first(), recent.len() >= 2) {
-                            let span = now.duration_since(first.0).as_secs_f32().max(0.016);
-                            let (sx, sy) = recent.iter().fold((0.0, 0.0), |a, s| (a.0 + s.1, a.1 + s.2));
-                            let v = (sx / span, sy / span);
-                            if v.0.hypot(v.1) > FLING_MIN * 4.0 {
-                                crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
-                                self.touch.fling = Some((v, now));
-                                self.touch.finger = None;
-                                self.cursor = f.start;
-                            }
+                        if let Some(v) = release_velocity(&self.touch.samples, now) {
+                            crash::event(format_args!("fling start v={:.0},{:.0} route={}", v.0, v.1, self.touch.route.name()));
+                            self.touch.fling = Some((v, now));
+                            self.touch.finger = None;
+                            self.cursor = f.start;
                         }
                     }
                     self.touch.samples.clear();
@@ -395,6 +404,17 @@ impl App {
 
     /// Both the menu layout and the touch positions are in physical pixels.
     /// Never convert this to CSS pixels or three-row mouse wheel steps.
+    fn drag_popup_moved(&mut self, start: PhysicalPosition<f64>, delta: f32) -> bool {
+        let Some(menu) = self.dropdown.as_mut().or(self.menu.as_mut()).or(self.context_menu.as_mut()) else { return false };
+        if !menu.contains(start.x as f32, start.y as f32) { return false; }
+        menu.hover = None;
+        if menu.scroll_pixels(delta) {
+            self.request_redraw();
+            return true;
+        }
+        false
+    }
+
     fn drag_popup(&mut self, start: PhysicalPosition<f64>, delta: f32) {
         let Some(menu) = self.dropdown.as_mut().or(self.menu.as_mut()).or(self.context_menu.as_mut()) else { return };
         if !menu.contains(start.x as f32, start.y as f32) { return; }
@@ -413,14 +433,18 @@ impl App {
         if let Some(((vx, vy), last)) = self.touch.fling {
             let dt = now.duration_since(last).as_secs_f32().min(0.05);
             if dt > 0.0 {
-                let decay = (-dt / FLING_TAU).exp();
-                let (nvx, nvy) = (vx * decay, vy * decay);
+                let ((mx, my), next) = fling_step((vx, vy), dt);
                 let at = self.cursor;
-                let before = self.touch.page_pos;
-                self.drag_by(at, vx * dt, vy * dt);
-                // Stop at the page edges.
-                let stuck = before.is_some() && before == self.touch.page_pos;
-                self.touch.fling = if stuck || nvx.hypot(nvy) < FLING_MIN { None } else { Some(((nvx, nvy), now)) };
+                let stuck = if self.touch.route == TouchRoute::Popup {
+                    // A menu or sheet: stops when it closed or hit an end.
+                    !(self.popup_open() && self.drag_popup_moved(at, -my))
+                } else {
+                    let before = self.touch.page_pos;
+                    self.drag_by(at, mx, my);
+                    // Stop at the page edges.
+                    before.is_some() && before == self.touch.page_pos
+                };
+                self.touch.fling = if stuck { None } else { next.map(|n| (n, now)) };
             }
         }
         if let Some(mut f) = self.touch.finger {
