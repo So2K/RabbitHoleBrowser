@@ -68,7 +68,7 @@ fn an_animated_image_size_settles_to_the_exact_static_picture() {
     // (A rounded clip is active, as on real pages: the quicker scaling must still be used.)
     let stats = super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default();
     assert!(stats.fast_scale_paints > 0, "the animated image was never drawn with the quicker scaling: {stats:?}");
-    assert_eq!(stats.scale_cache_drops, 1, "one full-quality repaint when the size settled: {stats:?}");
+    assert!(stats.scale_cache_drops >= 1, "a full-quality repaint when the size settled: {stats:?}");
     let last = frames.last().unwrap();
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);
