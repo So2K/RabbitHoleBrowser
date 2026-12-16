@@ -813,7 +813,8 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
     }
     let now = mono_ms();
     let wait = if !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed) { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
-    if now.saturating_sub(LAST_RETURN_MS.load(Ordering::Relaxed)) < wait {
+    let last = LAST_RETURN_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < wait {
         return false;
     }
     let wrapped = move |st: ReclaimStats, took: std::time::Duration| {
