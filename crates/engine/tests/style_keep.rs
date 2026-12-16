@@ -235,6 +235,25 @@ fn sheet_changes_keep_the_engine_and_match_a_full_restyle() {
     check(&engine, &mut page, "keyframes changed");
     assert_eq!(page.incr.stats.engine_drops_sheets, 0, "{:?}", page.incr.stats);
 
+    // Rules inside @container (CSS-in-JS emits them), added and changed.
+    let cq = add_style(&mut page, ".box { container-type: inline-size; width: 300px } .in { color: olive }");
+    check(&engine, &mut page, "container sheet");
+    set_style_text(&mut page, cq, ".box { container-type: inline-size; width: 300px } .in { color: olive } @container (min-width: 100px) { .in { margin-left: 11px } .p1 { padding-left: 2px } }");
+    let body = page.doc.element_by_id("p1").unwrap();
+    let box_ = page.doc.create_element("div", vec![]);
+    page.doc.set_attr(box_, "class", Some("box"));
+    let inner = page.doc.create_element("span", vec![]);
+    page.doc.set_attr(inner, "class", Some("in"));
+    page.doc.append_child(box_, inner);
+    let parent = page.doc.parent(body).unwrap();
+    page.doc.insert_before(parent, box_, None);
+    check(&engine, &mut page, "container rule added");
+    set_style_text(&mut page, cq, ".box { container-type: inline-size; width: 300px } .in { color: olive } @container (min-width: 500px) { .in { margin-left: 11px } .p1 { padding-left: 2px } }");
+    check(&engine, &mut page, "container query changed");
+    page.doc.set_attr(box_, "style", Some("width: 600px"));
+    check(&engine, &mut page, "container resized");
+    assert_eq!(page.incr.stats.engine_drops_sheets, 0, "{:?}", page.incr.stats);
+
     // What the patch cannot follow falls back to a full restyle, still right.
     add_style(&mut page, "@layer base { .a { color: purple } } .b { color: teal }");
     check(&engine, &mut page, "layers");

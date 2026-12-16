@@ -176,7 +176,7 @@ pub(crate) struct InsertedSheets {
 /// `out`; false when the rule styles something other than its subject
 /// element or has no such feature.
 fn style_rule_features(style: &StyleRule, out: &mut DocRuleFeatures) -> bool {
-    if style.layer.is_some() || style.container.is_some() || style.scopes.is_some() {
+    if style.layer.is_some() || style.scopes.is_some() {
         return false;
     }
     for sel in &style.selectors {
@@ -504,8 +504,9 @@ impl ScopeIndex {
             }
             match (a.0, b.0) {
                 (Rule::Style(x), Rule::Style(y)) => {
-                    x.layer.is_none() && y.layer.is_none() && x.container.is_none() && y.container.is_none() && x.scopes.is_none() && y.scopes.is_none()
+                    x.layer.is_none() && y.layer.is_none() && x.scopes.is_none() && y.scopes.is_none()
                         && x.flags == y.flags && x.selectors == y.selectors && x.declarations == y.declarations
+                        && (x.container.is_none() && y.container.is_none() || format!("{:?}", x.container) == format!("{:?}", y.container))
                 }
                 (x, y) => std::mem::discriminant(x) == std::mem::discriminant(y) && format!("{x:?}") == format!("{y:?}"),
             }
