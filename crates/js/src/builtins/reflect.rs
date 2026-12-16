@@ -77,6 +77,7 @@ fn get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = target_obj(realm, &arg(args, 0), "get")?;
     let key = realm.to_property_key(arg(args, 1))?;
     let receiver = if args.len() > 2 { arg(args, 2) } else { Value::Object(id) };
+    #[cfg(test)]
     realm.test_collect_here(6);
     realm.get_from_object(id, &key, receiver)
 }
