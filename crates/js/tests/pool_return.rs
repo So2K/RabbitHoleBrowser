@@ -65,6 +65,13 @@ fn pool_return_tick_starts_after_a_fall_and_is_rate_limited() {
         let a = RhAlloc;
         alloc::enable_for_this_thread();
         alloc::flush_if_requested();
+        // Other tests left free blocks in the pool (a round may be due for them): let that round
+        // run and its 2 s spacing pass, so what follows is about this test's own fall.
+        let (ptx, prx) = std::sync::mpsc::channel();
+        if alloc::pool_return_tick(move |_, _| drop(ptx.send(()))) {
+            prx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2100));
         // 75 000 blocks of 400 bytes (~30 MB), one in 400 lives on.
         let blocks: Vec<usize> = (0..75_000).map(|_| a.alloc(layout) as usize).collect();
         for (i, p) in blocks.iter().enumerate() {
