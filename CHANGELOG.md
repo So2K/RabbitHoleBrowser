@@ -46,6 +46,12 @@ fonts are mapped read-only instead of read into memory. Selectors and
 declaration blocks are shared between the style rule index and the style
 engine.
 
+Animated pictures (GIF and similar) in the normal flow of a page keep
+moving on a page that is not scrolled; before, they advanced only while
+the page scrolled, and they stopped after scrolling them out of view and
+back. Pictures in sticky headers and in transformed boxes keep animating
+while the page is scrolled.
+
 Painting skips repeated frames and fixed layers when no pixel changed,
 animation steps are slowed while repainting changes nothing and in
 background tabs (events, promises and time values are kept), and changes
