@@ -1116,6 +1116,9 @@ impl Loader {
         // (source) once and list every shadow root it is scoped to.
         let mut shadow_sheet_of: std::collections::HashMap<Src, usize> = std::collections::HashMap::new();
         let sri_origin = origin.or(self.initiator.as_ref());
+        // Identical sources (the same `<style>` text twice) get distinct
+        // ids: the style engine tells sheets apart by id.
+        let mut occurrences: HashMap<Src, u32> = HashMap::new();
         for (s, scope, elem) in sources {
             if let Some(root) = scope {
                 if let Some(&i) = shadow_sheet_of.get(&s) {
@@ -1171,6 +1174,13 @@ impl Loader {
                     self.load_stylesheets.hash(&mut h);
                     base_str.hash(&mut h);
                     sheet.rules.len().hash(&mut h);
+                    if scope.is_none() {
+                        let seen = occurrences.entry(s.clone()).or_insert(0);
+                        if *seen > 0 {
+                            seen.hash(&mut h);
+                        }
+                        *seen += 1;
+                    }
                     h.finish() | 1
                 };
                 if let Some(root) = scope {

@@ -41,6 +41,14 @@ pub struct IncrementalStats {
     pub layout_full: u64,
     pub layout_incremental: u64,
     pub display_lists: u64,
+    /// Full restyles that had to build a style engine because the page
+    /// had none (its first pass, or one dropped below).
+    pub style_full_no_engine: u64,
+    /// Style engines dropped (their next flush restyles everything): a font
+    /// selection change, sheets the engine could not patch, a color profile.
+    pub engine_drops_fonts: u64,
+    pub engine_drops_sheets: u64,
+    pub engine_drops_color: u64,
 }
 
 /// Incremental pipeline state of one page.
@@ -523,7 +531,9 @@ impl Engine {
                 eprintln!("[incr] font selection changed: full restyle + layout");
             }
             page.incr.fonts_seen = Some(fonts_now);
-            page.incr.style = None;
+            if page.incr.style.take().is_some() {
+                page.incr.stats.engine_drops_fonts += 1;
+            }
             page.incr.layout_full = true;
             page.incr.layout_dirty = true;
         }
@@ -587,14 +597,17 @@ impl Engine {
                 }
                 page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
                 // Reuse the style engine for changes it can invalidate locally.
-                if !page.incr.style.as_mut().is_some_and(|se| se.set_sheets_for_document(&page.sheets, &page.doc)) {
-                    page.incr.style = None;
+                if !page.incr.style.as_mut().is_some_and(|se| se.set_sheets_for_document(&page.sheets, &page.doc)) && page.incr.style.take().is_some() {
+                    page.incr.stats.engine_drops_sheets += 1;
                 }
             }
             self.queue_link_events(page);
         }
         let env = media_env(page.viewport, self.scripting);
         if (sheets_changed || page.incr.style.is_none()) && self.load_color_profiles(page, &env) {
+            if page.incr.style.is_some() {
+                page.incr.stats.engine_drops_color += 1;
+            }
             page.incr.style = None;
         }
         let base_str = page.base_url.to_string();
@@ -606,6 +619,9 @@ impl Engine {
             document_base: &base_str,
         };
         let fresh = !matches!(&page.incr.style, Some(se) if se.env_matches(&env));
+        if fresh && page.incr.style.is_none() {
+            page.incr.stats.style_full_no_engine += 1;
+        }
         if !fresh {
             let se = page.incr.style.as_ref().expect("style engine");
             if log.is_empty() && !se_state_differs(se, &state) && !se.has_pending(&page.doc) {

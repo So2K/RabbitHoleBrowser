@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Busy load synthetic page</title>
+<style>
+  body { font: 14px/1.4 sans-serif; margin: 0; }
+  .feed { padding: 8px; }
+  .item { margin: 4px; padding: 6px; border: 1px solid #ccd; }
+  .item h3 { margin: 0 0 4px; font-size: 16px; }
+  .sentinel { height: 10px; }
+</style>
+</head>
+<body>
+<div class="feed" id="feed"></div>
+<div class="sentinel" id="sentinel"></div>
+<script>
+"use strict";
+// Mimics a busy news page while it loads, with no network beyond its own
+// folder: web fonts that arrive one after another, constructed and CSSOM
+// style sheets, <style> and <link> elements appended and edited while
+// loading, observers whose callbacks read layout, and a steady stream of
+// DOM mutations. Counters are published in window.__sk for the harness.
+(function () {
+  var sk = window.__sk = { frames: 0, mutations: 0, observed: 0, resized: 0, sheets: 0, fonts: 0, done: false };
+  var feed = document.getElementById("feed");
+  var seed = 7;
+  function rnd() { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed / 0x7fffffff; }
+
+  // Items: ~60 elements to restyle.
+  for (var i = 0; i < 60; i++) {
+    var d = document.createElement("div");
+    d.className = "item c" + (i % 5);
+    d.innerHTML = "<h3>Item " + i + "</h3><p>Body text of item " + i + "</p>";
+    feed.appendChild(d);
+  }
+
+  // (1) Observers that read layout in their callbacks.
+  var io = new IntersectionObserver(function (es) {
+    sk.observed += es.length;
+    for (var e of es) { void e.target.getBoundingClientRect().height; }
+  });
+  var ro = new ResizeObserver(function (es) {
+    sk.resized += es.length;
+    for (var e of es) { void e.target.offsetHeight; void getComputedStyle(e.target).color; }
+  });
+  var items = feed.children;
+  for (var i = 0; i < items.length; i++) { io.observe(items[i]); ro.observe(items[i]); }
+
+  // (2) A <style> whose text grows (CSS-in-JS style), a CSSOM sheet that
+  // gets insertRule calls, constructed sheets adopted by the document.
+  var grow = document.createElement("style");
+  grow.id = "grow";
+  document.head.appendChild(grow);
+  var cssom = document.createElement("style");
+  cssom.id = "cssom";
+  cssom.textContent = ".cssom-base { color: #111 }";
+  document.head.appendChild(cssom);
+  var adopted = [];
+
+  // (3) Web fonts: a new @font-face family every 150 ms, then text that
+  // uses the family.
+  var fontData = location.search.indexOf("nofont") < 0;
+  function addFont(n) {
+    if (!fontData) return;
+    var st = document.createElement("style");
+    st.textContent = "@font-face { font-family: 'SkFont" + n + "'; src: url(font.ttf?" + n + ") format('truetype'); font-display: swap }" +
+      " .f" + n + " { font-family: 'SkFont" + n + "', sans-serif }";
+    document.head.appendChild(st);
+    var target = items[n % items.length];
+    target.classList.add("f" + n);
+    sk.fonts++;
+  }
+
+  var tick = 0;
+  var timer = setInterval(function () {
+    tick++;
+    sk.frames++;
+    // ~130 DOM mutations per second: 13 per 100 ms.
+    for (var m = 0; m < 13; m++) {
+      var it = items[(tick * 13 + m) % items.length];
+      it.setAttribute("data-n", String(tick * 13 + m));
+      if (m % 4 === 0) it.classList.toggle("c" + (m % 5));
+      sk.mutations++;
+    }
+    // CSS-in-JS: append a rule to a <style> element's text.
+    if (tick % 7 === 0) {
+      grow.appendChild(document.createTextNode(".g" + tick + " { margin-left: " + (tick % 9) + "px }"));
+      items[tick % items.length].classList.add("g" + tick);
+      sk.sheets++;
+    }
+    // CSSOM insertRule on a <style> sheet.
+    if (tick % 9 === 0) {
+      var sh = cssom.sheet;
+      sh.insertRule(".cssom" + tick + " { padding-left: " + (tick % 7) + "px }", sh.cssRules.length);
+      items[(tick + 3) % items.length].classList.add("cssom" + tick);
+      sk.sheets++;
+    }
+    // Constructed sheet adopted by the document.
+    if (tick % 11 === 0 && typeof CSSStyleSheet === "function" && "adoptedStyleSheets" in document) {
+      var cs = new CSSStyleSheet();
+      cs.replaceSync(".a" + tick + " { border-left-width: " + (tick % 5) + "px }");
+      adopted.push(cs);
+      document.adoptedStyleSheets = adopted.slice();
+      items[(tick + 5) % items.length].classList.add("a" + tick);
+      sk.sheets++;
+    }
+    // A <style> with @keyframes / @media, as ad and widget code adds.
+    if (tick % 13 === 0) {
+      var st = document.createElement("style");
+      st.textContent = "@keyframes k" + tick + " { from { opacity: 1 } to { opacity: 0.9 } } @media (min-width: 100px) { .m" + tick + " { outline-width: 1px } }";
+      document.head.appendChild(st);
+      sk.sheets++;
+    }
+    // A stylesheet <link> appended during load (data URL: no network).
+    if (tick % 17 === 0) {
+      var l = document.createElement("link");
+      l.rel = "stylesheet";
+      l.href = "link.css?" + tick;
+      document.head.appendChild(l);
+      sk.sheets++;
+    }
+    if (tick % 3 === 0 && fontData && sk.fonts < 8) addFont(sk.fonts);
+    // Read layout, as widgets do.
+    void items[tick % items.length].offsetHeight;
+    if (tick >= 100) { clearInterval(timer); sk.done = true; }
+  }, 100);
+})();
+</script>
+</body>
+</html>

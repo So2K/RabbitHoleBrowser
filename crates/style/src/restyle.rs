@@ -1257,6 +1257,9 @@ pub struct StyleEngine {
     /// Elements restyled by the next update whatever changed (see
     /// [`StyleEngine::restyle_elements`]).
     forced: Vec<NodeId>,
+    /// `@keyframes` names added or removed by the last sheet update: an
+    /// element whose animations name one needs the full recomputation.
+    keyframes_changed: Vec<String>,
     /// Document base URL and query containers `share` was filled with.
     share_inputs: Option<(String, std::sync::Arc<std::collections::HashMap<NodeId, rabbithole_css::container::ContainerInfo>>)>,
 }
@@ -1350,6 +1353,7 @@ impl StyleEngine {
             share: ShareCache::default(),
             share_inputs: None,
             forced: Vec::new(),
+            keyframes_changed: Vec::new(),
         }
     }
 
@@ -1514,6 +1518,7 @@ impl StyleEngine {
         let old = std::mem::take(&mut self.index.root_sources);
         let added = self.index.rebuild_shadow(author, &self.env);
         if let Some((ins, doc)) = inserted {
+            self.keyframes_changed.extend(ins.keyframes.iter().cloned());
             match ins.appended_from {
                 Some(first) => {
                     self.inval.add_groups(&self.index, &added);
@@ -1562,11 +1567,24 @@ impl StyleEngine {
         if !self.ready || log.overflow {
             // Mutations not examined: cached `:has()` results may be stale.
             self.has_cache.clear();
+            self.keyframes_changed.clear();
             let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
             return RestyleOutcome { full: true, previous, ..Default::default() };
         }
         if self.aux_dirty {
             self.collect_aux(tree, author, opts);
+        }
+        // Animations running or declared with a name whose keyframes changed
+        // are started again by a full pass (unchanged computed styles would
+        // not tell the animation engine).
+        let keyframes_changed = std::mem::take(&mut self.keyframes_changed);
+        if !keyframes_changed.is_empty() {
+            let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.contains(&a.name)));
+            if [&tree.styles, &tree.before, &tree.after].iter().any(|v| v.iter().any(names)) {
+                self.has_cache.clear();
+                let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
+                return RestyleOutcome { full: true, previous, ..Default::default() };
+            }
         }
         let n = doc.nodes.len();
         for v in [&mut tree.styles, &mut tree.before, &mut tree.after, &mut tree.marker, &mut tree.first_letter, &mut tree.first_line] {
