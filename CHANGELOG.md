@@ -50,7 +50,10 @@ Animated pictures (GIF and similar) in the normal flow of a page keep
 moving on a page that is not scrolled; before, they advanced only while
 the page scrolled, and they stopped after scrolling them out of view and
 back. Pictures in sticky headers and in transformed boxes keep animating
-while the page is scrolled.
+while the page is scrolled. Each new frame of an animated picture repaints
+only the picture's own area, also inside filters, blending and 3D
+transforms, instead of copying the page's list of drawing commands on
+every frame.
 
 Painting skips repeated frames and fixed layers when no pixel changed,
 animation steps are slowed while repainting changes nothing and in
