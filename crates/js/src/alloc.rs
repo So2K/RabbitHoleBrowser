@@ -936,7 +936,7 @@ unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
                 USED[slot].store(0, Ordering::Relaxed);
                 DECOMMITTED[slot].store(0, Ordering::Relaxed);
                 CAND[slot].store(0, Ordering::Relaxed);
-                System.dealloc(base as *mut u8, Layout::from_size_align_unchecked(CHUNK, CHUNK));
+                release_chunk(base);
                 st.released_chunks += 1;
             }
         }
@@ -1064,6 +1064,22 @@ unsafe fn decommit_pages(
     }
     System.dealloc(cover as *mut u8, cover_layout);
     System.dealloc(masks as *mut u8, masks_layout);
+}
+
+/// Give a chunk back to the system allocator. The system allocator may keep
+/// the block (glibc serves 256 KiB aligned blocks from its heap and does not
+/// trim them), so the pages are returned to the kernel first.
+#[cfg(not(windows))]
+unsafe fn release_chunk(base: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        madvise(base as *mut std::ffi::c_void, CHUNK, MADV_DONTNEED);
+    }
+    System.dealloc(base as *mut u8, Layout::from_size_align_unchecked(CHUNK, CHUNK));
 }
 
 /// The reclaim done by a thread of its own (see [`reclaim_in_background`]).
@@ -1396,7 +1412,7 @@ mod bg {
             filter(&mut heads, &mut tails, &mut gone, &mut kept);
         }
         for i in 0..nwhole {
-            System.dealloc(bases.get(i) as *mut u8, Layout::from_size_align_unchecked(CHUNK, CHUNK));
+            release_chunk(bases.get(i));
         }
         st.released_chunks = nwhole;
         if nwhole > 0 {
