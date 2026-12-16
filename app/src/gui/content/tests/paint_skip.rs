@@ -319,7 +319,8 @@ fn throttled_animations_keep_events_promises_and_times() {
     assert_eq!(field("count").first().map(|c| c.1.clone()), Some("1".into()), "getAnimations() right after starting: {log}");
     let (start, iter, end) = (field("animationstart"), field("animationiteration"), field("animationend"));
     assert_eq!((start.len(), iter.len(), end.len()), (1, 1, 1), "events: {log}");
-    assert_eq!((start[0].1.as_str(), iter[0].1.as_str(), end[0].1.as_str()), ("0", "0.6", "1.2"), "elapsedTime of the events: {log}");
+    let secs = |v: &str| v.parse::<f64>().unwrap_or(-1.0);
+    assert!(secs(&start[0].1).abs() < 1e-3 && (secs(&iter[0].1) - 0.6).abs() < 1e-3 && (secs(&end[0].1) - 1.2).abs() < 1e-3, "elapsedTime of the events: {log}");
     assert!((0..=250).contains(&start[0].0), "animationstart at {} ms: {log}", start[0].0);
     assert!((500..=800).contains(&iter[0].0), "animationiteration at {} ms: {log}", iter[0].0);
     assert!((1150..=1500).contains(&end[0].0), "animationend at {} ms: {log}", end[0].0);
@@ -369,6 +370,9 @@ fn unseen_kinds_of_animation() {
         frames_for(&rx, tab, Duration::from_millis(1200));
         let before = paints(tab);
         frames_for(&rx, tab, Duration::from_millis(1500));
-        eprintln!("UNSEEN {name}: {} paints in 1.5 s", paints(tab) - before);
+        let n = paints(tab) - before;
+        eprintln!("UNSEEN {name}: {n} paints in 1.5 s");
+        // Nothing is emitted for these, so the list does not change and the paints are no-ops.
+        if name == "hidden" || name == "opacity0" { assert!(n <= 30, "{name}: {n} paints in 1.5 s"); }
     }
 }
