@@ -353,7 +353,7 @@ if (d > 0) {
 </script>"#;
 
 /// (chain, remote frames when every cross-site frame has its own process)
-const ANC_CHAINS: [(&str, usize); 6] = [("ABA", 2), ("ABC", 2), ("AAB", 1), ("ABCA", 3), ("ABBC", 2), ("AABC", 2)];
+const ANC_CHAINS: [(&str, usize); 6] = [("ABA", 2), ("ABC", 2), ("AAB", 1), ("ABCA", 3), ("AABA", 2), ("AABC", 2)];
 
 fn anc_script(isolated: bool) -> String {
     let mut script = String::new();
