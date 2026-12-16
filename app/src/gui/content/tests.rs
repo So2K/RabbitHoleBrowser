@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rabbithole_engine::gfx::Color;
 use rabbithole_engine::net::{Request, Url};
 
+mod animated_idle;
 mod consent;
 mod editing;
 mod feeds;
