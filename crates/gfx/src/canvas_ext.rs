@@ -805,8 +805,8 @@ impl Canvas {
                 crate::video_scale::paint(self, image.pixels(), image.width as usize, image.height as usize, src, d, b);
                 return;
             }
-            if self.fast_image_scaling && self.image_smoothing && mask.is_none() && sx <= 3.0 && sy <= 3.0 && !image.video_frame {
-                self.draw_bilinear_fixed(image.into(), src, d, b, op);
+            if self.fast_image_scaling && self.image_smoothing && sx <= 3.0 && sy <= 3.0 && !image.video_frame {
+                self.draw_bilinear_fixed(image.into(), src, d, b, op, mask.as_deref());
                 return;
             }
             self.draw_sampled_image(image.into(), src, d, b, self.image_smoothing, op, mask.as_deref(), true);
@@ -880,7 +880,7 @@ impl Canvas {
     /// (`sample_prepared_box`); only the order of the float sums differs.
     /// Returns false (nothing drawn) when a row or column footprint is wider
     /// than the prepared taps allow: the caller uses the general path.
-    fn draw_box_separable(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32) -> bool {
+    fn draw_box_separable(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32, mask: Option<&Mask>) -> bool {
         use crate::canvas::{span_coverage, BoxTaps};
         let (sx, sy) = (src.w / d.w, src.h / d.h);
         let (width, height) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
@@ -1003,7 +1003,7 @@ impl Canvas {
                     for (o, v) in acc_b.iter_mut().zip(fb) { *o += *v * w; }
                 }
                 let out = &mut self.data[drow + b.x0 as usize..drow + b.x0 as usize + width];
-                if op >= 1.0 && cy >= 1.0 && wy_sum > 0.0 {
+                if op >= 1.0 && cy >= 1.0 && wy_sum > 0.0 && mask.is_none() {
                     let (lo, hi) = interior;
                     for i in lo..hi {
                         let inv = col_inv[i] * wy_inv;
@@ -1020,7 +1020,8 @@ impl Canvas {
                     }
                 } else {
                     for i in 0..width {
-                        let alpha = (255.0 * op * col_cover[i] * cy + 0.5) as u32;
+                        let mut alpha = (255.0 * op * col_cover[i] * cy + 0.5) as u32;
+                        if let Some(mk) = mask { alpha = (alpha * mk.get(b.x0 + i as i32, py) as u32 + 127) / 255; }
                         if alpha == 0 || col_weight[i] <= 0.0 || wy_sum <= 0.0 { continue; }
                         let inv = col_inv[i] * wy_inv;
                         out[i] = blend_image(out[i], [acc_r[i] * inv, acc_g[i] * inv, acc_b[i] * inv], alpha);
@@ -1051,7 +1052,8 @@ impl Canvas {
                 if total <= 0.0 || a <= 0.0 {
                     continue;
                 }
-                let alpha = ((a / total) * op * col_cover[i] * cy + 0.5) as u32;
+                let mut alpha = ((a / total) * op * col_cover[i] * cy + 0.5) as u32;
+                if let Some(mk) = mask { alpha = (alpha * mk.get(b.x0 + i as i32, py) as u32 + 127) / 255; }
                 if alpha == 0 {
                     continue;
                 }
@@ -1066,7 +1068,7 @@ impl Canvas {
     /// Smooth scaling by fixed-point bilinear sampling at the pixel centres (about 1/3 of the cost
     /// of the box filter at a mild downscale; slightly sharper or more aliased). Taps over
     /// partly transparent pixels use the general bilinear sampler.
-    fn draw_bilinear_fixed(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32) {
+    fn draw_bilinear_fixed(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32, mask: Option<&Mask>) {
         use crate::canvas::span_coverage;
         let (sx, sy) = (src.w / d.w, src.h / d.h);
         let (width, height) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
@@ -1100,7 +1102,8 @@ impl Canvas {
                     let (w00, w01, w10, w11) = (wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1);
                     let ch = |k: usize| (a[k] as u32 * w00 + bb[k] as u32 * w01 + c[k] as u32 * w10 + e[k] as u32 * w11 + 32768) >> 16;
                     let (r, g, bl) = (ch(0), ch(1), ch(2));
-                    let alpha = (255.0 * op * cover_x[i] * cy + 0.5) as u32;
+                    let mut alpha = (255.0 * op * cover_x[i] * cy + 0.5) as u32;
+                    if let Some(mk) = mask { alpha = (alpha * mk.get(b.x0 + i as i32, py) as u32 + 127) / 255; }
                     if alpha >= 255 {
                         self.data[idx] = (r << 16) | (g << 8) | bl;
                     } else if alpha > 0 {
@@ -1110,7 +1113,8 @@ impl Canvas {
                     let u = src.x + (b.x0 as f32 + i as f32 + 0.5 - d.x) * sx;
                     let v = src.y + (py as f32 + 0.5 - d.y) * sy;
                     let [r, g, bl, al] = crate::canvas::sample_bilinear(image, clamp_center(u, src.x, src.right()) - 0.5, clamp_center(v, src.y, src.bottom()) - 0.5);
-                    let alpha = (al * op * cover_x[i] * cy + 0.5) as u32;
+                    let mut alpha = (al * op * cover_x[i] * cy + 0.5) as u32;
+                    if let Some(mk) = mask { alpha = (alpha * mk.get(b.x0 + i as i32, py) as u32 + 127) / 255; }
                     if alpha > 0 {
                         self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
                     }
@@ -1169,7 +1173,7 @@ impl Canvas {
             }
             return;
         }
-        if columns.is_some() && key.is_none() && mask.is_none() && image_fast_enabled() && self.draw_box_separable(image, src, d, b, op) {
+        if columns.is_some() && key.is_none() && image_fast_enabled() && self.draw_box_separable(image, src, d, b, op, mask) {
             return;
         }
         let area = (b.x1 - b.x0) as usize * (b.y1 - b.y0) as usize;

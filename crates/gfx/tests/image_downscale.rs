@@ -130,3 +130,30 @@ fn animated_scaling_bench() {
         println!("{scale:>6} {a:>10.2} {b:>10.2} {:>7.2}x {:>9.1} {:>9.1}", a / b, a * 1e6 / px, b * 1e6 / px);
     }
 }
+
+/// Inside a rounded clip (a mask): the two-pass downscale and the animated bilinear keep the mask.
+#[test]
+fn masked_draws_match_to_one_level_and_animated_stays_close() {
+    for alpha in ["opaque", "mixed"] {
+        let img = if alpha == "opaque" { smooth(300, 260) } else { image(300, 260, alpha) };
+        let dest = Rect::new(10.3, 12.7, 200.0, 170.0);
+        let run = |fast: bool, animated: bool| {
+            IMAGE_FAST_OFF.store(!fast, Relaxed);
+            let mut c = Canvas::new(240, 210);
+            c.clear(rabbithole_gfx::Color::rgb(30, 60, 90));
+            c.push_clip_rounded(Rect::new(5.0, 5.0, 220.0, 190.0), [(30.0, 30.0); 4]);
+            c.fast_image_scaling = animated;
+            c.draw_image_region(&img, Rect::new(0.0, 0.0, 300.0, 260.0), dest, 1.0);
+            IMAGE_FAST_OFF.store(false, Relaxed);
+            c.data
+        };
+        let (exact, sep) = (run(false, false), run(true, false));
+        assert!(compare(&sep, &exact).0 <= 1, "{alpha}: two-pass differs by more than one level under a mask");
+        if alpha == "opaque" {
+            let (bil, _) = (run(true, true), ());
+            assert!(compare(&bil, &exact).0 <= 6, "{alpha}: animated bilinear too far under a mask");
+        }
+        // The corners are masked away: a pixel outside the rounded clip keeps the background.
+        assert_eq!(exact[5 * 240 + 5], (30 << 16) | (60 << 8) | 90, "corner outside the clip");
+    }
+}
