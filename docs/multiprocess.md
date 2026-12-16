@@ -226,8 +226,12 @@ for eager descendants.
   jar is available only when third-party cookies are allowed. The profile,
   other embedded sites and other top-level documents have separate state.
   Widgets that expect a persistent login can behave differently.
-- **Communication.** For parent and child `postMessage` the browser
-  derives the sender origin and checks `targetOrigin` before forwarding.
+- **Communication.** A `postMessage` can reach a remote child or any
+  remote ancestor up to four levels, and replies through `event.source`
+  return to the sender. The browser derives the sender origin from its
+  record of the committed document and checks `targetOrigin` before
+  forwarding. A local subframe posts upward only when it has the same
+  origin as its renderer's root. Each sending renderer is rate limited.
   The recipient checks again before dispatch. Message data is limited to
   256 KiB. Embedded workers have no top-level window binding or access to
   browser actions such as clipboard commands, dialogs and downloads.

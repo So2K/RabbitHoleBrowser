@@ -118,14 +118,21 @@ the browser's handoff counter. A failed transfer never triggers an
 automatic POST retry.
 
 The browser checks [postMessage targets](https://html.spec.whatwg.org/multipage/web-messaging.html#posting-messages)
-before crossing a process boundary. It obtains the sender from the live
-document and sends only to a matching owner/child pair. A renderer cannot
-declare another subdomain or port as the immediate owner of a remote
-frame. A local same-site subframe with a different origin therefore cannot
-host an additional cross-site frame without a separate browser record.
-The receiving engine rechecks the origin and navigation. The serialized data limit is
-256 KiB per message. Transferred handles, ports, platform objects, sibling
-routing and arbitrary ancestor relays are unsupported.
+before crossing a process boundary. A message can reach any remote
+ancestor, up to the four-level limit, and replies through `event.source`
+return to the sender. The browser derives the sender origin from its own
+record of the sender's committed document, not from the renderer, and
+checks it against the origin at posting time. A local subframe can post
+upward only when it has the same origin as its renderer's root document;
+messages from opaque, sandboxed without the same origin or `data:` frames
+are dropped. A renderer cannot declare another subdomain or port as the
+immediate owner of a remote frame. A local same-site subframe with a
+different origin therefore cannot host an additional cross-site frame
+without a separate browser record. The browser limits the message rate of
+each sending renderer, and the receiving engine rechecks the origin and
+navigation. The serialized data limit is 256 KiB per message. Transferred
+handles, ports, platform objects, sibling routing and `window.opener`
+messages are unsupported.
 
 ## Presentation and current limits
 
