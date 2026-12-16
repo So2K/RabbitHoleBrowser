@@ -25,7 +25,9 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(mp, "getOrInsert", 2, map_get_or_insert);
     realm.define_method(mp, "getOrInsertComputed", 2, map_get_or_insert_computed);
     realm.define_method(mp, "clear", 0, map_clear);
-    realm.define_method(mp, "forEach", 1, map_for_each);
+    // GC-safe (see `NativeFunction::gc_safe`): the map is the receiver, the callback and `thisArg` arguments.
+    let map_each = realm.define_method(mp, "forEach", 1, map_for_each);
+    realm.set_gc_safe(map_each);
     realm.define_method(mp, "keys", 0, map_keys);
     realm.define_method(mp, "values", 0, map_values);
     let entries = realm.define_method(mp, "entries", 0, map_entries);
@@ -43,7 +45,8 @@ pub fn register(realm: &mut Realm) {
     realm.define_method(sp, "has", 1, set_has);
     realm.define_method(sp, "delete", 1, set_delete);
     realm.define_method(sp, "clear", 0, set_clear);
-    realm.define_method(sp, "forEach", 1, set_for_each);
+    let set_each = realm.define_method(sp, "forEach", 1, set_for_each);
+    realm.set_gc_safe(set_each);
     realm.define_method(sp, "entries", 0, set_entries);
     let values = realm.define_method(sp, "values", 0, set_values);
     realm.define_property(sp, "keys", Value::Object(values), HIDDEN);
@@ -306,6 +309,8 @@ fn for_each_impl(realm: &mut Realm, id: ObjectId, args: &[Value], is_set: bool) 
     let mut i = 0;
     let mut result = Ok(Value::Undefined);
     while i < entry_count(realm, id) {
+        #[cfg(test)]
+        realm.test_collect_here(6);
         if let Some((k, v)) = entry_at(realm, id, i) {
             let args = if is_set { [k.clone(), k, Value::Object(id)] } else { [v, k, Value::Object(id)] };
             if let Err(e) = realm.call(cb.clone(), this_arg.clone(), &args) {
