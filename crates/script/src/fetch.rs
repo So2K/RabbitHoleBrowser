@@ -2101,10 +2101,13 @@ fn debug_fetch() -> bool {
 /// Deliver finished background requests (called from the timer loop).
 /// Returns whether any completed.
 pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
-    let ready = {
+    // The next completed fetch (in the order they were started), taken from
+    // the queue only when it is about to be delivered: each completion is a
+    // task of its own, and after about one time slice the rest wait for the
+    // next tick (input, rendering and timers get a turn in between).
+    let next_ready = |realm: &mut Realm| {
         let st = state();
         let mut st = st.borrow_mut();
-        let mut out = Vec::new();
         let mut i = 0;
         while i < st.pending_fetches.len() {
             let deadline = match &st.pending_fetches[i].sink {
@@ -2123,12 +2126,14 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
             };
             let request = st.pending_fetches.remove(i);
-            out.push((request.sink, result, timed_out, request.keepalive));
+            return Some((request.sink, result, timed_out, request.keepalive));
         }
-        out
+        None
     };
-    let any = !ready.is_empty();
-    for (sink, r, timed_out, keepalive) in ready {
+    let started = std::time::Instant::now();
+    let mut any = false;
+    while let Some((sink, r, timed_out, keepalive)) = next_ready(realm) {
+        any = true;
         match sink {
             FetchSink::Promise(resolve, reject, url) => {
                 if debug_fetch() {
@@ -2163,6 +2168,9 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
             }
         }
         realm.run_jobs();
+        if started.elapsed() >= crate::TICK_SLICE {
+            break;
+        }
     }
     run_fetch_read_jobs(realm) || any
 }
