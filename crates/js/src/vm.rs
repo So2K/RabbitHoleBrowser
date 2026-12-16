@@ -1475,22 +1475,41 @@ impl Realm {
             Some(p) => p,
             None => return,
         };
-        match self.generator_resume_raw(gen, mode, value) {
+        // This runs inside the `gc_safe` await continuation (see `Realm::run_reaction`): what the step
+        // produces is held here only, and settling a promise can run script (`then` getters), so it
+        // is rooted for the duration.
+        let step = self.generator_resume_raw(gen, mode, value);
+        let mark = self.native_roots.len();
+        match &step {
+            Ok(Step::Return(v)) | Ok(Step::Await(v)) | Ok(Step::Yield(v)) | Err(v) => self.native_roots.push(v.clone()),
+        }
+        // Tests: a full collection exactly here, but only when `gen` is held by the await continuation we run in
+        // (called from anywhere else, nothing but this function's locals refers to it yet).
+        #[cfg(test)]
+        if self.current_callee.is_some_and(|f| self.native_captures(f).first().and_then(|v| v.as_object()) == Some(gen)) {
+            self.test_collect_here(if matches!(step, Ok(Step::Return(_))) { 4 } else { 5 });
+        }
+        match step {
             Ok(Step::Return(v)) => self.resolve_promise(promise, v),
             Ok(Step::Await(v)) | Ok(Step::Yield(v)) => self.await_value(gen, v),
             Err(e) => self.reject_promise(promise, e),
         }
+        self.native_roots.truncate(mark);
     }
 
     /// Subscribe the generator `gen` to the settlement of `v`.
     pub(crate) fn await_value(&mut self, gen: ObjectId, v: Value) {
+        let mark = self.native_roots.len();
+        self.native_roots.push(v.clone());
         let p = match crate::builtins::promise::promise_resolve(self, v) {
             Ok(p) => p,
             Err(e) => {
+                self.native_roots.truncate(mark);
                 self.async_step_dispatch(gen, ResumeMode::Throw, e);
                 return;
             }
         };
+        self.native_roots.truncate(mark);
         crate::builtins::promise::perform_then_native(self, p, on_await_fulfilled, on_await_rejected, Value::Object(gen));
     }
 
@@ -6323,7 +6342,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
 }
 
 /// Promise reaction used by `await`: resume the generator with the value.
-fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+pub(crate) fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
@@ -6332,7 +6351,7 @@ fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     Ok(Value::Undefined)
 }
 
-fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+pub(crate) fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);

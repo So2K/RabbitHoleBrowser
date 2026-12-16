@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 /// Result of the script and its console output, in one string.
 fn run(src: &str, stress: u8, gc: bool, jit: Option<u32>) -> String {
-    HOOK_COLLECTS.with(|c| c.set([0; 4]));
+    HOOK_COLLECTS.with(|c| c.set([0; 8]));
     let mut realm = Realm::new();
     realm.gc_enabled = gc;
     realm.gcx.stress = stress;

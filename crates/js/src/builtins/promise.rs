@@ -258,8 +258,22 @@ impl Realm {
     pub(crate) fn run_reaction(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {
         if let Some((f, data)) = reaction.native {
             // Call through a temporary native function so `current_native` captures work.
+            // An async function's continuation runs all its script inside this native: it lets the collector
+            // run (it keeps what it holds reachable from the function it was called through, its argument
+            // and the roots `async_function_step` makes). Other continuations keep the collector out.
+            let async_fn = (f as usize == crate::vm::on_await_fulfilled as usize || f as usize == crate::vm::on_await_rejected as usize)
+                && data.as_object().is_some_and(|g| matches!(&self.obj(g).kind, ObjectKind::Generator(gd) if gd.promise.is_some()));
             let nf = self.new_native_function_full("", 1, f, None, vec![data], false);
-            self.call(Value::Object(nf), Value::Undefined, &[argument])?;
+            if async_fn {
+                self.set_gc_safe(nf);
+            }
+            // The temporary native is referenced only from here and, while a native it calls runs, from
+            // `call_native`'s saved callee: neither is a root, and its captures hold the generator.
+            let mark = self.native_roots.len();
+            self.native_roots.push(Value::Object(nf));
+            let r = self.call(Value::Object(nf), Value::Undefined, &[argument]);
+            self.native_roots.truncate(mark);
+            r?;
             return Ok(());
         }
         let is_reject = reaction.is_reject;
