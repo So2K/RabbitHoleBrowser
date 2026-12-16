@@ -849,7 +849,7 @@ fn local_frames_of_a_remote_child_post_to_remote_ancestors() {
     let (mut child, _) = isolated(CHILD);
     child.set_remote_parent(a.ancestors.clone(), false, false);
     let mut child_page = child.load_html(r#"<iframe srcdoc="<script>top.postMessage('deep','*')</script>"></iframe>
-        <script>top.postMessage('R0','*')</script>"#, url(CHILD), VIEW);
+        <script>top.postMessage('root','*')</script>"#, url(CHILD), VIEW);
     child.tick(&mut child_page);
     child.tick(&mut child_page);
     let out = child.take_remote_messages();
