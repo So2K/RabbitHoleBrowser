@@ -218,6 +218,10 @@ pub fn script_budget(bytes: usize) -> std::time::Duration {
 /// call (they stay due, so the embedder calls again right away).
 pub const TICK_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Least time due timers get in a call whose slice the fetch completions
+/// already used (one timer task at least).
+const TIMERS_MIN_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
+
 /// Extra data carried by a dispatched event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventDetail {
@@ -1198,11 +1202,14 @@ impl ScriptHost {
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id. Fetch completions
             // may have used the whole slice: a due timer still gets one
-            // task per call, so a backlog of completions does not starve
-            // timers until it is gone.
+            // task per call (and a short slice), so a backlog of completions does
+            // not starve timers until it is gone.
             let mut timers_run = 0usize;
+            let timers_start = std::time::Instant::now();
             loop {
-                if ran && timers_run > 0 && std::time::Instant::now() >= slice_end {
+                if ran && timers_run > 0 && std::time::Instant::now() >= slice_end
+                    && timers_start.elapsed() >= TIMERS_MIN_SLICE
+                {
                     // Yield to the event loop (input, rendering); the timers
                     // still due run on the next call.
                     break;
