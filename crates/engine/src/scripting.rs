@@ -1744,6 +1744,9 @@ pub struct ScriptOutcome {
     pub scroll_to: Option<(f32, f32)>,
 }
 
+/// Calls of the engine's task pump (a measure of how often a page is woken).
+pub static TICK_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Engine {
     /// Run classic and deferred scripts, then fire DOMContentLoaded.
     /// Pending async scripts and their load events finish in later ticks.
@@ -2185,6 +2188,7 @@ impl Engine {
     }
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
