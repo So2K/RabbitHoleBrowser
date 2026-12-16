@@ -196,3 +196,34 @@ fn only_a_requested_cycle_compacts() {
     while r.gc_idle(Instant::now() + Duration::from_millis(20)) {}
     assert!(r.last_compaction().is_some());
 }
+
+#[test]
+fn paced_cycles_of_a_big_heap_share_strings_between_tasks() {
+    if stress() || std::env::var_os("RH_NO_PACED_COMPACT").is_some() {
+        return;
+    }
+    for jit in modes() {
+        let mut r = realm(jit);
+        let build = r#"
+var keep = [];
+for (var i = 0; i < 150000; i++) keep.push({ id: i, name: "nm" + (i % 10) + "-" + (i % 3) });
+"built"
+"#;
+        assert_eq!(show(&mut r, build), "built");
+        // Garbage makes paced cycles; the pass runs in slices between them.
+        let churn = r#"
+var junk = 0;
+for (var round = 0; round < 400; round++) { for (var j = 0; j < 5000; j++) { var o = { a: j, b: [j] }; junk += o.b[0]; } }
+junk
+"#;
+        let _ = show(&mut r, churn);
+        let stats = r.last_compaction().expect("a compaction pass finished");
+        assert!(stats.strings_shared > 0, "{stats:?}");
+        let check = r#"
+var same = keep[0].name === keep[30].name, ok = keep[7].name === "nm7-1";
+var distinct = {}; for (var i = 0; i < keep.length; i++) distinct[keep[i].name] = 1;
+[same, ok, Object.keys(distinct).length, keep[149999].name].join(",")
+"#;
+        assert_eq!(show(&mut r, check), "true,true,30,nm9-2");
+    }
+}

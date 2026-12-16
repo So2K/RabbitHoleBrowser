@@ -224,6 +224,16 @@ const GC_GROWTH: usize = 200;
 /// During a collection cycle, a slice runs once the program allocated this
 /// many objects or bytes since the previous one.
 const GC_SLICE_OBJECTS: usize = 2048;
+/// A cycle that leaves at least this many live objects starts a compaction pass...
+const PACED_COMPACT_MIN_LIVE: usize = 100_000;
+/// ...when its number is a multiple of this.
+const PACED_COMPACT_EVERY: u32 = 2;
+
+/// Whether the compaction pass also follows paced cycles (`RH_NO_PACED_COMPACT` turns it off).
+fn paced_compaction_enabled() -> bool {
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_NO_PACED_COMPACT").is_none());
+    ON.with(|o| *o)
+}
 const GC_SLICE_BYTES: isize = 512 << 10;
 /// Idle time shorter than this is left alone.
 /// A cycle that frees at least this many objects, leaving at most an eighth of the table alive, is followed by one more.
@@ -430,6 +440,8 @@ pub struct Realm {
     /// has work left (see [`crate::heap::Compactor`]); and the result of the
     /// last finished pass.
     compactor: Option<Box<crate::heap::Compactor>>,
+    /// `Heap::allocated_total` when the paced compaction last ran a slice.
+    compact_alloc: usize,
     last_compaction: Option<crate::heap::CompactStats>,
     pub gc_bytes_budget: isize,
     /// Incremental collector pacing (see [`Realm::maybe_gc`]).
@@ -764,6 +776,7 @@ impl Realm {
             gc_followup_enabled: false,
             gc_followup: false,
             compactor: None,
+            compact_alloc: 0,
             last_compaction: None,
             gc_bytes_budget: GC_MIN_BYTES,
             gcx: GcPacing::from_env(),
@@ -1452,6 +1465,13 @@ impl Realm {
                 self.gc_bytes_base + self.gc_bytes_budget,
             );
         }
+        // A big heap that is never idle gets its equal strings shared and
+        // its vector slack trimmed in small slices between tasks, after
+        // every few cycles (see `paced_compaction`); no cold-code flush.
+        if self.compactor.is_none() && !self.gc_idle_requested && self.heap.live_count >= PACED_COMPACT_MIN_LIVE && self.heap.gc_cycles % PACED_COMPACT_EVERY == 0 && paced_compaction_enabled() {
+            self.compactor = Some(Box::new(crate::heap::Compactor::new()));
+            self.compact_alloc = self.heap.allocated_total;
+        }
         self.gc_bytes_base = in_use;
         self.gc_trim_pending = true;
         self.gc_external_bytes = 0;
@@ -1583,8 +1603,15 @@ impl Realm {
             return;
         }
         if self.heap.phase() != crate::heap::GcPhase::Idle {
+            if self.compactor.is_some() {
+                // A cycle started: the pass restarts after a later one.
+                self.compactor = None;
+            }
             self.gc_pace();
             return;
+        }
+        if self.compactor.is_some() && self.heap.allocated_total - self.compact_alloc >= GC_SLICE_OBJECTS && !self.gc_due(1, 1) {
+            self.paced_compaction_slice();
         }
         if !self.gc_due(1, 1) || self.gcx.no_gc {
             return;
@@ -1595,6 +1622,21 @@ impl Realm {
         }
         let slice = self.gcx.slice;
         self.gc_slice(crate::heap::GcBudget::until(std::time::Instant::now() + slice), false);
+    }
+
+    /// One short slice of the compaction pass started after a paced cycle
+    /// (shares equal strings, trims vector slack). Runs only between
+    /// cycles, never flushes code.
+    #[cold]
+    fn paced_compaction_slice(&mut self) {
+        let Some(mut c) = self.compactor.take() else { return };
+        self.compact_alloc = self.heap.allocated_total;
+        let done = self.heap.compact_step(&mut c, &mut crate::heap::GcBudget::until(std::time::Instant::now() + std::time::Duration::from_micros(500)));
+        if done {
+            self.last_compaction = Some(c.stats);
+        } else {
+            self.compactor = Some(c);
+        }
     }
 
     /// During a cycle: a slice once the program allocated enough since the
