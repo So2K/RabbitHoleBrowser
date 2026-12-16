@@ -1227,7 +1227,14 @@ impl Realm {
         while let Some(v) = self.iterator_step(&it, &next)? {
             if let Err(e) = f(self, v, i) {
                 if !self.terminating {
+                    // Closing the iterator runs script (a generator's `finally`, a user `return()`) while the
+                    // error is held here only.
+                    let mark = self.native_roots.len();
+                    self.native_roots.push(e.clone());
+                    #[cfg(test)]
+                    self.test_collect_here(7);
                     let _ = self.iterator_close(&it);
+                    self.native_roots.truncate(mark);
                 }
                 return Err(e);
             }

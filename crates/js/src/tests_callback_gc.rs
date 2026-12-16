@@ -131,3 +131,46 @@ fn array_from_keeps_what_the_mapper_the_iterator_and_the_getters_produce() {
         7,
     );
 }
+
+#[test]
+fn array_from_on_a_subclass_keeps_the_iterator_method_while_its_constructor_runs() {
+    // `Array.from.call(Ctor, src)`: the constructor allocates (and can collect) before the iterator method
+    // that a getter produced is called; the method is held by Rust only.
+    same(
+        r#"
+        var out = [];
+        function junk(n) { var j = []; for (var q = 0; q < 250; q++) j.push({ q: q, n: [n] }); return j; }
+        function Ctor() { junk(1); var o = []; o.made = junk(2).length; return o; }
+        for (var round = 0; round < 4; round++) {
+          var src = { get [Symbol.iterator]() {
+            var fresh = function () { var n = 0; return { next: function () { junk(n); return { done: n >= 5, value: n++ }; } }; };
+            return fresh;
+          } };
+          var r = Array.from.call(Ctor, src);
+          out.push(r.length + ':' + r.made + ':' + r.join(''));
+        }
+        console.log(out.join('|'));
+        "done"
+        "#,
+        7,
+    );
+}
+
+#[test]
+fn a_mapper_error_survives_closing_a_generator_whose_finally_allocates() {
+    same(
+        r#"
+        var out = [];
+        function junk(n) { var j = []; for (var q = 0; q < 250; q++) j.push({ q: q, n: [n] }); return j; }
+        function* gen() { try { yield 1; yield 2; yield 3; } finally { junk(9); out.push('closed'); } }
+        for (var i = 0; i < 4; i++) {
+          try {
+            Array.from(gen(), function (v) { junk(v); if (v === 2) { var e = new Error('mapper' + i + ':' + junk(3).length); e.extra = junk(4); throw e; } return v; });
+          } catch (e) { out.push(e.message + ':' + e.extra.length); }
+        }
+        console.log(out.join('|'));
+        "done"
+        "#,
+        7,
+    );
+}

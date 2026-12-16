@@ -122,6 +122,8 @@ fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     }
     let plain = this.as_object() == Some(realm.intrinsics.array_ctor) || !realm.is_constructor(&this);
     if let Some(method) = realm.get_method(source.clone(), PropertyKey::Symbol(SYM_ITERATOR))? {
+        // The method is held here only: for a subclass the constructor runs script before it is called.
+        realm.native_root(method.clone());
         if plain {
             // A fresh array: defining its elements is unobservable, so
             // collect first (mapping as we go, closing on errors).
@@ -157,6 +159,8 @@ fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         }
         let a = realm.construct(this, &[], Value::Undefined)?;
         realm.native_root(a.clone());
+        #[cfg(test)]
+        realm.test_collect_here(7);
         let Some(aid) = a.as_object() else { return realm.type_error("Array.from: constructor did not return an object") };
         let mut count = 0usize;
         let (it, next) = realm.get_iterator_from_method(source, method)?;
