@@ -245,31 +245,43 @@ impl Page {
     /// Run a full garbage collection in the page's script heap (and its
     /// frames'). Returns the objects freed.
     pub fn collect_garbage(&mut self) -> usize {
+        let mut heaps: HashSet<usize> = HashSet::new();
+        self.collect_garbage_in(&mut heaps)
+    }
+
+    /// Frames of one page may share its script heap (a same-origin frame's realm lives in the page's
+    /// agent): each heap is collected once, however many pages use it.
+    fn collect_garbage_in(&mut self, heaps: &mut HashSet<usize>) -> usize {
         let mut freed = 0;
         if let Some(host) = self.script.host.as_mut() {
-            freed += host.realm().gc_and_shrink();
+            let realm = host.realm();
+            if heaps.insert(&realm.heap as *const _ as usize) {
+                freed += realm.gc_and_shrink();
+            }
             freed += host.collect_workers();
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {
-                freed += p.collect_garbage();
+                freed += p.collect_garbage_in(heaps);
             }
         }
         freed
     }
 
-    /// Memory trim: a full collection, then the whole compaction pass (equal
-    /// strings shared, spare room of property and element vectors given
-    /// back) in one go, in the page's script heap and its frames'. Meant
-    /// for a hidden app: the pass takes a few hundred milliseconds on a
-    /// large heap. Returns the objects freed.
     pub fn compact_garbage(&mut self) -> usize {
+        let mut heaps: HashSet<usize> = HashSet::new();
+        self.compact_garbage_in(&mut heaps)
+    }
+
+    fn compact_garbage_in(&mut self, heaps: &mut HashSet<usize>) -> usize {
         let mut freed = 0;
         if let Some(host) = self.script.host.as_mut() {
             let realm = host.realm();
-            let before = realm.heap_report().0;
-            realm.compact_now();
-            freed += before.saturating_sub(realm.heap_report().0);
+            if heaps.insert(&realm.heap as *const _ as usize) {
+                let before = realm.heap_report().0;
+                realm.compact_now();
+                freed += before.saturating_sub(realm.heap_report().0);
+            }
             // Workers get the collection and table trim but not the compaction
             // pass (it trims property vectors, which needs the prototype-epoch
             // fix of the watched-map trim in every realm it runs in).
@@ -277,7 +289,7 @@ impl Page {
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {
-                freed += p.compact_garbage();
+                freed += p.compact_garbage_in(heaps);
             }
         }
         freed
