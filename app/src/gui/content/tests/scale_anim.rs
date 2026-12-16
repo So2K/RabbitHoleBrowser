@@ -34,7 +34,7 @@ fn page(animated: bool) -> String {
     let anim = if animated { "animation:grow 400ms linear forwards" } else { "" };
     format!(
         "<!doctype html><html><head><style>@keyframes grow{{from{{width:140px;height:140px}}to{{width:100px;height:100px}}}}\
-         img{{display:block;margin:20px;width:100px;height:100px;{anim}}}</style></head><body style='margin:0'><img src='{}'></body></html>",
+         img{{display:block;margin:20px;width:100px;height:100px;{anim}}}</style></head><body style='margin:0'><div style='border-radius:10px;overflow:hidden;width:300px'><img src='{}'></div></body></html>",
         picture()
     )
 }
@@ -62,6 +62,9 @@ fn an_animated_image_size_settles_to_the_exact_static_picture() {
     if let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) { frames.push(f); }
     frames.extend(frames_for(&rx, tab, Duration::from_millis(2500)));
     assert!(frames.len() >= 5, "only {} frames for a 400 ms size animation", frames.len());
+    // (A rounded clip is active, as on real pages: the quicker scaling must still be used.)
+    let drawn = rabbithole_engine::gfx::canvas_ext::FAST_BILINEAR_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(drawn > 0, "the animated image was never drawn with the quicker scaling");
     let last = frames.last().unwrap();
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);

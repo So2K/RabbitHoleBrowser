@@ -1070,6 +1070,7 @@ impl Canvas {
     /// partly transparent pixels use the general bilinear sampler.
     fn draw_bilinear_fixed(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32, mask: Option<&Mask>) {
         use crate::canvas::span_coverage;
+        FAST_BILINEAR_DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (sx, sy) = (src.w / d.w, src.h / d.h);
         let (width, height) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
         let (iw, ih) = (image.width as usize, image.height as usize);
@@ -1869,6 +1870,10 @@ pub fn image_fast_enabled() -> bool {
     static ENV_OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*ENV_OFF.get_or_init(|| std::env::var_os("RH_NO_IMAGE_FAST").is_some()) && !IMAGE_FAST_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
+
+/// Draws made with the animated-scale bilinear sampler (tests).
+#[doc(hidden)]
+pub static FAST_BILINEAR_DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Test hook: force the per-pixel path.
 #[doc(hidden)]
