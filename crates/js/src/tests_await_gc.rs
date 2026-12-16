@@ -36,8 +36,9 @@ fn run(src: &str, stress: u8, gc: bool, jit: Option<u32>) -> String {
     format!("{head}\n{console}")
 }
 
-/// `reach`: the hook points (4: the step returned, 5: it awaited or threw) that must really see a collection.
-fn same(src: &str, reach: [bool; 2]) {
+/// `reach`: the hook points (4: the step returned, 5: it awaited or threw) that must really see a collection;
+/// `extra`: other points (7: the error of an await whose promise resolution threw) that must too.
+fn same_with(src: &str, reach: [bool; 2], extra: &[usize]) {
     let plain = run(src, 0, false, None);
     assert!(plain.starts_with("ok"), "the program itself fails:\n{plain}");
     for (stress, label) in [(GC_STRESS_FULL, "full"), (GC_STRESS_INCREMENTAL, "incremental")] {
@@ -47,12 +48,19 @@ fn same(src: &str, reach: [bool; 2]) {
             for i in 0..2 {
                 assert!(!reach[i] || made[4 + i] > 0, "{label} stress: no collection at point {} ({made:?}); the continuation blocks the collector:\n{src}", 4 + i);
             }
+            for &p in extra {
+                assert!(made[p] > 0, "{label} stress: no collection at point {p} ({made:?}):\n{src}");
+            }
         }
         #[cfg(feature = "jit")]
         for t in [0, 3] {
             assert_eq!(run(src, stress, true, Some(t)), plain, "{label} stress with the baseline compiler (threshold {t}) differs for:\n{src}");
         }
     }
+}
+
+fn same(src: &str, reach: [bool; 2]) {
+    same_with(src, reach, &[]);
 }
 
 #[test]
@@ -107,5 +115,48 @@ fn a_value_returned_or_thrown_by_an_async_function_survives_settling_it() {
         "done"
         "#,
         [true, true],
+    );
+}
+
+#[test]
+fn an_error_thrown_while_resolving_an_awaited_promise_survives_the_resume() {
+    // `await p` reads `p.constructor` (a getter here, which allocates and throws): the error object is held
+    // by Rust only until the generator resumes with it.
+    same_with(
+        r#"
+        var results = [];
+        async function f(i) {
+          var p = Promise.resolve(i);
+          Object.defineProperty(p, 'constructor', { get: function () { var j = []; for (var q = 0; q < 250; q++) j.push({ q: q, a: [i] }); throw new Error('ctor' + i + ':' + j.length + ':' + j[5].q); } });
+          try { await p; return 'no error'; } catch (e) { var more = []; for (var q = 0; q < 100; q++) more.push([q]); return e.message + '/' + more.length; }
+        }
+        for (var i = 0; i < 6; i++) f(i).then(function (v) { results.push(v); });
+        Promise.resolve().then(function () { return 0; }).then(function () { return 0; }).then(function () { results.sort(); console.log(results.join('|')); });
+        "done"
+        "#,
+        [false, false],
+        &[7],
+    );
+}
+
+#[test]
+fn an_async_function_returning_a_proxy_keeps_itself_alive_while_its_promise_resolves() {
+    // The first step runs from the interpreter, with no native on the stack: resolving the returned proxy
+    // reads its `then` through a trap that allocates, and the function's generator and promise are held by
+    // Rust only until the promise is settled.
+    same(
+        r#"
+        var results = [];
+        function junk(n) { var j = []; for (var q = 0; q < 250; q++) j.push({ q: q, n: [n] }); return j; }
+        function g(i) {
+          return (async function () {
+            return new Proxy({}, { get: function (t, k) { junk(i); return k === 'then' ? function (res) { junk(i); res('p' + i); } : undefined; } });
+          })();
+        }
+        for (var i = 0; i < 6; i++) g(i).then(function (v) { results.push(v); });
+        Promise.resolve().then(function () { return 0; }).then(function () { return 0; }).then(function () { results.sort(); console.log(results.join('|')); });
+        "done"
+        "#,
+        [true, false],
     );
 }

@@ -1475,20 +1475,20 @@ impl Realm {
             Some(p) => p,
             None => return,
         };
-        // This runs inside the `gc_safe` await continuation (see `Realm::run_reaction`): what the step
-        // produces is held here only, and settling a promise can run script (`then` getters), so it
-        // is rooted for the duration.
-        let step = self.generator_resume_raw(gen, mode, value);
+        // The collector can run while this step does (in an await continuation, and in the interpreter on the
+        // first step): the generator, its promise and the value that resumes it are held here only, and so is what
+        // the step produces; settling a promise can run script (`then` and `constructor` getters, proxy traps).
         let mark = self.native_roots.len();
+        self.native_roots.push(Value::Object(gen));
+        self.native_roots.push(Value::Object(promise));
+        self.native_roots.push(value.clone());
+        let step = self.generator_resume_raw(gen, mode, value);
         match &step {
             Ok(Step::Return(v)) | Ok(Step::Await(v)) | Ok(Step::Yield(v)) | Err(v) => self.native_roots.push(v.clone()),
         }
-        // Tests: a full collection exactly here, but only when `gen` is held by the await continuation we run in
-        // (called from anywhere else, nothing but this function's locals refers to it yet).
+        // Tests: a full collection exactly here, where the step's result is held by the roots above only.
         #[cfg(test)]
-        if self.current_callee.is_some_and(|f| self.native_captures(f).first().and_then(|v| v.as_object()) == Some(gen)) {
-            self.test_collect_here(if matches!(step, Ok(Step::Return(_))) { 4 } else { 5 });
-        }
+        self.test_collect_here(if matches!(step, Ok(Step::Return(_))) { 4 } else { 5 });
         match step {
             Ok(Step::Return(v)) => self.resolve_promise(promise, v),
             Ok(Step::Await(v)) | Ok(Step::Yield(v)) => self.await_value(gen, v),
@@ -1504,13 +1504,24 @@ impl Realm {
         let p = match crate::builtins::promise::promise_resolve(self, v) {
             Ok(p) => p,
             Err(e) => {
+                // The error is held here only while the generator resumes with it (the resume can collect).
                 self.native_roots.truncate(mark);
+                self.native_roots.push(e.clone());
+                #[cfg(test)]
+                self.test_collect_here(7);
                 self.async_step_dispatch(gen, ResumeMode::Throw, e);
+                self.native_roots.truncate(mark);
                 return;
             }
         };
         self.native_roots.truncate(mark);
-        crate::builtins::promise::perform_then_native(self, p, on_await_fulfilled, on_await_rejected, Value::Object(gen));
+        // An async function's continuation runs its script inside the native; an async generator's does not.
+        let async_fn = matches!(&self.obj(gen).kind, ObjectKind::Generator(g) if g.promise.is_some());
+        if async_fn {
+            crate::builtins::promise::perform_then_native_gc_safe(self, p, on_await_fulfilled, on_await_rejected, Value::Object(gen));
+        } else {
+            crate::builtins::promise::perform_then_native(self, p, on_await_fulfilled, on_await_rejected, Value::Object(gen));
+        }
     }
 
     pub(crate) fn async_step_dispatch(&mut self, gen: ObjectId, mode: ResumeMode, value: Value) {
@@ -6342,7 +6353,7 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
 }
 
 /// Promise reaction used by `await`: resume the generator with the value.
-pub(crate) fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);
@@ -6351,7 +6362,7 @@ pub(crate) fn on_await_fulfilled(realm: &mut Realm, _this: Value, args: &[Value]
     Ok(Value::Undefined)
 }
 
-pub(crate) fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn on_await_rejected(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let gen = realm.current_native().and_then(|f| realm.native_captures(f).first().cloned());
     if let Some(V::Object(g)) = gen.as_ref().map(Value::v) {
         let v = args.first().cloned().unwrap_or(Value::Undefined);

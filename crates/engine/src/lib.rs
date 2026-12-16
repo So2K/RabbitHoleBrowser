@@ -258,7 +258,7 @@ impl Page {
             if heaps.insert(&realm.heap as *const _ as usize) {
                 freed += realm.gc_and_shrink();
             }
-            freed += host.collect_workers();
+            freed += host.collect_workers_in(heaps);
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {
@@ -285,7 +285,7 @@ impl Page {
             // Workers get the collection and table trim but not the compaction
             // pass (it trims property vectors, which needs the prototype-epoch
             // fix of the watched-map trim in every realm it runs in).
-            freed += host.collect_workers();
+            freed += host.collect_workers_in(heaps);
         }
         for child in self.frames.children.iter_mut() {
             if let Some(p) = child.page.as_mut() {

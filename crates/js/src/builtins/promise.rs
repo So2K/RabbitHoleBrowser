@@ -201,8 +201,8 @@ pub fn promise_resolve(realm: &mut Realm, v: Value) -> JsResult<ObjectId> {
 
 /// Attach reactions; `capability` is the derived promise (if any).
 fn perform_then(realm: &mut Realm, promise: ObjectId, on_fulfilled: Option<Value>, on_rejected: Option<Value>, capability: Option<(Value, Value, Value)>) {
-    let fr = PromiseReaction { handler: on_fulfilled, capability: capability.clone(), native: None, is_reject: false };
-    let rr = PromiseReaction { handler: on_rejected, capability, native: None, is_reject: true };
+    let fr = PromiseReaction { handler: on_fulfilled, capability: capability.clone(), native: None, native_gc_safe: false, is_reject: false };
+    let rr = PromiseReaction { handler: on_rejected, capability, native: None, native_gc_safe: false, is_reject: true };
     attach_reactions(realm, promise, fr, rr);
 }
 
@@ -249,8 +249,19 @@ fn attach_reactions(realm: &mut Realm, promise: ObjectId, fr: PromiseReaction, r
 /// Native-continuation `then` used by `await`: `on_ok(value)` / `on_err(reason)`
 /// are called with `data` as the first capture of a temporary native function.
 pub fn perform_then_native(realm: &mut Realm, promise: ObjectId, on_ok: NativeFn, on_err: NativeFn, data: Value) {
-    let fr = PromiseReaction { handler: None, capability: None, native: Some((on_ok, data.clone())), is_reject: false };
-    let rr = PromiseReaction { handler: None, capability: None, native: Some((on_err, data)), is_reject: true };
+    perform_then_native_with(realm, promise, on_ok, on_err, data, false);
+}
+
+/// Like [`perform_then_native`], for a continuation that lets the collector run while it calls into script:
+/// it must keep what it holds reachable from the function it is called through, its argument and the
+/// roots it makes (see `NativeFunction::gc_safe`).
+pub(crate) fn perform_then_native_gc_safe(realm: &mut Realm, promise: ObjectId, on_ok: NativeFn, on_err: NativeFn, data: Value) {
+    perform_then_native_with(realm, promise, on_ok, on_err, data, true);
+}
+
+fn perform_then_native_with(realm: &mut Realm, promise: ObjectId, on_ok: NativeFn, on_err: NativeFn, data: Value, gc_safe: bool) {
+    let fr = PromiseReaction { handler: None, capability: None, native: Some((on_ok, data.clone())), native_gc_safe: gc_safe, is_reject: false };
+    let rr = PromiseReaction { handler: None, capability: None, native: Some((on_err, data)), native_gc_safe: gc_safe, is_reject: true };
     attach_reactions(realm, promise, fr, rr);
 }
 
@@ -258,11 +269,9 @@ impl Realm {
     pub(crate) fn run_reaction(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {
         if let Some((f, data)) = reaction.native {
             // Call through a temporary native function so `current_native` captures work.
-            // An async function's continuation runs all its script inside this native: it lets the collector
-            // run (it keeps what it holds reachable from the function it was called through, its argument
-            // and the roots `async_function_step` makes). Other continuations keep the collector out.
-            let async_fn = (f as usize == crate::vm::on_await_fulfilled as usize || f as usize == crate::vm::on_await_rejected as usize)
-                && data.as_object().is_some_and(|g| matches!(&self.obj(g).kind, ObjectKind::Generator(gd) if gd.promise.is_some()));
+            // An async function's await continuation runs all the script of the function inside this native: it
+            // lets the collector run (`native_gc_safe`, see `perform_then_native_gc_safe`).
+            let async_fn = reaction.native_gc_safe;
             let nf = self.new_native_function_full("", 1, f, None, vec![data], false);
             if async_fn {
                 self.set_gc_safe(nf);

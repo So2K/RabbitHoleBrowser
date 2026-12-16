@@ -401,6 +401,8 @@ pub struct PromiseReaction {
     pub capability: Option<(Value, Value, Value)>,
     /// Native continuation (used by await / host): receives the value.
     pub native: Option<(crate::heap::NativeFn, Value)>,
+    /// The native continuation lets the collector run while it calls into script (see `NativeFunction::gc_safe`).
+    pub native_gc_safe: bool,
     /// True for reject reactions (pass-through rethrows).
     pub is_reject: bool,
 }

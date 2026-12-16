@@ -371,9 +371,14 @@ impl ScriptHost {
     /// memory trim or report. Returns the objects freed. Object ids do not
     /// move (no compaction pass: see `Page::compact_garbage`).
     pub fn collect_workers(&mut self) -> usize {
+        self.collect_workers_in(&mut std::collections::HashSet::new())
+    }
+
+    /// [`ScriptHost::collect_workers`], collecting each heap only once however many hosts of a page reach it.
+    pub fn collect_workers_in(&mut self, heaps: &mut std::collections::HashSet<usize>) -> usize {
         let mut freed = 0;
         self.for_each_worker_realm(&mut |_, realm| {
-            if realm.frames.is_empty() && realm.native_depth == 0 && realm.gc_block == 0 {
+            if realm.frames.is_empty() && realm.native_depth == 0 && realm.gc_block == 0 && heaps.insert(&realm.heap as *const _ as usize) {
                 freed += realm.gc_and_shrink();
             }
         });
