@@ -1503,7 +1503,7 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
 /// covering the `w`x`h` device canvas drawn at `scale`.
 fn opaque_cover(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> bool {
     let [DisplayItem::PushFixed, DisplayItem::Rect { rect, color, radius }, ..] = items else { return false };
-    color.a == 255 && *radius <= 0.5 && rect.x * scale <= 0.0 && rect.y * scale <= 0.0
+    color.a == 255 && *radius == 0.0 && rect.x * scale <= 0.0 && rect.y * scale <= 0.0
         && (rect.x + rect.w) * scale >= w as f32 && (rect.y + rect.h) * scale >= h as f32
 }
 
@@ -3534,6 +3534,10 @@ mod opaque_fixed_layer_tests {
         short[1] = rect(0.0, 0.0, cw, h as f32 / scale - 2.0, Color::rgb(240, 240, 235));
         assert!(!opaque_cover(&short, w, h, scale));
         same(&PageLayer::fixed(&short, w, h, scale, &fonts), &two_rasters(&short, w, h, scale));
+        // Rounded corners (even 0.5 px) leave the corner pixels uncovered.
+        let mut round = items.clone();
+        round[1] = DisplayItem::Rect { rect: Rect::new(0.0, 0.0, cw, ch), color: Color::rgb(240, 240, 235), radius: 0.5 };
+        assert!(!opaque_cover(&round, w, h, scale));
         // A translucent first item, or something before it, is not a cover.
         let mut soft = items.clone();
         soft[1] = rect(0.0, 0.0, cw, ch, Color::rgba(240, 240, 235, 200));

@@ -211,8 +211,8 @@ pub(crate) static TEST_PAINT_STATS: std::sync::Mutex<Vec<(u64, PaintStats)>> = s
 /// What the last frame sent to the UI looked like, to recognise a paint that
 /// would send the same frame again (timers and animations that change nothing visible).
 struct LastSent {
-    /// Addresses of the frame's layers (a reused layer keeps its `Arc`).
-    layers: Vec<usize>,
+    /// The frame's layers (a reused layer keeps its `Arc`; held so an address is never reused).
+    layers: Vec<Arc<PageLayer>>,
     origin: (f32, f32),
     scale: f32,
     scroll: (f32, f32),
@@ -2284,13 +2284,17 @@ impl Worker {
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
         page.incr.video_frame_pending = false;
-        // UI highlights and carets go above the page's own layers.
+        // UI highlights and carets go above the page's own layers. A frame with
+        // any of them, or with layers merged or flattened into its pixels, is
+        // never taken for a repeat of the last one.
+        let mut pure_frame = plan.is_some();
         if plan.is_none() {
             self.paint_overlays(&mut frame_canvas, Overlays::All, origin, (origin.0 - sx, origin.1 - sy));
         } else {
             // Rings of fixed elements stay with them; the rest scrolls.
             for (part, height, motion) in [(Overlays::Scrolling, h, LayerMotion::Scroll), (Overlays::Fixed, self.view.height, LayerMotion::Fixed)] {
                 let Some((top, bottom)) = self.overlay_rows(part, origin, (0.0, 0.0), height) else { continue };
+                pure_frame = false;
                 let dy = top as f32 / s;
                 let overlays = PageLayer::from_rows(w, top, bottom - top, motion, |c| self.paint_overlays(c, part, (origin.0, origin.1 + dy), (0.0, dy)));
                 if !overlays.is_empty() { layers.push(Arc::new(overlays)); }
@@ -2308,6 +2312,7 @@ impl Worker {
         let frame_pixels = match frame_pixels {
             Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
                 merged = true;
+                pure_frame = false;
                 let t = scrollstats::start();
                 let before: usize = layers.iter().map(|l| l.approx_bytes()).sum();
                 let mut canvas = Canvas::from_pixels(width, height, data);
@@ -2331,6 +2336,8 @@ impl Worker {
         }
         #[cfg(target_os = "android")]
         let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        #[cfg(target_os = "android")]
+        if flattened { pure_frame = false; }
         #[cfg(target_os = "android")]
         if scrollstats::on() && flattened {
             scrollstats::trace(&format!("flatten kib={}", layers.iter().map(|l| l.approx_bytes()).sum::<usize>() >> 10));
@@ -2437,13 +2444,13 @@ impl Worker {
         // scroll, size and children) is not sent again: timers and animations
         // that change nothing visible would copy a whole frame for nothing.
         let sig = LastSent {
-            layers: frame.layers.iter().map(|l| Arc::as_ptr(l) as usize).collect(),
+            layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
         };
-        let same_as_sent = no_pixel_damage && partial_paint && plan_is_some && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
+        let same_as_sent = pure_frame && no_pixel_damage && partial_paint && plan_is_some && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
-            && self.last_sent.as_ref().is_some_and(|l| l.layers == sig.layers && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
+            && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {

@@ -132,3 +132,83 @@ fn a_fixed_wrapped_page_keeps_its_layer_when_the_list_changes_off_canvas() {
     let bad = mismatches(&shown(last), &shown(&want));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
+
+const GIF: &str = "data:image/gif;base64,R0lGODlhPAAoAIEAANweHh4e3CH/C05FVFNDQVBFMi4wAwEAAAAh+QQABAAAACwAAAAAPAAoAAACMoSPqcvtD6OctNqLs968+w+G4kiW5omm6sq27gvH8kzX9o3n+s73/g8MCofEovGI1BUAACH5BAAEAAAALAAAAAA8ACgAAAIyjI+py+0Po5y02ouz3rz7D4biSJbmiabqyrbuC8fyTNf2jef6zvf+DwwKh8Si8YjUFQAAOw==";
+
+fn px(f: &Frame, x: u32, y: u32) -> u32 { shown(f)[(y * VIEW.0 + x) as usize] }
+
+/// Distinct colours of the pixel (x, y) over the frames of a page.
+fn colours(frames: &[Frame], x: u32, y: u32) -> std::collections::BTreeSet<u32> {
+    frames.iter().map(|f| px(f, x, y)).collect()
+}
+
+#[test]
+fn a_focus_ring_from_a_timer_is_sent_and_removed() {
+    let tab = 814;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    let page = |script: &str| page(script).replace("<p style='margin:60px 8px'>content</p>", "<p style='margin:60px 8px'>content</p><input id=i style='margin:20px 8px;width:200px'>");
+    load(&h, &page("setTimeout(function(){document.getElementById('i').focus()},800);setTimeout(function(){document.getElementById('i').blur()},1800)"));
+    let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    let base = first.layers.len();
+    let mut frames = vec![first];
+    frames.extend(frames_for(&rx, tab, Duration::from_millis(3000)));
+    assert!(frames.iter().any(|f| f.layers.len() > base), "no frame carried the focus ring ({} frames, base {base} layers)", frames.len());
+    let last = frames.last().unwrap();
+    assert_eq!(last.layers.len(), base, "the ring is still there after blur()");
+    let want = fresh(tab + 1000, &page(""));
+    let bad = mismatches(&shown(last), &shown(&want));
+    assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint after blur()");
+}
+
+#[test]
+fn an_animated_picture_in_the_body_keeps_changing() {
+    let tab = 815;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &page("").replace("<p style='margin:60px 8px'>content</p>", &format!("<img id=g width=60 height=40 style='position:absolute;left:0;top:100px' src='{GIF}'>")));
+    let mut frames = Vec::new();
+    if let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) { frames.push(f); }
+    frames.extend(frames_for(&rx, tab, Duration::from_millis(2500)));
+    let seen = colours(&frames, 20, 120);
+    assert!(seen.len() >= 2, "the picture never changed over {} frames: {seen:x?}", frames.len());
+}
+
+#[test]
+fn an_animated_picture_in_a_fixed_bar_keeps_changing() {
+    let tab = 816;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &page("").replace("fixed bar</div>", &format!("<img width=60 height=40 style='position:absolute;left:0;top:0' src='{GIF}'></div>")).replace("height:40px;background:#336", "height:60px;background:#336"));
+    let mut frames = Vec::new();
+    if let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) { frames.push(f); }
+    frames.extend(frames_for(&rx, tab, Duration::from_millis(2500)));
+    let seen = colours(&frames, 20, 20);
+    assert!(seen.len() >= 2, "the picture never changed over {} frames: {seen:x?}", frames.len());
+}
+
+#[test]
+fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
+    let tab = 817;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    let change = "document.getElementById('bar').textContent='changed bar text';document.getElementById('bar').style.background='#a33'";
+    load(&h, &page(&format!("setTimeout(function(){{{change}}},1500)")));
+    let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    h.send(ToContent::Scroll { x: 0.0, y: 900.0 });
+    let last = frames_for(&rx, tab, Duration::from_millis(2600)).pop().unwrap_or(first);
+    let (sink2, rx2) = self::sink();
+    let r = spawn(tab + 1000, &sink2);
+    load(&r, &page(change));
+    let Some((_, FromContent::Frame(mut want))) = wait_for(&rx2, tab + 1000, Duration::from_secs(30), is_frame) else { panic!("reference frame") };
+    if let Some(f) = frames_for(&rx2, tab + 1000, Duration::from_millis(500)).pop() { want = f; }
+    r.send(ToContent::Scroll { x: 0.0, y: 900.0 });
+    if let Some(f) = frames_for(&rx2, tab + 1000, Duration::from_millis(1500)).pop() { want = f; }
+    let shown_at = |f: &Frame| {
+        let mut dst = Canvas::new(VIEW.0, VIEW.1);
+        f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, VIEW.0 as f32, VIEW.1 as f32), (0.0, 900.0), 1.0);
+        dst.data
+    };
+    let bad = mismatches(&shown_at(&last), &shown_at(&want));
+    assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint of the changed page at the same scroll");
+}
