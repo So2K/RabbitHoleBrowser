@@ -238,23 +238,87 @@ pub fn damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Optio
     damage_by(old, new, scroll, item_eq)
 }
 
+/// Whether `items` (or a group inside them) draws a picture `shown_new` holds for.
+fn has_picture(items: &[DisplayItem], shown_new: &dyn Fn(&rabbithole_gfx::Image) -> bool) -> bool {
+    use DisplayItem as D;
+    items.iter().any(|it| match it {
+        D::Image { image, .. } | D::ImageTiled { image, .. } => shown_new(image),
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => has_picture(items, shown_new),
+        D::MaskComposite(layers) => layers.iter().any(|(items, ..)| has_picture(items, shown_new)),
+        D::Transform3d(g) => has_picture(&g.items, shown_new),
+        _ => false,
+    })
+}
+
 /// Device-space rectangles of the pictures of `list` for which `shown_new`
 /// holds (an animated picture that changed its frame in place, behind the
-/// same `Arc`): what to repaint when only those pictures changed. `None`
-/// when a picture sits where its place cannot be told (a 3D transform
-/// before it), "repaint everything".
+/// same `Arc`): what to repaint when only those pictures changed.
+///
+/// - A picture inside a `filter`, blend or isolated group damages the whole
+///   group (its bounds, grown by the filter's reach), since the group is
+///   composited from its own offscreen pixels.
+/// - Items that read what is painted below them (`backdrop-filter`, blend
+///   modes) add their own rectangle when it meets the damage so far.
+/// - `None` ("repaint everything") when a picture sits inside a 3D
+///   transform or a mask, or a 3D blended plane could read the damage.
+///
+/// (A picture shared by several pages through one `Arc` advances for all of
+/// them; each page repaints only after its own list reports it.)
 pub fn picture_damage(list: &DisplayList, scroll: (f32, f32), shown_new: impl Fn(&rabbithole_gfx::Image) -> bool) -> Option<Vec<Rect>> {
     use DisplayItem as D;
+    let shown_new: &dyn Fn(&rabbithole_gfx::Image) -> bool = &shown_new;
     let mut st = State::default();
-    let mut out = Vec::new();
+    let mut out: Vec<Rect> = Vec::new();
+    let meets = |out: &[Rect], r: &Rect| out.iter().any(|d| !d.intersect(r).is_empty());
     for it in &list.items {
         match it {
-            D::Transform3d(_) => return None,
             D::Image { image, .. } | D::ImageTiled { image, .. } if shown_new(image) => {
                 for l in &st.layers {
                     out.push(st.to_device(*l, scroll)?);
                 }
                 out.push(st.to_device(item_bounds(it)?, scroll)?);
+            }
+            D::Filtered { bounds, filters, items, .. } if has_picture(items, shown_new) => {
+                let e = crate::filter::spread(filters);
+                for l in &st.layers {
+                    out.push(st.to_device(*l, scroll)?);
+                }
+                out.push(st.to_device(Rect::new(bounds.x - e, bounds.y - e, bounds.w + 2.0 * e, bounds.h + 2.0 * e), scroll)?);
+            }
+            D::Isolated { bounds, items } | D::Blended { bounds, items, .. } if has_picture(items, shown_new) => {
+                for l in &st.layers {
+                    out.push(st.to_device(*l, scroll)?);
+                }
+                out.push(st.to_device(*bounds, scroll)?);
+            }
+            D::Blended { bounds, .. } => {
+                let r = st.to_device(*bounds, scroll)?;
+                if meets(&out, &r) {
+                    out.push(r);
+                }
+            }
+            D::BackdropFilter { rect, filters, .. } => {
+                let e = crate::filter::spread(filters);
+                let r = st.to_device(Rect::new(rect.x - e, rect.y - e, rect.w + 2.0 * e, rect.h + 2.0 * e), scroll)?;
+                if meets(&out, &r) {
+                    out.push(r);
+                }
+            }
+            D::LayerBlend(_) => {
+                // Blends the layer being closed with what is below it.
+                if let Some(l) = st.layers.last() {
+                    let r = st.to_device(*l, scroll)?;
+                    if meets(&out, &r) {
+                        out.push(r);
+                    }
+                }
+            }
+            D::LayerMask(items) if has_picture(items, shown_new) => return None,
+            D::MaskComposite(_) if has_picture(std::slice::from_ref(it), shown_new) => return None,
+            D::Transform3d(g) => {
+                if has_picture(&g.items, shown_new) || (g.blend != 0 && !out.is_empty()) {
+                    return None;
+                }
             }
             _ => {}
         }

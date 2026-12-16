@@ -1316,65 +1316,87 @@ impl Engine {
     /// Advance animated images that are on screen. Returns true when a
     /// frame changed (repaint needed).
     pub(crate) fn advance_animations(&self, page: &mut Page) -> bool {
-        use rabbithole_layout::DisplayItem as D;
+        struct Walk {
+            view: Rect,
+            now: Instant,
+            changed: bool,
+            next: Option<Duration>,
+            seen: HashSet<*const Image>,
+            parked: bool,
+            advanced: Vec<usize>,
+        }
+        /// `fixed`: inside fixed layers; `moving`: inside transforms (also
+        /// sticky boxes) and groups, whose items are not at their document place.
+        fn walk(items: &[rabbithole_layout::DisplayItem], w: &mut Walk, fixed: &mut i32, moving: &mut i32) {
+            use rabbithole_layout::DisplayItem as D;
+            for it in items {
+                let (img, rect) = match it {
+                    D::PushFixed => {
+                        *fixed += 1;
+                        continue;
+                    }
+                    D::PopFixed => {
+                        *fixed -= 1;
+                        continue;
+                    }
+                    // A sticky box is a transform in the list: its picture is on
+                    // screen while the page scrolls, whatever its document position.
+                    D::PushTransform(_) => {
+                        *moving += 1;
+                        continue;
+                    }
+                    D::PopTransform => {
+                        *moving -= 1;
+                        continue;
+                    }
+                    // Groups (filters, blending, 3D planes) hold pictures too.
+                    D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } => {
+                        walk(items, w, fixed, moving);
+                        continue;
+                    }
+                    D::Transform3d(g) => {
+                        *moving += 1;
+                        walk(&g.items, w, fixed, moving);
+                        *moving -= 1;
+                        continue;
+                    }
+                    D::Image { image, rect, .. } => (image, *rect),
+                    D::ImageTiled { image, area, .. } => (image, *area),
+                    _ => continue,
+                };
+                if img.anim.is_none() || w.seen.contains(&Arc::as_ptr(img)) {
+                    continue;
+                }
+                // Transforms (also sticky boxes) and fixed layers move items; only
+                // skip clearly off-screen ones outside them.
+                let v = w.view;
+                if *fixed == 0 && *moving == 0 && rect.intersect(&Rect::new(v.x - 200.0, v.y - 200.0, v.w + 400.0, v.h + 400.0)).is_empty() {
+                    w.parked = true;
+                    continue;
+                }
+                w.seen.insert(Arc::as_ptr(img));
+                let (c, n) = img.update_animation(w.now);
+                w.changed |= c;
+                if c {
+                    w.advanced.push(Arc::as_ptr(img) as usize);
+                }
+                if let Some(n) = n {
+                    w.next = Some(w.next.map(|x| x.min(n)).unwrap_or(n));
+                }
+            }
+        }
         let view = Rect::new(page.page_scroll.0, page.page_scroll.1, page.viewport.width, page.viewport.height);
         let now = Instant::now();
-        let mut changed = false;
-        let mut next: Option<Duration> = None;
-        let mut seen: HashSet<*const Image> = HashSet::new();
-        let mut fixed = 0i32;
-        let mut parked = false;
-        let mut moving = 0i32;
-        let mut advanced: Vec<usize> = Vec::new();
-        for it in &page.display_list.items {
-            let (img, rect) = match it {
-                D::PushFixed => {
-                    fixed += 1;
-                    continue;
-                }
-                D::PopFixed => {
-                    fixed -= 1;
-                    continue;
-                }
-                // A sticky box is a transform in the list: its picture is on
-                // screen while the page scrolls, whatever its document position.
-                D::PushTransform(_) => {
-                    moving += 1;
-                    continue;
-                }
-                D::PopTransform => {
-                    moving -= 1;
-                    continue;
-                }
-                D::Image { image, rect, .. } => (image, *rect),
-                D::ImageTiled { image, area, .. } => (image, *area),
-                _ => continue,
-            };
-            if img.anim.is_none() || seen.contains(&Arc::as_ptr(img)) {
-                continue;
-            }
-            // Transforms (also sticky boxes) and fixed layers move items; only
-            // skip clearly off-screen ones outside them.
-            if fixed == 0 && moving == 0 && rect.intersect(&Rect::new(view.x - 200.0, view.y - 200.0, view.w + 400.0, view.h + 400.0)).is_empty() {
-                parked = true;
-                continue;
-            }
-            seen.insert(Arc::as_ptr(img));
-            let (c, n) = img.update_animation(now);
-            changed |= c;
-            if c { advanced.push(Arc::as_ptr(img) as usize); }
-            if let Some(n) = n {
-                next = Some(next.map(|x| x.min(n)).unwrap_or(n));
-            }
-        }
-        page.image_state.next_frame = next.map(|d| now + d.max(Duration::from_millis(16)));
-        page.image_state.animation_parked = parked;
-        if changed {
+        let mut w = Walk { view, now, changed: false, next: None, seen: HashSet::new(), parked: false, advanced: Vec::new() };
+        walk(&page.display_list.items, &mut w, &mut 0, &mut 0);
+        page.image_state.next_frame = w.next.map(|d| now + d.max(Duration::from_millis(16)));
+        page.image_state.animation_parked = w.parked;
+        if w.changed {
             // The list is the same but a picture behind an unchanged `Arc` shows
             // another frame: the next paint's damage is where those pictures are.
-            page.incr.animation_advanced(&advanced);
+            page.incr.animation_advanced(&w.advanced);
         }
-        changed
+        w.changed
     }
 
     /// Memory/paint saver, called after images or layout changed: draws
