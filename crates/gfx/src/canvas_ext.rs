@@ -1033,14 +1033,15 @@ impl Canvas {
                 let mut acc = [0.0f32; 4];
                 for (&k, &w) in used.iter().zip(wy) {
                     let h = &cache[k];
-                    let v = &h.v[i];
                     if h.opaque {
+                        // (An opaque row keeps its sums as three flat arrays.)
                         let w = w * 255.0;
-                        acc[0] += v[0] * w;
-                        acc[1] += v[1] * w;
-                        acc[2] += v[2] * w;
+                        acc[0] += h.flat[i] * w;
+                        acc[1] += h.flat[width + i] * w;
+                        acc[2] += h.flat[2 * width + i] * w;
                         acc[3] += col_weight[i] * w;
                     } else {
+                        let v = &h.v[i];
                         acc[0] += v[0] * w;
                         acc[1] += v[1] * w;
                         acc[2] += v[2] * w;

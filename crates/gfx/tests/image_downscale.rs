@@ -157,3 +157,24 @@ fn masked_draws_match_to_one_level_and_animated_stays_close() {
         assert_eq!(exact[5 * 240 + 5], (30 << 16) | (60 << 8) | 90, "corner outside the clip");
     }
 }
+
+/// Opaque rows next to rows with transparent pixels (a picture with a transparent band): the rows that
+/// meet in one output row are filtered by different branches.
+#[test]
+fn opaque_and_translucent_rows_meet_in_one_output_row() {
+    let (w, h) = (300u32, 260u32);
+    let mut rgba = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let a = if y >= 120 && y < 140 && x % 7 != 0 { 90 } else { 255 };
+            rgba.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, ((x ^ y) & 255) as u8, a]);
+        }
+    }
+    let img = Image::new(w, h, rgba);
+    for (dw, dh) in [(200.0, 170.0), (150.0, 130.0), (240.0, 215.0)] {
+        let dest = Rect::new(3.3, 5.7, dw, dh);
+        let (new, old) = (draw(&img, dest, 1.0, true, 260, 240), draw(&img, dest, 1.0, false, 260, 240));
+        let (max, _) = compare(&new, &old);
+        assert!(max <= 1, "{dw}x{dh}: max difference {max}");
+    }
+}
