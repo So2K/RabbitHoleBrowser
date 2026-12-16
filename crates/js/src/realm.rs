@@ -1603,9 +1603,11 @@ impl Realm {
             return;
         }
         if self.heap.phase() != crate::heap::GcPhase::Idle {
-            if self.compactor.is_some() {
-                // A cycle started: the pass restarts after a later one.
-                self.compactor = None;
+            if let Some(c) = self.compactor.as_mut() {
+                // A cycle started: the pass waits for it (it only runs with
+                // the collector idle) and forgets the strings it remembered,
+                // which a cycle may free.
+                c.forget_strings();
             }
             self.gc_pace();
             return;

@@ -161,6 +161,12 @@ impl Default for Compactor {
 }
 
 impl Compactor {
+    /// Drop the table of canonical strings (the walk's position stays).
+    pub(crate) fn forget_strings(&mut self) {
+        if !self.table.is_empty() {
+            self.table = HashMap::default();
+        }
+    }
     pub fn new() -> Compactor {
         Compactor { cursor: 0, flush: false, table: HashMap::default(), stats: CompactStats::default() }
     }
