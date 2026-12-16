@@ -26,7 +26,7 @@ fn grid(x: u32, y: u32, w: u32, h: u32) -> Vec<(u32, u32)> {
 /// The colours of the page at `points`, as the UI shows frame `f`.
 fn sample(f: &Frame, points: &[(u32, u32)], scale: f32) -> Vec<u32> {
     let (dw, dh) = ((W as f32 * scale) as u32, (H as f32 * scale) as u32);
-    let px = shown(f, 0.0, dw, dh, scale);
+    let px = shown(f, f.scroll.1, dw, dh, scale);
     points.iter().map(|&(x, y)| px[((y as f32 * scale) as u32 * dw + (x as f32 * scale) as u32) as usize]).collect()
 }
 
@@ -195,5 +195,34 @@ fn an_animated_picture_animates_again_after_scrolling_away_and_back() {
             seen.insert(sample(&f, &points, 1.0));
         }
         assert!(seen.len() >= 2, "bar={bar}: the picture never changed over {frames} frames after scrolling away and back");
+    }
+}
+
+/// A picture in a fixed or sticky bar keeps animating while the page is
+/// scrolled down (its document position is far from the viewport).
+#[test]
+fn pictures_in_fixed_and_sticky_bars_keep_animating_while_scrolled() {
+    for (tab, bar_style) in [(844u64, "position:fixed;top:0;left:0"), (845, "position:sticky;top:0")] {
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        let bar = format!("<div style='{bar_style};width:800px;height:60px;background:#336'><img width=60 height=40 src='{GIF}'></div>");
+        load(&h, &html(&bar));
+        let Some((_, FromContent::Frame(_))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+        let settle = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame).is_some() {}
+        };
+        settle(1500);
+        h.send(ToContent::Scroll { x: 0.0, y: 2000.0 });
+        settle(1500);
+        let points = grid(0, 0, 60, 40);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut frames = 0;
+        let end = Instant::now() + Duration::from_millis(2500);
+        while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
+            frames += 1;
+            seen.insert(sample(&f, &points, 1.0));
+        }
+        assert!(seen.len() >= 2, "{bar_style}: the picture never changed over {frames} frames while the page was scrolled");
     }
 }

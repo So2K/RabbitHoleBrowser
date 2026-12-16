@@ -1324,6 +1324,7 @@ impl Engine {
         let mut seen: HashSet<*const Image> = HashSet::new();
         let mut fixed = 0i32;
         let mut parked = false;
+        let mut moving = 0i32;
         for it in &page.display_list.items {
             let (img, rect) = match it {
                 D::PushFixed => {
@@ -1334,19 +1335,30 @@ impl Engine {
                     fixed -= 1;
                     continue;
                 }
+                // A sticky box is a transform in the list: its picture is on
+                // screen while the page scrolls, whatever its document position.
+                D::PushTransform(_) => {
+                    moving += 1;
+                    continue;
+                }
+                D::PopTransform => {
+                    moving -= 1;
+                    continue;
+                }
                 D::Image { image, rect, .. } => (image, *rect),
                 D::ImageTiled { image, area, .. } => (image, *area),
                 _ => continue,
             };
-            if img.anim.is_none() || !seen.insert(Arc::as_ptr(img)) {
+            if img.anim.is_none() || seen.contains(&Arc::as_ptr(img)) {
                 continue;
             }
-            // Transforms may move items; only skip clearly off-screen ones
-            // outside fixed layers.
-            if fixed == 0 && rect.intersect(&Rect::new(view.x - 200.0, view.y - 200.0, view.w + 400.0, view.h + 400.0)).is_empty() {
+            // Transforms (also sticky boxes) and fixed layers move items; only
+            // skip clearly off-screen ones outside them.
+            if fixed == 0 && moving == 0 && rect.intersect(&Rect::new(view.x - 200.0, view.y - 200.0, view.w + 400.0, view.h + 400.0)).is_empty() {
                 parked = true;
                 continue;
             }
+            seen.insert(Arc::as_ptr(img));
             let (c, n) = img.update_animation(now);
             changed |= c;
             if let Some(n) = n {
