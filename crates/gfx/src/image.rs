@@ -42,6 +42,13 @@ pub struct Image {
     pub source: Option<Arc<ImageSource>>,
 }
 
+// Tiles are rastered on other threads from the same display list: its images
+// must be shareable across threads.
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<Image>();
+};
+
 /// The encoded bytes of an image plus the pixel size of its full decode.
 pub struct ImageSource {
     pub bytes: Arc<[u8]>,
