@@ -276,3 +276,99 @@ fn script_changes_and_input_paint_at_once_while_animations_are_throttled() {
     let frames = frames_for(&rx, tab, Duration::from_millis(2000));
     assert!(frames.len() >= 8, "only {} frames for a script that changes the page every 100 ms", frames.len());
 }
+
+fn eval(h: &ContentHandle, rx: &Received, tab: u64, js: &str) -> String {
+    h.send(ToContent::Eval(js.to_string()));
+    match wait_for(rx, tab, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))) {
+        Some((_, FromContent::EvalResult(r))) => r,
+        _ => panic!("no evaluation result"),
+    }
+}
+
+/// While nothing visible changes the animation steps are throttled, but events, `finished`,
+/// `getAnimations()` and `currentTime` stay correct and on time.
+#[test]
+fn throttled_animations_keep_events_promises_and_times() {
+    let tab = 843;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    let html = "<!doctype html><html><head><style>@keyframes slide{from{transform:translateX(0)}to{transform:translateX(200px)}}\
+        .go{animation:slide 600ms linear 2}</style></head><body style='margin:0'>\
+        <div id=m style='visibility:hidden;position:absolute;top:100px;left:0;width:60px;height:40px;background:#c33'></div>\
+        <div style='height:3000px'></div><script>var log=[],m=document.getElementById('m'),t0=0;\
+        function stamp(t,x){log.push(t+':'+Math.round(performance.now()-t0)+(x===undefined?'':':'+x))}\
+        ['animationstart','animationiteration','animationend'].forEach(function(n){m.addEventListener(n,function(e){stamp(n,e.elapsedTime)})});\
+        setTimeout(function(){t0=performance.now();m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
+          a[0].finished.then(function(){stamp('finished')});\
+          setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime))},400);\
+          setTimeout(function(){stamp('after',m.getAnimations().length)},1700)},1500);</script></body></html>";
+    load(&h, html);
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(1500));
+    let before = paints(tab);
+    frames_for(&rx, tab, Duration::from_millis(2400));
+    let during = paints(tab) - before;
+    let log = eval(&h, &rx, tab, "log.join(',')");
+    eprintln!("throttled animation log: {log} ({during} paints in 2.4 s)");
+    let field = |name: &str| -> Vec<(i64, String)> {
+        log.trim_matches(|c| c == '\'' || c == '"').split(',').filter_map(|e| {
+            let mut p = e.split(':');
+            (p.next()? == name).then(|| (p.next().and_then(|v| v.parse().ok()).unwrap_or(-1), p.next().unwrap_or("").to_string()))
+        }).collect()
+    };
+    assert_eq!(field("count").first().map(|c| c.1.clone()), Some("1".into()), "getAnimations() right after starting: {log}");
+    let (start, iter, end) = (field("animationstart"), field("animationiteration"), field("animationend"));
+    assert_eq!((start.len(), iter.len(), end.len()), (1, 1, 1), "events: {log}");
+    assert_eq!((start[0].1.as_str(), iter[0].1.as_str(), end[0].1.as_str()), ("0", "0.6", "1.2"), "elapsedTime of the events: {log}");
+    assert!((0..=250).contains(&start[0].0), "animationstart at {} ms: {log}", start[0].0);
+    assert!((500..=800).contains(&iter[0].0), "animationiteration at {} ms: {log}", iter[0].0);
+    assert!((1150..=1500).contains(&end[0].0), "animationend at {} ms: {log}", end[0].0);
+    let fin = field("finished");
+    assert!(fin.len() == 1 && (1150..=1500).contains(&fin[0].0), "finished: {log}");
+    let mid = field("mid");
+    let mid_time: i64 = mid.first().and_then(|m| m.1.split('/').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1);
+    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && (330..=650).contains(&mid_time), "getAnimations()/currentTime at 400 ms: {log}");
+    assert_eq!(field("after").first().map(|c| c.1.clone()), Some("0".into()), "getAnimations() after the end: {log}");
+    assert!(during <= 40, "{during} paints in 2.4 s: the throttle was not engaged");
+}
+
+#[test]
+fn a_hidden_animation_that_becomes_visible_is_no_longer_throttled() {
+    let tab = 844;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &anim_page(false, "setTimeout(function(){document.getElementById('m').style.visibility='visible'},2500)"));
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(1000));
+    let a = paints(tab);
+    frames_for(&rx, tab, Duration::from_millis(1000));
+    let hidden = paints(tab) - a;
+    frames_for(&rx, tab, Duration::from_millis(700));
+    let b = paints(tab);
+    let frames = frames_for(&rx, tab, Duration::from_millis(1000));
+    let shown = paints(tab) - b;
+    assert!(hidden <= 25, "{hidden} paints in 1 s while hidden");
+    assert!(shown >= 25, "only {shown} paints in 1 s once visible");
+    let seen: std::collections::BTreeSet<u32> = frames.iter().map(|f| px(f, 100, 120)).collect();
+    assert!(seen.len() >= 2, "the animation does not move once visible: {seen:x?}");
+}
+
+/// Which kinds of animation nobody can see are throttled (numbers only; each is a paint count).
+#[test]
+fn unseen_kinds_of_animation() {
+    for (tab, name, style) in [
+        (850u64, "hidden", "visibility:hidden"),
+        (851, "opacity0", "opacity:0"),
+        (852, "offscreen", "top:5000px"),
+        (853, "clipped", "clip-path:inset(100%)"),
+    ] {
+        let (sink, rx) = sink();
+        let h = spawn(tab, &sink);
+        load(&h, &anim_page(true, "").replace("id=m style='", &format!("id=m style='{style};")));
+        wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+        frames_for(&rx, tab, Duration::from_millis(1200));
+        let before = paints(tab);
+        frames_for(&rx, tab, Duration::from_millis(1500));
+        eprintln!("UNSEEN {name}: {} paints in 1.5 s", paints(tab) - before);
+    }
+}
