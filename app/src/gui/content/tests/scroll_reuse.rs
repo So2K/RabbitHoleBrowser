@@ -237,10 +237,16 @@ fn many_images_with_a_fixed_button() {
     run(704, "images", STEPS, true);
 }
 
+/// Held by the tests that deferral counters (process-wide) matter to.
+static DEFERRAL_COUNTERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Lazy images load while scrolling and add display items before the fixed
 /// part: the painted rows are still reused.
 #[test]
 fn lazy_images_with_a_fixed_button() {
+    // Lazy images are deferred on purpose and counted in the process-wide
+    // deferral counters, which the test below reads: not at the same time.
+    let _counters = DEFERRAL_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
     run(706, "lazy-images", STEPS, true);
 }
 
@@ -292,7 +298,9 @@ fn scroll_bench() {
 /// only place the GUI builds an engine for page content.)
 #[test]
 fn far_away_images_are_neither_deferred_nor_dropped() {
-    let tab = 706;
+    let tab = 707;
+    let _counters = DEFERRAL_COUNTERS.lock().unwrap_or_else(|e| e.into_inner());
+    let start = rabbithole_engine::images::deferral_counts();
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);
     let html = page("images");
@@ -302,11 +310,11 @@ fn far_away_images_are_neither_deferred_nor_dropped() {
     let doc_h = frame.content.1;
     assert!(doc_h > 6000.0, "tall page ({doc_h})");
     // Without scrolling: every image of the page is loading or loaded.
-    assert_eq!(rabbithole_engine::images::deferral_counts(), (0, 0), "nothing deferred or dropped at load");
+    assert_eq!(rabbithole_engine::images::deferral_counts(), start, "nothing deferred or dropped at load");
     // Far away and back, a screenful at a time.
     for target in [doc_h - VIEW.1 as f32, 0.0, doc_h / 2.0, doc_h - VIEW.1 as f32, 0.0] {
         h.send(ToContent::Scroll { x: 0.0, y: target });
         settle(&rx, tab, Duration::from_millis(400), Duration::from_millis(200));
     }
-    assert_eq!(rabbithole_engine::images::deferral_counts(), (0, 0), "nothing deferred or dropped after scrolling");
+    assert_eq!(rabbithole_engine::images::deferral_counts(), start, "nothing deferred or dropped after scrolling");
 }
