@@ -111,6 +111,9 @@ impl Encode for RemoteMessage {
     fn encode(&self, w: &mut Writer) {
         self.id.encode(w);
         self.navigation.encode(w);
+        self.hop.encode(w);
+        self.desc.encode(w);
+        self.origin.encode(w);
         self.data.encode(w);
         self.target_origin.encode(w);
     }
@@ -122,9 +125,16 @@ impl Decode for RemoteMessage {
         if (id == 0) != (navigation == 0) {
             return Err(WireError::Invalid("remote message route"));
         }
+        let (hop, desc) = (r.u32()?, r.u64()?);
+        // An ancestor index, or the sender's level above a frame's owner.
+        if hop as usize >= MAX_DEPTH || (id == 0 && desc != 0) {
+            return Err(WireError::Invalid("remote message route"));
+        }
+        let origin = read_text(r, policy::MAX_ORIGIN)?;
+        if id != 0 && !origin.is_empty() { return Err(WireError::Invalid("remote message route")); }
         let data = read_text(r, MAX_MESSAGE)?;
         let target_origin = read_text(r, policy::MAX_ORIGIN)?;
-        Ok(Self { id, navigation, data, target_origin })
+        Ok(Self { id, navigation, data, target_origin, hop, desc, origin })
     }
 }
 

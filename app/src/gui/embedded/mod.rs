@@ -6,6 +6,7 @@
 mod controls;
 mod input;
 mod placeholder;
+mod route;
 mod view;
 
 pub(super) use controls::Select;
@@ -491,31 +492,24 @@ impl Tree {
 
     /// The browser supplies both endpoints. No renderer-supplied origin is
     /// accepted as the sender's identity on either side of postMessage.
-    fn message(&self, app: &App, idx: usize, sender: Route, mut message: RemoteMessage) {
-        let upwards = message.id == 0 && message.navigation == 0;
-        let node = if upwards {
-            self.nodes.iter().find(|node| node.route() == Some(sender))
+    fn message(&self, app: &App, idx: usize, sender: Route, message: RemoteMessage) {
+        let links: Vec<route::Link> = self.nodes.iter().map(|n| route::Link {
+            owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
+            ancestors: &n.spec.ancestors,
+            origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
+        }).collect();
+        let plan = if message.id == 0 && message.navigation == 0 {
+            route::upwards(&links, sender, message.hop, &message.origin)
         } else {
-            self.nodes.iter().find(|n| n.matches(sender, message.id, message.navigation))
+            route::downwards(&links, sender, message.id, message.navigation, message.desc, message.hop)
         };
-        let Some(node) = node else { return };
-        let Some(child) = node.document.as_ref() else { return };
-        let Some(url) = child.url.as_ref() else { return };
-        let Some(owner) = self.handle(app, idx, node.owner) else { return };
-        let parent_origin = &node.spec.ancestors[0];
-        let child_origin = url.origin();
-        let (target, from, to) = if upwards {
-            message.id = node.spec.id;
-            message.navigation = node.spec.navigation;
-            (owner, &child_origin, parent_origin)
-        } else {
-            message.id = 0;
-            message.navigation = 0;
-            (&child.handle, parent_origin, &child_origin)
+        let Some(plan) = plan else { return };
+        if !embedding::message_allowed(&message.target_origin, &plan.from, &plan.to) { return; }
+        let Some(target) = self.handle(app, idx, plan.dest) else { return };
+        let message = RemoteMessage {
+            id: plan.id, navigation: plan.navigation, hop: plan.hop, desc: plan.desc, origin: String::new(), ..message
         };
-        if embedding::message_allowed(&message.target_origin, from, to) {
-            target.send(ToContent::RemoteMessage { message, origin: from.clone() });
-        }
+        target.send(ToContent::RemoteMessage { message, origin: plan.from });
     }
 
     fn navigate(&mut self, app: &mut App, idx: usize, pos: usize, request: Request) {

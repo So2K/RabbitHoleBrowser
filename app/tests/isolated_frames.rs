@@ -290,6 +290,81 @@ if (mime) {
 video.play().catch(error => send('play-' + error.name));
 </script>"#;
 
+// One document serves every depth of a nested chain. `c` lists the origin
+// of each level ("A", "B" or "C"), `d` is this document's level. Every
+// descendant posts a numbered run to each ancestor (parent, ..., top), plus
+// one message with a mismatched targetOrigin and one with the exact origin.
+// An ancestor acknowledges through event.source, checking the sender's
+// origin and per-sender order. Reports bubble up through direct parents only.
+const ANC_PAGE: &str = r#"<!doctype html><body>
+<script>
+var q = new URLSearchParams(location.search), chain = q.get('c'), d = +q.get('d'), N = 20;
+var O = {A: '$A', B: '$B', C: '$C'};
+function origin(i) { return O[chain[i]]; }
+function anc(k) { var w = window; for (var i = 0; i < k; i++) w = w.parent; return w; }
+var ok = 0, bad = 0, leak = 0, got = {}, lastAck = {}, reps = [], reported = false, f = null;
+var want = d * (N + 1);
+function report() {
+    if (reported) return;
+    reported = true;
+    parent.postMessage('rep:' + JSON.stringify({d: d, ok: ok, bad: bad, leak: leak, want: want}), '*');
+}
+addEventListener('message', function(e) {
+    var m = String(e.data), p = m.split(':');
+    if (p[0] === 'm') {
+        var sd = +p[1], idx = +p[2];
+        var good = e.origin === origin(sd) && idx === (got[sd] === undefined ? 0 : got[sd] + 1)
+            && !!e.source && typeof e.source.postMessage === 'function';
+        got[sd] = idx;
+        e.source.postMessage('a:' + d + ':' + sd + ':' + idx + ':' + (good ? 1 : 0), e.origin);
+    } else if (p[0] === 'x') {
+        e.source.postMessage('L:' + d, '*');
+    } else if (p[0] === 'a') {
+        var r = +p[1], same = +p[2] === d && +p[3] === (lastAck[r] === undefined ? 0 : lastAck[r] + 1);
+        lastAck[r] = +p[3];
+        if (same && p[4] === '1' && e.origin === origin(r) && e.source === anc(d - r)) ok++; else bad++;
+        if (ok + bad >= want) report();
+    } else if (p[0] === 'L') {
+        leak++;
+    } else if (p[0] === 'rep' && f && e.source === f.contentWindow) {
+        if (d > 0) parent.postMessage(m, '*'); else reps.push(JSON.parse(m.slice(4)));
+    }
+});
+function ancStatus() {
+    if (reps.length < chain.length - 1) return 'waiting ' + reps.length;
+    var failed = reps.filter(function(r) { return r.ok !== r.want || r.bad || r.leak; });
+    return failed.length ? 'FAIL ' + JSON.stringify(reps) : 'ok';
+}
+if (d + 1 < chain.length) {
+    f = document.createElement('iframe');
+    f.width = 200; f.height = 60;
+    f.src = origin(d + 1) + '/anc?c=' + chain + '&d=' + (d + 1);
+    document.body.appendChild(f);
+}
+if (d > 0) {
+    for (var k = 1; k <= d; k++) {
+        var w = anc(k);
+        for (var i = 0; i < N; i++) w.postMessage('m:' + d + ':' + i, '*');
+        w.postMessage('x:' + d, 'http://127.0.0.9:9');
+        w.postMessage('m:' + d + ':' + N, origin(d - k));
+    }
+    setTimeout(report, 12000);
+}
+</script>"#;
+
+/// (chain, remote frames when every cross-site frame has its own process)
+const ANC_CHAINS: [(&str, usize); 6] = [("ABA", 2), ("ABC", 2), ("AAB", 1), ("ABCA", 3), ("ABBC", 2), ("AABC", 2)];
+
+fn anc_script(isolated: bool) -> String {
+    let mut script = String::new();
+    for (chain, frames) in ANC_CHAINS {
+        script += &format!("open $A/anc?c={chain}&d=0\nwait-load 20\n");
+        if isolated { script += &format!("expect-frames {frames} 20\n"); }
+        script += "wait-eval ancStatus() ok\n";
+    }
+    script
+}
+
 #[derive(Debug)]
 struct Request {
     method: String,
@@ -473,6 +548,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             parent.postMessage('second','$A');
             </script>"#.into(),
         "/audit-first" => "ok".into(),
+        p if p.starts_with("/anc?") => ANC_PAGE.into(),
         "/load-owner" => r#"<!doctype html><body>
             <iframe id="peer" src="$B/load-middle"></iframe>
             <script>
@@ -656,13 +732,17 @@ fn inspect_session(script_for: impl FnOnce(&Path) -> String, limit: usize, inspe
 }
 
 fn inspect_browser(limit: usize, configure: impl FnOnce(&mut Command, &Path), inspect: impl FnOnce(&Path)) -> String {
+    inspect_browser_with("1", limit, configure, inspect)
+}
+
+fn inspect_browser_with(multiprocess: &str, limit: usize, configure: impl FnOnce(&mut Command, &Path), inspect: impl FnOnce(&Path)) -> String {
     let dir = scratch_dir("isolated-frames");
     let (out, err) = (dir.0.join("stdout"), dir.0.join("stderr"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_rabbithole"));
     command.env_remove("RH_H264_LAB");
     configure(&mut command, &dir.0);
     let child = command
-        .env("RH_MULTIPROCESS", "1")
+        .env("RH_MULTIPROCESS", multiprocess)
         .env("RH_PROCESS_MODEL", "site")
         .env("RH_RENDERER_LIMIT", limit.to_string())
         .env("RH_DISK_CACHE", "0")
@@ -813,6 +893,29 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+
+fn check_ancestor_messages(multiprocess: &str) {
+    let isolated = multiprocess == "1";
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let script = dir.join("script");
+            fs::write(&script, sites(&anc_script(isolated), port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+#[test]
+fn desktop_remote_descendants_message_every_ancestor_and_get_replies() {
+    check_ancestor_messages("1");
+}
+
+#[test]
+fn desktop_single_process_descendants_message_every_ancestor_and_get_replies() {
+    check_ancestor_messages("0");
+}
 
 #[test]
 fn desktop_iframe_src_replaces_the_sole_embedded_site_at_the_limit() {

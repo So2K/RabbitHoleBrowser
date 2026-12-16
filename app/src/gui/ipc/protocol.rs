@@ -1220,7 +1220,7 @@ mod tests {
         let loaded = ToContent::RemoteLoaded { id: 11, navigation: 17, document: 23 };
         same(&ToRenderer::ToTab { tab: 4, epoch: 9, msg: loaded });
         for (id, navigation, target) in [(0, 0, "*"), (11, 17, "https://child.test")] {
-            let message = RemoteMessage { id, navigation, data: "frame 🐈".into(), target_origin: target.into() };
+            let message = RemoteMessage { id, navigation, data: "frame 🐈".into(), target_origin: target.into(), ..Default::default() };
             let outgoing = ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteMessage(message.clone()) };
             let decoded = complete_message(&outgoing, decode_renderer_envelope);
             assert_eq!(format!("{decoded:?}"), format!("{outgoing:?}"));
@@ -1238,7 +1238,7 @@ mod tests {
         let envelope = |id, navigation| ToBrowser::FromTab {
             tab: 4, epoch: 9,
             msg: FromContent::RemoteMessage(RemoteMessage {
-                id, navigation, data: "frame".into(), target_origin: "*".into(),
+                id, navigation, data: "frame".into(), target_origin: "*".into(), ..Default::default()
             }),
         };
         assert_eq!(

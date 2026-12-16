@@ -324,7 +324,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
 
 #[test]
 fn messages_check_routes_origin_and_size_before_delivery() {
-    let mut message = RemoteMessage { id: 8, navigation: 2, data: "sample".into(), target_origin: TOP.into() };
+    let mut message = RemoteMessage { id: 8, navigation: 2, data: "sample".into(), target_origin: TOP.into(), ..Default::default() };
     let data = to_bytes(&message);
     let decoded = from_bytes::<RemoteMessage>(&data).unwrap();
     assert_eq!((decoded.id, decoded.navigation), (8, 2));

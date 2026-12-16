@@ -460,7 +460,7 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     let (mut child, _) = isolated(CHILD);
     child.set_remote_parent(vec![OWNER.into()], false, false);
     let mut page = child.load_html("<script>var count=0;addEventListener('message',()=>count++)</script>", url(CHILD), VIEW);
-    let message = |data: &str| RemoteMessage {id: 0, navigation: 0, data: data.into(), target_origin: CHILD.into()};
+    let message = |data: &str| RemoteMessage {id: 0, navigation: 0, data: data.into(), target_origin: CHILD.into(), ..Default::default()};
     for packet in [
         r#"{"t":"msg","d":"42","ports":["foreign"]}"#,
         r#"{"t":"msg","d":"{\"t\":\"pl\",\"id\":0}","ports":[]}"#,
@@ -730,4 +730,133 @@ fn remote_frames_release_nested_get_without_losing_the_load_event() {
     owner.remote_frame_loaded(&mut page, sent.id, sent.navigation);
     wait(&owner, &mut page, |p| !p.frames_loading());
     assert!(page.remote_frames()[0].placement_only);
+}
+
+const LEAF: &str = "https://leaf.test";
+
+#[test]
+fn remote_descendants_message_the_top_and_get_replies_through_event_source() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html(r#"<iframe src='https://child.test'></iframe><script>
+        var got=[];
+        addEventListener('message',e=>{
+            got.push(e.data+'@'+e.origin);
+            if(String(e.data).startsWith('m')) e.source.postMessage('re:'+e.data,e.origin);
+        });</script>"#, url(OWNER), VIEW);
+    let a = first(&top, &mut top_page);
+    let (mut mid, _) = isolated(CHILD);
+    mid.set_remote_parent(a.ancestors.clone(), false, false);
+    let mut mid_page = mid.load_html("<iframe src='https://leaf.test'></iframe>", url(CHILD), VIEW);
+    let b = first(&mid, &mut mid_page);
+    assert_eq!(b.ancestors, [CHILD, OWNER]);
+    let (mut leaf, _) = isolated(LEAF);
+    leaf.set_remote_parent(b.ancestors.clone(), false, false);
+    let mut leaf_page = leaf.load_html(r#"<script>var replies=[];
+        addEventListener('message',e=>replies.push(e.data+'@'+e.origin+'@'+(e.source===top)+'@'+(e.source===window.top)));
+        for(var i=0;i<30;i++) top.postMessage('m'+i,'*');
+        top.postMessage('bad','https://wrong.test');
+        top.postMessage('exact','https://owner.test');
+        top.postMessage('slash','/');
+        parent.postMessage('mid-only','*');
+        </script>"#, url(LEAF), VIEW);
+    leaf.tick(&mut leaf_page);
+    let outgoing = leaf.take_remote_messages();
+    assert_eq!(outgoing.len(), 34);
+    let hops: Vec<_> = outgoing.iter().map(|m| (m.id, m.navigation, m.hop, m.desc)).collect();
+    assert!(hops[..33].iter().all(|h| *h == (0, 0, 1, 0)), "{hops:?}");
+    assert_eq!(hops[33], (0, 0, 0, 0));
+
+    // Browser side: levels 1.. land in the top renderer, naming the leaf's token.
+    let token = 77;
+    let mut delivered = 0;
+    for m in outgoing.iter().filter(|m| m.hop == 1).cloned() {
+        top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, hop: 0, desc: token, ..m }, LEAF.into());
+        delivered += 1;
+    }
+    assert_eq!(delivered, 33);
+    top.tick(&mut top_page);
+    // Order is kept, the mismatched targetOrigin is dropped, "/" never matches.
+    let expect = (0..30).map(|i| format!("'m{i}@https://leaf.test'")).chain(["'exact@https://leaf.test'".to_string()]).collect::<Vec<_>>().join(",");
+    check(&top, &mut top_page, &format!("JSON.stringify(got)===JSON.stringify([{expect}].map(s=>s))"));
+    // Replies name the same descendant, so the leaf sees the top as its source.
+    let replies = top.take_remote_messages();
+    assert_eq!(replies.len(), 30);
+    assert!(replies.iter().all(|m| (m.id, m.navigation, m.hop, m.desc) == (a.id, a.navigation, 0, token)), "{replies:?}");
+    for m in replies {
+        leaf.deliver_remote_message(&mut leaf_page, RemoteMessage { id: 0, navigation: 0, hop: 1, desc: 0, ..m }, OWNER.into());
+    }
+    leaf.tick(&mut leaf_page);
+    check(&leaf, &mut leaf_page, "replies.length===30 && replies.every((r,i)=>r==='re:m'+i+'@https://owner.test@true@true')");
+    // A stale navigation, a bad hop or a wrong sender origin never reach the page.
+    let base = RemoteMessage { id: 0, navigation: 0, data: r#"{"t":"msg","d":"1","ports":[]}"#.into(), target_origin: "*".into(), hop: 1, ..Default::default() };
+    leaf.deliver_remote_message(&mut leaf_page, RemoteMessage { hop: 2, ..base.clone() }, OWNER.into());
+    leaf.deliver_remote_message(&mut leaf_page, base.clone(), CHILD.into());
+    leaf.deliver_remote_message(&mut leaf_page, RemoteMessage { desc: 5, ..base.clone() }, OWNER.into());
+    check(&leaf, &mut leaf_page, "replies.length===30");
+    top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation + 1, desc: token, hop: 0, ..base.clone() }, LEAF.into());
+    top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, desc: token, hop: 1, ..base.clone() }, LEAF.into());
+    top.tick(&mut top_page);
+    check(&top, &mut top_page, "got.length===31");
+}
+
+#[test]
+fn remote_children_of_local_frames_message_each_local_ancestor() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html(r#"<iframe srcdoc="<iframe src='https://child.test'></iframe><script>
+            window.mlog=[];
+            addEventListener('message',e=>{mlog.push('mid:'+e.data+'@'+e.origin);
+                e.source.postMessage('from-mid','*');});
+        </script>"></iframe><script>
+        var log=[];
+        addEventListener('message',e=>{log.push('top:'+e.data+'@'+e.origin);
+            e.source.postMessage('from-top','*');});</script>"#, url(OWNER), VIEW);
+    let frame = first(&top, &mut top_page);
+    assert_eq!(frame.ancestors, [OWNER, OWNER]);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, false);
+    let mut child_page = child.load_html(r#"<script>var seen=[];
+        addEventListener('message',e=>seen.push(e.data+'@'+e.origin+'@'+(e.source===parent)+'@'+(e.source===top)));
+        parent.postMessage('p','*'); top.postMessage('t','*');</script>"#, url(CHILD), VIEW);
+    child.tick(&mut child_page);
+    let out = child.take_remote_messages();
+    assert_eq!(out.iter().map(|m| (m.id, m.hop, m.desc)).collect::<Vec<_>>(), [(0, 0, 0), (0, 1, 0)]);
+    for m in out {
+        // The owner of the remote child is the middle frame: hop 0 is that
+        // frame, hop 1 the root. Both live in this renderer.
+        top.deliver_remote_message(&mut top_page, RemoteMessage { id: frame.id, navigation: frame.navigation, ..m }, CHILD.into());
+    }
+    top.tick(&mut top_page);
+    check(&top, &mut top_page, "log.join()==='top:t@https://child.test' && frames[0].mlog.join()==='mid:p@https://child.test'");
+    // Each local ancestor replies with its own level above the owner.
+    let replies = top.take_remote_messages();
+    assert_eq!(replies.iter().map(|m| (m.id, m.navigation, m.hop, m.desc, m.data.contains("from-mid"))).collect::<Vec<_>>(),
+        [(frame.id, frame.navigation, 0, 0, true), (frame.id, frame.navigation, 1, 0, false)]);
+    for m in replies {
+        child.deliver_remote_message(&mut child_page, RemoteMessage { id: 0, navigation: 0, ..m }, OWNER.into());
+    }
+    child.tick(&mut child_page);
+    check(&child, &mut child_page, "seen.length===2 && seen.includes('from-top@https://owner.test@false@true') && seen.includes('from-mid@https://owner.test@true@false')");
+}
+
+#[test]
+fn local_frames_of_a_remote_child_post_to_remote_ancestors_with_their_own_origin() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html(r#"<iframe src='https://child.test'></iframe><script>var got=[];
+        addEventListener('message',e=>got.push(e.data+'@'+e.origin));</script>"#, url(OWNER), VIEW);
+    let a = first(&top, &mut top_page);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(a.ancestors.clone(), false, false);
+    let mut child_page = child.load_html(r#"<iframe srcdoc="<script>top.postMessage('deep','*')</script>"></iframe>
+        <script>top.postMessage('root','*')</script>"#, url(CHILD), VIEW);
+    child.tick(&mut child_page);
+    child.tick(&mut child_page);
+    let out = child.take_remote_messages();
+    assert_eq!(out.len(), 2, "{out:?}");
+    let by = |data: &str| out.iter().find(|m| m.data.contains(data)).unwrap().clone();
+    assert_eq!((by("root").hop, by("root").origin.as_str()), (0, ""));
+    assert_eq!((by("deep").hop, by("deep").origin.as_str()), (0, CHILD));
+    for m in out {
+        top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, ..m }, CHILD.into());
+    }
+    check(&top, &mut top_page, "got.slice().sort().join()==='deep@https://child.test,root@https://child.test'");
 }
