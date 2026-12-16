@@ -174,15 +174,24 @@ pub struct Observation {
 
 /// Longest sleep between polls of a page with nothing due.
 const IDLE_POLL: Duration = Duration::from_millis(100);
+/// Longest sleep while requests are in flight, whose completion has no deadline.
+const BUSY_POLL: Duration = Duration::from_millis(10);
 
 /// How long to sleep before the next poll of a waiting page: until its
-/// earliest deadline (engine ms), at most [`IDLE_POLL`]. A page with nothing
-/// due is not ticked every few milliseconds.
-pub(crate) fn poll_delay(due: Option<f64>, now_ms: f64) -> Duration {
+/// earliest deadline (engine ms), at most [`BUSY_POLL`] while the tab has
+/// requests in flight and [`IDLE_POLL`] otherwise. A page with nothing due
+/// is not ticked every few milliseconds.
+pub(crate) fn poll_delay(due: Option<f64>, now_ms: f64, busy: bool) -> Duration {
+    let cap = if busy { BUSY_POLL } else { IDLE_POLL };
     match due {
-        Some(due) => Duration::from_secs_f64((due - now_ms).max(0.0) / 1000.0).min(IDLE_POLL),
-        None => IDLE_POLL,
+        Some(due) => Duration::from_secs_f64((due - now_ms).max(0.0) / 1000.0).min(cap),
+        None => cap,
     }
+}
+
+/// The tab has requests that have not finished.
+pub(crate) fn network_busy(log: &NetLog) -> bool {
+    !log.in_flight().is_empty()
 }
 
 /// Describe real work at the deadline, including timers beyond auto-settle's
@@ -260,7 +269,7 @@ fn observe(agent: &mut crate::browser::Agent, ti: usize, timeout: Duration, mut 
         if matched || interrupted.is_some() || Instant::now() >= deadline { break; }
         if navigated { continue; }
         let now_ms = agent.engine.start.elapsed().as_secs_f64() * 1000.0;
-        let delay = poll_delay(agent.tabs[ti].frames.iter().filter_map(|f| f.page.next_script_due()).reduce(f64::min), now_ms);
+        let delay = poll_delay(agent.tabs[ti].frames.iter().filter_map(|f| f.page.next_script_due()).reduce(f64::min), now_ms, network_busy(&agent.tabs[ti].netlog));
         std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
     }
     Observation { matched, elapsed: start.elapsed(), pending: pending(agent, ti).unwrap_or_else(|| "no pending timers or requests".into()), interrupted, reports }
@@ -345,9 +354,13 @@ mod poll_delay_tests {
 
     #[test]
     fn sleeps_until_the_deadline_but_never_longer_than_the_idle_poll() {
-        assert_eq!(poll_delay(None, 50.0), IDLE_POLL);
-        assert_eq!(poll_delay(Some(55.0), 50.0), Duration::from_millis(5));
-        assert_eq!(poll_delay(Some(5_000.0), 50.0), IDLE_POLL);
-        assert_eq!(poll_delay(Some(10.0), 50.0), Duration::ZERO);
+        assert_eq!(poll_delay(None, 50.0, false), IDLE_POLL);
+        assert_eq!(poll_delay(Some(55.0), 50.0, false), Duration::from_millis(5));
+        assert_eq!(poll_delay(Some(5_000.0), 50.0, false), IDLE_POLL);
+        assert_eq!(poll_delay(Some(10.0), 50.0, false), Duration::ZERO);
+        // Requests in flight have no deadline: poll them as before.
+        assert_eq!(poll_delay(None, 50.0, true), BUSY_POLL);
+        assert_eq!(poll_delay(Some(5_000.0), 50.0, true), BUSY_POLL);
+        assert_eq!(poll_delay(Some(55.0), 50.0, true), Duration::from_millis(5));
     }
 }
