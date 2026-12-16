@@ -909,3 +909,34 @@ fn only_local_frames_of_the_roots_own_origin_may_post_to_remote_ancestors() {
         assert!(!has(spoof), "{spoof} leaked: {sent:?}");
     }
 }
+
+#[test]
+fn replies_to_a_local_subframe_sender_reach_that_subframe_and_not_the_root() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html(r#"<iframe src='https://child.test'></iframe><script>
+        addEventListener('message',e=>e.source.postMessage('reply:'+e.data,e.origin));</script>"#, url(OWNER), VIEW);
+    let a = first(&top, &mut top_page);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(a.ancestors.clone(), false, false);
+    let mut child_page = child.load_html(r#"<script>var rootGot=[],subGot=[];
+        addEventListener('message',e=>rootGot.push(e.data));</script>
+        <iframe srcdoc="<script>addEventListener('message',e=>parent.subGot.push(e.data+'@'+e.origin));top.postMessage('S0','*')</script>"></iframe>"#, url(CHILD), VIEW);
+    for _ in 0..10 { child.tick(&mut child_page); std::thread::sleep(Duration::from_millis(5)); }
+    let out = child.take_remote_messages();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_ne!(out[0].frame, 0, "the sender is a subframe");
+    for m in out {
+        top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, ..m }, CHILD.into());
+    }
+    let replies = top.take_remote_messages();
+    assert_eq!(replies.len(), 1);
+    assert_ne!(replies[0].frame, 0, "the reply names the subframe");
+    let reply = replies[0].clone();
+    child.deliver_remote_message(&mut child_page, RemoteMessage { id: 0, navigation: 0, ..reply.clone() }, OWNER.into());
+    check(&child, &mut child_page, "subGot.length===1 && subGot[0]==='reply:S0@https://owner.test' && rootGot.length===0");
+    // A forged frame id: not in the tree, or the opaque/other-origin kind, reaches nothing.
+    for frame in [u64::MAX, 1, a.id] {
+        child.deliver_remote_message(&mut child_page, RemoteMessage { id: 0, navigation: 0, frame, ..reply.clone() }, OWNER.into());
+    }
+    check(&child, &mut child_page, "subGot.length===1 && rootGot.length===0");
+}

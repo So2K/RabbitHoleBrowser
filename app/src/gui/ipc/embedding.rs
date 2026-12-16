@@ -114,6 +114,7 @@ impl Encode for RemoteMessage {
         self.hop.encode(w);
         self.desc.encode(w);
         self.proof.encode(w);
+        self.frame.encode(w);
         self.data.encode(w);
         self.target_origin.encode(w);
     }
@@ -125,14 +126,14 @@ impl Decode for RemoteMessage {
         if (id == 0) != (navigation == 0) {
             return Err(WireError::Invalid("remote message route"));
         }
-        let (hop, desc, proof) = (r.u32()?, r.u64()?, r.u64()?);
+        let (hop, desc, proof, frame) = (r.u32()?, r.u64()?, r.u64()?, r.u64()?);
         // An ancestor index, or the sender's level above a frame's owner.
         if hop as usize >= MAX_DEPTH || (id == 0 && (desc != 0 || proof != 0)) {
             return Err(WireError::Invalid("remote message route"));
         }
         let data = read_text(r, MAX_MESSAGE)?;
         let target_origin = read_text(r, policy::MAX_ORIGIN)?;
-        Ok(Self { id, navigation, data, target_origin, hop, desc, proof })
+        Ok(Self { id, navigation, data, target_origin, hop, desc, proof, frame })
     }
 }
 
