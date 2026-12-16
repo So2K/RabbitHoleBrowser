@@ -1428,7 +1428,7 @@ fn average_color(p: &Paint) -> Color {
 }
 
 enum Frame {
-    /// Pure translation handled by the painter.
+    /// Pure translation handled by the painter; holds the offset before it.
     Translate(f32, f32),
     /// Matrix pushed to the canvas.
     Canvas,
@@ -1641,6 +1641,24 @@ fn record_item(item: &DisplayItem, d: std::time::Duration) {
 
 /// Paint a balanced range of display items using the same origin and culling as a full paint.
 pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
+    paint_item_iter(items.iter(), canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
+}
+
+/// [`paint_items`] over only the units of `items` that `index` says can
+/// reach `view`: the same pixels inside `view` (the canvas must not show
+/// anything else, as a tile canvas does not), without walking the whole
+/// list. `index` must have been built from `items` (and sticky patches
+/// as in [`crate::item_index::ItemIndex::build`]).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_items_indexed(index: &crate::item_index::ItemIndex, items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
+    if index.len() != items.len() {
+        return paint_items(items, canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
+    }
+    let ranges = index.query(view, (scroll_x, scroll_y), fixed_origin);
+    paint_item_iter(ranges.into_iter().flat_map(|r| items[r].iter()), canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
+}
+
+fn paint_item_iter<'a>(items: impl Iterator<Item = &'a DisplayItem>, canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
     let mut st = State {
         dx: -scroll_x,
         dy: -scroll_y,
@@ -2199,7 +2217,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             if is_translation(m) {
                 st.dx += m[4];
                 st.dy += m[5];
-                st.frames.push(Frame::Translate(m[4], m[5]));
+                st.frames.push(Frame::Translate(dx, dy));
             } else if st.ext {
                 // Compose: canvas space = translate(dx,dy) · M · doc. The
                 // canvas transform applies to coordinates we already
@@ -2218,13 +2236,16 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 // Approximate unsupported transforms by their translation.
                 st.dx += m[4];
                 st.dy += m[5];
-                st.frames.push(Frame::Translate(m[4], m[5]));
+                st.frames.push(Frame::Translate(dx, dy));
             }
         }
         DisplayItem::PopTransform => match st.frames.pop() {
+            // Restore the saved offset: subtracting the delta again would
+            // leave a rounding residue that depends on which earlier
+            // groups were walked.
             Some(Frame::Translate(x, y)) => {
-                st.dx -= x;
-                st.dy -= y;
+                st.dx = x;
+                st.dy = y;
             }
             Some(Frame::Canvas) => {
                 canvas.pop_transform();
