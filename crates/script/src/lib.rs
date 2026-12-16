@@ -1196,9 +1196,13 @@ impl ScriptHost {
             let mut ran = node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= indexed_db::deliver_notices(realm);
-            // Timers due, in order of due time then id.
+            // Timers due, in order of due time then id. Fetch completions
+            // may have used the whole slice: a due timer still gets one
+            // task per call, so a backlog of completions does not starve
+            // timers until it is gone.
+            let mut timers_run = 0usize;
             loop {
-                if ran && std::time::Instant::now() >= slice_end {
+                if ran && timers_run > 0 && std::time::Instant::now() >= slice_end {
                     // Yield to the event loop (input, rendering); the timers
                     // still due run on the next call.
                     break;
@@ -1238,6 +1242,7 @@ impl ScriptHost {
                 };
                 let Some((cb, args, interval)) = next else { break };
                 ran = true;
+                timers_run += 1;
                 realm.begin_task();
                 host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
                 realm.begin_task();
