@@ -201,6 +201,10 @@ pub(crate) struct PaintStats {
     pub skipped: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
     pub throttled: u64,
+    /// Paints that drew some images with the quicker animated scaling.
+    pub fast_scale_paints: u64,
+    /// Repaints at full quality dropped the pixel caches (an animated scale settled).
+    pub scale_cache_drops: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -208,6 +212,10 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 
 /// Paint statistics per tab id, for tests that tell partial from full paints.
 #[cfg(test)]
+/// Main-loop turns per tab (tests: a hidden tab must not spin).
+#[cfg(test)]
+pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
 pub(crate) static TEST_PAINT_STATS: std::sync::Mutex<Vec<(u64, PaintStats)>> = std::sync::Mutex::new(Vec::new());
 
 /// What the last frame sent to the UI looked like, to recognise a paint that
@@ -338,6 +346,8 @@ struct Worker {
     fast_images_active: bool,
     /// When the quicker scaling ends (a repaint at full quality is due then).
     scale_anim_until: Option<Instant>,
+    /// Items per image at the last paint (a changed count restarts that image's tracking).
+    image_counts: std::collections::HashMap<usize, u32>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -437,6 +447,7 @@ impl Worker {
             image_sizes: Default::default(),
             fast_images_active: false,
             scale_anim_until: None,
+            image_counts: Default::default(),
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -472,6 +483,8 @@ impl Worker {
 
     fn main_loop(&mut self, rx: Receiver<Inbox>) {
         loop {
+            #[cfg(test)]
+            { let mut t = TEST_LOOP_TURNS.lock().unwrap(); match t.iter_mut().find(|e| e.0 == self.tab_id) { Some(e) => e.1 += 1, None => t.push((self.tab_id, 1)) } }
             self.busy.store(0, Ordering::Relaxed);
             let wake = self.next_wakeup();
             // Idle: garbage collector work in short steps, messages first.
@@ -742,7 +755,7 @@ impl Worker {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
-        if let Some(t) = self.scale_anim_until {
+        if let Some(t) = self.scale_anim_until.filter(|_| self.active) {
             let left = t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
             wait = Some(wait.map_or(left, |w| w.min(left)));
         }
@@ -882,7 +895,7 @@ impl Worker {
             self.load_phase = None;
             self.send(FromContent::Loading(None));
         }
-        if self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
+        if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
         }
         if self.dirty && self.active {
@@ -996,6 +1009,9 @@ impl Worker {
             ToContent::SetActive(active) => {
                 self.active = active;
                 rabbithole_engine::script::set_page_hidden(!active);
+                if !active {
+                    self.reset_scale_tracking();
+                }
                 if active {
                     self.dirty = true;
                 }
@@ -1488,7 +1504,21 @@ impl Worker {
         ScriptOutcome { navigation, new_windows, dialogs, scroll_to, ..Default::default() }
     }
 
+    /// Forget which images were being scaled (hidden tab, new page): nothing is due, and the next paint
+    /// is at full quality.
+    fn reset_scale_tracking(&mut self) {
+        if self.fast_images_active {
+            self.cache = None;
+            self.layer_cache.clear();
+        }
+        self.fast_images_active = false;
+        self.scale_anim_until = None;
+        self.image_sizes.clear();
+        self.image_counts.clear();
+    }
+
     fn drop_paint_cache(&mut self) {
+        self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
         self.painted = None;
@@ -1563,6 +1593,7 @@ impl Worker {
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
         self.painted = None;
+        self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
         self.fixed_trace = None;
@@ -1931,9 +1962,11 @@ impl Worker {
         // Images whose drawn size is changing (an animated scale) are drawn with the quicker
         // bilinear scaling until their size has stayed put for SCALE_SETTLE; the paint after
         // that repaints everything at full quality.
-        let (fast_set, until) = track_image_scales(&mut self.image_sizes, &page.display_list.items, Instant::now());
+        let (fast_set, until) = track_image_scales(&mut self.image_sizes, &mut self.image_counts, &page.display_list.items, Instant::now());
         let fast_now = !fast_set.is_empty() && !no_scale_anim_quality();
+        if fast_now { self.paint_stats.fast_scale_paints += 1; }
         if self.fast_images_active && !fast_now {
+            self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
         }
@@ -4241,8 +4274,20 @@ fn no_scale_anim_quality() -> bool {
 
 /// Update the remembered drawn size of every image item; return the images (by address) whose size
 /// changed within SCALE_SETTLE, and when the last of them settles.
-fn track_image_scales(sizes: &mut std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>, items: &[DisplayItem], now: Instant)
+fn track_image_scales(sizes: &mut std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>, counts: &mut std::collections::HashMap<usize, u32>, items: &[DisplayItem], now: Instant)
     -> (std::collections::HashSet<usize>, Option<Instant>) {
+    // Items per image: when the count changes (an item added or removed) the "nth item" keys no longer
+    // mean the same items, so that image starts again instead of looking like a size change.
+    let mut now_counts: std::collections::HashMap<usize, u32> = Default::default();
+    for item in items {
+        if let DisplayItem::Image { image, .. } = item {
+            if image.vector.is_none() { *now_counts.entry(Arc::as_ptr(image) as usize).or_insert(0) += 1; }
+        }
+    }
+    for (p, n) in &now_counts {
+        if counts.get(p) != Some(n) { sizes.retain(|k, _| k.0 != *p); }
+    }
+    *counts = now_counts;
     let mut seen: std::collections::HashMap<usize, u32> = Default::default();
     let mut live: std::collections::HashSet<(usize, u32)> = Default::default();
     let mut set = std::collections::HashSet::new();

@@ -66,8 +66,9 @@ fn an_animated_image_size_settles_to_the_exact_static_picture() {
     frames.extend(frames_for(&rx, tab, Duration::from_millis(2500)));
     assert!(frames.len() >= 5, "only {} frames for a 400 ms size animation", frames.len());
     // (A rounded clip is active, as on real pages: the quicker scaling must still be used.)
-    let drawn = rabbithole_engine::gfx::canvas_ext::FAST_BILINEAR_DRAWS.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(drawn > 0, "the animated image was never drawn with the quicker scaling");
+    let stats = super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default();
+    assert!(stats.fast_scale_paints > 0, "the animated image was never drawn with the quicker scaling: {stats:?}");
+    assert_eq!(stats.scale_cache_drops, 1, "one full-quality repaint when the size settled: {stats:?}");
     let last = frames.last().unwrap();
     let (sink2, rx2) = self::sink();
     let r = spawn(tab + 1000, &sink2);
@@ -76,4 +77,51 @@ fn an_animated_image_size_settles_to_the_exact_static_picture() {
     if let Some(f) = frames_for(&rx2, tab + 1000, Duration::from_millis(800)).pop() { want = f; }
     let bad = mismatches(&shown(last), &shown(&want));
     assert_eq!(bad, 0, "{bad} pixels differ from a static page once the animation has settled");
+}
+
+fn stats(tab: u64) -> super::super::worker::PaintStats {
+    super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default()
+}
+
+fn turns(tab: u64) -> u64 {
+    super::super::worker::TEST_LOOP_TURNS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or(0)
+}
+
+/// Static images whose layout shifts (an element inserted above them, another image removed) are not
+/// an animated scale: no quick mode, no pixel-cache drops.
+#[test]
+fn layout_shifts_with_static_images_do_not_look_like_a_scale_animation() {
+    let tab = 861;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    let pic = picture();
+    let html = format!(
+        "<!doctype html><html><body style='margin:0'><div id=top style='height:10px'></div>\
+         <img id=a src='{pic}' style='width:100px;height:100px'><img id=b src='{pic}' style='width:60px;height:60px'><img id=c src='{pic}' style='width:100px;height:100px'>\
+         <script>setTimeout(function(){{document.getElementById('top').style.height='50px'}},600);\
+         setTimeout(function(){{document.getElementById('b').remove()}},1200);\
+         setTimeout(function(){{document.getElementById('top').style.height='20px'}},1800);</script></body></html>"
+    );
+    load(&h, &html);
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(2600));
+    let s = stats(tab);
+    assert_eq!((s.fast_scale_paints, s.scale_cache_drops), (0, 0), "static images were treated as an animated scale: {s:?}");
+}
+
+/// A hidden tab in the middle of an animated scale does not spin waiting for the settle.
+#[test]
+fn a_hidden_tab_does_not_spin_during_the_settle_window() {
+    let tab = 862;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &page(true).replace("400ms linear forwards", "4000ms linear forwards"));
+    wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
+    frames_for(&rx, tab, Duration::from_millis(500));
+    h.send(ToContent::SetActive(false));
+    std::thread::sleep(Duration::from_millis(100));
+    let before = turns(tab);
+    std::thread::sleep(Duration::from_millis(1000));
+    let spun = turns(tab) - before;
+    assert!(spun < 400, "{spun} main-loop turns in 1 s of a hidden tab");
 }

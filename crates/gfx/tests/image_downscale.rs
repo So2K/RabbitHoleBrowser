@@ -118,8 +118,9 @@ fn fast_bilinear_scaling_stays_close_on_smooth_images_and_off_is_unchanged() {
 #[test]
 #[ignore]
 fn animated_scaling_bench() {
-    let img = image(1024, 1024, "opaque");
-    println!("{:>6} {:>10} {:>10} {:>8} {:>9} {:>9}", "scale", "exact ms", "fast ms", "speedup", "exact ns/px", "fast ns/px");
+    for kind in ["opaque", "mixed"] {
+    let img = image(1024, 1024, kind);
+    println!("{kind}: {:>6} {:>10} {:>10} {:>8} {:>9} {:>9}", "scale", "exact ms", "fast ms", "speedup", "exact ns/px", "fast ns/px");
     for scale in [1.2f32, 1.46, 1.75, 2.0, 2.5] {
         let side = 1024.0 / scale;
         let dest = Rect::new(3.3, 5.7, side, side);
@@ -128,6 +129,7 @@ fn animated_scaling_bench() {
         let (a, b) = (time(false), time(true));
         let px = (side * side) as f64;
         println!("{scale:>6} {a:>10.2} {b:>10.2} {:>7.2}x {:>9.1} {:>9.1}", a / b, a * 1e6 / px, b * 1e6 / px);
+    }
     }
 }
 
@@ -226,5 +228,26 @@ fn random_opacity_patterns_match_the_per_pixel_path() {
         assert!(max <= 1, "case {case}: {w}x{h} -> {dw}x{dh} at {x},{y} opacity {op} masked {masked}: two-pass differs by {max} in {n} pixels");
         let animated = run(true, true);
         assert_eq!(animated.len(), exact.len());
+    }
+}
+
+/// The quicker scaling never reads outside the source rect (an atlas cell keeps its own colours).
+#[test]
+fn animated_scaling_stays_inside_the_source_rect() {
+    // Left half red, right half blue: drawing only the left half must never show blue.
+    let (w, h) = (64u32, 32u32);
+    let mut rgba = Vec::new();
+    for _y in 0..h {
+        for x in 0..w {
+            if x < w / 2 { rgba.extend_from_slice(&[255, 0, 0, 255]); } else { rgba.extend_from_slice(&[0, 0, 255, 255]); }
+        }
+    }
+    let img = Image::new(w, h, rgba);
+    for dw in [20.0f32, 31.0, 47.0] {
+        let mut c = Canvas::new(80, 40);
+        c.clear(rabbithole_gfx::Color::rgb(0, 255, 0));
+        c.fast_image_scaling = true;
+        c.draw_image_region(&img, Rect::new(0.0, 0.0, 32.0, 32.0), Rect::new(1.5, 1.5, dw, dw * 0.8), 1.0);
+        assert!(c.data.iter().all(|p| p & 0xff < 8), "{dw}: blue from the neighbouring half leaked into the left-half draw");
     }
 }

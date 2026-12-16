@@ -917,13 +917,14 @@ impl Canvas {
         // An opaque row keeps plain weighted sums (alpha 255 everywhere); others premultiplied ones.
         struct Hrow { y: usize, opaque: bool, v: Vec<[f32; 4]>, flat: Vec<f32> }
         let mut cache: Vec<Hrow> = Vec::with_capacity(8);
-        let filter_row = |y: usize| -> Hrow {
+        let filter_row = |y: usize, recycled: Option<Hrow>| -> Hrow {
             let row = &px[y * iw * 4..(y + 1) * iw * 4];
             let first = cols[0].first;
             let last = cols.last().map_or(0, |c| c.first + c.count);
             let opaque = row[first * 4..last * 4].chunks_exact(4).all(|p| p[3] == 255);
-            let mut v = Vec::new();
-            let mut flat = Vec::new();
+            let (mut v, mut flat) = recycled.map_or((Vec::new(), Vec::new()), |h| (h.v, h.flat));
+            v.clear();
+            flat.clear();
             if opaque {
                 flat.resize(3 * width, 0.0f32);
                 let (fr, rest) = flat.split_at_mut(width);
@@ -959,9 +960,11 @@ impl Canvas {
         let mut used: Vec<usize> = Vec::with_capacity(4);
         let (mut acc_r, mut acc_g, mut acc_b): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new(), Vec::new());
         // Columns where the destination pixel is fully covered (and the weights are positive).
-        let lo = col_cover.iter().position(|c| *c >= 1.0 && true).unwrap_or(width);
-        let hi = col_cover.iter().rposition(|c| *c >= 1.0).map_or(lo, |k| k + 1);
-        let interior = (lo, hi.max(lo));
+        let full = |i: usize| col_cover[i] >= 1.0 && col_weight[i] > 0.0;
+        let lo = (0..width).position(full).unwrap_or(width);
+        let hi = (0..width).rposition(full).map_or(lo, |k| k + 1);
+        // The vector loop is only taken when every column inside is fully covered and has weight.
+        let interior = if (lo..hi.max(lo)).all(full) { (lo, hi.max(lo)) } else { (0, 0) };
         for (r, py) in (b.y0..b.y1).enumerate() {
             let t = &rows[r];
             let cy = span_coverage(py as f32, d.y, d.bottom());
@@ -971,13 +974,15 @@ impl Canvas {
                 let at = match cache.iter().position(|e| e.y == y) {
                     Some(at) => at,
                     None => {
-                        let h = filter_row(y);
                         if cache.len() < 8 {
-                            cache.push(h);
+                            cache.push(filter_row(y, None));
                             cache.len() - 1
                         } else {
-                            let at = (0..cache.len()).min_by_key(|&k| cache[k].y).unwrap_or(0);
-                            cache[at] = h;
+                            // The oldest row that this output row does not use (at most 4 are in use).
+                            let at = (0..cache.len()).filter(|k| !used.contains(k)).min_by_key(|&k| cache[k].y).expect("a row to evict");
+                            debug_assert!(!used.contains(&at));
+                            let old = std::mem::replace(&mut cache[at], Hrow { y, opaque: false, v: Vec::new(), flat: Vec::new() });
+                            cache[at] = filter_row(y, Some(old));
                             at
                         }
                     }
@@ -1008,6 +1013,7 @@ impl Canvas {
                     for i in lo..hi {
                         let inv = col_inv[i] * wy_inv;
                         let r = (acc_r[i] * inv).round().clamp(0.0, 255.0) as u32;
+                        debug_assert!(col_weight[i] > 0.0);
                         let g = (acc_g[i] * inv).round().clamp(0.0, 255.0) as u32;
                         let bl = (acc_b[i] * inv).round().clamp(0.0, 255.0) as u32;
                         out[i] = (r << 16) | (g << 8) | bl;
@@ -1079,11 +1085,14 @@ impl Canvas {
             return;
         }
         struct Tap { i0: usize, i1: usize, f: u32 }
+        // Taps stay inside the source rect (an atlas cell or sprite must not pick up its neighbour).
         let tap = |centre: f32, lo: f32, hi: f32, limit: usize| -> Tap {
             let c = clamp_center(centre, lo, hi) - 0.5;
             let f0 = c.floor();
-            let i0 = (f0.max(0.0) as usize).min(limit - 1);
-            let i1 = ((f0 + 1.0).max(0.0) as usize).min(limit - 1);
+            let first = (lo.floor().max(0.0) as usize).min(limit - 1);
+            let last = ((hi.ceil().max(1.0) as usize).min(limit)).saturating_sub(1).max(first);
+            let i0 = (f0.max(0.0) as usize).clamp(first, last);
+            let i1 = ((f0 + 1.0).max(0.0) as usize).clamp(first, last);
             Tap { i0, i1, f: (((c - f0).clamp(0.0, 1.0)) * 256.0 + 0.5) as u32 }
         };
         let cols: Vec<Tap> = (b.x0..b.x1).map(|px| tap(src.x + (px as f32 + 0.5 - d.x) * sx, src.x, src.right(), iw)).collect();
@@ -1112,13 +1121,20 @@ impl Canvas {
                         self.data[idx] = blend_image(self.data[idx], [r as f32, g as f32, bl as f32], alpha);
                     }
                 } else {
-                    let u = src.x + (b.x0 as f32 + i as f32 + 0.5 - d.x) * sx;
-                    let v = src.y + (py as f32 + 0.5 - d.y) * sy;
-                    let [r, g, bl, al] = crate::canvas::sample_bilinear(image, clamp_center(u, src.x, src.right()) - 0.5, clamp_center(v, src.y, src.bottom()) - 0.5);
+                    // Some tap is not opaque: premultiplied fixed-point 2x2 (alpha-weighted colours).
+                    let (w00, w01, w10, w11) = (wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1);
+                    let wa = [a[3] as u32 * w00, bb[3] as u32 * w01, c[3] as u32 * w10, e[3] as u32 * w11];
+                    let sum_a: u32 = wa.iter().sum();
+                    if sum_a == 0 { continue; }
+                    let ch = |k: usize| -> f32 {
+                        let n = a[k] as u64 * wa[0] as u64 + bb[k] as u64 * wa[1] as u64 + c[k] as u64 * wa[2] as u64 + e[k] as u64 * wa[3] as u64;
+                        ((n + sum_a as u64 / 2) / sum_a as u64) as f32
+                    };
+                    let al = ((sum_a + 32768) >> 16) as f32;
                     let mut alpha = (al * op * cover_x[i] * cy + 0.5) as u32;
                     if let Some(mk) = mask { alpha = (alpha * mk.get(b.x0 + i as i32, py) as u32 + 127) / 255; }
                     if alpha > 0 {
-                        self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
+                        self.data[idx] = blend_image(self.data[idx], [ch(0), ch(1), ch(2)], alpha);
                     }
                 }
             }
