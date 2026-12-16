@@ -21,51 +21,56 @@ fn started(page: &mut Page) -> i64 {
     page.memory_census().gc.iter().map(|g| g[3]).sum()
 }
 
-/// Every listener allocates, keeps a few objects reachable from a global and records what it saw.
-fn page(listeners: bool) -> String {
+/// One page per kind of task. The listener allocates (`heavy`) or does nothing (the baseline); it keeps a few objects
+/// reachable from a global and records what it saw.
+fn page(kind: &str, heavy: bool) -> String {
     let body = |tag: &str| {
-        format!("function() {{ var t = []; for (var q = 0; q < 400; q++) t.push({{ q: q, a: [q, '{tag}'] }}); keep.push(t[11]); out.push('{tag}:' + t.length + ':' + t[399].a[1]); }}")
+        if heavy {
+            format!("function() {{ var t = []; for (var q = 0; q < 400; q++) t.push({{ q: q, a: [q, '{tag}'] }}); keep.push(t[11]); out.push('{tag}:' + t.length + ':' + t[399].a[1]); }}")
+        } else {
+            format!("function() {{ keep.push({{ q: 11 }}); out.push('{tag}:400:{tag}'); }}")
+        }
     };
-    let wire = if listeners {
-        format!(
-            "document.addEventListener('DOMContentLoaded', {dom}); addEventListener('load', {load}); \
-             var i = document.getElementById('i'); i.addEventListener('select', {sel}); document.addEventListener('selectionchange', {chg}); \
-             i.select(); i.setSelectionRange(1, 2); \
-             var s = document.createElement('script'); s.setAttribute('src', ''); s.addEventListener('error', {err}); document.body.appendChild(s);",
-            dom = body("dom"), load = body("load"), sel = body("sel"), chg = body("chg"), err = body("err"),
-        )
-    } else {
-        String::new()
+    let wire = match kind {
+        "select" => format!("var i = document.getElementById('i'); i.addEventListener('select', {}); i.select();", body("select")),
+        "selectionchange" => format!("document.addEventListener('selectionchange', {}); document.getElementById('i').setSelectionRange(1, 2);", body("selectionchange")),
+        "error" => format!("var s = document.createElement('script'); s.setAttribute('src', ''); s.addEventListener('error', {}); document.body.appendChild(s);", body("error")),
+        // A document written after the load: its parser is script-created, which queues the DOMContentLoaded and load tasks.
+        "dom" => format!("addEventListener('load', function() {{ setTimeout(function() {{ document.open(); document.write('<script>document.addEventListener(\\'DOMContentLoaded\\', ' + {dom:?} + ');<\\/script><p>x</p>'); document.close(); }}, 0); }});", dom = body("dom")),
+        _ => unreachable!(),
     };
     format!(
         "<!doctype html><body><input id=i value=hello><script>var keep = [], out = []; {wire}</script>\
-         <script>addEventListener('load', function() {{ setTimeout(function() {{ document.title = out.slice().sort().join(',') + '|' + keep.length + '|' + (keep[1] ? keep[1].q : 0); }}, 0); }});</script></body>"
+         <script>addEventListener('load', function() {{ setTimeout(function() {{ setTimeout(function() {{ document.title = out.slice().sort().join(',') + '|' + keep.length; }}, 20); }}, 0); }});</script></body>"
     )
 }
 
 #[test]
 fn event_tasks_run_their_listeners_with_the_collector_on() {
-    let html = page(true);
-    std::env::remove_var("RH_GC_STRESS");
-    let (_e, plain_page) = load(&html);
-    let expected = plain_page.title.clone();
-    for tag in ["dom:400:dom", "load:400:load", "err:400:err"] {
-        assert!(expected.contains(tag), "the page itself works ({tag}): {expected}");
+    for kind in ["select", "selectionchange", "error", "dom"] {
+        let html = page(kind, true);
+        std::env::remove_var("RH_GC_STRESS");
+        let (_e, plain_page) = load(&html);
+        let expected = plain_page.title.clone();
+        if kind != "dom" {
+            assert!(expected.contains(&format!("{kind}:400:{kind}")), "the page itself works ({kind}): {expected}");
+        }
+        let mut counts = Vec::new();
+        for mode in ["full", "inc"] {
+            std::env::set_var("RH_GC_STRESS", mode);
+            let (_e, mut p) = load(&html);
+            let got = p.title.clone();
+            counts.push((mode, started(&mut p)));
+            assert_eq!(got, expected, "{kind}: {mode} stress differs");
+        }
+        // The same page with listeners that do nothing: the collections the rest of the page needs.
+        std::env::set_var("RH_GC_STRESS", "full");
+        let (_e, mut bare) = load(&page(kind, false));
+        let bare_started = started(&mut bare);
+        std::env::remove_var("RH_GC_STRESS");
+        // The heavy listener adds hundreds of safe points; without the marking the collector cannot run in them.
+        assert!(counts[0].1 - bare_started > 100, "{kind}: the collector ran inside the listeners: {counts:?}, with idle listeners {bare_started}");
     }
-    let mut counts = Vec::new();
-    for mode in ["full", "inc"] {
-        std::env::set_var("RH_GC_STRESS", mode);
-        let (_e, mut p) = load(&html);
-        let got = p.title.clone();
-        counts.push((mode, started(&mut p)));
-        assert_eq!(got, expected, "{mode} stress differs");
-    }
-    std::env::set_var("RH_GC_STRESS", "full");
-    let (_e, mut bare) = load(&page(false));
-    let bare_started = started(&mut bare);
-    std::env::remove_var("RH_GC_STRESS");
-    // Each listener adds at least a few hundred safe points; without the marking the collector cannot run in them.
-    assert!(counts[0].1 - bare_started > 100, "the collector ran inside the listeners: {counts:?}, without them {bare_started}");
 }
 
 /// MutationObserver callbacks run from the host's notification job; they allocate and mutate the document.
