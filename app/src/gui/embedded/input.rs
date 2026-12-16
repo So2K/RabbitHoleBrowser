@@ -365,7 +365,7 @@ impl Tree {
                 for node in &self.nodes {
                     let Some(doc) = node.document.as_ref() else { continue };
                     if let ToContent::SetActive(active) = msg {
-                        doc.handle.send(ToContent::SetActive(*active && !node.spec.clip.is_empty()));
+                        doc.handle.send(ToContent::SetActive(*active && node.shown()));
                     } else {
                         doc.handle.send(msg.clone());
                     }
@@ -399,6 +399,7 @@ impl Tree {
                         if button == 0 { self.input.select_intent.set(Some((route, Instant::now()))); }
                     }
                     if let Some((doc, x, y)) = self.at(route, x, y) {
+                        doc.touched.set(true);
                         doc.handle.send(ToContent::PointerDown { x, y, button, mods, click_count });
                     }
                 }
@@ -454,6 +455,7 @@ impl Tree {
                     let (x, y) = self.display.point(p, x, y);
                     let (dx, dy) = crate::gui::touch::frame_step(self.input.vertical.get(), dx, dy);
                     self.input.allowance(route, dx, dy);
+                    doc.touched.set(true);
                     doc.handle.send(ToContent::TouchScroll {
                         x: x.clamp(0.0, doc.view.viewport.width),
                         y: y.clamp(0.0, doc.view.viewport.height), dx, dy,
@@ -468,6 +470,7 @@ impl Tree {
                 if let Target::Child(route) = target {
                     if let Some((doc, x, y)) = self.at(route, x, y) {
                         if !scrolled { self.input.allowance(route, dx, dy); }
+                        doc.touched.set(true);
                         doc.handle.send(ToContent::Wheel { x, y, dx, dy, mods, scrolled });
                     }
                 } else {
@@ -498,7 +501,7 @@ impl Tree {
                     }
                 }
                 if let Some(doc) = child {
-                    if let Some(input) = child_input(msg) { doc.handle.send(input); }
+                    if let Some(input) = child_input(msg) { doc.touched.set(true); doc.handle.send(input); }
                     return true;
                 }
             }

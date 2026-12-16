@@ -783,6 +783,33 @@ fn timers_intervals_and_microtasks() {
 }
 
 #[test]
+fn a_throttled_document_batches_timers_and_runs_no_animation_frames() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10); requestAnimationFrame(() => log.push('raf'));");
+    host.set_throttled(true);
+    env.now = 1100.0;
+    host.run_timers(&mut env, 1100.0);
+    env.now = 1200.0;
+    host.run_timers(&mut env, 1200.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "i", "one batch, no animation frame");
+    // The next batch is not due before a second has passed, and neither
+    // timers nor frames wake the loop earlier.
+    assert!(host.next_due().is_some_and(|due| due >= 2100.0));
+    env.now = 2100.0;
+    host.run_timers(&mut env, 2100.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "i,i");
+    // Showing the document again releases the frame and the timers at once.
+    host.set_throttled(false);
+    env.now = 2110.0;
+    host.run_timers(&mut env, 2110.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert!(out[0].contains("raf"), "{}", out[0]);
+}
+
+#[test]
 fn fetch_and_xhr() {
     let (mut env, mut host) = setup("<div></div>");
     env.fetches.insert("https://example.test/api/data.json".into(), (200, "application/json".into(), r#"{"ok":true,"n":3}"#.into()));

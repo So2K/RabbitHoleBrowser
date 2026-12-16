@@ -36,6 +36,10 @@ const MAX_DEPTH: u32 = 4;
 const MAX_RASTER: f32 = 4096.0;
 /// Begin loading before the frame enters the viewport or an inner scroller.
 const LAZY_FRAME_MARGIN: f32 = 1250.0;
+/// Frames this small or smaller (CSS px per side) are never started late.
+const AUTO_LAZY_MIN_SIZE: f32 = 16.0;
+/// Messages kept for a frame that is starting because of one of them.
+const MAX_HELD_MESSAGES: usize = 16;
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -295,6 +299,12 @@ pub struct ChildFrame {
     /// This navigation was initiated with `loading=lazy` and does not delay its owner.
     lazy_load: bool,
     lazy_navigation: Option<LazyFrameNavigation>,
+    /// Automatic lazy start (no `loading` attribute): decided once, at the
+    /// first sync. `Some(true)` while the far-away frame has not started.
+    auto_lazy: Option<bool>,
+    /// Messages posted to the frame while it was deferred; delivered once
+    /// its document has loaded (see [`Engine::hold_for_deferred_frame`]).
+    held: Vec<FrameMessage>,
     /// Content box size (CSS px) the child is laid out for.
     pub size: (f32, f32),
     /// The owner (an `<object>` showing an SVG image) paints its image:
@@ -1268,6 +1278,8 @@ impl Engine {
                     c.stale = true;
                     c.lazy_load = false;
                     c.lazy_navigation = None;
+                    // A script that changes `src` wants the load now.
+                    c.auto_lazy = Some(false);
                     if let Some(p) = c.page.as_mut() {
                         p.script.frame_load_pending = false;
                         p.script.frame_initial_load_pending = false;
@@ -1276,7 +1288,7 @@ impl Engine {
                 }
                 None => {
                     let script_only = rabbithole_layout::object_has_script_document(&page.doc, node);
-                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
+                    page.frames.children.push(ChildFrame { node, id: new_frame_id(), source, page: None, remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load: false, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), size: attr_size(&page.doc, node), script_only, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
                     if matches!(page.doc.tag(node), Some("iframe" | "frame")) {
                         page.doc.track_frame_owner(node);
                     }
@@ -1322,9 +1334,10 @@ impl Engine {
         for i in 0..page.frames.children.len() {
             let node = page.frames.children[i].node;
             let size = page.frame_content_rect(node).map(|r| (r.w.max(0.0), r.h.max(0.0)));
-            let lazy = page.frames.children[i].needs_load() && self.scripting && !page.frame_scripts_disabled
+            let explicit_lazy = page.frames.children[i].needs_load() && self.scripting && !page.frame_scripts_disabled
                 && frame_has_lazy_loading(&page.doc, node);
-            let waits_for_parser = lazy && page.frames.children[i].lazy_navigation.is_none()
+            let lazy = explicit_lazy || self.auto_lazy_frame(page, i, node);
+            let waits_for_parser = explicit_lazy && page.frames.children[i].lazy_navigation.is_none()
                 && page.frames.parser_frontier.as_ref().is_some_and(|frontier| {
                     node > frontier.next_script && node < frontier.original_nodes
                         && !changed_src.contains(&node) && !repeated_srcdoc.contains(&node)
@@ -1469,6 +1482,78 @@ impl Engine {
         self.paint_frames(page);
     }
 
+    /// Automatic lazy start for a frame without a `loading` attribute. The
+    /// decision is taken once, at the first sync with a layout: a frame
+    /// stays eager unless it is a cross-origin http(s) document in a real
+    /// laid-out box (not display:none, not a tiny tracker or bridge frame)
+    /// that is farther than the lazy margin from the viewport, and nothing
+    /// waits for its load event. A deferred frame follows the explicit
+    /// `loading=lazy` machinery (it starts when it comes near).
+    fn auto_lazy_frame(&self, page: &mut Page, i: usize, node: NodeId) -> bool {
+        let c = &page.frames.children[i];
+        if let Some(decided) = c.auto_lazy {
+            return decided && c.needs_load();
+        }
+        if !self.auto_lazy_frames || !c.needs_load() || c.stale || !c.initial_document || c.lazy_navigation.is_some() {
+            return false;
+        }
+        let decide = |page: &Page, c: &ChildFrame| -> Option<bool> {
+            if !self.scripting || page.frame_scripts_disabled || page.frame_hidden || c.script_only { return Some(false); }
+            if !page.doc.is_element(node, "iframe") || page.doc.attr(node, "loading").is_some() { return Some(false); }
+            let FrameSource::Url(url) = &c.source else { return Some(false) };
+            if !url.is_http() || url.origin() == page.url.origin() { return Some(false); }
+            // A frame past the parser's blocking script has no final position yet.
+            if page.frames.parser_frontier.as_ref().is_some_and(|f| node > f.next_script && node < f.original_nodes) {
+                return Some(false);
+            }
+            // The page waits for this frame's load event, or reacts to it.
+            if page.doc.attr(node, "onload").is_some()
+                || page.script.host.as_ref().is_some_and(|host| host.element_has_any_listener(node)) {
+                return Some(false);
+            }
+            let Some(rect) = page.frame_content_rect(node) else { return Some(false) };
+            if !(rect.w > AUTO_LAZY_MIN_SIZE && rect.h > AUTO_LAZY_MIN_SIZE) { return Some(false); }
+            Some(!page.lazy_frame_near_viewport(node))
+        };
+        let decided = decide(page, &page.frames.children[i]).unwrap_or(false);
+        page.frames.children[i].auto_lazy = Some(decided);
+        decided
+    }
+
+    /// A message to a frame that has not started because of an automatic
+    /// lazy start: start it now and hold the message until the document has
+    /// loaded (an eager frame would have been listening by then). Returns
+    /// whether the message was taken.
+    pub(crate) fn hold_for_deferred_frame(&self, page: &mut Page, m: &FrameMessage) -> bool {
+        if m.remote || m.data.len() > 256 * 1024 { return false; }
+        if let Some(i) = page.frames.children.iter().position(|c| c.id == m.to) {
+            let c = &mut page.frames.children[i];
+            if c.auto_lazy != Some(true) || c.pending.is_some() || !c.needs_load() { return false; }
+            // From now on the frame is eager.
+            c.auto_lazy = Some(false);
+            c.lazy_load = false;
+            if c.held.len() < MAX_HELD_MESSAGES { c.held.push(m.clone()); }
+            self.sync_frames(page);
+            return true;
+        }
+        for i in 0..page.frames.children.len() {
+            if page.frames.children[i].page.is_none() { continue; }
+            if self.with_child(page, i, |child| self.hold_for_deferred_frame(child, m)) == Some(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Queue the messages held for frame `i` now that it has a document.
+    fn release_held_messages(&self, page: &mut Page, i: usize) {
+        let c = &mut page.frames.children[i];
+        if c.held.is_empty() || (c.page.is_none() && c.remote.is_none()) { return; }
+        let held = std::mem::take(&mut c.held);
+        self.frames.borrow_mut().outbox.extend(held);
+        set_mail_pending();
+    }
+
     /// Give a connected `<iframe>` without a browsing context its initial
     /// `about:blank` document now (scripts can use `contentDocument` /
     /// `contentWindow` right after inserting it). A `src` still loads on
@@ -1527,7 +1612,7 @@ impl Engine {
         }
         // Source Blank: a `src` attribute shows up as a change on the next
         // sync and starts the real load.
-        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
+        page.frames.children.push(ChildFrame { node, id, source: FrameSource::Blank, page: Some(Box::new(child)), remote: None, sandbox: Default::default(), requested_policy: Vec::new(), pending: None, replaced_load: false, stale: false, initial_document: true, deferred_initial_load, lazy_load: false, lazy_navigation: None, auto_lazy: None, held: Vec::new(), size, script_only: false, dirty: true, unpainted: false, image: None, canvas: None, plane: None });
         page.doc.track_frame_owner(node);
         Some(id)
     }
@@ -1913,6 +1998,7 @@ impl Engine {
                 let client = client.take();
                 frame.pending = None;
                 self.install_frame(page, i, result, client, out);
+                if i < page.frames.children.len() { self.release_held_messages(page, i); }
                 true
             }
             _ => false,
@@ -2270,6 +2356,9 @@ impl Engine {
                 navigate_in_tree(self, page, id, navigation);
             }
             for m in msgs {
+                if self.hold_for_deferred_frame(page, &m) {
+                    continue;
+                }
                 if self.route_remote_message(page, &m) {
                     continue;
                 }

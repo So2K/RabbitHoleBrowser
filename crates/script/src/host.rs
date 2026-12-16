@@ -137,6 +137,11 @@ pub struct HostState {
     pub rafs: Vec<RafCallback>,
     pub next_timer_id: u32,
     pub last_frame: f64,
+    /// An offscreen embedded document: no animation frames, timers in
+    /// one-second batches (see [`HostState::throttling`]).
+    pub throttled: bool,
+    /// Earliest time (ms) the next batch of timers may run while throttled.
+    pub timer_gate: f64,
     /// Time (ms) of the last `run_timers` call.
     pub last_tick: f64,
     pub dirty: bool,

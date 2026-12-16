@@ -1110,6 +1110,8 @@ impl App {
     /// Active tab drops its caches (no discard) and the allocator returns
     /// what it freed.
     pub(crate) fn trim_live_tabs(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.evict_far_frames();
         if let Some(t) = self.tabs.get(self.active) {
             t.send(ToContent::TrimMemory);
         }

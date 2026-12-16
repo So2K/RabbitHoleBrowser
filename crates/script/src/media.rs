@@ -832,6 +832,12 @@ impl HostState {
         self.media.players.len()
     }
 
+    /// Throttling applies unless media is playing or about to.
+    pub(crate) fn throttling(&self) -> bool {
+        // A document still loading is not throttled; neither is one playing media.
+        self.throttled && self.ready_state == "complete" && !self.media_active()
+    }
+
     /// Live media players (the event loop polls them).
     pub fn media_active(&self) -> bool {
         !self.media.players.is_empty() || !self.media.voices.is_empty()

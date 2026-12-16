@@ -3929,7 +3929,7 @@ impl Engine {
     /// Advance transitions and animations; queue their events. Returns
     /// whether a style changed (relayout / repaint needed).
     pub(crate) fn advance_css_animations(&self, page: &mut Page) -> bool {
-        if !page.anim.active() {
+        if !page.anim.active() || (page.offscreen && page.script.host.as_ref().is_none_or(|h| h.throttling())) {
             return false;
         }
         let now = now_ms(self);

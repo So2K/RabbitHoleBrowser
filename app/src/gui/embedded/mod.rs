@@ -28,6 +28,8 @@ const MAX_DOCUMENTS: usize = 10;
 const MAX_PARTITIONS: usize = 8;
 const MAX_VIEW_PIXELS: u64 = 3 * 1024 * 1024;
 const MAX_TREE_PIXELS: u64 = 6 * 1024 * 1024;
+/// Messages kept for a frame that is being restored.
+const MAX_HELD_MESSAGES: usize = 16;
 const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unlike renderer-local frame ids, these pairs are never recycled.
@@ -105,6 +107,8 @@ struct Document {
     handoffs: u8,
     /// The GET that started this document, for a placeholder retry.
     retry: Option<Request>,
+    /// The user sent input to this document (it may hold state a reload loses).
+    touched: std::cell::Cell<bool>,
 }
 
 /// The owner's navigation identifies its src or form submission. An
@@ -144,9 +148,25 @@ struct Node {
     load: FrameLoad,
     /// Why there is no document, when a placeholder should say so.
     stopped: Option<Stopped>,
+    /// Not near the viewport: not shown, and throttled in its renderer
+    /// (no animation ticks, no paints, no frames sent).
+    far: bool,
+    /// Much farther (over a screen and a half): may be released under
+    /// memory pressure and is restored on the way back.
+    distant: bool,
+    /// Released under memory pressure; the request restores it when the
+    /// frame comes back near the viewport (or a message needs it).
+    evicted: Option<Request>,
+    /// Messages for an evicted frame, delivered once it has committed.
+    held: Vec<RemoteMessage>,
 }
 
 impl Node {
+    /// Composited and active (not clipped away, not far from the viewport).
+    fn shown(&self) -> bool {
+        !self.spec.clip.is_empty() && !self.far
+    }
+
     fn route(&self) -> Option<Route> {
         self.document.as_ref().map(|d| Route::of(&d.handle))
     }
@@ -288,6 +308,8 @@ impl Tree {
 
     fn stop(&mut self, app: &App, idx: usize, pos: usize) {
         self.nodes[pos].stopped = None;
+        self.nodes[pos].evicted = None;
+        self.nodes[pos].held.clear();
         self.complete(app, idx, pos);
         if let Some(previous) = self.nodes[pos].document.take() {
             self.detach(Route::of(&previous.handle));
@@ -345,6 +367,10 @@ impl Tree {
             forms_disabled: spec.forms_disabled,
             frame_policy: spec.frame_policy.clone(),
         };
+        if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
+            // Far frames without state go before other pages' frames do.
+            self.evict_far(app, idx, Some(pos));
+        }
         let bucket = self.resources.entry(site.clone())
             .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
         // The visible page may take the pool share of background pages.
@@ -365,7 +391,7 @@ impl Tree {
             self.fail(app, idx, pos, kind, Some(&request));
             return;
         };
-        let visible = idx == app.active && !app.in_background && !spec.clip.is_empty();
+        let visible = idx == app.active && !app.in_background && self.nodes[pos].shown();
         // The Android lab reads these lines. Desktop has no log backend here.
         #[cfg(target_os = "android")]
         log::info!("isolation embedded start id={binding} tab={tab} epoch={epoch} owner={} depth={} visible={visible}",
@@ -375,6 +401,7 @@ impl Tree {
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
             frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
+            touched: Default::default(),
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
@@ -391,13 +418,13 @@ impl Tree {
             return;
         };
         let node = &mut self.nodes[pos];
+        let hidden = !node.shown();
         let doc = node.document.as_mut().unwrap();
         if view != doc.view {
             doc.view = view;
             doc.frame = None;
             doc.handle.send(ToContent::Resize(view));
         }
-        let hidden = node.spec.clip.is_empty();
         if hidden || !node.spec.interactive { self.input.revoke(Route::of(&doc.handle)); }
         if prev_hidden != hidden {
             doc.handle.send(ToContent::SetActive(!hidden && idx == app.active && !app.in_background));
@@ -409,7 +436,7 @@ impl Tree {
         self.display.invalidate();
         for pos in (0..self.nodes.len()).rev() {
             let Some(node) = self.nodes.get(pos) else { continue };
-            self.resize(app, idx, pos, node.spec.clip.is_empty());
+            self.resize(app, idx, pos, !node.shown());
         }
     }
 }
@@ -455,6 +482,7 @@ impl Tree {
             frame.forms_disabled |= forms_disabled;
             frame.clip = frame.clip.intersect(&frame.rect);
             if let Some(pos) = self.nodes.iter().position(|n| n.matches(owner, frame.id, frame.navigation)) {
+                let hidden = !self.nodes[pos].shown();
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
                 if !frame.placement_only || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
@@ -463,7 +491,7 @@ impl Tree {
                     self.stop(app, idx, pos);
                     continue;
                 }
-                let hidden = spec.clip.is_empty();
+                let spec = &mut self.nodes[pos].spec;
                 spec.rect = frame.rect;
                 spec.clip = frame.clip;
                 spec.anchor = frame.anchor;
@@ -489,7 +517,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new() });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -576,6 +604,88 @@ impl Tree {
         self.launch(app, idx, pos, next, handoffs);
     }
 
+    /// How far (CSS px) a root-owned frame is from the viewport; 0 when it
+    /// follows the viewport or lives inside another frame.
+    fn distance(node: &Node, scroll: (f32, f32), viewport: (f32, f32)) -> f32 {
+        if node.owner.tab & CHILD != 0 || node.spec.anchor != rabbithole_engine::RemoteAnchor::Document {
+            return 0.0;
+        }
+        let r = node.spec.rect;
+        let gap = |start: f32, len: f32, view: f32| {
+            let (a, b) = (start, start + len);
+            if b < 0.0 { -b } else if a > view { a - view } else { 0.0 }
+        };
+        gap(r.x - scroll.0, r.w, viewport.0).max(gap(r.y - scroll.1, r.h, viewport.1))
+    }
+
+    /// A frame more than a third of a screen from the viewport is far (it
+    /// stops being drawn and is throttled); it is near again within a
+    /// quarter, so there is no flicker at the border. Evictable and
+    /// restorable distances use one and a half and one screen heights.
+    pub(super) fn balance(&mut self, app: &mut App, idx: usize) {
+        let view = app.view_for(idx).viewport;
+        let (vw, vh) = (view.width.max(1.0), view.height.max(1.0));
+        let scroll = app.tabs[idx].scroll;
+        let active = idx == app.active && !app.in_background;
+        let mut restore = Vec::new();
+        for pos in 0..self.nodes.len() {
+            let node = &mut self.nodes[pos];
+            let d = Self::distance(node, scroll, (vw, vh));
+            let far = if node.far { d > vh * 0.25 } else { d > vh * 0.35 };
+            node.distant = if node.distant { d > vh } else { d > vh * 1.5 };
+            if far != node.far {
+                node.far = far;
+                self.display.invalidate();
+                if let Some(doc) = node.document.as_mut() {
+                    doc.handle.send(ToContent::SetActive(active && !far && !node.spec.clip.is_empty()));
+                    if far {
+                        doc.frame = None;
+                        self.input.revoke(Route::of(&doc.handle));
+                    }
+                }
+            }
+            if !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
+        }
+        for pos in restore { self.restore(app, idx, pos); }
+    }
+
+    /// Release far frames that have no state a reload would lose.
+    fn evict_far(&mut self, app: &App, idx: usize, keep: Option<usize>) -> usize {
+        let mut count = 0;
+        for pos in 0..self.nodes.len() {
+            let node = &self.nodes[pos];
+            if Some(pos) == keep || !node.distant || node.owner.tab & CHILD != 0 { continue; }
+            let Some(doc) = node.document.as_ref() else { continue };
+            // A frame that hosts frames keeps them (and the indices stay valid).
+            if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
+            let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
+            let playing = doc.frame.as_ref().is_some_and(|f| !f.video.is_empty());
+            if doc.touched.get() || doc.scroll != (0.0, 0.0) || doc.state.focused || doc.state.editing || playing { continue; }
+            self.stop(app, idx, pos);
+            self.nodes[pos].evicted = Some(request);
+            count += 1;
+        }
+        count
+    }
+
+    fn restore(&mut self, app: &mut App, idx: usize, pos: usize) {
+        let Some(request) = self.nodes[pos].evicted.take() else { return };
+        #[cfg(target_os = "android")]
+        log::info!("isolation embedded restored owner={} id={}", self.nodes[pos].owner.tab, self.nodes[pos].spec.id);
+        self.launch(app, idx, pos, request, 0);
+    }
+
+    /// A message for an evicted frame restores it and waits for its load.
+    fn deliver(&mut self, app: &mut App, idx: usize, sender: Route, message: RemoteMessage) {
+        let upwards = message.id == 0 && message.navigation == 0;
+        let evicted = (!upwards).then(|| {
+            self.nodes.iter().position(|n| n.matches(sender, message.id, message.navigation) && n.document.is_none() && n.evicted.is_some())
+        }).flatten();
+        let Some(pos) = evicted else { return self.message(app, idx, sender, message) };
+        if self.nodes[pos].held.len() < MAX_HELD_MESSAGES { self.nodes[pos].held.push(message); }
+        self.restore(app, idx, pos);
+    }
+
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
         let Some(pos) = self.position(sender) else { return };
         let Some(doc) = self.nodes[pos].document.as_mut() else { return };
@@ -597,6 +707,9 @@ impl Tree {
             FromContent::Loading(None) => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
+                    let held = std::mem::take(&mut self.nodes[pos].held);
+                    let owner = self.nodes[pos].owner;
+                    for message in held { self.message(app, idx, owner, message); }
                 } else {
                     #[cfg(target_os = "android")]
                     log::info!("isolation embedded load failed tab={} epoch={}", sender.tab, sender.epoch);
@@ -680,6 +793,7 @@ impl App {
     /// Release a stalled child's load delay even if its process never
     /// replies. Stopping an ancestor can remove several expired nodes.
     pub(super) fn check_embedded_loads(&mut self) -> Option<Instant> {
+        self.balance_embedded();
         let now = Instant::now();
         let expired = |n: &Node| n.load.deadline.is_some_and(|end| end <= now);
         for idx in 0..self.tabs.len() {
@@ -752,8 +866,25 @@ impl App {
         if idx == self.active { self.request_redraw(); }
     }
 
-    pub(super) fn on_remote_message(&self, idx: usize, tab: u64, epoch: u64, message: RemoteMessage) {
-        self.tabs[idx].embeds.message(self, idx, Route { tab, epoch }, message);
+    pub(super) fn on_remote_message(&mut self, idx: usize, tab: u64, epoch: u64, message: RemoteMessage) {
+        self.with_embeds(idx, |tree, app| tree.deliver(app, idx, Route { tab, epoch }, message));
+    }
+
+    /// Under memory pressure: release frames far from the viewport that the
+    /// user never touched. They come back, reloaded, when the viewport nears.
+    pub(super) fn evict_far_frames(&mut self) {
+        for idx in 0..self.tabs.len() {
+            if !self.tabs[idx].embeds.nodes.iter().any(|n| n.distant && n.document.is_some()) { continue; }
+            self.with_embeds(idx, |tree, app| { tree.evict_far(app, idx, None); });
+        }
+    }
+
+    /// Follow the active tab's scroll: far frames stop being shown and are
+    /// throttled in their renderers; frames evicted earlier return when near.
+    pub(super) fn balance_embedded(&mut self) {
+        let idx = self.active;
+        if idx >= self.tabs.len() || self.tabs[idx].embeds.nodes.is_empty() { return; }
+        self.with_embeds(idx, |tree, app| tree.balance(app, idx));
     }
 }
 
@@ -800,5 +931,34 @@ mod tests {
         assert_eq!(slots.tab_for(owner, 1, 2, 100), Some(CHILD | 100));
         slots.forget_owner(owner);
         assert_eq!(slots.tab_for(owner, 2, 3, 101), Some(CHILD | 101));
+    }
+
+    fn node_at(owner: Route, rect: rabbithole_engine::gfx::Rect, anchor: rabbithole_engine::RemoteAnchor) -> Node {
+        let url = Url::parse_absolute("https://child.test/").unwrap();
+        let spec = RemoteFrame {
+            id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
+            interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
+            forms_disabled: false, origin_sandboxed: false,
+        };
+        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new() }
+    }
+
+    #[test]
+    fn distance_counts_only_root_owned_document_anchored_frames() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let root = Route { tab: 1, epoch: 2 };
+        let view = (400.0, 800.0);
+        let at = |y: f32, anchor, scroll: f32| Tree::distance(&node_at(root, Rect::new(0.0, y, 300.0, 300.0), anchor), (0.0, scroll), view);
+        assert_eq!(at(700.0, RemoteAnchor::Document, 0.0), 0.0);
+        assert_eq!(at(5000.0, RemoteAnchor::Document, 0.0), 4200.0);
+        assert_eq!(at(100.0, RemoteAnchor::Document, 3000.0), 2600.0);
+        assert_eq!(at(5000.0, RemoteAnchor::Viewport, 0.0), 0.0);
+        let nested = node_at(Route { tab: CHILD | 3, epoch: 4 }, Rect::new(0.0, 5000.0, 300.0, 300.0), RemoteAnchor::Document);
+        assert_eq!(Tree::distance(&nested, (0.0, 0.0), view), 0.0);
+        let shown = node_at(root, Rect::new(0.0, 5000.0, 300.0, 300.0), RemoteAnchor::Document);
+        assert!(shown.shown());
+        let mut far = shown;
+        far.far = true;
+        assert!(!far.shown());
     }
 }

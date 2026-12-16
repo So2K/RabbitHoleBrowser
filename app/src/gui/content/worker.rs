@@ -753,6 +753,15 @@ impl Worker {
         ));
     }
 
+    /// An embedded document that is not shown (far from the viewport, or its
+    /// tab is in the background) stops animation frames and batches timers.
+    fn apply_offscreen(&mut self) {
+        let offscreen = self.config.embedding.is_some() && !self.active;
+        if let Some(page) = self.page.as_mut() {
+            page.set_offscreen(offscreen);
+        }
+    }
+
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
         if self.running_scripts.is_some() || self.tick_deferred {
@@ -1021,6 +1030,7 @@ impl Worker {
                 if !active {
                     self.reset_scale_tracking();
                 }
+                self.apply_offscreen();
                 if active {
                     self.dirty = true;
                 }
@@ -1637,6 +1647,7 @@ impl Worker {
         rabbithole_js::alloc::quarantine_cache();
         rabbithole_js::alloc::quarantine_frees(true);
         drop(self.page.replace(page));
+        self.apply_offscreen();
         rabbithole_js::alloc::quarantine_frees(false);
         let dropped = t_drop.elapsed();
         self.teardown_more = rabbithole_js::heap::teardown_pending();

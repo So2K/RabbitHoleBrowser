@@ -833,9 +833,12 @@ impl Engine {
             let Some(remote) = &mut frame.remote else { return ScriptOutcome::default() };
             remote.loaded_document = Some(document);
             let node = frame.node;
+            let held = std::mem::take(&mut frame.held);
             let mut out = if frame.script_only || page.script.host.is_none() { ScriptOutcome::default() }
                 else { self.dispatch_event(page, node, "load", EventInit::simple(false, false)) };
             out.relayout = true;
+            // Messages posted while the frame was deferred go out now.
+            self.frames.borrow_mut().outbox.extend(held);
             set_mail_pending();
             return out;
         }

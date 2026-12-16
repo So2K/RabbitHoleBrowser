@@ -1998,6 +1998,9 @@ pub struct Engine {
     pub loader: Loader,
     /// Run page scripts (JavaScript) when building pages.
     pub scripting: bool,
+    /// Start far-away cross-origin frames without a `loading` attribute only
+    /// when they come near the viewport (off with `RABBITHOLE_AUTO_LAZY_FRAMES=0`).
+    pub auto_lazy_frames: bool,
     /// Share JavaScript agents for accessible frames in the same page.
     pub shared_frame_agents: bool,
     /// Echo `console.*` output and script errors to stderr.
@@ -2151,6 +2154,8 @@ pub struct Page {
     pub(crate) frame_ancestor_origins: Vec<String>,
     /// An owner in the frame chain has no rendered box.
     pub(crate) frame_hidden: bool,
+    /// An offscreen embedded document: no animation ticks, throttled timers.
+    pub(crate) offscreen: bool,
     /// Documents of this page's `<iframe>` elements.
     pub frames: frames::Frames,
     /// Running CSS transitions and animations.
@@ -2220,6 +2225,7 @@ impl Engine {
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
             frame_isolation: None,
+            auto_lazy_frames: std::env::var_os("RABBITHOLE_AUTO_LAZY_FRAMES").is_none_or(|v| v != "0"),
             visited: Default::default(),
         }
     }
@@ -2245,6 +2251,7 @@ impl Engine {
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
             frame_isolation: None,
+            auto_lazy_frames: std::env::var_os("RABBITHOLE_AUTO_LAZY_FRAMES").is_none_or(|v| v != "0"),
             visited: Default::default(),
         }
     }
@@ -2580,6 +2587,7 @@ impl Engine {
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
+            offscreen: false,
             frame_origin: frame.and_then(|f| f.origin),
             frames: frames::Frames::default(),
             anim: animations::AnimationState::default(),

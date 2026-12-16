@@ -178,6 +178,9 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
 ];
 
+/// Timers of a throttled (offscreen embedded) document run at most this often.
+const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
+
 /// Default watchdog budget of one task (a timer callback, event listener,
 /// animation frame callback, message or microtask checkpoint; see
 /// [`task_budget`]).
@@ -539,6 +542,8 @@ impl ScriptHost {
             rafs: Vec::new(),
             next_timer_id: 1,
             last_frame: now,
+            throttled: false,
+            timer_gate: 0.0,
             last_tick: 0.0,
             dirty: false,
             ready_state,
@@ -1211,6 +1216,7 @@ impl ScriptHost {
             // not starve timers until it is gone.
             let mut timers_run = 0usize;
             let timers_start = std::time::Instant::now();
+            let mut timer_ran = false;
             loop {
                 if ran && timers_run > 0 && std::time::Instant::now() >= slice_end
                     && timers_start.elapsed() >= TIMERS_MIN_SLICE
@@ -1223,8 +1229,10 @@ impl ScriptHost {
                     let st = state();
                     let mut st = st.borrow_mut();
                     let mut best: Option<usize> = None;
+                    // A throttled document runs its timers in batches.
+                    let gated = st.throttling() && now_ms < st.timer_gate;
                     for (i, t) in st.timers.iter().enumerate() {
-                        if t.due > now_ms {
+                        if t.due > now_ms || gated {
                             continue;
                         }
                         let better = match best {
@@ -1255,6 +1263,7 @@ impl ScriptHost {
                 let Some((cb, args, interval)) = next else { break };
                 ran = true;
                 timers_run += 1;
+                timer_ran = true;
                 realm.begin_task();
                 host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
                 realm.begin_task();
@@ -1268,11 +1277,16 @@ impl ScriptHost {
                 realm.run_jobs();
                 frames::checkpoint();
             }
+            if timer_ran {
+                let st = state();
+                let mut st = st.borrow_mut();
+                st.timer_gate = if st.throttling() { now_ms + THROTTLED_TIMER_BATCH_MS } else { 0.0 };
+            }
             // Animation frames (~60 Hz).
             let frame_due = {
                 let st = state();
                 let st = st.borrow();
-                (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
+                !st.throttling() && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
             };
             if frame_due {
                 let rafs = {
@@ -1328,12 +1342,23 @@ impl ScriptHost {
         own | ran_workers | ran_service_workers
     }
 
+    /// Offscreen embedded documents (not the page's visibility: `document.hidden`
+    /// is unchanged) stop animation frames and run timers once a second,
+    /// unless media is playing. Turning it off releases everything at once.
+    pub fn set_throttled(&self, on: bool) {
+        let mut st = self.state.borrow_mut();
+        if st.throttled == on { return; }
+        st.throttled = on;
+        st.timer_gate = 0.0;
+    }
+
     /// Earliest time (ms, same clock as `now_ms`) at which a timer or
     /// animation frame is due, if any.
     pub fn next_due(&self) -> Option<f64> {
         let st = self.state.borrow();
-        let mut due = st.timers.iter().map(|t| t.due).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
-        if !st.rafs.is_empty() || st.webanim.active {
+        let gate = if st.throttling() { st.timer_gate } else { 0.0 };
+        let mut due = st.timers.iter().map(|t| t.due.max(gate)).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
+        if !st.throttling() && (!st.rafs.is_empty() || st.webanim.active) {
             let frame = st.last_frame + 16.0;
             due = Some(due.map(|d| d.min(frame)).unwrap_or(frame));
         }
@@ -1381,6 +1406,16 @@ impl ScriptHost {
     pub fn has_listeners(&self, node: NodeId, event_type: &str) -> bool {
         let st = self.state.borrow();
         st.listener_counts.get(&(TargetKey::Node(NodeRef::main(node)), event_type.to_string())).map(|c| *c > 0).unwrap_or(false)
+    }
+
+    /// Whether the document is throttled now (offscreen, loaded, no media).
+    pub fn throttling(&self) -> bool {
+        self.state.borrow().throttling()
+    }
+
+    /// Is a media player or voice live in this document?
+    pub fn media_active(&self) -> bool {
+        self.state.borrow().media_active()
     }
 
     /// Does any node listen for `event_type` (anywhere), or the window?

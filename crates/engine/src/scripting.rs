@@ -2813,6 +2813,17 @@ impl Page {
     }
 
     /// Earliest time (engine ms) a timer or animation frame is due.
+    /// The browser says this embedded document is far from the viewport:
+    /// stop its animation frames and CSS animation ticks and batch its
+    /// timers (media playing exempts it). `document.hidden` is unchanged.
+    pub fn set_offscreen(&mut self, on: bool) {
+        self.offscreen = on;
+        if let Some(host) = self.script.host.as_ref() { host.set_throttled(on); }
+        for child in &mut self.frames.children {
+            if let Some(page) = child.page.as_mut() { page.set_offscreen(on); }
+        }
+    }
+
     pub fn next_script_due(&self) -> Option<f64> {
         let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
             self.script.hog.deferred_until().map_or(due, |until| due.max(until))
@@ -2821,7 +2832,7 @@ impl Page {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        if let Some(a) = self.anim.next_due() {
+        if let Some(a) = self.anim.next_due().filter(|_| !(self.offscreen && self.script.host.as_ref().is_none_or(|h| h.throttling()))) {
             due = Some(due.map(|d| d.min(a)).unwrap_or(a));
         }
         if let Some(r) = self.resources.due() {
