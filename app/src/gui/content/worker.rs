@@ -333,7 +333,7 @@ struct Worker {
     quiet_paints: u32,
     cache: Option<PaintCache>,
     /// Drawn size of each image item at the last paint, and when it last changed.
-    image_sizes: std::collections::HashMap<(usize, u32), ((f32, f32), Option<Instant>)>,
+    image_sizes: std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>,
     /// The last paint drew some images with the quicker scaling.
     fast_images_active: bool,
     /// When the quicker scaling ends (a repaint at full quality is due then).
@@ -4241,23 +4241,24 @@ fn no_scale_anim_quality() -> bool {
 
 /// Update the remembered drawn size of every image item; return the images (by address) whose size
 /// changed within SCALE_SETTLE, and when the last of them settles.
-fn track_image_scales(sizes: &mut std::collections::HashMap<(usize, u32), ((f32, f32), Option<Instant>)>, items: &[DisplayItem], now: Instant)
+fn track_image_scales(sizes: &mut std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>, items: &[DisplayItem], now: Instant)
     -> (std::collections::HashSet<usize>, Option<Instant>) {
     let mut seen: std::collections::HashMap<usize, u32> = Default::default();
     let mut live: std::collections::HashSet<(usize, u32)> = Default::default();
     let mut set = std::collections::HashSet::new();
     let mut until: Option<Instant> = None;
     for item in items {
-        let DisplayItem::Image { rect, image, .. } = item else { continue };
+        let DisplayItem::Image { rect, src, image, .. } = item else { continue };
         if image.vector.is_some() { continue; }
         let p = Arc::as_ptr(image) as usize;
         let n = seen.entry(p).or_insert(0);
         let key = (p, *n);
         *n += 1;
         live.insert(key);
-        let size = (rect.w, rect.h);
+        // The drawn scale changes with the rect or with the source part shown (a clipped background).
+        let size = [rect.w, rect.h, src.w, src.h];
         let e = sizes.entry(key).or_insert((size, None));
-        if (e.0 .0 - size.0).abs() > 0.01 || (e.0 .1 - size.1).abs() > 0.01 {
+        if e.0.iter().zip(&size).any(|(a, b)| (a - b).abs() > 0.01) {
             e.0 = size;
             e.1 = Some(now);
         }

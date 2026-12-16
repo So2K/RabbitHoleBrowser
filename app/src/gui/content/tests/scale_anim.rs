@@ -31,10 +31,13 @@ fn picture() -> String {
 }
 
 fn page(animated: bool) -> String {
+    // A background image whose size animates inside a clipped, rounded box (the shape of a real
+    // embedded deal tile).
     let anim = if animated { "animation:grow 400ms linear forwards" } else { "" };
     format!(
-        "<!doctype html><html><head><style>@keyframes grow{{from{{width:140px;height:140px}}to{{width:100px;height:100px}}}}\
-         img{{display:block;margin:20px;width:100px;height:100px;{anim}}}</style></head><body style='margin:0'><div style='border-radius:10px;overflow:hidden;width:300px'><img src='{}'></div></body></html>",
+        "<!doctype html><html><head><style>@keyframes grow{{from{{background-size:140% 140%}}to{{background-size:100% 100%}}}}\
+         .t{{width:100px;height:100px;margin:20px;overflow:hidden;background:url({}) no-repeat top left;background-size:100% 100%;{anim}}}\
+         .c{{border-radius:10px;overflow:hidden;width:300px}}</style></head><body style='margin:0'><div class=c><div class=t></div></div></body></html>",
         picture()
     )
 }
