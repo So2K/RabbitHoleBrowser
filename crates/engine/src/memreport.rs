@@ -111,6 +111,7 @@ fn js_json(label: &str, c: &rabbithole_script::js::heap::HeapCensus) -> Value {
         "slots": c.table_len,
         "slots_capacity": c.table_capacity,
         "live_slot_pct": c.live_slot_pct,
+        "free_blocks": c.free_blocks,
         // Capacity (what the allocator holds), then the length part of the slot table alone.
         "object_table_bytes": c.table_bytes + c.marks_bytes + c.side_bytes,
         "property_vector_bytes": c.shaped_values_bytes,

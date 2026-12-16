@@ -99,6 +99,10 @@ pub struct HeapCensus {
     /// Slot index (plus one) below which 50%, 90%, 99% and 100% of the live
     /// objects sit: how far the live objects reach into the table.
     pub live_slot_pct: [usize; 4],
+    /// Blocks of 64, 256 and 1024 consecutive slots (5, 20 and 80 KiB at
+    /// 80 B) that hold no live object, of the table's length: memory that
+    /// could go back to the allocator if the table were allocated in blocks.
+    pub free_blocks: [usize; 3],
     pub slot_bytes: usize,
     /// Bytes of the table's capacity (what the allocator holds).
     pub table_bytes: usize,
@@ -241,7 +245,7 @@ impl HeapCensus {
             self.size_object, self.size_option_object, self.size_property, self.size_object_kind, self.size_property_map, self.size_str_box, self.size_closure, self.size_native, self.size_value
         ));
         v.push(format!(
-            "table: len={} cap={} free={} slot={}B table={}B marks={}B side={}B",
+            "table: len={} cap={} free={} slot={}B table={}B marks={}B side={}B free_blocks(64/256/1024 slots)={:?}",
             self.table_len, self.table_capacity, self.free_slots, self.slot_bytes, self.table_bytes, self.marks_bytes, self.side_bytes
         ));
         let kinds: Vec<String> = self.kinds.iter().take(12).map(|(n, cb)| format!("{}={}/{}B", n, cb.count, cb.bytes)).collect();
@@ -487,6 +491,9 @@ impl Heap {
         let mut kinds: HashMap<&'static str, CB> = HashMap::new();
         let total_live = self.objects.iter().filter(|o| o.is_some()).count();
         let marks = [total_live / 2, total_live * 9 / 10, total_live * 99 / 100, total_live.saturating_sub(1)];
+        for (k, n) in [64usize, 256, 1024].iter().enumerate() {
+            c.free_blocks[k] = self.objects.chunks_exact(*n).filter(|b| b.iter().all(|o| o.is_none())).count();
+        }
         let mut seen = 0usize;
         for (slot_index, slot) in self.objects.iter().enumerate() {
             let Some(o) = slot else {
