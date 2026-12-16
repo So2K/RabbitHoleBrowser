@@ -277,6 +277,15 @@ Keyboard shortcuts, all CLI commands and the MCP tool list are in
 [docs/usage.md](docs/usage.md). The full feature list is in
 [docs/features.md](docs/features.md).
 
+- **Video waits for a tap.** A video does not start by itself: tap it or its
+  play button, or allow the site in the page menu ("Video autoplay"). See
+  [media](docs/media.md).
+- **Performance overlay.** Settings has a switch, off by default, that shows
+  the memory, CPU and frame rate of the browser and each renderer over the
+  page. See [diagnostics](docs/diagnostics.md).
+- **Touch scrolling.** A fling coasts longer, and menus and sheets glide
+  instead of stopping at once.
+
 ## Dependencies
 
 External crates cover platform plumbing, TLS, codecs, font shaping and
