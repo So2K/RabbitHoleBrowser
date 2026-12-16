@@ -928,6 +928,7 @@ fn replies_to_a_local_subframe_sender_reach_that_subframe_and_not_the_root() {
     for m in out {
         top.deliver_remote_message(&mut top_page, RemoteMessage { id: a.id, navigation: a.navigation, ..m }, CHILD.into());
     }
+    top.tick(&mut top_page);
     let replies = top.take_remote_messages();
     assert_eq!(replies.len(), 1);
     assert_ne!(replies[0].frame, 0, "the reply names the subframe");
