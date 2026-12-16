@@ -41,7 +41,7 @@ fn page(kind: &str, heavy: bool) -> String {
     };
     format!(
         "<!doctype html><body><input id=i value=hello><script>var keep = [], out = []; {wire}</script>\
-         <script>addEventListener('load', function() {{ setTimeout(function() {{ setTimeout(function() {{ document.title = out.slice().sort().join(',') + '|' + keep.length; }}, 20); }}, 0); }});</script></body>"
+         <script>addEventListener('load', function() {{ setTimeout(function() {{ setTimeout(function() {{ setTimeout(function() {{ document.title = out.slice().sort().join(',') + '|' + keep.length; }}, 0); }}, 0); }}, 0); }});</script></body>"
     )
 }
 
