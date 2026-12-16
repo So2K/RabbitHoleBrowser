@@ -77,3 +77,36 @@ fn a_tap_on_the_button_starts_the_video_and_the_next_frame_lists_it_as_starting(
     assert!(!rejected, "our handler took the tap");
     assert!(seen.is_some(), "a frame shows the button starting or gone");
 }
+
+fn listed(tab: u64, body: &str) -> Vec<(Rect, bool)> {
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &page_with(body));
+    let f = latest_frame(&rx, tab);
+    drop(h);
+    f.blocked_buttons.to_vec()
+}
+
+#[test]
+fn a_button_under_a_transformed_ancestor_or_in_a_carousel_is_listed_where_it_is_painted() {
+    // `translateZ(0)` moves nothing; a translation moves the button by 40 px.
+    for (tab, style, dx) in [(811, "transform:translateZ(0)", 0.0), (812, "transform:translate(40px,0)", 40.0)] {
+        let l = listed(tab, &format!("<div style='{style}'>{VIDEO}</div>"));
+        assert_eq!(l.len(), 1, "{style}: {l:?}");
+        let c = l[0].0.x + l[0].0.w / 2.0;
+        assert!((c - (180.5 + dx)).abs() < 1.0, "{style}: centre {c}");
+    }
+    // The first card of a horizontally scrolling row, and one scrolled into view.
+    let row = format!("<div style='overflow-x:auto;width:361px;white-space:nowrap'><div style='display:inline-block'>{VIDEO}</div><div style='display:inline-block'>{VIDEO}</div></div>");
+    let l = listed(813, &row);
+    assert_eq!(l.len(), 1, "only the card in view: {l:?}");
+    // A button fixed to the viewport stays out: the UI cannot follow it from the page scroll.
+    assert!(listed(814, &format!("<div style='position:fixed;top:0;left:0'>{VIDEO}</div>")).is_empty());
+}
+
+#[test]
+fn more_than_sixteen_buttons_in_view_are_all_listed() {
+    let small = "<video src='https://example.test/clip.mp4' autoplay muted loop style='display:block;width:100px;height:40px'></video>";
+    let l = listed(815, &small.repeat(17));
+    assert_eq!(l.len(), 17, "{}", l.len());
+}

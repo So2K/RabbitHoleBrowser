@@ -209,6 +209,16 @@ impl Page {
         }
     }
 
+    /// The touch target of the play button of the blocked video `node` where
+    /// it is painted, in document px (see `button_hit::blocked_button_target`).
+    pub fn video_button_target(&self, node: NodeId) -> Option<Rect> {
+        if self.frame_depth != 0 {
+            return None;
+        }
+        let b = self.layout.box_of(&self.doc, node)?;
+        rabbithole_layout::button_hit::blocked_button_target(&self.display_list.items, b.content_rect)
+    }
+
     /// Is the play button drawn on the blocked video `node` visible at the
     /// viewport point (`x`, `y`)? Nothing else painted there over it, and the
     /// point inside its touch target.

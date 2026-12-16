@@ -216,6 +216,54 @@ fn holds_button(items: &[D], circle: &Rect) -> bool {
     })
 }
 
+/// Where the touch target of the play button of the blocked video with
+/// content box `content` really is in document coordinates: the display list
+/// is followed through translations and scales (a transformed ancestor, the
+/// scrolled content of a scroll container), so a button in a carousel or under
+/// `transform: translateZ(0)` is found where it is painted. `None` when the
+/// button is fixed to the viewport, rotated or skewed, inside an effect this
+/// cannot follow, or not painted.
+pub fn blocked_button_target(items: &[D], content: Rect) -> Option<Rect> {
+    let (circle, target) = blocked_play_button(content)?;
+    fn find(items: &[D], circle: &Rect, cum: &mut Vec<Matrix>, fixed: &mut u32) -> Option<Option<Matrix>> {
+        for item in items {
+            match item {
+                D::PushTransform(m) => {
+                    let top = cum.last().copied().unwrap_or(IDENTITY);
+                    cum.push(multiply(&top, m));
+                }
+                D::PopTransform => {
+                    if cum.len() > 1 {
+                        cum.pop();
+                    }
+                }
+                D::PushFixed => *fixed += 1,
+                D::PopFixed => *fixed = fixed.saturating_sub(1),
+                D::Rect { rect, color, radius } if rect == circle && *radius > 0.0 && color.a == 160 => {
+                    return Some(if *fixed == 0 { cum.last().copied() } else { None });
+                }
+                D::Isolated { items, .. } => {
+                    if let Some(found) = find(items, circle, cum, fixed) {
+                        return Some(found);
+                    }
+                }
+                D::Filtered { items, .. } | D::Blended { items, .. } if holds_button(items, circle) => return Some(None),
+                D::Transform3d(g) if holds_button(&g.items, circle) => return Some(None),
+                _ => {}
+            }
+        }
+        None
+    }
+    let m = find(items, &circle, &mut vec![IDENTITY], &mut 0)??;
+    if m[1].abs() > 1e-4 || m[2].abs() > 1e-4 || m[0] <= 0.0 || m[3] <= 0.0 {
+        return None;
+    }
+    let a = transform_point(&m, Point::new(target.x, target.y));
+    let b = transform_point(&m, Point::new(target.x + target.w, target.y + target.h));
+    let r = Rect::new(a.x, a.y, b.x - a.x, b.y - a.y);
+    (r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()).then_some(r)
+}
+
 /// Whether the play button of the blocked video with content box `content` is
 /// visible at the point (`doc_pt` in document coordinates, `view_pt` in
 /// viewport coordinates, for items fixed to the viewport) and inside its touch
@@ -265,6 +313,26 @@ mod tests {
         let (c, t) = blocked_play_button(Rect::new(0.0, 0.0, 30.0, 30.0)).unwrap();
         assert_eq!((c.w, t.w), (30.0, 30.0));
         assert!(blocked_play_button(Rect::new(0.0, 0.0, 12.0, 12.0)).is_none());
+    }
+
+    #[test]
+    fn the_target_is_found_where_the_display_list_paints_it() {
+        let content = Rect::new(10.0, 10.0, 200.0, 100.0);
+        let items = button(content);
+        let (_, t) = blocked_play_button(content).unwrap();
+        assert_eq!(blocked_button_target(&items, content), Some(t));
+        let moved = [vec![D::PushTransform([1.0, 0.0, 0.0, 1.0, 100.0, -30.0])], items.clone(), vec![D::PopTransform]].concat();
+        assert_eq!(blocked_button_target(&moved, content), Some(Rect::new(t.x + 100.0, t.y - 30.0, t.w, t.h)));
+        let scaled = [vec![D::PushTransform([2.0, 0.0, 0.0, 2.0, 0.0, 0.0])], items.clone(), vec![D::PopTransform]].concat();
+        assert_eq!(blocked_button_target(&scaled, content), Some(Rect::new(t.x * 2.0, t.y * 2.0, t.w * 2.0, t.h * 2.0)));
+        // A transform that was popped does not move what follows.
+        let after = [vec![D::PushTransform([1.0, 0.0, 0.0, 1.0, 5.0, 5.0]), D::PopTransform], items.clone()].concat();
+        assert_eq!(blocked_button_target(&after, content), Some(t));
+        let rotated = [vec![D::PushTransform([0.0, 1.0, -1.0, 0.0, 0.0, 0.0])], items.clone(), vec![D::PopTransform]].concat();
+        assert_eq!(blocked_button_target(&rotated, content), None);
+        let fixed = [vec![D::PushFixed], items.clone(), vec![D::PopFixed]].concat();
+        assert_eq!(blocked_button_target(&fixed, content), None);
+        assert_eq!(blocked_button_target(&[], content), None, "not painted");
     }
 
     #[test]

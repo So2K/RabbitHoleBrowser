@@ -3826,30 +3826,28 @@ pub(super) fn coalesce_for_tests(batch: Vec<Inbox>) -> Vec<Inbox> {
 }
 
 /// The play buttons of blocked videos the UI may acknowledge at once: (video,
-/// touch target in document px, starting). Only buttons whose position the
-/// UI can follow from the page scroll alone are listed: none inside
-/// `position: fixed`, a scrolling container or a transform, and only where the
-/// button's centre is visible (nothing painted over it).
+/// touch target in document px, starting). The target is where the button is
+/// painted (through transformed ancestors and scrolled containers), so the UI
+/// can follow it from the page scroll alone. None inside `position: fixed`,
+/// none outside the window a screen above and below the viewport, and only
+/// where the button's centre is visible (nothing painted over it).
 fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
     if page.doc.media_ui.values().all(|u| !u.blocked) {
         return;
     }
-    fn walk(b: &LayoutBox, off: bool, page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
-        if out.len() >= 16 {
+    fn walk(b: &LayoutBox, fixed: bool, page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
+        if out.len() >= BLOCKED_BUTTONS_MAX {
             return;
         }
-        let mut off = off || b.fixed || !b.style.transform.is_empty();
-        if b.scroll_container {
-            let pr = b.padding_rect();
-            off = off || overflows(b.scroll_width, pr.w) || overflows(b.scroll_height, pr.h);
-        }
-        if let Some(n) = b.node.filter(|_| !off) {
+        let fixed = fixed || b.fixed;
+        if let Some(n) = b.node.filter(|_| !fixed) {
             if let Some(u) = page.doc.media_ui.get(&n).filter(|u| u.blocked) {
                 if page.doc.attr(n, "controls").is_none() {
-                    if let Some((_, target)) = rabbithole_engine::layout::button_hit::blocked_play_button(b.content_rect) {
+                    if let Some(target) = page.video_button_target(n) {
                         let (sx, sy) = page.page_scroll;
                         let (cx, cy) = (target.x + target.w / 2.0 - sx, target.y + target.h / 2.0 - sy);
-                        if page.video_button_visible_at(n, cx, cy) {
+                        let vh = page.viewport.height;
+                        if cy > -vh && cy < 2.0 * vh && page.video_button_visible_at(n, cx, cy) {
                             out.push((n, target, u.starting));
                         }
                     }
@@ -3857,11 +3855,14 @@ fn collect_blocked_buttons(page: &Page, out: &mut Vec<(NodeId, Rect, bool)>) {
             }
         }
         for c in &b.children {
-            walk(c, off, page, out);
+            walk(c, fixed, page, out);
         }
     }
     walk(&page.layout.root, false, page, out);
 }
+
+/// The most play buttons a frame lists (the host accepts 64).
+const BLOCKED_BUTTONS_MAX: usize = 32;
 
 /// Scroll containers that can scroll (for the UI's wheel routing).
 fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::frame::ScrollContainer>) {
