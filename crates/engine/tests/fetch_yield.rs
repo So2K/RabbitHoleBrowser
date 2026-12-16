@@ -40,6 +40,10 @@ fn page_reading_bodies() -> (Engine, Page) {
 }
 
 fn page_with(request: &str) -> (Engine, Page) {
+    page_with_timer(request, "")
+}
+
+fn page_with_timer(request: &str, extra: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
@@ -47,6 +51,7 @@ fn page_with(request: &str) -> (Engine, Page) {
     engine.loader.fetcher.network_broker = Some(Arc::new(Broker));
     let html = format!(r#"<!doctype html><body><script>
         window.log = [];
+        {extra}
         document.body.addEventListener('ping', () => {{ window.pingAt = window.log.length; }});
         for (let i = 0; i < {COUNT}; i++) {{
             {request}.then(() => {{
@@ -105,21 +110,85 @@ fn an_event_between_ticks_runs_before_the_remaining_completions() {
     assert_eq!(engine.eval_in_page(&mut page, "pingAt"), before.to_string());
 }
 
+/// The first tick delivers the completions and starts the body reads; after
+/// a pause every read has its bytes.
+fn reads_ready(engine: &Engine, page: &mut Page) {
+    let _ = engine.tick(page);
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+/// Tick until one tick delivers something (the page may defer a tick after a
+/// long one).
+fn tick_that_delivers(engine: &Engine, page: &mut Page) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < until, "no tick delivered anything");
+        let delivered = done(engine, page);
+        let _ = engine.tick(page);
+        if done(engine, page) > delivered {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 #[test]
 fn many_ready_body_reads_do_not_complete_in_one_tick() {
     let (engine, mut page) = page_reading_bodies();
     std::thread::sleep(Duration::from_millis(400));
-    let _ = engine.tick(&mut page);
-    let first = done(&engine, &mut page);
-    assert!(first < 2 * COUNT, "one tick delivered all {COUNT} body continuations (360 ms of callbacks)");
+    reads_ready(&engine, &mut page);
+    let delivered_before = done(&engine, &mut page);
+    tick_that_delivers(&engine, &mut page);
+    let delivered = done(&engine, &mut page);
+    assert!(delivered > delivered_before);
+    assert!(delivered < 2 * COUNT, "one tick delivered all {COUNT} body continuations (360 ms of callbacks)");
     run_to_end(&engine, &mut page);
 }
 
 #[test]
-fn body_read_continuations_keep_their_order() {
+fn body_read_continuations_each_get_their_own_microtask_checkpoint() {
+    // Body reads finish in the order their bytes arrive, which is not fixed
+    // (reads run on other threads): what is fixed is that each continuation
+    // is followed at once by its own microtask, and none is lost or repeated.
     let (engine, mut page) = page_reading_bodies();
     std::thread::sleep(Duration::from_millis(400));
     run_to_end(&engine, &mut page);
-    let expected: Vec<String> = (0..COUNT).flat_map(|i| [format!("c{i}"), format!("m{i}")]).collect();
-    assert_eq!(engine.eval_in_page(&mut page, "log.join(',')"), format!("'{}'", expected.join(",")));
+    let log = engine.eval_in_page(&mut page, "log.join(',')");
+    let entries: Vec<&str> = log.trim_matches('\'').split(',').collect();
+    let mut seen = vec![false; COUNT];
+    for pair in entries.chunks(2) {
+        let i: usize = pair[0].strip_prefix('c').expect("a continuation").parse().unwrap();
+        assert_eq!(pair[1], format!("m{i}"), "the microtask did not follow its continuation: {log}");
+        assert!(!std::mem::replace(&mut seen[i], true), "continuation {i} ran twice");
+    }
+    assert!(seen.iter().all(|s| *s), "a continuation is missing: {log}");
+}
+
+/// A due timer still gets a turn while a backlog of completions (or body
+/// reads) is delivered: some run of the 5 ms interval saw only part of the
+/// continuations done, instead of all of them waiting for the backlog to end.
+const TIMER: &str = "window.timerAt = []; setInterval(() => { window.timerAt.push(window.log.length); }, 5);";
+
+fn timer_ran_mid_burst(engine: &Engine, page: &mut Page) -> bool {
+    let at = engine.eval_in_page(page, "timerAt.join(',')");
+    at.trim_matches('\'').split(',').filter_map(|n| n.parse::<usize>().ok()).any(|n| n > 0 && n < 2 * COUNT)
+}
+
+#[test]
+fn a_due_timer_runs_during_a_burst_of_completions() {
+    let (engine, mut page) = page_with_timer("fetch('/d' + i + '.json')", TIMER);
+    std::thread::sleep(Duration::from_millis(400));
+    run_to_end(&engine, &mut page);
+    assert!(timer_ran_mid_burst(&engine, &mut page), "the due timer waited for all {COUNT} completions");
+}
+
+/// Weak on the base (it passes about 1 run in 10 there: a read tick can leave
+/// the timer a turn by chance); the slice-split tests and the completions
+/// burst test above carry the fail-on-base proof.
+#[test]
+fn a_due_timer_runs_during_a_burst_of_body_reads() {
+    let (engine, mut page) = page_with_timer("fetch('/d' + i + '.json').then(r => r.text())", TIMER);
+    std::thread::sleep(Duration::from_millis(400));
+    run_to_end(&engine, &mut page);
+    assert!(timer_ran_mid_burst(&engine, &mut page), "the due timer waited for all {COUNT} body continuations");
 }
