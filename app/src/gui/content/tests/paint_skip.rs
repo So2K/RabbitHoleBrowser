@@ -101,3 +101,34 @@ fn a_scroll_still_sends_its_frame() {
     let f = wait_for(&rx, tab, Duration::from_secs(5), |m| matches!(m, FromContent::Frame(f) if f.scroll == (0.0, 2000.0)));
     assert!(f.is_some(), "no frame for the new scroll position");
 }
+
+/// A page wrapped in one fixed group (so the whole display list is a single
+/// fixed layer) whose list changes far below the painted canvas: the layer is
+/// not rastered again and the pixels equal a fresh paint.
+fn wrapped(script: &str) -> String {
+    format!(
+        "<!doctype html><html><body style='margin:0;font:16px sans-serif'>\
+         <div style='position:fixed;left:0;top:0;width:100%;height:100%;background:#fff;overflow:hidden'>\
+         <p style='margin:20px'>header</p><div style='height:2400px;background:#def'></div><div id=far style='margin:10px'>0</div></div>\
+         <script>var n=0;{script}</script></body></html>"
+    )
+}
+
+#[test]
+fn a_fixed_wrapped_page_keeps_its_layer_when_the_list_changes_off_canvas() {
+    let tab = 813;
+    let (sink, rx) = sink();
+    let h = spawn(tab, &sink);
+    load(&h, &wrapped("setInterval(function(){document.getElementById('far').textContent=String(++n)},40)"));
+    let Some((_, FromContent::Frame(first))) = wait_for(&rx, tab, Duration::from_secs(30), is_frame) else { panic!("first frame") };
+    frames_for(&rx, tab, Duration::from_millis(1200));
+    let before = stats(tab);
+    let during = frames_for(&rx, tab, Duration::from_millis(1500));
+    let after = stats(tab);
+    assert!(after.full + after.partial >= before.full + before.partial + 5, "the page was not repainted: {before:?} -> {after:?}");
+    assert_eq!(after.layer_rasters, before.layer_rasters, "the fixed layer was rastered again: {before:?} -> {after:?}");
+    let last = during.last().unwrap_or(&first);
+    let want = fresh(tab + 1000, &wrapped(""));
+    let bad = mismatches(&shown(last), &shown(&want));
+    assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
+}
