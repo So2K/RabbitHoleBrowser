@@ -175,3 +175,42 @@ fn bench_dom_calls_with_many_sheets() {
     println!("BENCH2 batched_300={batched:?} insert_only_300={insert_only:?} inline_style_read_300={style_attr:?}");
     println!("BENCH plain_dom_2000={plain:?} insert_300={insert:?} recreate_20={recreate:?}");
 }
+
+/// Serve `routes` (path -> (delay in ms, status, body)) on a loopback port.
+fn serve(routes: Vec<(&'static str, u64, u16, &'static str)>) -> u16 {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let routes = routes.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (delay, status, body) = routes.iter().find(|r| r.0 == path).map(|r| (r.1, r.2, r.3)).unwrap_or((0, 404, ""));
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+                let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    port
+}
+
+
+#[test]
+fn re_enabling_a_link_sheet_that_was_never_read_brings_its_rules_back() {
+    let port = serve(vec![("/l.css", 0, 200, "#p { margin-left: 7px }")]);
+    let (e, mut page) = load(&format!("<!doctype html><link id=l rel=stylesheet href=\"http://127.0.0.1:{port}/l.css\"><p id=p>x</p>"));
+    let r = eval(
+        &e,
+        &mut page,
+        "const p = document.getElementById('p'); const sheet = document.getElementById('l').sheet; const out = [getComputedStyle(p).marginLeft]; \
+         sheet.disabled = true; out.push(getComputedStyle(p).marginLeft); \
+         sheet.disabled = false; out.push(getComputedStyle(p).marginLeft); \
+         out.push(sheet.cssRules.length); out.join('|')",
+    );
+    assert_eq!(r, "7px|0px|7px|1");
+}

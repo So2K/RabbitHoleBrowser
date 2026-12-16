@@ -1005,7 +1005,10 @@
       const st = sheet[S];
       if (st.owner && sheetFor(st.owner) === sheet) {
         st.dirty = true;
-        const text = st.disabled ? '' : sheetText(sheet);
+        // A linked sheet nobody has read yet is rendered from its own source:
+        // dropping the override brings it back (its text is not known here).
+        const unreadLink = !st.loaded && st.owner.localName === 'link';
+        const text = st.disabled ? '' : unreadLink ? null : sheetText(sheet);
         // Edits that leave the text as it was (a property set to its value,
         // a rule inserted and deleted again) need no restyle.
         if (st.sent !== text) { st.sent = text; count(3); N.setSheetText(st.owner, text); }
