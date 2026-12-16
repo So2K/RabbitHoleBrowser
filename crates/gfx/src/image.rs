@@ -139,8 +139,16 @@ pub struct Animation {
     /// Number of full plays (0 = forever).
     pub loop_count: u32,
     current: AtomicUsize,
+    /// While a paint holds a [`FrameSnapshot`]: the frame every reader of
+    /// [`Image::pixels`] sees (`NO_FRAME` otherwise). `current` keeps
+    /// advancing underneath.
+    frozen: AtomicUsize,
+    /// Snapshots currently holding `frozen`.
+    freezers: AtomicUsize,
     started: Mutex<Option<Instant>>,
 }
+
+const NO_FRAME: usize = usize::MAX;
 
 #[derive(Debug, Clone)]
 pub struct AnimFrame {
@@ -365,7 +373,8 @@ impl Image {
     pub fn pixels(&self) -> &[u8] {
         match &self.anim {
             Some(a) => {
-                let i = a.current.load(Ordering::Relaxed);
+                let f = a.frozen.load(Ordering::Relaxed);
+                let i = if f != NO_FRAME { f } else { a.current.load(Ordering::Relaxed) };
                 a.frames.get(i).map(|f| f.rgba.as_slice()).unwrap_or(&self.rgba)
             }
             None => &self.rgba,
@@ -569,7 +578,7 @@ pub fn encode(width: u32, height: u32, rgba: &[u8], mime: &str, quality: f32) ->
 
 impl Animation {
     pub fn new(frames: Vec<AnimFrame>, loop_count: u32) -> Animation {
-        Animation { frames, loop_count, current: AtomicUsize::new(0), started: Mutex::new(None) }
+        Animation { frames, loop_count, current: AtomicUsize::new(0), frozen: AtomicUsize::new(NO_FRAME), freezers: AtomicUsize::new(0), started: Mutex::new(None) }
     }
 }
 
@@ -903,6 +912,23 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_snapshot_holds_the_frame_while_the_animation_advances() {
+        let img = Arc::new(Image::decode(&gif_bytes()).unwrap());
+        let t0 = Instant::now();
+        img.update_animation(t0);
+        let snap = FrameSnapshot::capture([img.clone()]);
+        let nested = FrameSnapshot::capture([img.clone()]);
+        assert_eq!(snap.len(), 1);
+        img.update_animation(t0 + Duration::from_millis(150));
+        assert_eq!(img.current_frame(), 1);
+        assert!(img.pixel(0, 0)[0] > 200, "the snapshot's frame is still shown");
+        drop(snap);
+        assert!(img.pixel(0, 0)[0] > 200, "an inner snapshot still holds it");
+        drop(nested);
+        assert!(img.pixel(0, 0)[2] > 200, "the current frame is shown again");
+    }
+
+    #[test]
     fn decode_avif() {
         let img = Image::decode(include_bytes!("../fixtures/white_1x1.avif")).expect("avif");
         assert_eq!((img.width, img.height), (1, 1));
@@ -1025,4 +1051,55 @@ pub fn exif_orientation(bytes: &[u8], fmt: Format) -> Option<u8> {
         }
     }
     None
+}
+
+/// Holds the frame of every animated image in a set at the one it showed
+/// when the snapshot was taken, until dropped: all regions or tiles of one
+/// paint (possibly rastered on several threads) read the same frame of an
+/// image, however the animation clock advances meanwhile. `update_animation`
+/// still moves the current frame; the next snapshot sees it. Snapshots of
+/// the same image nest (the first one fixes the frame, the last one to drop
+/// releases it).
+/// Serializes freezing and thawing (once per paint, never in a pixel loop).
+static FREEZE: Mutex<()> = Mutex::new(());
+
+pub struct FrameSnapshot {
+    held: Vec<Arc<Image>>,
+}
+
+impl FrameSnapshot {
+    pub fn capture(images: impl IntoIterator<Item = Arc<Image>>) -> FrameSnapshot {
+        let _g = FREEZE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = Vec::new();
+        for img in images {
+            if let Some(a) = img.anim.as_ref().filter(|a| a.frames.len() > 1) {
+                if a.freezers.fetch_add(1, Ordering::AcqRel) == 0 {
+                    a.frozen.store(a.current.load(Ordering::Relaxed), Ordering::Release);
+                }
+                held.push(img);
+            }
+        }
+        FrameSnapshot { held }
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+}
+
+impl Drop for FrameSnapshot {
+    fn drop(&mut self) {
+        let _g = FREEZE.lock().unwrap_or_else(|e| e.into_inner());
+        for img in &self.held {
+            if let Some(a) = &img.anim {
+                if a.freezers.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    a.frozen.store(NO_FRAME, Ordering::Release);
+                }
+            }
+        }
+    }
 }
