@@ -231,8 +231,12 @@ sum
         let mut shared = 0;
         for _ in 0..40 {
             let _ = show(&mut r, task);
-            let until = Instant::now() + Duration::from_millis(3);
-            while r.gc_idle(until) && Instant::now() < until {}
+            // Idle time after each task; a finished cycle ends one call, so
+            // keep offering the rest of the window.
+            let until = Instant::now() + Duration::from_millis(25);
+            while Instant::now() < until {
+                r.gc_idle(until);
+            }
             if let Some(s) = r.last_compaction() {
                 shared = s.strings_shared;
             }
