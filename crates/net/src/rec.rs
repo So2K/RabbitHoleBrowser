@@ -11,6 +11,11 @@
 //! method and URL without the query string, then to the same method and
 //! path on any host, then to a network error.
 //!
+//! Cookies are never stored: `Set-Cookie` and `Set-Cookie2` response headers
+//! are dropped on record (request headers are not stored at all). The
+//! recording directory and its files are readable by the current user only
+//! on Unix. Response bodies are stored, so record only pages you may keep.
+//!
 //! Both are off unless the variable is set; when off the cost is one
 //! `OnceLock` read per exchange.
 
@@ -108,6 +113,11 @@ impl Store {
     /// Open `dir` for recording (created when missing).
     pub(crate) fn for_recording(dir: &Path) -> Store {
         let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         Store { dir: dir.to_path_buf(), exact: HashMap::new(), noquery: HashMap::new(), path: HashMap::new(), lock: Mutex::new(()) }
     }
 
@@ -148,15 +158,23 @@ impl Store {
     pub(crate) fn record(&self, method: &str, url: &str, r: &Recorded) {
         let _g = self.lock.lock().unwrap();
         let mut out = Vec::with_capacity(r.body.len() + 512);
-        let _ = writeln!(out, "{MAGIC}\n{}\n{}\n{}\n{}\n{}", escape(&method.to_ascii_uppercase()), escape(url), r.status, escape(&r.reason), r.headers.len());
-        for (k, v) in &r.headers {
+        let headers: Vec<&(String, String)> = r.headers.iter().filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie") && !k.eq_ignore_ascii_case("set-cookie2")).collect();
+        let _ = writeln!(out, "{MAGIC}\n{}\n{}\n{}\n{}\n{}", escape(&method.to_ascii_uppercase()), escape(url), r.status, escape(&r.reason), headers.len());
+        for (k, v) in headers {
             let _ = writeln!(out, "{}\t{}", escape(k), escape(v));
         }
         let _ = writeln!(out, "{}", r.body.len());
         out.extend_from_slice(&r.body);
         let path = self.file_for(method, url);
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() {
+        #[cfg(unix)]
+        let written = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(&out))
+        };
+        #[cfg(not(unix))]
+        let written = std::fs::write(&tmp, &out);
+        if written.is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
@@ -285,6 +303,12 @@ mod tests {
         // Exact, with the headers escaped and restored.
         let r = rep.find("get", "https://pages.test/index.html?a=1").unwrap();
         assert_eq!(r, page("<p>one</p>"));
+        // Cookies are never stored.
+        let mut with_cookie = page("<p>c</p>");
+        with_cookie.headers.push(("Set-Cookie".into(), "id=secret".into()));
+        rec.record("GET", "https://pages.test/c", &with_cookie);
+        let c = Store::for_replay(&dir).find("GET", "https://pages.test/c").unwrap();
+        assert!(c.headers.iter().all(|(k, _)| !k.eq_ignore_ascii_case("set-cookie")));
         // Another query string, then another host with the same path.
         assert_eq!(rep.find("GET", "https://pages.test/index.html?a=2&b=3").unwrap().body, b"<p>one</p>");
         assert_eq!(rep.find("GET", "https://cdn.test/index.html").unwrap().body, b"<p>one</p>");

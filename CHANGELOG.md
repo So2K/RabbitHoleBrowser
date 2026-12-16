@@ -6,6 +6,58 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.74
+
+Settings has a "Performance overlay" switch (off by default). When it is
+on, a small box over the page shows the memory and CPU of each process (the
+browser and every renderer, named by site) and the frame rate. Memory is
+each process's own pages (PSS, with swapped pages); graphics memory is not
+included. The sampler runs only while the switch is on and the app is in
+the foreground.
+
+Video no longer starts by itself. A video starts when it is tapped, or when
+the page starts it inside the tap, or when the site is allowed in the page
+menu ("Video autoplay"). Pressing the page's own play button starts the
+video without following a link that encloses it, and the press is
+acknowledged at once. When the page hides the play button under another
+element, the one that is visible at the tapped point is the one that
+counts. Muted video that nobody can see (scrolled far away or in a
+background tab) is paused underneath and resumes when it is near the screen
+again; a paused video keeps one picture. Pages that expect the old
+behaviour can be allowed one site at a time.
+
+Touch scrolling coasts longer after a fling, and menus and sheets glide
+instead of stopping at once.
+
+Memory: the engine can leave images far from the screen undownloaded and
+undecoded until scrolling approaches them, and release the decoded pixels of
+large images that have gone far away (see
+[image memory](docs/image-memory.md)). The browser app does not use this
+yet: it loads far-away images with the page, because deferring them
+repainted the whole page on scroll. The command line and the agent
+do use it. Script heaps are collected more often and in smaller steps: the
+collector now also runs while async functions, `Map` and `Set` callbacks,
+`Array.from`, promise executors and `document.write` scripts are running,
+a script heap shared by a page's frames is collected once, and workers are
+collected between their tasks. Code that has not run for a while is
+released and compiled again when called, and the object table grows by
+half instead of doubling and gives back its empty tail when idle. System
+fonts are mapped read-only instead of read into memory. Selectors and
+declaration blocks are shared between the style rule index and the style
+engine.
+
+Painting skips repeated frames and fixed layers when no pixel changed,
+animation steps are slowed while repainting changes nothing and in
+background tabs (events, promises and time values are kept), and changes
+far apart on a page repaint as separate areas.
+
+Diagnostics for developers are listed in
+[diagnostics](docs/diagnostics.md); every one is off unless its
+environment variable is set.
+
+TODO: the layout fix for consent dialogs that use `-webkit-box` joins this
+release with its own branch; describe it here when it does.
+
 ## 0.2.73
 
 `postMessage` between cross-site frames that run in separate processes

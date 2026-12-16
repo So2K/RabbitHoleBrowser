@@ -117,6 +117,29 @@ before considering general use. Keep the production sandbox intact.
   not resume unless the page attaches a source again.
 - `about:media` lists the open decoders with how long each has been open.
 
+## Autoplay
+
+A video does not start on its own. It starts when the user taps it (or its
+play button), when the page calls `play()` inside that tap's transient
+activation, or when the site is allowed. The page menu entry "Video autoplay"
+allows or blocks the current site; the choice is stored in the profile and
+passed to the content worker. While a video is blocked a play button is
+drawn over it. Pressing the button starts the video without following a link
+that encloses the video, and the press is shown at once. Which element is
+"on top" of the button is judged by its opacity at the tapped point, so a
+transparent overlay does not take the tap. Up to 32 play buttons in view are
+listed for the agent and for tests.
+
+A muted video (or one without an audio track) that is scrolled far from the
+viewport, or sits in a background tab, is paused underneath after 500 ms: the
+element still reports that it is playing and fires no events. It resumes when
+it is near the viewport again or the tab is shown. A video fed by a
+MediaSource, or one with sound, is never parked. A paused video keeps one
+decoded picture.
+
+`RH_AUTOPLAY=1` (environment) lets video start without a tap, for headless
+runs and tests.
+
 ## Playback quality counters
 
 - `getVideoPlaybackQuality()` reports what the player did with the pictures

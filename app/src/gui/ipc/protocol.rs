@@ -51,8 +51,8 @@ pub enum ToRenderer {
         /// answers `canPlayType` and `isTypeSupported` from it.
         #[cfg(target_os = "android")]
         avc: bool,
-        /// Per-second media statistics are on (`debug.rabbithole.mediastats`,
-        /// read by the browser: renderers cannot read system properties).
+        /// Per-second media statistics are on (`RH_MEDIA_STATS` in the browser;
+        /// no system property switches them on).
         #[cfg(target_os = "android")]
         media_stats: bool,
     },

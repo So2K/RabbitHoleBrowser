@@ -5,6 +5,10 @@ site marks its images `loading="lazy"`, so the engine does it for them: an
 image that is not on or near the screen is neither downloaded nor decoded, and
 the decoded pixels of an image that has gone far away are dropped.
 
+The browser app does not defer or drop images for now (its content worker
+turns `defer_offscreen_images` off, because deferral repainted the whole page
+on scroll). The command line and the agent use the behaviour below.
+
 ## Deferred loading
 
 An `<img>` is *deferred* when its box is farther than

@@ -23,16 +23,18 @@ const ANSWER_WAIT: Duration = Duration::from_millis(450);
 static SEQ: AtomicU32 = AtomicU32::new(1);
 
 /// The numbers-only timing line (every 10 s while the overlay is on) is
-/// written when `debug.rabbithole.perfstats` is 1 (Android), or with `RH_MEM_LOG`
-/// elsewhere.
+/// written only with the environment variable `RH_MEM_LOG`. No Android system
+/// property or setting turns it on.
 fn log_enabled() -> bool {
     #[cfg(target_os = "android")]
     {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| super::memlog::system_property("debug.rabbithole.perfstats") == "1")
+        false
     }
     #[cfg(not(target_os = "android"))]
-    true
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("RH_MEM_LOG").is_some())
+    }
 }
 
 /// Handle of the running sampler. Dropping it ends the thread at once.

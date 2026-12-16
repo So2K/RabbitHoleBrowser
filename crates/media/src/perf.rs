@@ -313,35 +313,21 @@ pub fn live_decoders() -> i64 {
 
 static STATS_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The browser process tells an isolated renderer (which cannot read system
-/// properties) that statistics are wanted.
+/// The browser process tells an isolated renderer (whose environment is its
+/// own) that statistics are wanted.
 pub fn set_stats_enabled(on: bool) {
     STATS_FORCED.store(on, Relaxed);
 }
 
-/// Whether per-second media statistics are logged: `RH_MEDIA_STATS` on
-/// desktop, the system property `debug.rabbithole.mediastats` = 1 on Android.
+/// Whether per-second media statistics are logged: only with the environment
+/// variable `RH_MEDIA_STATS` (desktop; Android has no way to switch them on,
+/// no system property or setting does).
 pub fn stats_enabled() -> bool {
     if STATS_FORCED.load(Relaxed) {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        #[cfg(target_os = "android")]
-        {
-            extern "C" {
-                fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
-            }
-            let mut buf = [0 as std::ffi::c_char; 92];
-            // SAFETY: valid NUL-terminated name; `buf` is PROP_VALUE_MAX bytes and gets NUL-terminated.
-            let n = unsafe { __system_property_get(c"debug.rabbithole.mediastats".as_ptr(), buf.as_mut_ptr()) };
-            n == 1 && buf[0] as u8 == b'1'
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            std::env::var_os("RH_MEDIA_STATS").is_some()
-        }
-    })
+    *ON.get_or_init(|| std::env::var_os("RH_MEDIA_STATS").is_some())
 }
 
 /// One statistics line: logcat on Android (tag `RabbitHoleMedia`), stderr elsewhere.

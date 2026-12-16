@@ -136,8 +136,8 @@
   function needsPolling(el, s) {
     return s.id && (!s.paused || waitsForPicture(el, s) || s.seeking || s.networkState === NETWORK_LOADING || s.readyState < HAVE_ENOUGH_DATA || !s.idleSent);
   }
-  // Per-second statistics (RH_MEDIA_STATS, or debug.rabbithole.mediastats on
-  // Android): what the poll loop costs. Off: the counters are never touched.
+  // Per-second statistics (RH_MEDIA_STATS only; no Android property or
+  // setting): what the poll loop costs. Off: the counters are never touched.
   const STATS = N.mediaStatsOn();
   const stat = { polls: 0, pollMs: 0, updMs: 0, uiMs: 0, frames: 0, frameMs: 0, hits: 0, vids: 0, shown: new Map(), at: 0 };
   function statsTick() {
