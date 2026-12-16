@@ -1508,6 +1508,20 @@ fn opaque_cover(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> bool {
 }
 
 rabbithole_tls::thread_local! {
+    static FAST_IMAGES: std::cell::RefCell<Option<std::rc::Rc<std::collections::HashSet<usize>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Images (by `Arc` address) whose drawn size is changing right now: drawn with the quicker
+/// bilinear scaling while the set is installed on this thread (None: exact scaling everywhere).
+pub fn set_fast_images(set: Option<std::rc::Rc<std::collections::HashSet<usize>>>) {
+    FAST_IMAGES.with(|f| *f.borrow_mut() = set);
+}
+
+fn image_is_fast(image: &std::sync::Arc<rabbithole_gfx::image::Image>) -> bool {
+    FAST_IMAGES.with(|f| f.borrow().as_ref().is_some_and(|s| s.contains(&(std::sync::Arc::as_ptr(image) as usize))))
+}
+
+rabbithole_tls::thread_local! {
     static ITEM_PROFILE: std::cell::RefCell<Option<ItemProfile>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -2428,6 +2442,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 && (src.w - image.width as f32).abs() < 0.5
                 && (src.h - image.height as f32).abs() < 0.5;
             canvas.image_smoothing = !*pixelated;
+            canvas.fast_image_scaling = image_is_fast(image);
             if image.vector.is_some() && src.w > 0.0 && src.h > 0.0 {
                 // Render vector images at the device size they cover.
                 let m = canvas.transform();
@@ -2448,6 +2463,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 canvas.draw_image_region(image, *src, r, *opacity);
             }
             canvas.image_smoothing = true;
+            canvas.fast_image_scaling = false;
         }
         DisplayItem::ImageTiled {
             image,

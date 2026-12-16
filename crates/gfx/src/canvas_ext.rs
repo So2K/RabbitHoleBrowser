@@ -805,6 +805,10 @@ impl Canvas {
                 crate::video_scale::paint(self, image.pixels(), image.width as usize, image.height as usize, src, d, b);
                 return;
             }
+            if self.fast_image_scaling && self.image_smoothing && mask.is_none() && sx <= 3.0 && sy <= 3.0 && !image.video_frame {
+                self.draw_bilinear_fixed(image.into(), src, d, b, op);
+                return;
+            }
             self.draw_sampled_image(image.into(), src, d, b, self.image_smoothing, op, mask.as_deref(), true);
             return;
         }
@@ -1057,6 +1061,62 @@ impl Canvas {
             }
         }
         true
+    }
+
+    /// Smooth scaling by fixed-point bilinear sampling at the pixel centres (about 1/3 of the cost
+    /// of the box filter at a mild downscale; slightly sharper or more aliased). Taps over
+    /// partly transparent pixels use the general bilinear sampler.
+    fn draw_bilinear_fixed(&mut self, image: crate::canvas::Samples<'_>, src: Rect, d: Rect, b: Bounds, op: f32) {
+        use crate::canvas::span_coverage;
+        let (sx, sy) = (src.w / d.w, src.h / d.h);
+        let (width, height) = ((b.x1 - b.x0) as usize, (b.y1 - b.y0) as usize);
+        let (iw, ih) = (image.width as usize, image.height as usize);
+        if width == 0 || height == 0 || iw == 0 || ih == 0 {
+            return;
+        }
+        struct Tap { i0: usize, i1: usize, f: u32 }
+        let tap = |centre: f32, lo: f32, hi: f32, limit: usize| -> Tap {
+            let c = clamp_center(centre, lo, hi) - 0.5;
+            let f0 = c.floor();
+            let i0 = (f0.max(0.0) as usize).min(limit - 1);
+            let i1 = ((f0 + 1.0).max(0.0) as usize).min(limit - 1);
+            Tap { i0, i1, f: (((c - f0).clamp(0.0, 1.0)) * 256.0 + 0.5) as u32 }
+        };
+        let cols: Vec<Tap> = (b.x0..b.x1).map(|px| tap(src.x + (px as f32 + 0.5 - d.x) * sx, src.x, src.right(), iw)).collect();
+        let cover_x: Vec<f32> = (b.x0..b.x1).map(|px| span_coverage(px as f32, d.x, d.right())).collect();
+        let pixels = image.pixels;
+        let dw = self.width as usize;
+        for py in b.y0..b.y1 {
+            let ty = tap(src.y + (py as f32 + 0.5 - d.y) * sy, src.y, src.bottom(), ih);
+            let cy = span_coverage(py as f32, d.y, d.bottom());
+            let (r0, r1) = (&pixels[ty.i0 * iw * 4..(ty.i0 + 1) * iw * 4], &pixels[ty.i1 * iw * 4..(ty.i1 + 1) * iw * 4]);
+            let (wy1, wy0) = (ty.f, 256 - ty.f);
+            let drow = py as usize * dw + b.x0 as usize;
+            for (i, tx) in cols.iter().enumerate() {
+                let (a, bb, c, e) = (&r0[tx.i0 * 4..tx.i0 * 4 + 4], &r0[tx.i1 * 4..tx.i1 * 4 + 4], &r1[tx.i0 * 4..tx.i0 * 4 + 4], &r1[tx.i1 * 4..tx.i1 * 4 + 4]);
+                let (wx1, wx0) = (tx.f, 256 - tx.f);
+                let idx = drow + i;
+                if a[3] & bb[3] & c[3] & e[3] == 255 {
+                    let (w00, w01, w10, w11) = (wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1);
+                    let ch = |k: usize| (a[k] as u32 * w00 + bb[k] as u32 * w01 + c[k] as u32 * w10 + e[k] as u32 * w11 + 32768) >> 16;
+                    let (r, g, bl) = (ch(0), ch(1), ch(2));
+                    let alpha = (255.0 * op * cover_x[i] * cy + 0.5) as u32;
+                    if alpha >= 255 {
+                        self.data[idx] = (r << 16) | (g << 8) | bl;
+                    } else if alpha > 0 {
+                        self.data[idx] = blend_image(self.data[idx], [r as f32, g as f32, bl as f32], alpha);
+                    }
+                } else {
+                    let u = src.x + (b.x0 as f32 + i as f32 + 0.5 - d.x) * sx;
+                    let v = src.y + (py as f32 + 0.5 - d.y) * sy;
+                    let [r, g, bl, al] = crate::canvas::sample_bilinear(image, clamp_center(u, src.x, src.right()) - 0.5, clamp_center(v, src.y, src.bottom()) - 0.5);
+                    let alpha = (al * op * cover_x[i] * cy + 0.5) as u32;
+                    if alpha > 0 {
+                        self.data[idx] = blend_image(self.data[idx], [r, g, bl], alpha);
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

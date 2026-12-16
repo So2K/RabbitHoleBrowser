@@ -332,6 +332,12 @@ struct Worker {
     /// Consecutive paints that changed no pixel.
     quiet_paints: u32,
     cache: Option<PaintCache>,
+    /// Drawn size of each image item at the last paint, and when it last changed.
+    image_sizes: std::collections::HashMap<(usize, u32), ((f32, f32), Option<Instant>)>,
+    /// The last paint drew some images with the quicker scaling.
+    fast_images_active: bool,
+    /// When the quicker scaling ends (a repaint at full quality is due then).
+    scale_anim_until: Option<Instant>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -428,6 +434,9 @@ impl Worker {
             last_sent: None,
             quiet_paints: 0,
             cache: None,
+            image_sizes: Default::default(),
+            fast_images_active: false,
+            scale_anim_until: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -733,6 +742,10 @@ impl Worker {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
+        if let Some(t) = self.scale_anim_until {
+            let left = t.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
+            wait = Some(wait.map_or(left, |w| w.min(left)));
+        }
         if let Some(due) = self.page.as_ref().and_then(|p| p.next_script_due()) {
             let now = self.engine.start.elapsed().as_secs_f64() * 1000.0;
             let left = (due - now).max(0.0);
@@ -868,6 +881,9 @@ impl Worker {
         if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
             self.send(FromContent::Loading(None));
+        }
+        if self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
+            self.dirty = true;
         }
         if self.dirty && self.active {
             // "Update the rendering": observers see this frame's layout and
@@ -1912,6 +1928,21 @@ impl Worker {
         pp.layout_us = paint_start.elapsed().as_micros() as u64;
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
+        // Images whose drawn size is changing (an animated scale) are drawn with the quicker
+        // bilinear scaling until their size has stayed put for SCALE_SETTLE; the paint after
+        // that repaints everything at full quality.
+        let (fast_set, until) = track_image_scales(&mut self.image_sizes, &page.display_list.items, Instant::now());
+        let fast_now = !fast_set.is_empty() && !no_scale_anim_quality();
+        if self.fast_images_active && !fast_now {
+            self.cache = None;
+            self.layer_cache.clear();
+        }
+        self.fast_images_active = fast_now;
+        self.scale_anim_until = until;
+        rabbithole_engine::layout::paint::set_fast_images(fast_now.then(|| std::rc::Rc::new(fast_set)));
+        struct FastImages;
+        impl Drop for FastImages { fn drop(&mut self) { rabbithole_engine::layout::paint::set_fast_images(None); } }
+        let _fast_images = FastImages;
         let video_paint = page.video_paint_start();
         let _perf = (page.incr.video_frame_pending || page.frames_video_pending()).then(|| {
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::Paints, 1);
@@ -4198,4 +4229,46 @@ const ANIM_QUIET_MS: f64 = 100.0;
 fn anim_throttle_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_ANIM_THROTTLE").is_some() || option_env!("RH_NO_ANIM_THROTTLE").is_some())
+}
+
+/// How long an image's drawn size must stay unchanged before it is drawn at full quality again.
+const SCALE_SETTLE: Duration = Duration::from_millis(200);
+
+fn no_scale_anim_quality() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_SCALE_ANIM_QUALITY").is_some())
+}
+
+/// Update the remembered drawn size of every image item; return the images (by address) whose size
+/// changed within SCALE_SETTLE, and when the last of them settles.
+fn track_image_scales(sizes: &mut std::collections::HashMap<(usize, u32), ((f32, f32), Option<Instant>)>, items: &[DisplayItem], now: Instant)
+    -> (std::collections::HashSet<usize>, Option<Instant>) {
+    let mut seen: std::collections::HashMap<usize, u32> = Default::default();
+    let mut live: std::collections::HashSet<(usize, u32)> = Default::default();
+    let mut set = std::collections::HashSet::new();
+    let mut until: Option<Instant> = None;
+    for item in items {
+        let DisplayItem::Image { rect, image, .. } = item else { continue };
+        if image.vector.is_some() { continue; }
+        let p = Arc::as_ptr(image) as usize;
+        let n = seen.entry(p).or_insert(0);
+        let key = (p, *n);
+        *n += 1;
+        live.insert(key);
+        let size = (rect.w, rect.h);
+        let e = sizes.entry(key).or_insert((size, None));
+        if (e.0 .0 - size.0).abs() > 0.01 || (e.0 .1 - size.1).abs() > 0.01 {
+            e.0 = size;
+            e.1 = Some(now);
+        }
+        if let Some(t) = e.1 {
+            if now.duration_since(t) < SCALE_SETTLE {
+                set.insert(p);
+                let end = t + SCALE_SETTLE;
+                until = Some(until.map_or(end, |u| u.max(end)));
+            }
+        }
+    }
+    sizes.retain(|k, _| live.contains(k));
+    (set, until)
 }

@@ -82,3 +82,51 @@ fn downscale_bench() {
         }
     }
 }
+
+fn draw_quality(img: &Image, dest: Rect, opacity: f32, cw: u32, ch: u32, animated: bool) -> Vec<u32> {
+    let mut c = Canvas::new(cw, ch);
+    c.clear(rabbithole_gfx::Color::rgb(30, 60, 90));
+    c.fast_image_scaling = animated;
+    c.draw_image_region(img, Rect::new(0.0, 0.0, img.width as f32, img.height as f32), dest, opacity);
+    c.data
+}
+
+fn smooth(w: u32, h: u32) -> Image {
+    let mut rgba = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+            rgba.extend_from_slice(&[(fx * 255.0) as u8, (fy * 255.0) as u8, (((fx * 6.0).sin() * 0.5 + 0.5) * 255.0) as u8, 255]);
+        }
+    }
+    Image::new(w, h, rgba)
+}
+
+#[test]
+fn fast_bilinear_scaling_stays_close_on_smooth_images_and_off_is_unchanged() {
+    let img = smooth(300, 260);
+    for (w, h, x, y, op) in [(200.0, 170.0, 3.3, 5.7, 1.0), (150.0, 150.0, 0.0, 0.0, 1.0), (240.0, 200.0, 10.5, 2.25, 0.6), (320.0, 280.0, 1.5, 1.5, 1.0)] {
+        let dest = Rect::new(x, y, w, h);
+        let (fast, exact) = (draw_quality(&img, dest, op, 340, 300, true), draw_quality(&img, dest, op, 340, 300, false));
+        let (max, _) = compare(&fast, &exact);
+        assert!(max <= 6, "{w}x{h} at {x},{y} opacity {op}: max difference {max}");
+        // Off is the ordinary path: identical to drawing with the switch never touched.
+        assert_eq!(compare(&draw_quality(&img, dest, op, 340, 300, false), &exact).1, 0);
+    }
+}
+
+#[test]
+#[ignore]
+fn animated_scaling_bench() {
+    let img = image(1024, 1024, "opaque");
+    println!("{:>6} {:>10} {:>10} {:>8} {:>9} {:>9}", "scale", "exact ms", "fast ms", "speedup", "exact ns/px", "fast ns/px");
+    for scale in [1.2f32, 1.46, 1.75, 2.0, 2.5] {
+        let side = 1024.0 / scale;
+        let dest = Rect::new(3.3, 5.7, side, side);
+        let (cw, ch) = (side as u32 + 12, side as u32 + 12);
+        let time = |fast: bool| (0..7).map(|_| { let t = Instant::now(); let v = draw_quality(&img, dest, 1.0, cw, ch, fast); let e = t.elapsed().as_secs_f64() * 1e3; std::hint::black_box(&v); e }).fold(f64::MAX, f64::min);
+        let (a, b) = (time(false), time(true));
+        let px = (side * side) as f64;
+        println!("{scale:>6} {a:>10.2} {b:>10.2} {:>7.2}x {:>9.1} {:>9.1}", a / b, a * 1e6 / px, b * 1e6 / px);
+    }
+}

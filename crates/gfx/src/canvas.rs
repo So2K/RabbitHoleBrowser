@@ -178,6 +178,9 @@ pub struct Canvas {
     /// Smooth (bilinear/box) image scaling; false = nearest neighbour
     /// (`image-rendering: pixelated`, canvas `imageSmoothingEnabled`).
     pub image_smoothing: bool,
+    /// Draw smooth image scaling with fixed-point bilinear sampling (an animated scale):
+    /// quicker, not the same pixels as the box filter. Off by default.
+    pub fast_image_scaling: bool,
 }
 
 /// Integer pixel bounds [x0, x1) × [y0, y1).
@@ -222,13 +225,14 @@ impl Canvas {
             transforms: Vec::new(),
             layers: Vec::new(),
             image_smoothing: true,
+            fast_image_scaling: false,
         }
     }
 
     /// A canvas holding `data` (`width * height` pixels): no fill pass.
     pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
         assert_eq!(data.len(), (width * height) as usize, "pixel count");
-        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true }
+        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {

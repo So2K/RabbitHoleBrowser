@@ -22,6 +22,7 @@ mod font_scopes;
 mod keyboard_scroll;
 mod paint_skip;
 mod popups;
+mod scale_anim;
 mod selection;
 mod service_workers;
 mod sso;
