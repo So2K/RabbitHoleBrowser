@@ -1701,7 +1701,7 @@ mod tests {
     #[test]
     fn pool_return_tick_starts_after_a_fall_and_is_rate_limited() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-        let layout = Layout::from_size_align(100, 8).unwrap();
+        let layout = Layout::from_size_align(400, 8).unwrap();
         let (st, quiet, second, kept_ok) = std::thread::spawn(move || unsafe {
             let a = RhAlloc;
             enable_for_this_thread();
@@ -1709,10 +1709,10 @@ mod tests {
             POOL_DIRTY.store(false, Ordering::Relaxed);
             LAST_RETURN_EMPTY.store(false, Ordering::Relaxed);
             flush_if_requested();
-            // 300 000 blocks (~30 MB), one in 400 lives on.
-            let blocks: Vec<usize> = (0..300_000).map(|_| a.alloc(layout) as usize).collect();
+            // 75 000 blocks of 400 bytes (~30 MB), one in 400 lives on.
+            let blocks: Vec<usize> = (0..75_000).map(|_| a.alloc(layout) as usize).collect();
             for (i, p) in blocks.iter().enumerate() {
-                std::ptr::write_bytes(*p as *mut u8, (i % 200) as u8 + 1, 100);
+                std::ptr::write_bytes(*p as *mut u8, (i % 200) as u8 + 1, 400);
             }
             let quiet = pool_return_tick(|_, _| {}); // records the high mark only
             let mut kept = Vec::new();
@@ -1728,7 +1728,7 @@ mod tests {
             assert!(started, "a 30 MB fall must start a round");
             let second = pool_return_tick(|_, _| {});
             let st = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-            let kept_ok = kept.iter().all(|(i, p)| *(*p as *const u8) == (i % 200) as u8 + 1 && *((*p + 99) as *const u8) == (i % 200) as u8 + 1);
+            let kept_ok = kept.iter().all(|(i, p)| *(*p as *const u8) == (i % 200) as u8 + 1 && *((*p + 399) as *const u8) == (i % 200) as u8 + 1);
             for (_, p) in kept {
                 a.dealloc(p as *mut u8, layout);
             }
