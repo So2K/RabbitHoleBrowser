@@ -810,6 +810,39 @@ fn a_throttled_document_batches_timers_and_runs_no_animation_frames() {
 }
 
 #[test]
+fn an_incoming_message_keeps_a_throttled_document_responsive_for_a_while() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10);");
+    host.set_throttled(true);
+    env.now = 1100.0;
+    host.run_timers(&mut env, 1100.0);
+    env.now = 1200.0;
+    host.run_timers(&mut env, 1200.0);
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(','))")[0], "i", "batched");
+    host.deliver_message(&mut env, "1", "https://a.test", 0);
+    env.now = 1300.0;
+    host.run_timers(&mut env, 1300.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "i,i", "the answer to a message is not delayed a second");
+}
+
+#[test]
+fn a_throttled_document_waiting_for_a_fetch_is_not_batched() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    env.fetches.insert("https://example.test/a.json".into(), (200, "application/json".into(), "{}".into()));
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 10); fetch('https://example.test/a.json').then(r => r.text()).then(() => log.push('f'));");
+    host.set_throttled(true);
+    env.now = 1100.0;
+    host.run_timers(&mut env, 1100.0);
+    env.now = 1120.0;
+    host.run_timers(&mut env, 1120.0);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert!(out[0].matches('i').count() >= 2 || out[0].contains('f'), "{}", out[0]);
+}
+
+#[test]
 fn fetch_and_xhr() {
     let (mut env, mut host) = setup("<div></div>");
     env.fetches.insert("https://example.test/api/data.json".into(), (200, "application/json".into(), r#"{"ok":true,"n":3}"#.into()));

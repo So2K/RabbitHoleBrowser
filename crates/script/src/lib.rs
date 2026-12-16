@@ -180,6 +180,8 @@ const JS_APIS: &[(&str, &str)] = &[
 
 /// Timers of a throttled (offscreen embedded) document run at most this often.
 const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
+/// An incoming message keeps a throttled document responsive this long.
+const THROTTLE_GRACE_MS: f64 = 3000.0;
 
 /// Default watchdog budget of one task (a timer callback, event listener,
 /// animation frame callback, message or microtask checkpoint; see
@@ -544,6 +546,7 @@ impl ScriptHost {
             last_frame: now,
             throttled: false,
             timer_gate: 0.0,
+            grace_until: 0.0,
             last_tick: 0.0,
             dirty: false,
             ready_state,
@@ -1070,12 +1073,14 @@ impl ScriptHost {
     /// the serialized structured clone, `origin` the sender's origin,
     /// `source` the sender's frame id).
     pub fn deliver_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
+        self.message_grace();
         self.deliver_frame_message(env, data, origin, source, false);
     }
 
     /// Messages from an untrusted process cannot reference local transfer
     /// handles or choose arbitrary constructors in the receiving realm.
     pub fn deliver_remote_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
+        self.message_grace();
         self.deliver_frame_message(env, data, origin, source, true);
     }
 
@@ -1230,7 +1235,7 @@ impl ScriptHost {
                     let mut st = st.borrow_mut();
                     let mut best: Option<usize> = None;
                     // A throttled document runs its timers in batches.
-                    let gated = st.throttling() && now_ms < st.timer_gate;
+                    let gated = st.throttling_at(now_ms) && now_ms < st.timer_gate;
                     for (i, t) in st.timers.iter().enumerate() {
                         if t.due > now_ms || gated {
                             continue;
@@ -1280,13 +1285,13 @@ impl ScriptHost {
             if timer_ran {
                 let st = state();
                 let mut st = st.borrow_mut();
-                st.timer_gate = if st.throttling() { now_ms + THROTTLED_TIMER_BATCH_MS } else { 0.0 };
+                st.timer_gate = if st.throttling_at(now_ms) { now_ms + THROTTLED_TIMER_BATCH_MS } else { 0.0 };
             }
             // Animation frames (~60 Hz).
             let frame_due = {
                 let st = state();
                 let st = st.borrow();
-                !st.throttling() && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
+                !st.throttling_at(now_ms) && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
             };
             if frame_due {
                 let rafs = {
@@ -1342,6 +1347,13 @@ impl ScriptHost {
         own | ran_workers | ran_service_workers
     }
 
+    /// A message arrived: the page may answer it with timers; keep it
+    /// responsive for a few seconds.
+    fn message_grace(&self) {
+        let mut st = self.state.borrow_mut();
+        st.grace_until = st.last_tick + THROTTLE_GRACE_MS;
+    }
+
     /// Offscreen embedded documents (not the page's visibility: `document.hidden`
     /// is unchanged) stop animation frames and run timers once a second,
     /// unless media is playing. Turning it off releases everything at once.
@@ -1356,9 +1368,10 @@ impl ScriptHost {
     /// animation frame is due, if any.
     pub fn next_due(&self) -> Option<f64> {
         let st = self.state.borrow();
-        let gate = if st.throttling() { st.timer_gate } else { 0.0 };
+        let throttling = st.throttling_at(st.last_tick);
+        let gate = if throttling { st.timer_gate } else { 0.0 };
         let mut due = st.timers.iter().map(|t| t.due.max(gate)).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
-        if !st.throttling() && (!st.rafs.is_empty() || st.webanim.active) {
+        if !throttling && (!st.rafs.is_empty() || st.webanim.active) {
             let frame = st.last_frame + 16.0;
             due = Some(due.map(|d| d.min(frame)).unwrap_or(frame));
         }
@@ -1429,6 +1442,15 @@ impl ScriptHost {
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
         let st = self.state.borrow();
         st.listeners.values().flatten().any(|l| l.ty == event_type && !l.passive && !l.removed.get())
+    }
+
+    /// Does the element have a callable `on<ty>` handler property set by script?
+    pub fn has_event_handler(&mut self, env: &mut dyn HostEnv, node: NodeId, ty: &str) -> bool {
+        let Some(object) = self.state.borrow().wrappers.get(&NodeRef::main(node)).copied() else { return false };
+        self.enter(env, |realm| {
+            let handler = host::get_hidden(realm, object, &format!("__on_{ty}"));
+            realm.is_callable(&handler)
+        })
     }
 
     /// Does `node` have any listener at all?

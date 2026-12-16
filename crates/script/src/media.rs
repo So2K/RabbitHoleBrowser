@@ -832,10 +832,17 @@ impl HostState {
         self.media.players.len()
     }
 
-    /// Throttling applies unless media is playing or about to.
+    /// Throttling applies to a loaded document that is not playing media and
+    /// waits for no fetch, XHR or socket.
     pub(crate) fn throttling(&self) -> bool {
-        // A document still loading is not throttled; neither is one playing media.
         self.throttled && self.ready_state == "complete" && !self.media_active()
+            && self.pending_fetches.is_empty() && self.pending_fetch_reads.is_empty()
+            && self.pending_script_fetches.is_empty() && self.sockets_idle()
+    }
+
+    /// [`Self::throttling`], except for a short while after a message arrived.
+    pub(crate) fn throttling_at(&self, now_ms: f64) -> bool {
+        self.throttling() && now_ms >= self.grace_until
     }
 
     /// Live media players (the event loop polls them).

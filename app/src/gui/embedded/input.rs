@@ -366,6 +366,7 @@ impl Tree {
                     let Some(doc) = node.document.as_ref() else { continue };
                     if let ToContent::SetActive(active) = msg {
                         doc.handle.send(ToContent::SetActive(*active && node.shown()));
+                        doc.handle.send(ToContent::Throttle(!*active || node.far));
                     } else {
                         doc.handle.send(msg.clone());
                     }

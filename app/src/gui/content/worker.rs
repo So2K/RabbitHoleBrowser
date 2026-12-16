@@ -295,6 +295,9 @@ struct Worker {
     load_phase: Option<&'static str>,
     view: ViewSize,
     active: bool,
+    /// Offscreen embedded document (see `ToContent::Throttle`).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)), allow(dead_code))]
+    throttled: bool,
     scroll: (f32, f32),
     edit: Option<ControlEdit>,
     /// Inside `end_edit`: don't let script focus sync restart the edit.
@@ -420,6 +423,7 @@ impl Worker {
             load_phase: None,
             view,
             active: false,
+            throttled: false,
             scroll: (0.0, 0.0),
             edit: None,
             ending_edit: false,
@@ -755,8 +759,9 @@ impl Worker {
 
     /// An embedded document that is not shown (far from the viewport, or its
     /// tab is in the background) stops animation frames and batches timers.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn apply_offscreen(&mut self) {
-        let offscreen = self.config.embedding.is_some() && !self.active;
+        let offscreen = self.config.embedding.is_some() && self.throttled;
         if let Some(page) = self.page.as_mut() {
             page.set_offscreen(offscreen);
         }
@@ -885,6 +890,7 @@ impl Worker {
         let inner_scroll_target = self.inner_scroll_target;
         // The orientation lock lives while the page is fullscreen.
         let fullscreen = page.fullscreen_active();
+        let media = page.media_active();
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
         }
@@ -895,7 +901,7 @@ impl Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
-            inner_scroll_target, blocked: self.blocked_here(), fullscreen, orientation,
+            inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -952,6 +958,11 @@ impl Worker {
         }
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::Throttle(on) => {
+                self.throttled = on;
+                self.apply_offscreen();
+            }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteLoaded { id, navigation, document } => {
                 let Some(page) = self.page.as_mut() else { return };
@@ -1647,6 +1658,7 @@ impl Worker {
         rabbithole_js::alloc::quarantine_cache();
         rabbithole_js::alloc::quarantine_frees(true);
         drop(self.page.replace(page));
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.apply_offscreen();
         rabbithole_js::alloc::quarantine_frees(false);
         let dropped = t_drop.elapsed();

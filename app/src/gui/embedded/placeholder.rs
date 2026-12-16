@@ -164,7 +164,7 @@ mod tests {
             interactive: true, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),
             scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
         };
-        Node { owner: Route { tab: 1, epoch: 2 }, spec, document: None, load: FrameLoad::new(Instant::now()), stopped, far: false, distant: false, evicted: None, held: Vec::new() }
+        Node { owner: Route { tab: 1, epoch: 2 }, spec, document: None, load: FrameLoad::new(Instant::now()), stopped, far: false, distant: false, evicted: None, held: Vec::new(), restoring: false }
     }
 
     #[test]

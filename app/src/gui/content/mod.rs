@@ -141,6 +141,11 @@ pub enum ToContent {
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
+    /// An embedded document far from the viewport (or in a background tab):
+    /// no animation ticks, timers in one-second batches. Unlike `SetActive`,
+    /// an empty clip does not throttle.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    Throttle(bool),
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
     /// A real top-level proxy command; only its owning context may consume it.
@@ -263,6 +268,8 @@ pub struct PageState {
     /// An element of the page (or of a frame in it) is fullscreen: the UI
     /// hides its toolbars and the system bars.
     pub fullscreen: bool,
+    /// A media player is live in the document or a frame in it.
+    pub media: bool,
     /// The screen orientation the fullscreen page locked.
     pub orientation: OrientationLock,
 }

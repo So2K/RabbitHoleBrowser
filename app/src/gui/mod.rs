@@ -1110,8 +1110,6 @@ impl App {
     /// Active tab drops its caches (no discard) and the allocator returns
     /// what it freed.
     pub(crate) fn trim_live_tabs(&mut self) {
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        self.evict_far_frames();
         if let Some(t) = self.tabs.get(self.active) {
             t.send(ToContent::TrimMemory);
         }
@@ -1150,6 +1148,9 @@ impl App {
     /// the active tab drops its caches. With `no_surface` (app in the
     /// background) the UI's own large buffers go too.
     pub(crate) fn release_memory(&mut self, no_surface: bool) {
+        // Real pressure only: frames far from the viewport go, reload on return.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        self.evict_far_frames();
         self.discard_background_tabs();
         self.trim_live_tabs();
         if no_surface {
@@ -1176,6 +1177,8 @@ impl App {
             self.drop_ui_buffers();
         }
         if r != TrimResponse::Caches {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            self.evict_far_frames();
             self.discard_background_tabs();
         }
         // TRIM_MEMORY_COMPLETE (80) while hidden: the process is next to be

@@ -142,6 +142,8 @@ pub struct HostState {
     pub throttled: bool,
     /// Earliest time (ms) the next batch of timers may run while throttled.
     pub timer_gate: f64,
+    /// Until this time (ms) an incoming message keeps the document unthrottled.
+    pub grace_until: f64,
     /// Time (ms) of the last `run_timers` call.
     pub last_tick: f64,
     pub dirty: bool,

@@ -268,29 +268,41 @@ for integration coverage.
 
 An `<iframe>` without a `loading` attribute starts when its document is
 laid out, as the specification says, with one exception: a cross-origin
-http(s) frame with a real box (more than 16 CSS px on each side, not
-`display: none`) that is more than 1250 CSS px from the viewport and from
+http(s) frame with a real, visible box (more than 16 CSS px on each side;
+not `display: none`, `visibility: hidden`, `opacity: 0`, fixed or sticky, or
+off the top or left edge of the document) that is more than 1250 CSS px from the viewport and from
 every scrollport at its first layout starts only when it comes within that
 distance. It then follows `loading="lazy"`: it does not delay the owner's
 `load` event, and its `contentWindow` is the initial `about:blank` meanwhile.
-`loading=eager`, an `onload` handler or listener on the element, a later
+`loading=eager`, an `onload` attribute, handler or listener on the element (one
+added later promotes a deferred frame), a later
 `src` change, same-origin, `srcdoc` and tiny frames, a document that is still
 being parsed past a blocking script, and a disabled-scripting page keep the
 eager start. A message posted to a deferred frame starts it at once and is
-delivered after its document has loaded (up to 16 messages, 256 KiB each).
+delivered, in order, after its document has loaded (up to 16 messages, 256 KiB each).
 `RABBITHOLE_AUTO_LAZY_FRAMES=0` turns the policy off (`Engine::auto_lazy_frames`).
 
 The browser also follows the root page's scroll for cross-site frames. A frame
 more than a third of a viewport height away stops being composited, gets
-`SetActive(false)` and is throttled in its renderer: no animation frames, no
-CSS animation ticks (and so no paints or frames sent), timers in batches of
-at most one per second, unless the document is still loading or plays media.
-`document.hidden` and `visibilitychange` follow the tab, not the frame. Under
-memory pressure (`trim_live_tabs`) or a full process pool, a frame more than a
-screen and a half away is released if it was never touched (no input, no scroll
-of its own, no focus, no video) and its request was a GET; it is reloaded when
-the viewport comes within a screen of it, or when a message is posted to it.
-A frame covered by an opaque element is not detected yet.
+`SetActive(false)` and `Throttle(true)`: its renderer runs no animation
+frames and no CSS animation ticks (so there are no paints or frames sent) and
+batches timers to at most one a second. Only distance throttles (an empty
+clip does not). A document that is still loading, plays media, waits for a
+fetch, XHR or socket, or received a message in the last three seconds is not
+throttled. `document.hidden` and `visibilitychange` follow the tab, not the
+frame. The distance is measured against the root document's scroll, so a frame
+inside an inner scroller or carousel is judged by where that scroller sits;
+the engine's lazy start does follow inner scrollports.
+
+Only real memory pressure (`release_memory`, a trim level beyond "caches")
+releases frames: one more than a screen and a half away is dropped if its
+request was a GET, the user never touched it, it never exchanged messages with
+the owner, has no focus, scroll or media (reported by the renderer in its page
+state), still shows the URL it was loaded with and the URL has no token-like
+query. It reloads when the viewport comes within a screen of it, or when a
+message is posted to it (messages wait for the load, in order). A refused reload
+shows the retry placeholder. A frame covered by an opaque element is not
+detected yet.
 
 ### Session checks
 

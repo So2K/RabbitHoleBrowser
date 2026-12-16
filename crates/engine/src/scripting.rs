@@ -2816,6 +2816,12 @@ impl Page {
     /// The browser says this embedded document is far from the viewport:
     /// stop its animation frames and CSS animation ticks and batch its
     /// timers (media playing exempts it). `document.hidden` is unchanged.
+    /// A media player is live in this document or a frame in it.
+    pub fn media_active(&self) -> bool {
+        self.script.host.as_ref().is_some_and(|h| h.media_active())
+            || self.frames.children.iter().any(|c| c.page.as_ref().is_some_and(|p| p.media_active()))
+    }
+
     pub fn set_offscreen(&mut self, on: bool) {
         self.offscreen = on;
         if let Some(host) = self.script.host.as_ref() { host.set_throttled(on); }

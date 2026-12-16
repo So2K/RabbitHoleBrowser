@@ -126,21 +126,81 @@ fn small_hidden_and_load_observed_frames_are_never_deferred() {
 }
 
 #[test]
-fn a_message_to_a_deferred_frame_starts_it_and_arrives_after_its_load() {
+fn messages_to_a_deferred_frame_start_it_and_all_arrive_in_order_after_its_load() {
     let (mut engine, _) = isolated(OWNER);
     let mut page = page_with(&mut engine, &format!(
         "<div style='height:4000px'></div><iframe style='{FRAME}' src='https://child.test/far'></iframe>"));
     settle(&engine, &mut page);
     assert!(page.remote_frames().is_empty());
-    check(&engine, &mut page, "frames[0].postMessage(7,'https://child.test');true");
+    check(&engine, &mut page, "var f=frames[0];f.postMessage(1,'https://child.test');f.postMessage(2,'https://child.test');f.postMessage(3,'https://child.test');true");
     wait(&engine, &mut page, |p| p.remote_frames().len() == 1);
     assert!(engine.take_remote_messages().is_empty(), "held until the document has loaded");
+    // A message posted while the frame loads waits too.
+    check(&engine, &mut page, "frames[0].postMessage(4,'https://child.test');true");
+    settle(&engine, &mut page);
+    assert!(engine.take_remote_messages().is_empty());
     let frame = page.remote_frames().remove(0);
     engine.remote_frame_loaded(&mut page, frame.id, frame.navigation);
     settle(&engine, &mut page);
     let messages = engine.take_remote_messages();
-    assert_eq!(messages.len(), 1);
-    assert_eq!((messages[0].id, messages[0].navigation), (frame.id, frame.navigation));
+    let data: Vec<&str> = messages.iter().map(|m| m.data.as_str()).collect();
+    assert_eq!(data.len(), 4, "{data:?}");
+    assert!(data[0].contains('1') && data[1].contains('2') && data[2].contains('3') && data[3].contains('4'), "{data:?}");
+    assert!(messages.iter().all(|m| (m.id, m.navigation) == (frame.id, frame.navigation)));
+}
+
+#[test]
+fn plumbing_frames_that_hide_on_purpose_are_never_deferred() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = page_with(&mut engine, &format!(
+        "<div style='height:4000px'></div>\
+         <iframe style='{FRAME};position:absolute;left:-9999px;top:4100px' src='https://child.test/offleft'></iframe>\
+         <iframe style='{FRAME};visibility:hidden' src='https://child.test/invisible'></iframe>\
+         <iframe style='{FRAME};opacity:0' src='https://child.test/transparent'></iframe>\
+         <iframe style='{FRAME};position:fixed;top:3000px' src='https://child.test/fixed'></iframe>\
+         <iframe style='{FRAME}' src='https://child.test/plain'></iframe>"));
+    wait(&engine, &mut page, |p| p.remote_frames().len() >= 4);
+    settle(&engine, &mut page);
+    let mut paths: Vec<String> = page.remote_frames().iter().map(|f| f.request.url.path.clone()).collect();
+    paths.sort();
+    assert_eq!(paths, ["/fixed", "/invisible", "/offleft", "/transparent"]);
+}
+
+#[test]
+fn a_load_handler_or_listener_added_later_starts_a_deferred_frame() {
+    for add in ["document.querySelector('iframe').onload = function(){}", "document.querySelector('iframe').addEventListener('load', function(){})"] {
+        let (mut engine, _) = isolated(OWNER);
+        let mut page = page_with(&mut engine, &format!(
+            "<div style='height:4000px'></div><iframe style='{FRAME}' src='https://child.test/far'></iframe>"));
+        settle(&engine, &mut page);
+        assert!(page.remote_frames().is_empty());
+        engine.eval_in_page(&mut page, add);
+        std::thread::sleep(Duration::from_millis(250));
+        settle(&engine, &mut page);
+        assert_eq!(page.remote_frames().len(), 1, "{add}");
+    }
+}
+
+#[test]
+fn navigating_a_deferred_frame_by_location_or_form_target_loads_the_new_target() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = page_with(&mut engine, &format!(
+        "<div style='height:4000px'></div><iframe name=f style='{FRAME}' src='https://child.test/far'></iframe>\
+         <form method=get action='https://child.test/form' target=f></form>"));
+    settle(&engine, &mut page);
+    assert!(page.remote_frames().is_empty());
+    engine.eval_in_page(&mut page, "document.forms[0].submit()");
+    wait(&engine, &mut page, |p| !p.remote_frames().is_empty());
+    let paths: Vec<String> = page.remote_frames().iter().map(|f| f.request.url.path.clone()).collect();
+    assert_eq!(paths, ["/form"]);
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = page_with(&mut engine, &format!(
+        "<div style='height:4000px'></div><iframe style='{FRAME}' src='https://child.test/far'></iframe>"));
+    settle(&engine, &mut page);
+    engine.eval_in_page(&mut page, "frames[0].location.href = 'https://child.test/nav'");
+    wait(&engine, &mut page, |p| !p.remote_frames().is_empty());
+    let paths: Vec<String> = page.remote_frames().iter().map(|f| f.request.url.path.clone()).collect();
+    assert_eq!(paths, ["/nav"]);
 }
 
 #[test]

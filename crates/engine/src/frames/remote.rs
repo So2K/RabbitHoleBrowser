@@ -833,6 +833,7 @@ impl Engine {
             let Some(remote) = &mut frame.remote else { return ScriptOutcome::default() };
             remote.loaded_document = Some(document);
             let node = frame.node;
+            frame.holding = false;
             let held = std::mem::take(&mut frame.held);
             let mut out = if frame.script_only || page.script.host.is_none() { ScriptOutcome::default() }
                 else { self.dispatch_event(page, node, "load", EventInit::simple(false, false)) };

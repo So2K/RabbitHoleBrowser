@@ -157,8 +157,10 @@ struct Node {
     /// Released under memory pressure; the request restores it when the
     /// frame comes back near the viewport (or a message needs it).
     evicted: Option<Request>,
-    /// Messages for an evicted frame, delivered once it has committed.
+    /// Messages for an evicted frame, delivered once it has loaded.
     held: Vec<RemoteMessage>,
+    /// Being restored after an eviction: messages wait for its load.
+    restoring: bool,
 }
 
 impl Node {
@@ -367,10 +369,6 @@ impl Tree {
             forms_disabled: spec.forms_disabled,
             frame_policy: spec.frame_policy.clone(),
         };
-        if idx == app.active && !sites::can_start_frame(tab, epoch, &site, self.partition) {
-            // Far frames without state go before other pages' frames do.
-            self.evict_far(app, idx, Some(pos));
-        }
         let bucket = self.resources.entry(site.clone())
             .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
         // The visible page may take the pool share of background pages.
@@ -405,6 +403,7 @@ impl Tree {
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
+        if idx != app.active || app.in_background || self.nodes[pos].far { handle.send(ToContent::Throttle(true)); }
         handle.send(ToContent::Navigate { request, push_history: false });
         if let Some(old) = old {
             self.detach(Route::of(&old.handle));
@@ -517,7 +516,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new() });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new(), restoring: false });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -553,6 +552,10 @@ impl Tree {
         let known = if upwards { self.nodes.iter().any(|n| n.route() == Some(sender)) }
             else { self.nodes.iter().any(|n| n.owner == sender) };
         if !known || !self.within_budget(sender) { return; }
+        // A frame that exchanged messages has state a reload would lose.
+        let exchanged = if upwards { self.nodes.iter().find(|n| n.route() == Some(sender)) }
+            else { self.nodes.iter().find(|n| n.matches(sender, message.id, message.navigation)) };
+        if let Some(child) = exchanged.and_then(|n| n.document.as_ref()) { child.touched.set(true); }
         let links: Vec<route::Link> = self.nodes.iter().map(|n| route::Link {
             owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
             ancestors: &n.spec.ancestors,
@@ -638,6 +641,7 @@ impl Tree {
                 self.display.invalidate();
                 if let Some(doc) = node.document.as_mut() {
                     doc.handle.send(ToContent::SetActive(active && !far && !node.spec.clip.is_empty()));
+                    doc.handle.send(ToContent::Throttle(far || !active));
                     if far {
                         doc.frame = None;
                         self.input.revoke(Route::of(&doc.handle));
@@ -659,8 +663,12 @@ impl Tree {
             // A frame that hosts frames keeps them (and the indices stay valid).
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
             let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
-            let playing = doc.frame.as_ref().is_some_and(|f| !f.video.is_empty());
-            if doc.touched.get() || doc.scroll != (0.0, 0.0) || doc.state.focused || doc.state.editing || playing { continue; }
+            // State a reload would lose: input, own scroll, focus, media,
+            // messages exchanged with the owner, a URL changed by the page
+            // (pushState) or one that looks like a one-time token.
+            let moved = doc.url.as_ref().is_none_or(|u| u.to_string() != request.url.to_string());
+            if doc.touched.get() || doc.scroll != (0.0, 0.0) || doc.state.focused || doc.state.editing || doc.state.media
+                || moved || token_like(&request.url) { continue; }
             self.stop(app, idx, pos);
             self.nodes[pos].evicted = Some(request);
             count += 1;
@@ -672,18 +680,25 @@ impl Tree {
         let Some(request) = self.nodes[pos].evicted.take() else { return };
         #[cfg(target_os = "android")]
         log::info!("isolation embedded restored owner={} id={}", self.nodes[pos].owner.tab, self.nodes[pos].spec.id);
-        self.launch(app, idx, pos, request, 0);
+        self.nodes[pos].restoring = true;
+        self.launch(app, idx, pos, request.clone(), 0);
+        // A launch that was refused leaves the retry placeholder, not a blank.
+        let node = &mut self.nodes[pos];
+        if node.document.is_none() {
+            node.restoring = false;
+            node.held.clear();
+            if node.stopped.is_none() { node.stopped = Some(Stopped::new(Kind::Unavailable, Some(&request))); }
+        }
     }
 
-    /// A message for an evicted frame restores it and waits for its load.
+    /// A message for an evicted frame restores it; a message for a frame that
+    /// is being restored waits. Both are delivered, in order, once it has loaded.
     fn deliver(&mut self, app: &mut App, idx: usize, sender: Route, message: RemoteMessage) {
         let upwards = message.id == 0 && message.navigation == 0;
-        let evicted = (!upwards).then(|| {
-            self.nodes.iter().position(|n| n.matches(sender, message.id, message.navigation) && n.document.is_none() && n.evicted.is_some())
-        }).flatten();
-        let Some(pos) = evicted else { return self.message(app, idx, sender, message) };
+        let target = (!upwards).then(|| self.nodes.iter().position(|n| n.matches(sender, message.id, message.navigation))).flatten();
+        let Some(pos) = target.filter(|&pos| must_hold(&self.nodes[pos])) else { return self.message(app, idx, sender, message) };
         if self.nodes[pos].held.len() < MAX_HELD_MESSAGES { self.nodes[pos].held.push(message); }
-        self.restore(app, idx, pos);
+        if self.nodes[pos].evicted.is_some() { self.restore(app, idx, pos); }
     }
 
     fn event(&mut self, app: &mut App, idx: usize, sender: Route, msg: FromContent) {
@@ -707,6 +722,7 @@ impl Tree {
             FromContent::Loading(None) => {
                 if doc.url.is_some() {
                     self.complete(app, idx, pos);
+                    self.nodes[pos].restoring = false;
                     let held = std::mem::take(&mut self.nodes[pos].held);
                     let owner = self.nodes[pos].owner;
                     for message in held { self.message(app, idx, owner, message); }
@@ -890,6 +906,19 @@ impl App {
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
 
+/// Messages for this frame wait: it is evicted, or restoring and not loaded yet.
+fn must_hold(node: &Node) -> bool {
+    node.evicted.is_some() || node.restoring
+}
+
+/// A URL that is probably good once: a token, signature or session in its query.
+fn token_like(url: &Url) -> bool {
+    let query = url.to_string();
+    let Some((_, query)) = query.split_once('?') else { return false };
+    let query = query.to_ascii_lowercase();
+    ["token", "sig", "session", "auth", "nonce", "key=", "code="].iter().any(|k| query.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,7 +969,7 @@ mod tests {
             interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,
         };
-        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new() }
+        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new(), restoring: false }
     }
 
     #[test]
@@ -960,5 +989,25 @@ mod tests {
         let mut far = shown;
         far.far = true;
         assert!(!far.shown());
+    }
+
+    #[test]
+    fn messages_wait_while_a_frame_is_evicted_or_restoring() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let mut node = node_at(Route { tab: 1, epoch: 2 }, Rect::new(0.0, 0.0, 10.0, 10.0), RemoteAnchor::Document);
+        assert!(!must_hold(&node));
+        node.restoring = true;
+        assert!(must_hold(&node), "a restoring frame has no committed document yet");
+        node.restoring = false;
+        node.evicted = Some(Request::get(Url::parse_absolute("https://child.test/").unwrap()));
+        assert!(must_hold(&node));
+    }
+
+    #[test]
+    fn one_time_token_urls_are_not_reloadable() {
+        let url = |s: &str| Url::parse_absolute(s).unwrap();
+        assert!(!token_like(&url("https://child.test/embed/1?lang=en")));
+        assert!(token_like(&url("https://child.test/embed?Token=abc")));
+        assert!(token_like(&url("https://child.test/e?x=1&sig=ff")));
     }
 }

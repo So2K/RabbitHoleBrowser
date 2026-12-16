@@ -553,6 +553,7 @@ impl Encode for PageState {
         self.inner_scroll_target.encode(w);
         self.blocked.encode(w);
         self.fullscreen.encode(w);
+        self.media.encode(w);
         self.orientation.code().encode(w);
     }
 }
@@ -572,6 +573,7 @@ impl Decode for PageState {
             inner_scroll_target: bool::decode(r)?,
             blocked: u64::decode(r)?,
             fullscreen: bool::decode(r)?,
+            media: bool::decode(r)?,
             orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
         })
     }
@@ -1182,6 +1184,8 @@ impl Encode for ToContent {
             }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
@@ -1267,6 +1271,8 @@ impl Decode for ToContent {
                 message: rabbithole_engine::RemoteMessage::decode(r)?,
                 origin: super::embedding::read_origin(r)?,
             },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            42 => ToContent::Throttle(bool::decode(r)?),
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1432,11 +1438,12 @@ mod tests {
             T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 42 } else { 40 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 40 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1509,6 +1516,8 @@ mod tests {
             T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::Throttle(true),
         ]
     }
 
@@ -1572,7 +1581,7 @@ mod tests {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
                 wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
-                has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true,
+                has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
