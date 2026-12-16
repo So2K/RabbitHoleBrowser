@@ -195,6 +195,10 @@ pub(crate) struct PaintStats {
     pub partial_area: u64,
     /// Time spent in `paint_frame` up to handing the frame over (ns).
     pub nanos: u64,
+    /// Fixed layers rastered from their items (not reused or moved).
+    pub layer_rasters: u64,
+    /// Paints whose frame equalled the one already sent, so none was sent.
+    pub skipped: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -203,6 +207,20 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 /// Paint statistics per tab id, for tests that tell partial from full paints.
 #[cfg(test)]
 pub(crate) static TEST_PAINT_STATS: std::sync::Mutex<Vec<(u64, PaintStats)>> = std::sync::Mutex::new(Vec::new());
+
+/// What the last frame sent to the UI looked like, to recognise a paint that
+/// would send the same frame again (timers and animations that change nothing visible).
+struct LastSent {
+    /// Addresses of the frame's layers (a reused layer keeps its `Arc`).
+    layers: Vec<usize>,
+    origin: (f32, f32),
+    scale: f32,
+    scroll: (f32, f32),
+    content: (f32, f32),
+    background: Color,
+    remote_revision: u64,
+    containers: Arc<Vec<super::frame::ScrollContainer>>,
+}
 
 /// What the last frame covered.
 struct Painted {
@@ -308,6 +326,7 @@ struct Worker {
     /// Play buttons of blocked videos listed in the last frame: (video, touch target in document px).
     blocked_buttons: Vec<(NodeId, Rect)>,
     painted: Option<Painted>,
+    last_sent: Option<LastSent>,
     cache: Option<PaintCache>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
@@ -402,6 +421,7 @@ impl Worker {
             frame_seq: 0,
             blocked_buttons: Vec::new(),
             painted: None,
+            last_sent: None,
             cache: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
@@ -866,6 +886,8 @@ impl Worker {
     // ------------------------------------------------------------ messages
 
     fn handle(&mut self, msg: ToContent) {
+        // Whatever the UI asked, it gets a fresh frame for the next paint.
+        self.last_sent = None;
         match msg {
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1863,12 +1885,16 @@ impl Worker {
 
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
+        let pp_on = paint_prof_level() > 0;
+        let pp_items = paint_prof_level() > 1;
+        let mut pp = PaintProf::default();
         // Layout first: scroll anchoring may move the viewport.
         let st = scrollstats::start();
         if let Some(page) = self.page.as_mut() {
             self.engine.flush_display_list(page);
         }
         scrollstats::end(Stat::LayoutUs, st);
+        pp.layout_us = paint_start.elapsed().as_micros() as u64;
         self.adopt_anchor_scroll();
         let Some(page) = self.page.as_mut() else { return };
         let video_paint = page.video_paint_start();
@@ -1883,7 +1909,9 @@ impl Worker {
         let pvp = self.view.viewport;
         page.incr.present_area = Some(Rect::new(psx - pvp.width, psy - pvp.height, pvp.width * 3.0, pvp.height * 3.0));
         let present_t = scrollstats::start();
+        let pp_t = Instant::now();
         self.engine.present(page);
+        pp.present_us = pp_t.elapsed().as_micros() as u64;
         scrollstats::end(Stat::PresentUs, present_t);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
@@ -1972,6 +2000,7 @@ impl Worker {
             }
         }
         let plan = plan.ok();
+        let plan_is_some = plan.is_some();
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
         // scroll position) or fixed / sticky content outside its own layer
@@ -2003,6 +2032,15 @@ impl Worker {
         // `partial`: the cached pixels brought up to date; `spare`: a
         // canvas of the right size to repaint fully.
         let base_t = scrollstats::start();
+        let pp_base_t = Instant::now();
+        if pp_items { rabbithole_engine::layout::paint::start_item_profile(); }
+        pp.items = page.display_list.items.len() as u32;
+        if pp_items {
+            pp.head = page.display_list.items.iter().take(8).map(|i| format!("{i:?}").chars().take_while(|c| c.is_alphanumeric()).collect::<String>()).collect::<Vec<_>>().join(",");
+            pp.fixed_pushes = page.display_list.items.iter().filter(|i| matches!(i, DisplayItem::PushFixed)).count() as u32;
+            pp.head += &format!(" first_rect={:?}", page.display_list.items.get(1).map(|i| match i { DisplayItem::Rect { rect, color, .. } => format!("{}x{}@{},{} a={}", rect.w, rect.h, rect.x, rect.y, color.a), _ => "-".into() }));
+        }
+        pp.canvas = (w, h);
         let mut partial: Option<Canvas> = None;
         let mut spare: Option<Canvas> = None;
         // How the base pixels were brought up to date: rows shifted and
@@ -2018,6 +2056,8 @@ impl Worker {
             let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h as u64;
             let old_damage_origin = c.fixed_scroll.unwrap_or(c.origin);
             let damage = if compatible && exact { self.engine.paint_damage_since(page, old_damage_origin) } else { None };
+            pp.reason = if !can_reuse { "no-reuse" } else if !compatible { "incompatible" } else if !exact { "inexact-shift" } else if damage.is_none() { "damage-none" } else { "damage" };
+            pp.dy = dy;
             if scrollstats::on() {
                 scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
                     page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
@@ -2045,6 +2085,9 @@ impl Worker {
                         .map(|r| Rect::new(r.x.floor(), r.y.floor(), r.right().ceil() - r.x.floor(), r.bottom().ceil() - r.y.floor()))
                         .collect();
                     let area: f32 = regions.iter().map(|r| r.w * r.h).sum();
+                    pp.area = area as u64;
+                    pp.regions = regions.len() as u32;
+                    if area > 0.6 * w as f32 * h as f32 { pp.reason = "area>0.6"; }
                     if area <= 0.6 * w as f32 * h as f32 {
                         for r in &regions {
                             cv.push_clip(*r);
@@ -2076,6 +2119,11 @@ impl Worker {
             }
         }
         let partial_paint = partial.is_some();
+        // Partial paint with no device row to repaint and no shift: every base
+        // pixel (and every fixed pixel) is as it was.
+        let no_pixel_damage = !no_damage_off() && update.as_ref().is_some_and(|(dy, regions)| *dy == 0 && regions.is_empty());
+        pp.partial = partial_paint;
+        if pp.reason.is_empty() { pp.reason = "no-cache"; }
         let mut cv = match partial {
             Some(c) => c,
             None => {
@@ -2095,6 +2143,9 @@ impl Worker {
             }
         };
         scrollstats::end(Stat::BaseUs, base_t);
+        pp.base_us = pp_base_t.elapsed().as_micros() as u64;
+        if pp_items { pp.profile = rabbithole_engine::layout::paint::take_item_profile(); }
+        let pp_copy_t = Instant::now();
         let copy_t = scrollstats::start();
         // With layers, UI highlights are layers too and the frame's pixels
         // are a plain copy of the page canvas; otherwise they are painted
@@ -2112,10 +2163,13 @@ impl Worker {
                 && self.layer_cache.iter().map(|c| c.kind).eq(plan.layers.iter().map(|l| l.0).filter(|k| !matches!(k, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))))
         });
         scrollstats::end(Stat::CopyUs, copy_t);
+        pp.copy_us = pp_copy_t.elapsed().as_micros() as u64;
+        pp.layers_n = plan.as_ref().map_or(0, |p| p.layers.len() as u32);
         if scrollstats::on() {
             scrollstats::trace(&format!("layer_update={} base_update={} cache_kinds_ok={}", layer_update.is_some(), update.is_some(), self.layer_cache.len()));
         }
         let layers_t = scrollstats::start();
+        let pp_layers_t = Instant::now();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
         if let Some(plan) = &plan {
@@ -2157,6 +2211,16 @@ impl Worker {
                 let reuse = prepared.or_else(|| self.layer_cache.iter()
                     .find(|c| c.motion == motion && c.key == key && DisplayList::same_fixed_items(&c.items, items))
                     .map(|c| c.layer.clone()));
+                // The display list changed but no pixel did (the damage of this
+                // paint is empty, and the cached layers are the previous paint's,
+                // one for one): the same raster still shows the layer.
+                let no_damage_reuse = |reuse: Option<Arc<PageLayer>>| -> Option<Arc<PageLayer>> {
+                    if reuse.is_some() || !no_pixel_damage || kind != LayerKind::Fixed { return reuse; }
+                    let old = self.layer_cache.get(cache.len())?;
+                    let animated = items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } if image.is_animated()));
+                    (old.kind == kind && old.motion == motion && old.key == key && !animated).then(|| old.layer.clone())
+                };
+                let reuse = no_damage_reuse(reuse);
                 let moved = || -> Option<Arc<PageLayer>> {
                     // The same run of the previous frame, shifted with the canvas.
                     let (dy, regions) = layer_update?;
@@ -2199,7 +2263,7 @@ impl Worker {
                 let reuse = reuse.or_else(|| { let moved = sticky_moved(); if moved.is_some() { how = "sticky-moved"; } moved });
                 let layer = match reuse {
                     Some(layer) => layer,
-                    None if motion == LayerMotion::Fixed => { how = "fixed"; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
+                    None if motion == LayerMotion::Fixed => { how = "fixed"; self.paint_stats.layer_rasters += 1; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
                     None => match moved() {
                         Some(layer) => { how = "moved"; layer }
                         None => { how = "raster"; Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)) }
@@ -2214,6 +2278,8 @@ impl Worker {
         }
         self.layer_cache = cache;
         scrollstats::end(Stat::LayersUs, layers_t);
+        pp.layers_us = pp_layers_t.elapsed().as_micros() as u64;
+        let pp_tail_t = Instant::now();
         let tail_t = scrollstats::start();
         let raster_end = video_paint.map(|_| Instant::now());
         self.engine.mark_painted(page, damage_origin);
@@ -2366,7 +2432,40 @@ impl Worker {
         }
         self.painted = Some(Painted { covered, scroll: (sx, sy), scale: s, scroll_dependent });
         scrollstats::end(Stat::TailUs, tail2_t);
+        pp.tail_us = pp_tail_t.elapsed().as_micros() as u64;
+        // A frame equal to the one the UI already has (same pixels, layers,
+        // scroll, size and children) is not sent again: timers and animations
+        // that change nothing visible would copy a whole frame for nothing.
+        let sig = LastSent {
+            layers: frame.layers.iter().map(|l| Arc::as_ptr(l) as usize).collect(),
+            origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
+            remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
+        };
+        let same_as_sent = no_pixel_damage && partial_paint && plan_is_some && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
+            && !skip_send_off()
+            && self.last_sent.as_ref().is_some_and(|l| l.layers == sig.layers && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
+                && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
+                && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
+        if same_as_sent {
+            self.frame_seq -= 1;
+            self.paint_stats.skipped += 1;
+            #[cfg(test)]
+            {
+                let mut all = TEST_PAINT_STATS.lock().unwrap();
+                all.retain(|e| e.0 != self.tab_id);
+                all.push((self.tab_id, self.paint_stats));
+            }
+            pp.skipped = true;
+            pp.total_us = paint_start.elapsed().as_micros() as u64;
+            if pp_on { pp.emit(); }
+            return;
+        }
+        self.last_sent = Some(sig);
+        let pp_send_t = Instant::now();
         self.send(FromContent::Frame(frame));
+        pp.send_us = pp_send_t.elapsed().as_micros() as u64;
+        pp.total_us = paint_start.elapsed().as_micros() as u64;
+        if pp_on { pp.emit(); }
         scrollstats::content_report();
         #[cfg(target_os = "android")]
         if let Some(at) = self.commit_at.take() {
@@ -3993,3 +4092,52 @@ mod settle_tests {
         assert_eq!(settle_step(MS(4999), MS(600), true, false), SettleStep::Wait);
     }
 }
+
+
+/// 0 off, 1 phase timings, 2 also per-item-kind costs of the base raster (adds overhead).
+fn paint_prof_level() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RH_PAINT_PROF").ok().map_or(0, |v| v.parse().unwrap_or(1)))
+}
+
+/// One paint's cost split (diagnostics, `RH_PAINT_PROF`): numbers and kinds only.
+#[derive(Default)]
+struct PaintProf {
+    layout_us: u64, present_us: u64, base_us: u64, copy_us: u64, layers_us: u64, tail_us: u64, send_us: u64, total_us: u64,
+    head: String, fixed_pushes: u32, skipped: bool, items: u32, canvas: (u32, u32), reason: &'static str, dy: i64, area: u64, regions: u32, partial: bool, layers_n: u32,
+    profile: Option<rabbithole_engine::layout::paint::ItemProfile>,
+}
+
+impl PaintProf {
+    fn emit(&self) {
+        let mut line = format!(
+            "rh-paintprof {}{} reason={} canvas={}x{} area={} regions={} dy={} items={} layers={} total={:.2} layout={:.2} present={:.2} base={:.2} copy={:.2} layers_ms={:.2} tail={:.2} send={:.2}",
+            if self.partial { "part" } else { "full" }, if self.skipped { "-skipped" } else { "" }, self.reason, self.canvas.0, self.canvas.1, self.area, self.regions, self.dy, self.items, self.layers_n,
+            self.total_us as f64 / 1e3, self.layout_us as f64 / 1e3, self.present_us as f64 / 1e3, self.base_us as f64 / 1e3, self.copy_us as f64 / 1e3,
+            self.layers_us as f64 / 1e3, self.tail_us as f64 / 1e3, self.send_us as f64 / 1e3);
+        if !self.head.is_empty() { line += &format!(" head=[{}] pushfixed={}", self.head, self.fixed_pushes); }
+        if let Some(p) = &self.profile {
+            let mut v: Vec<_> = p.by_kind.iter().collect();
+            v.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+            for (name, (n, us)) in v.into_iter().take(10) {
+                line += &format!(" | {name} n={n} ms={:.2}", *us as f64 / 1e3);
+            }
+        }
+        eprintln!("{line}");
+    }
+}
+
+fn no_damage_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_DAMAGE_LAYER_REUSE").is_some())
+}
+
+fn skip_send_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_SKIP_SEND").is_some())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn frame_remote_revision(f: &Frame) -> u64 { f.remote_revision }
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+fn frame_remote_revision(_: &Frame) -> u64 { 0 }

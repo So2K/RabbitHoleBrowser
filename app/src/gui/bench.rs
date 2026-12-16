@@ -182,7 +182,13 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     let sink: Sink = Arc::new(move |tab, epoch, msg| {
         let _ = tx.lock().unwrap().send((Instant::now(), tab, epoch, msg));
     });
-    let view = ViewSize::new(w, h - 120, 1.0);
+    let bench_scale: f32 = std::env::var("RH_BENCH_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+    // RH_BENCH_SCROLL=from,until: scroll only between these seconds (default: always).
+    let scroll_window: (f32, f32) = std::env::var("RH_BENCH_SCROLL").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }).unwrap_or((0.0, f32::MAX));
+    let view = ViewSize::new(w, h - 120, bench_scale);
     let config = ContentConfig {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         embedding: None,
@@ -276,7 +282,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         window.clear(rabbithole_engine::gfx::Color::rgb(0xf1, 0xf3, 0xf4));
         if let Some(f) = &frame {
             let max = (f.content.1 - view.viewport.height).max(0.0);
-            let next = (scroll + 20.0).min(max);
+            let el = start.elapsed().as_secs_f32();
+            let next = if el >= scroll_window.0 && el < scroll_window.1 { (scroll + 20.0).min(max) } else { scroll };
             if next != scroll {
                 // A shrinking document can revisit old coordinates. Discard
                 // stale timings and never time repeated requests at the end.

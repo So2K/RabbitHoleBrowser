@@ -810,11 +810,34 @@ impl PageLayer {
 
     /// Viewport-fixed items, with the viewport as origin.
     pub fn fixed(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext) -> Self {
+        // A first item that paints every pixel opaquely leaves nothing of
+        // what is below: one raster over any backdrop is the layer, and the
+        // second raster (over the other backdrop) would equal the first.
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let off = *OFF.get_or_init(|| std::env::var_os("RH_NO_OPAQUE_LAYER").is_some());
+        if !off && opaque_cover(items, w, h, scale) && w > 0 && h > 0 {
+            let t = std::time::Instant::now();
+            let mut canvas = Canvas::new(w, h);
+            canvas.clear(Color::BLACK);
+            if item_profile_on() { record_phase("~canvas", t); }
+            canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            paint_items(items, &mut canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            canvas.pop_transform();
+            let pixels: Vec<u32> = canvas.data.iter().map(|p| (p & 0xffffff) | 0xff00_0000).collect();
+            return Self { bands: vec![(Rect::new(0.0, 0.0, w as f32, h as f32), RasterForeground { width: w as usize, pixels })], solids: Vec::new(), motion: LayerMotion::Fixed };
+        }
         Self::from_paint(w, h, LayerMotion::Fixed, |canvas| {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_items(items, canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
             canvas.pop_transform();
         })
+    }
+
+    /// Viewport-fixed items start with an opaque rectangle that covers the
+    /// whole `w`x`h` canvas (nothing before it, no clip around it).
+    #[doc(hidden)]
+    pub fn fixed_is_opaque(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> bool {
+        opaque_cover(items, w, h, scale)
     }
 
     /// Like `fixed`, but bound the scratch rasters and count only rows
@@ -1474,6 +1497,14 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
     canvas.push_clip(view);
     paint_items(items, canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
     canvas.pop_clip();
+}
+
+/// `items` open a fixed group whose first item is an opaque rectangle
+/// covering the `w`x`h` device canvas drawn at `scale`.
+fn opaque_cover(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> bool {
+    let [DisplayItem::PushFixed, DisplayItem::Rect { rect, color, radius }, ..] = items else { return false };
+    color.a == 255 && *radius <= 0.5 && rect.x * scale <= 0.0 && rect.y * scale <= 0.0
+        && (rect.x + rect.w) * scale >= w as f32 && (rect.y + rect.h) * scale >= h as f32
 }
 
 rabbithole_tls::thread_local! {
@@ -3450,5 +3481,63 @@ mod item_profile_tests {
             .with_solids(vec![SolidBand::new(0, 1, 4, 0xff00_0000).unwrap()]).unwrap();
         assert!(solid.merge_rows_outside(&mut canvas, &[]).is_none());
         assert_eq!(solid.cropped().solid_bands(), solid.solid_bands());
+    }
+}
+
+#[cfg(test)]
+mod opaque_fixed_layer_tests {
+    use super::*;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32, color: Color) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(x, y, w, h), color, radius: 0.0 }
+    }
+
+    /// The layer the two-raster path (over black and over white) makes.
+    fn two_rasters(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> PageLayer {
+        PageLayer::from_paint(w, h, LayerMotion::Fixed, |canvas| {
+            canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+            paint_items(items, canvas, &FontContext::new(), 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            canvas.pop_transform();
+        })
+    }
+
+    fn same(a: &PageLayer, b: &PageLayer) {
+        let (x, y) = (a.band_list(), b.band_list());
+        assert_eq!(x.len(), y.len());
+        for ((ra, pa), (rb, pb)) in x.iter().zip(y) {
+            assert_eq!((ra.x, ra.y, ra.w, ra.h), (rb.x, rb.y, rb.w, rb.h));
+            assert_eq!(pa.parts(), pb.parts(), "pixels differ");
+        }
+    }
+
+    #[test]
+    fn an_opaque_cover_gives_the_same_layer_in_one_raster() {
+        let fonts = FontContext::new();
+        let scale = 2.625;
+        let (w, h) = (1081u32, 600u32);
+        let (cw, ch) = (w as f32 / scale + 1.0, h as f32 / scale + 1.0);
+        let items = vec![
+            DisplayItem::PushFixed,
+            rect(0.0, 0.0, cw, ch, Color::rgb(240, 240, 235)),
+            rect(10.3, 20.7, 200.0, 40.0, Color::rgba(200, 30, 30, 128)),
+            rect(50.0, 30.0, 90.0, 300.0, Color::rgb(30, 90, 200)),
+            DisplayItem::PushClip(Rect::new(20.0, 100.0, 120.5, 60.0)),
+            rect(0.0, 90.0, 400.0, 100.0, Color::rgba(0, 0, 0, 60)),
+            DisplayItem::PopClip,
+            DisplayItem::PopFixed,
+        ];
+        assert!(opaque_cover(&items, w, h, scale));
+        let one = PageLayer::fixed(&items, w, h, scale, &fonts);
+        same(&one, &two_rasters(&items, w, h, scale));
+        // A cover that stops short of the last device row is not taken for one.
+        let mut short = items.clone();
+        short[1] = rect(0.0, 0.0, cw, h as f32 / scale - 2.0, Color::rgb(240, 240, 235));
+        assert!(!opaque_cover(&short, w, h, scale));
+        same(&PageLayer::fixed(&short, w, h, scale, &fonts), &two_rasters(&short, w, h, scale));
+        // A translucent first item, or something before it, is not a cover.
+        let mut soft = items.clone();
+        soft[1] = rect(0.0, 0.0, cw, ch, Color::rgba(240, 240, 235, 200));
+        assert!(!opaque_cover(&soft, w, h, scale));
+        same(&PageLayer::fixed(&soft, w, h, scale, &fonts), &two_rasters(&soft, w, h, scale));
     }
 }
