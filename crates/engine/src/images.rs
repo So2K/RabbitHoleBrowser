@@ -708,7 +708,10 @@ pub struct ImageState {
     /// While fetches are in flight, the poll deadline stays fixed until
     /// the next poll. A parent frame compares it with the current time.
     next_poll: Option<Instant>,
-    next_frame: Option<Instant>,
+    pub(crate) next_frame: Option<Instant>,
+    /// An animated picture was left out of the last `advance_animations`
+    /// because it is far outside the viewport: scrolling must wake the clock.
+    pub(crate) animation_parked: bool,
     /// The engine's clock origin (for `next_script_due` in engine ms).
     pub(crate) clock: Option<Instant>,
     /// Background-image URLs being fetched after the first layout.
@@ -774,6 +777,7 @@ impl Default for ImageState {
             initial_loads: Vec::new(),
             next_poll: None,
             next_frame: None,
+            animation_parked: false,
             clock: None,
             favicon_url: None,
             favicon: None,
@@ -1319,6 +1323,7 @@ impl Engine {
         let mut next: Option<Duration> = None;
         let mut seen: HashSet<*const Image> = HashSet::new();
         let mut fixed = 0i32;
+        let mut parked = false;
         for it in &page.display_list.items {
             let (img, rect) = match it {
                 D::PushFixed => {
@@ -1339,6 +1344,7 @@ impl Engine {
             // Transforms may move items; only skip clearly off-screen ones
             // outside fixed layers.
             if fixed == 0 && rect.intersect(&Rect::new(view.x - 200.0, view.y - 200.0, view.w + 400.0, view.h + 400.0)).is_empty() {
+                parked = true;
                 continue;
             }
             let (c, n) = img.update_animation(now);
@@ -1348,6 +1354,7 @@ impl Engine {
             }
         }
         page.image_state.next_frame = next.map(|d| now + d.max(Duration::from_millis(16)));
+        page.image_state.animation_parked = parked;
         if changed {
             // The list is the same but a picture behind an unchanged `Arc` shows
             // another frame: keep the painted list, so the next paint's damage

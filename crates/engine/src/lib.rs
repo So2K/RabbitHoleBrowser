@@ -2845,6 +2845,11 @@ impl Engine {
         }
         self.sync_lazy_images(page);
         self.resume_visible_lazy_frames(page);
+        // A picture that was left out of the animation clock because it was
+        // far from the viewport may be near it now: run the clock again.
+        if page.image_state.animation_parked {
+            page.image_state.next_frame = Some(std::time::Instant::now());
+        }
     }
 
     /// Scroll the innermost scroll container under (x, y) (document
