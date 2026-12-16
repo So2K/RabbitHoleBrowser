@@ -2827,7 +2827,10 @@ impl Page {
         if let Some(async_due) = self.script.async_scripts.as_deref().filter(|_| self.script.pending_scripts.is_none()).map(AsyncScriptLoads::next_due) {
             due = Some(due.map_or(async_due, |d| d.min(async_due)));
         }
-        let frames = if crate::frames::mail_pending() { Some(0.0) } else { self.frames_next_due() };
+        // Cross-frame mail is routed by the top document's tick: only that
+        // page is due for it (a nested page must not be ticked for mail it
+        // cannot deliver, nor make its parent due through it).
+        let frames = if self.frame_depth == 0 && crate::frames::mail_pending() { Some(0.0) } else { self.frames_next_due() };
         if let Some(f) = frames {
             due = Some(due.map(|d| d.min(f)).unwrap_or(f));
         }
