@@ -3,6 +3,9 @@
 //! sent frames that show different pictures.
 use super::*;
 
+// Tab ids are 9830 and up: the paint statistics are keyed by tab id for the whole
+// process, so ids shared with other tests would mix their counts.
+
 const GIF: &str = "data:image/gif;base64,R0lGODlhPAAoAIAAANweHh4e3CH/C05FVFNDQVBFMi4wAwEAAAAh+QQABAAAACwAAAAAPAAoAAACMoSPqcvtD6OctNqLs968+w+G4kiW5omm6sq27gvH8kzX9o3n+s73/g8MCofEovGI1BUAACH5BAAEAAAALAAAAAA8ACgAAAIyjI+py+0Po5y02ouz3rz7D4biSJbmiabqyrbuC8fyTNf2jef6zvf+DwwKh8Si8YjUFQAAOw==";
 
 const W: u32 = 800;
@@ -103,21 +106,21 @@ fn distinct_pictures_at(tab: u64, body: &str, points: &[(u32, u32)], scale: f32)
 #[test]
 fn a_small_animated_picture_in_normal_flow_advances_on_an_idle_page() {
     let body = format!("<div style='height:100px'></div><img width=60 height=40 src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures(830, &body, &grid(0, 100, 60, 40));
+    let (distinct, frames) = distinct_pictures(9830, &body, &grid(0, 100, 60, 40));
     assert!(distinct >= 2, "the picture never changed over {frames} frames ({distinct} distinct)");
 }
 
 #[test]
 fn a_large_animated_picture_in_normal_flow_advances_on_an_idle_page() {
     let body = format!("<div style='height:100px'></div><img width=600 height=400 src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures(831, &body, &grid(0, 100, 600, 400));
+    let (distinct, frames) = distinct_pictures(9831, &body, &grid(0, 100, 600, 400));
     assert!(distinct >= 2, "the picture never changed over {frames} frames ({distinct} distinct)");
 }
 
 #[test]
 fn a_pixelated_animated_picture_in_normal_flow_advances_on_an_idle_page() {
     let body = format!("<div style='height:100px'></div><img width=600 height=400 style='image-rendering:pixelated' src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures(832, &body, &grid(0, 100, 600, 400));
+    let (distinct, frames) = distinct_pictures(9832, &body, &grid(0, 100, 600, 400));
     assert!(distinct >= 2, "the picture never changed over {frames} frames ({distinct} distinct)");
 }
 
@@ -125,7 +128,7 @@ fn a_pixelated_animated_picture_in_normal_flow_advances_on_an_idle_page() {
 #[test]
 fn an_animated_picture_in_a_fixed_bar_advances_on_an_idle_page() {
     let body = format!("<div style='position:fixed;top:0;left:0;width:800px;height:60px;background:#336'><img width=60 height=40 src='{GIF}'></div>");
-    let (distinct, frames) = distinct_pictures(833, &body, &grid(0, 0, 60, 40));
+    let (distinct, frames) = distinct_pictures(9833, &body, &grid(0, 0, 60, 40));
     assert!(distinct >= 2, "the picture never changed over {frames} frames ({distinct} distinct)");
 }
 
@@ -133,10 +136,10 @@ fn an_animated_picture_in_a_fixed_bar_advances_on_an_idle_page() {
 #[test]
 fn animated_pictures_in_normal_flow_advance_on_an_idle_page_at_a_phone_scale() {
     let small = format!("<div style='height:100px'></div><img width=60 height=40 src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures_at(834, &small, &grid(0, 100, 60, 40), 2.75);
+    let (distinct, frames) = distinct_pictures_at(9834, &small, &grid(0, 100, 60, 40), 2.75);
     assert!(distinct >= 2, "small: the picture never changed over {frames} frames ({distinct} distinct)");
     let large = format!("<div style='height:100px'></div><img width=600 height=400 src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures_at(835, &large, &grid(0, 100, 600, 400), 2.75);
+    let (distinct, frames) = distinct_pictures_at(9835, &large, &grid(0, 100, 600, 400), 2.75);
     assert!(distinct >= 2, "large: the picture never changed over {frames} frames ({distinct} distinct)");
 }
 
@@ -144,7 +147,7 @@ fn animated_pictures_in_normal_flow_advance_on_an_idle_page_at_a_phone_scale() {
 #[test]
 fn a_body_picture_advances_next_to_a_fixed_bar_picture() {
     let body = format!("<div style='position:fixed;top:0;left:0;width:800px;height:60px;background:#336'><img width=60 height=40 src='{GIF}'></div><div style='height:100px'></div><img width=300 height=200 src='{GIF}'>");
-    let (distinct, frames) = distinct_pictures_at(836, &body, &grid(0, 100, 300, 200), 2.75);
+    let (distinct, frames) = distinct_pictures_at(9836, &body, &grid(0, 100, 300, 200), 2.75);
     assert!(distinct >= 2, "the body picture never changed over {frames} frames ({distinct} distinct)");
 }
 
@@ -152,7 +155,7 @@ fn a_body_picture_advances_next_to_a_fixed_bar_picture() {
 #[test]
 fn animated_pictures_from_the_network_advance_on_an_idle_page() {
     let url = serve_gif();
-    for (tab, scale, w, h) in [(837u64, 1.0f32, 60u32, 40u32), (838, 1.0, 600, 400), (839, 2.75, 96, 64), (840, 2.75, 600, 400)] {
+    for (tab, scale, w, h) in [(9837u64, 1.0f32, 60u32, 40u32), (9838, 1.0, 600, 400), (9839, 2.75, 96, 64), (9840, 2.75, 600, 400)] {
         let body = format!("<div style='height:100px'></div><img width={w} height={h} src='{url}'>");
         let (distinct, frames) = distinct_pictures_at(tab, &body, &grid(0, 100, w, h), scale);
         assert!(distinct >= 2, "{w}x{h} at {scale}: the picture never changed over {frames} frames ({distinct} distinct)");
@@ -163,14 +166,14 @@ fn animated_pictures_from_the_network_advance_on_an_idle_page() {
 fn a_network_picture_in_the_body_advances_next_to_one_in_a_fixed_bar() {
     let url = serve_gif();
     let body = format!("<div style='position:fixed;top:0;left:0;width:800px;height:60px;background:#336'><img width=60 height=40 src='{url}?bar'></div><div style='height:100px'></div><img width=300 height=200 src='{url}?body'>");
-    let (distinct, frames) = distinct_pictures_at(841, &body, &grid(0, 100, 300, 200), 2.75);
+    let (distinct, frames) = distinct_pictures_at(9841, &body, &grid(0, 100, 300, 200), 2.75);
     assert!(distinct >= 2, "the body picture never changed over {frames} frames ({distinct} distinct)");
 }
 
 /// Scroll the picture out of view and back: it must animate again.
 #[test]
 fn an_animated_picture_animates_again_after_scrolling_away_and_back() {
-    for (tab, bar) in [(842u64, false), (843, true)] {
+    for (tab, bar) in [(9842u64, false), (9843, true)] {
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
         let fixed = if bar { format!("<div style='position:fixed;top:0;left:0;width:800px;height:60px;background:#336'><img width=60 height=40 src='{GIF}'></div>") } else { String::new() };
@@ -202,7 +205,7 @@ fn an_animated_picture_animates_again_after_scrolling_away_and_back() {
 /// scrolled down (its document position is far from the viewport).
 #[test]
 fn pictures_in_fixed_and_sticky_bars_keep_animating_while_scrolled() {
-    for (tab, bar_style) in [(844u64, "position:fixed;top:0;left:0"), (845, "position:sticky;top:0")] {
+    for (tab, bar_style) in [(9844u64, "position:fixed;top:0;left:0"), (9845, "position:sticky;top:0")] {
         let (sink, rx) = sink();
         let h = spawn(tab, &sink);
         let bar = format!("<div style='{bar_style};width:800px;height:60px;background:#336'><img width=60 height=40 src='{GIF}'></div>");
