@@ -166,6 +166,13 @@ fn sheet_refused(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     Ok(Value::Bool(with_doc(n.doc, |doc| !doc.blocked_sheets.is_empty() && doc.blocked_sheets.contains(&n.node))))
 }
 
+/// `sheetGen(node)`: the stylesheet generation of the node's document (see
+/// `Document::sheet_gen`); -1 for a non-node.
+fn sheet_gen(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Number(-1.0)) };
+    Ok(Value::Number(with_doc(n.doc, |doc| doc.sheet_gen()) as f64))
+}
+
 fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = target_node(realm, &arg(args, 0))?;
     let text = arg(args, 1);
@@ -953,6 +960,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
+    realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);

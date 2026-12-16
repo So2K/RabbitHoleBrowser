@@ -3554,6 +3554,7 @@ impl Page {
         let blocked: HashSet<NodeId> = refused.iter().filter(|r| r.blocked).map(|r| r.node).collect();
         if blocked != self.doc.blocked_sheets {
             self.doc.blocked_sheets = blocked;
+            self.doc.bump_sheet_gen();
         }
         for r in refused {
             if r.csp && self.csp_style_reported.insert((r.node, r.key)) {

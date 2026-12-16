@@ -970,7 +970,20 @@
   // `<style>.sheet` / `<link rel=stylesheet>.sheet` (cached per element,
   // re-parsed when the element's text changes).
   const ownerSheets = new WeakMap();
+  // Per element: the result of the last full check and the document's
+  // stylesheet generation it was made at. The engine changes that number
+  // only when a style/link/base element is added, removed, moved or changed
+  // or a sheet is refused, so repeated reads cost one native call.
+  const sheetMemo = new WeakMap();
   function sheetFor(el) {
+    const gen = N.sheetGen(el);
+    const memo = sheetMemo.get(el);
+    if (memo !== undefined && memo.gen === gen) return memo.sheet;
+    const sheet = sheetForSlow(el);
+    if (memo !== undefined) { memo.gen = gen; memo.sheet = sheet; } else sheetMemo.set(el, { gen, sheet });
+    return sheet;
+  }
+  function sheetForSlow(el) {
     const isLink = el.localName === 'link';
     if (isLink) {
       const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\s+/);
@@ -1040,16 +1053,30 @@
       defineProperty(t, k, d) { if (isDigits(k)) return false; return Reflect.defineProperty(t, k, d); },
     });
   }
+  // The sheets of a root, rebuilt only when the document's stylesheet
+  // generation changes (see sheetFor).
+  const sheetLists = new WeakMap();
   const sheetsIn = (root) => {
+    const gen = N.sheetGen(root);
+    const rec = sheetLists.get(root);
+    if (rec !== undefined && rec.gen === gen) return rec.out;
     const out = [];
     for (const el of root.querySelectorAll('style, link')) {
       const s = sheetFor(el);
       if (s) out.push(s);
     }
+    if (rec !== undefined) { rec.gen = gen; rec.out = out; } else sheetLists.set(root, { gen, out, list: null });
     return out;
   };
-  Object.defineProperty(g.Document.prototype, 'styleSheets', { get() { const d = this; return makeSheetList(() => sheetsIn(d)); }, configurable: true, enumerable: true });
-  if (g.ShadowRoot) Object.defineProperty(g.ShadowRoot.prototype, 'styleSheets', { get() { const r = this; return makeSheetList(() => sheetsIn(r)); }, configurable: true, enumerable: true });
+  // One StyleSheetList per root: `document.styleSheets === document.styleSheets`.
+  const sheetListFor = (root) => {
+    let rec = sheetLists.get(root);
+    if (rec === undefined) { sheetsIn(root); rec = sheetLists.get(root); }
+    if (rec.list === null) rec.list = makeSheetList(() => sheetsIn(root));
+    return rec.list;
+  };
+  Object.defineProperty(g.Document.prototype, 'styleSheets', { get() { return sheetListFor(this); }, configurable: true, enumerable: true });
+  if (g.ShadowRoot) Object.defineProperty(g.ShadowRoot.prototype, 'styleSheets', { get() { return sheetListFor(this); }, configurable: true, enumerable: true });
 
   // -------------------------------------------------- adoptedStyleSheets
 

@@ -344,6 +344,12 @@ enum DocumentAutofocus {
     Processed,
 }
 
+static SHEET_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_sheet_gen() -> u64 {
+    SHEET_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
@@ -355,6 +361,10 @@ pub struct Document {
     stable_nodes: stable_node::StableNodes,
     /// Incremented on every mutation made through the `Document` API.
     epoch: u64,
+    /// Changes (to a process-unique value) whenever the set, order, source
+    /// or refusal of `<style>` / `<link>` / `<base>` elements may have
+    /// changed: the `document.styleSheets` cache key.
+    sheet_gen: u64,
     /// Record mutations into `log` (off while parsing).
     tracking: bool,
     log: MutationLog,
@@ -556,6 +566,7 @@ impl Document {
                 data: NodeData::Document,
             }],
             epoch: 0,
+            sheet_gen: next_sheet_gen(),
             stable_nodes: Default::default(),
             tracking: false,
             log: MutationLog::default(),
@@ -662,6 +673,60 @@ impl Document {
         self.epoch
     }
 
+    /// Stylesheet generation: unchanged while no `<style>`/`<link>`/`<base>`
+    /// element was added, removed, moved or changed (text, attributes) and
+    /// no sheet was refused or allowed. Unique across documents.
+    pub fn sheet_gen(&self) -> u64 {
+        self.sheet_gen
+    }
+
+    /// Invalidate everything keyed on [`Document::sheet_gen`].
+    pub fn bump_sheet_gen(&mut self) {
+        self.sheet_gen = next_sheet_gen();
+    }
+
+    fn sheet_tag(&self, id: NodeId) -> bool {
+        matches!(self.tag(id), Some("style" | "link" | "base"))
+    }
+
+    /// Could this mutation change which stylesheets the tree holds?
+    fn affects_sheets(&self, m: &Mutation) -> bool {
+        match m {
+            Mutation::Attr { node, .. } => self.sheet_tag(*node),
+            Mutation::Text { node } => self.parent(*node).is_some_and(|p| self.sheet_tag(p)),
+            Mutation::Node { node } => self.sheet_tag(*node) || self.parent(*node).is_some_and(|p| self.sheet_tag(p)),
+            Mutation::Children { parent, child } => {
+                if self.sheet_tag(*parent) || self.sheet_tag(*child) {
+                    return true;
+                }
+                match &self.nodes[*child].data {
+                    NodeData::Text(_) | NodeData::Comment(_) => false,
+                    NodeData::Element(_) => {
+                        // A subtree moving in or out may carry sheets;
+                        // give up (invalidate) on large ones.
+                        let mut budget = 256usize;
+                        let mut stack = vec![*child];
+                        while let Some(n) = stack.pop() {
+                            let mut c = self.nodes[n].first_child;
+                            while let Some(k) = c {
+                                if self.sheet_tag(k) || budget == 0 {
+                                    return true;
+                                }
+                                budget -= 1;
+                                if self.nodes[k].first_child.is_some() {
+                                    stack.push(k);
+                                }
+                                c = self.nodes[k].next_sibling;
+                            }
+                        }
+                        false
+                    }
+                    _ => true,
+                }
+            }
+        }
+    }
+
     /// Start (or stop) recording mutations for [`Document::take_mutations`].
     /// Starting clears any previous log.
     pub fn track_mutations(&mut self, on: bool) {
@@ -690,6 +755,9 @@ impl Document {
 
     fn record(&mut self, m: Mutation) {
         self.epoch += 1;
+        if self.affects_sheets(&m) {
+            self.sheet_gen = next_sheet_gen();
+        }
         if !self.sheet_overrides.is_empty() {
             let owner = match &m {
                 Mutation::Children { parent, .. } => Some(*parent),
