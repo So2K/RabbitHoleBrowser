@@ -1736,6 +1736,8 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let placed = if w.checked_mul(h) == Some(frame.canvas.data.len()) { put_frame(ctx, out, tab, epoch, &frame.canvas.data) } else { None };
     match placed {
         Some((buffer, buffer_len)) => {
+            // The copy into the shared buffer is one of the frame's copies.
+            crate::gui::scrollstats::add(crate::gui::scrollstats::C::CopyBytes, buffer_len as u64);
             #[cfg(any(target_os = "linux", windows))]
             let reserved = buffer;
             #[cfg(all(test, unix))]
