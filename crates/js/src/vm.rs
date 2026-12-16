@@ -5742,12 +5742,12 @@ impl Realm {
             // no transitions per closure.
             let shapes = self.closure_shapes();
             let mut obj = Object::new(Some(proto), ObjectKind::Function(Box::new(closure)));
-            obj.props.replace_keeping_flags(PropertyMap::with_shape(shapes.lazy.clone(), &[length, name]));
+            obj.props.replace_keeping_flags(PropertyMap::with_shape_exact(shapes.lazy.clone(), &[length, name], 1));
             self.alloc(obj)
         } else {
             let shapes = self.closure_shapes();
             let mut obj = Object::new(Some(proto), ObjectKind::Function(Box::new(closure)));
-            obj.props.replace_keeping_flags(PropertyMap::with_shape(shapes.ln.clone(), &[length, name]));
+            obj.props.replace_keeping_flags(PropertyMap::with_shape_exact(shapes.ln.clone(), &[length, name], 0));
             self.alloc(obj)
         }
     }

@@ -772,6 +772,17 @@ impl PropertyMap {
         PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values, sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
     }
 
+    /// Like [`PropertyMap::with_shape`], with room for exactly `props` and
+    /// `spare` more properties instead of the pooled four-slot vector. For
+    /// layouts known in advance whose objects are numerous (functions).
+    pub fn with_shape_exact(shape: Rc<Shape>, props: &[Property], spare: usize) -> PropertyMap {
+        debug_assert_eq!(shape.len(), props.len());
+        let mut values = Vec::with_capacity(props.len() + spare);
+        values.extend_from_slice(props);
+        let sid = shape.id;
+        PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values, sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
+    }
+
     /// Shape id (shape mode) or key-set id (dictionary mode). Inline caches
     /// rely on it: in dictionary mode the id changes whenever the key set
     /// changes, and entry indices (slots) are stable while it does not.
@@ -1219,6 +1230,22 @@ mod tests {
 
     fn key(i: usize) -> PropertyKey {
         PropertyKey::str(&format!("k{i}"))
+    }
+
+    #[test]
+    fn exact_capacity_maps_hold_no_spare_room() {
+        let root = Shape::root();
+        let ln = root.add(&key(0)).add(&key(1));
+        let m = PropertyMap::with_shape_exact(ln.clone(), &[prop(0), prop(1)], 0);
+        match m.census_view() {
+            MapView::Shaped { capacity, .. } => assert_eq!(capacity, 2),
+            _ => panic!("shape mode expected"),
+        }
+        let m = PropertyMap::with_shape_exact(ln, &[prop(0), prop(1)], 1);
+        match m.census_view() {
+            MapView::Shaped { capacity, .. } => assert_eq!(capacity, 3),
+            _ => panic!("shape mode expected"),
+        }
     }
     fn prop(i: usize) -> Property {
         Property::data(Value::Number(i as f64), 0)
