@@ -323,9 +323,15 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             style.flex_basis_content = content;
         }
         // Negative literal factors are invalid; math functions clamp.
-        "flex-grow" | "-webkit-box-flex" => {
+        "flex-grow" => {
             if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(_)])) {
                 style.flex_grow = n.max(0.0);
+            }
+        }
+        // Legacy: applies only to a child of a `display: -webkit-box`.
+        "-webkit-box-flex" => {
+            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(_)])) {
+                style.webkit_box_flex = Some(n.max(0.0));
             }
         }
         "flex-shrink" => {
@@ -443,37 +449,36 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
                 style.column_gap_normal = values::is_ident(c0,"normal");
             }
         }
-        // Legacy WebKit box model.
+        // Legacy WebKit box model: kept apart from the standard properties
+        // and applied only to a `display: -webkit-box` element.
         "-webkit-box-orient" => {
             if let Some(kw) = values::ident(c0) {
                 match kw.as_str() {
-                    "vertical" | "block-axis" => style.flex_direction = FlexDirection::Column,
-                    "horizontal" | "inline-axis" => style.flex_direction = FlexDirection::Row,
+                    "vertical" | "block-axis" => style.webkit_box_orient = Some(FlexDirection::Column),
+                    "horizontal" | "inline-axis" => style.webkit_box_orient = Some(FlexDirection::Row),
                     _ => {}
                 }
             }
         }
         "-webkit-box-pack" => {
             if let Some(kw) = values::ident(c0) {
-                style.justify_content_flags = AlignFlags::default();
-                style.justify_content = match kw.as_str() {
-                    "start" => ContentDistribution::FlexStart,
-                    "end" => ContentDistribution::FlexEnd,
-                    "center" => ContentDistribution::Center,
-                    "justify" => ContentDistribution::SpaceBetween,
+                style.webkit_box_pack = match kw.as_str() {
+                    "start" => Some(ContentDistribution::FlexStart),
+                    "end" => Some(ContentDistribution::FlexEnd),
+                    "center" => Some(ContentDistribution::Center),
+                    "justify" => Some(ContentDistribution::SpaceBetween),
                     _ => return true,
                 };
             }
         }
         "-webkit-box-align" => {
             if let Some(kw) = values::ident(c0) {
-                style.align_items_flags = AlignFlags::default();
-                style.align_items = match kw.as_str() {
-                    "start" => ItemAlign::FlexStart,
-                    "end" => ItemAlign::FlexEnd,
-                    "center" => ItemAlign::Center,
-                    "baseline" => ItemAlign::Baseline,
-                    "stretch" => ItemAlign::Stretch,
+                style.webkit_box_align = match kw.as_str() {
+                    "start" => Some(ItemAlign::FlexStart),
+                    "end" => Some(ItemAlign::FlexEnd),
+                    "center" => Some(ItemAlign::Center),
+                    "baseline" => Some(ItemAlign::Baseline),
+                    "stretch" => Some(ItemAlign::Stretch),
                     _ => return true,
                 };
             }

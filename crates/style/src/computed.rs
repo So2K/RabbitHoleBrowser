@@ -2625,6 +2625,16 @@ pub struct ComputedStyle {
     pub block_ellipsis: Option<std::rc::Rc<str>>,
     /// `display: -webkit-box` / `-webkit-inline-box` (legacy flexbox).
     pub webkit_box: bool,
+    /// `-webkit-box-orient`, `-webkit-box-pack` and `-webkit-box-align`: the
+    /// legacy box properties apply only to a `display: -webkit-box` element
+    /// (they are not aliases of `flex-direction`, `justify-content` and
+    /// `align-items` on other boxes). Resolved into those fields after the
+    /// cascade when `webkit_box` is set.
+    pub webkit_box_orient: Option<FlexDirection>,
+    pub webkit_box_pack: Option<ContentDistribution>,
+    pub webkit_box_align: Option<ItemAlign>,
+    /// `-webkit-box-flex`: the flex grow of a child of a `-webkit-box`.
+    pub webkit_box_flex: Option<f32>,
     /// Actual family names in order (e.g. `["Roboto", "Helvetica Neue"]`),
     /// matched against `@font-face` and system fonts before the generic
     /// `font_family` fallback.
@@ -2948,6 +2958,10 @@ impl ComputedStyle {
             line_clamp_auto: false,
             block_ellipsis: Some(default_block_ellipsis()),
             webkit_box: false,
+            webkit_box_orient: None,
+            webkit_box_pack: None,
+            webkit_box_align: None,
+            webkit_box_flex: None,
             font_family_list: Vec::new(),
             font_monospace_only: false,
             font_size_keyword: true,

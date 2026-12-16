@@ -542,6 +542,56 @@ fn root_element_pseudo_elements_generate_boxes() {
 }
 
 #[test]
+fn legacy_box_properties_do_not_reset_a_flex_container() {
+    // A reset sheet that sets the legacy box properties on every element
+    // (with `!important`) must not turn a `flex-direction: column` container
+    // into a row: the legacy properties only apply to `display: -webkit-box`.
+    let fx = Fx::new(
+        "<div class=root><div class=col><p id=a>first</p><p id=b>second</p></div></div>",
+        "body { margin: 0 } .root div, .root p { -webkit-box-orient: horizontal !important; -webkit-box-pack: start; -webkit-box-align: stretch; -webkit-box-flex: 0 !important; display: block !important } \
+         .root { width: 200px } .root .col { flex-direction: column; display: flex !important; width: 100%; height: 40px } p { margin: 0; height: 10px; flex: 1 1 auto }",
+    );
+    let t = fx.layout();
+    let (a, b) = (fx.rect(&t, "a"), fx.rect(&t, "b"));
+    assert!(close(a.w, 200.0) && close(b.w, 200.0), "{}", t.dump());
+    // `-webkit-box-flex: 0 !important` does not stop the items growing either.
+    assert!(close(a.h, 20.0) && close(b.y, a.y + 20.0), "{}", t.dump());
+}
+
+#[test]
+fn legacy_box_orient_still_applies_to_a_webkit_box() {
+    let fx = Fx::new(
+        "<div class=b><p id=a>first</p><p id=b>second</p></div>",
+        "body { margin: 0 } .b { display: -webkit-box; -webkit-box-orient: vertical; width: 200px } p { margin: 0; height: 10px }",
+    );
+    let t = fx.layout();
+    let (a, b) = (fx.rect(&t, "a"), fx.rect(&t, "b"));
+    assert!(close(b.y, a.y + 10.0), "{}", t.dump());
+}
+
+#[test]
+fn legacy_box_orient_applies_to_a_webkit_inline_box() {
+    let fx = Fx::new(
+        "<div class=b><p id=a>first</p><p id=b>second</p></div>",
+        "body { margin: 0 } .b { display: -webkit-inline-box; -webkit-box-orient: vertical; width: 200px } p { margin: 0; height: 10px }",
+    );
+    let t = fx.layout();
+    let (a, b) = (fx.rect(&t, "a"), fx.rect(&t, "b"));
+    assert!(close(b.y, a.y + 10.0), "{}", t.dump());
+}
+
+#[test]
+fn webkit_line_clamp_with_a_vertical_webkit_box_still_clamps() {
+    let words: Vec<String> = (0..80).map(|i| format!("word{i}")).collect();
+    let html = format!("<div id=c>{}</div>", words.join(" "));
+    let fx = Fx::new(&html, "body { margin: 0 } #c { width: 200px; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2 }");
+    let t = fx.layout();
+    let c = fx.rect(&t, "c");
+    let line = 19.0;
+    assert!(c.h < 2.5 * line && c.h > 1.5 * line, "clamped to two lines, got {}\n{}", c.h, t.dump());
+}
+
+#[test]
 fn webkit_box_items_shrink_without_an_automatic_minimum() {
     let fx = Fx::new(
         "<div class=b><input id=r type=range></div>",

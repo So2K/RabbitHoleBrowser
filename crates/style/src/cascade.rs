@@ -1986,6 +1986,27 @@ fn apply_declarations(
         style.text_align = TextAlign::Start;
     }
     resolve_borders(&mut style);
+    // The legacy box properties (`-webkit-box-orient`, `-webkit-box-pack`,
+    // `-webkit-box-align`, `-webkit-box-flex`) only exist on a `display: -webkit-box` element; on
+    // any other box they are ignored (not aliases of the flex properties).
+    if style.webkit_box {
+        if let Some(direction) = style.webkit_box_orient {
+            style.flex_direction = direction;
+        }
+        if let Some(pack) = style.webkit_box_pack {
+            style.justify_content_flags = AlignFlags::default();
+            style.justify_content = pack;
+        }
+        if let Some(align) = style.webkit_box_align {
+            style.align_items_flags = AlignFlags::default();
+            style.align_items = align;
+        }
+    }
+    if parent.webkit_box {
+        if let Some(flex) = style.webkit_box_flex {
+            style.flex_grow = flex;
+        }
+    }
     // `-webkit-line-clamp` only clamps a vertical `-webkit-box`, which is
     // then laid out as a block of lines (like Blink); the standard
     // `line-clamp` clamps any block container.

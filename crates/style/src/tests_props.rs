@@ -51,6 +51,13 @@ fn flex_properties() {
     assert_eq!(s.flex_direction, FlexDirection::Column);
     assert_eq!(s.line_clamp, Some(3));
     assert_eq!(s.flex_grow, 1.0);
+    // The legacy box properties are not aliases of the flex ones: they apply
+    // only to a -webkit-box, in any declaration order.
+    let s = one("display: flex; flex-direction: column; -webkit-box-orient: horizontal !important; -webkit-box-pack: center; -webkit-box-align: end");
+    assert_eq!(s.flex_direction, FlexDirection::Column);
+    assert_eq!((s.justify_content, s.align_items), (ContentDistribution::FlexStart, ItemAlign::Normal));
+    let s = one("-webkit-box-orient: vertical; -webkit-box-pack: center; display: -webkit-box");
+    assert_eq!((s.flex_direction, s.justify_content), (FlexDirection::Column, ContentDistribution::Center));
 }
 
 #[test]
