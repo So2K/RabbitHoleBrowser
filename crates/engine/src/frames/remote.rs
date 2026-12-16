@@ -174,6 +174,8 @@ pub struct RemoteMessage {
     pub target_origin: String,
     pub hop: u32,
     pub desc: u64,
+    /// The browser's proof for `desc`, returned verbatim. Opaque here.
+    pub proof: u64,
 }
 
 /// A WindowProxy for a remote descendant that is not a direct child.
@@ -182,9 +184,11 @@ struct DescendantProxy {
     id: u64,
     navigation: u64,
     desc: u64,
+    proof: u64,
 }
 
-const MAX_DESCENDANT_PROXIES: usize = 32;
+// Above the browser's frame limit, so no legitimate page loses a source.
+const MAX_DESCENDANT_PROXIES: usize = 64;
 const MAX_QUEUED_MESSAGES: usize = 512;
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
@@ -352,21 +356,30 @@ impl Engine {
         self.frame_isolation.as_ref()?.parent.as_ref()?.proxies.borrow().get(index).copied()
     }
 
-    /// (head child id, navigation, token) behind a descendant proxy.
-    fn descendant_target(&self, proxy: u64) -> Option<(u64, u64, u64)> {
-        self.frame_isolation.as_ref()?.descendants.borrow().iter()
-            .find(|d| d.frame == proxy).map(|d| (d.id, d.navigation, d.desc))
+    /// (head child id, navigation, token, proof) behind a descendant proxy.
+    /// Using a proxy makes it the most recently used.
+    fn descendant_target(&self, proxy: u64) -> Option<(u64, u64, u64, u64)> {
+        let mut list = self.frame_isolation.as_ref()?.descendants.borrow_mut();
+        let at = list.iter().position(|d| d.frame == proxy)?;
+        let found = list.remove(at);
+        let out = (found.id, found.navigation, found.desc, found.proof);
+        list.push(found);
+        Some(out)
     }
 
     /// The stable WindowProxy of a deeper descendant, created on first use.
     /// A cap evicts the oldest, which only costs an unreachable old source.
-    fn descendant_proxy(&self, id: u64, navigation: u64, desc: u64, origin: &str) -> Option<u64> {
+    fn descendant_proxy(&self, id: u64, navigation: u64, desc: u64, proof: u64, origin: &str) -> Option<u64> {
         let state = self.frame_isolation.as_ref()?;
         let mut list = state.descendants.borrow_mut();
         let mut registry = self.frames.borrow_mut();
-        if let Some(found) = list.iter().find(|d| d.id == id && d.navigation == navigation && d.desc == desc) {
+        if let Some(at) = list.iter().position(|d| d.id == id && d.navigation == navigation && d.desc == desc) {
+            let mut found = list.remove(at);
+            found.proof = proof;
             if let Some(entry) = registry.entries.get_mut(&found.frame) { entry.url = origin.to_string(); }
-            return Some(found.frame);
+            let frame = found.frame;
+            list.push(found);
+            return Some(frame);
         }
         if list.len() >= MAX_DESCENDANT_PROXIES {
             let old = list.remove(0);
@@ -374,7 +387,7 @@ impl Engine {
         }
         let frame = new_frame_id();
         registry.entries.insert(frame, FrameEntry { url: origin.to_string(), ..Default::default() });
-        list.push(DescendantProxy { frame, id, navigation, desc });
+        list.push(DescendantProxy { frame, id, navigation, desc, proof });
         Some(frame)
     }
 
@@ -679,6 +692,21 @@ impl Page {
 }
 
 impl Page {
+    fn frame_page(&self, id: u64) -> Option<&Page> {
+        if self.frame_id == id { return Some(self); }
+        self.frames.children.iter().find_map(|c| c.page.as_ref().and_then(|p| p.frame_page(id)))
+    }
+
+    /// A local frame may speak for this renderer's document only when it is
+    /// really that origin: not an opaque, sandboxed or data frame, and not a
+    /// same-site subframe of another origin. The browser stamps the root's.
+    fn local_sender_shares_root_origin(&self, id: u64) -> bool {
+        let Some(sender) = self.frame_page(id) else { return false };
+        let root = origin_of(self);
+        !sender.frame_origin_sandboxed && !self.frame_origin_sandboxed
+            && !matches!(root.as_str(), "null" | "") && origin_of(sender) == root
+    }
+
     /// Ids from the frame `id` up to this page's root, nearest first.
     fn local_chain(&self, id: u64) -> Option<Vec<u64>> {
         if self.frame_id == id { return Some(vec![id]); }
@@ -695,27 +723,27 @@ impl Page {
 impl Engine {
     pub(super) fn route_remote_message(&self, page: &Page, message: &FrameMessage) -> bool {
         let Some(state) = &self.frame_isolation else { return false };
-        // (id, navigation, hop, desc), see RemoteMessage.
+        // (id, navigation, hop, desc, proof), see RemoteMessage.
         let route = if let Some(index) = self.remote_ancestor_index(message.to) {
             // The root or any local frame below it. The browser, not this
             // renderer, names the origin it delivers: that of the document.
-            if message.from != page.frame_id && page.local_chain(message.from).is_none() { return true; }
-            (0, 0, index as u32, 0)
+            if message.from != page.frame_id && !page.local_sender_shares_root_origin(message.from) { return true; }
+            (0, 0, index as u32, 0, 0)
         } else {
-            let (head, desc) = match self.descendant_target(message.to) {
-                Some((head, navigation, desc)) => {
+            let (head, desc, proof) = match self.descendant_target(message.to) {
+                Some((head, navigation, desc, proof)) => {
                     // The proxy is only good for the navigation it came from.
                     match page.remote_owner(head) {
-                        Some((_, remote)) if remote.serial == navigation => (head, desc),
+                        Some((_, remote)) if remote.serial == navigation => (head, desc, proof),
                         _ => return true,
                     }
                 }
-                None => (message.to, 0),
+                None => (message.to, 0, 0),
             };
             let Some((owner, remote)) = page.remote_owner(head) else { return false };
             // Any local ancestor chain member may address the remote child.
             let Some(hop) = page.local_chain(owner).and_then(|chain| chain.iter().position(|&f| f == message.from)) else { return true };
-            (head, remote.serial, hop as u32, desc)
+            (head, remote.serial, hop as u32, desc, proof)
         };
         let target_origin = match message.target_origin.as_str() {
             "*" | "/" => message.target_origin.clone(),
@@ -732,7 +760,7 @@ impl Engine {
             && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
             queue.push(RemoteMessage {
                 id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
-                hop: route.2, desc: route.3,
+                hop: route.2, desc: route.3, proof: route.4,
             });
         }
         true
@@ -751,7 +779,7 @@ impl Engine {
         }
         let hop = message.hop as usize;
         let (from, to) = if message.id == 0 && message.navigation == 0 {
-            if message.desc != 0 { return ScriptOutcome::default(); }
+            if message.desc != 0 || message.proof != 0 { return ScriptOutcome::default(); }
             let Some(ancestor) = self.remote_ancestor_at(hop) else { return ScriptOutcome::default() };
             if page.frame_ancestor_origins.get(hop) != Some(&origin) { return ScriptOutcome::default(); }
             (ancestor, page.frame_id)
@@ -760,7 +788,7 @@ impl Engine {
             if remote.serial != message.navigation { return ScriptOutcome::default(); }
             let Some(to) = page.local_chain(owner).and_then(|chain| chain.get(hop).copied()) else { return ScriptOutcome::default() };
             let from = if message.desc == 0 { Some(message.id) }
-                else { self.descendant_proxy(message.id, message.navigation, message.desc, &origin) };
+                else { self.descendant_proxy(message.id, message.navigation, message.desc, message.proof, &origin) };
             let Some(from) = from else { return ScriptOutcome::default() };
             (from, to)
         };

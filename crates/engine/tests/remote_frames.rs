@@ -33,7 +33,9 @@ impl NetworkBroker for Broker {
             headers: vec![("content-type".into(), "text/html".into())],
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
             raw_head: None, abort: None,
-            body: Box::new(std::io::Cursor::new(b"<body>local".to_vec())),
+            body: Box::new(std::io::Cursor::new(if req.url.path == "/script-frame" {
+                b"<script>top.postMessage('U4','*')</script>".to_vec()
+            } else { b"<body>local".to_vec() })),
         })
     }
 
@@ -847,7 +849,7 @@ fn local_frames_of_a_remote_child_post_to_remote_ancestors() {
     let (mut child, _) = isolated(CHILD);
     child.set_remote_parent(a.ancestors.clone(), false, false);
     let mut child_page = child.load_html(r#"<iframe srcdoc="<script>top.postMessage('deep','*')</script>"></iframe>
-        <script>top.postMessage('root','*')</script>"#, url(CHILD), VIEW);
+        <script>top.postMessage('R0','*')</script>"#, url(CHILD), VIEW);
     child.tick(&mut child_page);
     child.tick(&mut child_page);
     let out = child.take_remote_messages();
@@ -872,7 +874,7 @@ fn remote_messages_with_wild_hops_or_tokens_are_ignored_without_panicking() {
     for hop in [1, 2, 5, 100, i32::MAX as u32, 1 << 31, u32::MAX] {
         for (id, navigation) in [(0, 0), (a.id, a.navigation)] {
             for desc in [0, 1, u64::MAX] {
-                let m = RemoteMessage { id, navigation, data: data.into(), target_origin: "*".into(), hop, desc };
+                let m = RemoteMessage { id, navigation, data: data.into(), target_origin: "*".into(), hop, desc, ..Default::default() };
                 child.deliver_remote_message(&mut child_page, m.clone(), OWNER.into());
                 top.deliver_remote_message(&mut top_page, m, CHILD.into());
             }
@@ -881,4 +883,29 @@ fn remote_messages_with_wild_hops_or_tokens_are_ignored_without_panicking() {
     // Only hop 0 of the real frame could ever reach a page; descriptors above name none.
     check(&child, &mut child_page, "n===0");
     check(&top, &mut top_page, "n===0");
+}
+
+#[test]
+fn only_local_frames_of_the_roots_own_origin_may_post_to_remote_ancestors() {
+    let (mut top, _) = isolated(OWNER);
+    let mut top_page = top.load_html("<iframe src='https://child.test'></iframe>", url(OWNER), VIEW);
+    let a = first(&top, &mut top_page);
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(a.ancestors.clone(), false, false);
+    let mut child_page = child.load_html(r#"
+        <iframe sandbox="allow-scripts" srcdoc="<script>top.postMessage('S1','*')</script>"></iframe>
+        <iframe sandbox="allow-scripts allow-same-origin" srcdoc="<script>top.postMessage('SS2','*')</script>"></iframe>
+        <iframe src="data:text/html,<script>top.postMessage('D3','*')</script>"></iframe>
+        <iframe src="https://sub.child.test/script-frame"></iframe>
+        <iframe srcdoc="<script>top.postMessage('M5','*')</script>"></iframe>
+        <script>top.postMessage('R0','*')</script>"#, url(CHILD), VIEW);
+    for _ in 0..20 { child.tick(&mut child_page); std::thread::sleep(Duration::from_millis(5)); }
+    let sent: Vec<String> = child.take_remote_messages().into_iter().map(|m| m.data).collect();
+    let has = |name: &str| sent.iter().any(|d| d.contains(name));
+    // The root and frames of exactly its origin; a sandbox that keeps the origin counts.
+    assert!(has("R0") && has("M5") && has("SS2"), "{sent:?}");
+    // An opaque sandbox, a data: frame and a same-site frame of another origin cannot speak as the root.
+    for spoof in ["S1", "D3", "U4"] {
+        assert!(!has(spoof), "{spoof} leaked: {sent:?}");
+    }
 }

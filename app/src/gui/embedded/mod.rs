@@ -188,20 +188,12 @@ impl Departures {
     }
 }
 
-const MAX_HANDLES: usize = 256;
-
-/// Issued when a descendant first reaches a renderer that is not its
-/// parent's. The renderer can only return it; it names no frame by itself.
-struct Handle {
-    handle: u64,
-    owner: Route,
-    target: Route,
-}
-
 #[derive(Default)]
 pub(super) struct Tree {
-    handles: std::cell::RefCell<Vec<Handle>>,
-    next_handle: std::cell::Cell<u64>,
+    /// Secret key of the descendant proofs, random per tree (OS-seeded SipHash).
+    key: std::collections::hash_map::RandomState,
+    /// Message budget per sending renderer epoch, with its last use.
+    budgets: std::cell::RefCell<HashMap<u64, (route::Bucket, Instant)>>,
     partition: u64,
     root_revision: u64,
     resources: HashMap<String, Resources>,
@@ -504,37 +496,45 @@ impl Tree {
 
     /// The browser supplies both endpoints. No renderer-supplied origin is
     /// accepted as the sender's identity on either side of postMessage.
-    /// A browser-held handle for a descendant's document, valid only for the
-    /// renderer it was issued to. The same pair always gets the same handle.
-    fn issue_handle(&self, owner: Route, target: Route) -> u64 {
+    /// Keyed proof that this browser issued `target`'s epoch to `owner`.
+    fn proof(&self, owner: Route, target: Route) -> u64 {
         use std::hash::BuildHasher;
-        let mut handles = self.handles.borrow_mut();
-        if let Some(t) = handles.iter().find(|t| t.owner == owner && t.target == target) { return t.handle; }
-        let count = self.next_handle.get() + 1;
-        self.next_handle.set(count);
-        let handle = std::collections::hash_map::RandomState::new().hash_one((count, owner.tab, target.epoch)).max(1);
-        if handles.len() >= MAX_HANDLES { handles.remove(0); }
-        handles.push(Handle { handle, owner, target });
-        handle
+        self.key.hash_one((owner.tab, owner.epoch, target.tab, target.epoch))
+    }
+
+    fn within_budget(&self, sender: Route) -> bool {
+        let now = Instant::now();
+        let mut buckets = self.budgets.borrow_mut();
+        if buckets.len() > 4 * embedding::MAX_FRAMES && !buckets.contains_key(&sender.epoch) {
+            buckets.retain(|_, (_, at)| now.saturating_duration_since(*at) < Duration::from_secs(10));
+        }
+        let (bucket, at) = buckets.entry(sender.epoch).or_insert_with(|| (route::Bucket::new(now), now));
+        *at = now;
+        bucket.take(now)
     }
 
     fn message(&self, app: &App, idx: usize, sender: Route, message: RemoteMessage) {
+        let upwards = message.id == 0 && message.navigation == 0;
+        // Cheap rejections first: an unknown sender costs no tree walk.
+        let known = if upwards { self.nodes.iter().any(|n| n.route() == Some(sender)) }
+            else { self.nodes.iter().any(|n| n.owner == sender) };
+        if !known || !self.within_budget(sender) { return; }
         let links: Vec<route::Link> = self.nodes.iter().map(|n| route::Link {
             owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
             ancestors: &n.spec.ancestors,
             origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
         }).collect();
-        let plan = if message.id == 0 && message.navigation == 0 {
-            route::upwards(&links, sender, message.hop, &mut |owner, target| self.issue_handle(owner, target))
+        let plan = if upwards {
+            route::upwards(&links, sender, message.hop, &|owner, target| self.proof(owner, target))
         } else {
-            route::downwards(&links, sender, message.id, message.navigation, message.desc, message.hop,
-                &|handle| self.handles.borrow().iter().find(|t| t.handle == handle).map(|t| (t.owner, t.target)))
+            route::downwards(&links, sender, message.id, message.navigation, message.desc, message.proof, message.hop,
+                &|owner, target| self.proof(owner, target))
         };
         let Some(plan) = plan else { return };
         if !embedding::message_allowed(&message.target_origin, &plan.from, &plan.to) { return; }
         let Some(target) = self.handle(app, idx, plan.dest) else { return };
         let message = RemoteMessage {
-            id: plan.id, navigation: plan.navigation, hop: plan.hop, desc: plan.desc, ..message
+            id: plan.id, navigation: plan.navigation, hop: plan.hop, desc: plan.desc, proof: plan.proof, ..message
         };
         target.send(ToContent::RemoteMessage { message, origin: plan.from });
     }
