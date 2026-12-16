@@ -297,17 +297,24 @@ frame. The distance is measured against the root document's scroll, so a frame
 inside an inner scroller or carousel is judged by where that scroller sits;
 the engine's lazy start does follow inner scrollports.
 
-Only real memory pressure (`release_memory`, a trim level beyond "caches")
-releases frames: one more than a screen and a half away is dropped if its
-request was a GET, the user never touched it, it never exchanged messages with
-the owner, has no focus, scroll or media (reported by the renderer in its page
-state), still shows the URL it was loaded with and the URL has no token-like
-query. It reloads when the viewport comes within a screen of it, or when a
-message is posted to it (messages wait for the load, in order). A refused reload
-shows the retry placeholder. A frame covered by an opaque element is not
-detected yet. Known limits: cross-process frames nested under a far frame are
-not throttled by this distance (only the root's direct frames are followed),
-and the browser recomputes distances on every event-loop pass.
+Frames are released in two ways, with the same safety rules: only a frame
+more than a screen and a half away qualifies, that is root-owned, committed,
+older than five seconds, was loaded by a GET, and that the user never touched
+and that never exchanged messages with the owner, has no focus, scroll or
+media (reported by the renderer in its page state), still shows the URL it was
+loaded with (a URL with a token-like query never qualifies) and hosts no
+frames. (1) A budget: a page keeps at most clamp(RAM in GB + 1, 3, 8) live
+frame documents; before a frame starts or is restored, and on every scroll
+update, the farthest qualifying frames beyond the budget are released
+(`isolation embedded evicted id=... reason=budget` in the Android log).
+(2) Real memory pressure (`release_memory`, a trim level beyond "caches", low
+memory) releases every qualifying frame (`reason=pressure`). A released frame
+reloads when the viewport comes within a screen of it, or when a message is
+posted to it (messages wait for the load, in order); a refused reload shows
+the retry placeholder. A frame covered by an opaque element is not detected
+yet. Known limits: cross-process frames nested under a far frame are not
+throttled by this distance (only the root's direct frames are followed), and
+the browser recomputes distances on every event-loop pass.
 
 ### Session checks
 

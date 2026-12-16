@@ -3623,6 +3623,11 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_page_fullscreen();
         self.stats.report();
         self.check_background_memory();
+        #[cfg(target_os = "android")]
+        if memlog::debug_release_requested() {
+            memlog::log_line("debug release requested (debug.rabbithole.release)");
+            self.release_memory(self.is_backgrounded());
+        }
         if self.session_dirty && self.session_saved.elapsed() >= SESSION_SAVE_EVERY {
             self.save_session();
         }

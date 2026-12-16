@@ -163,6 +163,24 @@ pub(crate) fn system_property(name: &str) -> String {
     buf[..n as usize].iter().map(|&c| c as u8 as char).collect()
 }
 
+/// Android, adb only: true once each time `debug.rabbithole.release` is set to
+/// a new non-empty value (`adb shell setprop debug.rabbithole.release 1`, then
+/// `2`, ...). The first reading after start only records the current value, and
+/// the property is read at most once a second.
+#[cfg(target_os = "android")]
+pub(crate) fn debug_release_requested() -> bool {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static STATE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if state.as_ref().is_some_and(|(at, _)| now.duration_since(*at) < Duration::from_secs(1)) { return false; }
+    let value = system_property("debug.rabbithole.release");
+    let fire = !value.is_empty() && state.as_ref().is_some_and(|(_, last)| *last != value);
+    *state = Some((now, value));
+    fire
+}
+
 /// Android: most objects a script heap allocates between two collections.
 #[cfg(target_os = "android")]
 const GC_MAX_OBJECTS: usize = 150_000;

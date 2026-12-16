@@ -30,6 +30,8 @@ const MAX_VIEW_PIXELS: u64 = 3 * 1024 * 1024;
 const MAX_TREE_PIXELS: u64 = 6 * 1024 * 1024;
 /// Messages kept for a frame that is being restored.
 const MAX_HELD_MESSAGES: usize = 16;
+/// A document younger than this is never released.
+const MIN_FRAME_AGE: Duration = Duration::from_secs(5);
 const FRAME_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Unlike renderer-local frame ids, these pairs are never recycled.
@@ -112,6 +114,8 @@ struct Document {
     /// The URL of the first commit (after redirects); a different current URL
     /// means the page moved itself (history, location) and a reload would lose that.
     first_url: Option<Url>,
+    /// When this document started (a young frame is never released).
+    started: Instant,
 }
 
 /// The owner's navigation identifies its src or form submission. An
@@ -154,6 +158,8 @@ struct Node {
     /// Not near the viewport: not shown, and throttled in its renderer
     /// (no animation ticks, no paints, no frames sent).
     far: bool,
+    /// Last measured distance to the viewport (CSS px).
+    distance: f32,
     /// Much farther (over a screen and a half): may be released under
     /// memory pressure and is restored on the way back.
     distant: bool,
@@ -373,6 +379,9 @@ impl Tree {
             forms_disabled: spec.forms_disabled,
             frame_policy: spec.frame_policy.clone(),
         };
+        // Keep the number of live frame documents within the budget: release
+        // the farthest frames the user has not touched before starting this one.
+        self.enforce_budget(app, idx, Some(pos), 1);
         let bucket = self.resources.entry(site.clone())
             .or_insert_with(|| Resources::new(app.settings.block_third_party_cookies));
         // The visible page may take the pool share of background pages.
@@ -403,7 +412,7 @@ impl Tree {
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
             frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
-            touched: Default::default(), first_url: None,
+            touched: Default::default(), first_url: None, started: Instant::now(),
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
@@ -520,7 +529,7 @@ impl Tree {
             Arc::make_mut(&mut frame.request).body = None;
             frame.placement_only = true;
             let pos = self.nodes.len();
-            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new(), restoring: false });
+            self.nodes.push(Node { owner, spec: frame, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false });
             self.launch(app, idx, pos, request.unwrap(), 0);
         }
     }
@@ -638,6 +647,7 @@ impl Tree {
         for pos in 0..self.nodes.len() {
             let node = &mut self.nodes[pos];
             let d = Self::distance(node, scroll, (vw, vh));
+            node.distance = d;
             let far = next_far(node.far, d, vh);
             node.distant = next_distant(node.distant, d, vh);
             if far != node.far {
@@ -654,29 +664,62 @@ impl Tree {
             }
             if !node.distant && node.document.is_none() && node.evicted.is_some() { restore.push(pos); }
         }
+        self.enforce_budget(app, idx, None, 0);
         for pos in restore { self.restore(app, idx, pos); }
     }
 
-    /// Release far frames that have no state a reload would lose.
-    fn evict_far(&mut self, app: &App, idx: usize, keep: Option<usize>) -> usize {
-        let mut count = 0;
-        for pos in 0..self.nodes.len() {
-            let node = &self.nodes[pos];
-            if Some(pos) == keep || !node.distant || node.owner.tab & CHILD != 0 { continue; }
+    /// Frames that may be released now: distant (over a screen and a half
+    /// from the viewport), root-owned, committed, started over five seconds
+    /// ago, with no state a reload would lose (input, own scroll, focus, media,
+    /// messages exchanged with the owner, a URL the page changed, a one-time
+    /// token) and no frames of their own. Position, distance, request.
+    fn release_candidates(&self, skip: Option<usize>) -> Vec<(usize, f32, Request)> {
+        let now = Instant::now();
+        let mut found = Vec::new();
+        for (pos, node) in self.nodes.iter().enumerate() {
+            if Some(pos) == skip || !node.distant || node.owner.tab & CHILD != 0 { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
-            // A frame that hosts frames keeps them (and the indices stay valid).
+            if now.duration_since(doc.started) < MIN_FRAME_AGE { continue; }
             if self.nodes.iter().any(|n| n.owner == Route::of(&doc.handle)) { continue; }
             let Some(request) = doc.retry.clone().filter(|_| doc.url.is_some()) else { continue };
-            // State a reload would lose: input, own scroll, focus, media,
-            // messages exchanged with the owner, a URL changed by the page
-            // (pushState) or one that looks like a one-time token.
             let moved = doc.url.as_ref().is_none_or(|u| doc.first_url.as_ref().is_none_or(|f| f.to_string() != u.to_string()));
             if reload_loses_state(doc.touched.get(), doc.scroll, doc.state.focused || doc.state.editing, doc.state.media, moved, token_like(&request.url)) { continue; }
-            self.stop(app, idx, pos);
-            self.nodes[pos].evicted = Some(request);
-            count += 1;
+            found.push((pos, node.distance, request));
         }
+        found
+    }
+
+    fn release_frame(&mut self, app: &App, idx: usize, pos: usize, request: Request, reason: &str) {
+        #[cfg(target_os = "android")]
+        log::info!("isolation embedded evicted id={} reason={reason}", self.nodes[pos].spec.id);
+        #[cfg(not(target_os = "android"))]
+        let _ = reason;
+        // Frames of their own were ruled out, so no other index moves.
+        self.stop(app, idx, pos);
+        self.nodes[pos].evicted = Some(request);
+    }
+
+    /// Memory pressure: release every candidate.
+    fn evict_far(&mut self, app: &App, idx: usize) -> usize {
+        let candidates = self.release_candidates(None);
+        let count = candidates.len();
+        for (pos, _, request) in candidates { self.release_frame(app, idx, pos, request, "pressure"); }
         count
+    }
+
+    /// Keep live frame documents (plus `extra` about to start) within the budget by
+    /// releasing the farthest candidates. Nothing happens when no frame qualifies.
+    fn enforce_budget(&mut self, app: &App, idx: usize, skip: Option<usize>, extra: usize) {
+        let live = self.nodes.iter().enumerate().filter(|(i, n)| Some(*i) != skip && n.document.is_some()).count();
+        let excess = (live + extra).saturating_sub(frame_budget(super::memlog::total_ram_kb()));
+        if excess == 0 { return; }
+        let candidates = self.release_candidates(skip);
+        let chosen = farthest_first(candidates.iter().map(|(pos, d, _)| (*pos, *d)).collect(), excess);
+        for pos in chosen {
+            if let Some((_, _, request)) = candidates.iter().find(|(p, _, _)| *p == pos) {
+                self.release_frame(app, idx, pos, request.clone(), "budget");
+            }
+        }
     }
 
     fn restore(&mut self, app: &mut App, idx: usize, pos: usize) {
@@ -895,7 +938,7 @@ impl App {
     pub(super) fn evict_far_frames(&mut self) {
         for idx in 0..self.tabs.len() {
             if !self.tabs[idx].embeds.nodes.iter().any(|n| n.distant && n.document.is_some()) { continue; }
-            self.with_embeds(idx, |tree, app| { tree.evict_far(app, idx, None); });
+            self.with_embeds(idx, |tree, app| { tree.evict_far(app, idx); });
         }
     }
 
@@ -909,6 +952,18 @@ impl App {
 }
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
+
+/// Live frame documents one page may keep: RAM in GB plus one, from 3 to 8.
+fn frame_budget(ram_kb: Option<u64>) -> usize {
+    let gb = ram_kb.map_or(4, |kb| (kb as f64 / 1_048_576.0).round() as usize);
+    (gb + 1).clamp(3, 8)
+}
+
+/// The `n` positions with the largest distance.
+fn farthest_first(mut candidates: Vec<(usize, f32)>, n: usize) -> Vec<usize> {
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+    candidates.into_iter().take(n).map(|(pos, _)| pos).collect()
+}
 
 /// Far from the viewport: over a third of a screen away; near again within a quarter.
 fn next_far(was: bool, distance: f32, viewport_height: f32) -> bool {
@@ -993,7 +1048,7 @@ mod tests {
             interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,
         };
-        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, evicted: None, held: Vec::new(), restoring: false }
+        Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
     }
 
     #[test]
@@ -1040,6 +1095,20 @@ mod tests {
             (false, (0., 0.), false, false, true, false), (false, (0., 0.), false, false, false, true)] {
             assert!(reload_loses_state(t, s, f, m, mv, k));
         }
+    }
+
+    #[test]
+    fn budget_follows_ram_and_releases_the_farthest_frames_first() {
+        assert_eq!(frame_budget(Some(2 * 1_048_576)), 3);
+        assert_eq!(frame_budget(Some(4 * 1_048_576)), 5);
+        assert_eq!(frame_budget(Some(6 * 1_048_576)), 7);
+        assert_eq!(frame_budget(Some(16 * 1_048_576)), 8);
+        assert_eq!(frame_budget(Some(1_048_576)), 3);
+        assert_eq!(frame_budget(None), 5);
+        let candidates = vec![(0, 2000.0), (3, 9000.0), (5, 4000.0), (7, 1500.0)];
+        assert_eq!(farthest_first(candidates.clone(), 2), vec![3, 5]);
+        assert_eq!(farthest_first(candidates.clone(), 0), Vec::<usize>::new());
+        assert_eq!(farthest_first(candidates, 9), vec![3, 5, 0, 7]);
     }
 
     #[test]

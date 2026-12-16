@@ -60,3 +60,17 @@ adb-only and affect logging or comparison runs, not normal use.
 | `debug.rabbithole.scrollstats` = 1 | Scroll measurements. |
 | `debug.rabbithole.jslog` = 1 | Page console messages and fetch failures in logcat. |
 | `debug.rabbithole.mediafast` = 0 | Video fast paths off, for comparison. |
+
+## `debug.rabbithole.release` (Android, adb only)
+
+`adb shell setprop debug.rabbithole.release <value>` makes the running app run
+its memory-pressure path once (`App::release_memory`: background tabs are
+discarded, the active tab drops its caches, and far embedded frames that
+qualify are released, see [multiprocess.md](multiprocess.md#frames-far-from-the-viewport)).
+It fires each time the property changes to a new non-empty value, so use `1`,
+then `2`, and so on. The first reading after the app starts only records the
+current value. The property is read at most once a second. There is no intent
+extra or other way to trigger it. It exists because `am send-trim-memory`
+cannot raise the trim level of a foreground app. The app logs
+`rh-mem debug release requested (debug.rabbithole.release)` and, for each frame
+released, `isolation embedded evicted id=... reason=pressure`.
