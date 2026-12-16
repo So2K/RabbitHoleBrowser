@@ -246,7 +246,7 @@ impl HeapCensus {
         ));
         v.push(format!(
             "table: len={} cap={} free={} slot={}B table={}B marks={}B side={}B free_blocks(64/256/1024 slots)={:?}",
-            self.table_len, self.table_capacity, self.free_slots, self.slot_bytes, self.table_bytes, self.marks_bytes, self.side_bytes
+            self.table_len, self.table_capacity, self.free_slots, self.slot_bytes, self.table_bytes, self.marks_bytes, self.side_bytes, self.free_blocks
         ));
         let kinds: Vec<String> = self.kinds.iter().take(12).map(|(n, cb)| format!("{}={}/{}B", n, cb.count, cb.bytes)).collect();
         v.push(format!("kinds: {}", kinds.join(" ")));
