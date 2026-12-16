@@ -1348,6 +1348,12 @@ impl Engine {
             }
         }
         page.image_state.next_frame = next.map(|d| now + d.max(Duration::from_millis(16)));
+        if changed {
+            // The list is the same but a picture behind an unchanged `Arc` shows
+            // another frame: keep the painted list, so the next paint's damage
+            // is the animated items (they never compare equal).
+            page.incr.display_list_will_change(&page.display_list);
+        }
         changed
     }
 

@@ -212,3 +212,4 @@ fn a_fixed_bar_that_changes_while_scrolled_is_sent() {
     let bad = mismatches(&shown_at(&last), &shown_at(&want));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint of the changed page at the same scroll");
 }
+
