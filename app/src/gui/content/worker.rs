@@ -773,6 +773,8 @@ impl Worker {
             return;
         }
         let st = if self.active { scrollstats::start() } else { None };
+        // A tab nobody sees paints nothing: its animations step at the throttled rate.
+        if !self.active && !anim_throttle_off() { page.anim.throttle_ms = ANIM_QUIET_MS; }
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {
