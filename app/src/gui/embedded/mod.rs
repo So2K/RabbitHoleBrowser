@@ -499,7 +499,13 @@ impl Tree {
     /// Keyed proof that this browser issued `target`'s epoch to `owner`.
     fn proof(&self, owner: Route, target: Route) -> u64 {
         use std::hash::BuildHasher;
-        self.key.hash_one((owner.tab, owner.epoch, target.tab, target.epoch))
+        self.key.hash_one((1u8, owner.tab, owner.epoch, target.tab, target.epoch))
+    }
+
+    /// Per-receiver mask of the epochs it is handed.
+    fn mask(&self, owner: Route) -> u64 {
+        use std::hash::BuildHasher;
+        self.key.hash_one((2u8, owner.tab, owner.epoch))
     }
 
     fn within_budget(&self, sender: Route) -> bool {
@@ -525,10 +531,10 @@ impl Tree {
             origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
         }).collect();
         let plan = if upwards {
-            route::upwards(&links, sender, message.hop, &|owner, target| self.proof(owner, target))
+            route::upwards(&links, sender, message.hop, &|owner, target| self.proof(owner, target), &|owner| self.mask(owner))
         } else {
             route::downwards(&links, sender, message.id, message.navigation, message.desc, message.proof, message.hop,
-                &|owner, target| self.proof(owner, target))
+                &|owner, target| self.proof(owner, target), &|owner| self.mask(owner))
         };
         let Some(plan) = plan else { return };
         if !embedding::message_allowed(&message.target_origin, &plan.from, &plan.to) { return; }

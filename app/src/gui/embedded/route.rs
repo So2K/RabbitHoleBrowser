@@ -87,7 +87,7 @@ fn within(links: &[Link], mut pos: usize, head: usize) -> bool {
 /// receiving renderer and this exact document) it will use to reply: the
 /// descendant's epoch plus `mac(receiver, document)`, a keyed proof that is
 /// recomputed, never stored.
-pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, mac: &dyn Fn(Route, Route) -> u64) -> Option<Plan> {
+pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, mac: &dyn Fn(Route, Route) -> u64, mask: &dyn Fn(Route) -> u64) -> Option<Plan> {
     let pos = links.iter().position(|l| l.route == Some(sender))?;
     let level = hop as usize;
     let to = links[pos].ancestors.get(level)?.clone();
@@ -101,7 +101,11 @@ pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, mac: &dyn Fn(Rout
         head = owner_link(links, head)?;
     }
     if !found { return None; }
-    let (desc, proof) = if head == pos { (0, 0) } else { (sender.epoch, mac(links[head].owner, sender)) };
+    // The handle is the document's epoch masked per receiving renderer, so
+    // it neither exposes the browser-wide launch counter nor means anything
+    // to another renderer.
+    let (desc, proof) = if head == pos { (0, 0) } else { (sender.epoch ^ mask(links[head].owner), mac(links[head].owner, sender)) };
+    if head != pos && desc == 0 { return None; }
     Some(Plan {
         dest: links[head].owner, id: links[head].id, navigation: links[head].navigation,
         hop: rest as u32, desc, proof, from, to,
@@ -111,13 +115,15 @@ pub(super) fn upwards(links: &[Link], sender: Route, hop: u32, mac: &dyn Fn(Rout
 /// A frame of `owner`'s renderer, `hop` levels above the frame that owns
 /// the remote child (`id`, `navigation`), posts to that child or, when
 /// `desc` is not 0, to the descendant with that epoch, which must carry the
-/// browser's `proof` for this very renderer and document.
-pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, desc: u64, proof: u64, hop: u32, mac: &dyn Fn(Route, Route) -> u64) -> Option<Plan> {
+/// browser's `proof` for this very renderer and document. `desc` is that
+/// epoch masked for `owner`.
+pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, desc: u64, proof: u64, hop: u32, mac: &dyn Fn(Route, Route) -> u64, mask: &dyn Fn(Route) -> u64) -> Option<Plan> {
     let head = links.iter().position(|l| l.owner == owner && l.id == id && l.navigation == navigation)?;
     if hop as usize >= local_count(links, head)? { return None; }
     let from = links[head].ancestors.get(hop as usize)?.clone();
     let target = if desc == 0 { head } else {
-        let t = links.iter().position(|l| l.route.is_some_and(|r| r.epoch == desc))?;
+        let epoch = desc ^ mask(owner);
+        let t = links.iter().position(|l| l.route.is_some_and(|r| r.epoch == epoch))?;
         if proof != mac(owner, links[t].route?) { return None; }
         if !within(links, t, head) { return None; }
         t
@@ -151,11 +157,12 @@ mod tests {
             [owner.tab, owner.epoch, target.tab, target.epoch].iter()
                 .fold(self.0, |h, v| (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23))
         }
+        fn mask(&self, owner: Route) -> u64 { self.mac(owner, owner) ^ 0xffff_0000_0000 }
         fn up(&self, links: &[Link], sender: Route, hop: u32) -> Option<Plan> {
-            upwards(links, sender, hop, &|o, t| self.mac(o, t))
+            upwards(links, sender, hop, &|o, t| self.mac(o, t), &|o| self.mask(o))
         }
         fn down(&self, links: &[Link], owner: Route, id: u64, nav: u64, desc: u64, proof: u64, hop: u32) -> Option<Plan> {
-            downwards(links, owner, id, nav, desc, proof, hop, &|o, t| self.mac(o, t))
+            downwards(links, owner, id, nav, desc, proof, hop, &|o, t| self.mac(o, t), &|o| self.mask(o))
         }
     }
 
@@ -166,7 +173,8 @@ mod tests {
         let links = [link(top(), 2, &ab, B), link(child(2), 3, &bc, C)];
         let h = Handles::new();
         let up = h.up(&links, child(3), 1).unwrap();
-        assert_eq!((up.dest, up.id, up.navigation, up.hop, up.desc), (top(), 20, 200, 0, 3));
+        assert_eq!((up.dest, up.id, up.navigation, up.hop, up.desc), (top(), 20, 200, 0, 3 ^ h.mask(top())));
+        assert_ne!(up.desc, 3, "the epoch itself is not exposed");
         assert_eq!(up.proof, h.mac(top(), child(3)));
         assert_eq!((up.from.as_str(), up.to.as_str()), (C, A));
         let parent = h.up(&links, child(3), 0).unwrap();
@@ -188,12 +196,15 @@ mod tests {
         let h = Handles::new();
         let up = h.up(&links, child(3), 1).unwrap();
         let (handle, proof) = (up.desc, up.proof);
+        // Each receiving renderer has its own mask, so one handle names nothing in another.
+        assert_ne!(h.mask(top()), h.mask(child(2)));
         // Forged or missing proofs, a guessed epoch, another key's proof.
         for forged in [0, 1, proof ^ 1, u64::MAX] {
             assert!(h.down(&links, top(), 20, 200, handle, forged, 0).is_none(), "{forged}");
         }
-        assert!(h.down(&links, top(), 20, 200, 4, h.mac(top(), child(4)), 0).is_none(), "no such document");
-        assert!(Handles(1).down(&links, top(), 20, 200, handle, Handles(1).mac(top(), child(3)), 0).is_some(), "own key is its own proof");
+        assert!(h.down(&links, top(), 20, 200, 4 ^ h.mask(top()), h.mac(top(), child(4)), 0).is_none(), "not under that chain head");
+        assert!(h.down(&links, top(), 20, 200, 3, proof, 0).is_none(), "the unmasked epoch is not a handle");
+        assert!(Handles(1).down(&links, top(), 20, 200, 3 ^ Handles(1).mask(top()), Handles(1).mac(top(), child(3)), 0).is_some(), "own key is its own proof");
         assert!(Handles(1).down(&links, top(), 20, 200, handle, proof, 0).is_none(), "proof of another key");
         // Replayed by another renderer, or against a chain head the sender does not own.
         assert!(h.down(&links, child(2), 20, 200, handle, proof, 0).is_none());

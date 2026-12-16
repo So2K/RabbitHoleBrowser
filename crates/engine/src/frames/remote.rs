@@ -700,11 +700,13 @@ impl Page {
     /// A local frame may speak for this renderer's document only when it is
     /// really that origin: not an opaque, sandboxed or data frame, and not a
     /// same-site subframe of another origin. The browser stamps the root's.
-    fn local_sender_shares_root_origin(&self, id: u64) -> bool {
+    fn local_sender_shares_root_origin(&self, id: u64, posted_from: &str) -> bool {
         let Some(sender) = self.frame_page(id) else { return false };
         let root = origin_of(self);
         !sender.frame_origin_sandboxed && !self.frame_origin_sandboxed
             && !matches!(root.as_str(), "null" | "") && origin_of(sender) == root
+            // As of postMessage time too: a frame that navigated since is not that sender.
+            && posted_from == root
     }
 
     /// Ids from the frame `id` up to this page's root, nearest first.
@@ -727,7 +729,7 @@ impl Engine {
         let route = if let Some(index) = self.remote_ancestor_index(message.to) {
             // The root or any local frame below it. The browser, not this
             // renderer, names the origin it delivers: that of the document.
-            if message.from != page.frame_id && !page.local_sender_shares_root_origin(message.from) { return true; }
+            if message.from != page.frame_id && !page.local_sender_shares_root_origin(message.from, &message.from_origin) { return true; }
             (0, 0, index as u32, 0, 0)
         } else {
             let (head, desc, proof) = match self.descendant_target(message.to) {
