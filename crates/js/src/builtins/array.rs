@@ -9,7 +9,8 @@ pub fn register(realm: &mut Realm) {
     let ctor = define_ctor(realm, "Array", 1, array_ctor, ap);
     realm.intrinsics.array_ctor = ctor;
     realm.define_method(ctor, "isArray", 1, is_array);
-    realm.define_method(ctor, "from", 1, from);
+    let from_fn = realm.define_method(ctor, "from", 1, from);
+    realm.set_gc_safe(from_fn);
     realm.define_method(ctor, "of", 0, of);
     realm.define_accessor(ctor, PropertyKey::Symbol(SYM_SPECIES), Some(species), None, CONFIGURABLE);
     if let Some(g) = realm.obj(ctor).props.get(&PropertyKey::Symbol(SYM_SPECIES)).and_then(|p| p.getter().and_then(|g| g.as_object())) {
@@ -108,6 +109,9 @@ fn is_array(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     Ok(Value::Bool(is_array_checked(realm, &arg(args, 0))?))
 }
 
+/// `Array.from` is `gc_safe` (see `NativeFunction::gc_safe`): its receiver and arguments are rooted by
+/// the call; the iterator, its `next`, the object being built and the mapped values it keeps are
+/// rooted here, because the mapper, the iterator and the getters it reads all run script.
 fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let source = arg(args, 0);
     let map_fn = arg(args, 1);
@@ -130,24 +134,39 @@ fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
                     return Ok(realm.new_array_value(items));
                 }
                 let (it, next) = realm.get_iterator_from_method(source, method)?;
+                realm.native_root(it.clone());
+                realm.native_root(next.clone());
                 let items = realm.collect_iterator(&it, &next)?;
                 return Ok(realm.new_array_value(items));
             }
-            let mut out = Vec::new();
             let (it, next) = realm.get_iterator_from_method(source, method)?;
-            realm.for_each_step(it, next, |realm, v, i| {
-                out.push(realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)])?);
+            realm.native_root(it.clone());
+            realm.native_root(next.clone());
+            // The mapped values are roots while the iteration runs (as in `collect_iterator`).
+            let mark = realm.native_roots.len();
+            let r = realm.for_each_step(it, next, |realm, v, i| {
+                let mapped = realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)])?;
+                realm.native_roots.push(mapped);
+                #[cfg(test)]
+                realm.test_collect_here(7);
                 Ok(())
-            })?;
+            });
+            let out = realm.native_roots.split_off(mark);
+            r?;
             return Ok(realm.new_array_value(out));
         }
         let a = realm.construct(this, &[], Value::Undefined)?;
+        realm.native_root(a.clone());
         let Some(aid) = a.as_object() else { return realm.type_error("Array.from: constructor did not return an object") };
         let mut count = 0usize;
         let (it, next) = realm.get_iterator_from_method(source, method)?;
+        realm.native_root(it.clone());
+        realm.native_root(next.clone());
         realm.for_each_step(it, next, |realm, v, i| {
             let v = if mapping { realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)])? } else { v };
-            create_data_property_or_throw(realm, aid, i as f64, v)?;
+            define_rooted(realm, aid, i as f64, v)?;
+            #[cfg(test)]
+            realm.test_collect_here(7);
             count = i + 1;
             Ok(())
         })?;
@@ -155,6 +174,7 @@ fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         return Ok(a);
     }
     let obj = realm.to_object(source)?;
+    realm.native_root(Value::Object(obj));
     let len = realm.length_of(Value::Object(obj))?;
     let a = if plain {
         if len > u32::MAX as usize {
@@ -168,31 +188,61 @@ fn from(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
                 }
             }
         }
-        let mut out = Vec::with_capacity(len.min(1 << 20));
+        // The values read (getters run script) and mapped are roots until the array is made.
+        let mark = realm.native_roots.len();
         // `Array.from({length: n}, fn)`: no element to read while the
         // object (and its prototypes) keep no index properties.
         let mut holes = realm.no_index_properties(obj);
         let mut nprops = realm.obj(obj).props.len();
+        let mut failed = None;
         for i in 0..len {
             if holes && realm.obj(obj).props.len() != nprops {
                 holes = realm.no_index_properties(obj);
                 nprops = realm.obj(obj).props.len();
             }
-            let v = if holes { Value::Undefined } else { realm.get(Value::Object(obj), index_key(i as f64))? };
-            out.push(if mapping { realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)])? } else { v });
+            let v = if holes { Ok(Value::Undefined) } else { realm.get(Value::Object(obj), index_key(i as f64)) };
+            let item = match v {
+                Ok(v) if mapping => realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)]),
+                other => other,
+            };
+            match item {
+                Ok(v) => {
+                    realm.native_roots.push(v);
+                    #[cfg(test)]
+                    realm.test_collect_here(7);
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        let out = realm.native_roots.split_off(mark);
+        if let Some(e) = failed {
+            return Err(e);
         }
         return Ok(realm.new_array_value(out));
     } else {
         realm.construct(this, &[Value::Number(len as f64)], Value::Undefined)?
     };
+    realm.native_root(a.clone());
     let Some(aid) = a.as_object() else { return realm.type_error("Array.from: constructor did not return an object") };
     for i in 0..len {
         let v = realm.get(Value::Object(obj), index_key(i as f64))?;
         let v = if mapping { realm.call(map_fn.clone(), this_arg.clone(), &[v, Value::Number(i as f64)])? } else { v };
-        create_data_property_or_throw(realm, aid, i as f64, v)?;
+        define_rooted(realm, aid, i as f64, v)?;
     }
     set_length_or_throw(realm, a.clone(), len as f64)?;
     Ok(a)
+}
+
+/// CreateDataPropertyOrThrow with the value rooted while it is defined (a setter or a proxy trap can run script).
+fn define_rooted(realm: &mut Realm, o: ObjectId, i: f64, v: Value) -> JsResult<()> {
+    let mark = realm.native_roots.len();
+    realm.native_roots.push(v.clone());
+    let r = create_data_property_or_throw(realm, o, i, v);
+    realm.native_roots.truncate(mark);
+    r
 }
 
 /// The largest length of an array-like (2^53 - 1).

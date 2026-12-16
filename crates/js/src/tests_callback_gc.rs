@@ -89,3 +89,45 @@ fn map_and_set_for_each_survive_callbacks_that_allocate_and_mutate() {
         6,
     );
 }
+
+#[test]
+fn array_from_keeps_what_the_mapper_the_iterator_and_the_getters_produce() {
+    same(
+        r#"
+        var out = [];
+        function junk(n) { var j = []; for (var q = 0; q < 150; q++) j.push({ q: q, n: [n] }); return j; }
+        // An array-like with a mapper that allocates.
+        var like = { length: 30 };
+        var a = Array.from(like, function (v, i) { var j = junk(i); return { i: i, last: j[149].q, arr: [i, i + 1] }; });
+        out.push(a.length + ':' + a[17].i + ':' + a[29].arr[1]);
+        // An array-like whose elements are getters that allocate.
+        var g = { length: 12 };
+        for (var i = 0; i < 12; i++) (function (i) { Object.defineProperty(g, i, { get: function () { junk(i); return { v: i }; } }); })(i);
+        out.push(Array.from(g, function (x) { junk(1); return x.v * 2; }).join(','));
+        // A user iterator: its next() allocates, its results' done/value are getters.
+        var iterable = {};
+        iterable[Symbol.iterator] = function () {
+          var n = 0;
+          return { next: function () {
+            junk(n);
+            var r = { get done() { junk(n); return n >= 25; }, get value() { junk(n); return { n: n++ }; } };
+            return r;
+          } };
+        };
+        var b = Array.from(iterable);
+        out.push(b.length + ':' + b[24].n);
+        var c = Array.from(iterable, function (v, i) { junk(i); return [v.n, i]; });
+        out.push(c.length + ':' + c[24].join('/'));
+        // A subclass constructor: elements are defined on the object it returns.
+        function Sub() { var arr = []; arr.tag = junk(0).length; return arr; }
+        Sub.from = Array.from;
+        var d = Sub.from({ length: 6, 0: 'a', 1: 'b', 2: 'c', 3: 'd', 4: 'e', 5: 'f' }, function (v, i) { junk(i); return v + i; });
+        out.push(d.length + ':' + d.join('') + ':' + d.tag);
+        // An error from the mapper stops it.
+        try { Array.from(iterable, function (v, i) { junk(i); if (i === 7) throw new Error('mapper' + i); return i; }); } catch (e) { out.push(e.message); }
+        console.log(out.join('|'));
+        "done"
+        "#,
+        7,
+    );
+}

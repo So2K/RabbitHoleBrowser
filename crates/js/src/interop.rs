@@ -1149,8 +1149,12 @@ impl Realm {
         if !it.is_object() {
             return self.type_error("Result of the Symbol.iterator method is not an object");
         }
-        let next = self.get_str(it.clone(), "next")?;
-        Ok((it, next))
+        // `next` can be a getter that runs script: the iterator is held here only.
+        let mark = self.native_roots.len();
+        self.native_roots.push(it.clone());
+        let next = self.get_str(it.clone(), "next");
+        self.native_roots.truncate(mark);
+        Ok((it, next?))
     }
 
     pub fn get_async_iterator(&mut self, v: Value) -> JsResult<(Value, Value)> {
@@ -1183,11 +1187,19 @@ impl Realm {
         if !r.is_object() {
             return self.type_error("Iterator result is not an object");
         }
-        let done = self.get_str(r.clone(), "done").map(|v| self.to_boolean(&v))?;
-        if done {
-            return Ok(None);
-        }
-        Ok(Some(self.get_str(r, "value")?))
+        // `done` and `value` can be getters that run script (and collect, when the caller is `gc_safe`):
+        // the result object is held here only.
+        let mark = self.native_roots.len();
+        self.native_roots.push(r.clone());
+        let step = (|| {
+            let done = self.get_str(r.clone(), "done").map(|v| self.to_boolean(&v))?;
+            if done {
+                return Ok(None);
+            }
+            Ok(Some(self.get_str(r.clone(), "value")?))
+        })();
+        self.native_roots.truncate(mark);
+        step
     }
 
     pub fn iterator_close(&mut self, it: &Value) -> JsResult<()> {
