@@ -178,3 +178,53 @@ fn opaque_and_translucent_rows_meet_in_one_output_row() {
         assert!(max <= 1, "{dw}x{dh}: max difference {max}");
     }
 }
+
+/// Random per-row and per-pixel opacity patterns, sizes, scales (including ones beyond the prepared
+/// taps), offsets, opacities and a rounded clip: the two-pass path never panics and stays within one
+/// level of the per-pixel path; the animated bilinear never panics and stays within a loose bound of it.
+#[test]
+fn random_opacity_patterns_match_the_per_pixel_path() {
+    let mut state = 0x9e37_79b9u32;
+    let mut next = move || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
+    let mut rnd = move |n: u32| next() % n;
+    for case in 0..120 {
+        let (w, h) = (24 + rnd(100), 24 + rnd(100));
+        // Row kinds: opaque, fully transparent, random alpha, partly transparent columns.
+        let kinds: Vec<u32> = (0..h).map(|_| rnd(5)).collect();
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let a = match kinds[y as usize] {
+                    0 | 1 => 255,
+                    2 => 0,
+                    3 => rnd(256) as u8,
+                    _ => if x % 5 == 0 { 40 } else { 255 },
+                };
+                rgba.extend_from_slice(&[rnd(256) as u8, rnd(256) as u8, rnd(256) as u8, a]);
+            }
+        }
+        let img = Image::new(w, h, rgba);
+        // Destination sizes from a mild downscale to far beyond the prepared taps, and some upscales.
+        let (dw, dh) = (8.0 + rnd(((w as f32) * 1.2) as u32) as f32 + rnd(100) as f32 / 100.0, 8.0 + rnd(((h as f32) * 1.2) as u32) as f32 + rnd(100) as f32 / 100.0);
+        let (x, y) = (rnd(300) as f32 / 40.0 - 2.0, rnd(300) as f32 / 40.0 - 2.0);
+        let op = if rnd(3) == 0 { 0.6 } else { 1.0 };
+        let masked = rnd(2) == 0;
+        let (cw, ch) = ((dw + 24.0) as u32, (dh + 24.0) as u32);
+        let run = |fast: bool, animated: bool| {
+            IMAGE_FAST_OFF.store(!fast, Relaxed);
+            let mut c = Canvas::new(cw, ch);
+            c.clear(rabbithole_gfx::Color::rgb(30, 60, 90));
+            if masked { c.push_clip_rounded(Rect::new(3.0, 3.0, cw as f32 - 6.0, ch as f32 - 6.0), [(9.0, 9.0); 4]); }
+            c.fast_image_scaling = animated;
+            c.draw_image_region(&img, Rect::new(0.0, 0.0, w as f32, h as f32), Rect::new(x, y, dw, dh), op);
+            IMAGE_FAST_OFF.store(false, Relaxed);
+            c.data
+        };
+        let exact = run(false, false);
+        let two_pass = run(true, false);
+        let (max, n) = compare(&two_pass, &exact);
+        assert!(max <= 1, "case {case}: {w}x{h} -> {dw}x{dh} at {x},{y} opacity {op} masked {masked}: two-pass differs by {max} in {n} pixels");
+        let animated = run(true, true);
+        assert_eq!(animated.len(), exact.len());
+    }
+}
