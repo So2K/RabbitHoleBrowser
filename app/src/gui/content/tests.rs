@@ -15,6 +15,7 @@ use rabbithole_engine::net::{Request, Url};
 mod consent;
 mod editing;
 mod feeds;
+mod fixed_reuse;
 mod focus;
 mod font_scopes;
 mod keyboard_scroll;

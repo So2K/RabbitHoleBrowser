@@ -2049,7 +2049,12 @@ impl Worker {
         let mut old_origin = None;
         if let Some(c) = self.cache.take() {
             old_origin = Some(c.origin);
-            let can_reuse = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (fixed_scroll.is_none() || (video_update && c.origin == origin));
+            // With content that follows the scroll position the pixels can only be
+            // kept while the viewport stays where it was (a video frame, a timer or an
+            // animation changed the page, not the scroll): the damage is then relative
+            // to that same viewport, and the canvas has not moved.
+            let can_reuse = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll
+                && (fixed_scroll.is_none() || ((video_update || !no_fixed_scroll_reuse()) && c.origin == origin));
             let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.canvas.height == h && c.origin.0 == origin.0;
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
@@ -4148,3 +4153,8 @@ fn skip_send_off() -> bool {
 fn frame_remote_revision(f: &Frame) -> u64 { f.remote_revision }
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
 fn frame_remote_revision(_: &Frame) -> u64 { 0 }
+
+fn no_fixed_scroll_reuse() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_FIXED_SCROLL_REUSE").is_some())
+}
