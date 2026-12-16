@@ -1,7 +1,7 @@
 //! Canvas v0.2 operations: per-corner radii, gradients, shadows, transforms,
 //! paths, layers and image transforms.
 
-use crate::canvas::{blend, blend_image, span_coverage, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
+use crate::canvas::{blend, blend_image, span_coverage, span_coverage_len, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
 use crate::font::{FontContext, FontId, ZERO_WIDTH_GLYPH};
 use crate::image::Image;
 use crate::paint::Shader;
@@ -569,7 +569,7 @@ impl Canvas {
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
         let mut mask = Mask { x0, y0, width: w as u32, height: h as u32, data: vec![0; w * h] };
-        let baseline = origin.y.round() as i32;
+        let baseline = (origin.y as f64 + 0.5).floor() as i32;
         for g in &glyphs {
             if g.glyph == ZERO_WIDTH_GLYPH {
                 continue;
@@ -578,7 +578,7 @@ impl Canvas {
             if bm.is_empty() {
                 continue;
             }
-            let gx = (origin.x + g.x + g.dx).round() as i32 + bm.left;
+            let gx = (origin.x as f64 + (g.x + g.dx) as f64 + 0.5).floor() as i32 + bm.left;
             let gy = baseline - (g.dy.round() as i32) - bm.top;
             for by in 0..bm.height as i32 {
                 let my = gy + by - y0;
@@ -653,18 +653,22 @@ impl Canvas {
                         }
                     }
                     if aligned {
-                        let gx = origin.x + pen + g.x + g.dx;
-                        let frac = gx.fract();
-                        let quarter = ((frac * 4.0).round() as u8) % 4;
+                        // The glyph's whole-pixel cell and quarter-pixel bucket
+                        // come from its absolute position summed exactly (f64),
+                        // so a canvas whose origin is shifted by whole pixels
+                        // (a tile) picks the same ones.
+                        let gx = origin.x as f64 + (pen + g.x + g.dx) as f64;
+                        let cell = gx.floor();
+                        let quarter = (((gx - cell) * 4.0 + 0.5).floor() as u8) % 4;
                         let bm = fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter);
                         if !bm.is_empty() {
-                            let base_x = gx.floor() as i32 + bm.left;
-                            let base_y = (origin.y - g.dy).round() as i32 - bm.top;
+                            let base_x = cell as i32 + bm.left;
+                            let base_y = (origin.y as f64 - g.dy as f64 + 0.5).floor() as i32 - bm.top;
                             if shear == 0.0 {
                                 self.draw_glyph(&bm, base_x, base_y, color);
                             } else {
                                 // Shear around the baseline: x += (baseline - y) * shear
-                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (origin.y.round() - base_y as f32), base_y as f32];
+                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * ((origin.y as f64 + 0.5).floor() as f32 - base_y as f32), base_y as f32];
                                 self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
                             }
                         }
@@ -1649,7 +1653,7 @@ fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
     let mut data = vec![0u8; w * h];
     let r = shape.r;
     for y in y0..y1 {
-        let cy = span_coverage(y as f32, r.y, r.bottom());
+        let cy = span_coverage_len(y as f32, r.y, r.h);
         if cy <= 0.0 {
             continue;
         }

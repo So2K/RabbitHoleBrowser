@@ -144,6 +144,14 @@ pub(crate) fn blend_image(dst: u32, src: [f32; 3], alpha: u32) -> u32 {
 
 /// Coverage of the pixel span [p, p+1) by the interval [a, b), in 0..=1.
 #[inline(always)]
+/// Coverage of the pixel [p, p + 1) by the interval starting at `a` of length
+/// `len`, the far end summed in double precision (a whole-pixel shift of the
+/// canvas then changes nothing).
+pub(crate) fn span_coverage_len(p: f32, a: f32, len: f32) -> f32 {
+    let (a, p) = (a as f64, p as f64);
+    ((a + len as f64).min(p + 1.0) - a.max(p)).clamp(0.0, 1.0) as f32
+}
+
 pub(crate) fn span_coverage(p: f32, a: f32, b: f32) -> f32 {
     (b.min(p + 1.0) - a.max(p)).clamp(0.0, 1.0)
 }
@@ -181,6 +189,11 @@ pub struct Canvas {
     /// Draw smooth image scaling with fixed-point bilinear sampling (an animated scale):
     /// quicker, not the same pixels as the box filter. Off by default.
     pub fast_image_scaling: bool,
+    /// Where this canvas' pixel (0, 0) lies on the surface it is a part of,
+    /// in whole device pixels: (0, 0) for a whole surface, the tile's
+    /// position for a tile. Grids that must not depend on how the surface is
+    /// cut (the reduced copy of a wide blur) align to it.
+    pub origin: (i32, i32),
 }
 
 /// Integer pixel bounds [x0, x1) × [y0, y1).
@@ -226,13 +239,14 @@ impl Canvas {
             layers: Vec::new(),
             image_smoothing: true,
             fast_image_scaling: false,
+            origin: (0, 0),
         }
     }
 
     /// A canvas holding `data` (`width * height` pixels): no fill pass.
     pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
         assert_eq!(data.len(), (width * height) as usize, "pixel count");
-        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false }
+        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0) }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -377,13 +391,13 @@ impl Canvas {
         let a = color.a as f32;
         let w = self.width as usize;
         for y in b.y0..b.y1 {
-            let cy = span_coverage(y as f32, r.y, r.bottom());
+            let cy = span_coverage_len(y as f32, r.y, r.h);
             if cy <= 0.0 {
                 continue;
             }
             let row = y as usize * w;
             for x in b.x0..b.x1 {
-                let cx = span_coverage(x as f32, r.x, r.right());
+                let cx = span_coverage_len(x as f32, r.x, r.w);
                 let mut alpha = (a * cx * cy + 0.5) as u32;
                 if let Some(mk) = &mask {
                     alpha = (alpha * mk.get(x, y) as u32 + 127) / 255;
@@ -430,15 +444,11 @@ impl Canvas {
                     }
                 }
                 (None, None) => {
-                    let linear = shader.row_params(b.x0, y);
                     for (i, (d, &c)) in dst.iter_mut().zip(covrow).enumerate() {
                         if c == 0 {
                             continue;
                         }
-                        let color = match linear {
-                            Some((t0, dt, repeat)) => shader.lut_color(t0 + dt * i as f32, repeat),
-                            None => shader.color_at(b.x0 + i as i32, y),
-                        };
+                        let color = shader.color_at(b.x0 + i as i32, y);
                         if color.a == 0 {
                             continue;
                         }
@@ -450,16 +460,14 @@ impl Canvas {
                     }
                 }
                 (_, Some(mk)) => {
-                    let linear = shader.row_params(b.x0, y);
                     for (i, (d, &c)) in dst.iter_mut().zip(covrow).enumerate() {
                         if c == 0 {
                             continue;
                         }
                         let x = b.x0 + i as i32;
-                        let color = match (solid, linear) {
-                            (Some(col), _) => col,
-                            (None, Some((t0, dt, repeat))) => shader.lut_color(t0 + dt * i as f32, repeat),
-                            (None, None) => shader.color_at(x, y),
+                        let color = match solid {
+                            Some(col) => col,
+                            None => shader.color_at(x, y),
                         };
                         if color.a == 0 {
                             continue;

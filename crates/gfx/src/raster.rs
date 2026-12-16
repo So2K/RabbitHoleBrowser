@@ -41,17 +41,20 @@ impl Mask {
 
 const SUBSAMPLES: usize = 5;
 
+// The scanline rasterizer works in double precision: every edge position is
+// then an exact whole-number-shifted copy on a canvas whose origin is shifted
+// (a tile), and so is every coverage computed from it.
 struct Edge {
-    x0: f32,
-    y0: f32,
-    y1: f32,
+    x0: f64,
+    y0: f64,
+    y1: f64,
     dir: i32,
     /// dx/dy
-    slope: f32,
+    slope: f64,
 }
 
 struct Crossing {
-    x: f32,
+    x: f64,
     dir: i32,
 }
 
@@ -90,18 +93,18 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
 
     // Per-row accumulation: `acc` holds coverage deltas (difference array)
     // with fractional contributions on the span ends.
-    let mut acc = vec![0.0f32; width + 2];
+    let mut acc = vec![0.0f64; width + 2];
     let mut active: Vec<usize> = Vec::new();
     let mut next_edge = 0;
     let mut crossings: Vec<Crossing> = Vec::new();
-    let inc = 1.0 / SUBSAMPLES as f32;
+    let inc = 1.0 / SUBSAMPLES as f64;
 
     for row in 0..height {
-        let py = (y0 + row as i32) as f32;
+        let py = (y0 + row as i32) as f64;
         acc.iter_mut().for_each(|v| *v = 0.0);
         let mut touched = false;
         for s in 0..SUBSAMPLES {
-            let sy = py + (s as f32 + 0.5) * inc;
+            let sy = py + (s as f64 + 0.5) * inc;
             // Activate edges starting above this sample line.
             while next_edge < edges.len() && edges[next_edge].y0 <= sy {
                 active.push(next_edge);
@@ -134,13 +137,13 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
                 if !inside {
                     continue;
                 }
-                let xa = crossings[i].x.max(x0 as f32);
-                let xb = crossings[i + 1].x.min(x1 as f32);
+                let xa = crossings[i].x.max(x0 as f64);
+                let xb = crossings[i + 1].x.min(x1 as f64);
                 if xb <= xa {
                     continue;
                 }
                 touched = true;
-                add_span(&mut acc, xa - x0 as f32, xb - x0 as f32, inc, width);
+                add_span(&mut acc, xa - x0 as f64, xb - x0 as f64, inc, width);
             }
         }
         if !touched {
@@ -148,7 +151,7 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
         }
         // Resolve the difference array into coverage.
         let rowdata = &mut data[row * width..(row + 1) * width];
-        let mut running = 0.0f32;
+        let mut running = 0.0f64;
         for (x, px) in rowdata.iter_mut().enumerate() {
             running += acc[x];
             let c = running.clamp(0.0, 1.0);
@@ -161,7 +164,7 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
 /// Add `weight` coverage over the horizontal interval [xa, xb) (local
 /// coordinates) into the difference array `acc` with fractional ends.
 #[inline]
-fn add_span(acc: &mut [f32], xa: f32, xb: f32, weight: f32, width: usize) {
+fn add_span(acc: &mut [f64], xa: f64, xb: f64, weight: f64, width: usize) {
     let ia = xa.floor() as usize;
     let ib = xb.floor() as usize;
     if ia >= width {
@@ -175,7 +178,7 @@ fn add_span(acc: &mut [f32], xa: f32, xb: f32, weight: f32, width: usize) {
         return;
     }
     // First partial pixel
-    let ca = (ia as f32 + 1.0 - xa) * weight;
+    let ca = (ia as f64 + 1.0 - xa) * weight;
     acc[ia] += ca;
     acc[ia + 1] -= ca;
     // Full pixels ia+1 .. ib-1
@@ -185,7 +188,7 @@ fn add_span(acc: &mut [f32], xa: f32, xb: f32, weight: f32, width: usize) {
     }
     // Last partial pixel
     if ib < width {
-        let cb = (xb - ib as f32) * weight;
+        let cb = (xb - ib as f64) * weight;
         acc[ib] += cb;
         acc[ib + 1] -= cb;
     }
@@ -204,7 +207,7 @@ fn add_contour_edges(c: &Contour, edges: &mut Vec<Edge>) {
             continue;
         }
         let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-        edges.push(Edge { x0: p.x, y0: p.y, y1: q.y, dir, slope: (q.x - p.x) / (q.y - p.y) });
+        edges.push(Edge { x0: p.x as f64, y0: p.y as f64, y1: q.y as f64, dir, slope: (q.x as f64 - p.x as f64) / (q.y as f64 - p.y as f64) });
     }
 }
 
@@ -217,6 +220,19 @@ pub struct RoundedBox {
     pub radii: Radii,
 }
 
+/// The geometry of a [`RoundedBox`] in double precision. A box's edges are
+/// whole-number-shifted copies of each other on a canvas whose origin is
+/// shifted (a tile); sums and differences of them are exact in f64, so every
+/// coverage computed from them is the same on both.
+#[derive(Clone, Copy)]
+struct Geo {
+    x: f64,
+    y: f64,
+    right: f64,
+    bottom: f64,
+    radii: [(f64, f64); 4],
+}
+
 impl RoundedBox {
     pub fn new(r: Rect, radii: Radii) -> RoundedBox {
         RoundedBox { r, radii: crate::path::clamp_radii(r, radii) }
@@ -226,21 +242,32 @@ impl RoundedBox {
         self.radii.iter().all(|c| c.0 <= 0.0 || c.1 <= 0.0)
     }
 
-    #[inline]
-    fn inside(&self, px: f32, py: f32) -> bool {
+    fn geo(&self) -> Geo {
         let r = &self.r;
-        if px < r.x || py < r.y || px >= r.right() || py >= r.bottom() {
+        Geo {
+            x: r.x as f64,
+            y: r.y as f64,
+            right: r.x as f64 + r.w as f64,
+            bottom: r.y as f64 + r.h as f64,
+            radii: self.radii.map(|(h, v)| (h as f64, v as f64)),
+        }
+    }
+
+    #[inline]
+    fn inside(g: &Geo, px: f64, py: f64) -> bool {
+        if px < g.x || py < g.y || px >= g.right || py >= g.bottom {
             return false;
         }
+        let rd = &g.radii;
         let corners = [
-            (0, r.x + self.radii[0].0, r.y + self.radii[0].1, px < r.x + self.radii[0].0 && py < r.y + self.radii[0].1),
-            (1, r.right() - self.radii[1].0, r.y + self.radii[1].1, px > r.right() - self.radii[1].0 && py < r.y + self.radii[1].1),
-            (2, r.right() - self.radii[2].0, r.bottom() - self.radii[2].1, px > r.right() - self.radii[2].0 && py > r.bottom() - self.radii[2].1),
-            (3, r.x + self.radii[3].0, r.bottom() - self.radii[3].1, px < r.x + self.radii[3].0 && py > r.bottom() - self.radii[3].1),
+            (0, g.x + rd[0].0, g.y + rd[0].1, px < g.x + rd[0].0 && py < g.y + rd[0].1),
+            (1, g.right - rd[1].0, g.y + rd[1].1, px > g.right - rd[1].0 && py < g.y + rd[1].1),
+            (2, g.right - rd[2].0, g.bottom - rd[2].1, px > g.right - rd[2].0 && py > g.bottom - rd[2].1),
+            (3, g.x + rd[3].0, g.bottom - rd[3].1, px < g.x + rd[3].0 && py > g.bottom - rd[3].1),
         ];
         for (i, cx, cy, in_corner) in corners {
             if in_corner {
-                let (rx, ry) = self.radii[i];
+                let (rx, ry) = rd[i];
                 if rx <= 0.0 || ry <= 0.0 {
                     return true;
                 }
@@ -254,13 +281,12 @@ impl RoundedBox {
 
     /// Does pixel (x, y) touch any corner region?
     #[inline]
-    fn in_corner_cell(&self, fx: f32, fy: f32) -> bool {
-        let r = &self.r;
-        let rd = &self.radii;
-        let tl = fx + 1.0 > r.x && fx < r.x + rd[0].0 && fy + 1.0 > r.y && fy < r.y + rd[0].1;
-        let tr = fx + 1.0 > r.right() - rd[1].0 && fx < r.right() && fy + 1.0 > r.y && fy < r.y + rd[1].1;
-        let br = fx + 1.0 > r.right() - rd[2].0 && fx < r.right() && fy + 1.0 > r.bottom() - rd[2].1 && fy < r.bottom();
-        let bl = fx + 1.0 > r.x && fx < r.x + rd[3].0 && fy + 1.0 > r.bottom() - rd[3].1 && fy < r.bottom();
+    fn in_corner_cell(g: &Geo, fx: f64, fy: f64) -> bool {
+        let rd = &g.radii;
+        let tl = fx + 1.0 > g.x && fx < g.x + rd[0].0 && fy + 1.0 > g.y && fy < g.y + rd[0].1;
+        let tr = fx + 1.0 > g.right - rd[1].0 && fx < g.right && fy + 1.0 > g.y && fy < g.y + rd[1].1;
+        let br = fx + 1.0 > g.right - rd[2].0 && fx < g.right && fy + 1.0 > g.bottom - rd[2].1 && fy < g.bottom;
+        let bl = fx + 1.0 > g.x && fx < g.x + rd[3].0 && fy + 1.0 > g.bottom - rd[3].1 && fy < g.bottom;
         tl || tr || br || bl
     }
 
@@ -269,21 +295,20 @@ impl RoundedBox {
     /// corner's ellipse (the distance to the ellipse centre is monotonic
     /// in each coordinate there): 1, 0, or None when it must be sampled.
     #[inline]
-    fn corner_cell_fast(&self, fx: f32, fy: f32) -> Option<f32> {
-        let r = &self.r;
+    fn corner_cell_fast(g: &Geo, fx: f64, fy: f64) -> Option<f32> {
         let (sx0, sx1, sy0, sy1) = (fx + 0.125, fx + 0.875, fy + 0.125, fy + 0.875);
-        if sx0 < r.x || sy0 < r.y || sx1 >= r.right() || sy1 >= r.bottom() {
+        if sx0 < g.x || sy0 < g.y || sx1 >= g.right || sy1 >= g.bottom {
             return None;
         }
         for i in 0..4 {
-            let (rx, ry) = self.radii[i];
+            let (rx, ry) = g.radii[i];
             if rx <= 0.0 || ry <= 0.0 {
                 continue;
             }
             let left = i == 0 || i == 3;
             let top = i == 0 || i == 1;
-            let cx = if left { r.x + rx } else { r.right() - rx };
-            let cy = if top { r.y + ry } else { r.bottom() - ry };
+            let cx = if left { g.x + rx } else { g.right - rx };
+            let cy = if top { g.y + ry } else { g.bottom - ry };
             let touch_x = if left { sx0 < cx } else { sx1 > cx };
             let touch_y = if top { sy0 < cy } else { sy1 > cy };
             if !(touch_x && touch_y) {
@@ -298,7 +323,7 @@ impl RoundedBox {
             }
             let (near_x, far_x) = if left { (sx1, sx0) } else { (sx0, sx1) };
             let (near_y, far_y) = if top { (sy1, sy0) } else { (sy0, sy1) };
-            let d = |px: f32, py: f32| {
+            let d = |px: f64, py: f64| {
                 let dx = (px - cx) / rx;
                 let dy = (py - cy) / ry;
                 dx * dx + dy * dy
@@ -315,52 +340,59 @@ impl RoundedBox {
     }
 
     pub fn coverage(&self, x: i32, y: i32) -> f32 {
-        let fx = x as f32;
-        let fy = y as f32;
-        if self.in_corner_cell(fx, fy) {
-            if let Some(c) = self.corner_cell_fast(fx, fy) {
+        self.coverage_in(&self.geo(), x, y)
+    }
+
+    fn coverage_in(&self, g: &Geo, x: i32, y: i32) -> f32 {
+        let fx = x as f64;
+        let fy = y as f64;
+        if Self::in_corner_cell(g, fx, fy) {
+            if let Some(c) = Self::corner_cell_fast(g, fx, fy) {
                 return c;
             }
             let mut hits = 0;
             for sy in 0..4 {
-                let py = fy + (sy as f32 + 0.5) / 4.0;
+                let py = fy + (sy as f64 + 0.5) / 4.0;
                 for sx in 0..4 {
-                    let px = fx + (sx as f32 + 0.5) / 4.0;
-                    if self.inside(px, py) {
+                    let px = fx + (sx as f64 + 0.5) / 4.0;
+                    if Self::inside(g, px, py) {
                         hits += 1;
                     }
                 }
             }
             hits as f32 / 16.0
         } else {
-            span(fx, self.r.x, self.r.right()) * span(fy, self.r.y, self.r.bottom())
+            (span64(fx, g.x, g.right) * span64(fy, g.y, g.bottom)) as f32
         }
     }
 
     /// Render the coverage into a mask limited to `limit` [x0,y0,x1,y1).
     pub fn mask(&self, limit: (i32, i32, i32, i32)) -> Mask {
         let r = self.r;
-        let x0 = (r.x.floor() as i32).max(limit.0);
-        let y0 = (r.y.floor() as i32).max(limit.1);
-        let x1 = (r.right().ceil() as i32).min(limit.2);
-        let y1 = (r.bottom().ceil() as i32).min(limit.3);
+        let g = self.geo();
+        let x0 = (g.x.floor() as i32).max(limit.0);
+        let y0 = (g.y.floor() as i32).max(limit.1);
+        let x1 = (g.right.ceil() as i32).min(limit.2);
+        let y1 = (g.bottom.ceil() as i32).min(limit.3);
         if x1 <= x0 || y1 <= y0 {
             return Mask::empty();
         }
+        let _ = r;
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
         let mut data = vec![0u8; w * h];
-        let rd = &self.radii;
+        let rd = &g.radii;
         // Vertical extent of the corner bands.
-        let top_band = r.y + rd[0].1.max(rd[1].1);
-        let bottom_band = r.bottom() - rd[2].1.max(rd[3].1);
+        let top_band = g.y + rd[0].1.max(rd[1].1);
+        let bottom_band = g.bottom - rd[2].1.max(rd[3].1);
         // Horizontal extent of the corner columns.
-        let left_cols = r.x + rd[0].0.max(rd[3].0);
-        let right_cols = r.right() - rd[1].0.max(rd[2].0);
+        let left_cols = g.x + rd[0].0.max(rd[3].0);
+        let right_cols = g.right - rd[1].0.max(rd[2].0);
+        let byte = |c: f64| (c * 255.0 + 0.5) as u8;
         for y in y0..y1 {
             let row = (y - y0) as usize * w;
-            let fy = y as f32;
-            let cy = span(fy, r.y, r.bottom());
+            let fy = y as f64;
+            let cy = span64(fy, g.y, g.bottom);
             if cy <= 0.0 {
                 continue;
             }
@@ -368,40 +400,46 @@ impl RoundedBox {
             if !in_band {
                 // Straight run: interior pixels are fully covered (× cy);
                 // only the two edge columns are partial.
-                let full = (cy * 255.0 + 0.5) as u8;
-                let xa = (r.x.ceil() as i32).clamp(x0, x1);
-                let xb = (r.right().floor() as i32).clamp(x0, x1);
+                let full = byte(cy);
+                let xa = (g.x.ceil() as i32).clamp(x0, x1);
+                let xb = (g.right.floor() as i32).clamp(x0, x1);
                 for x in x0..xa.min(x1) {
-                    data[row + (x - x0) as usize] = (span(x as f32, r.x, r.right()) * cy * 255.0 + 0.5) as u8;
+                    data[row + (x - x0) as usize] = byte(span64(x as f64, g.x, g.right) * cy);
                 }
                 if xb > xa {
                     data[row + (xa - x0) as usize..row + (xb - x0) as usize].fill(full);
                 }
                 for x in xb.max(x0)..x1 {
-                    data[row + (x - x0) as usize] = (span(x as f32, r.x, r.right()) * cy * 255.0 + 0.5) as u8;
+                    data[row + (x - x0) as usize] = byte(span64(x as f64, g.x, g.right) * cy);
                 }
                 continue;
             }
             // Between the corner columns the row is a straight run too.
-            let ma = (left_cols.ceil() as i32).max(r.x.ceil() as i32).clamp(x0, x1);
-            let mb = (right_cols.floor() as i32).min(r.right().floor() as i32).clamp(x0, x1);
+            let ma = (left_cols.ceil() as i32).max(g.x.ceil() as i32).clamp(x0, x1);
+            let mb = (right_cols.floor() as i32).min(g.right.floor() as i32).clamp(x0, x1);
             if mb > ma {
-                data[row + (ma - x0) as usize..row + (mb - x0) as usize].fill((cy * 255.0 + 0.5) as u8);
+                data[row + (ma - x0) as usize..row + (mb - x0) as usize].fill(byte(cy));
             }
             let (ma, mb) = if mb > ma { (ma, mb) } else { (x1, x1) };
             for x in (x0..ma).chain(mb..x1) {
-                let fx = x as f32;
+                let fx = x as f64;
                 let in_cols = fx < left_cols || fx + 1.0 > right_cols;
-                let c = if in_cols && self.in_corner_cell(fx, fy) {
-                    self.coverage(x, y)
+                let c = if in_cols && Self::in_corner_cell(&g, fx, fy) {
+                    self.coverage_in(&g, x, y) as f64
                 } else {
-                    span(fx, r.x, r.right()) * cy
+                    span64(fx, g.x, g.right) * cy
                 };
-                data[row + (x - x0) as usize] = (c * 255.0 + 0.5) as u8;
+                data[row + (x - x0) as usize] = byte(c);
             }
         }
         Mask { x0, y0, width: w as u32, height: h as u32, data }
     }
+}
+
+/// [`span`] in double precision.
+#[inline(always)]
+fn span64(p: f64, a: f64, b: f64) -> f64 {
+    (b.min(p + 1.0) - a.max(p)).clamp(0.0, 1.0)
 }
 
 /// Coverage of the pixel span [p, p+1) by the interval [a, b), in 0..=1.
@@ -491,7 +529,7 @@ mod rounded_box_tests {
         let mut hits = 0;
         for sy in 0..4 {
             for sx in 0..4 {
-                if b.inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0) {
+                if RoundedBox::inside(&b.geo(), x as f64 + (sx as f64 + 0.5) / 4.0, y as f64 + (sy as f64 + 0.5) / 4.0) {
                     hits += 1;
                 }
             }
@@ -514,7 +552,7 @@ mod rounded_box_tests {
             let m = b.mask(lim);
             for y in r.y.floor() as i32..r.bottom().ceil() as i32 {
                 for x in r.x.floor() as i32..r.right().ceil() as i32 {
-                    let want = if b.in_corner_cell(x as f32, y as f32) { sampled(&b, x, y) } else { b.coverage(x, y) };
+                    let want = if RoundedBox::in_corner_cell(&b.geo(), x as f64, y as f64) { sampled(&b, x, y) } else { b.coverage(x, y) };
                     assert_eq!(b.coverage(x, y), want, "coverage at {x},{y} of {r:?} {radii:?}");
                     let mv = m.get(x, y);
                     assert_eq!(mv, (want * 255.0 + 0.5) as u8, "mask at {x},{y} of {r:?} {radii:?}");
