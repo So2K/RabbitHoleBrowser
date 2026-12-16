@@ -276,6 +276,7 @@ impl Engine {
                 "threads": process.threads,
                 "allocator_live_bytes": live,
                 "thread_net_bytes": rabbithole_script::js::alloc::thread_bytes_in_use(),
+                "pool_return": {"rounds": rabbithole_script::js::alloc::pool_return_rounds(), "reclaimed_chunks": rabbithole_script::js::alloc::reclaimed_chunks(), "decommitted_bytes": rabbithole_script::js::alloc::decommitted_bytes()},
                 "mse_buffered_bytes": mse,
                 "video_queued_frame_bytes": video_queued,
                 "js_live_objects": js_objects, "js_slots": js_slots,

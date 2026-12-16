@@ -232,10 +232,12 @@ struct Cache {
     /// Bytes allocated minus freed by this thread (while enabled) not yet
     /// added to [`LIVE`] (flushed past [`LIVE_FLUSH`] and at thread exit).
     live: isize,
+    /// The [`FLUSH_EPOCH`] this thread last answered (see [`flush_if_requested`]).
+    flush_seen: usize,
 }
 
 thread_local! {
-    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); 2 * NCLASS], q: 0, net: 0, live: 0 }) };
+    static CACHE: UnsafeCell<Cache> = const { UnsafeCell::new(Cache { enabled: false, lists: [null_mut(); 2 * NCLASS], q: 0, net: 0, live: 0, flush_seen: 0 }) };
 }
 
 /// Bytes live in the process: everything allocated through [`RhAlloc`] minus
@@ -372,6 +374,67 @@ unsafe fn merge_quarantine(c: &mut Cache) {
     }
 }
 
+/// Move every free block this thread caches (allocation and quarantine
+/// lists) to the shared pool, where reclaim sees them. O(blocks) for the
+/// tail walk of each list, no allocation.
+unsafe fn flush_cache(c: &mut Cache) {
+    merge_quarantine(c);
+    let mut moved = false;
+    for k in 0..NCLASS {
+        let head = c.lists[k];
+        if head.is_null() {
+            continue;
+        }
+        c.lists[k] = null_mut();
+        let mut tail = head;
+        loop {
+            let n = next_of(tail);
+            if n.is_null() {
+                break;
+            }
+            tail = n;
+        }
+        POOL.with(|pool| {
+            set_next(tail, pool.lists[k] as *mut u8);
+            pool.lists[k] = head as usize;
+        });
+        moved = true;
+    }
+    if moved {
+        POOL_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Free blocks reached the shared pool from a thread's cache since the last
+/// pool-return round (see [`pool_return_tick`]).
+static POOL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bumped to ask every opted-in thread to hand its cached free blocks to the
+/// pool at its next [`flush_if_requested`].
+static FLUSH_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+/// Ask all threads to give their cached free blocks to the shared pool (each
+/// does it when it calls [`flush_if_requested`], normally at idle).
+pub fn request_flush() {
+    FLUSH_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// If a flush was requested since this thread last looked, move its cached
+/// free blocks to the pool. One atomic load otherwise; meant for idle ticks,
+/// not for the allocation path.
+pub fn flush_if_requested() {
+    let epoch = FLUSH_EPOCH.load(Ordering::Acquire);
+    let _ = CACHE.try_with(|c| unsafe {
+        // SAFETY: the cache is only touched by its own thread.
+        let c = &mut *c.get();
+        if c.flush_seen != epoch {
+            c.flush_seen = epoch;
+            if c.enabled {
+                flush_cache(c);
+            }
+        }
+    });
+}
+
 /// Returns a finished thread's cached free blocks to the shared pool (they
 /// were lost with the thread, along with their chunks' memory).
 struct ExitGuard;
@@ -388,26 +451,7 @@ impl Drop for ExitGuard {
             c.enabled = false;
             LIVE.fetch_add(c.live, Ordering::Relaxed);
             c.live = 0;
-            merge_quarantine(c);
-            for k in 0..NCLASS {
-                let head = c.lists[k];
-                if head.is_null() {
-                    continue;
-                }
-                c.lists[k] = null_mut();
-                let mut tail = head;
-                loop {
-                    let n = next_of(tail);
-                    if n.is_null() {
-                        break;
-                    }
-                    tail = n;
-                }
-                POOL.with(|pool| {
-                    set_next(tail, pool.lists[k] as *mut u8);
-                    pool.lists[k] = head as usize;
-                });
-            }
+            flush_cache(c);
         });
     }
 }
@@ -724,6 +768,70 @@ pub fn quarantine_cache() {
             }
         }
     });
+}
+
+/// Live bytes must have fallen this far from their high mark since the last
+/// pool-return round to start another (see [`pool_return_tick`]).
+const RETURN_MIN_FALL: isize = 8 << 20;
+const RETURN_MIN_INTERVAL_MS: u64 = 2_000;
+const RETURN_BACKOFF_MS: u64 = 30_000;
+static HIGH_LIVE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static LAST_RETURN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last round found nothing to return: wait longer unless live bytes fell.
+static LAST_RETURN_EMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Pages and chunks returned to the OS by [`pool_return_tick`] rounds.
+static RETURN_ROUNDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of pool-return rounds [`pool_return_tick`] has started.
+pub fn pool_return_rounds() -> usize {
+    RETURN_ROUNDS.load(Ordering::Relaxed)
+}
+
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The policy that gives freed memory back to the OS without a request from a
+/// page navigation: call it from a thread's idle tick or after it freed a lot
+/// (a frame removed, a collection). Cheap when nothing is due (a few atomic
+/// loads). Starts [`reclaim_in_background`] (the walk runs on the reclaim
+/// thread; the caller only hands over its lists) when live bytes fell by 8 MB
+/// below their high mark, or free blocks reached the pool from another
+/// thread's cache, at most every 2 s (30 s after a round that returned
+/// nothing, unless live bytes fell). Also answers a pending flush request and
+/// asks the other threads to flush for the next round. Returns whether a
+/// round started; `done` then runs on the reclaim thread.
+pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
+    flush_if_requested();
+    let live = process_bytes_in_use();
+    let high = HIGH_LIVE.fetch_max(live, Ordering::Relaxed).max(live);
+    let fell = high - live >= RETURN_MIN_FALL;
+    let dirty = POOL_DIRTY.load(Ordering::Relaxed);
+    if !fell && !dirty {
+        return false;
+    }
+    let now = mono_ms();
+    let wait = if !fell && LAST_RETURN_EMPTY.load(Ordering::Relaxed) { RETURN_BACKOFF_MS } else { RETURN_MIN_INTERVAL_MS };
+    if now.saturating_sub(LAST_RETURN_MS.load(Ordering::Relaxed)) < wait {
+        return false;
+    }
+    let wrapped = move |st: ReclaimStats, took: std::time::Duration| {
+        LAST_RETURN_EMPTY.store(st.released_chunks == 0 && st.decommitted_pages == 0, Ordering::Relaxed);
+        done(st, took)
+    };
+    if !reclaim_in_background(wrapped) {
+        return false;
+    }
+    RETURN_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    LAST_RETURN_MS.store(now, Ordering::Relaxed);
+    HIGH_LIVE.store(live, Ordering::Relaxed);
+    POOL_DIRTY.store(false, Ordering::Relaxed);
+    request_flush();
+    // This thread's own lists went to the round already.
+    let epoch = FLUSH_EPOCH.load(Ordering::Acquire);
+    let _ = CACHE.try_with(|c| unsafe { (*c.get()).flush_seen = epoch });
+    true
 }
 
 /// Is a background reclaim running?
@@ -1543,6 +1651,94 @@ mod tests {
         // never enabled the size classes, so its frees were added directly).
         let after = process_bytes_in_use();
         assert!((after - before).abs() < 2 * LIVE_FLUSH, "process live bytes {before} -> {after}");
+    }
+
+    /// A thread's cached free blocks reach the pool (where another thread's
+    /// reclaim sees them) when a flush was requested and it answers.
+    #[cfg(not(windows))]
+    #[test]
+    fn flush_request_moves_cached_blocks_to_the_pool() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = Layout::from_size_align(64, 8).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (back_tx, back_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            let blocks: Vec<usize> = (0..40_000).map(|_| a.alloc(layout) as usize).collect();
+            for p in blocks {
+                a.dealloc(p as *mut u8, layout);
+            }
+            back_tx.send(()).unwrap();
+            // Idle: wait for the request, then answer it.
+            rx.recv().unwrap();
+            flush_if_requested();
+            back_tx.send(()).unwrap();
+            rx.recv().unwrap();
+        });
+        back_rx.recv().unwrap();
+        // The owner's cache holds the blocks: this thread's reclaim does not see them.
+        let before = std::thread::spawn(|| reclaim_stats().pool_free).join().unwrap();
+        request_flush();
+        tx.send(()).unwrap();
+        back_rx.recv().unwrap();
+        let after = std::thread::spawn(|| {
+            // Take the stats before anything else touches the pool's lists.
+            let st = reclaim_stats();
+            st.pool_free + st.decommitted_pages * page_size() + st.released_chunks * CHUNK
+        })
+        .join()
+        .unwrap();
+        tx.send(()).unwrap();
+        owner.join().unwrap();
+        assert!(after >= before + 30_000 * 64, "pool saw {before} -> {after}");
+    }
+
+    /// The policy starts a round after live bytes fell, not before, not twice
+    /// in a row; the round returns pages and keeps what lives.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn pool_return_tick_starts_after_a_fall_and_is_rate_limited() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let layout = Layout::from_size_align(100, 8).unwrap();
+        let (st, quiet, second, kept_ok) = std::thread::spawn(move || unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            LAST_RETURN_MS.store(0, Ordering::Relaxed);
+            POOL_DIRTY.store(false, Ordering::Relaxed);
+            LAST_RETURN_EMPTY.store(false, Ordering::Relaxed);
+            flush_if_requested();
+            // 300 000 blocks (~30 MB), one in 400 lives on.
+            let blocks: Vec<usize> = (0..300_000).map(|_| a.alloc(layout) as usize).collect();
+            for (i, p) in blocks.iter().enumerate() {
+                std::ptr::write_bytes(*p as *mut u8, (i % 200) as u8 + 1, 100);
+            }
+            let quiet = pool_return_tick(|_, _| {}); // records the high mark only
+            let mut kept = Vec::new();
+            for (i, p) in blocks.into_iter().enumerate() {
+                if i % 400 == 0 {
+                    kept.push((i, p));
+                } else {
+                    a.dealloc(p as *mut u8, layout);
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = pool_return_tick(move |st, _| tx.send(st).unwrap());
+            assert!(started, "a 30 MB fall must start a round");
+            let second = pool_return_tick(|_, _| {});
+            let st = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+            let kept_ok = kept.iter().all(|(i, p)| *(*p as *const u8) == (i % 200) as u8 + 1 && *((*p + 99) as *const u8) == (i % 200) as u8 + 1);
+            for (_, p) in kept {
+                a.dealloc(p as *mut u8, layout);
+            }
+            (st, quiet, second, kept_ok)
+        })
+        .join()
+        .unwrap();
+        assert!(!quiet, "nothing fell yet");
+        assert!(!second, "rounds are at least 2 s apart");
+        assert!(kept_ok, "live blocks are intact");
+        assert!(st.decommitted_pages >= 16 || st.released_chunks >= 1, "{st:?}");
     }
 
     #[cfg(not(windows))]

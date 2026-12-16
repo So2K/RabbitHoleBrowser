@@ -493,6 +493,7 @@ impl Worker {
             #[cfg(test)]
             { let mut t = TEST_LOOP_TURNS.lock().unwrap(); match t.iter_mut().find(|e| e.0 == self.tab_id) { Some(e) => e.1 += 1, None => t.push((self.tab_id, 1)) } }
             self.busy.store(0, Ordering::Relaxed);
+            self.pool_return();
             let wake = self.next_wakeup();
             // Idle: garbage collector work in short steps, messages first.
             // A settle past its deadline runs before further idle collection.
@@ -626,6 +627,18 @@ impl Worker {
             self.retry_reclaim();
         }
         false
+    }
+
+    /// Give memory the page freed (frames removed, collections, other
+    /// threads' cached blocks) back to the OS once enough of it piled up:
+    /// the allocator decides (see `pool_return_tick`); this only logs.
+    fn pool_return(&mut self) {
+        let tab = self.tab_id;
+        let since = Instant::now();
+        rabbithole_js::alloc::pool_return_tick(move |st, took| {
+            crate::gui::memlog::log_line(&format!("pool-return tab={tab} reclaim={st:?} in {took:?} (background, {:?} after the request)", since.elapsed()));
+            crate::gui::memlog::purge();
+        });
     }
 
     /// Start the allocator's background reclaim; when another one is

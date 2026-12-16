@@ -1890,7 +1890,10 @@ fn debug_evaluate(agent: &mut Agent, args: &Value, source: &str) -> Result<(Stri
                     let delay = page.next_script_due().map(|due| Duration::from_secs_f64(((due - now_ms).max(0.0) / 1000.0).min(0.01))).unwrap_or(Duration::from_millis(10));
                     // Poll after a checkpoint before waiting, so a resolved
                     // microtask does not need a timer to become observable.
-                    if !delay.is_zero() { std::thread::sleep(delay.min(deadline - now)); }
+                    if !delay.is_zero() {
+                        rabbithole_js::alloc::pool_return_tick(|_, _| {});
+                        std::thread::sleep(delay.min(deadline - now));
+                    }
                 }
             };
             drop(evaluation);

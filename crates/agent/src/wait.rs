@@ -141,6 +141,8 @@ fn settle_with_quiet_period(engine: &Engine, page: &mut Page, log: Option<&NetLo
         let remaining = cap.saturating_sub(now.duration_since(start));
         let wait = Duration::from_micros((wait_ms * 1000.0) as u64).min(remaining);
         if !wait.is_zero() {
+            // Idle: give freed memory back to the OS when enough piled up.
+            rabbithole_js::alloc::pool_return_tick(|_, _| {});
             std::thread::sleep(wait);
         }
         let out = engine.tick(page);
@@ -250,6 +252,7 @@ fn observe(agent: &mut crate::browser::Agent, ti: usize, timeout: Duration, mut 
         let delay = agent.tabs[ti].frames.iter().filter_map(|f| f.page.next_script_due())
             .map(|due| Duration::from_secs_f64(((due - now_ms).max(0.0) / 1000.0).min(0.01)))
             .min().unwrap_or(Duration::from_millis(10));
+        rabbithole_js::alloc::pool_return_tick(|_, _| {});
         std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
     }
     Observation { matched, elapsed: start.elapsed(), pending: pending(agent, ti).unwrap_or_else(|| "no pending timers or requests".into()), interrupted, reports }
