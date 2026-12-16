@@ -55,8 +55,10 @@ Diagnostics for developers are listed in
 [diagnostics](docs/diagnostics.md); every one is off unless its
 environment variable is set.
 
-TODO: the layout fix for consent dialogs that use `-webkit-box` joins this
-release with its own branch; describe it here when it does.
+Consent dialogs and other pages that set the legacy `-webkit-box-orient`
+or `-webkit-box-flex` properties on elements that are not a `-webkit-box`
+no longer collapse into one letter per line; those properties now apply
+only to a `-webkit-box`.
 
 ## 0.2.73
 
