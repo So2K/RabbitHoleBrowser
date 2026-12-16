@@ -1564,13 +1564,16 @@ impl Engine {
         if let Some(i) = page.frames.children.iter().position(|c| c.id == m.to) {
             let c = &mut page.frames.children[i];
             let deferred = c.auto_lazy == Some(true) && c.pending.is_none() && c.needs_load();
-            if !deferred && !c.holding { return false; }
+            // A frame still loading (it started because it came near, or was
+            // eager and decided by the policy) has no listening document yet.
+            let loading = c.auto_lazy.is_some() && (c.pending.is_some() || c.remote_loading());
+            if !deferred && !loading && !c.holding { return false; }
+            c.holding = true;
             if m.data.len() <= 256 * 1024 && c.held.len() < MAX_HELD_MESSAGES { c.held.push(m.clone()); }
             if deferred {
                 // From now on the frame is eager.
                 c.auto_lazy = Some(false);
                 c.lazy_load = false;
-                c.holding = true;
                 self.sync_frames(page);
             }
             return true;

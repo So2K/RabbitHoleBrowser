@@ -820,11 +820,15 @@ fn an_incoming_message_keeps_a_throttled_document_responsive_for_a_while() {
     env.now = 1200.0;
     host.run_timers(&mut env, 1200.0);
     assert_eq!(run(&mut env, &mut host, "console.log(log.join(','))")[0], "i", "batched");
+    // The page sat idle for ten seconds (no timer pass since 1100) and a
+    // message arrives: what it sets off is not delayed a second per step.
+    env.now = 11000.0;
     host.deliver_message(&mut env, "1", "https://a.test", 0);
-    env.now = 1300.0;
-    host.run_timers(&mut env, 1300.0);
+    host.run_timers(&mut env, 11000.0);
+    env.now = 11020.0;
+    host.run_timers(&mut env, 11020.0);
     let out = run(&mut env, &mut host, "console.log(log.join(','))");
-    assert_eq!(out[0], "i,i", "the answer to a message is not delayed a second");
+    assert_eq!(out[0], "i,i,i", "two passes 20 ms apart both run after a message: {}", out[0]);
 }
 
 #[test]

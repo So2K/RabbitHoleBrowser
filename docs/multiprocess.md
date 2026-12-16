@@ -279,7 +279,10 @@ added later promotes a deferred frame), a later
 `src` change, same-origin, `srcdoc` and tiny frames, a document that is still
 being parsed past a blocking script, and a disabled-scripting page keep the
 eager start. A message posted to a deferred frame starts it at once and is
-delivered, in order, after its document has loaded (up to 16 messages, 256 KiB each).
+delivered, in order, after its document has loaded: up to 16 messages of at
+most 256 KiB each are kept per frame and further ones are dropped. The same
+holds for a message posted to any decided frame that is still loading, and
+in the browser for a frame that has not committed or is being restored.
 `RABBITHOLE_AUTO_LAZY_FRAMES=0` turns the policy off (`Engine::auto_lazy_frames`).
 
 The browser also follows the root page's scroll for cross-site frames. A frame
@@ -302,7 +305,9 @@ state), still shows the URL it was loaded with and the URL has no token-like
 query. It reloads when the viewport comes within a screen of it, or when a
 message is posted to it (messages wait for the load, in order). A refused reload
 shows the retry placeholder. A frame covered by an opaque element is not
-detected yet.
+detected yet. Known limits: cross-process frames nested under a far frame are
+not throttled by this distance (only the root's direct frames are followed),
+and the browser recomputes distances on every event-loop pass.
 
 ### Session checks
 

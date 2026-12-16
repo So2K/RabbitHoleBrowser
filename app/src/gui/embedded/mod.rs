@@ -109,6 +109,9 @@ struct Document {
     retry: Option<Request>,
     /// The user sent input to this document (it may hold state a reload loses).
     touched: std::cell::Cell<bool>,
+    /// The URL of the first commit (after redirects); a different current URL
+    /// means the page moved itself (history, location) and a reload would lose that.
+    first_url: Option<Url>,
 }
 
 /// The owner's navigation identifies its src or form submission. An
@@ -311,6 +314,7 @@ impl Tree {
     fn stop(&mut self, app: &App, idx: usize, pos: usize) {
         self.nodes[pos].stopped = None;
         self.nodes[pos].evicted = None;
+        self.nodes[pos].restoring = false;
         self.nodes[pos].held.clear();
         self.complete(app, idx, pos);
         if let Some(previous) = self.nodes[pos].document.take() {
@@ -399,7 +403,7 @@ impl Tree {
         let old = self.nodes[pos].document.replace(Document {
             handle, view, url: None, state: PageState::default(), scroll: (0.0, 0.0),
             frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
-            touched: Default::default(),
+            touched: Default::default(), first_url: None,
         });
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
@@ -634,8 +638,8 @@ impl Tree {
         for pos in 0..self.nodes.len() {
             let node = &mut self.nodes[pos];
             let d = Self::distance(node, scroll, (vw, vh));
-            let far = if node.far { d > vh * 0.25 } else { d > vh * 0.35 };
-            node.distant = if node.distant { d > vh } else { d > vh * 1.5 };
+            let far = next_far(node.far, d, vh);
+            node.distant = next_distant(node.distant, d, vh);
             if far != node.far {
                 node.far = far;
                 self.display.invalidate();
@@ -666,9 +670,8 @@ impl Tree {
             // State a reload would lose: input, own scroll, focus, media,
             // messages exchanged with the owner, a URL changed by the page
             // (pushState) or one that looks like a one-time token.
-            let moved = doc.url.as_ref().is_none_or(|u| u.to_string() != request.url.to_string());
-            if doc.touched.get() || doc.scroll != (0.0, 0.0) || doc.state.focused || doc.state.editing || doc.state.media
-                || moved || token_like(&request.url) { continue; }
+            let moved = doc.url.as_ref().is_none_or(|u| doc.first_url.as_ref().is_none_or(|f| f.to_string() != u.to_string()));
+            if reload_loses_state(doc.touched.get(), doc.scroll, doc.state.focused || doc.state.editing, doc.state.media, moved, token_like(&request.url)) { continue; }
             self.stop(app, idx, pos);
             self.nodes[pos].evicted = Some(request);
             count += 1;
@@ -714,6 +717,7 @@ impl Tree {
                     self.stop(app, idx, pos);
                     return;
                 }
+                doc.first_url = Some(url.clone());
                 doc.url = Some(url);
                 doc.handoffs = 0;
                 #[cfg(target_os = "android")]
@@ -906,17 +910,37 @@ impl App {
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
 
-/// Messages for this frame wait: it is evicted, or restoring and not loaded yet.
-fn must_hold(node: &Node) -> bool {
-    node.evicted.is_some() || node.restoring
+/// Far from the viewport: over a third of a screen away; near again within a quarter.
+fn next_far(was: bool, distance: f32, viewport_height: f32) -> bool {
+    if was { distance > viewport_height * 0.25 } else { distance > viewport_height * 0.35 }
 }
 
-/// A URL that is probably good once: a token, signature or session in its query.
+/// Distant (evictable): over a screen and a half away; back within a screen.
+fn next_distant(was: bool, distance: f32, viewport_height: f32) -> bool {
+    if was { distance > viewport_height } else { distance > viewport_height * 1.5 }
+}
+
+/// A reload would lose something the user or the page did.
+fn reload_loses_state(touched: bool, scroll: (f32, f32), editing_or_focus: bool, media: bool, moved: bool, token: bool) -> bool {
+    touched || scroll != (0.0, 0.0) || editing_or_focus || media || moved || token
+}
+
+/// Messages for this frame wait: it is evicted, restoring, or has not committed a document yet.
+fn must_hold(node: &Node) -> bool {
+    node.evicted.is_some() || node.restoring || node.document.as_ref().is_some_and(|d| d.url.is_none())
+}
+
+/// A URL that is probably good once: a parameter named like a token,
+/// signature, session or key (whole names, so `zipcode` does not count).
 fn token_like(url: &Url) -> bool {
-    let query = url.to_string();
-    let Some((_, query)) = query.split_once('?') else { return false };
-    let query = query.to_ascii_lowercase();
-    ["token", "sig", "session", "auth", "nonce", "key=", "code="].iter().any(|k| query.contains(k))
+    let url = url.to_string();
+    let Some((_, query)) = url.split_once('?') else { return false };
+    let query = query.split('#').next().unwrap_or("");
+    query.split('&').any(|pair| {
+        let name = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
+        ["token", "access_token", "id_token", "sig", "signature", "session", "sessionid", "auth", "nonce", "key", "apikey", "api_key", "code", "secret", "jwt"]
+            .contains(&name.as_str())
+    })
 }
 
 #[cfg(test)]
@@ -1004,10 +1028,27 @@ mod tests {
     }
 
     #[test]
+    fn far_and_distant_have_hysteresis_and_state_blocks_reloads() {
+        assert!(!next_far(false, 100.0, 800.0) && next_far(false, 300.0, 800.0));
+        assert!(next_far(true, 250.0, 800.0), "still far between a quarter and a third");
+        assert!(!next_far(true, 150.0, 800.0));
+        assert!(!next_distant(false, 1000.0, 800.0) && next_distant(false, 1300.0, 800.0));
+        assert!(next_distant(true, 900.0, 800.0) && !next_distant(true, 700.0, 800.0));
+        assert!(!reload_loses_state(false, (0.0, 0.0), false, false, false, false));
+        for (t, s, f, m, mv, k) in [(true, (0., 0.), false, false, false, false), (false, (0., 5.), false, false, false, false),
+            (false, (0., 0.), true, false, false, false), (false, (0., 0.), false, true, false, false),
+            (false, (0., 0.), false, false, true, false), (false, (0., 0.), false, false, false, true)] {
+            assert!(reload_loses_state(t, s, f, m, mv, k));
+        }
+    }
+
+    #[test]
     fn one_time_token_urls_are_not_reloadable() {
         let url = |s: &str| Url::parse_absolute(s).unwrap();
         assert!(!token_like(&url("https://child.test/embed/1?lang=en")));
         assert!(token_like(&url("https://child.test/embed?Token=abc")));
         assert!(token_like(&url("https://child.test/e?x=1&sig=ff")));
+        assert!(!token_like(&url("https://child.test/e?zipcode=90210&monkey=1")));
+        assert!(token_like(&url("https://child.test/e?a=1&code=xyz#frag")));
     }
 }

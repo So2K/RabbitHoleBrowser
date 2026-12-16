@@ -150,6 +150,40 @@ fn messages_to_a_deferred_frame_start_it_and_all_arrive_in_order_after_its_load(
 }
 
 #[test]
+fn messages_to_a_frame_that_is_loading_wait_for_its_load_however_it_started() {
+    // Started because it scrolled near.
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = page_with(&mut engine, &format!(
+        "<div style='height:4000px'></div><iframe style='{FRAME}' src='https://child.test/far'></iframe>"));
+    settle(&engine, &mut page);
+    assert!(page.remote_frames().is_empty());
+    engine.set_page_scroll(&mut page, 0.0, 3500.0);
+    wait(&engine, &mut page, |p| p.remote_frames().len() == 1);
+    check(&engine, &mut page, "frames[0].postMessage(1,'https://child.test');frames[0].postMessage(2,'https://child.test');true");
+    settle(&engine, &mut page);
+    assert!(engine.take_remote_messages().is_empty(), "the child has not loaded yet");
+    let frame = page.remote_frames().remove(0);
+    engine.remote_frame_loaded(&mut page, frame.id, frame.navigation);
+    settle(&engine, &mut page);
+    assert_eq!(engine.take_remote_messages().len(), 2);
+    // Eager from the start (near the viewport).
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = page_with(&mut engine, &format!("<iframe style='{FRAME}' src='https://child.test/near'></iframe>"));
+    wait(&engine, &mut page, |p| p.remote_frames().len() == 1);
+    check(&engine, &mut page, "frames[0].postMessage(3,'https://child.test');true");
+    settle(&engine, &mut page);
+    assert!(engine.take_remote_messages().is_empty());
+    let frame = page.remote_frames().remove(0);
+    engine.remote_frame_loaded(&mut page, frame.id, frame.navigation);
+    settle(&engine, &mut page);
+    assert_eq!(engine.take_remote_messages().len(), 1);
+    // Once loaded, messages go straight out.
+    check(&engine, &mut page, "frames[0].postMessage(4,'https://child.test');true");
+    settle(&engine, &mut page);
+    assert_eq!(engine.take_remote_messages().len(), 1);
+}
+
+#[test]
 fn plumbing_frames_that_hide_on_purpose_are_never_deferred() {
     let (mut engine, _) = isolated(OWNER);
     let mut page = page_with(&mut engine, &format!(

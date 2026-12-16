@@ -1073,14 +1073,14 @@ impl ScriptHost {
     /// the serialized structured clone, `origin` the sender's origin,
     /// `source` the sender's frame id).
     pub fn deliver_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
-        self.message_grace();
+        self.message_grace(env);
         self.deliver_frame_message(env, data, origin, source, false);
     }
 
     /// Messages from an untrusted process cannot reference local transfer
     /// handles or choose arbitrary constructors in the receiving realm.
     pub fn deliver_remote_message(&mut self, env: &mut dyn HostEnv, data: &str, origin: &str, source: u64) {
-        self.message_grace();
+        self.message_grace(env);
         self.deliver_frame_message(env, data, origin, source, true);
     }
 
@@ -1349,9 +1349,9 @@ impl ScriptHost {
 
     /// A message arrived: the page may answer it with timers; keep it
     /// responsive for a few seconds.
-    fn message_grace(&self) {
+    fn message_grace(&self, env: &dyn HostEnv) {
         let mut st = self.state.borrow_mut();
-        st.grace_until = st.last_tick + THROTTLE_GRACE_MS;
+        st.grace_until = env.now_ms() + THROTTLE_GRACE_MS;
     }
 
     /// Offscreen embedded documents (not the page's visibility: `document.hidden`
