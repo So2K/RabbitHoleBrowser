@@ -6,6 +6,32 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.73
+
+`postMessage` between cross-site frames that run in separate processes
+now reaches any remote ancestor, and replies through `event.source` return
+to the sender. The browser process, not the renderer, decides the origin
+reported to the receiver and which frame handles each renderer may use,
+checks that the sender's origin at posting time matches, and limits the
+rate of messages per renderer. A page queues at most 512 outgoing remote
+messages per task, within 4 MiB. This closes cases in which a local
+subframe could appear to post with another origin.
+
+Adding, removing or disabling style sheets updates the existing style rule
+index instead of rebuilding the style engine, including rules inside
+`@container`. A linked sheet re-enabled before it is read gets its rules
+back. `document.styleSheets` is cached until the set of sheets changes, and
+the CSSOM layer reuses parsed text and serialized rules. A changed
+`@keyframes` rule, also inside an inactive `@media` or `@supports` group,
+restyles the elements that use it.
+
+Finished `fetch()` responses and body reads are delivered a time slice at a
+time, each with its own microtask checkpoint, so due timers still run
+during a burst of completions. Agent waits sleep until a page's next
+deadline instead of polling it every 10 ms. `content: url()` images near the
+viewport load even after the page-load image limit, and painted rows are
+reused when images load before fixed layers are drawn.
+
 ## 0.2.72
 
 Fixes in the JavaScript engine's property and call caches. A cached
