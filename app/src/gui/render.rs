@@ -103,15 +103,56 @@ impl App {
                     buffer[dst_start..dst_start + n].copy_from_slice(&src[..n]);
                 }
             }
+            // Desktop: with `RH_TILES=1` only the rows that changed since the
+            // last redraw are copied, when the buffer still holds that redraw.
+            #[cfg(not(target_os = "android"))]
+            let mut damage_rect = None;
             #[cfg(not(target_os = "android"))]
             {
                 let n = buffer.len().min(self.canvas.data.len());
-                buffer[..n].copy_from_slice(&self.canvas.data[..n]);
+                let (cw, ch) = (w as usize, h as usize);
+                let damage = if super::present_damage::enabled() && n == cw * ch && buffer.len() == n {
+                    self.present_damage.diff(&self.canvas.data, cw, ch, (full.width as u64) << 32 | full.height as u64)
+                } else {
+                    self.present_damage.reset();
+                    None
+                };
+                match damage {
+                    Some(d) if buffer.age() == 1 => {
+                        // An unchanged canvas still presents one pixel.
+                        let d = if d.is_empty() { super::present_damage::DRect { x: 0, y: 0, w: 1, h: 1 } } else { d };
+                        for y in d.y..d.bottom() {
+                            buffer[y * cw + d.x..y * cw + d.right()].copy_from_slice(&self.canvas.data[y * cw + d.x..y * cw + d.right()]);
+                        }
+                        scrollstats::add(Stat::UiWinBytes, (d.w * d.h * 4) as u64);
+                        damage_rect = Some(d);
+                    }
+                    _ => {
+                        buffer[..n].copy_from_slice(&self.canvas.data[..n]);
+                        scrollstats::add(Stat::UiWinBytes, (n * 4) as u64);
+                    }
+                }
             }
             drop(copy);
             let present = perf::timer(Counter::PresentNs);
+            #[cfg(not(target_os = "android"))]
+            let presented = match damage_rect.and_then(|d| Some(softbuffer::Rect {
+                x: d.x as u32,
+                y: d.y as u32,
+                width: NonZeroU32::new(d.w as u32)?,
+                height: NonZeroU32::new(d.h as u32)?,
+            })) {
+                Some(rect) => buffer.present_with_damage(&[rect]).is_ok(),
+                None => buffer.present().is_ok(),
+            };
+            #[cfg(target_os = "android")]
             let presented = buffer.present().is_ok();
             drop(present);
+            #[cfg(not(target_os = "android"))]
+            if !presented {
+                // What the window shows is unknown: the next present is whole.
+                self.present_damage.reset();
+            }
             if presented {
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }

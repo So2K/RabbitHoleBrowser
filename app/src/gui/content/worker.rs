@@ -4301,6 +4301,35 @@ fn shift_rows(c: &mut Canvas, dy: i64) {
 }
 
 #[cfg(test)]
+mod cache_canvas_tests {
+    use super::*;
+    use super::super::frame::SharedBuf;
+
+    #[test]
+    fn a_shared_cache_canvas_comes_back_without_a_copy_once_its_frame_is_gone() {
+        let buf = Arc::new(SharedBuf(vec![7u32; 12]));
+        let ptr = buf.0.as_ptr();
+        let frame = Pixels::from_shared(4, 3, buf.clone());
+        assert_eq!(&frame.data[..], &[7u32; 12][..]);
+        let cache = CacheCanvas::Shared { width: 4, height: 3, buf };
+        // The frame still holds it: the canvas is a copy.
+        let copy = cache.into_canvas();
+        assert_ne!(copy.data.as_ptr(), ptr);
+        assert_eq!(copy.data, vec![7u32; 12]);
+        drop(frame);
+        // With the frame gone the very same memory is painted on.
+        let buf = Arc::new(SharedBuf(copy.data));
+        let ptr = buf.0.as_ptr();
+        let frame = Pixels::from_shared(4, 3, buf.clone());
+        let cache = CacheCanvas::Shared { width: 4, height: 3, buf };
+        drop(frame);
+        assert_eq!(cache.bytes(), 48);
+        let canvas = cache.into_canvas();
+        assert_eq!(canvas.data.as_ptr(), ptr);
+    }
+}
+
+#[cfg(test)]
 pub(super) fn shift_rows_for_tests(c: &mut Canvas, dy: i64) {
     shift_rows(c, dy)
 }
