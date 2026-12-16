@@ -952,6 +952,9 @@ pub(crate) fn add_timer(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Valu
 /// Queue a task on the event loop (a zero-delay timer running native `f`).
 pub(crate) fn queue_task(realm: &mut Realm, name: &str, f: rabbithole_js::NativeFn) {
     let cb = realm.new_native_function(name, 0, f);
+    // These tasks only dispatch events: they hold Rust values and node ids, and the dispatch roots what it
+    // creates, exactly as when the host loop runs it at top level. The collector may run inside the listeners.
+    realm.set_gc_safe(cb);
     add_timer(realm, Value::Object(cb), 0.0, Vec::new(), false);
 }
 

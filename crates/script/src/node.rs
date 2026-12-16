@@ -2925,6 +2925,8 @@ pub(crate) fn install(realm: &mut Realm) {
     state().borrow_mut().protos.insert("HTMLCollection", hc);
 
     let deliver = realm.new_native_function("deliverScriptEvents", 0, deliver_script_events);
+    // Only dispatches the queued load and error events (node ids held in Rust): the collector may run in the listeners.
+    realm.set_gc_safe(deliver);
     realm.extra_roots.push(Value::Object(deliver));
     state().borrow_mut().protos.insert("__deliver_script_events", deliver);
 }
