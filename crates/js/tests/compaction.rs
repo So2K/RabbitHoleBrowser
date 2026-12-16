@@ -241,7 +241,7 @@ sum
                 shared = s.strings_shared;
             }
         }
-        assert!(shared > 0, "no compaction pass finished");
+        assert!(shared > 0, "no compaction pass finished; pacing {:?} compaction {:?}", r.gc_pacing_report(), r.last_compaction());
         let check = r#"
 var same = keep[0].name === keep[30].name, ok = keep[7].name === "nm7-1";
 var distinct = {}; for (var i = 0; i < keep.length; i++) distinct[keep[i].name] = 1;
