@@ -31,6 +31,15 @@ impl NetworkBroker for Broker {
 }
 
 fn page() -> (Engine, Page) {
+    page_with("fetch('/d' + i + '.json')")
+}
+
+/// Same page, but each continuation first reads the body (`text()`).
+fn page_reading_bodies() -> (Engine, Page) {
+    page_with("fetch('/d' + i + '.json').then(r => r.text())")
+}
+
+fn page_with(request: &str) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.scripting = true;
     engine.loader.load_scripts = true;
@@ -40,7 +49,7 @@ fn page() -> (Engine, Page) {
         window.log = [];
         document.body.addEventListener('ping', () => {{ window.pingAt = window.log.length; }});
         for (let i = 0; i < {COUNT}; i++) {{
-            fetch('/d' + i + '.json').then(() => {{
+            {request}.then(() => {{
                 const t = Date.now(); while (Date.now() - t < 30) {{}}
                 window.log.push('c' + i);
                 Promise.resolve().then(() => window.log.push('m' + i));
@@ -94,4 +103,23 @@ fn an_event_between_ticks_runs_before_the_remaining_completions() {
     engine.eval_in_page(&mut page, "document.body.dispatchEvent(new Event('ping')); 0");
     run_to_end(&engine, &mut page);
     assert_eq!(engine.eval_in_page(&mut page, "pingAt"), before.to_string());
+}
+
+#[test]
+fn many_ready_body_reads_do_not_complete_in_one_tick() {
+    let (engine, mut page) = page_reading_bodies();
+    std::thread::sleep(Duration::from_millis(400));
+    let _ = engine.tick(&mut page);
+    let first = done(&engine, &mut page);
+    assert!(first < 2 * COUNT, "one tick delivered all {COUNT} body continuations (360 ms of callbacks)");
+    run_to_end(&engine, &mut page);
+}
+
+#[test]
+fn body_read_continuations_keep_their_order() {
+    let (engine, mut page) = page_reading_bodies();
+    std::thread::sleep(Duration::from_millis(400));
+    run_to_end(&engine, &mut page);
+    let expected: Vec<String> = (0..COUNT).flat_map(|i| [format!("c{i}"), format!("m{i}")]).collect();
+    assert_eq!(engine.eval_in_page(&mut page, "log.join(',')"), format!("'{}'", expected.join(",")));
 }

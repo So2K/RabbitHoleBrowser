@@ -1162,14 +1162,16 @@ fn take_network_body_reader(realm: &mut Realm, owner: ObjectId) -> Option<rabbit
 /// many small parts took that many turns to arrive. After a read has been
 /// served, the reads its continuation issued are given a moment to answer
 /// and served in the same turn, within a small time budget.
-fn run_fetch_read_jobs(realm: &mut Realm) -> bool {
-    let start = std::time::Instant::now();
+fn run_fetch_read_jobs(realm: &mut Realm, started: std::time::Instant) -> bool {
+    // Each finished read is a task of its own (its promise reactions are
+    // the page's body-reading continuations: `json()`, `text()`): after
+    // about one time slice since `started` the rest wait for the next tick.
     let mut any = false;
     let mut patience = std::time::Duration::ZERO;
     while run_fetch_read_jobs_once(realm, patience) {
         any = true;
         patience = std::time::Duration::from_millis(1);
-        if start.elapsed() > std::time::Duration::from_millis(8) {
+        if started.elapsed() >= crate::TICK_SLICE {
             break;
         }
     }
@@ -1200,6 +1202,7 @@ fn run_fetch_read_jobs_once(realm: &mut Realm, mut patience: std::time::Duration
                 Err(TryRecvError::Empty) => { i += 1; continue; }
             };
             ready.push((st.pending_fetch_reads.remove(i), result));
+            break;
         }
         ready
     };
@@ -2172,7 +2175,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
             break;
         }
     }
-    run_fetch_read_jobs(realm) || any
+    run_fetch_read_jobs(realm, started) || any
 }
 
 /// Perform a request through the environment synchronously.
