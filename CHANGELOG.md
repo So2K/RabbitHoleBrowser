@@ -69,6 +69,8 @@ or `-webkit-box-flex` properties on elements that are not a `-webkit-box`
 no longer collapse into one letter per line; those properties now apply
 only to a `-webkit-box`.
 
+A stray closing brace in a style declaration no longer stalls page loading.
+
 ## 0.2.73
 
 `postMessage` between cross-site frames that run in separate processes

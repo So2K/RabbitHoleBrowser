@@ -1044,12 +1044,17 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Some(_) => {
-                    // Skip malformed declaration (or nested rule) up to ';' or a block
-                    self.consume_until(true, true);
-                    if self.peek() == Some(&Token::OpenBrace) {
-                        self.consume_block();
-                    } else if self.peek() == Some(&Token::Semicolon) {
-                        self.pos += 1;
+                    // Skip a malformed declaration up to ';' (a nested rule's block is
+                    // skipped whole). A stray '}' is junk inside it: step over it, so
+                    // every pass consumes at least one token.
+                    loop {
+                        self.consume_until(true, true);
+                        match self.peek() {
+                            Some(Token::OpenBrace) => { self.consume_block(); break; }
+                            Some(Token::Semicolon) => { self.pos += 1; break; }
+                            Some(Token::CloseBrace) => { self.pos += 1; }
+                            _ => break,
+                        }
                     }
                 }
             }
@@ -1517,6 +1522,41 @@ fn to_px(v: f32, unit: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names_and_values(src: &str) -> Vec<(String, String)> {
+        parse_declaration_list(src).into_iter().map(|d| {
+            let value = d.value.iter().map(|t| match t {
+                Token::Ident(s) => s.clone(),
+                Token::Dimension(n, u) => format!("{n}{u}"),
+                Token::Whitespace => " ".into(),
+                other => format!("{other:?}"),
+            }).collect();
+            (d.name, value)
+        }).collect()
+    }
+
+    #[test]
+    fn stray_closing_brace_ends_a_declaration_list() {
+        assert_eq!(names_and_values("color:red;}"), vec![("color".into(), "red".into())]);
+        assert_eq!(names_and_values("}"), vec![]);
+        assert_eq!(names_and_values("color:red}"), vec![("color".into(), "red".into())]);
+    }
+
+    #[test]
+    fn stray_closing_brace_keeps_earlier_declarations() {
+        assert_eq!(
+            names_and_values("border:1px solid black;width:30px;}"),
+            vec![("border".into(), "1px solid black".into()), ("width".into(), "30px".into())]
+        );
+    }
+
+    #[test]
+    fn stray_closing_brace_skips_junk_up_to_the_next_semicolon() {
+        assert_eq!(
+            names_and_values("color:red;} width:5px; height:6px"),
+            vec![("color".into(), "red".into()), ("height".into(), "6px".into())]
+        );
+    }
 
     #[test]
     fn blocks_end_only_at_matching_tokens() {
