@@ -38,7 +38,37 @@
 
   // Split CSS source into top-level chunks: { prelude, block } (block is the
   // text inside braces, or null for statements ending with ';').
+  // Work counters, kept by the host for tests (not visible to pages):
+  // 0 split calls, 1 parses, 2 flushes, 3 sheet texts sent, 4 rule texts.
+  const count = N.cssomCount;
+  // Parsed chunks per source text. CSS-in-JS pages and re-rendered <style>
+  // elements hand the same large texts over again and again; the chunks are
+  // plain data that callers only read, so they are shared. Bounded by the
+  // total length of the cached texts.
+  const splitCache = new Map();
+  let splitCacheChars = 0;
+  const SPLIT_CACHE_MIN = 200, SPLIT_CACHE_CHARS = 4 * 1024 * 1024;
   function splitRules(src, declarations = false) {
+    count(0);
+    if (src.length < SPLIT_CACHE_MIN) { count(1); return splitRulesRaw(src, declarations); }
+    const key = declarations ? '\u0001' + src : src;
+    let out = splitCache.get(key);
+    if (out !== undefined) return out;
+    count(1);
+    out = splitRulesRaw(src, declarations);
+    if (src.length > SPLIT_CACHE_CHARS / 4) return out;
+    splitCache.set(key, out);
+    splitCacheChars += key.length;
+    if (splitCacheChars > SPLIT_CACHE_CHARS) {
+      for (const k of splitCache.keys()) {
+        splitCache.delete(k);
+        splitCacheChars -= k.length;
+        if (splitCacheChars <= SPLIT_CACHE_CHARS / 2) break;
+      }
+    }
+    return out;
+  }
+  function splitRulesRaw(src, declarations) {
     const out = [];
     let i = 0, n = src.length, start = 0;
     let depth = 0, prelude = null, blockStart = 0;
@@ -242,6 +272,13 @@
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
+      // Setting a declaration to the value it already has changes nothing
+      // (and keeps its place in the block).
+      if (v !== '') {
+        const name = canonicalPropertyName(p);
+        const same = st.decls.filter(([k]) => k === name);
+        if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
+      }
       st.decls = dropDeclaration(st.decls,p);
       if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
       changed();
@@ -368,6 +405,7 @@
   function touch(rule) {
     let r = rule;
     while (r && r[S].parentRule) r = r[S].parentRule;
+    if (r) r[S].ctext = undefined;
     const sheet = r && r[S].sheet;
     if (sheet) sheetChanged(sheet);
   }
@@ -595,6 +633,20 @@
     return r;
   }
 
+  // A parsed rule's declaration object (a Proxy with its methods) is made when
+  // `style` is first read; most rules of a big sheet are only ever matched or
+  // serialized.
+  function lazyStyle(r, raw) {
+    const st = r[S];
+    let made = null;
+    Object.defineProperty(st, 'style', { get() { return made || (made = makeDecl(r, raw)); }, set(v) { made = v; }, configurable: true, enumerable: true });
+    st.declText = () => {
+      if (made) return made.cssText;
+      const t = raw.trim();
+      return t && !t.endsWith(';') ? t + ';' : t;
+    };
+  }
+
   function serializeChildren(r) { return r[S].children.map((c) => c.cssText).filter(Boolean).map((text) => '  ' + text).join('\n'); }
 
   function serializeGroup(name, rule) {
@@ -738,10 +790,11 @@
       if (insideStyle && !N.cssomValidSelector(prelude, !!styleAncestor(parent, true), prelude.includes('|') ? selectorNamespaces(r) : '')) return null;
       const nested = block.includes('{') ? parseNestedBody(block, r, true) : null;
       const declarations = nested ? nested.leading : block;
-      r[S].style = makeDecl(r, declarations, undefined, (insideStyle || nested) ? parseDecls(declarations) : null);
+      if (insideStyle || nested) r[S].style = makeDecl(r, declarations, undefined, parseDecls(declarations));
+      else lazyStyle(r, declarations);
       if (nested) r[S].children = nested.children;
       r[S].text = () => {
-        const decls = r[S].style.cssText;
+        const decls = r[S].declText ? r[S].declText() : r[S].style.cssText;
         if (!r[S].children.length) return `${r.selectorText} { ${decls}${decls ? ' ' : ''}}`;
         const children = serializeChildren(r);
         const body = [decls ? '  ' + decls : '', children].filter(Boolean).join('\n');
@@ -835,6 +888,7 @@
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');
     list.splice(index, 0, rule);
+    if (rule instanceof CSSNamespaceRule && sheet) sheet[S].nsEpoch = (sheet[S].nsEpoch || 0) + 1;
     if (owner instanceof CSSStyleSheet) sheetChanged(owner); else touch(owner);
     return index;
   }
@@ -842,7 +896,8 @@
   function deleteFrom(owner, list, index) {
     index = Number(index) >>> 0;
     if (index >= list.length) throw domError(`Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${list.length - 1}).`, 'IndexSizeError');
-    list.splice(index, 1);
+    const [gone] = list.splice(index, 1);
+    if (gone instanceof CSSNamespaceRule && owner instanceof CSSStyleSheet) owner[S].nsEpoch = (owner[S].nsEpoch || 0) + 1;
     if (owner instanceof CSSStyleSheet) sheetChanged(owner); else touch(owner);
   }
 
@@ -905,7 +960,20 @@
   }
   tag(CSSStyleSheet, 'CSSStyleSheet');
 
-  const sheetText = (sheet) => (sheet[S].loaded ? sheet[S].rules.map((r) => r.cssText).join('\n') : sheet[S].source || '');
+  // The text of a sheet. A top-level rule's text is kept until the rule (or
+  // something inside it) is touched, so a sheet that gains one rule at a time
+  // does not serialize all the others again. @namespace rules change how
+  // other selectors serialize, so inserting or deleting one starts over.
+  const sheetText = (sheet) => {
+    const st = sheet[S];
+    if (!st.loaded) return st.source || '';
+    const epoch = st.nsEpoch || 0;
+    return st.rules.map((r) => {
+      const rs = r[S];
+      if (rs.ctext === undefined || rs.cepoch !== epoch) { count(4); rs.ctext = rs.text(); rs.cepoch = epoch; }
+      return rs.ctext;
+    }).join('\n');
+  };
 
   function ensureLoaded(sheet) {
     const st = sheet[S];
@@ -929,6 +997,7 @@
     flushQueued = false;
     N.setSheetsPending(false);
     if (!pendingSheets.size) return;
+    count(2);
     const list = Array.from(pendingSheets);
     pendingSheets.clear();
     const targets = new Set();
@@ -936,7 +1005,10 @@
       const st = sheet[S];
       if (st.owner && sheetFor(st.owner) === sheet) {
         st.dirty = true;
-        N.setSheetText(st.owner, st.disabled ? '' : sheetText(sheet));
+        const text = st.disabled ? '' : sheetText(sheet);
+        // Edits that leave the text as it was (a property set to its value,
+        // a rule inserted and deleted again) need no restyle.
+        if (st.sent !== text) { st.sent = text; count(3); N.setSheetText(st.owner, text); }
       }
       for (const t of st.adopters) targets.add(t);
     }

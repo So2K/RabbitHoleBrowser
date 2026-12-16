@@ -151,6 +151,31 @@ fn set_adopted_styles(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     Ok(Value::Undefined)
 }
 
+rabbithole_tls::thread_local! {
+    static CSSOM_COUNTS: std::cell::Cell<[u64; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// `cssomCount(kind)`: the CSSOM shim counts its work here (split calls,
+/// parses, flushes, sheet texts sent, rule texts serialized) so tests can
+/// observe it; no page-visible surface.
+fn cssom_count(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let i = realm.to_number(arg(args, 0))? as usize;
+    CSSOM_COUNTS.with(|c| {
+        let mut a = c.get();
+        if let Some(x) = a.get_mut(i) {
+            *x += 1;
+        }
+        c.set(a);
+    });
+    Ok(Value::Undefined)
+}
+
+/// The CSSOM shim's work counters on this thread: [split calls, parses,
+/// flushes, sheet texts sent to the engine, rule texts serialized].
+pub fn cssom_counts() -> [u64; 5] {
+    CSSOM_COUNTS.with(|c| c.get())
+}
+
 pub(crate) fn set_sheets_pending(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     state().borrow_mut().render.sheets_pending = realm.to_boolean(&arg(args, 0));
     Ok(Value::Undefined)
@@ -962,6 +987,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
     realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
+    realm.define_method(o, "cssomCount", 1, cssom_count);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
     realm.define_method(o, "fetchText", 1, fetch_text);
