@@ -80,7 +80,7 @@ fn check(files: &[PathBuf], viewport: Viewport, max_height: f32, scales: &[f32],
         for &scale in scales {
             let css_h = page.layout.height.max(1.0).min(max_height).max(1.0);
             let (w, h) = ((page.viewport.width.max(1.0) * scale).ceil() as u32, (css_h * scale).ceil() as u32);
-            let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: page.background };
+            let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: page.background, layer_shift: None };
             let jobs = grid(w, h);
             let sequential: Vec<_> = jobs.iter().map(|j| (j.rect, std::sync::Arc::new(raster_tile_indexed(items, &index, j.rect, &view, &*page.fonts).data))).collect();
             let seq = stitch(w, h, &sequential);

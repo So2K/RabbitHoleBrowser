@@ -18,7 +18,7 @@ pub use solid::{SolidBand, SolidBudget};
 mod tile;
 pub mod pool;
 pub mod parallel;
-pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_tile, raster_tile_indexed, raster_whole, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
+pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_layer_grid, raster_tile, raster_tile_indexed, raster_whole, LayerTile, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
 
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
@@ -713,6 +713,15 @@ impl RasterForeground {
     }
 }
 
+/// A tile as [`PageLayer::from_tile_rows`] reads it.
+#[derive(Clone, Copy)]
+pub enum TileRef<'a> {
+    Empty,
+    /// Premultiplied ARGB.
+    Solid(u32),
+    Pixels(&'a [u32]),
+}
+
 /// How a [`PageLayer`] moves while the UI scrolls ahead of a repaint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LayerMotion {
@@ -758,6 +767,56 @@ impl PageLayer {
             if !(r.x.is_finite() && r.y.is_finite()) || r.w != width as f32 || r.h != rows as f32 { return None; }
         }
         Some(Self { bands, solids: Vec::new(), motion })
+    }
+
+    /// A layer from the tiles of its `w` x `h` window: window pixel (0, 0)
+    /// is at `origin` on the grid of `tile` px tiles `tile_at(col, row)`
+    /// gives (premultiplied ARGB). Rows with ink become full-width bands, as
+    /// `from_rows` makes them.
+    pub fn from_tile_rows<'a>(w: u32, h: u32, origin: (i32, i32), tile: u32, motion: LayerMotion, tile_at: impl Fn(i32, i32) -> TileRef<'a>) -> Self {
+        let mut bands: Vec<(Rect, RasterForeground)> = Vec::new();
+        if w == 0 || h == 0 || tile == 0 {
+            return Self { bands, solids: Vec::new(), motion };
+        }
+        let (width, ts) = (w as usize, tile as i64);
+        let mut row = vec![0u32; width];
+        let mut band: Option<(u32, Vec<u32>)> = None;
+        for y in 0..h {
+            let gy = origin.1 as i64 + y as i64;
+            let (r, ty) = (gy.div_euclid(ts) as i32, gy.rem_euclid(ts) as usize);
+            let mut ink = false;
+            let mut x = 0usize;
+            while x < width {
+                let gx = origin.0 as i64 + x as i64;
+                let (c, tx) = (gx.div_euclid(ts) as i32, gx.rem_euclid(ts) as usize);
+                let n = (tile as usize - tx).min(width - x);
+                let out = &mut row[x..x + n];
+                match tile_at(c, r) {
+                    TileRef::Empty => out.fill(0),
+                    TileRef::Solid(p) => { ink |= p >> 24 != 0; out.fill(p); }
+                    TileRef::Pixels(px) => {
+                        let at = ty * tile as usize + tx;
+                        match px.get(at..at + n) {
+                            Some(src) => { ink |= src.iter().any(|p| p >> 24 != 0); out.copy_from_slice(src); }
+                            None => out.fill(0),
+                        }
+                    }
+                }
+                x += n;
+            }
+            if ink {
+                match &mut band {
+                    Some((_, px)) => px.extend_from_slice(&row),
+                    None => band = Some((y, row.clone())),
+                }
+            } else if let Some((top, pixels)) = band.take() {
+                bands.push((Rect::new(0.0, top as f32, width as f32, (pixels.len() / width) as f32), RasterForeground { width, pixels }));
+            }
+        }
+        if let Some((top, pixels)) = band {
+            bands.push((Rect::new(0.0, top as f32, width as f32, (pixels.len() / width) as f32), RasterForeground { width, pixels }));
+        }
+        Self { bands, solids: Vec::new(), motion }
     }
 
     /// Pixel storage including the compact fixed descriptors.
@@ -1200,7 +1259,7 @@ impl PageLayer {
 
 /// Sub-pixel offset that keeps a stuck sticky box at its exact viewport
 /// position (see [`PageLayer::scrolling`]).
-fn sticky_shift(motion: LayerMotion, origin: (f32, f32), scale: f32) -> (f32, f32) {
+pub fn sticky_shift(motion: LayerMotion, origin: (f32, f32), scale: f32) -> (f32, f32) {
     match motion {
         LayerMotion::Sticky { patch, viewport, at } => {
             let offset = |x: f32, y: f32| patch.offset(Rect::new(x, y, viewport.0, viewport.1));

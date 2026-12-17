@@ -42,11 +42,22 @@ pub struct TileView {
     pub fixed_origin: (f32, f32),
     /// Painted first over white (the page's background).
     pub background: Color,
+    /// `Some(shift)`: the surface is a transparent layer (fixed, sticky or
+    /// scrolling content over the page), not the page: its tiles come out as
+    /// premultiplied ARGB, `shift` is the sub-pixel translation (device px)
+    /// its items are painted with (a stuck sticky box, see
+    /// `PageLayer::scrolling`), and `background` is not used.
+    pub layer_shift: Option<(f32, f32)>,
 }
 
 impl TileView {
     pub fn new(scale: f32) -> TileView {
-        TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: Color::WHITE }
+        TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: Color::WHITE, layer_shift: None }
+    }
+
+    /// A transparent layer painted at `scale` (see [`TileView::layer_shift`]).
+    pub fn layer(scale: f32, shift: (f32, f32)) -> TileView {
+        TileView { layer_shift: Some(shift), ..TileView::new(scale) }
     }
 }
 
@@ -77,6 +88,11 @@ pub fn raster_tile_indexed(items: &[DisplayItem], index: &crate::item_index::Ite
 }
 
 fn raster_tile_with(items: &[DisplayItem], index: Option<&crate::item_index::ItemIndex>, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
+    if view.layer_shift.is_some() {
+        let mut canvas = Canvas::new(tile.w, tile.h);
+        canvas.data = raster_layer_pixels(items, index, tile, view, fonts);
+        return canvas;
+    }
     let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
     let s = view.scale;
     canvas.push_surface_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
@@ -93,6 +109,114 @@ fn raster_tile_with(items: &[DisplayItem], index: Option<&crate::item_index::Ite
     }
     canvas.pop_transform();
     canvas
+}
+
+/// What a tile of a transparent layer holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayerTile {
+    /// Nothing is drawn in it.
+    Empty,
+    /// One premultiplied ARGB colour all over.
+    Solid(u32),
+    /// Premultiplied ARGB pixels.
+    Pixels(Vec<u32>),
+}
+
+impl LayerTile {
+    /// Classify rastered pixels: nothing, one colour, or pixels.
+    pub fn classify(pixels: Vec<u32>) -> LayerTile {
+        match pixels.first() {
+            None => LayerTile::Empty,
+            Some(&p) if pixels.iter().all(|&q| q == p) => if p >> 24 == 0 { LayerTile::Empty } else { LayerTile::Solid(p) },
+            _ => LayerTile::Pixels(pixels),
+        }
+    }
+}
+
+/// Does the layer's first drawn item paint every pixel of `tile` opaquely
+/// (the viewport-sized, opaque rectangle a page wrapped in a fixed box
+/// starts with)? Then nothing of what is below shows and one raster is the
+/// tile. Only a first item that is a plain rectangle counts.
+fn opaque_cover_tile(items: &[DisplayItem], tile: TileRect, view: &TileView) -> bool {
+    let (rect, color, radius) = match items {
+        [DisplayItem::PushFixed, DisplayItem::Rect { rect, color, radius }, ..] => (rect, color, radius),
+        [DisplayItem::Rect { rect, color, radius }, ..] => (rect, color, radius),
+        _ => return false,
+    };
+    let (s, (sx, sy)) = (view.scale, view.layer_shift.unwrap_or((0.0, 0.0)));
+    color.a == 255 && *radius == 0.0
+        && rect.x * s + sx <= tile.x as f32 && rect.y * s + sy <= tile.y as f32
+        && (rect.x + rect.w) * s + sx >= (tile.x + tile.w as i32) as f32 && (rect.y + rect.h) * s + sy >= (tile.y + tile.h as i32) as f32
+}
+
+/// The premultiplied ARGB pixels of `tile` of a transparent layer: the run
+/// painted over black and over white, whose difference is the alpha. The
+/// layer is `PageLayer::from_rows` per tile, which cuts the cost to the tiles
+/// something is drawn in (and to one raster where an opaque rectangle covers
+/// the tile). Tiles no item can reach are not painted at all.
+pub(super) fn raster_layer_pixels(items: &[DisplayItem], index: Option<&crate::item_index::ItemIndex>, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Vec<u32> {
+    let s = view.scale;
+    let shift = view.layer_shift.unwrap_or((0.0, 0.0));
+    let n = tile.w as usize * tile.h as usize;
+    let cull = Rect::new(
+        (tile.x as f32 - shift.0) / s - CULL_MARGIN,
+        (tile.y as f32 - shift.1) / s - CULL_MARGIN,
+        tile.w as f32 / s + 2.0 * CULL_MARGIN,
+        tile.h as f32 / s + 2.0 * CULL_MARGIN,
+    );
+    if let Some(ix) = index {
+        if ix.query(cull, view.scroll, view.fixed_origin).is_empty() {
+            return vec![0; n];
+        }
+    }
+    // The second raster reuses the image samples of the first.
+    let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
+    let paint = |backdrop: Color| -> Vec<u32> {
+        let mut canvas = Canvas::new(tile.w, tile.h);
+        canvas.origin = (tile.x, tile.y);
+        canvas.clear(backdrop);
+        canvas.push_surface_transform([s, 0.0, 0.0, s, shift.0, shift.1]);
+        match index {
+            Some(index) => super::paint_items_indexed(index, items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin),
+            None => paint_items(items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin),
+        }
+        canvas.pop_transform();
+        canvas.data
+    };
+    let mut black = paint(Color::BLACK);
+    if opaque_cover_tile(items, tile, view) {
+        for p in &mut black {
+            *p = (*p & 0xffffff) | 0xff00_0000;
+        }
+        return black;
+    }
+    let white = paint(Color::WHITE);
+    super::RasterForeground::from_backdrops(tile.w, black, white).0.pixels
+}
+
+/// A transparent layer's `w` x `h` window (`origin` on the surface the tiles
+/// are laid out on; see [`TileView::layer_shift`]) rastered as a grid of
+/// `tile_size` tiles and gathered into a [`PageLayer`](super::PageLayer) of
+/// full-width bands, the way `PageLayer::fixed` and `PageLayer::scrolling`
+/// make theirs in one piece.
+#[allow(clippy::too_many_arguments)]
+pub fn raster_layer_grid(items: &[DisplayItem], w: u32, h: u32, origin: (i32, i32), tile_size: u32, view: &TileView, fonts: &dyn TextRaster, motion: super::LayerMotion) -> super::PageLayer {
+    let ts = tile_size.max(1) as i32;
+    let index = crate::item_index::ItemIndex::build_items(items, &[]);
+    let (col0, row0) = (origin.0.div_euclid(ts), origin.1.div_euclid(ts));
+    let (col1, row1) = ((origin.0 + w as i32 - 1).div_euclid(ts), (origin.1 + h as i32 - 1).div_euclid(ts));
+    let mut tiles: std::collections::HashMap<(i32, i32), LayerTile> = std::collections::HashMap::new();
+    for row in row0..=row1 {
+        for col in col0..=col1 {
+            let px = raster_layer_pixels(items, Some(&index), TileRect::new(col * ts, row * ts, ts as u32, ts as u32), view, fonts);
+            tiles.insert((col, row), LayerTile::classify(px));
+        }
+    }
+    super::PageLayer::from_tile_rows(w, h, origin, ts as u32, motion, |c, r| match tiles.get(&(c, r)) {
+        Some(LayerTile::Solid(p)) => super::TileRef::Solid(*p),
+        Some(LayerTile::Pixels(px)) => super::TileRef::Pixels(px),
+        _ => super::TileRef::Empty,
+    })
 }
 
 /// The area `0, 0, width, height` painted as one canvas, the way a full

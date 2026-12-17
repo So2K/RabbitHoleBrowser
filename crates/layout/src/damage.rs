@@ -236,6 +236,13 @@ fn range_damage(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32
 /// Device-space rectangles to repaint to go from a frame of `old` to one of
 /// `new` at the same scroll position, or `None` for "repaint everything".
 pub fn damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+    damage_by(&old.items, &new.items, scroll, item_eq)
+}
+
+/// [`damage`] between two runs of items (a layer of the plan, say) instead of
+/// two whole lists. Rectangles are in the run's own space: viewport CSS px
+/// for a fixed run, document CSS px less `scroll` for the others.
+pub fn items_damage(old: &[DisplayItem], new: &[DisplayItem], scroll: (f32, f32)) -> Option<Vec<Rect>> {
     damage_by(old, new, scroll, item_eq)
 }
 
@@ -362,11 +369,10 @@ pub fn video_damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) ->
             _ => item_eq(a, b),
         }
     }
-    damage_by(old, new, scroll, equal)
+    damage_by(&old.items, &new.items, scroll, equal)
 }
 
-fn damage_by(old: &DisplayList, new: &DisplayList, scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
-    let (a, b) = (&old.items, &new.items);
+fn damage_by(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
     let n = a.len().min(b.len());
     let mut pre = 0;
     while pre < n && equal(&a[pre], &b[pre]) {

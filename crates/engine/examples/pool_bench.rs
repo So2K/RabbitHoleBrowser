@@ -43,7 +43,7 @@ fn main() {
     let items = &page.display_list.items;
     let index = ItemIndex::build(&page.display_list);
     let scroll_y = ((page.layout.height - 2340.0 / scale) * frac).max(0.0).floor();
-    let view = TileView { scale, scroll: (0.0, scroll_y), fixed_origin: (0.0, 0.0), background: page.background };
+    let view = TileView { scale, scroll: (0.0, scroll_y), fixed_origin: (0.0, 0.0), background: page.background, layer_shift: None };
     let mut jobs = Vec::new();
     for ty in (0..2340).step_by(256) {
         for tx in (0..1080).step_by(256) {
