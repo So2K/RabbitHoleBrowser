@@ -1287,6 +1287,14 @@ impl Engine {
     /// unknown, repaint everything. With fixed content, pass the unchanged
     /// viewport scroll to both calls and translate the result to the canvas.
     pub fn paint_damage_since(&self, page: &mut Page, origin: (f32, f32)) -> Option<Vec<rabbithole_gfx::Rect>> {
+        self.paint_damage_detail(page, origin).map(|d| d.0)
+    }
+
+    /// [`Engine::paint_damage_since`] and whether the display list itself
+    /// changed since then (`false`: only animated pictures stepped inside an
+    /// otherwise equal list, so what is derived from the items' places, such as
+    /// an item index, still holds).
+    pub fn paint_damage_detail(&self, page: &mut Page, origin: (f32, f32)) -> Option<(Vec<rabbithole_gfx::Rect>, bool)> {
         self.present(page);
         let list = match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
             (CanvasSync::Current(s), _) if s == origin => Some(Vec::new()),
@@ -1295,11 +1303,12 @@ impl Engine {
             (CanvasSync::Stale(s), Some(prev)) if s == origin => rabbithole_layout::display_list_damage(prev, &page.display_list, origin),
             _ => None,
         }?;
+        let list_changed = !list.is_empty();
         if list.is_empty() && page.incr.animated.is_empty() {
-            return Some(list);
+            return Some((list, false));
         }
         let pictures = page.incr.animated_damage(&page.display_list, origin)?;
-        Some(rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()))
+        Some((rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()), list_changed))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
