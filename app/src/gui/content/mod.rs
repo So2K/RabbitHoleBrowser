@@ -14,6 +14,7 @@
 //! content thread is busy and catch up later.
 
 mod frame;
+mod tiled;
 mod worker;
 #[cfg(target_os = "android")]
 pub(in crate::gui) use worker::embedded_keyboard_scroll;
