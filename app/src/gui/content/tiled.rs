@@ -14,7 +14,9 @@
 //! canvas (the frame, the IPC and the UI are unchanged); the tile store is
 //! the structure the later phases send and upload.
 
-use rabbithole_engine::gfx::{Canvas, Color, Rect, TextRaster};
+use rabbithole_engine::gfx::{Canvas, Color, FontContext, Rect};
+use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
+use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
 use rabbithole_engine::layout::{DisplayItem, ItemIndex};
 use std::collections::HashMap;
@@ -78,7 +80,8 @@ pub(super) struct Input<'a> {
     pub items: &'a [DisplayItem],
     /// Positions in `items` of the sticky transforms (see `ItemIndex::build_items`).
     pub sticky: Vec<usize>,
-    pub fonts: &'a dyn TextRaster,
+    /// The page's fonts (the pool's workers paint from a snapshot of them).
+    pub fonts: &'a FontContext,
     pub scale: f32,
     /// Device position of the canvas' top-left corner on the page.
     pub origin: (i32, i32),
@@ -107,13 +110,16 @@ pub(super) struct TiledBase {
     /// Where the canvas of the last paint lay on the page.
     canvas_origin: Option<(i32, i32)>,
     index: Option<ItemIndex>,
+    /// Raster the tiles of a paint in the process' raster pool
+    /// (`RH_TILES_NO_POOL=1`: all on the tab thread).
+    use_pool: bool,
     gen: u64,
     pub totals: TileTotals,
 }
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
     }
 
     /// Forget every tile (the page was painted another way, or changed beyond
@@ -227,6 +233,54 @@ impl TiledBase {
         let mut regions: Vec<Rect> = exposed.iter().map(|&(a, b)| Rect::new(0.0, a as f32, w as f32, (b - a) as f32)).collect();
         let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background };
         let mut work = TileWork::default();
+        // The tiles this paint rasters, all at once: whole tiles (missing, or
+        // let go of and wanted again) and the stale parts of tiles. Nearest the
+        // viewport's middle first.
+        let mut full: HashMap<(i32, i32), Arc<Vec<u32>>> = HashMap::new();
+        let mut patch: HashMap<(i32, i32), Arc<Vec<u32>>> = HashMap::new();
+        {
+            let mut jobs: Vec<TileJob> = Vec::new();
+            let mut tags: Vec<((i32, i32), bool)> = Vec::new();
+            for row in row0..=row1 {
+                for col in col0..=col1 {
+                    let (tx, ty) = (col * ts, row * ts);
+                    let (cy0, cy1) = ((ty - y0).max(0), (ty + ts - y0).min(h as i32));
+                    let (cx0, cx1) = ((tx - x0).max(0), (tx + ts - x0).min(w as i32));
+                    if cx0 >= cx1 || cy0 >= cy1 {
+                        continue;
+                    }
+                    let key = (col, row);
+                    let near = (ty + ts / 2 - input.focus_row).abs() <= ts * 3 / 2;
+                    let priority = if near { Priority::Visible } else { Priority::Ahead };
+                    match self.tiles.get(&key) {
+                        None => {
+                            jobs.push(TileJob { rect: TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), priority });
+                            tags.push((key, false));
+                        }
+                        Some(t) => {
+                            if let Some((px0, py0, px1, py1)) = t.dirty {
+                                jobs.push(TileJob { rect: TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), priority });
+                                tags.push((key, true));
+                            } else if matches!(t.content, Content::Dropped) && exposed.iter().any(|&(a, b)| (a as i32).max(cy0) < (b as i32).min(cy1)) {
+                                jobs.push(TileJob { rect: TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), priority });
+                                tags.push((key, false));
+                            }
+                        }
+                    }
+                }
+            }
+            if !jobs.is_empty() {
+                if self.index.is_none() {
+                    self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
+                }
+                let t = Instant::now();
+                let done = raster_jobs(self.use_pool, self.index.as_ref().expect("index"), input, &view, &jobs);
+                work.raster_ns += t.elapsed().as_nanos() as u64;
+                for ((key, is_patch), px) in tags.into_iter().zip(done) {
+                    if is_patch { patch.insert(key, px); } else { full.insert(key, px); }
+                }
+            }
+        }
         for row in row0..=row1 {
             for col in col0..=col1 {
                 // The tile's rectangle on the canvas, cut to it.
@@ -239,15 +293,10 @@ impl TiledBase {
                 let key = (col, row);
                 let mut rastered = false;
                 if !self.tiles.contains_key(&key) {
-                    if self.index.is_none() {
-                        self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
-                    }
-                    let t = Instant::now();
-                    let tile = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), &view, input.fonts);
-                    work.raster_ns += t.elapsed().as_nanos() as u64;
-                    let content = match tile.data.first() {
-                        Some(&p) if tile.data.iter().all(|&q| q == p) => Content::Solid(p),
-                        _ => Content::Pixels(Arc::new(tile.data)),
+                    let data = full.remove(&key).expect("rastered");
+                    let content = match data.first() {
+                        Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
+                        _ => Content::Pixels(data),
                     };
                     self.gen += 1;
                     self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
@@ -259,12 +308,7 @@ impl TiledBase {
                 let mut patched = false;
                 if !rastered {
                     if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).and_then(|t| t.dirty.take()) {
-                        if self.index.is_none() {
-                            self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
-                        }
-                        let t = Instant::now();
-                        let part = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), &view, input.fonts);
-                        work.raster_ns += t.elapsed().as_nanos() as u64;
+                        let part = patch.remove(&key).expect("patched");
                         self.gen += 1;
                         let gen = self.gen;
                         let tile = self.tiles.get_mut(&key).expect("tile");
@@ -276,7 +320,7 @@ impl TiledBase {
                         let pw = (px1 - px0) as usize;
                         for r in 0..(py1 - py0) as usize {
                             let dst = (py0 as usize + r) * TILE_SIZE as usize + px0 as usize;
-                            pixels[dst..dst + pw].copy_from_slice(&part.data[r * pw..(r + 1) * pw]);
+                            pixels[dst..dst + pw].copy_from_slice(&part[r * pw..(r + 1) * pw]);
                         }
                         tile.content = Content::Pixels(Arc::new(pixels));
                         tile.gen = gen;
@@ -312,15 +356,10 @@ impl TiledBase {
                     // does not hold: raster it again.
                     if matches!(tile.content, Content::Dropped) {
                         self.tiles.remove(&key);
-                        if self.index.is_none() {
-                            self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
-                        }
-                        let t = Instant::now();
-                        let c = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), &view, input.fonts);
-                        work.raster_ns += t.elapsed().as_nanos() as u64;
-                        let content = match c.data.first() {
-                            Some(&p) if c.data.iter().all(|&q| q == p) => Content::Solid(p),
-                            _ => Content::Pixels(Arc::new(c.data)),
+                        let data = full.remove(&key).expect("rastered");
+                        let content = match data.first() {
+                            Some(&p) if data.iter().all(|&q| q == p) => Content::Solid(p),
+                            _ => Content::Pixels(data),
                         };
                         self.gen += 1;
                         self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
@@ -371,6 +410,21 @@ impl TiledBase {
             over = over.saturating_sub(TILE_BYTES);
         }
     }
+}
+
+/// Raster `jobs` (tiles of the base layer): in the raster pool with a
+/// snapshot of the fonts when there is more than one tile and the pool has
+/// threads, else one after the other on this thread with the page's own
+/// fonts. A tile the pool could not raster is rastered here.
+fn raster_jobs(use_pool: bool, index: &ItemIndex, input: &Input, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
+    let pool = RasterPool::global();
+    let here = |j: &TileJob| Arc::new(raster_tile_indexed(input.items, index, j.rect, view, input.fonts).data);
+    if use_pool && pool.threads() > 0 && jobs.len() > 1 {
+        let src = TileSource { items: input.items, index: Some(index), view: *view };
+        let (done, _) = raster_tiles(pool, &src, input.fonts, jobs);
+        return done.into_iter().zip(jobs).map(|(d, j)| d.pixels.unwrap_or_else(|_| here(j))).collect();
+    }
+    jobs.iter().map(here).collect()
 }
 
 /// Copy rows `ys` (canvas rows) of the part of `tile` within canvas columns `xs`.
