@@ -33,6 +33,18 @@ a 7 MB JSON payload) and `tests/pages/light.html`.
   and trims unused room in property and element vectors, in slices of the
   idle budget. Collections paced by allocation never run it.
 
+- Function property vectors are allocated at their exact capacity and
+  recycled, and an `arguments` object sizes its property vector once, for
+  its indices and its three fixed keys.
+- Paced compaction: on a big heap (at least 100,000 live objects after a
+  cycle) every second paced cycle is followed by the compaction pass in
+  slices, run only between tasks with no script or native frame active.
+  `RH_NO_PACED_COMPACT` turns it off.
+- A lazily compiled function no longer keeps its syntax tree after its body
+  was skipped; it is parsed again when it is first called.
+  `RH_KEEP_LAZY_TREE=1` keeps the trees. On a replay of a news front page
+  (Mac, 2026-12-17) this saved 24.4 MiB of live allocator memory (-6.8%).
+
 Mac (M5, arm64, JIT on, after a full collection, `mem_census --compact`,
 4 ms slices):
 
@@ -87,6 +99,16 @@ Phones, heavy-app.html?loop (heavy and light page alternate in one tab,
 "Before" is next-065 9c9efaf7 plus the census logging; "after" is the
 branch at the teardown commit. S8 PSS samples were too noisy (other tabs
 restore at start) to compare.
+
+## Returning freed memory
+
+Memory freed by a page does not stay in the allocator's pool. Idle ticks,
+frame removals and collections run a pool-return round
+(`alloc::pool_return_tick`): when live bytes have fallen by 8 MB below
+their high mark, or free blocks reached the pool from another thread's
+cache, at most every 2 s (30 s after a round that returned nothing), the
+reclaim thread returns fully free pages and chunks to the kernel. Other
+threads hand over their cached free blocks at their next idle tick.
 
 ## Known limits
 

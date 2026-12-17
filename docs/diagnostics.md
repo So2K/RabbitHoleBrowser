@@ -24,6 +24,9 @@ None of them logs URLs, hosts, page text or form data, except
 | `RH_FLUSH_STRESS` | Tests only: after every collection, flush the code of every idle closure. | A thread-local read per collection. |
 | `RH_NO_FLUSH`, `RH_KEEP_AST`, `RH_EAGER_COMPILE` | Turn off the release of cold compiled code, keep the syntax trees of lazy functions, compile every nested function at once. For before/after runs. | One thread-local read where used. |
 | `RH_GC_STRESS=1` / `inc`, `RH_NO_GC` | Collect at every safe point (whole, or a few incremental units), or never collect automatically. | Read once per realm. |
+| `RH_KEEP_LAZY_TREE=1`, `RH_NO_PACED_COMPACT` | Keep the syntax tree of lazily compiled functions whose body was skipped (dropped by default); turn off the compaction pass after paced collections. See [script heap memory](js-memory.md). | One thread-local read where used. |
+| `RH_EMBED_ANIM_FPS` | Animation rate of untouched cross-origin embedded frames: default 30, a number of at least 1 replaces it, `0` or `off` removes the cap. Android: `debug.rabbithole.embedfps` (adb only). | `OnceLock`. |
+| `RH_NO_IMAGE_FAST`, `RH_NO_SCALE_ANIM_QUALITY` | Image downscaling in two passes off; the quicker sampling while an image's size is animating (with the exact repaint after it settles) off. For comparison runs. | `OnceLock`. |
 | `RH_NO_IMAGE_DEFER`, `RH_NO_IMAGE_DROP` | Engine image deferral and far-pixel dropping off (see [image memory](image-memory.md)). | `OnceLock`. |
 | `RH_PAINT_PROF=1` / `2` | Numbers-only split of each paint's cost on stderr. | `OnceLock`; timers only when on. |
 | `RH_NO_DAMAGE_LAYER_REUSE`, `RH_NO_SKIP_SEND`, `RH_NO_FIXED_SCROLL_REUSE`, `RH_NO_ANIM_THROTTLE`, `RH_NO_OPAQUE_LAYER` | Turn individual painting shortcuts off for comparison runs. `RH_NO_ANIM_THROTTLE` can also be set at build time. | `OnceLock`. |

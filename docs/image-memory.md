@@ -71,6 +71,16 @@ WebGL) keep their pixels.
   `Loader::defer_offscreen_images` is the same switch for an `Engine`.
 - `RH_NO_IMAGE_DROP=1`: defer, but keep decoded pixels.
 
+## Downscaling
+
+A smooth downscale of a modest ratio is drawn in two passes (a box filter
+across, then down), with a fast path for opaque rows. While an image's drawn
+size is changing (an animated width, height or `background-size`) it is
+drawn with a quicker fixed-point bilinear sampler, and once the size has
+stayed unchanged for 200 ms it is repainted at full quality. The rounded-clip
+paths use the same samplers. `RH_NO_IMAGE_FAST` turns the two-pass
+downscale off and `RH_NO_SCALE_ANIM_QUALITY` turns the animated-size mode off.
+
 ## Not done: scaled JPEG decoding
 
 The JPEG decoder (`zune-jpeg`, behind the `image` crate) has no scaled IDCT

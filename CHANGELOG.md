@@ -14,6 +14,35 @@ another site) run at up to 30 frames per second, to save battery. Touching
 or typing in the frame lifts the limit. Video, audio and animated pictures
 are not limited, and neither is the page itself.
 
+Embedded frames: a cross-origin frame far from the screen starts only when
+the page scrolls near it. Frames that are far away, hidden or in a
+background tab are throttled (no animations, animation frames or paints),
+and a frame that is fully clipped no longer causes redraws. Each page keeps
+a limited number of live frame documents (roughly 3 to 8, by device
+memory); far frames you have not touched are unloaded and come back when
+you scroll to them. In our tests, pages with many embeds no longer have
+their renderer killed by Android. See
+[Android frames](docs/android-frames.md) and
+[multiprocess](docs/multiprocess.md).
+
+Memory: function property storage is allocated at its exact size, big
+heaps are compacted between tasks (equal strings shared, spare capacity
+trimmed), `arguments` objects are sized once, lazily compiled functions no
+longer keep their parse tree, and freed allocator pages are returned to the
+operating system after frames or tabs go away (see
+[script heap memory](docs/js-memory.md)). The collector can now also run
+inside page event tasks, `MutationObserver` callbacks and `Reflect.get`.
+
+Painting: images are downscaled faster, with a quicker mode while an
+image's size is animating and an exact repaint once it settles (see
+[image memory](docs/image-memory.md)). Partial repaints of rotated, skewed
+or scaled content on high-density screens no longer leave stale pixels.
+
+On a Samsung Galaxy A50 (2026-12-17), a page with an animated cross-site
+embed on screen, total CPU of the app and its renderers after 40 s idle
+(top-averaged samples, 2 rounds): about 330-335% with the 0.2.74 build and
+about 165-192% with the frame changes of this release.
+
 ## 0.2.74
 
 Settings has a "Performance overlay" switch (off by default). When it is

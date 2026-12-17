@@ -288,3 +288,24 @@ to 65,536 Java string units.
     surface must leave both counters unchanged. Direct taps on A should
     advance its counter to two. B should stay at zero.
 15. Finish with `adb reverse --remove tcp:8765` and stop the fixture.
+
+## Embedded frames and resources
+
+Embedded cross-site frames are costly on a phone, so the browser limits
+them. Details are in [multiprocess.md](multiprocess.md#frames-far-from-the-viewport).
+
+- A cross-origin frame far from the viewport starts only when the page
+  scrolls near it.
+- Frames that are far away, hidden or in a background tab are throttled:
+  no animation frames, CSS animation ticks or paints. A frame that is
+  fully clipped causes no redraws of the page.
+- A cross-origin frame you have not touched animates at up to 30 frames per
+  second. Input lifts the limit; the override is the property
+  `debug.rabbithole.embedfps` (adb only).
+- A page keeps at most clamp(RAM in GB + 1, 3, 8) live frame documents. Far,
+  untouched frames beyond that are unloaded and reload when you scroll back.
+  Under memory pressure all such frames are released.
+  `adb shell setprop debug.rabbithole.release <n>` triggers the pressure
+  path once, see [diagnostics](diagnostics.md).
+- In our tests, pages with many embedded frames no longer have their
+  renderer killed by Android.

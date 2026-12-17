@@ -289,8 +289,11 @@ The browser also follows the root page's scroll for cross-site frames. A frame
 more than a third of a viewport height away stops being composited, gets
 `SetActive(false)` and `Throttle(true)`: its renderer runs no animation
 frames and no CSS animation ticks (so there are no paints or frames sent) and
-batches timers to at most one a second. Only distance throttles (an empty
-clip does not). A document that is still loading, plays media, waits for a
+batches timers to at most one a second. A frame that nobody can see is
+throttled the same way whatever its distance: one that is hidden, or whose
+tab is not the visible one (a background tab). A frame whose clip is
+empty is not composited and causes no redraws of the page, but distance or
+visibility, not the clip, decides the throttle. A document that is still loading, plays media, waits for a
 fetch, XHR or socket, or received a message in the last three seconds is not
 throttled. `document.hidden` and `visibilitychange` follow the tab, not the
 frame. The distance is measured against the root document's scroll, so a frame
@@ -311,10 +314,22 @@ update, the farthest qualifying frames beyond the budget are released
 memory) releases every qualifying frame (`reason=pressure`). A released frame
 reloads when the viewport comes within a screen of it, or when a message is
 posted to it (messages wait for the load, in order); a refused reload shows
-the retry placeholder. A frame covered by an opaque element is not detected
+the retry placeholder. Freed allocator pages
+are returned to the operating system once frames are removed (see
+[script heap memory](js-memory.md#returning-freed-memory)). A frame covered by an opaque element is not detected
 yet. Known limits: cross-process frames nested under a far frame are not
 throttled by this distance (only the root's direct frames are followed), and
 the browser recomputes distances on every event-loop pass.
+
+### Animation rate of untouched embedded frames
+
+A cross-origin embedded frame that the user has not touched or typed into
+runs its CSS animation steps at up to 30 frames per second. Input to the
+frame lifts the limit. Video, audio and animated images are not stepped by
+it, and the owner page is not limited. `RH_EMBED_ANIM_FPS` overrides the
+rate on desktop (`0` or `off` removes the cap; a number of at least 1
+replaces 30); on Android the property `debug.rabbithole.embedfps` (adb only)
+does the same. See [diagnostics](diagnostics.md).
 
 ### Session checks
 
