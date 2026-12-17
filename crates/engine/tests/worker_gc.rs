@@ -140,13 +140,44 @@ fn worker_heap(engine: &Engine, page: &mut Page) -> serde_json::Value {
     heaps.into_iter().find(|h| h["realm"].as_str().unwrap_or("").contains("worker")).expect("a worker heap in the report")
 }
 
+/// Sets `RH_GC_STRESS` for a run and puts back what the environment had, even when the run panics.
+struct StressEnv(Option<std::ffi::OsString>);
+
+impl StressEnv {
+    fn set(stress: bool) -> StressEnv {
+        let inherited = std::env::var_os("RH_GC_STRESS");
+        // SAFETY: the tests of this file run one at a time (SERIAL).
+        unsafe {
+            if stress {
+                std::env::set_var("RH_GC_STRESS", "inc");
+            } else {
+                std::env::remove_var("RH_GC_STRESS");
+            }
+        }
+        StressEnv(inherited)
+    }
+}
+
+impl Drop for StressEnv {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe {
+            match self.0.take() {
+                Some(v) => std::env::set_var("RH_GC_STRESS", v),
+                None => std::env::remove_var("RH_GC_STRESS"),
+            }
+        }
+    }
+}
+
 fn run(framed: bool, stress: bool) {
     let origin = serve();
-    if stress {
-        // SAFETY: the tests of this file run one at a time (SERIAL), and the
-        // collector mode is read when a realm is made.
-        unsafe { std::env::set_var("RH_GC_STRESS", "inc") };
-    }
+    // The collector mode is read when a realm is made. A run that is not about
+    // the forced collector must not inherit one from the environment (the CI
+    // sets it for the whole suite): 1.6 million objects of garbage collected
+    // at every safe point takes minutes on a slow host, and whether it did
+    // depended on which test took the lock first. Restored at the end.
+    let _env = StressEnv::set(stress);
     let mut engine = new_engine();
     let mut page = open(&mut engine, &origin, if framed { "/framed" } else { "/page" });
     tick_until(&mut engine, &mut page, "ready", &|p| title(p).ends_with("ready"));
@@ -165,9 +196,6 @@ fn run(framed: bool, stress: bool) {
     let h = worker_heap(&engine, &mut page);
     let live = h["live_objects"].as_u64().unwrap();
     assert!(live < 100_000, "the worker's garbage was collected between tasks: {h}");
-    if stress {
-        unsafe { std::env::remove_var("RH_GC_STRESS") };
-    }
     drop(page);
     teardown_finish();
 }
