@@ -26,6 +26,7 @@
 //! channel and every primitive blends into it, so a direct premultiplied
 //! raster would be a second implementation of all of them.
 
+use super::tiled_scrollers::{scroll_diff, split_run, Piece, ScrollerPiece};
 use super::tiles::{LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate};
 use rabbithole_engine::gfx::{FontContext, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
@@ -35,7 +36,7 @@ use rabbithole_engine::layout::paint::{
     raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
-use rabbithole_engine::layout::{items_damage, DisplayItem, ItemIndex, LayerKind, StickyPatch};
+use rabbithole_engine::layout::{items_damage, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -44,8 +45,16 @@ use std::time::Instant;
 const TS: i32 = TILE_SIZE as i32;
 /// Antialiasing and glyph overhang added around damage before it is mapped to tiles.
 const DAMAGE_MARGIN: i64 = 2;
-/// Tiles of all layers past which the page is not tiled this way.
-const MAX_TILES: usize = 512;
+/// Tiles of all layers past which the page is not tiled this way. (A count of
+/// the tiles that could hold ink, not of the ones that do: most are empty.)
+const MAX_TILES: usize = 1024;
+/// Layers (plan runs and scrollers cut out of them) of one page.
+pub(super) const MAX_PIECES: usize = 48;
+/// Largest distance, in device px, of a scroller's contents from the position
+/// its tiles were rastered at: a scroller that moved further is rastered again.
+const MAX_SLIDE: i32 = 1 << 17;
+/// How far from a whole device pixel a scroll step may be and still slide the tiles.
+const PHASE_TOL: f32 = 0.01;
 
 #[derive(Clone)]
 enum Content {
@@ -58,6 +67,11 @@ enum Content {
 struct Tile {
     gen: u64,
     content: Content,
+    /// The part of the tile (grid px: x0, y0, x1, y1) that was rastered from
+    /// every item that can reach it. A scroller's tile is rastered from a
+    /// list that lacks what the page cut away (items outside the page), so
+    /// only that part may be shown later, when the window slides over it.
+    valid: [i32; 4],
 }
 
 /// What one update did, for the counters.
@@ -105,6 +119,19 @@ struct Run {
     page_layer: Option<(Arc<PageLayer>, PageKey)>,
     /// Tiles of this run were rastered since `page_layer` was made.
     version: u64,
+    /// A scroller cut out of a plan run (its items hold the scroller's contents).
+    scroller: Option<ScrollerRun>,
+}
+
+/// Where a scroller's tiles were rastered.
+#[derive(Clone, Copy)]
+struct ScrollerRun {
+    /// The scroll offset (CSS px) the tiles' grid is anchored at.
+    base: (f32, f32),
+    /// The offset of the items the run holds.
+    at: (f32, f32),
+    /// The scroller's items inside the run's items.
+    inner: (usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -112,6 +139,7 @@ struct PageKey {
     version: u64,
     origin: (i32, i32),
     size: (u32, u32),
+    offset: (i32, i32),
     motion: LayerMotion,
 }
 
@@ -145,6 +173,10 @@ pub(super) struct LayerInput<'a> {
     pub viewport_dev: (u32, u32),
     /// The page canvas' window on the page's grid.
     pub canvas: Window,
+    /// The scroll containers of the display list (the plan's runs are cut around them).
+    pub scrollers: &'a [ScrollerSpan],
+    /// The size of the document (CSS px): what the list's items are culled against.
+    pub content: (f32, f32),
     /// Page scroll and viewport in CSS px (a sticky box's place).
     pub page_scroll: (f32, f32),
     pub viewport_css: (f32, f32),
@@ -152,8 +184,13 @@ pub(super) struct LayerInput<'a> {
 
 /// One run after an update: what a frame needs of it.
 pub(super) struct RunFrame {
+    /// The run (a plan run or a scroller cut out of one) the layer shows.
+    pub run: usize,
     pub kind: TileLayerKind,
     pub window: Window,
+    /// Where the window's corner lies on the frame (device px): zero for a
+    /// run's own window, the scroller's box for a scroller.
+    pub offset: (i32, i32),
     pub sticky: Option<StickyAnchor>,
     pub motion: LayerMotion,
 }
@@ -201,7 +238,9 @@ impl TiledLayers {
                 return Err(Decline::Whole);
             }
             let (w, h) = if *kind == LayerKind::Fixed { input.viewport_dev } else { input.canvas.size };
-            tiles += ((w as usize).div_ceil(TILE_SIZE as usize) + 1) * ((h as usize).div_ceil(TILE_SIZE as usize) + 1);
+            // A scroller cut out of the run is a layer of its own (the window of the run at most, twice more for the pieces around it).
+            let cuts = if scrollers_on() { input.scrollers.iter().filter(|s| s.item >= range.start && s.end < range.end).map(|s| s.id).collect::<std::collections::HashSet<_>>().len().min(8) } else { 0 };
+            tiles += ((w as usize).div_ceil(TILE_SIZE as usize) + 1) * ((h as usize).div_ceil(TILE_SIZE as usize) + 1) * (1 + 2 * cuts);
         }
         if tiles > MAX_TILES {
             return Err(Decline::Size);
@@ -209,22 +248,39 @@ impl TiledLayers {
         Ok(())
     }
 
-    /// Bring every run's tiles up to date. Returns, per run, its window
+    /// Bring every run's tiles up to date. Returns, per layer, its window
     /// and motion; the tiles are read with [`TiledLayers::updates`] and
-    /// [`TiledLayers::page_layer`].
+    /// [`TiledLayers::page_layer`]. A plan run that holds scrollers is cut
+    /// into pieces (the scrollers and what is around them), each of them a
+    /// run of its own.
     pub fn update(&mut self, input: &LayerInput, work: &mut LayerWork) -> Vec<RunFrame> {
+        let cut = scrollers_on() && !input.scrollers.is_empty();
+        let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
+        for (n, (kind, range)) in input.runs.iter().enumerate() {
+            let items = &input.items[range.clone()];
+            if cut {
+                // Room for this run's pieces, leaving one for each run after it.
+                let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
+                pieces.extend(split_run(*kind, items, range.start, input.scrollers, left.max(1)));
+            } else {
+                pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Borrowed(items), scroller: None });
+            }
+        }
         // Runs are matched by position and kind; any other plan starts over.
-        let same_plan = self.runs.len() == input.runs.len() && self.runs.iter().zip(input.runs).all(|(r, (k, _))| r.kind == *k);
+        let same_plan = self.runs.len() == pieces.len() && self.runs.iter().zip(&pieces).all(|(r, p)| r.kind == p.kind && r.scroller.is_some() == p.scroller.is_some());
         if !same_plan {
             self.runs.clear();
         }
-        let mut frames = Vec::with_capacity(input.runs.len());
-        for (i, (kind, range)) in input.runs.iter().enumerate() {
+        let mut frames = Vec::with_capacity(pieces.len());
+        for (i, piece) in pieces.into_iter().enumerate() {
             if self.runs.len() <= i {
-                self.runs.push(Run { kind: *kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Vec::new(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0 });
+                self.runs.push(Run { kind: piece.kind, key: RunKey { kind: 255, width: 0, scale: 0.0, fonts: (0, 0) }, items: Vec::new(), index: None, tiles: HashMap::new(), base: None, page_layer: None, version: 0, scroller: None });
             }
-            let f = self.update_run(i, *kind, &input.items[range.clone()], input, work);
-            frames.push(f);
+            let f = match piece.scroller {
+                Some(sc) => self.update_scroller(i, piece.items, sc, input, work),
+                None => Some(self.update_run(i, piece.kind, &piece.items, input, work)),
+            };
+            frames.extend(f);
         }
         self.totals.rastered += work.rastered;
         self.totals.reused += work.reused;
@@ -352,7 +408,7 @@ impl TiledLayers {
                     LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
                 };
                 self.gen += 1;
-                run.tiles.insert((col, row), Tile { gen: self.gen, content });
+                run.tiles.insert((col, row), Tile { gen: self.gen, content, valid: [col * TS, row * TS, col * TS + TS, row * TS + TS] });
             }
             // (Empty tiles count as new generations too: a frame lists only tiles with ink, so an
             // emptied tile changes what is listed.)
@@ -362,12 +418,167 @@ impl TiledLayers {
             }
             work.raster_ns += t.elapsed().as_nanos() as u64;
         }
-        RunFrame { kind: match kind { LayerKind::Fixed => TileLayerKind::Fixed, LayerKind::Scroll => TileLayerKind::Scroller, _ => TileLayerKind::Sticky }, window, sticky: anchor, motion }
+        RunFrame { run: i, kind: match kind { LayerKind::Fixed => TileLayerKind::Fixed, LayerKind::Scroll => TileLayerKind::Scroller, _ => TileLayerKind::Sticky }, window, offset: (0, 0), sticky: anchor, motion }
+    }
+
+    /// A scroller's tiles: a grid anchored to its contents and a window, the
+    /// scroller's box, that slides over it as the scroller scrolls. The tiles
+    /// a step leaves under the window keep their pixels; the ones it exposes
+    /// (and the ones that changed) are rastered again. A step that is not a
+    /// whole number of device pixels, or an item list that cannot be lined up
+    /// with the last one, starts the grid over.
+    fn update_scroller(&mut self, i: usize, items: std::borrow::Cow<[DisplayItem]>, sc: ScrollerPiece, input: &LayerInput, work: &mut LayerWork) -> Option<RunFrame> {
+        let s = input.scale;
+        let fixed = self.runs[i].kind == LayerKind::Fixed;
+        // The window: the box in whole device px, inside what the run shows.
+        let (cx0, cy0) = ((sc.clip.x * s).floor() as i64, (sc.clip.y * s).floor() as i64);
+        let (cx1, cy1) = ((sc.clip.right() * s).ceil() as i64, (sc.clip.bottom() * s).ceil() as i64);
+        let (rx0, ry0, rx1, ry1) = if fixed {
+            (0i64, 0i64, input.viewport_dev.0 as i64, input.viewport_dev.1 as i64)
+        } else {
+            let o = input.canvas.origin;
+            (o.0 as i64, o.1 as i64, o.0 as i64 + input.canvas.size.0 as i64, o.1 as i64 + input.canvas.size.1 as i64)
+        };
+        let (wx0, wy0, wx1, wy1) = (cx0.max(rx0), cy0.max(ry0), cx1.min(rx1), cy1.min(ry1));
+        let run = &mut self.runs[i];
+        if wx0 >= wx1 || wy0 >= wy1 || wx1 - wx0 > 16384 || wy1 - wy0 > 16384 {
+            run.tiles.clear();
+            run.items.clear();
+            run.index = None;
+            run.scroller = None;
+            return None;
+        }
+        let key = RunKey { kind: 3, width: 0, scale: s, fonts: input.font_generation };
+        if run.key != key {
+            run.tiles.clear();
+            run.items.clear();
+            run.index = None;
+            run.scroller = None;
+            run.key = key;
+            run.version += 1;
+        }
+        let o = sc.offset;
+        // The slide since the grid was anchored, in whole device px.
+        let mut d = (0i32, 0i32);
+        let mut rebase = run.scroller.is_none();
+        if let Some(st) = run.scroller {
+            let (fx, fy) = ((o.0 - st.base.0) * s, (o.1 - st.base.1) * s);
+            let (rx, ry) = (fx.round(), fy.round());
+            if (fx - rx).abs() > PHASE_TOL || (fy - ry).abs() > PHASE_TOL || rx.abs() > MAX_SLIDE as f32 || ry.abs() > MAX_SLIDE as f32 {
+                rebase = true;
+            } else {
+                d = (rx as i32, ry as i32);
+            }
+        }
+        // What changed: everything, or these rectangles (CSS px, in the items' coordinates now).
+        let mut damage: Option<Vec<Rect>> = None;
+        if !rebase {
+            let st = run.scroller.expect("anchored");
+            let (a, b) = (st.inner, sc.inner);
+            let same_scopes = a.0 == b.0 && run.items.len() - a.1 == items.len() - b.1 && DisplayList::same_fixed_items(&run.items[..a.0], &items[..b.0]);
+            if same_scopes {
+                damage = scroll_diff(&run.items[a.0..a.1], &items[b.0..b.1], -(o.0 - st.at.0), -(o.1 - st.at.1));
+            }
+            if damage.as_ref().is_some_and(|r| r.is_empty()) && o == st.at {
+                // Nothing moved or changed: the old items stay.
+            } else {
+                run.items = items.into_owned();
+                run.index = None;
+            }
+        } else {
+            run.items = items.into_owned();
+            run.index = None;
+        }
+        match (&damage, rebase) {
+            (Some(rects), false) => {
+                if invalidate_rects(&mut run.tiles, rects, s, d) {
+                    run.version += 1;
+                }
+            }
+            _ => {
+                if !run.tiles.is_empty() {
+                    run.version += 1;
+                }
+                run.tiles.clear();
+                d = (0, 0);
+            }
+        }
+        run.scroller = Some(ScrollerRun { base: if rebase || damage.is_none() { o } else { run.scroller.map_or(o, |st| st.base) }, at: o, inner: sc.inner });
+        let origin = ((wx0 + d.0 as i64) as i32, (wy0 + d.1 as i64) as i32);
+        let size = ((wx1 - wx0) as u32, (wy1 - wy0) as u32);
+        let window = Window { origin, size };
+        // What the page's list holds, in grid px: its items outside this were cut away.
+        let cull = if fixed {
+            [0i64, 0, input.viewport_dev.0 as i64, input.viewport_dev.1 as i64]
+        } else {
+            [0i64, 0, (input.content.0 * s).ceil() as i64, (input.content.1 * s).ceil() as i64]
+        };
+        let cull = [cull[0] + d.0 as i64, cull[1] + d.1 as i64, cull[2] + d.0 as i64, cull[3] + d.1 as i64];
+        let (col0, row0) = (origin.0.div_euclid(TS), origin.1.div_euclid(TS));
+        let (col1, row1) = ((origin.0 + size.0 as i32 - 1).div_euclid(TS), (origin.1 + size.1 as i32 - 1).div_euclid(TS));
+        run.tiles.retain(|&(c, r), _| c >= col0 && c <= col1 && r >= row0 && r <= row1);
+        let win = [origin.0, origin.1, origin.0 + size.0 as i32, origin.1 + size.1 as i32];
+        let mut jobs: Vec<TileJob> = Vec::new();
+        let mut tags: Vec<(i32, i32)> = Vec::new();
+        for row in row0..=row1 {
+            for col in col0..=col1 {
+                let t = [col * TS, row * TS, col * TS + TS, row * TS + TS];
+                let need = [t[0].max(win[0]), t[1].max(win[1]), t[2].min(win[2]), t[3].min(win[3])];
+                if let Some(tile) = run.tiles.get(&(col, row)) {
+                    let v = tile.valid;
+                    if v[0] <= need[0] && v[1] <= need[1] && v[2] >= need[2] && v[3] >= need[3] {
+                        work.reused += 1;
+                        continue;
+                    }
+                }
+                jobs.push(TileJob { rect: TileRect::new(t[0], t[1], TILE_SIZE, TILE_SIZE), priority: Priority::Fixed });
+                tags.push((col, row));
+            }
+        }
+        if !jobs.is_empty() {
+            let t0 = Instant::now();
+            if run.index.is_none() {
+                run.index = Some(Arc::new(ItemIndex::build_items(&run.items, &[])));
+            }
+            let index = run.index.clone().expect("index");
+            let view = TileView::layer(s, (d.0 as f32, d.1 as f32));
+            let pixels = raster(&run.items, &index, input.fonts, &view, &jobs);
+            let mut any = false;
+            for ((col, row), px) in tags.into_iter().zip(pixels) {
+                let t = [col * TS, row * TS, col * TS + TS, row * TS + TS];
+                let known = [t[0].max(cull[0] as i32), t[1].max(cull[1] as i32), t[2].min(cull[2] as i32), t[3].min(cull[3] as i32)];
+                let seen = [t[0].max(win[0]), t[1].max(win[1]), t[2].min(win[2]), t[3].min(win[3])];
+                let valid = [known[0].min(seen[0]), known[1].min(seen[1]), known[2].max(seen[2]), known[3].max(seen[3])];
+                let content = match LayerTile::classify(Arc::try_unwrap(px).unwrap_or_else(|a| (*a).clone())) {
+                    LayerTile::Empty => { work.empty += 1; Content::Empty }
+                    LayerTile::Solid(p) => { work.rastered += 1; any = true; Content::Solid(p) }
+                    LayerTile::Pixels(v) => { work.rastered += 1; any = true; Content::Pixels(Arc::new(v)) }
+                };
+                self.gen += 1;
+                run.tiles.insert((col, row), Tile { gen: self.gen, content, valid });
+            }
+            run.version += 1;
+            if any {
+                work.runs_rastered += 1;
+            }
+            work.raster_ns += t0.elapsed().as_nanos() as u64;
+        }
+        Some(RunFrame {
+            run: i,
+            kind: if fixed { TileLayerKind::Fixed } else { TileLayerKind::Scroller },
+            window,
+            offset: (
+                (wx0 - if fixed { 0 } else { input.canvas.origin.0 as i64 }) as i32,
+                (wy0 - if fixed { 0 } else { input.canvas.origin.1 as i64 }) as i32,
+            ),
+            sticky: None,
+            motion: if fixed { LayerMotion::Fixed } else { LayerMotion::Scroll },
+        })
     }
 
     /// The tiles of run `i` with ink, as a frame lists them for layer `id`.
-    pub fn updates(&self, i: usize, id: u16) -> Vec<TileUpdate> {
-        let Some(run) = self.runs.get(i) else { return Vec::new() };
+    pub fn updates(&self, f: &RunFrame, id: u16) -> Vec<TileUpdate> {
+        let Some(run) = self.runs.get(f.run) else { return Vec::new() };
         let mut out = Vec::new();
         for (&(col, row), t) in &run.tiles {
             let data = match &t.content {
@@ -384,9 +595,9 @@ impl TiledLayers {
     }
 
     /// Run `i` as a `PageLayer` over the window `f` (the same Arc while nothing changed).
-    pub fn page_layer(&mut self, i: usize, f: &RunFrame) -> Option<Arc<PageLayer>> {
-        let run = self.runs.get_mut(i)?;
-        let key = PageKey { version: run.version, origin: f.window.origin, size: f.window.size, motion: f.motion };
+    pub fn page_layer(&mut self, f: &RunFrame) -> Option<Arc<PageLayer>> {
+        let run = self.runs.get_mut(f.run)?;
+        let key = PageKey { version: run.version, origin: f.window.origin, size: f.window.size, offset: f.offset, motion: f.motion };
         if let Some((l, k)) = &run.page_layer {
             if *k == key {
                 return (!l.is_empty()).then(|| l.clone());
@@ -398,15 +609,42 @@ impl TiledLayers {
             Some(Content::Pixels(a)) => TileRef::Pixels(a),
             _ => TileRef::Empty,
         });
-        let layer = Arc::new(layer);
+        let layer = Arc::new(if f.offset == (0, 0) { layer } else { layer.offset_by(f.offset.0 as f32, f.offset.1 as f32) });
         run.page_layer = Some((layer.clone(), key));
         (!layer.is_empty()).then_some(layer)
     }
 
     /// The `LayerInfo` of run `i` as layer `id` of a tree.
     pub fn info(&self, f: &RunFrame, id: u16) -> LayerInfo {
-        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: (0, 0), opaque: false, sticky: f.sticky }
+        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: f.offset, opaque: false, sticky: f.sticky }
     }
+}
+
+/// Drop the tiles the rectangles (CSS px in the run's items' coordinates;
+/// `shift` device px to the grid) touch. Returns whether any was dropped.
+fn invalidate_rects(tiles: &mut HashMap<(i32, i32), Tile>, rects: &[Rect], s: f32, shift: (i32, i32)) -> bool {
+    let before = tiles.len();
+    let sd = s as f64;
+    for r in rects {
+        if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
+            tiles.clear();
+            return true;
+        }
+        let (x0, y0) = ((r.x as f64 * sd).floor() as i64 + shift.0 as i64 - DAMAGE_MARGIN, (r.y as f64 * sd).floor() as i64 + shift.1 as i64 - DAMAGE_MARGIN);
+        let (x1, y1) = ((r.right() as f64 * sd).ceil() as i64 + shift.0 as i64 + DAMAGE_MARGIN, (r.bottom() as f64 * sd).ceil() as i64 + shift.1 as i64 + DAMAGE_MARGIN);
+        let (c0, c1) = (x0.div_euclid(TS as i64), (x1 - 1).div_euclid(TS as i64));
+        let (r0, r1) = (y0.div_euclid(TS as i64), (y1 - 1).div_euclid(TS as i64));
+        if (c1 - c0 + 1).saturating_mul(r1 - r0 + 1) > 4096 {
+            tiles.clear();
+            return true;
+        }
+        for row in r0..=r1 {
+            for col in c0..=c1 {
+                tiles.remove(&(col as i32, row as i32));
+            }
+        }
+    }
+    tiles.len() != before
 }
 
 /// Raster `jobs` of a layer's run: in the raster pool when there is more
@@ -438,4 +676,23 @@ pub(super) fn layers_on() -> bool {
         _ => {}
     }
     super::tiled::base_on() && rabbithole_engine::tiles::feature("LAYERS")
+}
+
+static SCROLLERS_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: force the tiled scrollers on or off (`None`: as the environment says).
+#[cfg(test)]
+pub(super) fn set_scrollers_test_override(on: Option<bool>) {
+    SCROLLERS_TEST.store(match on { None => 0, Some(true) => 1, Some(false) => 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Are overflow scrollers layers of their own when the layers are tiled
+/// (not switched off by `RH_TILES_NO_SCROLLERS=1`)?
+pub(super) fn scrollers_on() -> bool {
+    match SCROLLERS_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    rabbithole_engine::tiles::feature("SCROLLERS")
 }

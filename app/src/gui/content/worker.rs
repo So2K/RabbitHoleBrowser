@@ -2190,7 +2190,9 @@ impl Worker {
         let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
             && !no_page_layers();
         let plan_t = scrollstats::start();
-        let plan = if layered { page.display_list.layer_plan() } else { Err("no-fixed") };
+        // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
+        let plan_limit = if self.tiled_layers_on && self.tiled_base && !cfg!(target_os = "android") { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
+        let plan = if layered { page.display_list.layer_plan_with_limit(plan_limit) } else { Err("no-fixed") };
         // A transparent, viewport-sized container says little about the
         // ink in it. Stage its fixed runs before splitting the base. This
         // lets a separate sticky bar keep its motion on a sparse page.
@@ -2299,6 +2301,8 @@ impl Worker {
                 scale: s,
                 viewport_dev: (w, self.view.height),
                 canvas: tiled_layers::Window { origin: ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32), size: (w, h) },
+                scrollers: &page.display_list.scrollers,
+                content: (page.content_width(), page.content_height()),
                 page_scroll: page.page_scroll,
                 viewport_css: (page.viewport.width, page.viewport.height),
             };
@@ -2587,8 +2591,8 @@ impl Worker {
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
-                for (i, f) in frames.iter().enumerate() {
-                    if let Some(l) = self.layer_tiles.page_layer(i, f) {
+                for f in frames.iter() {
+                    if let Some(l) = self.layer_tiles.page_layer(f) {
                         layers.push(l);
                     }
                 }
@@ -2889,7 +2893,7 @@ impl Worker {
                 let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }];
                 for (i, f) in tile_layers.iter().flatten().enumerate() {
                     infos.push(self.layer_tiles.info(f, i as u16 + 1));
-                    updates.extend(self.layer_tiles.updates(i, i as u16 + 1));
+                    updates.extend(self.layer_tiles.updates(f, i as u16 + 1));
                 }
                 super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
                     layers: infos,

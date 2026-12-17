@@ -440,12 +440,13 @@ impl TiledFrame {
                 _ => LayerMotion::Scroll,
             };
             let (w, h) = info.size_dev;
-            let origin = (info.origin_dev.0 - info.offset_dev.0, info.origin_dev.1 - info.offset_dev.1);
-            let layer = PageLayer::from_tile_rows(w, h, origin, TILE_SIZE, motion, |c, r| match self.tile(TileKey { layer: i as u16, col: c, row: r }).map(|u| &u.data) {
+            // The window's pixels, placed at its corner's position on the frame.
+            let layer = PageLayer::from_tile_rows(w, h, info.origin_dev, TILE_SIZE, motion, |c, r| match self.tile(TileKey { layer: i as u16, col: c, row: r }).map(|u| &u.data) {
                 Some(TileData::Solid(p)) => TileRef::Solid(*p),
                 Some(TileData::Pixels(b)) => TileRef::Pixels(b.as_slice()),
                 _ => TileRef::Empty,
             });
+            let layer = if info.offset_dev == (0, 0) { layer } else { layer.offset_by(info.offset_dev.0 as f32, info.offset_dev.1 as f32) };
             if !layer.is_empty() {
                 out.push(Arc::new(layer));
             }

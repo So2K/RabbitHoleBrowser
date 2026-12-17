@@ -9,7 +9,7 @@ use crate::gui::content::tiles::TileLayerKind;
 use rabbithole_engine::gfx::{Canvas, Rect};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Mode {
+pub(super) enum Mode {
     /// Layers as `PageLayer` bands over a tiled base.
     Bands,
     /// Layers as tiles, composited into bands for the frame.
@@ -18,18 +18,24 @@ enum Mode {
     Wire,
 }
 
-struct Shot {
-    px: Vec<u32>,
-    frame: Frame,
+pub(super) struct Shot {
+    pub px: Vec<u32>,
+    pub frame: Frame,
     /// Tiles of layers rastered, and paints that showed tiled layers, since the step before.
-    layer_tiles: u64,
-    layer_paints: u64,
-    layer_rasters: u64,
+    pub layer_tiles: u64,
+    pub layer_paints: u64,
+    pub layer_rasters: u64,
 }
 
 fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> {
+    run_with(tab, html, dev, mode, steps, None)
+}
+
+/// [`run`] with the tiled scrollers forced on or off (`None`: as the environment says).
+pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step], scrollers: Option<bool>) -> Vec<Shot> {
     rabbithole_engine::tiles::set_test_override(Some(true));
     super::super::tiled_layers::set_layers_test_override(Some(mode != Mode::Bands));
+    super::super::tiled_layers::set_scrollers_test_override(scrollers);
     super::super::tiled::set_transport_test_override(Some(mode == Mode::Wire));
     let (sink, rx) = sink_raw();
     let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
@@ -52,6 +58,11 @@ fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> 
                 h.send(ToContent::Scroll { x: 0.0, y });
                 at = (0.0, y);
             }
+            // `@touch:dy`: the scroll container under (100, 200) CSS px scrolls by dy CSS px.
+            Step::Eval(src) if src.starts_with("@touch:") => {
+                let dy: f32 = src["@touch:".len()..].parse().expect("a number");
+                h.send(ToContent::TouchScroll { x: 100.0, y: 200.0, dx: 0.0, dy });
+            }
             Step::Eval(src) => h.send(ToContent::Eval(src.into())),
             Step::Burst(_) => unreachable!("not used here"),
         }
@@ -62,21 +73,46 @@ fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> 
     }
     rabbithole_engine::tiles::set_test_override(None);
     super::super::tiled_layers::set_layers_test_override(None);
+    super::super::tiled_layers::set_scrollers_test_override(None);
     super::super::tiled::set_transport_test_override(None);
     shots
 }
 
 /// The same pixels at every step in the three modes. Returns the shots of the wire run.
 fn all_modes(tab: u64, name: &str, html: &str, dev: Dev, steps: &[Step]) -> Vec<Shot> {
+    all_modes_with(tab, name, html, dev, steps, None, 0)
+}
+
+/// The largest difference of one channel between two pixel rows, and how many pixels differ.
+pub(super) fn max_delta(a: &[u32], b: &[u32]) -> (u32, usize) {
+    let (mut m, mut n) = (0u32, 0usize);
+    for (p, q) in a.iter().zip(b) {
+        if p != q {
+            n += 1;
+            for sh in [0, 8, 16] {
+                m = m.max(((p >> sh) & 255).abs_diff((q >> sh) & 255));
+            }
+        }
+    }
+    (m, n)
+}
+
+/// [`all_modes`] with the scrollers forced and a channel difference of up to `tol` accepted
+/// (a layer composited over what is below rounds once more than a raster over it).
+pub(super) fn all_modes_with(tab: u64, name: &str, html: &str, dev: Dev, steps: &[Step], scrollers: Option<bool>, tol: u32) -> Vec<Shot> {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let bands = run(tab, html, dev, Mode::Bands, steps);
-    let compose = run(tab + 1, html, dev, Mode::Compose, steps);
-    let wire = run(tab + 2, html, dev, Mode::Wire, steps);
+    let bands = run_with(tab, html, dev, Mode::Bands, steps, scrollers);
+    let compose = run_with(tab + 1, html, dev, Mode::Compose, steps, scrollers);
+    let wire = run_with(tab + 2, html, dev, Mode::Wire, steps, scrollers);
     for (i, ((a, b), c)) in bands.iter().zip(&compose).zip(&wire).enumerate() {
         eprintln!("layer_tiles {name} step {i}: layer tiles rastered compose {} wire {} (paints {} {}), bands raster events {}", b.layer_tiles, c.layer_tiles, b.layer_paints, c.layer_paints, a.layer_rasters);
         assert_eq!(a.layer_paints, 0, "{name} step {i}: the band run tiled layers");
-        assert_eq!(a.px, b.px, "{name} step {i}: bands vs composed tiles: {}", diff(&a.px, &b.px, dev.0));
-        assert_eq!(a.px, c.px, "{name} step {i}: bands vs wire tiles: {}", diff(&a.px, &c.px, dev.0));
+        assert_eq!(b.px, c.px, "{name} step {i}: composed vs wire tiles: {}", diff(&b.px, &c.px, dev.0));
+        let (m, n) = max_delta(&a.px, &b.px);
+        eprintln!("layer_tiles {name} step {i}: bands vs tiles {n} px differ, max delta {m}");
+        assert!(m <= tol, "{name} step {i}: bands vs composed tiles: {}", diff(&a.px, &b.px, dev.0));
+        let (m, _) = max_delta(&a.px, &c.px);
+        assert!(m <= tol, "{name} step {i}: bands vs wire tiles: {}", diff(&a.px, &c.px, dev.0));
     }
     wire
 }
