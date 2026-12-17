@@ -16,6 +16,7 @@ use rabbithole_engine::consent::{ConsentDriver, ConsentReport, ConsentStep};
 use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, ScriptOutcome};
 
 use super::frame::{Frame, Pixels, VideoLayer};
+use super::tiled;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
 use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
@@ -250,6 +251,13 @@ pub(crate) struct PaintStats {
     pub fast_scale_paints: u64,
     /// Repaints at full quality dropped the pixel caches (an animated scale settled).
     pub scale_cache_drops: u64,
+    /// Tiles rastered, and tiles of the canvas found up to date (`RH_TILES`).
+    pub tiles_rastered: u64,
+    pub tiles_reused: u64,
+    /// Time spent rastering tiles (ns).
+    pub tile_nanos: u64,
+    /// Paints whose base canvas was made from tiles.
+    pub tiled_paints: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -398,6 +406,10 @@ struct Worker {
     scale_anim_until: Option<Instant>,
     /// Items per image at the last paint (a changed count restarts that image's tracking).
     image_counts: std::collections::HashMap<usize, u32>,
+    /// The tiled base layer (`RH_TILES=1`): the tiles the base canvas is composited from.
+    tiles: tiled::TiledBase,
+    /// Is the base layer made from tiles? Read once, when the tab starts.
+    tiled_base: bool,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -500,6 +512,8 @@ impl Worker {
             fast_images_active: false,
             scale_anim_until: None,
             image_counts: Default::default(),
+            tiles: tiled::TiledBase::new(),
+            tiled_base: tiled::base_on(),
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -2220,7 +2234,81 @@ impl Worker {
         // device rows repainted. Layers anchored to the document follow.
         let mut update: Option<(i64, Vec<Rect>)> = None;
         let mut old_origin = None;
-        if let Some(c) = self.cache.take() {
+        // The base canvas from tiles: pages whose base does not move with the
+        // scroll, that need nothing a tile cannot see, at a whole device origin.
+        let tiled_ok = reusable && self.tiled_base && base_end > 0
+            && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3
+            && !tiled::needs_whole_paint(&page.display_list.items[..base_end]);
+        let mut fresh_tiled: Option<Canvas> = None;
+        if !tiled_ok {
+            // Painted another way: what the tiles hold is out of date.
+            self.tiles.reset();
+        }
+        if tiled_ok {
+            let dev_origin = ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32);
+            let mut canvas = None;
+            let mut reuse = None;
+            let mut damage = None;
+            if let Some(c) = self.cache.take() {
+                old_origin = Some(c.origin);
+                let same = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
+                    && c.canvas.width() == w && c.canvas.height() == h && c.origin.0 == origin.0
+                    && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
+                if same {
+                    let dy = (dev_origin.1 - (c.origin.1 * s).round() as i32) as i64;
+                    damage = self.engine.paint_damage_since(page, c.origin)
+                        .map(|d| d.into_iter().map(|r| Rect::new(r.x + c.origin.0, r.y + c.origin.1, r.w, r.h)).collect::<Vec<_>>());
+                    pp.reason = if damage.is_some() { "tiles" } else { "tiles-damage-none" };
+                    pp.dy = dy;
+                    let mut cv = c.canvas.into_canvas();
+                    if dy.unsigned_abs() < h as u64 {
+                        shift_rows(&mut cv, dy);
+                        reuse = Some(dy);
+                    }
+                    canvas = Some(cv);
+                } else {
+                    pp.reason = "tiles-incompatible";
+                    canvas = c.canvas.into_spare();
+                }
+            }
+            let sticky: Vec<usize> = page.display_list.sticky.iter().map(|p| p.item).filter(|&i| i < base_end).collect();
+            let input = tiled::Input {
+                items: &page.display_list.items[..base_end],
+                sticky,
+                fonts: &page.fonts,
+                scale: s,
+                origin: dev_origin,
+                size: (w, h),
+                background,
+                damage: if reuse.is_some() { damage } else { None },
+                focus_row: ((sy + vp.height / 2.0) * s) as i32,
+            };
+            let out = self.tiles.update(canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)), reuse, &input);
+            scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
+            scrollstats::add(Stat::TilesReused, out.work.reused as u64);
+            scrollstats::add(Stat::TileRasterUs, out.work.raster_ns / 1000);
+            self.paint_stats.tiles_rastered += out.work.rastered as u64;
+            self.paint_stats.tiles_reused += out.work.reused as u64;
+            self.paint_stats.tile_nanos += out.work.raster_ns;
+            self.paint_stats.tiled_paints += 1;
+            match reuse {
+                Some(dy) => {
+                    let area: f32 = out.regions.iter().map(|r| r.w * r.h).sum();
+                    pp.area = area as u64;
+                    pp.regions = out.regions.len() as u32;
+                    scrollstats::count(Stat::Partial);
+                    self.paint_stats.partial += 1;
+                    self.paint_stats.partial_area += area as u64;
+                    PARTIAL_PAINTS.fetch_add(1, Ordering::Relaxed);
+                    update = Some((dy, out.regions));
+                    partial = Some(out.canvas);
+                }
+                None => {
+                    if pp.reason.is_empty() { pp.reason = "tiles-new"; }
+                    fresh_tiled = Some(out.canvas);
+                }
+            }
+        } else if let Some(c) = self.cache.take() {
             old_origin = Some(c.origin);
             // With content that follows the scroll position the pixels can only be
             // kept while the viewport stays where it was (a video frame, a timer or an
@@ -2310,6 +2398,11 @@ impl Worker {
         if pp.reason.is_empty() { pp.reason = "no-cache"; }
         let mut cv = match partial {
             Some(c) => c,
+            None if fresh_tiled.is_some() => {
+                scrollstats::count(Stat::Full);
+                self.paint_stats.full += 1;
+                fresh_tiled.take().expect("tiled canvas")
+            }
             None => {
                 let mut cv = spare.unwrap_or_else(|| Canvas::new(w, h));
                 cv.clear(Color::WHITE);

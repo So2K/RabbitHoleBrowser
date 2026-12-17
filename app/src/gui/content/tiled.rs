@@ -1,0 +1,549 @@
+//! The tiled base layer of the page (`RH_TILES=1`, off with
+//! `RH_TILES_NO_BASE=1`).
+//!
+//! The page's base layer is cut into a grid of 256 x 256 device pixel
+//! tiles anchored at the document origin (device pixel (0, 0) of the page
+//! at the current scale). A tile is rastered from the display list (through
+//! the item index, so a tile costs what lies in it, not what lies in the
+//! page) and kept as a solid colour or as shared pixels. Scrolling moves
+//! nothing: the canvas the worker sends is a window on the grid, and only
+//! tiles the window newly reaches are rastered. A display list change
+//! invalidates the tiles its damage touches and no others.
+//!
+//! In this phase the tiles are still composited into the worker's paint
+//! canvas (the frame, the IPC and the UI are unchanged); the tile store is
+//! the structure the later phases send and upload.
+
+use rabbithole_engine::gfx::{Canvas, Color, Rect, TextRaster};
+use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
+use rabbithole_engine::layout::{DisplayItem, ItemIndex};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Margin, in device px, added around damage before it is mapped to tiles
+/// (antialiasing and glyph overhang).
+const DAMAGE_MARGIN: i64 = 2;
+
+/// Pixels of non-solid tiles one tab keeps.
+#[cfg(target_os = "android")]
+pub(super) const BUDGET_BYTES: usize = 32 << 20;
+#[cfg(not(target_os = "android"))]
+pub(super) const BUDGET_BYTES: usize = 96 << 20;
+
+const TILE_BYTES: usize = (TILE_SIZE * TILE_SIZE * 4) as usize;
+
+/// What a tile shows.
+#[derive(Clone)]
+pub(super) enum Content {
+    /// One colour all over (`0x00RRGGBB`): no pixels kept.
+    Solid(u32),
+    /// 256 x 256 opaque pixels.
+    Pixels(Arc<Vec<u32>>),
+    /// Valid, but the pixels were let go to stay within the budget (the
+    /// canvas of the last paint still shows them).
+    Dropped,
+}
+
+#[derive(Clone)]
+pub(super) struct Tile {
+    /// Counts the times a tile of this store was rastered.
+    pub gen: u64,
+    pub content: Content,
+    /// Part of the tile (tile pixels: x0, y0, x1, y1) that damage made stale
+    /// and that is rastered again at the next paint.
+    pub dirty: Option<(i32, i32, i32, i32)>,
+}
+
+/// Counters over the life of a store.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TileTotals {
+    pub rastered: u64,
+    pub reused: u64,
+    pub raster_ns: u64,
+}
+
+/// One paint's work, for the counters.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct TileWork {
+    pub rastered: u32,
+    pub reused: u32,
+    pub solid: u32,
+    pub raster_ns: u64,
+}
+
+/// The inputs of one paint of the base layer.
+pub(super) struct Input<'a> {
+    /// The base layer's items (a balanced run of the display list).
+    pub items: &'a [DisplayItem],
+    /// Positions in `items` of the sticky transforms (see `ItemIndex::build_items`).
+    pub sticky: Vec<usize>,
+    pub fonts: &'a dyn TextRaster,
+    pub scale: f32,
+    /// Device position of the canvas' top-left corner on the page.
+    pub origin: (i32, i32),
+    pub size: (u32, u32),
+    pub background: Color,
+    /// Damage in document CSS px; `None`: everything may have changed.
+    pub damage: Option<Vec<Rect>>,
+    /// Device row of the viewport's middle on the page (what the budget
+    /// keeps tiles nearest to).
+    pub focus_row: i32,
+}
+
+/// The result of a paint.
+pub(super) struct Output {
+    pub canvas: Canvas,
+    /// Device rectangles of the canvas that changed (rows exposed by the
+    /// scroll and tiles rastered). The whole canvas when it was built anew.
+    pub regions: Vec<Rect>,
+    pub work: TileWork,
+}
+
+pub(super) struct TiledBase {
+    tiles: HashMap<(i32, i32), Tile>,
+    scale: f32,
+    background: Color,
+    /// Where the canvas of the last paint lay on the page.
+    canvas_origin: Option<(i32, i32)>,
+    index: Option<ItemIndex>,
+    gen: u64,
+    pub totals: TileTotals,
+}
+
+impl TiledBase {
+    pub fn new() -> TiledBase {
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, gen: 0, totals: TileTotals::default() }
+    }
+
+    /// Forget every tile (the page was painted another way, or changed beyond
+    /// what damage can tell).
+    pub fn reset(&mut self) {
+        self.tiles.clear();
+        self.canvas_origin = None;
+        self.index = None;
+    }
+
+    /// Where the canvas of the last paint lay on the page.
+    pub fn canvas_origin(&self) -> Option<(i32, i32)> {
+        self.canvas_origin
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tiles.is_empty()
+    }
+
+    /// Tiles held (tests, diagnostics).
+    pub fn len(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// Bytes of pixels held.
+    pub fn bytes(&self) -> usize {
+        self.tiles.values().filter(|t| matches!(t.content, Content::Pixels(_))).count() * TILE_BYTES
+    }
+
+    /// Bring the tiles under the canvas up to date and the canvas with them.
+    /// `canvas` holds the pixels of the previous paint already moved to the
+    /// new origin (`reuse`: the rows it moved by), or is any canvas of the
+    /// right size (`reuse` is `None`: it is filled completely).
+    pub fn update(&mut self, mut canvas: Canvas, reuse: Option<i64>, input: &Input) -> Output {
+        let ts = TILE_SIZE as i32;
+        let (w, h) = input.size;
+        let (x0, y0) = input.origin;
+        let mut reuse = reuse.filter(|_| self.canvas_origin.is_some());
+        if self.scale != input.scale || self.background != input.background {
+            self.reset();
+            reuse = None;
+        }
+        self.scale = input.scale;
+        self.background = input.background;
+        if reuse.is_none() {
+            // Dropped tiles have no pixels to put on a canvas built anew.
+            self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
+        }
+        // Tiles under the canvas.
+        let col0 = x0.div_euclid(ts);
+        let col1 = (x0 + w as i32 - 1).div_euclid(ts);
+        let row0 = y0.div_euclid(ts);
+        let row1 = (y0 + h as i32 - 1).div_euclid(ts);
+        self.tiles.retain(|&(c, r), _| c >= col0 && c <= col1 && r >= row0 && r <= row1);
+        // Damage: the tiles it touches are stale.
+        let changed = match &input.damage {
+            None => {
+                self.tiles.clear();
+                true
+            }
+            Some(d) => {
+                let mut any = false;
+                for r in d {
+                    any = true;
+                    if !(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()) {
+                        self.tiles.clear();
+                        break;
+                    }
+                    let s = input.scale as f64;
+                    let dx0 = (r.x as f64 * s).floor() as i64 - DAMAGE_MARGIN;
+                    let dy0 = (r.y as f64 * s).floor() as i64 - DAMAGE_MARGIN;
+                    let dx1 = (r.right() as f64 * s).ceil() as i64 + DAMAGE_MARGIN;
+                    let dy1 = (r.bottom() as f64 * s).ceil() as i64 + DAMAGE_MARGIN;
+                    let (c0, c1) = ((dx0.div_euclid(ts as i64)).max(col0 as i64), ((dx1 - 1).div_euclid(ts as i64)).min(col1 as i64));
+                    let (r0, r1) = ((dy0.div_euclid(ts as i64)).max(row0 as i64), ((dy1 - 1).div_euclid(ts as i64)).min(row1 as i64));
+                    for row in r0..=r1 {
+                        for col in c0..=c1 {
+                            let key = (col as i32, row as i32);
+                            // The damaged part of the tile, in tile pixels.
+                            let (tx, ty) = (col * ts as i64, row * ts as i64);
+                            let part = ((dx0 - tx).max(0) as i32, (dy0 - ty).max(0) as i32, (dx1 - tx).min(ts as i64) as i32, (dy1 - ty).min(ts as i64) as i32);
+                            let Some(t) = self.tiles.get_mut(&key) else { continue };
+                            let merged = match t.dirty {
+                                Some(d) => (d.0.min(part.0), d.1.min(part.1), d.2.max(part.2), d.3.max(part.3)),
+                                None => part,
+                            };
+                            let area = (merged.2 - merged.0) as i64 * (merged.3 - merged.1) as i64;
+                            // Little of the tile, with its pixels at hand: raster only that.
+                            // Else (or with no pixels to patch): the whole tile again.
+                            if matches!(t.content, Content::Dropped) || area * 2 > ts as i64 * ts as i64 {
+                                self.tiles.remove(&key);
+                            } else {
+                                t.dirty = Some(merged);
+                            }
+                        }
+                    }
+                }
+                any
+            }
+        };
+        if changed {
+            self.index = None;
+        }
+        // Rows of the canvas without pixels yet.
+        let exposed: Vec<(u32, u32)> = match reuse {
+            None => vec![(0, h)],
+            Some(dy) if dy > 0 => vec![(h - (dy as u32).min(h), h)],
+            Some(dy) if dy < 0 => vec![(0, ((-dy) as u32).min(h))],
+            Some(_) => Vec::new(),
+        };
+        let mut regions: Vec<Rect> = exposed.iter().map(|&(a, b)| Rect::new(0.0, a as f32, w as f32, (b - a) as f32)).collect();
+        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background };
+        let mut work = TileWork::default();
+        for row in row0..=row1 {
+            for col in col0..=col1 {
+                // The tile's rectangle on the canvas, cut to it.
+                let (tx, ty) = (col * ts, row * ts);
+                let (cx0, cy0) = ((tx - x0).max(0), (ty - y0).max(0));
+                let (cx1, cy1) = ((tx + ts - x0).min(w as i32), (ty + ts - y0).min(h as i32));
+                if cx0 >= cx1 || cy0 >= cy1 {
+                    continue;
+                }
+                let key = (col, row);
+                let mut rastered = false;
+                if !self.tiles.contains_key(&key) {
+                    if self.index.is_none() {
+                        self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
+                    }
+                    let t = Instant::now();
+                    let tile = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), &view, input.fonts);
+                    work.raster_ns += t.elapsed().as_nanos() as u64;
+                    let content = match tile.data.first() {
+                        Some(&p) if tile.data.iter().all(|&q| q == p) => Content::Solid(p),
+                        _ => Content::Pixels(Arc::new(tile.data)),
+                    };
+                    self.gen += 1;
+                    self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
+                    work.rastered += 1;
+                    rastered = true;
+                }
+                // Damage left part of the tile stale: raster just that part
+                // over the tile's pixels and show it on the canvas.
+                let mut patched = false;
+                if !rastered {
+                    if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).and_then(|t| t.dirty.take()) {
+                        if self.index.is_none() {
+                            self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
+                        }
+                        let t = Instant::now();
+                        let part = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), &view, input.fonts);
+                        work.raster_ns += t.elapsed().as_nanos() as u64;
+                        self.gen += 1;
+                        let gen = self.gen;
+                        let tile = self.tiles.get_mut(&key).expect("tile");
+                        let mut pixels = match std::mem::replace(&mut tile.content, Content::Dropped) {
+                            Content::Pixels(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
+                            Content::Solid(p) => vec![p; (TILE_SIZE * TILE_SIZE) as usize],
+                            Content::Dropped => unreachable!("dropped tiles are removed by damage"),
+                        };
+                        let pw = (px1 - px0) as usize;
+                        for r in 0..(py1 - py0) as usize {
+                            let dst = (py0 as usize + r) * TILE_SIZE as usize + px0 as usize;
+                            pixels[dst..dst + pw].copy_from_slice(&part.data[r * pw..(r + 1) * pw]);
+                        }
+                        tile.content = Content::Pixels(Arc::new(pixels));
+                        tile.gen = gen;
+                        let (bx0, bx1) = ((tx + px0 - x0).max(0), (tx + px1 - x0).min(w as i32));
+                        let (by0, by1) = ((ty + py0 - y0).max(0), (ty + py1 - y0).min(h as i32));
+                        if bx0 < bx1 && by0 < by1 {
+                            blit(&mut canvas, &self.tiles[&key], (tx, ty), (x0, y0), (bx0, bx1), (by0, by1));
+                            regions.push(Rect::new(bx0 as f32, by0 as f32, (bx1 - bx0) as f32, (by1 - by0) as f32));
+                        }
+                        work.rastered += 1;
+                        patched = true;
+                    }
+                }
+                let tile = &self.tiles[&key];
+                if matches!(tile.content, Content::Solid(_)) && rastered {
+                    work.solid += 1;
+                }
+                // What the canvas lacks of this tile: all of it when rastered,
+                // else the part in the exposed rows.
+                let rows: Vec<(i32, i32)> = if rastered {
+                    vec![(cy0, cy1)]
+                } else {
+                    exposed.iter().map(|&(a, b)| ((a as i32).max(cy0), (b as i32).min(cy1))).filter(|r| r.0 < r.1).collect()
+                };
+                if !rastered {
+                    if rows.is_empty() {
+                        if !patched {
+                            work.reused += 1;
+                        }
+                        continue;
+                    }
+                    // A tile whose pixels were let go and that the canvas
+                    // does not hold: raster it again.
+                    if matches!(tile.content, Content::Dropped) {
+                        self.tiles.remove(&key);
+                        if self.index.is_none() {
+                            self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
+                        }
+                        let t = Instant::now();
+                        let c = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), &view, input.fonts);
+                        work.raster_ns += t.elapsed().as_nanos() as u64;
+                        let content = match c.data.first() {
+                            Some(&p) if c.data.iter().all(|&q| q == p) => Content::Solid(p),
+                            _ => Content::Pixels(Arc::new(c.data)),
+                        };
+                        self.gen += 1;
+                        self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
+                        work.rastered += 1;
+                    } else if !patched {
+                        work.reused += 1;
+                    }
+                }
+                let tile = &self.tiles[&key];
+                for (ry0, ry1) in rows {
+                    blit(&mut canvas, tile, (tx, ty), (x0, y0), (cx0, cx1), (ry0, ry1));
+                }
+                if rastered {
+                    regions.push(Rect::new(cx0 as f32, cy0 as f32, (cx1 - cx0) as f32, (cy1 - cy0) as f32));
+                }
+            }
+        }
+        self.enforce_budget(input.focus_row);
+        self.canvas_origin = Some((x0, y0));
+        self.totals.rastered += work.rastered as u64;
+        self.totals.reused += work.reused as u64;
+        self.totals.raster_ns += work.raster_ns;
+        Output { canvas, regions, work }
+    }
+
+    /// Let go of the pixels of the tiles farthest from `focus_row` until the
+    /// store is within the budget.
+    fn enforce_budget(&mut self, focus_row: i32) {
+        let used = self.bytes();
+        if used <= BUDGET_BYTES {
+            return;
+        }
+        let mut far: Vec<((i32, i32), i64)> = self
+            .tiles
+            .iter()
+            .filter(|(_, t)| matches!(t.content, Content::Pixels(_)))
+            .map(|(&k, _)| (k, ((k.1 * TILE_SIZE as i32 + TILE_SIZE as i32 / 2) as i64 - focus_row as i64).abs()))
+            .collect();
+        far.sort_by_key(|&(_, d)| std::cmp::Reverse(d));
+        let mut over = used - BUDGET_BYTES;
+        for (k, _) in far {
+            if over == 0 {
+                break;
+            }
+            if let Some(t) = self.tiles.get_mut(&k) {
+                t.content = Content::Dropped;
+            }
+            over = over.saturating_sub(TILE_BYTES);
+        }
+    }
+}
+
+/// Copy rows `ys` (canvas rows) of the part of `tile` within canvas columns `xs`.
+fn blit(canvas: &mut Canvas, tile: &Tile, tile_at: (i32, i32), origin: (i32, i32), xs: (i32, i32), ys: (i32, i32)) {
+    let cw = canvas.width as usize;
+    let n = (xs.1 - xs.0) as usize;
+    for y in ys.0..ys.1 {
+        let dst = y as usize * cw + xs.0 as usize;
+        match &tile.content {
+            Content::Solid(p) => canvas.data[dst..dst + n].fill(*p),
+            Content::Pixels(px) => {
+                let (sx, sy) = ((xs.0 + origin.0 - tile_at.0) as usize, (y + origin.1 - tile_at.1) as usize);
+                let src = sy * TILE_SIZE as usize + sx;
+                canvas.data[dst..dst + n].copy_from_slice(&px[src..src + n]);
+            }
+            Content::Dropped => {}
+        }
+    }
+}
+
+/// Does the page use something a tile cannot draw alone (it reads the pixels
+/// around it, or composites planes as a whole)? Such pages are painted whole.
+pub(super) fn needs_whole_paint(items: &[DisplayItem]) -> bool {
+    use DisplayItem as D;
+    items.iter().any(|it| match it {
+        D::BackdropFilter { .. } | D::Transform3d(_) => true,
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => needs_whole_paint(items),
+        D::MaskComposite(parts) => parts.iter().any(|(items, ..)| needs_whole_paint(items)),
+        _ => false,
+    })
+}
+
+/// Is the tiled base on (`RH_TILES=1`, not switched off by `RH_TILES_NO_BASE=1`)?
+pub(super) fn base_on() -> bool {
+    rabbithole_engine::tiles::feature("BASE")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabbithole_engine::gfx::FontContext;
+    use rabbithole_engine::layout::paint::{raster_whole, TileView};
+    use rabbithole_engine::gfx::FontId;
+
+    fn items(tint: u8) -> Vec<DisplayItem> {
+        let mut v = Vec::new();
+        for i in 0..60 {
+            let y = 10.0 + i as f32 * 33.3;
+            v.push(DisplayItem::Rect { rect: Rect::new(5.5, y, 200.0 + (i % 7) as f32 * 13.0, 28.0), color: Color::rgb((i * 4) as u8, tint, 200 - i as u8), radius: if i % 3 == 0 { 6.0 } else { 0.0 } });
+            v.push(DisplayItem::Text { x: 12.3, y: y + 20.0, font: FontId(0), size: 15.0, color: Color::BLACK, text: format!("row {i}"), letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false });
+        }
+        v
+    }
+
+    /// The `size` window at device `origin` of the whole paint.
+    fn window(whole: &Canvas, origin: (i32, i32), size: (u32, u32)) -> Vec<u32> {
+        let mut out = Vec::new();
+        for y in 0..size.1 as usize {
+            let row = (origin.1 as usize + y) * whole.width as usize + origin.0 as usize;
+            out.extend_from_slice(&whole.data[row..row + size.0 as usize]);
+        }
+        out
+    }
+
+    fn run(scale: f32) {
+        let fonts = FontContext::new();
+        let size = (300u32, 700u32);
+        let items0 = items(90);
+        let tall = (2100.0 * scale) as u32;
+        let view = TileView::new(scale);
+        let whole = raster_whole(&items0, 300, tall, &view, &fonts);
+        let mut store = TiledBase::new();
+        let input = |origin: (i32, i32), damage: Option<Vec<Rect>>, list: &'static [DisplayItem]| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350 };
+        let list0: &'static [DisplayItem] = Box::leak(items0.clone().into_boxed_slice());
+        // First paint: every tile under the canvas is rastered.
+        let o0 = (0, 0);
+        let out = store.update(Canvas::new(size.0, size.1), None, &input(o0, None, list0));
+        assert_eq!(out.canvas.data, window(&whole, o0, size), "first paint");
+        let n0 = out.work.rastered;
+        assert_eq!(n0 as usize, store.len());
+        // Scroll by a few rows: only the tiles of the new row are rastered.
+        let mut canvas = out.canvas;
+        let mut at = o0;
+        for dy in [137i32, 3, -40, 311, -400, 900] {
+            let to = (0, (at.1 + dy).max(0));
+            let moved = (to.1 - at.1) as i64;
+            super::super::worker::shift_rows_for_tests(&mut canvas, moved);
+            let out = store.update(canvas, Some(moved), &input(to, Some(Vec::new()), list0));
+            assert_eq!(out.canvas.data, window(&whole, to, size), "scroll {at:?} -> {to:?}");
+            if moved.abs() < size.1 as i64 {
+                assert!(out.work.rastered <= 6, "scroll by {moved} rastered {} tiles", out.work.rastered);
+            }
+            canvas = out.canvas;
+            at = to;
+        }
+    }
+
+    #[test]
+    fn tiles_composite_to_the_whole_paint_at_scale_one() {
+        run(1.0);
+    }
+
+    #[test]
+    fn tiles_composite_to_the_whole_paint_at_a_fractional_scale() {
+        run(2.625);
+    }
+
+    #[test]
+    fn damage_rasters_only_the_tiles_it_touches() {
+        let fonts = FontContext::new();
+        let scale = 2.625;
+        let size = (300u32, 700u32);
+        let items0 = items(90);
+        let list0: &'static [DisplayItem] = Box::leak(items0.clone().into_boxed_slice());
+        // One rectangle changes colour.
+        let mut items1 = items0.clone();
+        let idx = 2 * 20;
+        let rect = match &items1[idx] {
+            DisplayItem::Rect { rect, .. } => *rect,
+            _ => unreachable!(),
+        };
+        items1[idx] = DisplayItem::Rect { rect, color: Color::rgb(250, 10, 10), radius: 0.0 };
+        let list1: &'static [DisplayItem] = Box::leak(items1.clone().into_boxed_slice());
+        let view = TileView::new(scale);
+        let tall = (2100.0 * scale) as u32;
+        let whole1 = raster_whole(&items1, 300, tall, &view, &fonts);
+        let origin = (0, (rect.y * scale) as i32 - 200);
+        let mut store = TiledBase::new();
+        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350 };
+        let first = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
+        let total = first.work.rastered;
+        assert!(total >= 6);
+        let out = store.update(first.canvas, Some(0), &mk(list1, Some(vec![rect])));
+        assert_eq!(out.canvas.data, window(&whole1, origin, size), "after the change");
+        assert!(out.work.rastered >= 1 && out.work.rastered <= 4, "{} of {total} tiles rastered", out.work.rastered);
+        assert_eq!(out.work.rastered + out.work.reused, total, "every tile of the canvas is accounted for");
+        // Nothing changed: nothing is rastered.
+        let out = store.update(out.canvas, Some(0), &mk(list1, Some(Vec::new())));
+        assert_eq!(out.work.rastered, 0);
+        assert_eq!(out.work.reused, total);
+    }
+
+    #[test]
+    fn a_tile_over_the_budget_is_let_go_and_rastered_again_when_needed() {
+        let fonts = FontContext::new();
+        let size = (300u32, 700u32);
+        let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let input = |origin: (i32, i32), damage| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin, size, background: Color::WHITE, damage, focus_row: origin.1 };
+        let whole = raster_whole(list, 300, 2100, &TileView::new(1.0), &fonts);
+        let mut store = TiledBase::new();
+        let out = store.update(Canvas::new(size.0, size.1), None, &input((0, 0), None));
+        let mut canvas = out.canvas;
+        // Let every pixel go: the canvas still shows them, and the tiles are valid.
+        for t in store.tiles.values_mut() {
+            if matches!(t.content, Content::Pixels(_)) {
+                t.content = Content::Dropped;
+            }
+        }
+        let out = store.update(canvas, Some(0), &input((0, 0), Some(Vec::new())));
+        assert_eq!(out.work.rastered, 0);
+        canvas = out.canvas;
+        // Scrolling exposes rows of dropped tiles: they are rastered again.
+        super::super::worker::shift_rows_for_tests(&mut canvas, 200);
+        let out = store.update(canvas, Some(200), &input((0, 200), Some(Vec::new())));
+        assert!(out.work.rastered > 0);
+        assert_eq!(out.canvas.data, window(&whole, (0, 200), size));
+    }
+
+    #[test]
+    fn pages_with_a_backdrop_or_a_3d_transform_are_painted_whole() {
+        let plain = vec![DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 10.0, 10.0), color: Color::BLACK, radius: 0.0 }];
+        assert!(!needs_whole_paint(&plain));
+        let backdrop = vec![DisplayItem::Isolated { bounds: Rect::new(0.0, 0.0, 10.0, 10.0), items: vec![DisplayItem::BackdropFilter { rect: Rect::new(0.0, 0.0, 10.0, 10.0), radii: rabbithole_engine::gfx::Radii::default(), filters: Vec::new(), svg: None }] }];
+        assert!(needs_whole_paint(&backdrop));
+    }
+}

@@ -5,13 +5,12 @@
 //! previous frame), and the steps are partial repaints.
 use super::*;
 use rabbithole_engine::gfx::Canvas;
-use std::sync::Mutex as StdMutex;
 
 const VIEW: (u32, u32) = (800, 600);
-const GIF: &str = "data:image/gif;base64,R0lGODlhPAAoAIAAANweHh4e3CH/C05FVFNDQVBFMi4wAwEAAAAh+QQABAAAACwAAAAAPAAoAAACMoSPqcvtD6OctNqLs968+w+G4kiW5omm6sq27gvH8kzX9o3n+s73/g8MCofEovGI1BUAACH5BAAEAAAALAAAAAA8ACgAAAIyjI+py+0Po5y02ouz3rz7D4biSJbmiabqyrbuC8fyTNf2jef6zvf+DwwKh8Si8YjUFQAAOw==";
+pub(super) const GIF: &str = "data:image/gif;base64,R0lGODlhPAAoAIAAANweHh4e3CH/C05FVFNDQVBFMi4wAwEAAAAh+QQABAAAACwAAAAAPAAoAAACMoSPqcvtD6OctNqLs968+w+G4kiW5omm6sq27gvH8kzX9o3n+s73/g8MCofEovGI1BUAACH5BAAEAAAALAAAAAA8ACgAAAIyjI+py+0Po5y02ouz3rz7D4biSJbmiabqyrbuC8fyTNf2jef6zvf+DwwKh8Si8YjUFQAAOw==";
 
-/// The switch is process-wide: scenarios take turns.
-static SWITCH: StdMutex<()> = StdMutex::new(());
+/// The switch is process-wide: scenarios take turns (with the tiled base tests too).
+use super::tiled_base::SWITCH;
 
 fn doc(body: &str) -> String {
     format!("<!doctype html><html><body style='margin:0;font:16px sans-serif'>{body}<div style='height:3000px'></div></body></html>")

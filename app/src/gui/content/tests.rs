@@ -31,6 +31,7 @@ mod scroll_events;
 mod scroll_reuse;
 mod spa;
 mod throttle;
+mod tiled_base;
 mod video_press;
 mod video_ring;
 
