@@ -172,7 +172,7 @@ fn a_page_with_fixed_content_matches_the_canvas_frames() {
         <div style='height:5000px;background:linear-gradient(#eee,#9ad);padding-top:60px'>content</div></body></html>";
     let shots = both(1350, "fixed header", html, DEV1, &[Step::Scroll(300.0), Step::Scroll(1500.0), Step::Scroll(10.0)]);
     assert!(shots.iter().all(|s| s.tiled), "a page with a fixed header was not sent as tiles");
-    assert!(shots.iter().any(|s| !s.frame.layers.is_empty()), "no fixed layer");
+    assert!(shots.iter().any(|s| !s.frame.layers.is_empty() || s.frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1)), "no fixed layer");
 }
 
 #[test]

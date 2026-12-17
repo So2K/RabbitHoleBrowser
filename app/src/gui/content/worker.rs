@@ -17,6 +17,7 @@ use rabbithole_engine::{ClickAction, ControlKind, Engine, Modifiers, Page, Scrip
 
 use super::frame::{Frame, Pixels, VideoLayer};
 use super::tiled;
+use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
 use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
@@ -270,6 +271,10 @@ pub(crate) struct PaintStats {
     pub index_builds: u64,
     /// Tiles rastered before a frame went out (the rest of `tiles_rastered` came from the background).
     pub tiles_sync: u64,
+    /// Tiles of fixed, sticky and scrolling layers rastered, and paints that showed such layers.
+    pub layer_tiles_rastered: u64,
+    pub layer_tiles_reused: u64,
+    pub tiled_layer_paints: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -297,7 +302,7 @@ struct LastSent {
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, (i32, i32), (u32, u32))>,
+    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32))>)>,
 }
 
 /// What the last frame covered.
@@ -429,6 +434,9 @@ struct Worker {
     tiled_base: bool,
     /// Do frames carry the base layer as tiles (`RH_TILES_NO_TRANSPORT=1` off)? Read once, when the tab starts.
     tile_transport: bool,
+    /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
+    tiled_layers_on: bool,
+    layer_tiles: tiled_layers::TiledLayers,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -541,6 +549,8 @@ impl Worker {
             tiles_wake: false,
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
+            tiled_layers_on: tiled_layers::layers_on(),
+            layer_tiles: tiled_layers::TiledLayers::new(),
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -2272,9 +2282,42 @@ impl Worker {
         // device rows repainted. Layers anchored to the document follow.
         let mut update: Option<(i64, Vec<Rect>)> = None;
         let mut old_origin = None;
+        // The plan's runs from tiles: each is a transparent layer with its own tile grid.
+        let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
+        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && !cfg!(target_os = "android")
+            && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3)
+        {
+            let input = tiled_layers::LayerInput {
+                items: &page.display_list.items,
+                sticky: &page.display_list.sticky,
+                runs: &p.layers,
+                fonts: &page.fonts,
+                font_generation: page.fonts.selection_generation(),
+                scale: s,
+                viewport_dev: (w, self.view.height),
+                canvas: tiled_layers::Window { origin: ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32), size: (w, h) },
+                page_scroll: page.page_scroll,
+                viewport_css: (page.viewport.width, page.viewport.height),
+            };
+            if tiled_layers::TiledLayers::check(&input).is_ok() {
+                let mut work = tiled_layers::LayerWork::default();
+                tile_layers = Some(self.layer_tiles.update(&input, &mut work));
+                self.paint_stats.layer_tiles_rastered += work.rastered as u64;
+                self.paint_stats.layer_tiles_reused += work.reused as u64;
+                self.paint_stats.layer_rasters += work.runs_rastered as u64;
+                self.paint_stats.tiled_layer_paints += 1;
+                self.paint_stats.tile_nanos += work.raster_ns;
+                scrollstats::add(Stat::TilesRastered, work.rastered as u64);
+                scrollstats::add(Stat::TilesReused, work.reused as u64);
+                scrollstats::add(Stat::TileRasterUs, work.raster_ns / 1000);
+            }
+        }
+        if tile_layers.is_none() {
+            self.layer_tiles.reset();
+        }
         // The base canvas from tiles: pages whose base does not move with the
         // scroll, that need nothing a tile cannot see, at a whole device origin.
-        let tiled_ok = reusable && self.tiled_base && base_end > 0
+        let tiled_ok = reusable && self.tiled_base && (base_end > 0 || tile_layers.is_some())
             && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3
             && !tiled::needs_whole_paint(&page.display_list.items[..base_end]);
         let mut fresh_tiled: Option<Canvas> = None;
@@ -2534,7 +2577,17 @@ impl Worker {
         let pp_layers_t = Instant::now();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
-        if let Some(plan) = &plan {
+        if let Some(frames) = &tile_layers {
+            // Tiled layers: bands over the canvas, or tiles in the frame.
+            if !transport {
+                for (i, f) in frames.iter().enumerate() {
+                    if let Some(l) = self.layer_tiles.page_layer(i, f) {
+                        layers.push(l);
+                    }
+                }
+            }
+        }
+        if let Some(plan) = plan.as_ref().filter(|_| tile_layers.is_none()) {
             let fonts = page.fonts.selection_generation();
             let viewport = (page.viewport.width, page.viewport.height);
             for (kind, range) in &plan.layers {
@@ -2809,11 +2862,18 @@ impl Worker {
             video,
             seq: self.frame_seq,
             canvas,
-            tiles: exported.take().map(|(updates, dev_origin)| super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
-                layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true }],
-                scale: s,
-                background: if page.background.a > 0 { page.background } else { Color::WHITE },
-            }), updates)),
+            tiles: exported.take().map(|(mut updates, dev_origin)| {
+                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }];
+                for (i, f) in tile_layers.iter().flatten().enumerate() {
+                    infos.push(self.layer_tiles.info(f, i as u16 + 1));
+                    updates.extend(self.layer_tiles.updates(i, i as u16 + 1));
+                }
+                super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
+                    layers: infos,
+                    scale: s,
+                    background: if page.background.a > 0 { page.background } else { Color::WHITE },
+                }), updates)
+            }),
             origin,
             scale: s,
             scroll: (sx, sy),
@@ -2839,7 +2899,7 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev)),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()

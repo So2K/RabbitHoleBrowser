@@ -16,6 +16,7 @@
 mod frame;
 mod tile_store;
 mod tiled;
+mod tiled_layers;
 pub(crate) mod tiles;
 mod worker;
 #[cfg(target_os = "android")]

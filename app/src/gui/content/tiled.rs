@@ -389,7 +389,7 @@ impl TiledBase {
             Some(_) => Vec::new(),
         };
         let mut regions: Vec<Rect> = exposed.iter().map(|&(a, b)| Rect::new(0.0, a as f32, w as f32, (b - a) as f32)).collect();
-        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background };
+        let view = TileView { scale: input.scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: input.background, layer_shift: None };
         let mut work = TileWork::default();
         // The tiles this paint rasters, all at once: whole tiles (missing, or
         // let go of and wanted again) and the stale parts of tiles. Nearest the

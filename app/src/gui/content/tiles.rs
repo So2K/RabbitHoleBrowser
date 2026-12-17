@@ -14,7 +14,8 @@
 
 use super::frame::{Pixels, PixelSource};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
-use rabbithole_engine::layout::paint::TILE_SIZE;
+use rabbithole_engine::layout::display_list::StickyAnchor;
+use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, TileRef, TILE_SIZE};
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -115,8 +116,12 @@ pub enum TileLayerKind {
     Scroller,
 }
 
-/// One layer of the tree. In this phase the tree is the base layer: fixed
-/// and sticky boxes are `PageLayer` bands over it, as before.
+/// One layer of the tree. Layer 0 is the page (opaque, `Base`). The layers
+/// above it are transparent (premultiplied ARGB, absent tiles draw nothing):
+/// `Fixed` (a grid in viewport pixels, it never moves), `Scroller`
+/// (document content above a fixed or sticky run: it moves with the page) and
+/// `Sticky` (document pixels moved by `offset_dev`, and by the change of the
+/// box's own displacement at present time, from `sticky`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayerInfo {
     pub id: u16,
@@ -130,6 +135,9 @@ pub struct LayerInfo {
     pub offset_dev: (i32, i32),
     /// Every pixel of the layer is opaque: a plain copy composites it.
     pub opaque: bool,
+    /// A sticky layer: where the box lies, to place it for a scroll the
+    /// frame was not painted at (`None` for the other kinds).
+    pub sticky: Option<StickyAnchor>,
 }
 
 impl LayerInfo {
@@ -265,6 +273,78 @@ impl TiledFrame {
         }
     }
 
+    /// Composite the transparent layer `layer` (premultiplied ARGB, source
+    /// over) onto `dst` like [`TiledFrame::blit`] copies the base: the part
+    /// of its window inside `clip` (window pixels), whose top-left corner is
+    /// at (`x`, `y`) of `dst`. Absent tiles draw nothing.
+    pub fn blend(&self, layer: usize, dst: &mut Canvas, x: i32, y: i32, clip: (i32, i32, i32, i32)) {
+        let info = &self.tree.layers[layer];
+        let (x0, y0) = info.origin_dev;
+        let (cx0, cy0, cx1, cy1) = clip;
+        let (cx0, cy0) = (cx0.max(0).max(-x), cy0.max(0).max(-y));
+        let (cx1, cy1) = (cx1.min(info.size_dev.0 as i32).min(dst.width as i32 - x), cy1.min(info.size_dev.1 as i32).min(dst.height as i32 - y));
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let dw = dst.width as usize;
+        for ((c, r), u) in self.layer_tiles(layer) {
+            let Some(u) = u else { continue };
+            let (tx, ty) = (c * TS - x0, r * TS - y0);
+            let (a0, a1) = (tx.max(cx0), (tx + TS).min(cx1));
+            let (b0, b1) = (ty.max(cy0), (ty + TS).min(cy1));
+            if a0 >= a1 || b0 >= b1 {
+                continue;
+            }
+            let n = (a1 - a0) as usize;
+            for py in b0..b1 {
+                let d = (py + y) as usize * dw + (a0 + x) as usize;
+                let out = &mut dst.data[d..d + n];
+                match &u.data {
+                    TileData::Solid(p) => out.iter_mut().for_each(|o| over(o, *p)),
+                    TileData::Pixels(b) => {
+                        let s = (py - ty) as usize * TILE_SIZE as usize + (a0 - tx) as usize;
+                        if let Some(src) = b.as_slice().get(s..s + n) {
+                            out.iter_mut().zip(src).for_each(|(o, &p)| over(o, p));
+                        }
+                    }
+                    TileData::Unchanged => {}
+                }
+            }
+        }
+    }
+
+    /// The transparent layers of the frame as `PageLayer`s (a frame sent
+    /// the old way, or shown by a peer without tiles): the bands the layer
+    /// tiles hold, moved by `offset_dev`, for the page scroll `scroll` the
+    /// frame was painted at.
+    pub fn page_layers(&self, scroll: (f32, f32)) -> Vec<Arc<PageLayer>> {
+        use rabbithole_engine::layout::StickyPatch;
+        use rabbithole_engine::style::{Edges, Length};
+        let mut out = Vec::new();
+        for (i, info) in self.tree.layers.iter().enumerate().skip(1) {
+            let motion = match (info.kind, &info.sticky) {
+                (TileLayerKind::Fixed, _) => LayerMotion::Fixed,
+                (TileLayerKind::Sticky, Some(a)) => {
+                    let [top, right, bottom, left] = a.inset.map(|v| v.map_or(Length::Auto, Length::Px));
+                    let patch = StickyPatch { item: 0, scope: 0, margin_rect: a.margin, border_rect: a.border, cb: a.container, inset: Edges { top, right, bottom, left }, bounds: a.border, port: None };
+                    LayerMotion::Sticky { patch, viewport: a.viewport, at: scroll }
+                }
+                _ => LayerMotion::Scroll,
+            };
+            let (w, h) = info.size_dev;
+            let origin = (info.origin_dev.0 - info.offset_dev.0, info.origin_dev.1 - info.offset_dev.1);
+            let layer = PageLayer::from_tile_rows(w, h, origin, TILE_SIZE, motion, |c, r| match self.tile(TileKey { layer: i as u16, col: c, row: r }).map(|u| &u.data) {
+                Some(TileData::Solid(p)) => TileRef::Solid(*p),
+                Some(TileData::Pixels(b)) => TileRef::Pixels(b.as_slice()),
+                _ => TileRef::Empty,
+            });
+            if !layer.is_empty() {
+                out.push(Arc::new(layer));
+            }
+        }
+        out
+    }
+
     /// The pixel at (`x`, `y`) of layer `layer`'s window, if the frame has it.
     #[cfg(test)]
     pub fn pixel(&self, layer: usize, x: u32, y: u32) -> Option<u32> {
@@ -313,6 +393,22 @@ impl TiledFrame {
     }
 }
 
+/// Premultiplied source-over of one pixel (what `PageLayer` composites
+/// with, bit for bit).
+#[inline]
+fn over(dst: &mut u32, src: u32) {
+    let a = src >> 24;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        *dst = src & 0xffffff;
+        return;
+    }
+    let channel = |shift: u32| (((src >> shift) & 255) + (((*dst >> shift) & 255) * (255 - a) + 127) / 255).min(255);
+    *dst = (channel(16) << 16) | (channel(8) << 8) | channel(0);
+}
+
 /// Is the tree something a frame may carry: layers numbered in order, in
 /// range, with windows of sane size and position?
 pub fn tree_valid(tree: &LayerTree) -> bool {
@@ -327,7 +423,20 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && l.origin_dev.1.unsigned_abs() <= (MAX_COORD * TS) as u32
             && l.offset_dev.0.unsigned_abs() <= 1 << 20
             && l.offset_dev.1.unsigned_abs() <= 1 << 20
+            && (l.kind == TileLayerKind::Sticky) == l.sticky.is_some()
+            && l.sticky.as_ref().map_or(true, anchor_valid)
+            && (i == 0) == (l.kind == TileLayerKind::Base)
     })
+}
+
+/// Is a sticky anchor something a frame may carry (finite, bounded numbers,
+/// a viewport with an area)?
+pub fn anchor_valid(a: &StickyAnchor) -> bool {
+    let ok = |v: f32| v.is_finite() && v.abs() <= 16_777_216.0;
+    let rect = |r: &Rect| ok(r.x) && ok(r.y) && ok(r.w) && ok(r.h) && r.w >= 0.0 && r.h >= 0.0;
+    rect(&a.border) && rect(&a.margin) && rect(&a.container)
+        && ok(a.viewport.0) && ok(a.viewport.1) && a.viewport.0 > 0.0 && a.viewport.1 > 0.0
+        && a.inset.iter().all(|v| v.map_or(true, ok))
 }
 
 /// Does `key` name a tile of the window of its layer?
@@ -351,7 +460,7 @@ mod tests {
     }
 
     fn tree(origin: (i32, i32), size: (u32, u32)) -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true }], scale: 1.0, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE })
     }
 
     fn full(tree: &Arc<LayerTree>, f: impl Fn(i32, i32) -> TileData) -> TiledFrame {

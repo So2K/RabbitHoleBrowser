@@ -333,6 +333,10 @@ impl Frame {
         if let Some(t) = f.tiles.take() {
             let fill = if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE };
             f.canvas = Arc::new(t.compose(0, fill.to_u32()));
+            // The layers above the page become bands, under the UI's own.
+            let mut layers = t.page_layers(self.scroll);
+            layers.extend(f.layers.iter().cloned());
+            f.layers = layers;
         }
         f
     }
@@ -388,7 +392,10 @@ impl Frame {
             dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
         match &self.tiles {
-            Some(t) => blit_tiled(dst, t, x as i32, y as i32, clip),
+            Some(t) => {
+                blit_tiled(dst, t, x as i32, y as i32, clip);
+                self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
+            }
             None => blit_clipped(dst, &self.canvas, x as i32, y as i32, clip),
         }
         if !self.layers.is_empty() {
@@ -410,6 +417,36 @@ impl Frame {
             return self.raster_timing.clone().map(|t| (t, "content"));
         }
         None
+    }
+
+    /// Composite the transparent layers of a tiled frame over the page, at the
+    /// places `PageLayer::position` gives the same layers: a fixed one at the
+    /// area's corner, a scrolling one with the page, a sticky one where its
+    /// box lies at `scroll` (its anchor, against the scroll the frame was
+    /// painted at). `base` is where the page window's corner is.
+    #[allow(clippy::too_many_arguments)]
+    fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, scroll: (f32, f32), s: f32) {
+        use super::tiles::TileLayerKind;
+        let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
+        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
+        let painted = ((painted.0 as i32), (painted.1 as i32));
+        for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
+            let (ox, oy) = info.offset_dev;
+            let (x, y) = match (info.kind, &info.sticky) {
+                (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
+                (TileLayerKind::Sticky, Some(a)) => {
+                    // Its viewport position, rounded like the canvas.
+                    let place = |p: (f32, f32)| {
+                        let (dx, dy) = a.offset(p);
+                        (((dx - p.0) * s).round() as i32, ((dy - p.1) * s).round() as i32)
+                    };
+                    let (now, then) = (place(scroll), place(self.scroll));
+                    (painted.0 + ox + now.0 - then.0, painted.1 + oy + now.1 - then.1)
+                }
+                _ => (base.0 + ox, base.1 + oy),
+            };
+            t.blend(i, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
+        }
     }
 
     /// Device px of a viewport `vh` CSS px tall at vertical `scroll` that the

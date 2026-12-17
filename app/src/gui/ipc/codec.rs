@@ -28,7 +28,7 @@ use std::sync::Arc;
 use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
 use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
-use rabbithole_engine::layout::StickyPatch;
+use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
 use rabbithole_engine::net::{
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
     Request, RequestHeaderValue, RequestMode, Url,
@@ -917,7 +917,7 @@ pub struct WireTile {
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
 const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1;
 /// Bytes a layer takes on the wire.
-const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1;
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1;
 
 /// Write the tile part of a tile frame: the layer tree and one entry per tile.
 pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
@@ -931,6 +931,17 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
         l.size_dev.encode(w);
         l.offset_dev.encode(w);
         l.opaque.encode(w);
+        match &l.sticky {
+            None => w.u8(0),
+            Some(a) => {
+                w.u8(1);
+                a.border.encode(w);
+                a.margin.encode(w);
+                a.container.encode(w);
+                a.viewport.encode(w);
+                for v in a.inset { v.encode(w); }
+            }
+        }
     }
     w.len(tiles.len());
     for t in tiles {
@@ -966,7 +977,17 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             3 => TileLayerKind::Scroller,
             t => return Err(WireError::Tag("TileLayerKind", t as u32)),
         };
-        layers.push(LayerInfo { id, kind, origin_dev: <(i32, i32)>::decode(r)?, size_dev: <(u32, u32)>::decode(r)?, offset_dev: <(i32, i32)>::decode(r)?, opaque: bool::decode(r)? });
+        let (origin_dev, size_dev, offset_dev, opaque) = (<(i32, i32)>::decode(r)?, <(u32, u32)>::decode(r)?, <(i32, i32)>::decode(r)?, bool::decode(r)?);
+        let sticky = match r.u8()? {
+            0 => None,
+            1 => {
+                let mut a = StickyAnchor { border: Rect::decode(r)?, margin: Rect::decode(r)?, container: Rect::decode(r)?, viewport: <(f32, f32)>::decode(r)?, inset: [None; 4] };
+                for inset in &mut a.inset { *inset = Option::<f32>::decode(r)?; }
+                Some(a)
+            }
+            t => return Err(WireError::Tag("StickyAnchor", t as u32)),
+        };
+        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky });
     }
     let tree = LayerTree { layers, scale, background };
     if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
@@ -2149,7 +2170,7 @@ mod tests {
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
         let tree = LayerTree {
-            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true }],
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None }],
             scale: 2.625,
             background: Color::rgb(1, 2, 3),
         };

@@ -33,6 +33,7 @@ mod spa;
 mod throttle;
 mod tiled_base;
 mod tiled_transport;
+mod layer_tiles;
 mod video_press;
 mod video_ring;
 

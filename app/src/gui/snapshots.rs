@@ -522,7 +522,7 @@ fn a_tile_frame_is_taken_by_the_tab_and_painted_like_the_same_frame_as_a_canvas(
     let id = app.tabs[idx].id;
     let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
     let (w, h) = (700u32, 500u32);
-    let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true }], scale: 1.0, background: Color::WHITE });
+    let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE });
     let tiled = |gens: [u64; 6]| {
         let mut updates = Vec::new();
         for r in 0..2 {
