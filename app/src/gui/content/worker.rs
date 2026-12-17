@@ -761,7 +761,9 @@ impl Worker {
     /// tab is in the background) stops animation frames and batches timers.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn apply_offscreen(&mut self) {
-        let offscreen = self.config.embedding.is_some() && self.throttled;
+        // A hidden embedded document is throttled even before the browser's own
+        // throttle message arrives (it follows SetActive on the same route).
+        let offscreen = self.config.embedding.is_some() && (self.throttled || !self.active);
         if let Some(page) = self.page.as_mut() {
             page.set_offscreen(offscreen);
         }

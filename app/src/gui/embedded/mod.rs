@@ -439,7 +439,10 @@ impl Tree {
         }
         if hidden || !node.spec.interactive { self.input.revoke(Route::of(&doc.handle)); }
         if prev_hidden != hidden {
-            doc.handle.send(ToContent::SetActive(!hidden && idx == app.active && !app.in_background));
+            let active = !hidden && idx == app.active && !app.in_background;
+            doc.handle.send(ToContent::SetActive(active));
+            // A frame nobody can see animates at the throttled rate, however near it is.
+            doc.handle.send(ToContent::Throttle(!active));
             if hidden { doc.frame = None; }
         }
     }
