@@ -1246,6 +1246,8 @@ impl Realm {
     fn create_arguments_object(&mut self, args: &[Value], callee: Option<ObjectId>) -> Value {
         let proto = self.intrinsics.object_proto;
         let id = self.alloc(Object::new(Some(proto), ObjectKind::Arguments));
+        // One vector of the final size: the indices, length, callee and @@iterator.
+        self.obj_mut(id).props.reserve_total(args.len() + 3);
         for (i, a) in args.iter().enumerate() {
             self.define_property(id, PropertyKey::index(i as u32), a.clone(), ALL);
         }

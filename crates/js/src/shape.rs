@@ -789,6 +789,15 @@ impl PropertyMap {
         PropertyMap { repr: ReprPtr { shaped: ManuallyDrop::new(shape) }, values, sid, bits: Cell::new(BIT_EXTENSIBLE), htmldda: false, class_tag: 0 }
     }
 
+    /// Make room for `total` properties in one step (when the object is
+    /// about to get that many), instead of the doubling growth from four.
+    pub fn reserve_total(&mut self, total: usize) {
+        let have = self.values.capacity();
+        if total > have {
+            self.values.reserve_exact(total - self.values.len());
+        }
+    }
+
     /// Shape id (shape mode) or key-set id (dictionary mode). Inline caches
     /// rely on it: in dictionary mode the id changes whenever the key set
     /// changes, and entry indices (slots) are stable while it does not.
@@ -1259,6 +1268,20 @@ mod tests {
         let m = PropertyMap::with_shape_exact(ln, &[prop(0), prop(1)], 1);
         match m.census_view() {
             MapView::Shaped { capacity, .. } => assert_eq!(capacity, 3),
+            _ => panic!("shape mode expected"),
+        }
+    }
+    #[test]
+    fn reserve_total_sizes_the_vector_in_one_step() {
+        let mut m = PropertyMap::new();
+        m.reserve_total(6);
+        match m.census_view() {
+            MapView::Shaped { capacity, .. } => assert_eq!(capacity, 6),
+            _ => panic!("shape mode expected"),
+        }
+        m.reserve_total(2);
+        match m.census_view() {
+            MapView::Shaped { capacity, .. } => assert_eq!(capacity, 6),
             _ => panic!("shape mode expected"),
         }
     }
