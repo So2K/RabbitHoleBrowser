@@ -1353,7 +1353,7 @@ impl Realm {
 
     /// (live objects, heap slots, bytes this thread has allocated and not freed).
     pub fn heap_report(&self) -> (usize, usize, isize) {
-        (self.heap.live_count, self.heap.len(), crate::alloc::thread_bytes_in_use())
+        (self.heap.live_objects(), self.heap.len(), crate::alloc::thread_bytes_in_use())
     }
 
     /// Walk the live heap once and measure where its memory goes (on

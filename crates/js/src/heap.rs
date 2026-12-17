@@ -1620,6 +1620,12 @@ impl Heap {
         }
     }
 
+    /// Objects in use. A sweep under way has emptied the slots it freed but
+    /// only takes them off `live_count` when it ends, so they are not counted.
+    pub fn live_objects(&self) -> usize {
+        self.live_count.saturating_sub(self.swept.len())
+    }
+
     pub fn len(&self) -> usize {
         self.objects.len()
     }
