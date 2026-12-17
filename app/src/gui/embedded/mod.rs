@@ -406,7 +406,7 @@ impl Tree {
         // The Android lab reads these lines. Desktop has no log backend here.
         #[cfg(target_os = "android")]
         log::info!("isolation embedded start id={binding} tab={tab} epoch={epoch} owner={} depth={} visible={visible}",
-            self.nodes[pos].owner.tab, spec.ancestors.len());
+            self.nodes[pos].owner.tab, self.nodes[pos].spec.ancestors.len());
         #[cfg(not(target_os = "android"))]
         let _ = binding;
         let old = self.nodes[pos].document.replace(Document {
