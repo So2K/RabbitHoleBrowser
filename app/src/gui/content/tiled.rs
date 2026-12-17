@@ -10,16 +10,26 @@
 //! tiles the window newly reaches are rastered. A display list change
 //! invalidates the tiles its damage touches and no others.
 //!
+//! Only the tiles that meet the viewport are rastered before a frame goes
+//! out. The rest of the canvas (the prepaint margin, 0.75 of a viewport
+//! ahead of a scroll and 0.25 behind it) is rastered in the raster pool in
+//! the background, from a shared snapshot of the display list; the tiles are
+//! folded into the canvas by the next paint, which a wake-up asks for when a
+//! batch is done. A batch belongs to one state of the list: any change of the
+//! page drops the batches, so a tile of an older list is never shown.
+//! (`RH_TILES_NO_PREPAINT=1`: every tile of the canvas is rastered first.)
+//!
 //! In this phase the tiles are still composited into the worker's paint
 //! canvas (the frame, the IPC and the UI are unchanged); the tile store is
 //! the structure the later phases send and upload.
 
 use rabbithole_engine::gfx::{Canvas, Color, FontContext, Rect};
-use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
+use rabbithole_engine::layout::paint::parallel::{raster_tiles, spawn_tiles_notify, BatchNotify, OwnedSource, TileBatch, TileJob, TileSource};
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
 use rabbithole_engine::layout::{DisplayItem, ItemIndex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -63,6 +73,12 @@ pub(super) struct TileTotals {
     pub rastered: u64,
     pub reused: u64,
     pub raster_ns: u64,
+    /// Tiles the background rastered that a paint took in.
+    pub arrived: u64,
+    /// Tiles rastered before a frame went out.
+    pub sync: u64,
+    /// Times the item index was built.
+    pub index_builds: u64,
 }
 
 /// One paint's work, for the counters.
@@ -72,6 +88,13 @@ pub(super) struct TileWork {
     pub reused: u32,
     pub solid: u32,
     pub raster_ns: u64,
+    /// Tiles (or parts of tiles) rastered before the frame went out.
+    pub sync: u32,
+    /// Tiles taken in from the background.
+    pub arrived: u32,
+    /// Tiles still rastering in the background after this paint.
+    pub pending: u32,
+    pub index_built: bool,
 }
 
 /// The inputs of one paint of the base layer.
@@ -92,6 +115,14 @@ pub(super) struct Input<'a> {
     /// Device row of the viewport's middle on the page (what the budget
     /// keeps tiles nearest to).
     pub focus_row: i32,
+    /// Device rows of the viewport on the page: the tiles that meet them are
+    /// rastered before the frame goes, the others of the canvas in the background.
+    pub view_rows: (i32, i32),
+    /// Scroll direction (1 down, -1 up, 0 none): the margin ahead goes first.
+    pub scroll_dir: i32,
+    /// Did the display list change since the last paint? (`false`: only
+    /// animated pictures stepped inside an equal list, so the item index holds.)
+    pub list_changed: bool,
 }
 
 /// The result of a paint.
@@ -103,13 +134,33 @@ pub(super) struct Output {
     pub work: TileWork,
 }
 
+/// Tiles rastering in the background for one state of the list.
+struct Pending {
+    batch: TileBatch,
+    /// Per job: the tile and whether the job is the stale part of a tile.
+    tags: Vec<((i32, i32), bool)>,
+    /// Jobs not taken in yet.
+    left: usize,
+}
+
 pub(super) struct TiledBase {
     tiles: HashMap<(i32, i32), Tile>,
     scale: f32,
     background: Color,
     /// Where the canvas of the last paint lay on the page.
     canvas_origin: Option<(i32, i32)>,
-    index: Option<ItemIndex>,
+    index: Option<Arc<ItemIndex>>,
+    /// The list's items, shared with the background jobs (copied when the
+    /// first batch of a list state starts).
+    snapshot: Option<Arc<Vec<DisplayItem>>>,
+    batches: Vec<Pending>,
+    /// Tiles in `batches` not taken in yet (tile, is a stale part).
+    in_flight: HashSet<((i32, i32), bool)>,
+    /// Raster the margin in the background (`RH_TILES_NO_PREPAINT=1`: no).
+    prepaint: bool,
+    /// Set when a batch is done and the owner was told; cleared by the paint that takes it in.
+    woken: Arc<AtomicBool>,
+    waker: Option<BatchNotify>,
     /// Raster the tiles of a paint in the process' raster pool
     /// (`RH_TILES_NO_POOL=1`: all on the tab thread).
     use_pool: bool,
@@ -119,7 +170,27 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), woken: Arc::new(AtomicBool::new(false)), waker: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
+    }
+
+    /// Ask `wake` to be called (from a pool thread) when a background batch is done.
+    pub fn set_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.waker = Some(Arc::new(wake));
+    }
+
+    /// Tiles still rastering in the background.
+    pub fn pending(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Prepaint with the pool's threads, when there are any.
+    pub fn set_prepaint(&mut self, on: bool) {
+        self.prepaint = on;
+    }
+
+    fn drop_batches(&mut self) {
+        self.batches.clear();
+        self.in_flight.clear();
     }
 
     /// Forget every tile (the page was painted another way, or changed beyond
@@ -128,6 +199,8 @@ impl TiledBase {
         self.tiles.clear();
         self.canvas_origin = None;
         self.index = None;
+        self.snapshot = None;
+        self.drop_batches();
     }
 
     /// Where the canvas of the last paint lay on the page.
@@ -220,8 +293,14 @@ impl TiledBase {
                 any
             }
         };
+        let list_changed = input.list_changed || input.damage.is_none();
         if changed {
-            self.index = None;
+            // What the background rastered was rastered from the list as it was.
+            self.drop_batches();
+            if list_changed {
+                self.index = None;
+                self.snapshot = None;
+            }
         }
         // Rows of the canvas without pixels yet.
         let exposed: Vec<(u32, u32)> = match reuse {
@@ -238,9 +317,50 @@ impl TiledBase {
         // viewport's middle first.
         let mut full: HashMap<(i32, i32), Arc<Vec<u32>>> = HashMap::new();
         let mut patch: HashMap<(i32, i32), Arc<Vec<u32>>> = HashMap::new();
+        // Tiles the background finished since the last paint.
+        self.wake_clear();
+        for mut p in std::mem::take(&mut self.batches) {
+            let mut done = p.batch.take_done(input.fonts);
+            if p.batch.pending() == 0 {
+                // Nothing runs any more: jobs that never gave pixels are rastered here.
+                done.extend(p.batch.finish(input.fonts));
+            }
+            for d in done {
+                p.left = p.left.saturating_sub(1);
+                let (key, is_patch) = p.tags[d.job];
+                self.in_flight.remove(&(key, is_patch));
+                if key.0 < col0 || key.0 > col1 || key.1 < row0 || key.1 > row1 {
+                    continue;
+                }
+                let (tx, ty) = (key.0 * ts, key.1 * ts);
+                let usable = match self.tiles.get(&key) {
+                    None => !is_patch,
+                    Some(t) if is_patch => t.dirty == Some((d.rect.x - tx, d.rect.y - ty, d.rect.x - tx + d.rect.w as i32, d.rect.y - ty + d.rect.h as i32)),
+                    Some(t) => matches!(t.content, Content::Dropped),
+                };
+                if !usable {
+                    continue;
+                }
+                let px = match d.pixels {
+                    Ok(px) => px,
+                    Err(_) => {
+                        let ix = self.index.clone().expect("a batch has an index");
+                        Arc::new(raster_tile_indexed(input.items, &ix, d.rect, &view, input.fonts).data)
+                    }
+                };
+                work.arrived += 1;
+                if is_patch { patch.insert(key, px); } else { full.insert(key, px); }
+            }
+            if p.left > 0 {
+                self.batches.push(p);
+            }
+        }
+        let background_ok = self.prepaint && self.use_pool && RasterPool::global().threads() > 0;
         {
             let mut jobs: Vec<TileJob> = Vec::new();
             let mut tags: Vec<((i32, i32), bool)> = Vec::new();
+            let mut later: Vec<TileJob> = Vec::new();
+            let mut later_tags: Vec<((i32, i32), bool)> = Vec::new();
             for row in row0..=row1 {
                 for col in col0..=col1 {
                     let (tx, ty) = (col * ts, row * ts);
@@ -250,35 +370,47 @@ impl TiledBase {
                         continue;
                     }
                     let key = (col, row);
-                    let near = (ty + ts / 2 - input.focus_row).abs() <= ts * 3 / 2;
-                    let priority = if near { Priority::Visible } else { Priority::Ahead };
-                    match self.tiles.get(&key) {
-                        None => {
-                            jobs.push(TileJob { rect: TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), priority });
-                            tags.push((key, false));
-                        }
+                    let want = match self.tiles.get(&key) {
+                        None => (!full.contains_key(&key)).then(|| (TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), false)),
                         Some(t) => {
                             if let Some((px0, py0, px1, py1)) = t.dirty {
-                                jobs.push(TileJob { rect: TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), priority });
-                                tags.push((key, true));
+                                (!patch.contains_key(&key)).then(|| (TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), true))
                             } else if matches!(t.content, Content::Dropped) && exposed.iter().any(|&(a, b)| (a as i32).max(cy0) < (b as i32).min(cy1)) {
-                                jobs.push(TileJob { rect: TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), priority });
-                                tags.push((key, false));
+                                (!full.contains_key(&key)).then(|| (TileRect::new(tx, ty, TILE_SIZE, TILE_SIZE), false))
+                            } else {
+                                None
                             }
                         }
+                    };
+                    let Some((rect, is_patch)) = want else { continue };
+                    let (ry0, ry1) = (rect.y, rect.y + rect.h as i32);
+                    let visible = ry1 > input.view_rows.0 && ry0 < input.view_rows.1;
+                    if visible || !background_ok {
+                        jobs.push(TileJob { rect, priority: Priority::Visible });
+                        tags.push((key, is_patch));
+                    } else if !self.in_flight.contains(&(key, is_patch)) {
+                        let ahead = input.scroll_dir == 0 || (input.scroll_dir > 0) == (ry0 >= input.view_rows.1);
+                        later.push(TileJob { rect, priority: if ahead { Priority::Ahead } else { Priority::Behind } });
+                        later_tags.push((key, is_patch));
                     }
                 }
             }
+            if (!jobs.is_empty() || !later.is_empty()) && self.index.is_none() {
+                self.index = Some(Arc::new(ItemIndex::build_items(input.items, &input.sticky)));
+                self.totals.index_builds += 1;
+                work.index_built = true;
+            }
+            work.sync = jobs.len() as u32;
             if !jobs.is_empty() {
-                if self.index.is_none() {
-                    self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
-                }
                 let t = Instant::now();
                 let done = raster_jobs(self.use_pool, self.index.as_ref().expect("index"), input, &view, &jobs);
                 work.raster_ns += t.elapsed().as_nanos() as u64;
                 for ((key, is_patch), px) in tags.into_iter().zip(done) {
                     if is_patch { patch.insert(key, px); } else { full.insert(key, px); }
                 }
+            }
+            if !later.is_empty() {
+                self.spawn_batch(input, &view, later, later_tags);
             }
         }
         for row in row0..=row1 {
@@ -292,6 +424,24 @@ impl TiledBase {
                 }
                 let key = (col, row);
                 let mut rastered = false;
+                if !self.tiles.contains_key(&key) && !full.contains_key(&key) {
+                    // Rastering in the background: the rows the canvas has no
+                    // pixels for show the page's background until it arrives.
+                    let rows: Vec<(i32, i32)> = if reuse.is_none() {
+                        vec![(cy0, cy1)]
+                    } else {
+                        exposed.iter().map(|&(a, b)| ((a as i32).max(cy0), (b as i32).min(cy1))).filter(|r| r.0 < r.1).collect()
+                    };
+                    for (ry0, ry1) in rows {
+                        let r = Rect::new(cx0 as f32, ry0 as f32, (cx1 - cx0) as f32, (ry1 - ry0) as f32);
+                        canvas.fill_rect(r, Color::WHITE);
+                        if input.background.a > 0 {
+                            canvas.fill_rect(r, input.background);
+                        }
+                    }
+                    work.pending += 1;
+                    continue;
+                }
                 if !self.tiles.contains_key(&key) {
                     let data = full.remove(&key).expect("rastered");
                     let content = match data.first() {
@@ -307,7 +457,7 @@ impl TiledBase {
                 // over the tile's pixels and show it on the canvas.
                 let mut patched = false;
                 if !rastered {
-                    if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).and_then(|t| t.dirty.take()) {
+                    if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).filter(|_| patch.contains_key(&key)).and_then(|t| t.dirty.take()) {
                         let part = patch.remove(&key).expect("patched");
                         self.gen += 1;
                         let gen = self.gen;
@@ -354,7 +504,18 @@ impl TiledBase {
                     }
                     // A tile whose pixels were let go and that the canvas
                     // does not hold: raster it again.
-                    if matches!(tile.content, Content::Dropped) {
+                    if matches!(tile.content, Content::Dropped) && !full.contains_key(&key) {
+                        // Rastering in the background: fill the rows as above.
+                        for (ry0, ry1) in rows {
+                            let r = Rect::new(cx0 as f32, ry0 as f32, (cx1 - cx0) as f32, (ry1 - ry0) as f32);
+                            canvas.fill_rect(r, Color::WHITE);
+                            if input.background.a > 0 {
+                                canvas.fill_rect(r, input.background);
+                            }
+                        }
+                        work.pending += 1;
+                        continue;
+                    } else if matches!(tile.content, Content::Dropped) {
                         self.tiles.remove(&key);
                         let data = full.remove(&key).expect("rastered");
                         let content = match data.first() {
@@ -379,10 +540,37 @@ impl TiledBase {
         }
         self.enforce_budget(input.focus_row);
         self.canvas_origin = Some((x0, y0));
+        self.totals.arrived += work.arrived as u64;
+        self.totals.sync += work.sync as u64;
         self.totals.rastered += work.rastered as u64;
         self.totals.reused += work.reused as u64;
         self.totals.raster_ns += work.raster_ns;
         Output { canvas, regions, work }
+    }
+
+    fn wake_clear(&self) {
+        self.woken.store(false, Ordering::SeqCst);
+    }
+
+    /// Start rastering `jobs` in the background, from the list as it is now.
+    fn spawn_batch(&mut self, input: &Input, view: &TileView, jobs: Vec<TileJob>, tags: Vec<((i32, i32), bool)>) {
+        let items = self.snapshot.get_or_insert_with(|| Arc::new(input.items.to_vec())).clone();
+        let index = Arc::clone(self.index.as_ref().expect("index"));
+        let source = Arc::new(OwnedSource::prepare(items, index, *view, input.fonts, &jobs));
+        let (woken, waker) = (Arc::clone(&self.woken), self.waker.clone());
+        let notify: BatchNotify = Arc::new(move || {
+            if !woken.swap(true, Ordering::SeqCst) {
+                if let Some(w) = &waker {
+                    w();
+                }
+            }
+        });
+        for t in &tags {
+            self.in_flight.insert(*t);
+        }
+        let left = jobs.len();
+        let batch = spawn_tiles_notify(RasterPool::global(), source, jobs, Some(notify));
+        self.batches.push(Pending { batch, tags, left });
     }
 
     /// Let go of the pixels of the tiles farthest from `focus_row` until the
@@ -419,7 +607,10 @@ impl TiledBase {
 fn raster_jobs(use_pool: bool, index: &ItemIndex, input: &Input, view: &TileView, jobs: &[TileJob]) -> Vec<Arc<Vec<u32>>> {
     let pool = RasterPool::global();
     let here = |j: &TileJob| Arc::new(raster_tile_indexed(input.items, index, j.rect, view, input.fonts).data);
-    if use_pool && pool.threads() > 0 && jobs.len() > 1 {
+    // The pool prepares the fonts from a walk over the whole list: not worth
+    // it for a few small parts of tiles (an animation's step).
+    let area: u64 = jobs.iter().map(|j| j.rect.w as u64 * j.rect.h as u64).sum();
+    if use_pool && pool.threads() > 0 && jobs.len() > 1 && area >= 2 * (TILE_SIZE as u64) * (TILE_SIZE as u64) {
         let src = TileSource { items: input.items, index: Some(index), view: *view };
         let (done, _) = raster_tiles(pool, &src, input.fonts, jobs);
         return done.into_iter().zip(jobs).map(|(d, j)| d.pixels.unwrap_or_else(|_| here(j))).collect();
@@ -497,7 +688,7 @@ mod tests {
         let view = TileView::new(scale);
         let whole = raster_whole(&items0, 300, tall, &view, &fonts);
         let mut store = TiledBase::new();
-        let input = |origin: (i32, i32), damage: Option<Vec<Rect>>, list: &'static [DisplayItem]| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350 };
+        let input = |origin: (i32, i32), damage: Option<Vec<Rect>>, list: &'static [DisplayItem]| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let list0: &'static [DisplayItem] = Box::leak(items0.clone().into_boxed_slice());
         // First paint: every tile under the canvas is rastered.
         let o0 = (0, 0);
@@ -553,7 +744,7 @@ mod tests {
         let whole1 = raster_whole(&items1, 300, tall, &view, &fonts);
         let origin = (0, (rect.y * scale) as i32 - 200);
         let mut store = TiledBase::new();
-        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350 };
+        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale, origin, size, background: Color::WHITE, damage, focus_row: origin.1 + 350, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let first = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
         let total = first.work.rastered;
         assert!(total >= 6);
@@ -567,12 +758,116 @@ mod tests {
         assert_eq!(out.work.reused, total);
     }
 
+    /// Take the margin in through paints that find nothing else to do, until it is all there.
+    fn settle_margin(store: &mut TiledBase, mut canvas: Canvas, input: &dyn Fn() -> Input<'static>) -> (Canvas, usize) {
+        let mut paints = 0;
+        for _ in 0..2000 {
+            let out = store.update(canvas, Some(0), &input());
+            canvas = out.canvas;
+            paints += 1;
+            if out.work.pending == 0 {
+                return (canvas, paints);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the background never finished");
+    }
+
+    #[test]
+    fn the_margin_is_rastered_in_the_background_and_ends_equal_to_the_whole_paint() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 900u32);
+        let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let whole = raster_whole(list, 300, 2100, &TileView::new(1.0), fonts);
+        let mut store = TiledBase::new();
+        store.set_prepaint(true);
+        store.use_pool = true;
+        let origin = (0, 0);
+        // The viewport is the rows 300 - 600 of a canvas of 900.
+        let input = |origin: (i32, i32), dir: i32| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin, size, background: Color::WHITE, damage: Some(Vec::new()), focus_row: origin.1 + 450, view_rows: (origin.1 + 300, origin.1 + 600), scroll_dir: dir, list_changed: false };
+        let mut first = input(origin, 1);
+        first.damage = None;
+        let out = store.update(Canvas::new(size.0, size.1), None, &first);
+        assert_eq!((out.work.sync, out.work.pending), (4, 4), "the viewport's tiles first, the margin's in the background: {:?}", out.work);
+        let w = window(&whole, origin, size);
+        let visible = |c: &Canvas| (300 * 300..600 * 300).all(|i| c.data[i] == w[i]);
+        assert!(visible(&out.canvas), "the viewport rows are not ready");
+        let rastered_first = out.work.rastered;
+        let (canvas, paints) = settle_margin(&mut store, out.canvas, &|| input(origin, 1));
+        assert_eq!(canvas.data, w, "the margin differs from the whole paint after {paints} paints");
+        assert!(store.totals.arrived > 0 && store.pending() == 0);
+        assert_eq!(store.len() as u64, store.totals.rastered, "every tile was rastered once ({rastered_first} before the frame)");
+        assert_eq!(store.totals.index_builds, 1, "one index for the list");
+        // Nothing more to do: a paint is free.
+        let out = store.update(canvas, Some(0), &input(origin, 1));
+        assert_eq!((out.work.rastered, out.work.sync, out.work.pending), (0, 0, 0));
+        // Scrolling into what was prepainted rastered nothing before the frame.
+        let mut canvas = out.canvas;
+        super::super::worker::shift_rows_for_tests(&mut canvas, 200);
+        let mut moved = input((0, 200), 1);
+        moved.damage = Some(Vec::new());
+        let out = store.update(canvas, Some(200), &moved);
+        assert_eq!(out.work.sync, 0, "a scroll within the prepainted rows rastered {} tiles first", out.work.sync);
+        let (canvas, _) = settle_margin(&mut store, out.canvas, &|| input((0, 200), 1));
+        assert_eq!(canvas.data, window(&whole, (0, 200), size));
+    }
+
+    #[test]
+    fn a_change_of_the_list_drops_the_background_work() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 900u32);
+        let list0: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let mut items1 = items(90);
+        for it in items1.iter_mut() {
+            if let DisplayItem::Rect { color, .. } = it {
+                *color = Color::rgb(color.r / 2, 200, color.b);
+            }
+        }
+        let list1: &'static [DisplayItem] = Box::leak(items1.clone().into_boxed_slice());
+        let whole1 = raster_whole(&items1, 300, 2100, &TileView::new(1.0), fonts);
+        let mut store = TiledBase::new();
+        store.set_prepaint(true);
+        store.use_pool = true;
+        let mk = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 450, view_rows: (300, 600), scroll_dir: 1, list_changed: true };
+        let out = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
+        assert!(out.work.pending > 0);
+        // The whole page changes while the margin of the old list is rastering.
+        let everything = Rect::new(0.0, 0.0, 300.0, 2100.0);
+        let out = store.update(out.canvas, Some(0), &mk(list1, Some(vec![everything])));
+        let (canvas, _) = settle_margin(&mut store, out.canvas, &|| mk(list1, Some(Vec::new())));
+        assert_eq!(canvas.data, window(&whole1, (0, 0), size), "pixels of the old list are on the canvas");
+    }
+
+    #[test]
+    fn a_step_of_an_animated_picture_keeps_the_item_index() {
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let size = (300u32, 700u32);
+        let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
+        let mut store = TiledBase::new();
+        let mk = |damage: Option<Vec<Rect>>, list_changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 350, view_rows: (0, 700), scroll_dir: 0, list_changed };
+        let out = store.update(Canvas::new(size.0, size.1), None, &mk(None, true));
+        assert_eq!(store.totals.index_builds, 1);
+        let r = Rect::new(20.0, 40.0, 60.0, 40.0);
+        let out = store.update(out.canvas, Some(0), &mk(Some(vec![r]), false));
+        assert_eq!(store.totals.index_builds, 1, "the index was built again for a picture step");
+        assert_eq!((out.work.rastered, out.work.sync), (1, 1), "{:?}", out.work);
+        // A change of the list does.
+        store.update(out.canvas, Some(0), &mk(Some(vec![r]), true));
+        assert_eq!(store.totals.index_builds, 2);
+    }
+
     #[test]
     fn a_tile_over_the_budget_is_let_go_and_rastered_again_when_needed() {
         let fonts = FontContext::new();
         let size = (300u32, 700u32);
         let list: &'static [DisplayItem] = Box::leak(items(90).into_boxed_slice());
-        let input = |origin: (i32, i32), damage| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin, size, background: Color::WHITE, damage, focus_row: origin.1 };
+        let input = |origin: (i32, i32), damage| Input { items: list, sticky: Vec::new(), fonts: &fonts, scale: 1.0, origin, size, background: Color::WHITE, damage, focus_row: origin.1, view_rows: (origin.1, origin.1 + size.1 as i32), scroll_dir: 0, list_changed: true };
         let whole = raster_whole(list, 300, 2100, &TileView::new(1.0), &fonts);
         let mut store = TiledBase::new();
         let out = store.update(Canvas::new(size.0, size.1), None, &input((0, 0), None));

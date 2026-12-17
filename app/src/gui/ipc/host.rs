@@ -1174,7 +1174,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         let (msg, handed_off) = match inbox {
             Inbox::Ui(msg) => (msg, false),
             Inbox::ContextHandoff(msg) => (msg, true),
-            Inbox::Load { .. } => continue,
+            Inbox::Load { .. } | Inbox::TilesReady => continue,
         };
         if matches!(&msg, ToContent::ContextNavigate { .. }) {
             if let Some(site) = context_handoff_site(&process.scope(), &msg) {
