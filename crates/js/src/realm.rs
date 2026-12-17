@@ -1703,6 +1703,14 @@ impl Realm {
         self.gc_followup
     }
 
+    /// Can idle slices ([`Realm::gc_idle`]) advance a collection of this heap?
+    /// Not under `RH_GC_STRESS`: the stress modes drive the collector from the
+    /// script's own safe points, so a quiet realm would wait for slices that
+    /// never do anything (and keep its host ticking for them).
+    pub fn gc_idle_slices_work(&self) -> bool {
+        self.gc_enabled && !self.gcx.no_gc && self.gcx.incremental && self.gcx.stress == 0
+    }
+
     /// Result of the last finished compaction pass.
     pub fn last_compaction(&self) -> Option<crate::heap::CompactStats> {
         self.last_compaction

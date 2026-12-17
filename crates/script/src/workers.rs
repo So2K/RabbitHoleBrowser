@@ -353,7 +353,7 @@ impl ScriptHost {
     /// Collector work is left for this worker's heap: a cycle under way, or the
     /// one more cycle that follows a big one (it needs ticks to be offered).
     pub(crate) fn gc_work_pending(&self) -> bool {
-        self.gc_cycle_running() || self.agent.realm_mut().gc_followup_pending()
+        self.agent.realm_mut().gc_idle_slices_work() && (self.gc_cycle_running() || self.agent.realm_mut().gc_followup_pending())
     }
 
     /// Idle-time collector work for the workers' heaps (see `Realm::gc_idle`,
