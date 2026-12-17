@@ -439,6 +439,8 @@ pub(crate) enum Inbox {
     /// A browser-approved context command sent to its replacement process.
     ContextHandoff(ToContent),
     Load { generation: u64, result: LoadResult },
+    /// A batch of tiles rastered in the background is done (see `tiled`).
+    TilesReady,
 }
 
 /// Monotonic clock shared by the busy indicators.

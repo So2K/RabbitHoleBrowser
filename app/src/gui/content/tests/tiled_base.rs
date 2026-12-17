@@ -19,6 +19,8 @@ pub(super) const DEV2: Dev = (1080, 1800, 2.625);
 pub(super) enum Step {
     Scroll(f32),
     Eval(&'static str),
+    /// All of these, one after the other without waiting for a frame in between.
+    Burst(&'static [Step]),
 }
 
 struct Shot {
@@ -29,6 +31,10 @@ struct Shot {
     full: u64,
     partial: u64,
     tiled: u64,
+    /// Tiles rastered before a frame went out, and tiles taken in from the background.
+    sync: u64,
+    arrived: u64,
+    index_builds: u64,
 }
 
 pub(super) fn stats(tab: u64) -> super::super::worker::PaintStats {
@@ -81,19 +87,26 @@ fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
             full: now.full - before.full,
             partial: now.partial - before.partial,
             tiled: now.tiled_paints - before.tiled_paints,
+            sync: now.tiles_sync - before.tiles_sync,
+            arrived: now.tiles_arrived - before.tiles_arrived,
+            index_builds: now.index_builds - before.index_builds,
         };
         *before = now;
         shot
     };
     shots.push(take(&frame, at, &mut before));
-    for step in steps {
+    fn send(h: &ContentHandle, step: &Step, at: &mut (f32, f32)) {
         match *step {
             Step::Scroll(y) => {
                 h.send(ToContent::Scroll { x: 0.0, y });
-                at = (0.0, y);
+                *at = (0.0, y);
             }
             Step::Eval(src) => h.send(ToContent::Eval(src.into())),
+            Step::Burst(all) => all.iter().for_each(|s| send(h, s, at)),
         }
+    }
+    for step in steps {
+        send(&h, step, &mut at);
         if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
             frame = Some(f);
         }
@@ -199,7 +212,9 @@ fn an_animated_picture_rasters_only_its_own_tiles() {
     let rastered = after.tiles_rastered - before.tiles_rastered;
     eprintln!("tiled_base gif: {paints} partial paints, {rastered} tiles rastered, {} full", after.full - before.full);
     assert!(paints >= 2, "the picture did not animate ({paints} paints)");
-    assert!(rastered <= 2 * paints, "{rastered} tiles for {paints} steps of a 60x40 picture");
+    assert!(rastered <= paints, "{rastered} tiles for {paints} steps of a 60x40 picture (one tile each)");
+    assert_eq!(after.index_builds, before.index_builds, "a step of the picture built the item index again");
+    assert_eq!(after.tiles_sync, before.tiles_sync + rastered, "a step rastered tiles in the background");
     assert_eq!(after.full, before.full, "a step painted the whole canvas");
 }
 
@@ -218,4 +233,42 @@ fn a_page_with_fixed_content_inside_a_clip_matches_untiled() {
     let html = "<!doctype html><html><body style='margin:0;font:16px sans-serif'><div style='overflow:hidden'><div style='position:fixed;top:0;left:0;width:100%;height:40px;background:#336;color:#fff'>bar</div>\
         <div style='height:5000px;background:linear-gradient(#eee,#9ad)'>content</div></div></body></html>";
     both(1160, "nested fixed", html, DEV1, &[Step::Scroll(300.0), Step::Scroll(1500.0), Step::Scroll(10.0)]);
+}
+
+/// Is the margin left to the background? (Needs pool threads, and neither switch that turns that off.)
+fn has_pool() -> bool {
+    rabbithole_engine::layout::paint::pool::RasterPool::global().threads() > 0 && !std::env::var("RH_TILES_NO_PREPAINT").is_ok_and(|v| v == "1") && !std::env::var("RH_TILES_NO_POOL").is_ok_and(|v| v == "1")
+}
+
+#[test]
+fn the_margin_is_prepainted_in_the_background_and_a_scroll_into_it_rasters_nothing_first() {
+    for (tab, dev) in [(1170, DEV1), (1180, DEV2)] {
+        let on = both(tab, "prepaint", &text_page(), dev, &[Step::Scroll(200.0), Step::Scroll(450.0)]);
+        // The paints of a step (the frame and the follow-ups that take the margin in).
+        if has_pool() {
+            assert!(on[0].arrived > 0, "scale {}: no tile came from the background at load", dev.2);
+            assert!(on[0].sync < on[0].rastered, "scale {}: all {} tiles were rastered before the first frame", dev.2, on[0].rastered);
+            // The viewport moved within the canvas (the first move may need no paint at all): its tiles were all there.
+            // (At a fractional scale the canvas changes height with the scroll direction and is made anew: not tested here.)
+            if dev.2.fract() != 0.0 {
+                continue;
+            }
+            let (sync, arrived) = (on[1].sync + on[2].sync, on[1].arrived + on[2].arrived);
+            assert_eq!(sync, 0, "scale {}: a scroll within the prepainted rows rastered {sync} tiles first", dev.2);
+            assert!(arrived > 0, "scale {}: nothing was prepainted ahead of the scroll", dev.2);
+        }
+    }
+}
+
+#[test]
+fn a_change_of_the_page_while_the_background_rasters_never_shows_old_pixels() {
+    const BURST: &[Step] = &[
+        Step::Scroll(3000.0),
+        Step::Eval("for (const d of document.querySelectorAll('div')) d.style.background='#2a9d8f'"),
+        Step::Scroll(200.0),
+        Step::Eval("for (const d of document.querySelectorAll('p')) d.textContent='again'"),
+    ];
+    for (tab, dev) in [(1190, DEV1), (1200, DEV2)] {
+        both(tab, "change during prepaint", &text_page(), dev, &[Step::Burst(BURST), Step::Scroll(1500.0), Step::Burst(BURST), Step::Scroll(0.0)]);
+    }
 }

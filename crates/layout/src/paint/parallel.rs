@@ -217,19 +217,37 @@ pub struct TileBatch {
     delivered: Vec<bool>,
 }
 
+/// Called when the last tile of a batch has been rastered (on the pool
+/// thread that rastered it), so its owner can come and fetch the tiles.
+pub type BatchNotify = Arc<dyn Fn() + Send + Sync>;
+
 /// Queue `jobs` of `source` and return at once.
 pub fn spawn_tiles(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJob>) -> TileBatch {
+    spawn_tiles_notify(pool, source, jobs, None)
+}
+
+/// [`spawn_tiles`] that calls `notify` once, after the last tile that was
+/// not cancelled has been rastered.
+pub fn spawn_tiles_notify(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJob>, notify: Option<BatchNotify>) -> TileBatch {
     let group = pool.group();
     let results = Arc::new(Mutex::new(Vec::with_capacity(jobs.len())));
     let cancelled = Arc::new(AtomicBool::new(false));
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
     for (i, job) in jobs.iter().enumerate() {
         let (src, results, cancelled, rect) = (Arc::clone(&source), Arc::clone(&results), Arc::clone(&cancelled), job.rect);
+        let (left, notify) = (Arc::clone(&left), notify.clone());
         group.spawn(job.priority, move || {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            let pixels = raster_pixels(&src.items, Some(&src.index), rect, &src.view, &*src.fonts);
-            results.lock().unwrap_or_else(|e| e.into_inner()).push((i, Some(pixels)));
+            // A panic leaves no pixels: `take_done` rasters that tile again on the caller's thread.
+            let pixels = catch_unwind(AssertUnwindSafe(|| raster_pixels(&src.items, Some(&src.index), rect, &src.view, &*src.fonts))).ok();
+            results.lock().unwrap_or_else(|e| e.into_inner()).push((i, pixels));
+            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                if let Some(n) = &notify {
+                    n();
+                }
+            }
         });
     }
     let delivered = vec![false; jobs.len()];
@@ -443,5 +461,21 @@ mod tests {
         drop(batch);
         assert_eq!(pool.queued(), 0, "queued work of a dropped batch is discarded");
         assert_eq!(Arc::strong_count(&source), 1, "and lets go of the shared source");
+    }
+
+    #[test]
+    fn a_batch_tells_its_owner_once_when_it_is_done() {
+        let fonts = FontContext::new();
+        let items = Arc::new(items());
+        let index = Arc::new(ItemIndex::build_items(&items, &[]));
+        let jobs = jobs();
+        let pool = RasterPool::new(2);
+        let source = Arc::new(OwnedSource::prepare(items, index, TileView::new(1.0), &fonts, &jobs));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let mut batch = spawn_tiles_notify(&pool, source, jobs.clone(), Some(Arc::new(move || { c.fetch_add(1, Ordering::SeqCst); })));
+        batch.wait_through(Priority::Behind);
+        assert_eq!(batch.take_done(&fonts).len(), jobs.len());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

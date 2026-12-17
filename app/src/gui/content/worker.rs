@@ -265,6 +265,11 @@ pub(crate) struct PaintStats {
     pub tile_nanos: u64,
     /// Paints whose base canvas was made from tiles.
     pub tiled_paints: u64,
+    /// Tiles rastered in the background that a paint took in, and times the item index was built.
+    pub tiles_arrived: u64,
+    pub index_builds: u64,
+    /// Tiles rastered before a frame went out (the rest of `tiles_rastered` came from the background).
+    pub tiles_sync: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -418,6 +423,8 @@ struct Worker {
     image_counts: std::collections::HashMap<usize, u32>,
     /// The tiled base layer (`RH_TILES=1`): the tiles the base canvas is composited from.
     tiles: tiled::TiledBase,
+    /// Tiles rastered in the background are waiting to be taken in by a paint.
+    tiles_wake: bool,
     /// Is the base layer made from tiles? Read once, when the tab starts.
     tiled_base: bool,
     /// Do frames carry the base layer as tiles (`RH_TILES_NO_TRANSPORT=1` off)? Read once, when the tab starts.
@@ -471,6 +478,12 @@ impl Worker {
         }
         engine.set_device_pixel_ratio(config.view.scale);
         let view = config.view;
+        // A batch of tiles rastered in the background asks for a paint when it is done.
+        let mut tiles = tiled::TiledBase::new();
+        let wake_tx = std::sync::Mutex::new(tx.clone());
+        tiles.set_waker(move || {
+            let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::TilesReady);
+        });
         let mut w = Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
@@ -524,7 +537,8 @@ impl Worker {
             fast_images_active: false,
             scale_anim_until: None,
             image_counts: Default::default(),
-            tiles: tiled::TiledBase::new(),
+            tiles,
+            tiles_wake: false,
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
             layer_cache: Vec::new(),
@@ -627,6 +641,7 @@ impl Worker {
                     }
                     Inbox::ContextHandoff(_) => unreachable!("handoffs use the browser forwarder"),
                     Inbox::Load { generation, result } => self.on_load(generation, result),
+                    Inbox::TilesReady => self.tiles_wake = true,
                 }
                 if self.quit {
                     return;
@@ -889,6 +904,11 @@ impl Worker {
                 wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
             }
         }
+        if let Some(d) = self.tiles.retry_in().filter(|_| self.active && self.page.is_some()) {
+            // The list has changed lately: come back when it has been quiet long enough to rasterize the margin.
+            let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if self.scroll_event_pending {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
@@ -1026,6 +1046,11 @@ impl Worker {
             self.sync_remote_frames();
         }
         if self.dirty && self.active && self.page.is_some() {
+            self.tiles_wake = false;
+            self.paint();
+        } else if (self.tiles_wake || self.tiles.retry_in().is_some_and(|d| d.is_zero())) && self.active && self.page.is_some() {
+            // Tiles the background rastered: a paint takes them in and sends them.
+            self.tiles_wake = false;
             self.paint();
         }
     }
@@ -2273,6 +2298,7 @@ impl Worker {
             let mut canvas = None;
             let mut reuse = None;
             let mut damage = None;
+            let mut list_changed = true;
             if let Some(c) = self.cache.take() {
                 old_origin = Some(c.origin);
                 let same_size = if transport { c.canvas.tiled_size() == Some((w, h)) } else { c.canvas.width() == w && c.canvas.height() == h };
@@ -2281,8 +2307,10 @@ impl Worker {
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
                 if same {
                     let dy = (dev_origin.1 - (c.origin.1 * s).round() as i32) as i64;
-                    damage = self.engine.paint_damage_since(page, c.origin)
-                        .map(|d| d.into_iter().map(|r| Rect::new(r.x + c.origin.0, r.y + c.origin.1, r.w, r.h)).collect::<Vec<_>>());
+                    damage = self.engine.paint_damage_detail(page, c.origin).map(|(d, changed)| {
+                        list_changed = changed;
+                        d.into_iter().map(|r| Rect::new(r.x + c.origin.0, r.y + c.origin.1, r.w, r.h)).collect::<Vec<_>>()
+                    });
                     pp.reason = if damage.is_some() { "tiles" } else { "tiles-damage-none" };
                     pp.dy = dy;
                     if transport {
@@ -2314,6 +2342,9 @@ impl Worker {
                 background,
                 damage: if reuse.is_some() { damage } else { None },
                 focus_row: ((sy + vp.height / 2.0) * s) as i32,
+                view_rows: ((sy * s).floor() as i32, ((sy + vp.height) * s).ceil() as i32),
+                scroll_dir: dir as i32,
+                list_changed,
             };
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
             let out = self.tiles.update(canvas, reuse, &input);
@@ -2327,6 +2358,9 @@ impl Worker {
             self.paint_stats.tiles_reused += out.work.reused as u64;
             self.paint_stats.tile_nanos += out.work.raster_ns;
             self.paint_stats.tiled_paints += 1;
+            self.paint_stats.tiles_arrived += out.work.arrived as u64;
+            self.paint_stats.tiles_sync += out.work.sync as u64;
+            self.paint_stats.index_builds += out.work.index_built as u64;
             match reuse {
                 Some(dy) => {
                     let area: f32 = out.regions.iter().map(|r| r.w * r.h).sum();
