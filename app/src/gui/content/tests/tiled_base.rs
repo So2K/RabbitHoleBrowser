@@ -236,7 +236,7 @@ fn a_page_with_fixed_content_inside_a_clip_matches_untiled() {
 }
 
 /// Is the margin left to the background? (Needs pool threads, and neither switch that turns that off.)
-fn has_pool() -> bool {
+pub(super) fn has_pool() -> bool {
     rabbithole_engine::layout::paint::pool::RasterPool::global().threads() > 0 && !std::env::var("RH_TILES_NO_PREPAINT").is_ok_and(|v| v == "1") && !std::env::var("RH_TILES_NO_POOL").is_ok_and(|v| v == "1")
 }
 

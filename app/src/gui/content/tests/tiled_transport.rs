@@ -4,7 +4,7 @@
 //! device scales, after DOM changes, with fixed boxes and through
 //! `present_within`; the window damage and the tile store follow what the
 //! frames changed.
-use super::tiled_base::{diff, present, settle, stats, text_page, Dev, Step, DEV1, DEV2, SCROLLS, SWITCH};
+use super::tiled_base::{diff, has_pool, present, settle, stats, text_page, Dev, Step, DEV1, DEV2, SCROLLS, SWITCH};
 use super::*;
 use crate::gui::content::{TileDamage, TileStore};
 use rabbithole_engine::gfx::{Canvas, Rect};
@@ -22,6 +22,17 @@ struct Shot {
     frame: Frame,
 }
 
+fn send(h: &ContentHandle, step: &Step, at: &mut (f32, f32)) {
+    match *step {
+        Step::Scroll(y) => {
+            h.send(ToContent::Scroll { x: 0.0, y });
+            *at = (0.0, y);
+        }
+        Step::Eval(src) => h.send(ToContent::Eval(src.into())),
+        Step::Burst(all) => all.iter().for_each(|s| send(h, s, at)),
+    }
+}
+
 /// Run `html` with the base tiled and the transport `on` or off; the viewport pixels after the load and each step.
 fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
     rabbithole_engine::tiles::set_test_override(Some(true));
@@ -36,13 +47,7 @@ fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
     let shot = |frame: &Frame, at: (f32, f32)| Shot { px: present(frame, at, dev), tiled: frame.tiles.is_some(), canvas_empty: frame.canvas.width == 0, tiles: frame.tiles.as_ref().map_or(0, |t| t.updates.len()), frame: frame.clone() };
     let mut shots = vec![shot(&frame, at)];
     for step in steps {
-        match *step {
-            Step::Scroll(y) => {
-                h.send(ToContent::Scroll { x: 0.0, y });
-                at = (0.0, y);
-            }
-            Step::Eval(src) => h.send(ToContent::Eval(src.into())),
-        }
+        send(&h, step, &mut at);
         if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
             frame = f;
         }
@@ -211,13 +216,14 @@ fn an_animated_picture_changes_its_own_tiles_only() {
     load(&h, &html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
     let mut store = TileStore::new();
-    let end = Instant::now() + Duration::from_millis(3500);
+    // The margin's tiles arrive from the background in the first moments (a follow-up frame lists them): not counted.
+    let (start, end) = (Instant::now() + Duration::from_millis(1000), Instant::now() + Duration::from_millis(4500));
     let (mut frames, mut changed, mut worst) = (0, 0usize, 0usize);
     while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
         let t = f.tiles.as_ref().expect("a tile frame");
         assert!(t.valid());
         let d = store.apply(t);
-        if frames > 0 {
+        if Instant::now() >= start {
             changed += d.changed.len();
             worst = worst.max(d.changed.len());
         }
@@ -228,4 +234,38 @@ fn an_animated_picture_changes_its_own_tiles_only() {
     eprintln!("tiled_transport gif: {frames} frames, {changed} tiles changed, worst {worst}");
     assert!(frames >= 3, "the picture did not animate ({frames} frames)");
     assert!(worst <= 2, "a step of a 60x40 picture changed {worst} tiles");
+}
+
+#[test]
+fn margin_tiles_rastered_in_the_background_reach_the_tile_store_in_a_follow_up_frame() {
+    if !has_pool() {
+        return;
+    }
+    for (tab, dev) in [(1390, DEV1), (1400, DEV2)] {
+        let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+        // The pixels of the same page with a canvas, once everything settled.
+        let canvas = run(tab, &text_page(), dev, false, &[]);
+        rabbithole_engine::tiles::set_test_override(Some(true));
+        transport(true);
+        let (sink, rx) = sink_raw();
+        let h = ContentHandle::spawn(tab + 1, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
+        h.send(ToContent::SetActive(true));
+        load(&h, &text_page());
+        let first = wait_for(&rx, tab + 1, Duration::from_secs(60), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
+        let last = settle(&rx, tab + 1, Duration::from_millis(600), Duration::from_millis(400)).unwrap_or_else(|| first.clone());
+        rabbithole_engine::tiles::set_test_override(None);
+        super::super::tiled::set_transport_test_override(None);
+        let (a, b) = (first.tiles.as_ref().expect("first tiles"), last.tiles.as_ref().expect("last tiles"));
+        assert!(canvas_empty(&first) && canvas_empty(&last), "scale {}: a frame carried pixels", dev.2);
+        assert!(b.updates.len() > a.updates.len(), "scale {}: the margin never reached a frame ({} tiles, then {})", dev.2, a.updates.len(), b.updates.len());
+        let mut store = TileStore::new();
+        store.apply(a);
+        let n = store.apply(b);
+        assert!(!n.changed.is_empty(), "scale {}: the follow-up frame changed nothing in the UI store", dev.2);
+        assert_eq!(present(&last, (0.0, 0.0), dev), canvas[0].px, "scale {}: {}", dev.2, diff(&present(&last, (0.0, 0.0), dev), &canvas[0].px, dev.0));
+    }
+}
+
+fn canvas_empty(f: &Frame) -> bool {
+    f.canvas.width == 0
 }
