@@ -128,6 +128,30 @@ fn a_scroller_with_gradients_images_borders_and_shadows_keeps_its_pixels() {
     moves(all_modes_with(1660, "scroller cards 2.625", &page, DEV2, &steps(&to_all(&[64.0, 200.0, 1000.0])), Some(true), 2));
 }
 
+#[test]
+fn a_scroller_in_the_flow_of_a_scrolling_page_shows_the_same_pixels() {
+    // Not a fixed wrapper: the scroller lives in a Scroll run of a page that scrolls itself.
+    let mut page = String::from("<!doctype html><html><body style='margin:0;font:16px sans-serif'>");
+    for i in 0..10 {
+        page.push_str(&format!("<p style='margin:0;height:48px;line-height:48px;background:rgb({},200,220)'>intro {i}</p>", 100 + i * 12));
+    }
+    page.push_str(&format!("<div id=s style='height:320px;overflow:auto;background:#f4f4f4;border:1px solid #444'>{}</div>", rows(60)));
+    for i in 0..30 {
+        page.push_str(&format!("<p style='margin:0;height:48px;line-height:48px;background:rgb(220,{},200)'>outro {i}</p>", 100 + (i % 10) * 12));
+    }
+    page.push_str("</body></html>");
+    let list = [
+        S::Eval("document.getElementById('s').scrollTop=64"),
+        S::Eval("document.getElementById('s').scrollTop=200"),
+        S::Eval("window.scrollTo(0,300)"),
+        S::Eval("document.getElementById('s').scrollTop=240"),
+        S::Eval("window.scrollTo(0,420)"),
+        S::Eval("document.getElementById('s').scrollTop=0"),
+    ];
+    moves(all_modes_with(1675, "scroller in flow", &page, DEV1, &steps(&list), Some(true), 1));
+    moves(all_modes_with(1676, "scroller in flow 2.625", &page, DEV2, &steps(&list), Some(true), 1));
+}
+
 /// Inner scroll steps and the layer tiles they raster, with and without the scroller layer.
 fn raster_counts(tab: u64, page: &str, dev: super::tiled_base::Dev, steps: &[Step], scrollers: bool) -> Vec<u64> {
     let shots = run_with(tab, page, dev, Mode::Wire, steps, Some(scrollers));
