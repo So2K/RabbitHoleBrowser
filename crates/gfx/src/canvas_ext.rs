@@ -28,6 +28,24 @@ struct ShadowMasks {
 const SHADOW_CACHE_BYTES: usize = 32 << 20;
 
 rabbithole_tls::thread_local! {
+    /// How many ways this thread's per-thread raster caches are shared (see
+    /// [`set_thread_cache_share`]).
+    static CACHE_SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
+/// Make this thread's raster caches (blurred shadow masks, image sample
+/// reuse) a `1/share` part of their size: raster pool threads each keep a
+/// share so that the pool as a whole stays within what one thread kept
+/// before the pool existed. Only the sizes change, never what is drawn.
+pub fn set_thread_cache_share(share: usize) {
+    CACHE_SHARE.with(|c| c.set(share.max(1)));
+}
+
+fn shadow_cache_bytes() -> usize {
+    SHADOW_CACHE_BYTES / CACHE_SHARE.with(|c| c.get())
+}
+
+rabbithole_tls::thread_local! {
     static SHADOW_MASKS: std::cell::RefCell<ShadowMasks> = std::cell::RefCell::new(ShadowMasks { map: Default::default(), bytes: 0 });
 }
 
@@ -39,10 +57,11 @@ fn shadow_mask_cached(key: Vec<u32>, make: impl FnOnce() -> Mask) -> std::rc::Rc
     SHADOW_MASKS.with(|c| {
         let mut c = c.borrow_mut();
         let size = m.data.len() + key.len() * 4 + 64;
-        if size > SHADOW_CACHE_BYTES / 4 {
+        let cap = shadow_cache_bytes();
+        if size > cap / 4 {
             return;
         }
-        if c.bytes + size > SHADOW_CACHE_BYTES {
+        if c.bytes + size > cap {
             c.map.clear();
             c.bytes = 0;
         }
@@ -2009,6 +2028,11 @@ impl SampleReuse {
     /// Most bytes of samples kept at once.
     const BYTES: usize = 48 << 20;
 
+    /// [`Self::BYTES`] for this thread (see [`set_thread_cache_share`]).
+    fn cap() -> usize {
+        Self::BYTES / CACHE_SHARE.with(|c| c.get())
+    }
+
     pub fn begin() -> Self {
         SAMPLES.with(|s| {
             let mut s = s.borrow_mut();
@@ -2027,7 +2051,7 @@ impl SampleReuse {
     }
 
     fn wants(pixels: usize) -> bool {
-        SAMPLES.with(|s| s.borrow().as_ref().is_some_and(|(_, bytes)| bytes + pixels * 4 <= Self::BYTES))
+        SAMPLES.with(|s| s.borrow().as_ref().is_some_and(|(_, bytes)| bytes + pixels * 4 <= Self::cap()))
     }
 
     fn keep(key: SampleKey, samples: Vec<u32>) {

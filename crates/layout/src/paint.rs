@@ -16,6 +16,8 @@ mod prepass;
 pub use prepass::prepare_raster_fonts;
 pub use solid::{SolidBand, SolidBudget};
 mod tile;
+pub mod pool;
+pub mod parallel;
 pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_tile, raster_tile_indexed, raster_whole, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
 
 /// Scale x, scale y, translation x, translation y.

@@ -73,9 +73,10 @@ impl Walk {
                     self.nested(items, b);
                 }
             }
-            DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, .. } => {
+            DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, shadows, small_caps, .. } => {
                 let (px, py) = (x + self.dx, y + self.dy);
-                if self.uncull == 0 && (py + size < self.view.y - 2.0 || py - size * 1.5 > self.view.bottom() + 2.0 || px > self.view.right()) {
+                // The cull `paint_item` applies, shadows included.
+                if self.uncull == 0 && !super::text_in_view(px, py, *size, shadows, self.view) {
                     return;
                 }
                 if *word_spacing != 0.0 {
