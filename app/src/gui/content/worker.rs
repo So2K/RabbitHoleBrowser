@@ -2328,7 +2328,10 @@ impl Worker {
             && Self::ring_node(self.focus, None, page).is_none();
         // The base goes out as tiles, not composited into a canvas: nothing
         // below reads those pixels (no backdrop layer) or draws over them.
-        let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !cfg!(target_os = "android");
+        // Android merges the rows of content above sticky boxes into the base's pixels, which
+        // tiles do not hold: a page with such layers is sent as a canvas.
+        let merges_into_base = cfg!(target_os = "android") && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| l.0 == LayerKind::Scroll));
+        let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !merges_into_base;
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
         if !tiled_ok {
@@ -2722,6 +2725,22 @@ impl Worker {
         // layer pixels to send and to composite on each UI frame.
         #[cfg(target_os = "android")]
         let no_layers = layers.is_empty();
+        // Layers beyond the mobile budget are flattened into the base's pixels (below). A tile
+        // frame has none: compose them from the tiles this once, and send the frame as a canvas.
+        #[cfg(target_os = "android")]
+        let mut frame_pixels = frame_pixels;
+        #[cfg(target_os = "android")]
+        if exported.is_some() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
+            if let Some((updates, dev_origin)) = exported.take() {
+                let background = if background.a > 0 { background } else { Color::WHITE };
+                let composed = super::tiles::TiledFrame::new(tile_tree(dev_origin, (w, h), s, background), updates).compose(0, Color { a: 255, ..background }.to_u32());
+                if let super::frame::PixelData::Owned(data) = &composed.data {
+                    cv = Canvas::from_pixels(w, h, data.clone());
+                }
+                frame_pixels = Some(composed);
+                pure_frame = false;
+            }
+        }
         #[cfg(target_os = "android")]
         let mut merged = false;
         #[cfg(target_os = "android")]
@@ -2844,7 +2863,7 @@ impl Worker {
         let pixels_t = scrollstats::start();
         let canvas = Arc::new(match (&shared_buf, defer_copy) {
             (_, true) => Pixels::from_slice(1, 1, &[0]),
-            (None, false) if transport => Pixels::default(),
+            (None, false) if exported.is_some() => Pixels::default(),
             (Some(buf), false) => Pixels::from_shared(w, h, buf.clone()),
             (None, false) => frame_pixels.unwrap_or_else(|| {
                 Pixels::from_canvas(&mut frame_canvas)
@@ -3956,6 +3975,15 @@ enum Overlays {
 /// flattened (Android).
 #[cfg(target_os = "android")]
 const FLATTENED_CACHE_BYTES: usize = 64 << 20;
+
+/// The layer tree of a frame whose base layer is tiles: the base layer's window.
+fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
+    Arc::new(super::tiles::LayerTree {
+        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None }],
+        scale,
+        background,
+    })
+}
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
 /// its ancestor's.
