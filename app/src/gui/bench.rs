@@ -228,6 +228,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     let mut poll_pending = false;
     let mut last_poll: Option<Instant> = None;
     let mut until_reached: Option<Duration> = None;
+    // Window pixels a present with damage would copy, against whole presents.
+    let (mut damage, mut damage_px, mut whole_px, mut presents) = (super::present_damage::DamageTracker::default(), 0u64, 0u64, 0u64);
     while start.elapsed() < duration {
         let tick = Instant::now();
         if let Some(expr) = &opts.until {
@@ -297,6 +299,12 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                 }
             }
             page.present(f, &mut window, area, scroll);
+            if super::present_damage::enabled() {
+                let n = (w as u64) * (h as u64);
+                whole_px += n;
+                presents += 1;
+                damage_px += match damage.diff(&window.data, w as usize, h as usize, 0) { None => n, Some(d) => (d.w * d.h).max(1) as u64 };
+            }
         }
         let spent = tick.elapsed();
         worst = worst.max(spent);
@@ -359,6 +367,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     println!("commit: {}", fmt(committed));
     println!("first paint: {}", fmt(first_paint));
     println!("load finished: {}", fmt(done));
+    if presents > 0 {
+        println!("window copy bytes with damage: {} of {} ({} presents)", damage_px * 4, whole_px * 4, presents);
+    }
     println!("frames received: {frames}, UI iterations: {iterations}, iterations over 16 ms: {stalls_over_16}");
     println!("worst UI-thread stall: {:.1} ms", worst.as_secs_f64() * 1000.0);
     println!("longest content-thread task seen (off the UI thread): {:.0} ms", busy_max.as_secs_f64() * 1000.0);

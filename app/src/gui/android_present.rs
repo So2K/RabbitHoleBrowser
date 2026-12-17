@@ -24,6 +24,8 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use rabbithole_engine::gfx::Canvas;
+#[allow(unused_imports)]
+use super::present_damage::{self, compose_region, DRect, Damage, DamageTracker};
 use super::scrollstats::{self, C as Stat};
 
 #[cfg(target_os = "android")]
@@ -35,7 +37,7 @@ mod native {
     use std::time::{Duration, Instant};
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use winit::window::Window;
-    use super::{swizzle, Stat};
+    use super::{compose_region, swizzle, DRect, Stat};
     use crate::gui::scrollstats;
 
     /// `ANativeWindow_Buffer`.
@@ -50,11 +52,21 @@ mod native {
         reserved: [u32; 6],
     }
 
+    /// `ARect`: the in/out dirty bounds of `ANativeWindow_lock`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ARect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     #[link(name = "android")]
     extern "C" {
         pub(super) fn ANativeWindow_acquire(window: *mut c_void);
         pub(super) fn ANativeWindow_release(window: *mut c_void);
-        fn ANativeWindow_lock(window: *mut c_void, out: *mut NativeBuffer, bounds: *mut c_void) -> i32;
+        fn ANativeWindow_lock(window: *mut c_void, out: *mut NativeBuffer, bounds: *mut ARect) -> i32;
         fn ANativeWindow_unlockAndPost(window: *mut c_void) -> i32;
     }
 
@@ -83,17 +95,33 @@ mod native {
     /// surface, `bg` elsewhere, and post it. False when the surface cannot
     /// be locked or has another format (the caller then uses softbuffer).
     ///
+    /// With `dirty` (canvas pixels that differ from the frame posted before)
+    /// only that rectangle is asked for and written. The system may return a
+    /// larger one (after a buffer swap): the whole returned rectangle is then
+    /// written from this canvas.
+    ///
     /// # Safety
     /// `native` must be a live `ANativeWindow` for the whole call.
-    pub(super) unsafe fn present_to(native: *mut c_void, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn present_to(native: *mut c_void, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32, dirty: Option<DRect>) -> bool {
         if canvas.len() < cw * ch {
             return false;
         }
         let mut buf = NativeBuffer { width: 0, height: 0, stride: 0, format: 0, bits: std::ptr::null_mut(), reserved: [0; 6] };
+        let mut bounds = dirty.map(|d| {
+            // An unchanged canvas still posts one pixel.
+            let d = if d.is_empty() { DRect { x: 0, y: 0, w: 1, h: 1 } } else { d };
+            ARect {
+                left: (origin.0 + d.x).min(full.0) as i32,
+                top: (origin.1 + d.y).min(full.1) as i32,
+                right: (origin.0 + d.right()).min(full.0) as i32,
+                bottom: (origin.1 + d.bottom()).min(full.1) as i32,
+            }
+        });
         let st = scrollstats::start();
         let cpu = thread_cpu();
-        // SAFETY: the caller keeps `native` alive; `buf` is a valid out structure.
-        let locked = unsafe { ANativeWindow_lock(native, &mut buf, std::ptr::null_mut()) };
+        // SAFETY: the caller keeps `native` alive; `buf` and `bounds` are valid in/out structures.
+        let locked = unsafe { ANativeWindow_lock(native, &mut buf, bounds.as_mut().map_or(std::ptr::null_mut(), |b| b as *mut ARect)) };
         end_cpu(Stat::UiLockCpuUs, cpu);
         scrollstats::end(Stat::UiLockUs, st);
         if locked != 0 {
@@ -107,24 +135,18 @@ mod native {
             && buf.stride >= buf.width;
         if ok {
             let (fw, fh) = full;
-            let bgs = swizzle(bg);
             let stride = buf.stride as usize;
-            for y in 0..fh {
-                // SAFETY: the locked buffer has `height` rows of `stride` 4-byte
-                // pixels at `bits`, and `y < fh <= height`, `fw <= width <= stride`.
-                let row = unsafe { std::slice::from_raw_parts_mut((buf.bits as *mut u32).add(y * stride), fw) };
-                match y.checked_sub(origin.1).filter(|r| *r < ch) {
-                    Some(r) if origin.0 < fw => {
-                        let n = cw.min(fw - origin.0);
-                        row[..origin.0].fill(bgs);
-                        for (d, &s) in row[origin.0..origin.0 + n].iter_mut().zip(&canvas[r * cw..r * cw + n]) {
-                            *d = swizzle(s);
-                        }
-                        row[origin.0 + n..].fill(bgs);
-                    }
-                    _ => row.fill(bgs),
-                }
-            }
+            // The rectangle the system wants written (the whole window when
+            // none was given).
+            let region = match bounds {
+                Some(b) => (b.left.max(0) as usize, b.top.max(0) as usize, (b.right.max(0) as usize).min(fw), (b.bottom.max(0) as usize).min(fh)),
+                None => (0, 0, fw, fh),
+            };
+            // SAFETY: the locked buffer has `height` rows of `stride` 4-byte
+            // pixels at `bits`, and `full` fits inside it.
+            let window = unsafe { std::slice::from_raw_parts_mut(buf.bits as *mut u32, stride * buf.height as usize) };
+            compose_region(window, stride, (fw, fh), region, canvas, cw, ch, origin, bg, swizzle);
+            scrollstats::add(Stat::UiWinBytes, (region.2.saturating_sub(region.0) * region.3.saturating_sub(region.1) * 4) as u64);
         }
         scrollstats::end(Stat::UiCopyUs, st);
         let st = scrollstats::start();
@@ -147,7 +169,7 @@ mod native {
     pub fn present(window: &Window, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32) -> bool {
         let Some(native) = native_window(window) else { return false };
         // SAFETY: the window handle stays valid while `window` is borrowed.
-        unsafe { present_to(native, canvas, cw, ch, full, origin, bg) }
+        unsafe { present_to(native, canvas, cw, ch, full, origin, bg, None) }
     }
 
     /// Whether frames go through the present thread. For comparisons,
@@ -201,6 +223,9 @@ struct Job {
     full: (usize, usize),
     origin: (usize, usize),
     bg: u32,
+    /// What differs from the frame before it (`None`: everything), with the
+    /// changes of any frame replaced before it was shown.
+    dirty: Damage,
 }
 
 /// Copies a job to the window; false when nothing was posted.
@@ -210,7 +235,7 @@ type PresentFn = fn(&Job) -> bool;
 fn present_job(job: &Job) -> bool {
     let Some(window) = &job.window else { return false };
     // SAFETY: `window` holds a reference to the native window.
-    unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg) }
+    unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg, job.dirty) }
 }
 
 #[derive(Default)]
@@ -253,6 +278,8 @@ pub struct Presenter {
     /// A redraw waits for a buffer: further redraw requests are dropped
     /// until the present thread wakes the UI (`PresentDone`).
     parked: bool,
+    /// Compares frames when presenting with damage is on.
+    tracker: DamageTracker,
     #[cfg(test)]
     present: Option<PresentFn>,
 }
@@ -346,8 +373,18 @@ impl Presenter {
             return false;
         }
         let size = (canvas.width as usize, canvas.height as usize);
-        let job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg };
+        let dirty = if present_damage::enabled() {
+            let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
+            self.tracker.diff(&canvas.data, size.0, size.1, key)
+        } else {
+            None
+        };
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty };
         let mut slots = shared.slots();
+        // A frame replaced before it was shown leaves its changes to this one.
+        if let Some(old) = &slots.pending {
+            job.dirty = if old.size == job.size { present_damage::union(job.dirty, old.dirty) } else { None };
+        }
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
                 scrollstats::count(Stat::UiDropped);
@@ -373,6 +410,8 @@ impl Presenter {
     /// and give the UI canvas a buffer back if it holds none (before the
     /// native window goes away). With `release`, spare buffers are freed.
     pub fn drain(&mut self, canvas: &mut Canvas, release: bool, limit: std::time::Duration) {
+        // The window may be replaced after this: its next frame is whole.
+        self.tracker.reset();
         let Some(shared) = self.shared.clone() else { return };
         let deadline = std::time::Instant::now() + limit;
         let spare = {
@@ -410,8 +449,11 @@ fn take_buffer(canvas: &mut Canvas, mut buffer: Vec<u32>) {
 }
 
 fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
+    // Whether the frame before was posted: a window that missed one is
+    // written whole.
+    let mut last_posted = true;
     loop {
-        let job = {
+        let mut job = {
             let mut slots = shared.slots();
             loop {
                 if let Some(job) = slots.pending.take() {
@@ -421,7 +463,11 @@ fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
                 slots = shared.work.wait(slots).unwrap_or_else(|e| e.into_inner());
             }
         };
+        if !last_posted {
+            job.dirty = None;
+        }
         let posted = present(&job);
+        last_posted = posted;
         let Job { window, canvas, .. } = job;
         drop(window);
         let wake = {

@@ -47,6 +47,8 @@ pub mod perfstat;
 mod overlay;
 mod press;
 pub mod scrollstats;
+pub(crate) mod present_damage;
+pub(crate) mod tiles_flag;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -298,6 +300,9 @@ pub struct App {
     /// Android: the present thread and the second canvas buffer.
     #[cfg(target_os = "android")]
     pub(crate) presenter: android_present::Presenter,
+    /// What the window showed last, to present only what changed (`RH_TILES`).
+    #[cfg(not(target_os = "android"))]
+    pub(crate) present_damage: present_damage::DamageTracker,
     /// Android: window buffer size last set on `surface`.
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
@@ -482,6 +487,8 @@ impl App {
             canvas: Canvas::new(1, 1),
             #[cfg(target_os = "android")]
             presenter: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            present_damage: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,
             toolbar_cache: Default::default(),

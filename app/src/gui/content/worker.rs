@@ -171,9 +171,54 @@ struct PaintCache {
     /// shift the index and leave the cached base pixels valid.
     fixed_tail: Option<usize>,
     fixed_scroll: Option<(f32, f32)>,
-    canvas: Canvas,
+    canvas: CacheCanvas,
     origin: (f32, f32),
     scale: f32,
+}
+
+/// The cached canvas: owned, or shared with the frame sent from it.
+enum CacheCanvas {
+    Own(Canvas),
+    Shared { width: u32, height: u32, buf: Arc<super::frame::SharedBuf> },
+}
+
+impl CacheCanvas {
+    fn width(&self) -> u32 { match self { CacheCanvas::Own(c) => c.width, CacheCanvas::Shared { width, .. } => *width } }
+    fn height(&self) -> u32 { match self { CacheCanvas::Own(c) => c.height, CacheCanvas::Shared { height, .. } => *height } }
+    fn bytes(&self) -> usize { match self { CacheCanvas::Own(c) => c.data.len() * 4, CacheCanvas::Shared { buf, .. } => buf.0.len() * 4 } }
+
+    /// A canvas to repaint from scratch: nothing is copied for it.
+    fn into_spare(self) -> Option<Canvas> {
+        match self {
+            CacheCanvas::Own(c) => Some(c),
+            CacheCanvas::Shared { width, height, buf } => Arc::try_unwrap(buf).ok().map(|b| Canvas::from_pixels(width, height, b.0)),
+        }
+    }
+
+    /// The canvas to paint on. A shared buffer comes back without a copy
+    /// unless a frame (still queued or on screen) holds it: then it is copied.
+    fn into_canvas(self) -> Canvas {
+        match self {
+            CacheCanvas::Own(c) => c,
+            CacheCanvas::Shared { width, height, buf } => {
+                let data = match Arc::try_unwrap(buf) {
+                    Ok(b) => b.0,
+                    Err(buf) => {
+                        scrollstats::add(Stat::CopyBytes, buf.0.len() as u64 * 4);
+                        buf.0.clone()
+                    }
+                };
+                Canvas::from_pixels(width, height, data)
+            }
+        }
+    }
+}
+
+/// Frames take the paint cache's pixels instead of copying them
+/// (`RH_TILES=1`, off with `RH_TILES_NO_COPY=1`).
+fn share_canvas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::gui::tiles_flag::feature("COPY"))
 }
 
 /// A layer of the last frame, reused while its inputs paint the same pixels.
@@ -1602,7 +1647,7 @@ impl Worker {
         let m = self.page.as_mut().map(|p| p.memory_report()).unwrap_or_default();
         let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
-        let paint = self.cache.as_ref().map(|c| c.canvas.data.len() * 4).unwrap_or(0);
+        let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0);
         let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
         if let Some(page) = self.page.as_mut().filter(|_| crate::gui::memlog::census_enabled()) {
@@ -2183,7 +2228,7 @@ impl Worker {
             // to that same viewport, and the canvas has not moved.
             let can_reuse = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll
                 && (fixed_scroll.is_none() || ((video_update || !no_fixed_scroll_reuse()) && c.origin == origin));
-            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width == w && c.canvas.height == h && c.origin.0 == origin.0;
+            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width() == w && c.canvas.height() == h && c.origin.0 == origin.0;
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
             let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h as u64;
@@ -2194,14 +2239,15 @@ impl Worker {
             if scrollstats::on() {
                 scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
                     page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
-                    fixed_scroll.is_some(), c.fixed_tail == fixed_tail, c.canvas.width, c.canvas.height, (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
+                    fixed_scroll.is_some(), c.fixed_tail == fixed_tail, c.canvas.width(), c.canvas.height(), (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
             }
             if scrollstats::on() && damage.is_none() && compatible && exact {
                 scrollstats::trace(&format!("damage-none {}", self.engine.paint_damage_diag(page, old_damage_origin)));
             }
-            let mut cv = c.canvas;
+            let cv = c.canvas;
             match damage {
                 Some(damage) => {
+                    let mut cv = cv.into_canvas();
                     shift_rows(&mut cv, dy);
                     // Damage (CSS px relative to the old origin) → device px now.
                     let mut regions: Vec<Rect> = damage.iter().map(|r| Rect::new(r.x * s, (r.y + old_damage_origin.1 - origin.1) * s, r.w * s, r.h * s)).collect();
@@ -2245,8 +2291,8 @@ impl Worker {
                     }
                 }
                 None => {
-                    if cv.width == w && cv.height == h {
-                        spare = Some(cv);
+                    if cv.width() == w && cv.height() == h {
+                        spare = cv.into_spare();
                     }
                 }
             }
@@ -2294,11 +2340,21 @@ impl Worker {
             && Self::ring_node(self.focus, None, page).is_none();
         let defer_copy = plan.is_none() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
             && video_paint.is_none() && !video_update && self.last_sent.as_ref().is_some_and(|l| l.layers.is_empty());
+        // The frame can use the cache's own pixels when nothing is painted over
+        // them (layers carry the overlays; with no plan an idle overlay set
+        // draws nothing): no copy at all.
+        let share_base = share_canvas() && (plan.is_some() || overlays_idle);
         let (mut frame_canvas, frame_pixels) = match &plan {
-            _ if defer_copy => (Canvas::new(1, 1), None),
-            Some(_) => (Canvas::new(1, 1), Some(Pixels::from_slice(w, h, &cv.data))),
+            _ if defer_copy || share_base => (Canvas::new(1, 1), None),
+            Some(_) => {
+                scrollstats::add(Stat::CopyBytes, cv.data.len() as u64 * 4);
+                (Canvas::new(1, 1), Some(Pixels::from_slice(w, h, &cv.data)))
+            }
             // One pass over the page canvas (no fill before the copy).
-            None => (Canvas::from_pixels(w, h, cv.data.clone()), None),
+            None => {
+                scrollstats::add(Stat::CopyBytes, cv.data.len() as u64 * 4);
+                (Canvas::from_pixels(w, h, cv.data.clone()), None)
+            }
         };
         // Layers anchored to the document can follow the canvas too.
         let layer_update = update.as_ref().filter(|_| {
@@ -2455,6 +2511,14 @@ impl Worker {
         #[cfg(target_os = "android")]
         let mut merged = false;
         #[cfg(target_os = "android")]
+        let frame_pixels = if share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && layers.iter().any(|l| l.motion == LayerMotion::Scroll) {
+            // Merging paints into the frame's pixels: they need their own copy.
+            scrollstats::add(Stat::CopyBytes, cv.data.len() as u64 * 4);
+            Some(Pixels::from_slice(w, h, &cv.data))
+        } else {
+            frame_pixels
+        };
+        #[cfg(target_os = "android")]
         let frame_pixels = match frame_pixels {
             Some(Pixels { width, height, data: super::frame::PixelData::Owned(data) }) if layers.iter().any(|l| l.motion == LayerMotion::Scroll) => {
                 merged = true;
@@ -2515,7 +2579,15 @@ impl Worker {
         // only a flattened frame (or one without layers) is held.
         #[cfg(target_os = "android")]
         let hold_scroll = crate::lab::isolated() && has_page_fixed && (no_layers || flattened) && scroll_dependent;
-        self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: std::mem::replace(&mut cv, Canvas::new(1, 1)), origin, scale: s });
+        let mut cache_canvas = std::mem::replace(&mut cv, Canvas::new(1, 1));
+        // The frame and the cache hold one buffer; the next paint takes it back
+        // once the frame is gone.
+        let shared_buf = ((defer_copy || share_base) && frame_pixels.is_none()).then(|| Arc::new(super::frame::SharedBuf(std::mem::take(&mut cache_canvas.data))));
+        let cache_canvas = match &shared_buf {
+            Some(buf) => CacheCanvas::Shared { width: cache_canvas.width, height: cache_canvas.height, buf: buf.clone() },
+            None => CacheCanvas::Own(cache_canvas),
+        };
+        self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: cache_canvas, origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
         let mut buttons = Vec::new();
@@ -2555,7 +2627,13 @@ impl Worker {
         };
         scrollstats::end(Stat::TailUs, tail_t);
         let pixels_t = scrollstats::start();
-        let canvas = Arc::new(if defer_copy { Pixels::from_slice(1, 1, &[0]) } else { frame_pixels.unwrap_or_else(|| Pixels::from_canvas(&mut frame_canvas)) });
+        let canvas = Arc::new(match (&shared_buf, defer_copy) {
+            (_, true) => Pixels::from_slice(1, 1, &[0]),
+            (Some(buf), false) => Pixels::from_shared(w, h, buf.clone()),
+            (None, false) => frame_pixels.unwrap_or_else(|| {
+                Pixels::from_canvas(&mut frame_canvas)
+            }),
+        });
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
         let mut frame = Frame {
@@ -2615,8 +2693,18 @@ impl Worker {
         }
         if defer_copy {
             // The frame differs from the last one in something besides pixels: it still carries them.
-            let mut copy = Canvas::from_pixels(w, h, self.cache.as_ref().map(|c| c.canvas.data.clone()).unwrap_or_default());
-            frame.canvas = Arc::new(Pixels::from_canvas(&mut copy));
+            if let Some(buf) = &shared_buf {
+                frame.canvas = Arc::new(Pixels::from_shared(w, h, buf.clone()));
+            } else {
+                scrollstats::add(Stat::CopyBytes, w as u64 * h as u64 * 4);
+                let data = match self.cache.as_ref().map(|c| &c.canvas) {
+                    Some(CacheCanvas::Own(c)) => c.data.clone(),
+                    Some(CacheCanvas::Shared { buf, .. }) => buf.0.clone(),
+                    None => Vec::new(),
+                };
+                let mut copy = Canvas::from_pixels(w, h, data);
+                frame.canvas = Arc::new(Pixels::from_canvas(&mut copy));
+            }
         }
         self.last_sent = Some(sig);
         let pp_send_t = Instant::now();
@@ -4211,6 +4299,35 @@ fn shift_rows(c: &mut Canvas, dy: i64) {
         let d = (-dy) as usize * w;
         let n = c.data.len() - d;
         c.data.copy_within(..n, d);
+    }
+}
+
+#[cfg(test)]
+mod cache_canvas_tests {
+    use super::*;
+    use super::super::frame::SharedBuf;
+
+    #[test]
+    fn a_shared_cache_canvas_comes_back_without_a_copy_once_its_frame_is_gone() {
+        let buf = Arc::new(SharedBuf(vec![7u32; 12]));
+        let ptr = buf.0.as_ptr();
+        let frame = Pixels::from_shared(4, 3, buf.clone());
+        assert_eq!(&frame.data[..], &[7u32; 12][..]);
+        let cache = CacheCanvas::Shared { width: 4, height: 3, buf };
+        // The frame still holds it: the canvas is a copy.
+        let copy = cache.into_canvas();
+        assert_ne!(copy.data.as_ptr(), ptr);
+        assert_eq!(copy.data, vec![7u32; 12]);
+        drop(frame);
+        // With the frame gone the very same memory is painted on.
+        let buf = Arc::new(SharedBuf(copy.data));
+        let ptr = buf.0.as_ptr();
+        let frame = Pixels::from_shared(4, 3, buf.clone());
+        let cache = CacheCanvas::Shared { width: 4, height: 3, buf };
+        drop(frame);
+        assert_eq!(cache.bytes(), 48);
+        let canvas = cache.into_canvas();
+        assert_eq!(canvas.data.as_ptr(), ptr);
     }
 }
 
