@@ -203,11 +203,11 @@ fn reparse_enabled() -> bool {
     ON.with(|l| *l)
 }
 
-/// Prototype: functions whose body was skipped by the pre-parser also
-/// drop their tree (parameters and name list) and are parsed again from
-/// source when first called (`RH_SPAN_LAZY=1`).
+/// Functions whose body was skipped by the pre-parser also drop their
+/// tree (parameters and name list) and are parsed again from source when
+/// first called (on unless `RH_KEEP_LAZY_TREE` is set).
 fn span_lazy_enabled() -> bool {
-    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_SPAN_LAZY").is_some());
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_KEEP_LAZY_TREE").is_none());
     ON.with(|l| *l)
 }
 
