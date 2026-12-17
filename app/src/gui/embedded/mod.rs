@@ -956,6 +956,29 @@ impl App {
 
 pub(super) fn child_id(tab: u64) -> bool { tab & CHILD != 0 }
 
+#[cfg(test)]
+impl Tree {
+    /// A tree holding one loaded frame document (tests of what the tree sends its frames).
+    pub(in crate::gui) fn with_frame_for_test(handle: ContentHandle) -> Tree {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let url = Url::parse_absolute("https://child.test/").unwrap();
+        let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
+        let spec = RemoteFrame {
+            id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
+            rect, clip: rect, interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
+            forms_disabled: false, origin_sandboxed: false,
+        };
+        let document = Document {
+            handle, url: Some(url.clone()), view: ViewSize::new(300, 200, 1.0), scroll: (0.0, 0.0), frame: None,
+            state: PageState::default(), revision: 0, handoffs: 0, retry: None, touched: std::cell::Cell::new(false),
+            first_url: Some(url), started: Instant::now(),
+        };
+        let owner = Route { tab: 1, epoch: 2 };
+        let node = Node { owner, spec, document: Some(document), load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false };
+        Tree { nodes: vec![node], ..Tree::default() }
+    }
+}
+
 /// Live frame documents one page may keep: RAM in GB plus one, from 3 to 8.
 fn frame_budget(ram_kb: Option<u64>) -> usize {
     let gb = ram_kb.map_or(4, |kb| (kb as f64 / 1_048_576.0).round() as usize);

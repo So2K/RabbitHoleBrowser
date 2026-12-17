@@ -102,3 +102,25 @@ fn throttling_a_running_frame_stops_it_and_lifting_it_resumes_at_once() {
     let back = rates(&h, &rx, tab, span);
     assert!(back.0 >= 10 && back.1 >= 10, "the frame did not resume: {back:?}");
 }
+
+/// A tab that goes to the background sends SetActive(false) through its frame
+/// tree: the frames of the tab are throttled with it, and wake with the tab.
+#[test]
+fn the_frames_of_a_hidden_tab_are_throttled_and_resume_with_the_tab() {
+    use crate::gui::embedded::Tree;
+    let tab = unique_tab();
+    let (h, rx) = start(tab, false);
+    let tree = Tree::with_frame_for_test(h);
+    let handle = || tree.live_frames().next().expect("the frame").0;
+    let span = Duration::from_millis(1500);
+    let shown = rates(handle(), &rx, tab, span);
+    assert!(shown.0 >= 10 && shown.1 >= 10, "not animating while the tab is shown: {shown:?}");
+    tree.route(&ToContent::SetActive(false), (0.0, 0.0), None);
+    count(&rx, tab, Duration::from_millis(500));
+    let hidden = rates(handle(), &rx, tab, span);
+    eprintln!("tab shown {shown:?}, tab hidden {hidden:?} over 1.5 s");
+    assert!(hidden.0 <= 1 && hidden.1 <= 1 && hidden.2 <= 8, "the frame of a hidden tab still works: {hidden:?}");
+    tree.route(&ToContent::SetActive(true), (0.0, 0.0), None);
+    let back = rates(handle(), &rx, tab, span);
+    assert!(back.0 >= 10 && back.1 >= 10, "the frame did not resume with its tab: {back:?}");
+}
