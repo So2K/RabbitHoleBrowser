@@ -201,3 +201,31 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
         let _ = std::fs::remove_file(f);
     }
 }
+
+#[test]
+fn a_layer_painted_with_a_shift_prepares_the_fonts_of_the_shifted_region() {
+    // A scroller's grid is anchored far from where its items are: the tiles read the items `shift` before them.
+    let mut engine = engine();
+    let mut html = String::from("<html><body style=\"margin:0\">");
+    for i in 0..30 {
+        html.push_str(&format!("<p style=\"margin:0;height:30px\">row {i} with some text</p>"));
+    }
+    html.push_str("</body></html>");
+    let page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 320.0, height: 400.0 });
+    let items = &page.display_list.items;
+    let index = ItemIndex::build(&page.display_list);
+    let pool = RasterPool::new(2);
+    for scale in [1.0f32, 2.625] {
+        let shift = (0.0, 1040.0);
+        let view = TileView { layer_shift: Some(shift), ..TileView::new(scale) };
+        let jobs: Vec<TileJob> = grid((320.0 * scale) as u32, (400.0 * scale) as u32)
+            .into_iter()
+            .map(|j| TileJob { rect: TileRect::new(j.rect.x, j.rect.y + 1040, j.rect.w, j.rect.h), priority: j.priority })
+            .collect();
+        let src = TileSource { items, index: Some(&index), view };
+        let (done, report) = raster_tiles(&pool, &src, &page.fonts, &jobs);
+        assert_eq!((report.misses, report.failed, report.redone_with_context), (0, 0, false), "scale {scale}: {report:?}");
+        let inked = done.iter().filter(|d| d.pixels.as_ref().is_ok_and(|p| p.iter().any(|&px| px != 0))).count();
+        assert!(inked > 0, "scale {scale}: the shifted tiles hold the text");
+    }
+}

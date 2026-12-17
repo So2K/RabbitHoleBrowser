@@ -101,10 +101,12 @@ fn raster_pixels(items: &[DisplayItem], index: Option<&ItemIndex>, rect: TileRec
 /// fonts for).
 fn cull_union(jobs: &[TileJob], view: &TileView) -> Rect {
     let s = view.scale;
+    // A transparent layer paints its items shifted by `layer_shift` device px: the tile shows what is `shift` before it.
+    let (sx, sy) = view.layer_shift.unwrap_or((0.0, 0.0));
     let mut it = jobs.iter().map(|j| {
         Rect::new(
-            j.rect.x as f32 / s - CULL_MARGIN,
-            j.rect.y as f32 / s - CULL_MARGIN,
+            (j.rect.x as f32 - sx) / s - CULL_MARGIN,
+            (j.rect.y as f32 - sy) / s - CULL_MARGIN,
             j.rect.w as f32 / s + 2.0 * CULL_MARGIN,
             j.rect.h as f32 / s + 2.0 * CULL_MARGIN,
         )
