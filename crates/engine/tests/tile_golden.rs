@@ -19,9 +19,21 @@ const SCALES: [f32; 4] = [1.0, 1.5, 2.625, 3.0];
 const EXPECTED_FALLBACK: &[(&str, &str)] = &[
     ("backdrop-filter", "the backdrop is what is already painted around the tile: a tile cannot see it, the page paints whole"),
     ("transform-3d", "3D planes are composited as a whole, not cut by tiles"),
-    ("transforms", "one pixel one level apart at scale 2.625, cause not found yet"),
     ("images", "image resampling at tile seams belongs to the image sampling work, not to the tiling"),
 ];
+
+/// Bounded differences accepted one by one: page, scale, most differing
+/// pixels, largest channel delta, why. Anything larger fails.
+const KNOWN_DIFFS: &[(&str, f32, u64, u64, &str)] = &[
+    ("transforms", 2.625, 1, 1, "one pixel one level apart at scale 2.625, cause not found yet"),
+];
+
+fn accepted(name: &str, r: &GoldenResult) -> bool {
+    EXPECTED_FALLBACK.iter().any(|(n, _)| *n == name)
+        || KNOWN_DIFFS.iter().any(|&(n, scale, px, delta, _)| {
+            n == name && scale == r.scale && r.diff.pixels as u64 <= px && r.diff.max_delta as u64 <= delta
+        })
+}
 
 fn engine() -> Engine {
     let mut engine = Engine::new_bundled_fonts_only();
@@ -78,7 +90,7 @@ fn run(files: &[PathBuf], viewport: Viewport, max_height: f32, scales: &[f32]) -
         for &scale in scales {
             let r = compare_page_default(&engine, &page, scale, max_height);
             let line = row(&name, &r);
-            if !r.identical() && !EXPECTED_FALLBACK.iter().any(|(n, _)| *n == name) {
+            if !r.identical() && !accepted(&name, &r) {
                 failures.push(line.clone());
             }
             table.push(line);
