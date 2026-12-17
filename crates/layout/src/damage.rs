@@ -167,7 +167,7 @@ impl State {
 
 /// Painted bounds of a balanced top-level run of items relative to
 /// `scroll` (CSS px), if only translations apply and nothing in it is fixed.
-pub(crate) fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
+pub fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
     if items.iter().any(|i| matches!(i, DisplayItem::PushFixed)) {
         return None;
     }

@@ -819,6 +819,14 @@ impl PageLayer {
         Self { bands, solids: Vec::new(), motion }
     }
 
+    /// The layer moved by (`dx`, `dy`) device px (whole numbers).
+    pub fn offset_by(mut self, dx: f32, dy: f32) -> Self {
+        for (r, _) in &mut self.bands {
+            *r = r.translate(dx, dy);
+        }
+        self
+    }
+
     /// Pixel storage including the compact fixed descriptors.
     pub fn approx_bytes(&self) -> usize {
         self.bands.iter().map(|(_, b)| b.pixels.len() * 4).sum::<usize>() + self.solids.len() * SolidBand::BYTES

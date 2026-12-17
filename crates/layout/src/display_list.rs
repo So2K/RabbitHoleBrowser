@@ -202,6 +202,9 @@ pub struct DisplayList {
     /// Bounds of `position: fixed` boxes (viewport coordinates): what must
     /// be repainted when the page scrolls under them.
     pub fixed_bounds: Vec<Rect>,
+    /// Scroll containers whose scrolled contents are an overflow clip scope
+    /// of the list (see [`ScrollerSpan`]).
+    pub scrollers: Vec<ScrollerSpan>,
     /// The (non-collapsed) document selection this list paints.
     pub selection: Option<rabbithole_dom::SelectionRange>,
     /// [`rabbithole_dom::Document::custom_highlights_key`] when built.
@@ -230,6 +233,13 @@ impl DisplayList {
     /// of painting either side alone). Fixed or sticky boxes nested in
     /// such a scope stay in the run that contains them.
     pub fn layer_plan(&self) -> Result<LayerPlan, &'static str> {
+        self.layer_plan_with_limit(LayerPlan::MAX_LAYERS)
+    }
+
+    /// [`DisplayList::layer_plan`] with room for `max_layers` runs (a plan
+    /// whose layers are tiles pays no raster per run and frame, so it can be
+    /// cut finer than one whose layers are bands).
+    pub fn layer_plan_with_limit(&self, max_layers: usize) -> Result<LayerPlan, &'static str> {
         use DisplayItem::*;
         let mut starts: Vec<(usize, usize)> = self.sticky.iter().enumerate()
             .filter(|(_, p)| p.port.is_none()).map(|(n, p)| (p.item, n)).collect();
@@ -301,9 +311,26 @@ impl DisplayList {
         }
         if depth != 0 || fixed != 0 { return Err("unbalanced"); }
         // Each layer costs a raster and a composite per frame.
-        if layers.len() > LayerPlan::MAX_LAYERS { return Err("too-many-layers"); }
+        if layers.len() > max_layers { return Err("too-many-layers"); }
         Ok(LayerPlan { base, layers })
     }
+}
+
+/// A scroll container's overflow clip scope in the list: `items[item]` is its
+/// `PushClip` and `items[end]` the matching `PopClip`. The contents inside
+/// are laid out translated by `-offset`, so they move by whole translations
+/// as the container scrolls. A container paints one scope per paint phase of
+/// its stacking context, so one container may have several spans.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollerSpan {
+    /// Identifies the container within one list.
+    pub id: usize,
+    pub item: usize,
+    pub end: usize,
+    /// The clip (the container's padding box), in the coordinates of the scope around it.
+    pub clip: Rect,
+    /// The scroll offset the contents are painted at (CSS px).
+    pub offset: (f32, f32),
 }
 
 /// How a run of display items moves while the page scrolls.
@@ -971,6 +998,28 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.push_scope(HitScope::Clip(pr))
     }
 
+    /// Record the overflow clip just pushed for `b` as a scroller span when
+    /// `b` can scroll (its content is larger than its padding box, or it is
+    /// scrolled). Returns the span's index; its `end` is set when the clip closes.
+    fn open_scroller(&mut self, b: &LayoutBox) -> Option<usize> {
+        if !b.scroll_container || std::ptr::eq(b, self.root) {
+            return None;
+        }
+        let DisplayItem::PushClip(clip) = *self.list.items.last()? else { return None };
+        let p = b.padding_rect();
+        if b.scroll_offset == (0.0, 0.0) && b.scroll_width <= p.w + 0.5 && b.scroll_height <= p.h + 0.5 {
+            return None;
+        }
+        self.list.scrollers.push(ScrollerSpan { id: b as *const LayoutBox as usize, item: self.list.items.len() - 1, end: usize::MAX, clip, offset: b.scroll_offset });
+        Some(self.list.scrollers.len() - 1)
+    }
+
+    /// Forget the spans that opened at or after item `from` (the items were
+    /// dropped or moved into a group).
+    fn forget_scrollers(&mut self, from: usize) {
+        self.list.scrollers.retain(|s| s.item < from);
+    }
+
     /// The overflow clip of a box broken across columns: its clip edge
     /// sliced by each fragment, in the fragment's column.
     fn push_piece_clip(&mut self, b: &LayoutBox, p: &crate::multicol::ColPieces) -> Option<u32> {
@@ -1184,6 +1233,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         if singular {
             self.list.items.truncate(start);
+            self.forget_scrollers(start);
             self.list.sticky.truncate(sticky_start);
             self.scope = saved_scope;
             self.bounds = saved_bounds;
@@ -1242,6 +1292,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // styled file inputs, ...): record hits, drop the paint.
             paint_inner(self);
             self.list.items.truncate(start);
+            self.forget_scrollers(start);
             self.list.sticky.truncate(sticky_start);
             self.scope = saved_scope;
             self.bounds = saved_bounds;
@@ -1290,6 +1341,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let url_filters = crate::filter::resolve_urls(root, &root.style.filters, self.ctx, &self.list.items[filter_start.0..], self.filter_resources);
         if !root.style.filters.is_empty() && self.list.sticky.len() == filter_start.1 && !matches!(url_filters, Some(None)) {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_scrollers(filter_start.0);
             let e = crate::filter::spread(&root.style.filters);
             let mut b = root.subtree_bounds();
             // 3D-transformed descendants may project far outside the boxes.
@@ -1315,6 +1367,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             && self.blends > blends_before
         {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_scrollers(filter_start.0);
             let mut bounds = root.subtree_bounds();
             if let Some(x) = crate::paint3d::extent(items.iter()) {
                 bounds = bounds.union(&x);
@@ -1328,6 +1381,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         if blend_group && self.list.sticky.len() == filter_start.1 {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
+            self.forget_scrollers(filter_start.0);
             let mut bounds = root.subtree_bounds();
             if let Some(x) = crate::paint3d::extent(items.iter()) {
                 bounds = bounds.union(&x);
@@ -1352,6 +1406,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // not patched on scroll inside a 3D group).
             self.list.sticky.truncate(sticky_start);
             g.items = self.list.items.drain(start..).collect();
+            self.forget_scrollers(start);
             if blend_outside {
                 g.blend = root.style.mix_blend_mode;
             }
@@ -1904,6 +1959,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         let clip = b.clips_painted_contents();
         let saved_scope = if clip { Some(self.push_clip(b)) } else { None };
+        let span = if clip { self.open_scroller(b) } else { None };
         // `border-shape` also shapes the overflow clip.
         let shape_clip = clip && b.style.border_shape.is_some() && self.push_border_shape(b, box_radii(b), false);
         if phase == Phase::Floats {
@@ -1963,6 +2019,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if shape_clip {
             self.list.push(DisplayItem::PopClip);
         }
+        if let Some(k) = span {
+            self.list.scrollers[k].end = self.list.items.len();
+        }
         if let Some(saved) = saved_scope {
             self.pop_clip(saved);
         }
@@ -1991,6 +2050,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.hits.passive_frames.truncate(passive);
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
+        self.forget_scrollers(start);
         self.list
             .items
             .drain(start..)
@@ -3095,6 +3155,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if opacity <= 0.0 {
             // Invisible: keep the hits, drop the paint.
             self.list.items.truncate(start);
+            self.forget_scrollers(start);
             return;
         }
         self.list.push(DisplayItem::PopLayer(opacity));
