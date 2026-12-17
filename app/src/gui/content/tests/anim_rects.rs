@@ -114,12 +114,9 @@ fn a_picture_in_a_sticky_header_animates_while_it_sticks() {
     both(908, &html, None, &[(30, 20)]);
 }
 
-/// Found by this test: once the page is scrolled more than 200 px, a picture in a
-/// sticky header is judged "off screen" by `advance_animations` (it compares the
-/// box's un-displaced document place with the viewport) and stops. Ignored until
-/// that is fixed (it shares lines with the scroll-away-and-back fix).
+/// Once the page is scrolled more than 200 px, a picture in a sticky header must
+/// still be treated as on screen by `advance_animations`.
 #[test]
-#[ignore]
 fn a_picture_in_a_sticky_header_keeps_animating_after_the_page_scrolled_far() {
     let html = doc(&format!("<div style='position:sticky;top:0;height:60px;background:#336'>{}</div>", img("position:absolute;left:0;top:0")));
     both(910, &html, Some((0.0, 400.0)), &[(30, 20)]);
