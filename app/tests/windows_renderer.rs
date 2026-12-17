@@ -158,6 +158,8 @@ fn run_browser_limited(args: &[&str], script: Option<&str>, multiprocess: Option
     }
     command
         .env("RH_PROCESS_MODEL", "site")
+        // Video starts without a tap here: the clips are played by script, and play() is refused otherwise.
+        .env("RH_AUTOPLAY", "1")
         .env("RH_RENDERER_LIMIT", limit.to_string())
         .env("RABBITHOLE_PROFILE", scratch.0.join("profile"))
         .env("TMP", &scratch.0)
