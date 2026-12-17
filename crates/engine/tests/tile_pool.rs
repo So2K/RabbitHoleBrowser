@@ -91,7 +91,7 @@ fn check(files: &[PathBuf], viewport: Viewport, max_height: f32, scales: &[f32],
             let src = TileSource { items, index: Some(&index), view };
             for pool in pools {
                 for run in 0..runs {
-                    let (done, report) = raster_tiles(pool, &src, &page.fonts, &jobs);
+                    let (done, report) = raster_tiles(pool, &src, &fonts, &jobs);
                     assert_eq!((report.misses, report.failed, report.redone_with_context), (0, 0, false), "{name} scale {scale}: {report:?}");
                     let got: Vec<_> = done.iter().map(|d| (d.rect, d.pixels.clone().expect("tile"))).collect();
                     for (g, s) in got.iter().zip(&sequential) {
@@ -163,8 +163,12 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
     rabbithole_engine::tiles::set_test_override(Some(true));
     let imgs: Vec<_> = page.images.values().filter(|i| i.is_animated()).cloned().collect();
     assert_eq!(imgs.len(), 6);
-    let items = &page.display_list.items;
-    let index = ItemIndex::build(&page.display_list);
+    // Owned copies: the page is ticked (mutably) between paints.
+    let items = page.display_list.items.clone();
+    let items = &items;
+    let sticky: Vec<usize> = page.display_list.sticky.iter().map(|p| p.item).collect();
+    let index = ItemIndex::build_items(items, &sticky);
+    let fonts = page.fonts.clone();
     let view = TileView::new(1.0);
     let (w, h) = (600, 600);
     let jobs = grid(w, h);
@@ -172,7 +176,7 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
     let pool = RasterPool::new(4);
     let snap = engine.paint_snapshot(&page).expect("snapshot on");
     let paint = |pool: &RasterPool| {
-        let (done, _) = raster_tiles(pool, &src, &page.fonts, &jobs);
+        let (done, _) = raster_tiles(pool, &src, &fonts, &jobs);
         stitch(w, h, &done.iter().map(|d| (d.rect, d.pixels.clone().unwrap())).collect::<Vec<_>>())
     };
     let first = paint(&pool);
@@ -188,7 +192,7 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
         assert!(paint(&pool).data == first.data, "tiles painted later under one snapshot differ");
     }
     // Sequential under the same snapshot agrees too.
-    let seq = stitch(w, h, &jobs.iter().map(|j| (j.rect, std::sync::Arc::new(raster_tile_indexed(items, &index, j.rect, &view, &*page.fonts).data))).collect::<Vec<_>>());
+    let seq = stitch(w, h, &jobs.iter().map(|j| (j.rect, std::sync::Arc::new(raster_tile_indexed(items, &index, j.rect, &view, &*fonts).data))).collect::<Vec<_>>());
     assert!(seq.data == first.data);
     drop(snap);
     assert!(paint(&pool).data != first.data, "without the snapshot the current frame shows");
