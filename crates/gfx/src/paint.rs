@@ -90,9 +90,24 @@ pub enum Shader {
         repeat_x: bool,
         repeat_y: bool,
     },
+    /// A shader built on the whole surface, asked at the pixels of a canvas
+    /// that lies `shift` pixels into it (a tile): it evaluates at the
+    /// surface's own pixel, so every canvas gets the same colour there.
+    Shifted(Box<Shader>, i32, i32),
 }
 
 impl Shader {
+    /// `paint` under the surface transform `m` for a canvas at `origin` on
+    /// that surface.
+    pub fn on_surface(paint: &Paint, m: &Matrix, origin: (i32, i32)) -> Shader {
+        let inner = Shader::new(paint, m);
+        if origin == (0, 0) || inner.is_solid().is_some() {
+            inner
+        } else {
+            Shader::Shifted(Box::new(inner), origin.0, origin.1)
+        }
+    }
+
     /// Prepare `paint` for drawing under the transform `m` (user → device).
     pub fn new(paint: &Paint, m: &Matrix) -> Shader {
         match paint {
@@ -141,6 +156,7 @@ impl Shader {
     pub fn is_solid(&self) -> Option<Color> {
         match self {
             Shader::Solid(c) => Some(*c),
+            Shader::Shifted(inner, ..) => inner.is_solid(),
             _ => None,
         }
     }
@@ -152,6 +168,7 @@ impl Shader {
         let (dx, dy) = (x as f64 + 0.5, y as f64 + 0.5);
         match self {
             Shader::Solid(c) => *c,
+            Shader::Shifted(inner, sx, sy) => inner.color_at(x + sx, y + sy),
             Shader::Linear { coef, lut, repeat } => lut.lookup(coef.0 * dx + coef.1 * dy + coef.2, *repeat),
             Shader::Radial { inv, .. } | Shader::Conic { inv, .. } | Shader::Tiled { inv, .. } => {
                 let (ux, uy) = apply64(inv, dx, dy);
@@ -166,6 +183,7 @@ impl Shader {
         let (x, y) = (p.x as f64, p.y as f64);
         match self {
             Shader::Solid(c) => *c,
+            Shader::Shifted(inner, sx, sy) => inner.color_at_point(Point::new(p.x + *sx as f32, p.y + *sy as f32)),
             Shader::Linear { coef, lut, repeat } => lut.lookup(coef.0 * x + coef.1 * y + coef.2, *repeat),
             Shader::Radial { inv, .. } | Shader::Conic { inv, .. } | Shader::Tiled { inv, .. } => {
                 let (ux, uy) = apply64(inv, x, y);
@@ -179,6 +197,7 @@ impl Shader {
     fn color_at_user(&self, px: f64, py: f64) -> Color {
         match self {
             Shader::Solid(c) => *c,
+            Shader::Shifted(inner, ..) => inner.color_at_user(px, py),
             Shader::Linear { coef, lut, repeat } => lut.lookup(coef.0 * px + coef.1 * py + coef.2, *repeat),
             Shader::Radial { center, rx, ry, lut, repeat, .. } => {
                 let dx = (px - center.0) / rx;

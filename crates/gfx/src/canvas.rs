@@ -182,6 +182,11 @@ pub struct Canvas {
     pub data: Vec<u32>,
     pub(crate) clips: Vec<ClipEntry>,
     pub(crate) transforms: Vec<Matrix>,
+    /// The same stack as `transforms`, but on the surface this canvas is a
+    /// part of (without the shift by `origin`): paths are flattened with it
+    /// and shifted afterwards, so a tile's points are the whole surface's
+    /// points moved by whole pixels, bit for bit.
+    pub(crate) surface: Vec<Matrix>,
     pub(crate) layers: Vec<Layer>,
     /// Smooth (bilinear/box) image scaling; false = nearest neighbour
     /// (`image-rendering: pixelated`, canvas `imageSmoothingEnabled`).
@@ -236,6 +241,7 @@ impl Canvas {
             data: vec![0xffffff; (width * height) as usize],
             clips: Vec::new(),
             transforms: Vec::new(),
+            surface: Vec::new(),
             layers: Vec::new(),
             image_smoothing: true,
             fast_image_scaling: false,
@@ -246,7 +252,7 @@ impl Canvas {
     /// A canvas holding `data` (`width * height` pixels): no fill pass.
     pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
         assert_eq!(data.len(), (width * height) as usize, "pixel count");
-        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0) }
+        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), surface: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0) }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -256,6 +262,7 @@ impl Canvas {
         self.data.resize((width * height) as usize, 0xffffff);
         self.clips.clear();
         self.transforms.clear();
+        self.surface.clear();
         self.layers.clear();
     }
 

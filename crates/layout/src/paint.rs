@@ -1759,17 +1759,18 @@ fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st:
     if w == 0 || h == 0 {
         return Some((Vec::new(), Vec::new()));
     }
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
         c.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
         let mut s = State { dx: sdx, dy: sdy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin: st.fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
@@ -1819,17 +1820,28 @@ fn device_bounds_padded(canvas: &Canvas, r: Rect, pad: f32) -> Option<(i32, i32,
 /// canvas clips.
 pub(crate) fn draw_device_pixels(canvas: &mut Canvas, rgba: Vec<u8>, x0: i32, y0: i32, w: usize, h: usize) {
     let img = rabbithole_gfx::Image::new(w as u32, h as u32, rgba);
-    let inv = crate::tree::invert_matrix(canvas.transform());
-    if let Some(inv) = inv {
-        canvas.push_transform(inv);
-    }
     let smooth = canvas.image_smoothing;
     canvas.image_smoothing = false;
-    canvas.draw_image(&img, Rect::new(x0 as f32, y0 as f32, w as f32, h as f32), 1.0);
+    // Under no transform at all: the pixels land where they are, whichever
+    // transform the canvas has (cancelling it with its inverse leaves rounding
+    // that depends on the canvas' position on the surface).
+    canvas.draw_image_untransformed(&img, Rect::new(x0 as f32, y0 as f32, w as f32, h as f32), 1.0);
     canvas.image_smoothing = smooth;
-    if inv.is_some() {
-        canvas.pop_transform();
+}
+
+/// Whether the painter's own translation alone places things on `canvas`
+/// (no scale or rotation on it): `Some(offset)` where `offset` is how far the
+/// page's pixels are shifted on the canvas: nothing on a whole canvas, and
+/// the tile's position on a tile at scale 1. A group rendered offscreen then
+/// gets the same arithmetic whether it is painted on the whole surface or on
+/// a tile of it.
+fn plain_base(canvas: &Canvas) -> Option<(i32, i32)> {
+    let m = canvas.transform();
+    if rabbithole_gfx::path::is_identity(&m) {
+        return Some((0, 0));
     }
+    let (ox, oy) = canvas.origin;
+    (m == [1.0, 0.0, 0.0, 1.0, -(ox as f32), -(oy as f32)]).then_some((ox, oy))
 }
 
 fn device_scale(m: &Matrix) -> f32 {
@@ -1858,8 +1870,12 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         (None, [rabbithole_style::FilterOp::Blur(sigma)]) => crate::filter::blur_reduction(sigma * device_scale(&canvas.transform())),
         _ => 1,
     };
-    if reduction > 1 {
-        let f = reduction as i32;
+    // Every blur averages blocks that start at its buffer's origin (a wide
+    // one again inside its reduced copy): the buffer starts on a multiple of
+    // the largest block, so the blocks do not depend on the tile either.
+    let align = if svg.is_some() { 1 } else { crate::filter::blur_alignment(filters, device_scale(&canvas.transform())).max(reduction) };
+    if align > 1 {
+        let f = align as i32;
         let (ax, ay) = ((canvas.origin.0 + x0).rem_euclid(f), (canvas.origin.1 + y0).rem_euclid(f));
         x0 -= ax;
         y0 -= ay;
@@ -1870,16 +1886,18 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
         c.origin = origin;
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
-        let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+        let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
         let mut s = State { dx: sdx, dy: sdy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
         for it in items {
@@ -1894,11 +1912,12 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         let f = reduction;
         if f > 1 {
             let (rw, rh) = ((w as usize).div_ceil(f), (h as usize).div_ceil(f));
-            let mr = rabbithole_style::multiply_matrix([1.0 / f as f32, 0.0, 0.0, 1.0 / f as f32, 0.0, 0.0], m);
             let render_small = |bg: Color| {
                 let mut c = Canvas::new(rw as u32, rh as u32);
+                c.origin = (origin.0 / f as i32, origin.1 / f as i32);
                 c.clear(bg);
-                c.push_transform(mr);
+                let reduced = rabbithole_style::multiply_matrix([1.0 / f as f32, 0.0, 0.0, 1.0 / f as f32, 0.0, 0.0], canvas.surface_transform());
+                c.push_surface_transform(reduced);
                 let mut s = State { dx: st.dx, dy: st.dy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin: st.fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
                 let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
                 for it in items {
@@ -1933,16 +1952,17 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
 fn offscreen_rgba(bounds: Rect, items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<(i32, i32, usize, usize, crate::filter::Pixels)> {
     let local = bounds.translate(st.dx, st.dy);
     let (x0, y0, w, h) = device_bounds(canvas, local)?;
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
         c.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
-        let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
+        let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
         let mut s = State::nested(sdx, sdy, fixed_origin, st.ext);
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
@@ -2076,22 +2096,23 @@ fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, font
         return;
     }
     let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let mut cb = Canvas::new(w as u32, h as u32);
     let mut cw = Canvas::new(w as u32, h as u32);
     cb.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
     cw.origin = cb.origin;
     cb.clear(Color::BLACK);
     cw.clear(Color::WHITE);
-    let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+    let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
     if !plain {
-        cb.push_transform(m);
-        cw.push_transform(m);
+        cb.push_surface_transform(canvas.surface_transform());
+        cw.push_surface_transform(canvas.surface_transform());
     }
     // Fixed items are in viewport coordinates: shift their origin with
     // the offscreen origin too.
-    let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+    let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
     let mut sb = State::nested(sdx, sdy, fixed_origin, st.ext);
     let mut sw = State::nested(sdx, sdy, fixed_origin, st.ext);
     let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);

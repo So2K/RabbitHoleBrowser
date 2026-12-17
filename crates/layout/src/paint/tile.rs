@@ -68,7 +68,7 @@ fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas 
 pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts: &FontContext) -> Canvas {
     let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
     let s = view.scale;
-    canvas.push_transform([s, 0.0, 0.0, s, -(tile.x as f32), -(tile.y as f32)]);
+    canvas.push_surface_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
     // The tile in CSS px, after the scroll translation the painter applies.
     let cull = Rect::new(
         tile.x as f32 / s - CULL_MARGIN,
@@ -284,6 +284,79 @@ mod tests {
             for tile in [16, 37, 64] {
                 let grid = raster_grid(&items, w, h, tile, &view, &fonts);
                 assert_eq!(compare(&whole, &grid), PixelDiff::default(), "scale {scale}, tile {tile}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_group_tiles_like_the_whole_paint_at_every_scale() {
+        let fonts = FontContext::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (sigma, scale) in [(12.0, 2.625), (12.0, 3.0), (24.0, 2.625), (40.0, 3.0), (8.0, 1.5), (30.0, 1.0)] {
+            let inner = vec![
+                DisplayItem::Rect { rect: Rect::new(60.4, 50.7, 70.0, 60.0), color: Color::rgb(220, 60, 40), radius: 0.0 },
+                DisplayItem::Rect { rect: Rect::new(80.0, 70.0, 20.3, 20.3), color: Color::rgb(0, 0, 60), radius: 0.0 },
+            ];
+            let items = vec![DisplayItem::Filtered {
+                // As layout makes it: the painted box grown by the blur's spread.
+                bounds: Rect::new(60.0 - 3.0 * sigma, 50.0 - 3.0 * sigma, 71.0 + 6.0 * sigma, 61.0 + 6.0 * sigma),
+                filters: vec![rabbithole_style::FilterOp::Blur(sigma)],
+                items: inner,
+                svg: None,
+            }];
+            let view = TileView::new(scale);
+            let (w, h) = ((220.0 * scale) as u32, (190.0 * scale) as u32);
+            let whole = raster_whole(&items, w, h, &view, &fonts);
+            for tile in [37, 64, 100, 256] {
+                let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                let d = compare(&whole, &grid);
+                if d != PixelDiff::default() {
+                    failed.push(format!("blur {sigma}, scale {scale}, tile {tile}: {} px, delta {}, bounds {:?}", d.pixels, d.max_delta, d.bounds));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn rotated_and_clipped_paths_tile_like_the_whole_paint() {
+        use rabbithole_gfx::path::ellipse_path;
+        use rabbithole_gfx::Point;
+        let fonts = FontContext::new();
+        let rotate = |deg: f32, cx: f32, cy: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy]
+        };
+        let cases: Vec<(&str, Vec<DisplayItem>)> = vec![
+            ("rotated", vec![
+                DisplayItem::PushTransform(rotate(23.0, 110.0, 95.0)),
+                DisplayItem::Rect { rect: Rect::new(40.3, 50.7, 140.0, 90.0), color: Color::rgb(30, 90, 200), radius: 9.0 },
+                text(60.2, 100.3, Vec::new()),
+                DisplayItem::PopTransform,
+            ]),
+            ("circle clip", vec![
+                DisplayItem::PushClipPath {
+                    bounds: Rect::new(20.0, 20.0, 180.0, 150.0),
+                    path: std::sync::Arc::new(ellipse_path(Point::new(110.3, 95.1), 83.7, 71.9)),
+                    evenodd: false,
+                    anchor: Point::new(20.0, 20.0),
+                    rounded: None,
+                },
+                DisplayItem::Rect { rect: Rect::new(10.0, 10.0, 200.0, 170.0), color: Color::rgb(200, 40, 40), radius: 0.0 },
+                DisplayItem::PopClip,
+            ]),
+        ];
+        for (name, items) in cases {
+            for scale in [1.0, 1.5, 2.625, 3.0] {
+                let view = TileView::new(scale);
+                let (w, h) = ((220.0 * scale) as u32, (190.0 * scale) as u32);
+                let whole = raster_whole(&items, w, h, &view, &fonts);
+                assert!(inked(&whole) > 0, "{name}");
+                for tile in [37, 64, 100, 256] {
+                    let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                    let d = compare(&whole, &grid);
+                    assert_eq!(d, PixelDiff::default(), "{name}, scale {scale}, tile {tile}: {} px, delta {}", d.pixels, d.max_delta);
+                }
             }
         }
     }

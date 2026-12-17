@@ -36,21 +36,24 @@ fn per_channel(p: &mut Pixels, f: impl Fn(f32) -> f32) {
 fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
     let (n, lines) = if horizontal { (w, h) } else { (h, w) };
     let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
-    let norm = 1.0 / (2 * r + 1) as f32;
+    // The running sum is kept in double precision: the single-precision one
+    // drifts with where the buffer starts, so two buffers cut differently
+    // from one surface (tiles) would differ in the last bit of a pixel.
+    let norm = 1.0 / (2 * r + 1) as f64;
     for line in 0..lines {
-        let mut acc = 0.0f32;
+        let mut acc = 0.0f64;
         // Transparent outside the buffer.
         for i in 0..=r.min(n.saturating_sub(1)) {
-            acc += src[idx(line, i)];
+            acc += src[idx(line, i)] as f64;
         }
         for i in 0..n {
-            dst[idx(line, i)] = acc * norm;
+            dst[idx(line, i)] = (acc * norm) as f32;
             let add = i + r + 1;
             if add < n {
-                acc += src[idx(line, add)];
+                acc += src[idx(line, add)] as f64;
             }
             if i >= r {
-                acc -= src[idx(line, i - r)];
+                acc -= src[idx(line, i - r)] as f64;
             }
         }
     }
@@ -65,6 +68,27 @@ pub fn blur_reduction(sigma: f32) -> usize {
         f *= 2;
     }
     f
+}
+
+/// The block size `blur` ends up averaging in (its own reduction, and the
+/// reduction the reduced copy applies again): a buffer whose origin is a
+/// multiple of it gives the same blocks whichever part of a surface it covers.
+pub fn blur_block(sigma: f32) -> usize {
+    let f = blur_reduction(sigma);
+    if f > 1 { f * blur_block(sigma / f as f32) } else { 1 }
+}
+
+/// The largest block of any blur in `ops` (`scale` maps CSS px to device px).
+pub fn blur_alignment(ops: &[FilterOp], scale: f32) -> usize {
+    let mut a = 1;
+    for op in ops {
+        match *op {
+            FilterOp::Blur(s) => a = a.max(blur_block(s * scale)),
+            FilterOp::DropShadow { blur, .. } => a = a.max(blur_block(blur * scale / 2.0)),
+            _ => {}
+        }
+    }
+    a
 }
 
 /// Average `f`×`f` blocks (the area outside the buffer counts as transparent).
