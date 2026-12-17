@@ -141,7 +141,15 @@ struct Pending {
     tags: Vec<((i32, i32), bool)>,
     /// Jobs not taken in yet.
     left: usize,
+    /// Device rectangles that pictures stepped over since the batch started
+    /// (the list is the same, the pictures behind it are not): a tile that
+    /// meets one is not taken in.
+    stale: Vec<(i64, i64, i64, i64)>,
 }
+
+/// How long the list must stay unchanged before the margin is rastered in the
+/// background (a page that changes all the time would only throw the work away).
+const QUIET: std::time::Duration = std::time::Duration::from_millis(120);
 
 pub(super) struct TiledBase {
     tiles: HashMap<(i32, i32), Tile>,
@@ -158,6 +166,10 @@ pub(super) struct TiledBase {
     in_flight: HashSet<((i32, i32), bool)>,
     /// Raster the margin in the background (`RH_TILES_NO_PREPAINT=1`: no).
     prepaint: bool,
+    quiet: std::time::Duration,
+    last_change: Instant,
+    /// Margin tiles are missing and no batch was started yet (the list changed lately).
+    deferred: bool,
     /// Set when a batch is done and the owner was told; cleared by the paint that takes it in.
     woken: Arc<AtomicBool>,
     waker: Option<BatchNotify>,
@@ -170,7 +182,7 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), woken: Arc::new(AtomicBool::new(false)), waker: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), deferred: false, woken: Arc::new(AtomicBool::new(false)), waker: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -188,6 +200,16 @@ impl TiledBase {
         self.prepaint = on;
     }
 
+    /// Time until the margin may be rastered, when a paint should come back for it.
+    pub fn retry_in(&self) -> Option<std::time::Duration> {
+        self.deferred.then(|| self.quiet.saturating_sub(self.last_change.elapsed()))
+    }
+
+    #[cfg(test)]
+    fn set_quiet(&mut self, quiet: std::time::Duration) {
+        self.quiet = quiet;
+    }
+
     fn drop_batches(&mut self) {
         self.batches.clear();
         self.in_flight.clear();
@@ -200,6 +222,7 @@ impl TiledBase {
         self.canvas_origin = None;
         self.index = None;
         self.snapshot = None;
+        self.deferred = false;
         self.drop_batches();
     }
 
@@ -295,11 +318,22 @@ impl TiledBase {
         };
         let list_changed = input.list_changed || input.damage.is_none();
         if changed {
-            // What the background rastered was rastered from the list as it was.
-            self.drop_batches();
             if list_changed {
+                // What the background rastered was rastered from the list as it was.
+                self.drop_batches();
                 self.index = None;
                 self.snapshot = None;
+                self.last_change = Instant::now();
+            } else if let Some(d) = &input.damage {
+                // Only pictures stepped: batches go on, but not with tiles that meet them.
+                let s = input.scale as f64;
+                let rects: Vec<(i64, i64, i64, i64)> = d
+                    .iter()
+                    .map(|r| ((r.x as f64 * s).floor() as i64 - DAMAGE_MARGIN, (r.y as f64 * s).floor() as i64 - DAMAGE_MARGIN, (r.right() as f64 * s).ceil() as i64 + DAMAGE_MARGIN, (r.bottom() as f64 * s).ceil() as i64 + DAMAGE_MARGIN))
+                    .collect();
+                for p in &mut self.batches {
+                    p.stale.extend(rects.iter().copied());
+                }
             }
         }
         // Rows of the canvas without pixels yet.
@@ -330,6 +364,10 @@ impl TiledBase {
                 let (key, is_patch) = p.tags[d.job];
                 self.in_flight.remove(&(key, is_patch));
                 if key.0 < col0 || key.0 > col1 || key.1 < row0 || key.1 > row1 {
+                    continue;
+                }
+                let (rx0, ry0, rx1, ry1) = (d.rect.x as i64, d.rect.y as i64, d.rect.x as i64 + d.rect.w as i64, d.rect.y as i64 + d.rect.h as i64);
+                if p.stale.iter().any(|&(a, b, c, e)| a < rx1 && c > rx0 && b < ry1 && e > ry0) {
                     continue;
                 }
                 let (tx, ty) = (key.0 * ts, key.1 * ts);
@@ -409,8 +447,13 @@ impl TiledBase {
                     if is_patch { patch.insert(key, px); } else { full.insert(key, px); }
                 }
             }
+            self.deferred = false;
             if !later.is_empty() {
-                self.spawn_batch(input, &view, later, later_tags);
+                if self.last_change.elapsed() >= self.quiet {
+                    self.spawn_batch(input, &view, later, later_tags);
+                } else {
+                    self.deferred = true;
+                }
             }
         }
         for row in row0..=row1 {
@@ -570,7 +613,7 @@ impl TiledBase {
         }
         let left = jobs.len();
         let batch = spawn_tiles_notify(RasterPool::global(), source, jobs, Some(notify));
-        self.batches.push(Pending { batch, tags, left });
+        self.batches.push(Pending { batch, tags, left, stale: Vec::new() });
     }
 
     /// Let go of the pixels of the tiles farthest from `focus_row` until the
@@ -860,6 +903,43 @@ mod tests {
         // A change of the list does.
         store.update(out.canvas, Some(0), &mk(Some(vec![r]), true));
         assert_eq!(store.totals.index_builds, 2);
+    }
+
+    #[test]
+    fn a_page_that_keeps_changing_starts_no_background_work_until_it_is_quiet() {
+        if RasterPool::global().threads() == 0 {
+            return;
+        }
+        let fonts: &'static FontContext = Box::leak(Box::new(FontContext::new()));
+        let scale = 2.625f32;
+        let size = (1080u32, 2400u32);
+        let mut store = TiledBase::new();
+        store.set_prepaint(true);
+        store.use_pool = true;
+        let mk = |x: f32| -> &'static [DisplayItem] {
+            let mut v = items(90);
+            v.push(DisplayItem::Rect { rect: Rect::new(x, 300.0, 60.0, 60.0), color: Color::rgb(230, 50, 50), radius: 0.0 });
+            Box::leak(v.into_boxed_slice())
+        };
+        let input = |list: &'static [DisplayItem], damage: Option<Vec<Rect>>, changed: bool| Input { items: list, sticky: Vec::new(), fonts, scale, origin: (0, 0), size, background: Color::WHITE, damage, focus_row: 900, view_rows: (0, 1800), scroll_dir: 0, list_changed: changed };
+        let mut list = mk(100.0);
+        let out = store.update(Canvas::new(size.0, size.1), None, &input(list, None, true));
+        let mut canvas = out.canvas;
+        let mut x = 100.0;
+        for step in 0..30 {
+            let old = x;
+            x = 100.0 + ((x - 100.0 + 7.0) % 400.0);
+            list = mk(x);
+            let damage = Rect::new(old.min(x) - 2.0, 298.0, (old - x).abs() + 64.0, 64.0);
+            let out = store.update(canvas, Some(0), &input(list, Some(vec![damage]), true));
+            assert!(store.batches.is_empty() && out.work.pending > 0 && store.retry_in().is_some(), "step {step}: a batch was started for a list that keeps changing");
+            canvas = out.canvas;
+        }
+        // Quiet: the margin is rastered and ends equal to the whole paint of the last list.
+        std::thread::sleep(QUIET);
+        let (canvas, _) = settle_margin(&mut store, canvas, &|| input(list, Some(Vec::new()), false));
+        let whole = raster_whole(list, 1080, (2100.0 * scale) as u32, &TileView::new(scale), fonts);
+        assert_eq!(canvas.data, window(&whole, (0, 0), size));
     }
 
     #[test]

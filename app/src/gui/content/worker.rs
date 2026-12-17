@@ -891,6 +891,11 @@ impl Worker {
                 wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
             }
         }
+        if let Some(d) = self.tiles.retry_in().filter(|_| self.active && self.page.is_some()) {
+            // The list has changed lately: come back when it has been quiet long enough to rasterize the margin.
+            let ms = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if self.scroll_event_pending {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
@@ -1030,7 +1035,7 @@ impl Worker {
         if self.dirty && self.active && self.page.is_some() {
             self.tiles_wake = false;
             self.paint();
-        } else if self.tiles_wake && self.active && self.page.is_some() {
+        } else if (self.tiles_wake || self.tiles.retry_in().is_some_and(|d| d.is_zero())) && self.active && self.page.is_some() {
             // Tiles the background rastered: a paint takes them in and sends them.
             self.tiles_wake = false;
             self.paint();
