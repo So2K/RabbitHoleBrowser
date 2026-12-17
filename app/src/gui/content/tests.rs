@@ -32,6 +32,7 @@ mod scroll_reuse;
 mod spa;
 mod throttle;
 mod tiled_base;
+mod tiled_transport;
 mod video_press;
 mod video_ring;
 
@@ -47,10 +48,26 @@ fn unique_tab() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The fake UI's sink. A tile frame (`RH_TILES=1`, or a test that switched
+/// the tiles on) arrives as the canvas frame it stands for: most tests read
+/// the canvas.
 fn sink() -> (Sink, Received) {
+    make_sink(true)
+}
+
+/// The sink of the tests of the tile frames themselves: frames arrive as sent.
+fn sink_raw() -> (Sink, Received) {
+    make_sink(false)
+}
+
+fn make_sink(flatten: bool) -> (Sink, Received) {
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let sink: Sink = Arc::new(move |tab, _epoch, msg| {
+        let msg = match msg {
+            FromContent::Frame(f) if flatten && f.tiles.is_some() => FromContent::Frame(f.flattened()),
+            other => other,
+        };
         let _ = tx.lock().unwrap().send((Instant::now(), tab, msg));
     });
     (sink, rx)

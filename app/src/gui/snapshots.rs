@@ -63,6 +63,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         remote_revision: 0,
         seq: 1,
         canvas: Arc::new(super::content::Pixels::from_canvas(canvas)),
+        tiles: None,
         origin: (0.0, 0.0),
         scale: 1.0,
         scroll: (0.0, 0.0),
@@ -509,6 +510,63 @@ fn crash_page_startup_failure_can_reload_the_initial_url() {
     assert_eq!(app.tabs[idx].loading.as_ref().unwrap().to_string(), url);
     app.on_content(None, id, replacement, failed());
     assert_eq!(app.tabs[idx].content.as_ref().unwrap().epoch, next);
+}
+
+#[test]
+fn a_tile_frame_is_taken_by_the_tab_and_painted_like_the_same_frame_as_a_canvas() {
+    use super::content::{FromContent, LayerInfo, LayerTree, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+    let _guard = lock();
+    let mut app = headless_app("tile-frame");
+    let idx = app.new_tab(Some("about:blank"), false);
+    app.active = idx;
+    let id = app.tabs[idx].id;
+    let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
+    let (w, h) = (700u32, 500u32);
+    let tree = Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true }], scale: 1.0, background: Color::WHITE });
+    let tiled = |gens: [u64; 6]| {
+        let mut updates = Vec::new();
+        for r in 0..2 {
+            for c in 0..3 {
+                let n = (r * 3 + c) as usize;
+                updates.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: gens[n], data: TileData::Solid(0x0010_2030 + gens[n] as u32 * 0x0001_0305) });
+            }
+        }
+        let mut f = frame_from(&mut Canvas::new(1, 1), h as f32 * 3.0);
+        f.canvas = Arc::new(super::content::Pixels::default());
+        f.content = (w as f32, h as f32 * 3.0);
+        f.tiles = Some(TiledFrame::new(tree.clone(), updates));
+        f
+    };
+    let first = tiled([1, 2, 3, 4, 5, 6]);
+    app.on_content(None, id, epoch, FromContent::Frame(first.clone()));
+    assert_eq!(app.tabs[idx].tile_store.totals.changed, 6);
+    app.paint(1200, 800);
+    // The page's part of the window (the chrome around it has animations of its own).
+    let page_px = |app: &App| {
+        let a = app.chrome().page_area();
+        let mut v = Vec::new();
+        for y in (a.y as usize)..((a.y + a.h) as usize).min(app.canvas.height as usize) {
+            let row = y * app.canvas.width as usize;
+            v.extend_from_slice(&app.canvas.data[row + a.x as usize..row + ((a.x + a.w) as usize).min(app.canvas.width as usize)]);
+        }
+        v
+    };
+    let tiled_px = page_px(&app);
+    // The same frame sent as a canvas paints the same window.
+    app.on_content(None, id, epoch, FromContent::Frame(first.flattened()));
+    assert!(app.tabs[idx].frame.as_ref().unwrap().tiles.is_none());
+    app.paint(1200, 800);
+    assert!(page_px(&app) == tiled_px, "a tile frame and its canvas paint the same pixels");
+    // One tile changes: the store reports exactly it, and the damage is its rectangle.
+    app.on_content(None, id, epoch, FromContent::Frame(first.clone()));
+    app.paint(1200, 800);
+    let second = tiled([1, 2, 3, 4, 9, 6]);
+    app.on_content(None, id, epoch, FromContent::Frame(second));
+    let t = &app.tabs[idx];
+    assert_eq!((t.tile_store.totals.changed, t.tile_store.totals.unchanged), (6 + 6 + 1, 5));
+    assert!(!t.tile_damage.full && t.tile_damage.rects == vec![(256, 256, 512, 512)], "{:?}", t.tile_damage);
+    app.paint(1200, 800);
+    assert!(page_px(&app) != tiled_px, "the changed tile shows");
 }
 
 #[test]

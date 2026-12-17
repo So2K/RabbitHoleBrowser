@@ -1,0 +1,430 @@
+//! Tile transport (`RH_TILES=1`, off with `RH_TILES_NO_TRANSPORT=1`).
+//!
+//! A frame of a tiled page carries its base layer as a grid of 256 x 256
+//! device pixel tiles instead of one canvas. The grid is anchored at the
+//! page's device origin, so a scroll moves nothing and a repaint changes
+//! the tiles it touches and no others. A [`TiledFrame`] lists every tile of
+//! the window the frame covers: a tile is shared pixels (an `Arc`, handed
+//! over without a copy inside a process), a solid colour, or `Unchanged`
+//! (the receiver already holds this generation of the tile: only the wire
+//! between processes uses it). Presenting needs nothing but the frame.
+//!
+//! The receiving side keeps a [`TileStore`](super::tile_store::TileStore)
+//! that tells what changed between frames (window damage, counters).
+
+use super::frame::{Pixels, PixelSource};
+use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::paint::TILE_SIZE;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+/// Pixels in a tile.
+pub const TILE_PIXELS: usize = (TILE_SIZE * TILE_SIZE) as usize;
+/// Bytes of a tile's pixels (one transport slot).
+pub const TILE_BYTES: usize = TILE_PIXELS * 4;
+const TS: i32 = TILE_SIZE as i32;
+
+/// Most layers a tree may list, and the largest grid coordinate and tile
+/// count a frame may name (the renderer is not trusted).
+pub const MAX_LAYERS: usize = 64;
+pub const MAX_COORD: i32 = 4096;
+pub const MAX_TILES: usize = 4096;
+
+/// Where a tile lies: the layer and the column and row of the layer's grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TileKey {
+    pub layer: u16,
+    pub col: i32,
+    pub row: i32,
+}
+
+impl Ord for TileKey {
+    fn cmp(&self, o: &TileKey) -> Ordering {
+        (self.layer, self.row, self.col).cmp(&(o.layer, o.row, o.col))
+    }
+}
+
+impl PartialOrd for TileKey {
+    fn partial_cmp(&self, o: &TileKey) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+/// The pixels of one tile (premultiplied ARGB, row-major, 256 x 256): an
+/// owned vector, or a window on memory another process filled.
+#[derive(Clone)]
+pub enum TileBuf {
+    Owned(Arc<Vec<u32>>),
+    /// A tile in a shared source, at this pixel offset.
+    View(Arc<dyn PixelSource>, usize),
+}
+
+impl TileBuf {
+    /// Owned pixels; `None` unless there are exactly a tile's worth.
+    pub fn owned(px: Arc<Vec<u32>>) -> Option<TileBuf> {
+        (px.len() == TILE_PIXELS).then_some(TileBuf::Owned(px))
+    }
+
+    /// A tile at pixel `offset` of `source`; `None` when it does not fit.
+    pub fn view(source: Arc<dyn PixelSource>, offset: usize) -> Option<TileBuf> {
+        let end = offset.checked_add(TILE_PIXELS)?;
+        (end <= source.pixels().len()).then_some(TileBuf::View(source, offset))
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        match self {
+            TileBuf::Owned(v) => &v[..TILE_PIXELS],
+            // The source may shrink under a hostile peer only if it is
+            // not a mapping of fixed size; `view` checked the fit.
+            TileBuf::View(s, off) => s.pixels().get(*off..*off + TILE_PIXELS).unwrap_or(&[]),
+        }
+    }
+
+    /// Do both hold the very same memory?
+    pub fn same(&self, other: &TileBuf) -> bool {
+        match (self, other) {
+            (TileBuf::Owned(a), TileBuf::Owned(b)) => Arc::ptr_eq(a, b),
+            (TileBuf::View(a, x), TileBuf::View(b, y)) => x == y && std::ptr::eq(a.pixels().as_ptr(), b.pixels().as_ptr()),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum TileData {
+    Pixels(TileBuf),
+    /// One colour all over (`0x00RRGGBB` as in canvas pixels).
+    Solid(u32),
+    /// The receiver holds this generation already.
+    Unchanged,
+}
+
+#[derive(Clone)]
+pub struct TileUpdate {
+    pub key: TileKey,
+    /// Per tab, increases whenever the tile is rastered again.
+    pub gen: u64,
+    pub data: TileData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileLayerKind {
+    Base,
+    Fixed,
+    Sticky,
+    Scroller,
+}
+
+/// One layer of the tree. In this phase the tree is the base layer: fixed
+/// and sticky boxes are `PageLayer` bands over it, as before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerInfo {
+    pub id: u16,
+    pub kind: TileLayerKind,
+    /// Device position on the page of the top-left corner of the window
+    /// the layer shows (the grid is anchored at the page's device origin).
+    pub origin_dev: (i32, i32),
+    pub size_dev: (u32, u32),
+    /// Translation the compositor applies to the layer (integer device
+    /// px; zero for the base, which scrolls through the frame's origin).
+    pub offset_dev: (i32, i32),
+    /// Every pixel of the layer is opaque: a plain copy composites it.
+    pub opaque: bool,
+}
+
+impl LayerInfo {
+    /// Inclusive column and row ranges of the tiles the window touches.
+    pub fn grid(&self) -> (i32, i32, i32, i32) {
+        let (x0, y0) = self.origin_dev;
+        let (w, h) = (self.size_dev.0 as i64, self.size_dev.1 as i64);
+        let c1 = (x0 as i64 + w - 1).div_euclid(TS as i64) as i32;
+        let r1 = (y0 as i64 + h - 1).div_euclid(TS as i64) as i32;
+        (x0.div_euclid(TS), c1, y0.div_euclid(TS), r1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerTree {
+    /// In paint order.
+    pub layers: Vec<LayerInfo>,
+    pub scale: f32,
+    pub background: Color,
+}
+
+/// The tiles of a frame.
+#[derive(Clone)]
+pub struct TiledFrame {
+    pub tree: Arc<LayerTree>,
+    /// Sorted by key, one per tile of each layer's window.
+    pub updates: Vec<TileUpdate>,
+}
+
+impl TiledFrame {
+    pub fn new(tree: Arc<LayerTree>, mut updates: Vec<TileUpdate>) -> TiledFrame {
+        updates.sort_by_key(|u| u.key);
+        TiledFrame { tree, updates }
+    }
+
+    /// Is the frame well formed (what a decoder checks)? Layers and tile
+    /// counts in range, keys strictly increasing and inside their layer's
+    /// window, windows of sane size.
+    pub fn valid(&self) -> bool {
+        if !tree_valid(&self.tree) || self.updates.len() > MAX_TILES {
+            return false;
+        }
+        let mut prev: Option<TileKey> = None;
+        for u in &self.updates {
+            if prev.is_some_and(|p| p >= u.key) {
+                return false;
+            }
+            prev = Some(u.key);
+            if !key_in_window(&self.tree, u.key) {
+                return false;
+            }
+            if let TileData::Pixels(b) = &u.data {
+                if b.as_slice().len() != TILE_PIXELS {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn tile(&self, key: TileKey) -> Option<&TileUpdate> {
+        self.updates.binary_search_by(|u| u.key.cmp(&key)).ok().map(|i| &self.updates[i])
+    }
+
+    /// Bytes of tile pixels the frame holds.
+    pub fn bytes(&self) -> usize {
+        self.updates.iter().filter(|u| matches!(u.data, TileData::Pixels(_))).count() * TILE_BYTES
+    }
+
+    /// Tiles of `layer` the window touches (`Some(false)` for a tile the
+    /// frame lacks).
+    fn layer_tiles(&self, layer: usize) -> impl Iterator<Item = ((i32, i32), Option<&TileUpdate>)> + '_ {
+        let (c0, c1, r0, r1) = self.tree.layers[layer].grid();
+        (r0..=r1).flat_map(move |r| (c0..=c1).map(move |c| ((c, r), self.tile(TileKey { layer: layer as u16, col: c, row: r }))))
+    }
+
+    /// Does every tile of the window that `clip` (pixels of the window,
+    /// relative to its top-left corner) reaches have pixels (or a colour)?
+    pub fn covers(&self, layer: usize, clip: (i32, i32, i32, i32)) -> bool {
+        let info = &self.tree.layers[layer];
+        let (x0, y0) = info.origin_dev;
+        let (cx0, cy0, cx1, cy1) = clip;
+        let (cx0, cy0) = (cx0.max(0), cy0.max(0));
+        let (cx1, cy1) = (cx1.min(info.size_dev.0 as i32), cy1.min(info.size_dev.1 as i32));
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return true;
+        }
+        self.layer_tiles(layer).all(|((c, r), u)| {
+            let (tx, ty) = (c * TS - x0, r * TS - y0);
+            let outside = tx >= cx1 || tx + TS <= cx0 || ty >= cy1 || ty + TS <= cy0;
+            outside || u.is_some_and(|u| !matches!(u.data, TileData::Unchanged))
+        })
+    }
+
+    /// Copy the part of the layer's window inside `clip` (window pixels
+    /// relative to its top-left corner) to `dst`, whose pixel (`x`, `y`)
+    /// shows the window's top-left corner. Tiles that have no pixels are
+    /// left as they are.
+    pub fn blit(&self, layer: usize, dst: &mut Canvas, x: i32, y: i32, clip: (i32, i32, i32, i32)) {
+        let info = &self.tree.layers[layer];
+        let (x0, y0) = info.origin_dev;
+        let (cx0, cy0, cx1, cy1) = clip;
+        let (cx0, cy0) = (cx0.max(0).max(-x), cy0.max(0).max(-y));
+        let (cx1, cy1) = (cx1.min(info.size_dev.0 as i32).min(dst.width as i32 - x), cy1.min(info.size_dev.1 as i32).min(dst.height as i32 - y));
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return;
+        }
+        let dw = dst.width as usize;
+        for ((c, r), u) in self.layer_tiles(layer) {
+            let Some(u) = u else { continue };
+            // The tile's rectangle in window pixels, cut to the clip.
+            let (tx, ty) = (c * TS - x0, r * TS - y0);
+            let (a0, a1) = (tx.max(cx0), (tx + TS).min(cx1));
+            let (b0, b1) = (ty.max(cy0), (ty + TS).min(cy1));
+            if a0 >= a1 || b0 >= b1 {
+                continue;
+            }
+            let n = (a1 - a0) as usize;
+            for py in b0..b1 {
+                let d = (py + y) as usize * dw + (a0 + x) as usize;
+                match &u.data {
+                    TileData::Solid(p) => dst.data[d..d + n].fill(*p),
+                    TileData::Pixels(b) => {
+                        let px = b.as_slice();
+                        let s = (py - ty) as usize * TILE_SIZE as usize + (a0 - tx) as usize;
+                        if let Some(src) = px.get(s..s + n) {
+                            dst.data[d..d + n].copy_from_slice(src);
+                        }
+                    }
+                    TileData::Unchanged => {}
+                }
+            }
+        }
+    }
+
+    /// The pixel at (`x`, `y`) of layer `layer`'s window, if the frame has it.
+    #[cfg(test)]
+    pub fn pixel(&self, layer: usize, x: u32, y: u32) -> Option<u32> {
+        let info = self.tree.layers.get(layer)?;
+        if x >= info.size_dev.0 || y >= info.size_dev.1 {
+            return None;
+        }
+        let (px, py) = (info.origin_dev.0 as i64 + x as i64, info.origin_dev.1 as i64 + y as i64);
+        let u = self.tile(TileKey { layer: layer as u16, col: px.div_euclid(TS as i64) as i32, row: py.div_euclid(TS as i64) as i32 })?;
+        match &u.data {
+            TileData::Solid(c) => Some(*c),
+            TileData::Pixels(b) => b.as_slice().get(py.rem_euclid(TS as i64) as usize * TILE_SIZE as usize + px.rem_euclid(TS as i64) as usize).copied(),
+            TileData::Unchanged => None,
+        }
+    }
+
+    /// Layer `layer`'s window as one canvas (a frame sent the old way, a
+    /// screenshot, a test). Tiles the frame lacks are `fill`.
+    pub fn compose(&self, layer: usize, fill: u32) -> Pixels {
+        let info = &self.tree.layers[layer];
+        let (w, h) = info.size_dev;
+        let mut c = Canvas::new(w, h);
+        c.data.fill(fill);
+        self.blit(layer, &mut c, 0, 0, (0, 0, w as i32, h as i32));
+        Pixels::from_canvas(&mut c)
+    }
+
+    /// Device rows of the window `[0, size.1)` that hold a tile the frame
+    /// lacks, inside the part `[top, bottom)`: how much of that band shows
+    /// nothing yet.
+    pub fn missing_rows(&self, layer: usize, top: i32, bottom: i32) -> i32 {
+        let info = &self.tree.layers[layer];
+        let y0 = info.origin_dev.1;
+        let (top, bottom) = (top.max(0), bottom.min(info.size_dev.1 as i32));
+        let mut rows: Vec<(i32, i32)> = Vec::new();
+        for ((_, r), u) in self.layer_tiles(layer) {
+            if u.is_some_and(|u| !matches!(u.data, TileData::Unchanged)) {
+                continue;
+            }
+            let (a, b) = ((r * TS - y0).max(top), (r * TS + TS - y0).min(bottom));
+            if a < b && !rows.contains(&(a, b)) {
+                rows.push((a, b));
+            }
+        }
+        rows.iter().map(|(a, b)| b - a).sum()
+    }
+}
+
+/// Is the tree something a frame may carry: layers numbered in order, in
+/// range, with windows of sane size and position?
+pub fn tree_valid(tree: &LayerTree) -> bool {
+    if tree.layers.is_empty() || tree.layers.len() > MAX_LAYERS || !(tree.scale.is_finite() && tree.scale > 0.0) {
+        return false;
+    }
+    tree.layers.iter().enumerate().all(|(i, l)| {
+        l.id as usize == i
+            && (1..=16384).contains(&l.size_dev.0)
+            && (1..=16384).contains(&l.size_dev.1)
+            && l.origin_dev.0.unsigned_abs() <= (MAX_COORD * TS) as u32
+            && l.origin_dev.1.unsigned_abs() <= (MAX_COORD * TS) as u32
+            && l.offset_dev.0.unsigned_abs() <= 1 << 20
+            && l.offset_dev.1.unsigned_abs() <= 1 << 20
+    })
+}
+
+/// Does `key` name a tile of the window of its layer?
+pub fn key_in_window(tree: &LayerTree, key: TileKey) -> bool {
+    let Some(l) = tree.layers.get(key.layer as usize) else { return false };
+    let (c0, c1, r0, r1) = l.grid();
+    key.col >= c0 && key.col <= c1 && key.row >= r0 && key.row <= r1
+}
+
+/// A tile rectangle (device px on the page).
+pub fn tile_rect(key: TileKey) -> Rect {
+    Rect::new((key.col * TS) as f32, (key.row * TS) as f32, TS as f32, TS as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn tile(fill: u32) -> TileBuf {
+        TileBuf::owned(Arc::new(vec![fill; TILE_PIXELS])).unwrap()
+    }
+
+    fn tree(origin: (i32, i32), size: (u32, u32)) -> Arc<LayerTree> {
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true }], scale: 1.0, background: Color::WHITE })
+    }
+
+    fn full(tree: &Arc<LayerTree>, f: impl Fn(i32, i32) -> TileData) -> TiledFrame {
+        let (c0, c1, r0, r1) = tree.layers[0].grid();
+        let mut v = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: 1, data: f(c, r) });
+            }
+        }
+        TiledFrame::new(tree.clone(), v)
+    }
+
+    #[test]
+    fn grid_covers_the_window_and_blit_places_each_tile() {
+        let t = tree((100, 200), (300, 300));
+        assert_eq!(t.layers[0].grid(), (0, 1, 0, 1));
+        let f = full(&t, |c, r| TileData::Solid((c * 10 + r + 1) as u32));
+        assert!(f.valid());
+        let px = f.compose(0, 0);
+        // Window pixel (0,0) is page pixel (100,200): tile (0,0).
+        assert_eq!(px.data[0], 1);
+        // Page x 256 is window x 156; page y 256 is window y 56.
+        assert_eq!(px.data[56 * 300 + 156], 12);
+        assert_eq!(px.data[55 * 300 + 155], 1);
+        assert_eq!(px.data[299 * 300 + 299], 12);
+    }
+
+    #[test]
+    fn a_missing_tile_is_not_covered_and_leaves_the_destination() {
+        let t = tree((0, 0), (512, 256));
+        let mut f = full(&t, |_, _| TileData::Solid(7));
+        f.updates.remove(1);
+        assert!(!f.covers(0, (0, 0, 512, 256)));
+        assert!(f.covers(0, (0, 0, 256, 256)));
+        let mut c = Canvas::new(512, 256);
+        c.data.fill(9);
+        f.blit(0, &mut c, 0, 0, (0, 0, 512, 256));
+        assert_eq!((c.data[0], c.data[300]), (7, 9));
+        assert_eq!(f.missing_rows(0, 0, 256), 256);
+    }
+
+    #[test]
+    fn blit_is_clipped_to_the_destination() {
+        let t = tree((0, 0), (300, 300));
+        let f = full(&t, |c, _| TileData::Solid(c as u32 + 1));
+        let mut c = Canvas::new(50, 50);
+        f.blit(0, &mut c, -20, -10, (0, 0, 300, 300));
+        assert_eq!(c.data[0], 1);
+        f.blit(0, &mut c, 40, 40, (0, 0, 300, 300));
+        assert_eq!(c.data[49 * 50 + 49], 1);
+    }
+
+    #[test]
+    fn hostile_frames_are_invalid() {
+        let t = tree((0, 0), (300, 300));
+        let good = full(&t, |_, _| TileData::Solid(1));
+        assert!(good.valid());
+        let mut dup = good.clone();
+        dup.updates[1].key = dup.updates[0].key;
+        assert!(!dup.valid());
+        let mut outside = good.clone();
+        outside.updates[0].key.col = 99;
+        assert!(!outside.valid());
+        let mut layer = good.clone();
+        layer.updates[0].key.layer = 3;
+        assert!(!layer.valid());
+        let mut tree2 = (*t).clone();
+        tree2.layers[0].size_dev = (0, 10);
+        assert!(!TiledFrame { tree: Arc::new(tree2), updates: Vec::new() }.valid());
+        let mut tree3 = (*t).clone();
+        tree3.scale = f32::NAN;
+        assert!(!TiledFrame { tree: Arc::new(tree3), updates: good.updates.clone() }.valid());
+        assert!(TileBuf::owned(Arc::new(vec![0; 10])).is_none());
+    }
+}

@@ -3137,6 +3137,7 @@ pub(crate) mod tests {
             layers: Vec::new(),
             raster_timing: None,
             canvas: Arc::new(Pixels::default()),
+            tiles: None,
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),

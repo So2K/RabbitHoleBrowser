@@ -421,6 +421,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                 println!("screenshot: {path} ({w}x{height}, composited viewport)");
             }
             Some(f) => {
+                // A tile frame is composed into one canvas for the file.
+                let f = f.flattened();
                 save_png(&f.canvas.data, f.canvas.width, f.canvas.height, &path)?;
                 println!("screenshot: {path} ({}x{})", f.canvas.width, f.canvas.height);
             }

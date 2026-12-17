@@ -200,6 +200,20 @@ impl App {
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
+        // The damage the page's tiles give since the last redraw (diagnostic:
+        // the window diff above still decides what is copied).
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            if tab.frame.as_ref().is_some_and(|f| f.tiles.is_some()) {
+                let full = (area.w * area.h) as u64;
+                let px = match tab.tile_damage.take_window(tab.scroll, scale, (area.x as i32, area.y as i32)) {
+                    None => full,
+                    Some(rects) => rects.iter().map(|&(l, t, r, b)| ((r.min((area.x + area.w) as i32) - l.max(area.x as i32)).max(0) as u64) * ((b.min((area.y + area.h) as i32) - t.max(area.y as i32)).max(0) as u64)).sum::<u64>().min(full),
+                };
+                scrollstats::add(Stat::TileDamagePx, px);
+            } else {
+                tab.tile_damage.unknown();
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tabs.get_mut(idx) {
             if let Some(frame) = &tab.frame {

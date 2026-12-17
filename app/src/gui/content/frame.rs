@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use rabbithole_engine::layout::paint::{PageLayer, VideoPlane};
 use rabbithole_engine::script::{perf::{self, Counter}, FrameTiming, VideoReader};
+use super::tiles::TiledFrame;
 
 /// Where a video layer's pictures come from.
 #[derive(Clone)]
@@ -261,8 +262,10 @@ pub struct Frame {
     /// over the canvas in order (each moves its own way while scrolling).
     pub layers: Vec<Arc<PageLayer>>,
     pub raster_timing: Option<FrameTiming>,
-    /// Pixels (device px).
+    /// Pixels (device px). Empty when `tiles` carries the page's base layer.
     pub canvas: Arc<Pixels>,
+    /// The base layer as tiles (`RH_TILES=1`), instead of `canvas`.
+    pub tiles: Option<TiledFrame>,
     /// Document position (CSS px) of the canvas' top-left corner.
     pub origin: (f32, f32),
     /// Device pixels per CSS pixel.
@@ -295,7 +298,8 @@ impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Frame")
             .field("seq", &self.seq)
-            .field("size", &(self.canvas.width, self.canvas.height))
+            .field("size", &self.canvas_size())
+            .field("tiles", &self.tiles.as_ref().map(|t| t.updates.len()))
             .field("origin", &self.origin)
             .field("scale", &self.scale)
             .field("scroll", &self.scroll)
@@ -308,7 +312,44 @@ impl Frame {
     /// Document rect (CSS px) covered by the pixels.
     #[allow(dead_code)]
     pub fn covered(&self) -> Rect {
-        Rect::new(self.origin.0, self.origin.1, self.canvas.width as f32 / self.scale, self.canvas.height as f32 / self.scale)
+        let (w, h) = self.canvas_size();
+        Rect::new(self.origin.0, self.origin.1, w as f32 / self.scale, h as f32 / self.scale)
+    }
+
+    /// Size (device px) of the window on the page the base layer shows: the
+    /// canvas, or the first tile layer.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        match &self.tiles {
+            Some(t) => t.tree.layers.first().map_or((0, 0), |l| l.size_dev),
+            None => (self.canvas.width, self.canvas.height),
+        }
+    }
+
+    /// The same frame with its tiles composed into a canvas (what a peer
+    /// that does not take tiles is sent). Layers beyond the base are not
+    /// part of a tile frame in this phase.
+    pub fn flattened(&self) -> Frame {
+        let mut f = self.clone();
+        if let Some(t) = f.tiles.take() {
+            let fill = if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE };
+            f.canvas = Arc::new(t.compose(0, fill.to_u32()));
+        }
+        f
+    }
+
+    /// The pixel at (`x`, `y`) of the base layer's window (tests).
+    #[cfg(test)]
+    pub fn pixel(&self, x: u32, y: u32) -> Option<u32> {
+        match &self.tiles {
+            Some(t) => t.pixel(0, x, y),
+            None if x < self.canvas.width => self.canvas.data.get(y as usize * self.canvas.width as usize + x as usize).copied(),
+            None => None,
+        }
+    }
+
+    /// Bytes of pixels the frame holds (canvas, tiles).
+    pub fn pixel_bytes(&self) -> usize {
+        self.canvas.data.len() * 4 + self.tiles.as_ref().map_or(0, |t| t.bytes())
     }
 
     /// Scale the frame is shown at and where its canvas' top-left corner
@@ -327,7 +368,7 @@ impl Frame {
     /// `width` x `height` window (so nothing needs to be cleared under it)?
     pub fn covers_area(&self, width: u32, height: u32, area: Rect, scroll: (f32, f32), scale: f32) -> bool {
         let (_, x, y) = self.placement(area, scroll, scale);
-        covers(width, height, &self.canvas, x as i32, y as i32, area)
+        self.covers_at(width, height, x as i32, y as i32, area)
     }
 
     /// Paint the part of the frame visible at `scroll` into `area` of
@@ -343,10 +384,13 @@ impl Frame {
     pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         let (s, x, y) = self.placement(area, scroll, scale);
         let clip = clip.intersect(&area);
-        if !covers(dst.width, dst.height, &self.canvas, x as i32, y as i32, clip) {
+        if !self.covers_at(dst.width, dst.height, x as i32, y as i32, clip) {
             dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
-        blit_clipped(dst, &self.canvas, x as i32, y as i32, clip);
+        match &self.tiles {
+            Some(t) => blit_tiled(dst, t, x as i32, y as i32, clip),
+            None => blit_clipped(dst, &self.canvas, x as i32, y as i32, clip),
+        }
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
             let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
@@ -375,9 +419,28 @@ impl Frame {
         let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
-        let covered_bottom = self.origin.1 + self.canvas.height as f32 / s;
+        let covered_bottom = self.origin.1 + self.canvas_size().1 as f32 / s;
         let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
-        (top + bottom) * s
+        let mut missing = (top + bottom) * s;
+        if let Some(t) = &self.tiles {
+            // Tiles the frame lacks inside the viewport show nothing yet.
+            let rows = ((scroll - self.origin.1) * s).round() as i32;
+            missing += t.missing_rows(0, rows, rows + (vh * s).round() as i32) as f32;
+        }
+        missing
+    }
+
+    /// Will `blit` of the base layer at window position (`x`, `y`) overwrite
+    /// every pixel `fill_rect(clip)` would touch in a `dw` x `dh` canvas?
+    fn covers_at(&self, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) -> bool {
+        match &self.tiles {
+            None => covers(dw, dh, &self.canvas, x, y, clip),
+            Some(t) => {
+                let (w, h) = self.canvas_size();
+                let Some((cx0, cy0, cx1, cy1)) = clip_ints(dw, dh, clip) else { return false };
+                x <= cx0 && y <= cy0 && x + w as i32 >= cx1 && y + h as i32 >= cy1 && t.covers(0, (cx0 - x, cy0 - y, cx1 - x, cy1 - y))
+            }
+        }
     }
 
     /// Is a wheel at viewport point `css` (CSS px) over a scroll container?
@@ -417,6 +480,26 @@ fn covers(dw: u32, dh: u32, src: &Pixels, x: i32, y: i32, clip: Rect) -> bool {
     let cx1 = (clip.right().ceil() as i32).min(dw as i32);
     let cy1 = (clip.bottom().ceil() as i32).min(dh as i32);
     x <= cx0 && y <= cy0 && x + src.width as i32 >= cx1 && y + src.height as i32 >= cy1
+}
+
+/// The pixels `clip` reaches in a `dw` x `dh` canvas (left, top, right,
+/// bottom), `None` when it is empty.
+fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
+    if clip.is_empty() {
+        return None;
+    }
+    let cx0 = (clip.x.floor() as i32).max(0);
+    let cy0 = (clip.y.floor() as i32).max(0);
+    let cx1 = (clip.right().ceil() as i32).min(dw as i32);
+    let cy1 = (clip.bottom().ceil() as i32).min(dh as i32);
+    Some((cx0, cy0, cx1, cy1))
+}
+
+/// Copy the base layer's tiles to `dst`, the window's corner at (x, y), only inside `clip`.
+fn blit_tiled(dst: &mut Canvas, t: &TiledFrame, x: i32, y: i32, clip: Rect) {
+    if let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) {
+        t.blit(0, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
+    }
 }
 
 /// Copy `src` to `dst` at (x, y), only inside `clip` (device px).
@@ -523,6 +606,7 @@ mod tests {
         let f = Frame {
             seq: 1,
             canvas: Arc::new(c),
+            tiles: None,
             origin: (0.0, 50.0),
             scale: 1.0,
             scroll: (0.0, 60.0),
@@ -552,6 +636,7 @@ mod tests {
         let frame = |origin_y: f32| Frame {
             seq: 1,
             canvas: Arc::new(Pixels { width: 2, height: 100, data: vec![0x00aa_bbcc; 200].into() }),
+            tiles: None,
             origin: (0.0, origin_y),
             scale: 1.0,
             scroll: (0.0, 0.0),

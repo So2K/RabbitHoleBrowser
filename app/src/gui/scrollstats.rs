@@ -185,8 +185,14 @@ pub enum C {
     TilesRastered,
     TilesReused,
     TileRasterUs,
+    /// UI side: tiles taken with new pixels, tiles already held, bytes of
+    /// the new ones, and window px of the damage the tiles give.
+    TilesSent,
+    TilesSame,
+    TileBytes,
+    TileDamagePx,
 }
-const NC: usize = 36;
+const NC: usize = 40;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -387,7 +393,7 @@ impl ScrollStats {
         let presented = take(C::UiPresented);
         let np = presented.max(1) as f32;
         let pp = |c: C| take(c) as f32 / 1000.0 / np;
-        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes));
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={} tsent={} tsame={} tbytes={} tdmg={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes), take(C::TilesSent), take(C::TilesSame), take(C::TileBytes), take(C::TileDamagePx));
         log_line(&line);
         self.reset();
     }
@@ -401,7 +407,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

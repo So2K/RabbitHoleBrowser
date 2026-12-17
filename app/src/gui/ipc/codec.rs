@@ -890,7 +890,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         hold_scroll: mode == mobile::Mode::Held,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision,
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
 
@@ -1552,6 +1552,7 @@ mod tests {
             ],
             raster_timing: None,
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
+            tiles: None,
             origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
             background: Color::rgba(1, 2, 3, 4),
             #[cfg(target_os = "android")]

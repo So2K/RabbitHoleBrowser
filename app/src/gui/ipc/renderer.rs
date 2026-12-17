@@ -1718,6 +1718,10 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
 
 /// Reserve the frame storage before handing the result to the writer.
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
+    // (Tile frames are sent as whole canvases until the tile pool is granted.)
+    if frame.tiles.is_some() {
+        frame = frame.flattened();
+    }
     // The browser composites the video: it gets the plane with the frame and
     // the pictures through the video pump.
     // One layer at most (see `run`); the engine paints any other video.
