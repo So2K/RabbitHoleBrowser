@@ -1399,6 +1399,37 @@ impl Engine {
         w.changed
     }
 
+    /// Holds every animated image of the page at the frame it shows now
+    /// until dropped. A paint takes one first, so that all the regions (or
+    /// tiles, possibly rastered on several threads) of one frame read the
+    /// same frame of an image whatever the animation clock does meanwhile
+    /// (`update_animation` keeps moving the current frame; the next
+    /// snapshot sees it). One scan of the list. `None` unless the tiles
+    /// work (`RH_TILES`) is on.
+    pub fn paint_snapshot(&self, page: &Page) -> Option<rabbithole_gfx::FrameSnapshot> {
+        use rabbithole_layout::DisplayItem as D;
+        if !crate::tiles::enabled() {
+            return None;
+        }
+        let mut seen: HashSet<*const Image> = HashSet::new();
+        let mut images = Vec::new();
+        for it in &page.display_list.items {
+            if let D::Image { image, .. } | D::ImageTiled { image, .. } = it {
+                if image.is_animated() && seen.insert(Arc::as_ptr(image)) {
+                    images.push(image.clone());
+                }
+            }
+        }
+        // Pictures in nested groups (filters, masks, 3D) come from the side table.
+        let table = rabbithole_layout::AnimTable::build(&page.display_list);
+        for image in table.images() {
+            if seen.insert(Arc::as_ptr(image)) {
+                images.push(image.clone());
+            }
+        }
+        Some(rabbithole_gfx::FrameSnapshot::capture(images))
+    }
+
     /// Memory/paint saver, called after images or layout changed: draws
     /// inline SVGs that are shown much smaller than their raster right
     /// away, and starts display variants (see

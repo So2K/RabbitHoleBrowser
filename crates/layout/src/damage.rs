@@ -9,6 +9,7 @@
 
 use crate::display_list::{DisplayItem, DisplayList};
 use rabbithole_gfx::Rect;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Are two items identical for painting purposes?
@@ -763,5 +764,271 @@ mod separate_change_tests {
         let covered = |y: f32| d.iter().any(|r| r.y <= y && r.bottom() >= y);
         assert!(!covered(400.0) && !covered(1200.0), "unchanged rows between the changes: {d:?}");
         assert!(covered(705.0) && covered(1065.0), "{d:?}");
+    }
+}
+
+/// Where an animated picture is painted, for the damage of one animation
+/// step without comparing display lists (see [`AnimTable`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnimSpace {
+    /// Rectangles in document CSS px (transforms applied, scroll not).
+    Page,
+    /// Rectangles in viewport CSS px (inside a `position: fixed` group).
+    Fixed,
+    /// Inside the `position: sticky` box `list.sticky[i]`: its painted
+    /// bounds move by the box's current displacement, read when the damage
+    /// is asked for (it follows the scroll, the table does not).
+    Sticky(usize),
+    /// Not known cheaply (3D transform, mask, nested or mixed sticky/fixed
+    /// scopes): the damage is the whole list diff.
+    Unknown,
+}
+
+/// One painting of an animated picture: the rectangles it (and the layers
+/// around it) can change.
+#[derive(Debug, Clone)]
+pub struct AnimUse {
+    pub space: AnimSpace,
+    pub rects: Vec<Rect>,
+}
+
+/// Side table of a display list: for every animated image (identity: the
+/// `Arc` pointer) where it is painted. Built in one pass over the list;
+/// valid until the list is rebuilt or its images are swapped. A step of an
+/// animation asks it for damage rectangles directly, with no clone of the
+/// list and no diff.
+#[derive(Debug, Default, Clone)]
+pub struct AnimTable {
+    images: Vec<Arc<rabbithole_gfx::Image>>,
+    uses: HashMap<usize, Vec<AnimUse>>,
+}
+
+fn image_key(i: &Arc<rabbithole_gfx::Image>) -> usize {
+    Arc::as_ptr(i) as *const u8 as usize
+}
+
+impl AnimTable {
+    pub fn build(list: &DisplayList) -> AnimTable {
+        let mut t = AnimTable::default();
+        let sticky: HashMap<usize, usize> = list.sticky.iter().enumerate().filter(|(_, p)| p.port.is_none()).map(|(n, p)| (p.item, n)).collect();
+        let mut st = State::default();
+        // Per open transform: the sticky box it is, if any.
+        let mut open: Vec<Option<usize>> = Vec::new();
+        for (i, it) in list.items.iter().enumerate() {
+            use DisplayItem as D;
+            match it {
+                D::PushTransform(_) => open.push(sticky.get(&i).copied()),
+                D::PopTransform => {
+                    open.pop();
+                }
+                _ => {}
+            }
+            let sticks: Vec<usize> = open.iter().flatten().copied().collect();
+            match it {
+                D::Image { image, .. } | D::ImageTiled { image, .. } => {
+                    if image.is_animated() {
+                        let b = item_bounds(it).unwrap_or_default();
+                        t.add(&st, &sticks, image, vec![b], false);
+                    }
+                }
+                D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => {
+                    let b = item_bounds(it).unwrap_or_default();
+                    t.nested(&st, &sticks, items, b, false);
+                }
+                D::Transform3d(g) => t.nested(&st, &sticks, &g.items, Rect::default(), true),
+                D::LayerMask(items) => t.nested(&st, &sticks, items, Rect::default(), true),
+                D::MaskComposite(parts) => {
+                    for (items, _, _) in parts {
+                        t.nested(&st, &sticks, items, Rect::default(), true);
+                    }
+                }
+                _ => {}
+            }
+            st.step(it);
+        }
+        t
+    }
+
+    fn nested(&mut self, st: &State, sticks: &[usize], items: &[DisplayItem], group: Rect, unknown: bool) {
+        for it in items {
+            use DisplayItem as D;
+            match it {
+                D::Image { image, .. } | D::ImageTiled { image, .. } => {
+                    if image.is_animated() {
+                        self.add(st, sticks, image, vec![group], unknown);
+                    }
+                }
+                D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => self.nested(st, sticks, items, group, unknown),
+                D::Transform3d(g) => self.nested(st, sticks, &g.items, group, true),
+                D::LayerMask(items) => self.nested(st, sticks, items, group, true),
+                D::MaskComposite(parts) => {
+                    for (items, _, _) in parts {
+                        self.nested(st, sticks, items, group, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `local`: the bounds in the coordinates of the current scope (the
+    /// layers around it are added here).
+    fn add(&mut self, st: &State, sticks: &[usize], image: &Arc<rabbithole_gfx::Image>, local: Vec<Rect>, unknown: bool) {
+        let mut local = local;
+        local.extend(st.layers.iter().copied());
+        let space = if unknown || sticks.len() > 1 || (sticks.len() == 1 && (st.fixed || st.transforms.len() != 1 || !st.layers.is_empty())) {
+            AnimSpace::Unknown
+        } else if let Some(&n) = sticks.first() {
+            AnimSpace::Sticky(n)
+        } else if st.fixed {
+            AnimSpace::Fixed
+        } else {
+            AnimSpace::Page
+        };
+        let mut rects = Vec::new();
+        let mut space = space;
+        if space != AnimSpace::Unknown {
+            for r in local {
+                if r.w <= 0.0 && r.h <= 0.0 {
+                    continue;
+                }
+                match st.to_device(r, (0.0, 0.0)) {
+                    Some(d) => rects.push(d),
+                    None => space = AnimSpace::Unknown,
+                }
+            }
+        }
+        if !self.uses.contains_key(&image_key(image)) {
+            self.images.push(image.clone());
+        }
+        self.uses.entry(image_key(image)).or_default().push(AnimUse { space, rects });
+    }
+
+    /// The animated images of the list (to freeze their frames for a paint).
+    pub fn images(&self) -> &[Arc<rabbithole_gfx::Image>] {
+        &self.images
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.images.is_empty()
+    }
+
+    /// Every painting of `image` has a known place.
+    pub fn bounded(&self, image: &Arc<rabbithole_gfx::Image>) -> bool {
+        self.uses.get(&image_key(image)).is_some_and(|u| u.iter().all(|u| u.space != AnimSpace::Unknown))
+    }
+
+    /// Rectangles (CSS px, relative to `scroll` like [`damage`]) that
+    /// repaint every painting of the images `stepped`; `None` when one has
+    /// no known place (repaint everything).
+    pub fn damage(&self, stepped: &HashSet<usize>, list: &DisplayList, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+        let mut out = Vec::new();
+        for key in stepped {
+            for u in self.uses.get(key)? {
+                match u.space {
+                    AnimSpace::Page => out.extend(u.rects.iter().map(|r| r.translate(-scroll.0, -scroll.1))),
+                    AnimSpace::Fixed => out.extend(u.rects.iter().copied()),
+                    AnimSpace::Sticky(n) => {
+                        let p = list.sticky.get(n)?;
+                        // Where the box is painted now: its bounds (before the
+                        // displacement) moved by the current PushTransform.
+                        let DisplayItem::PushTransform(m) = list.items.get(p.item)? else { return None };
+                        out.push(p.bounds.translate(m[4] - scroll.0, m[5] - scroll.1));
+                    }
+                    AnimSpace::Unknown => return None,
+                }
+            }
+        }
+        let rects: Vec<Rect> = out.into_iter().map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
+        Some(merge_rects(rects))
+    }
+}
+
+/// Image keys (see [`AnimTable`]) are `Arc` pointers.
+pub fn anim_key(image: &Arc<rabbithole_gfx::Image>) -> usize {
+    image_key(image)
+}
+
+#[cfg(test)]
+mod anim_table_tests {
+    use super::*;
+    use rabbithole_gfx::image::AnimFrame;
+    use rabbithole_gfx::Color;
+
+    fn gif() -> Arc<rabbithole_gfx::Image> {
+        let mut i = rabbithole_gfx::Image::new(2, 2, vec![0; 16]);
+        i.anim = Some(Arc::new(rabbithole_gfx::image::Animation::new(
+            vec![AnimFrame { rgba: vec![0; 16], delay_ms: 50 }, AnimFrame { rgba: vec![255; 16], delay_ms: 50 }],
+            0,
+        )));
+        Arc::new(i)
+    }
+
+    fn pic(image: &Arc<rabbithole_gfx::Image>, x: f32, y: f32) -> DisplayItem {
+        DisplayItem::Image { rect: Rect::new(x, y, 60.0, 40.0), src: Rect::new(0.0, 0.0, 2.0, 2.0), image: image.clone(), opacity: 1.0, pixelated: false }
+    }
+
+    fn list(items: Vec<DisplayItem>) -> DisplayList {
+        DisplayList { items, ..Default::default() }
+    }
+
+    /// The table's rectangles cover what the list diff gives for a step.
+    fn covers_the_diff(l: &DisplayList, image: &Arc<rabbithole_gfx::Image>, scroll: (f32, f32)) -> Vec<Rect> {
+        let table = AnimTable::build(l);
+        assert!(table.bounded(image), "{table:?}");
+        let got = table.damage(&HashSet::from([anim_key(image)]), l, scroll).expect("bounded");
+        let diff = damage(l, &l.clone(), scroll).expect("diff bounded");
+        assert!(!diff.is_empty());
+        for d in &diff {
+            assert!(got.iter().any(|g| g.x <= d.x + 0.01 && g.y <= d.y + 0.01 && g.right() >= d.right() - 0.01 && g.bottom() >= d.bottom() - 0.01), "diff {d:?} not in {got:?}");
+        }
+        got
+    }
+
+    #[test]
+    fn a_page_picture_has_its_document_rectangle() {
+        let g = gif();
+        let l = list(vec![DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 10.0, 10.0), color: Color::WHITE, radius: 0.0 }, pic(&g, 5.0, 300.0)]);
+        let got = covers_the_diff(&l, &g, (0.0, 200.0));
+        assert_eq!(got.len(), 1);
+        assert!((got[0].y - 98.0).abs() < 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn a_fixed_picture_does_not_follow_the_scroll() {
+        let g = gif();
+        let l = list(vec![DisplayItem::PushFixed, pic(&g, 0.0, 10.0), DisplayItem::PopFixed]);
+        let got = covers_the_diff(&l, &g, (0.0, 500.0));
+        assert!((got[0].y - 8.0).abs() < 0.01, "{got:?}");
+    }
+
+    #[test]
+    fn a_transform_and_a_layer_widen_the_rectangle() {
+        let g = gif();
+        let layer = Rect::new(0.0, 0.0, 400.0, 400.0);
+        let l = list(vec![DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 100.0, 50.0]), DisplayItem::PushLayer(layer), pic(&g, 0.0, 0.0), DisplayItem::PopLayer(0.5), DisplayItem::PopTransform]);
+        let got = covers_the_diff(&l, &g, (0.0, 0.0));
+        assert!(got.iter().any(|r| r.x <= 100.0 && r.right() >= 500.0 && r.bottom() >= 450.0), "the layer is damaged too: {got:?}");
+    }
+
+    #[test]
+    fn a_picture_inside_a_filtered_group_damages_the_group() {
+        let g = gif();
+        let l = list(vec![DisplayItem::Filtered { bounds: Rect::new(10.0, 10.0, 200.0, 100.0), filters: Vec::new(), items: vec![pic(&g, 20.0, 20.0)], svg: None }]);
+        let table = AnimTable::build(&l);
+        let got = table.damage(&HashSet::from([anim_key(&g)]), &l, (0.0, 0.0)).expect("bounded");
+        assert!(got[0].w >= 200.0 && got[0].h >= 100.0, "{got:?}");
+    }
+
+    #[test]
+    fn two_uses_of_one_picture_both_count_and_an_unknown_image_asks_for_the_diff() {
+        let g = gif();
+        let h = gif();
+        let l = list(vec![pic(&g, 0.0, 0.0), pic(&g, 0.0, 500.0), pic(&h, 0.0, 900.0)]);
+        let table = AnimTable::build(&l);
+        let got = table.damage(&HashSet::from([anim_key(&g)]), &l, (0.0, 0.0)).expect("bounded");
+        assert_eq!(got.len(), 2, "both uses of one image: {got:?}");
+        assert_eq!(table.images().len(), 2);
+        assert!(table.damage(&HashSet::from([12345usize]), &l, (0.0, 0.0)).is_none(), "an unknown image asks for the full diff");
     }
 }

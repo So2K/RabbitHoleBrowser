@@ -20,6 +20,7 @@ mod fixed_reuse;
 mod focus;
 mod font_scopes;
 mod keyboard_scroll;
+mod anim_rects;
 mod paint_skip;
 mod popups;
 mod scale_anim;

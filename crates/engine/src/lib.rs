@@ -23,6 +23,7 @@ mod storage_broker;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
+pub mod tiles;
 mod deadpage;
 pub mod keyscroll;
 pub mod pointer;
