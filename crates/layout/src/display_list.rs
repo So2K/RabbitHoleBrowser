@@ -3701,3 +3701,12 @@ fn split_masked_backgrounds(style: &rabbithole_style::ComputedStyle) -> (rabbith
     }
     (boxed, texty, by_text)
 }
+
+// Tiles are rastered on other threads from one shared display list: the list
+// and its items must be shareable across threads.
+const _: fn() = || {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<DisplayList>();
+    send_sync::<DisplayItem>();
+    send_sync::<LayerPlan>();
+};

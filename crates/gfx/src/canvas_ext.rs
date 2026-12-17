@@ -1,7 +1,7 @@
 //! Canvas v0.2 operations: per-corner radii, gradients, shadows, transforms,
 //! paths, layers and image transforms.
 
-use crate::canvas::{blend, blend_image, span_coverage, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
+use crate::canvas::{blend, blend_image, span_coverage, span_coverage_len, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
 use crate::font::{FontContext, FontId, ZERO_WIDTH_GLYPH};
 use crate::image::Image;
 use crate::paint::Shader;
@@ -59,11 +59,54 @@ impl Canvas {
     /// mapped through it.
     pub fn push_transform(&mut self, m: Matrix) {
         let cur = self.transform();
+        let surface = multiply(&self.surface_transform(), &m);
         self.transforms.push(multiply(&cur, &m));
+        self.surface.push(surface);
+    }
+
+    /// Draw `image` at `rect` in the canvas' own pixels, under no transform.
+    pub fn draw_image_untransformed(&mut self, image: &Image, rect: Rect, opacity: f32) {
+        self.transforms.push(IDENTITY);
+        self.surface.push([1.0, 0.0, 0.0, 1.0, self.origin.0 as f32, self.origin.1 as f32]);
+        self.draw_image(image, rect, opacity);
+        self.transforms.pop();
+        self.surface.pop();
+    }
+
+    /// Push `surface`, a transform on the whole surface this canvas is a
+    /// part of: what is drawn is that shifted by the canvas' `origin`.
+    pub fn push_surface_transform(&mut self, surface: Matrix) {
+        let mut shifted = surface;
+        shifted[4] -= self.origin.0 as f32;
+        shifted[5] -= self.origin.1 as f32;
+        self.transforms.push(shifted);
+        self.surface.push(surface);
     }
 
     pub fn pop_transform(&mut self) {
         self.transforms.pop();
+        self.surface.pop();
+    }
+
+    /// The current transform on the surface (see `push_surface_transform`):
+    /// the shift by `origin` alone when nothing is pushed.
+    pub fn surface_transform(&self) -> Matrix {
+        match self.surface.last() {
+            Some(m) if self.surface.len() == self.transforms.len() => *m,
+            _ if self.transforms.is_empty() => [1.0, 0.0, 0.0, 1.0, self.origin.0 as f32, self.origin.1 as f32],
+            _ => self.transform(),
+        }
+    }
+
+    /// Rasterize `poly` (on the surface) within the canvas' clip bounds into
+    /// a mask in canvas pixels.
+    fn rasterize_on_surface(&self, poly: &Polylines, rule: FillRule) -> Mask {
+        let (ox, oy) = self.origin;
+        let (x0, y0, x1, y1) = self.clip_bounds().tuple();
+        let mut mask = rasterize(poly, rule, (x0 + ox, y0 + oy, x1 + ox, y1 + oy));
+        mask.x0 -= ox;
+        mask.y0 -= oy;
+        mask
     }
 
     /// Current transform (identity when none pushed).
@@ -96,9 +139,8 @@ impl Canvas {
 
     /// Push a clip given as an arbitrary path (used by `clip-path`, SVG).
     pub fn push_clip_path(&mut self, path: &[PathSeg], rule: FillRule) {
-        let m = self.transform();
-        let poly = flatten(path, &m, TOLERANCE);
-        let mask = rasterize(&poly, rule, self.clip_bounds().tuple());
+        let poly = flatten(path, &self.surface_transform(), TOLERANCE);
+        let mask = self.rasterize_on_surface(&poly, rule);
         self.push_mask_clip(mask);
     }
 
@@ -116,7 +158,7 @@ impl Canvas {
         let dr = transform_rect_aligned(&m, rect);
         let dradii = scale_radii(radii, m[0], m[3]);
         let shape = RoundedBox::new(dr, dradii);
-        let shader = Shader::new(paint, &m);
+        let shader = Shader::on_surface(paint, &self.surface_transform(), self.origin);
         if shape.is_plain() {
             if let Some(c) = shader.is_solid() {
                 return self.fill_device_rect(dr, c);
@@ -129,10 +171,9 @@ impl Canvas {
     /// Fill an arbitrary path (anti-aliased scanline rasterization with
     /// coverage accumulation; curves flattened adaptively).
     pub fn fill_path(&mut self, path: &[PathSeg], rule: FillRule, paint: &Paint) {
-        let m = self.transform();
-        let poly = flatten(path, &m, TOLERANCE);
-        let mask = rasterize(&poly, rule, self.clip_bounds().tuple());
-        let shader = Shader::new(paint, &m);
+        let poly = flatten(path, &self.surface_transform(), TOLERANCE);
+        let mask = self.rasterize_on_surface(&poly, rule);
+        let shader = Shader::on_surface(paint, &self.surface_transform(), self.origin);
         self.fill_mask(&mask, &shader);
     }
 
@@ -143,20 +184,21 @@ impl Canvas {
             return;
         }
         let m = self.transform();
+        let sm = self.surface_transform();
         let sf = scale_factor(&m);
         // Flatten and stroke in user space so the width is in user units,
-        // then map the outline to device space.
+        // then map the outline to the surface.
         let poly = flatten(path, &IDENTITY, TOLERANCE / sf);
         let mut outline = stroke_polylines(&poly, style);
-        if !is_identity(&m) {
+        if !is_identity(&sm) {
             for c in &mut outline.contours {
                 for p in &mut c.points {
-                    *p = transform_point(&m, *p);
+                    *p = transform_point(&sm, *p);
                 }
             }
         }
-        let mask = rasterize(&outline, FillRule::NonZero, self.clip_bounds().tuple());
-        let shader = Shader::new(paint, &m);
+        let mask = self.rasterize_on_surface(&outline, FillRule::NonZero);
+        let shader = Shader::on_surface(paint, &self.surface_transform(), self.origin);
         self.fill_mask(&mask, &shader);
     }
 
@@ -569,7 +611,7 @@ impl Canvas {
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
         let mut mask = Mask { x0, y0, width: w as u32, height: h as u32, data: vec![0; w * h] };
-        let baseline = origin.y.round() as i32;
+        let baseline = (origin.y as f64 + 0.5).floor() as i32;
         for g in &glyphs {
             if g.glyph == ZERO_WIDTH_GLYPH {
                 continue;
@@ -578,7 +620,7 @@ impl Canvas {
             if bm.is_empty() {
                 continue;
             }
-            let gx = (origin.x + g.x + g.dx).round() as i32 + bm.left;
+            let gx = (origin.x as f64 + (g.x + g.dx) as f64 + 0.5).floor() as i32 + bm.left;
             let gy = baseline - (g.dy.round() as i32) - bm.top;
             for by in 0..bm.height as i32 {
                 let my = gy + by - y0;
@@ -616,6 +658,7 @@ impl Canvas {
         let sf = if aligned { m[3] } else { scale_factor(&m) };
         let dsize = size * sf;
         let origin = transform_point(&m, Point::new(x, baseline_y));
+        let so = transform_point(&self.surface_transform(), Point::new(x, baseline_y));
         let mut pen = 0.0f32; // device-space advance along the baseline
         let small_scale = 0.8;
 
@@ -647,24 +690,31 @@ impl Canvas {
                             let gx = origin.x + pen + g.x + g.dx;
                             let r = Rect::new(gx + cg.left, origin.y - g.dy - cg.top, cg.width, cg.height);
                             self.transforms.push(IDENTITY);
+                            self.surface.push([1.0, 0.0, 0.0, 1.0, self.origin.0 as f32, self.origin.1 as f32]);
                             self.draw_image(&cg.image, r, color.a as f32 / 255.0);
                             self.transforms.pop();
+                            self.surface.pop();
                             continue;
                         }
                     }
                     if aligned {
-                        let gx = origin.x + pen + g.x + g.dx;
+                        // Positions are worked out on the surface, exactly as
+                        // for the whole surface, and then moved to this
+                        // canvas by whole pixels: a tile picks the same cell
+                        // and quarter-pixel bucket as the whole paint.
+                        let (ox, oy) = self.origin;
+                        let gx = so.x + pen + g.x + g.dx;
                         let frac = gx.fract();
                         let quarter = ((frac * 4.0).round() as u8) % 4;
                         let bm = fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter);
                         if !bm.is_empty() {
                             let base_x = gx.floor() as i32 + bm.left;
-                            let base_y = (origin.y - g.dy).round() as i32 - bm.top;
+                            let base_y = (so.y - g.dy).round() as i32 - bm.top;
                             if shear == 0.0 {
-                                self.draw_glyph(&bm, base_x, base_y, color);
+                                self.draw_glyph(&bm, base_x - ox, base_y - oy, color);
                             } else {
                                 // Shear around the baseline: x += (baseline - y) * shear
-                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (origin.y.round() - base_y as f32), base_y as f32];
+                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (so.y.round() - base_y as f32), base_y as f32];
                                 self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
                             }
                         }
@@ -678,7 +728,7 @@ impl Canvas {
                             // On a 1/64 px grid: equal positions computed
                             // through different matrices draw the same.
                             let q = |v: f32| (v * 64.0).round() / 64.0;
-                            let o = Point::new(q(origin.x + rot[0] * along.x), q(origin.y + rot[1] * along.x));
+                            let o = Point::new(q(so.x + rot[0] * along.x), q(so.y + rot[1] * along.x));
                             let local = [1.0, 0.0, -shear, 1.0, bm.left as f32 + shear * bm.top as f32, -(bm.top as f32)];
                             let mm = multiply(&[rot[0], rot[1], rot[2], rot[3], o.x, o.y], &local);
                             self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
@@ -692,13 +742,17 @@ impl Canvas {
     }
 
     /// Blit an 8-bit coverage mask through an affine matrix that maps mask
-    /// pixel coordinates to device coordinates (bilinear resampling).
+    /// pixel coordinates to coordinates on the surface this canvas is a part
+    /// of (bilinear resampling); the canvas' own pixels are the surface's
+    /// shifted by `origin`, so a tile samples the very positions the whole
+    /// surface does.
     pub(crate) fn blit_mask_affine(&mut self, cov: &[u8], w: u32, h: u32, m: &Matrix, color: Color) {
         if w == 0 || h == 0 || color.a == 0 {
             return;
         }
+        let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
         let dev = transform_rect_bounds(m, Rect::new(0.0, 0.0, w as f32, h as f32));
-        let b = self.bounds(&Rect::new(dev.x - 1.0, dev.y - 1.0, dev.w + 2.0, dev.h + 2.0));
+        let b = self.bounds(&Rect::new(dev.x - ox - 1.0, dev.y - oy - 1.0, dev.w + 2.0, dev.h + 2.0));
         if b.is_empty() {
             return;
         }
@@ -709,7 +763,7 @@ impl Canvas {
         for py in b.y0..b.y1 {
             let drow = py as usize * cw;
             for px in b.x0..b.x1 {
-                let p = transform_point(&inv, Point::new(px as f32 + 0.5, py as f32 + 0.5));
+                let p = transform_point(&inv, Point::new((px as f32 + ox) + 0.5, (py as f32 + oy) + 0.5));
                 let c = sample_mask_bilinear(cov, w, h, p.x - 0.5, p.y - 0.5);
                 if c == 0 {
                     continue;
@@ -1649,7 +1703,7 @@ fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
     let mut data = vec![0u8; w * h];
     let r = shape.r;
     for y in y0..y1 {
-        let cy = span_coverage(y as f32, r.y, r.bottom());
+        let cy = span_coverage_len(y as f32, r.y, r.h);
         if cy <= 0.0 {
             continue;
         }

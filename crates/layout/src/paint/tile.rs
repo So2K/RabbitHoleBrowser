@@ -1,0 +1,363 @@
+//! Rastering one tile of a display list, and a whole area as a grid of
+//! tiles. A tile is a window of integer device pixels on the surface a full
+//! paint would draw: its canvas holds just that window, with the surface's
+//! device transform shifted by the window's origin, so everything inside it
+//! is drawn exactly where the full paint draws it.
+
+use super::paint_items;
+use crate::display_list::DisplayItem;
+use rabbithole_gfx::{Canvas, Color, FontContext, Rect};
+
+/// The default tile edge, in device pixels.
+pub const TILE_SIZE: u32 = 256;
+
+/// CSS px added around a tile's own rectangle when items are culled against
+/// it (antialiasing and glyph overhang).
+pub const CULL_MARGIN: f32 = 2.0;
+
+/// An integer device rectangle on the surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl TileRect {
+    pub fn new(x: i32, y: i32, w: u32, h: u32) -> TileRect {
+        TileRect { x, y, w, h }
+    }
+}
+
+/// How the surface the tiles belong to is painted.
+#[derive(Debug, Clone, Copy)]
+pub struct TileView {
+    /// Device pixels per CSS px.
+    pub scale: f32,
+    /// The scroll offset in CSS px.
+    pub scroll: (f32, f32),
+    /// Where the viewport lies on the surface for `position: fixed` content
+    /// (see `paint_with_fixed_origin`).
+    pub fixed_origin: (f32, f32),
+    /// Painted first over white (the page's background).
+    pub background: Color,
+}
+
+impl TileView {
+    pub fn new(scale: f32) -> TileView {
+        TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: Color::WHITE }
+    }
+}
+
+/// The canvas of the surface (or of a tile at `origin`): cleared to white
+/// with the page background over it.
+fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas {
+    let mut canvas = Canvas::new(w, h);
+    canvas.origin = origin;
+    canvas.clear(Color::WHITE);
+    if background.a > 0 {
+        canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
+    }
+    canvas
+}
+
+/// Raster `tile` of the surface `items` paint (a balanced run of display
+/// items, e.g. a layer of `DisplayList::layer_plan` or the whole list) into
+/// its own canvas. Opaque output over `view.background`.
+pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts: &FontContext) -> Canvas {
+    let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
+    let s = view.scale;
+    canvas.push_surface_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
+    // The tile in CSS px, after the scroll translation the painter applies.
+    let cull = Rect::new(
+        tile.x as f32 / s - CULL_MARGIN,
+        tile.y as f32 / s - CULL_MARGIN,
+        tile.w as f32 / s + 2.0 * CULL_MARGIN,
+        tile.h as f32 / s + 2.0 * CULL_MARGIN,
+    );
+    paint_items(items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin);
+    canvas.pop_transform();
+    canvas
+}
+
+/// The area `0, 0, width, height` painted as one canvas, the way a full
+/// paint does it (the reference tiles are compared with).
+pub fn raster_whole(items: &[DisplayItem], width: u32, height: u32, view: &TileView, fonts: &FontContext) -> Canvas {
+    let mut canvas = base_canvas(width, height, (0, 0), view.background);
+    let s = view.scale;
+    if (s - 1.0).abs() > 1e-3 {
+        canvas.push_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
+    }
+    let all = Rect::new(0.0, 0.0, width as f32, height as f32);
+    paint_items(items, &mut canvas, fonts, view.scroll.0, view.scroll.1, all, view.fixed_origin);
+    canvas
+}
+
+/// The area `0, 0, width, height` rastered as a grid of `tile_size` tiles
+/// (the last row and column are smaller) and stitched into one canvas.
+pub fn raster_grid(items: &[DisplayItem], width: u32, height: u32, tile_size: u32, view: &TileView, fonts: &FontContext) -> Canvas {
+    let mut out = Canvas::new(width, height);
+    let ts = tile_size.max(1);
+    let mut y = 0;
+    while y < height {
+        let h = ts.min(height - y);
+        let mut x = 0;
+        while x < width {
+            let w = ts.min(width - x);
+            let tile = raster_tile(items, TileRect::new(x as i32, y as i32, w, h), view, fonts);
+            for row in 0..h as usize {
+                let src = &tile.data[row * w as usize..(row + 1) * w as usize];
+                let dst = (y as usize + row) * width as usize + x as usize;
+                out.data[dst..dst + w as usize].copy_from_slice(src);
+            }
+            x += w;
+        }
+        y += h;
+    }
+    out
+}
+
+/// Where two canvases of one size differ.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PixelDiff {
+    /// Differing pixels.
+    pub pixels: u64,
+    /// The largest difference of any channel.
+    pub max_delta: u8,
+    /// Bounding box of the differing pixels: (x0, y0, x1, y1), exclusive end.
+    pub bounds: Option<(u32, u32, u32, u32)>,
+    /// The first differing pixels (x, y, a, b), at most 16.
+    pub samples: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Compare two canvases of one size pixel by pixel.
+pub fn compare(a: &Canvas, b: &Canvas) -> PixelDiff {
+    assert_eq!((a.width, a.height), (b.width, b.height), "canvas sizes");
+    let mut d = PixelDiff::default();
+    let w = a.width as usize;
+    for (i, (&p, &q)) in a.data.iter().zip(&b.data).enumerate() {
+        let (p, q) = (p & 0xffffff, q & 0xffffff);
+        if p == q {
+            continue;
+        }
+        d.pixels += 1;
+        for shift in [0, 8, 16] {
+            let delta = ((p >> shift) & 255).abs_diff((q >> shift) & 255) as u8;
+            d.max_delta = d.max_delta.max(delta);
+        }
+        let (x, y) = ((i % w) as u32, (i / w) as u32);
+        d.bounds = Some(match d.bounds {
+            None => (x, y, x + 1, y + 1),
+            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)),
+        });
+        if d.samples.len() < 16 {
+            d.samples.push((x, y, p, q));
+        }
+    }
+    d
+}
+
+/// The kinds of the display items whose painted bounds overlap the device
+/// rectangle `r` (for naming what a difference is made of). Pushes, pops and
+/// items without bounds are skipped; offsets are only followed for plain
+/// translations.
+pub fn item_kinds_in(items: &[DisplayItem], r: (u32, u32, u32, u32), view: &TileView) -> Vec<String> {
+    let s = view.scale;
+    let dev = Rect::new(r.0 as f32 / s - 1.0, r.1 as f32 / s - 1.0, (r.2 - r.0) as f32 / s + 2.0, (r.3 - r.1) as f32 / s + 2.0);
+    let mut kinds: Vec<String> = Vec::new();
+    // Items under a non-translation transform have no bounds on the surface
+    // here: named with a `~` only when nothing else explains the difference.
+    let mut loose: Vec<String> = Vec::new();
+    let mut transformed = 0usize;
+    for item in items {
+        match item {
+            DisplayItem::PushTransform(_) => {
+                transformed += 1;
+                continue;
+            }
+            DisplayItem::PopTransform => {
+                transformed = transformed.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(item, DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PushLayer(_)) {
+            continue;
+        }
+        let Some(b) = crate::damage::item_bounds(item) else { continue };
+        let name = super::item_kind_name(item);
+        if transformed > 0 {
+            if !loose.contains(&name) {
+                loose.push(name);
+            }
+            continue;
+        }
+        let b = b.translate(-view.scroll.0, -view.scroll.1);
+        if !b.intersect(&dev).is_empty() && !kinds.contains(&name) {
+            kinds.push(name);
+        }
+    }
+    if kinds.is_empty() {
+        kinds = loose.into_iter().map(|k| format!("~{k}")).collect();
+    }
+    kinds
+}
+
+/// The top-level items whose painted bounds contain the device pixel (`x`,
+/// `y`), as the start of their `Debug` text (at most 6, for reports).
+pub fn items_at(items: &[DisplayItem], x: u32, y: u32, view: &TileView) -> Vec<String> {
+    let s = view.scale;
+    let p = Rect::new(x as f32 / s + view.scroll.0, y as f32 / s + view.scroll.1, 1.0 / s, 1.0 / s);
+    let mut out = Vec::new();
+    let mut transformed = 0usize;
+    for item in items {
+        match item {
+            DisplayItem::PushTransform(_) => transformed += 1,
+            DisplayItem::PopTransform => transformed = transformed.saturating_sub(1),
+            _ => {
+                if transformed > 0 || matches!(item, DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PushLayer(_)) {
+                    continue;
+                }
+                if let Some(b) = crate::damage::item_bounds(item) {
+                    if !b.intersect(&p).is_empty() && out.len() < 6 {
+                        out.push(super::debug_prefix(item, 150));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rabbithole_gfx::FontId;
+    use rabbithole_style::Shadow;
+
+    fn text(x: f32, y: f32, shadows: Vec<Shadow>) -> DisplayItem {
+        DisplayItem::Text {
+            x, y, font: FontId(0), size: 16.0, color: Color::BLACK, text: "Shadow".into(), letter_spacing: 0.0, word_spacing: 0.0,
+            shadows, small_caps: false, oblique: false,
+        }
+    }
+
+    fn shadow(x: f32, y: f32, blur: f32) -> Shadow {
+        Shadow { x, y, blur, spread: 0.0, color: Color::rgb(200, 0, 0), inset: false, wide: false }
+    }
+
+    fn inked(c: &Canvas) -> usize {
+        c.data.iter().filter(|p| **p & 0xffffff != 0xffffff).count()
+    }
+
+    #[test]
+    fn a_text_shadow_far_from_its_text_is_painted_in_the_tile_it_lands_in() {
+        let fonts = FontContext::new();
+        let view = TileView::new(1.0);
+        // The run is 90 px above the tile, its shadow lands inside it. The
+        // same for a shadow far to the left of a run to the right of the tile.
+        for (items, name) in [
+            (vec![text(10.0, -70.0, vec![shadow(0.0, 90.0, 0.0)])], "below"),
+            (vec![text(10.0, -70.0, vec![shadow(0.0, 90.0, 4.0)])], "blurred"),
+            (vec![text(150.0, 30.0, vec![shadow(-140.0, 0.0, 0.0)])], "left"),
+        ] {
+            let whole = raster_whole(&items, 64, 64, &view, &fonts);
+            assert!(inked(&whole) > 0, "{name}: the shadow shows in the whole paint");
+            let tile = raster_tile(&items, TileRect::new(0, 0, 64, 64), &view, &fonts);
+            assert_eq!(compare(&whole, &tile), PixelDiff::default(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_grid_of_tiles_equals_the_whole_paint_at_fractional_scales() {
+        let fonts = FontContext::new();
+        let items = vec![
+            DisplayItem::Rect { rect: Rect::new(3.3, 4.7, 90.0, 40.0), color: Color::rgb(30, 90, 200), radius: 6.0 },
+            text(12.4, 30.3, vec![shadow(2.0, 2.0, 3.0)]),
+            text(40.6, 70.1, Vec::new()),
+        ];
+        for scale in [1.0, 1.5, 2.625, 3.0] {
+            let view = TileView::new(scale);
+            let (w, h) = ((100.0 * scale) as u32, (90.0 * scale) as u32);
+            let whole = raster_whole(&items, w, h, &view, &fonts);
+            for tile in [16, 37, 64] {
+                let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                assert_eq!(compare(&whole, &grid), PixelDiff::default(), "scale {scale}, tile {tile}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blur_group_tiles_like_the_whole_paint_at_every_scale() {
+        let fonts = FontContext::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (sigma, scale) in [(12.0, 2.625), (12.0, 3.0), (24.0, 2.625), (40.0, 3.0), (8.0, 1.5), (30.0, 1.0)] {
+            let inner = vec![
+                DisplayItem::Rect { rect: Rect::new(60.4, 50.7, 70.0, 60.0), color: Color::rgb(220, 60, 40), radius: 0.0 },
+                DisplayItem::Rect { rect: Rect::new(80.0, 70.0, 20.3, 20.3), color: Color::rgb(0, 0, 60), radius: 0.0 },
+            ];
+            let items = vec![DisplayItem::Filtered {
+                // As layout makes it: the painted box grown by the blur's spread.
+                bounds: Rect::new(60.0 - 3.0 * sigma, 50.0 - 3.0 * sigma, 71.0 + 6.0 * sigma, 61.0 + 6.0 * sigma),
+                filters: vec![rabbithole_style::FilterOp::Blur(sigma)],
+                items: inner,
+                svg: None,
+            }];
+            let view = TileView::new(scale);
+            let (w, h) = ((220.0 * scale) as u32, (190.0 * scale) as u32);
+            let whole = raster_whole(&items, w, h, &view, &fonts);
+            for tile in [37, 64, 100, 256] {
+                let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                let d = compare(&whole, &grid);
+                if d != PixelDiff::default() {
+                    failed.push(format!("blur {sigma}, scale {scale}, tile {tile}: {} px, delta {}, bounds {:?}", d.pixels, d.max_delta, d.bounds));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    #[test]
+    fn rotated_and_clipped_paths_tile_like_the_whole_paint() {
+        use rabbithole_gfx::path::ellipse_path;
+        use rabbithole_gfx::Point;
+        let fonts = FontContext::new();
+        let rotate = |deg: f32, cx: f32, cy: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy]
+        };
+        let cases: Vec<(&str, Vec<DisplayItem>)> = vec![
+            ("rotated", vec![
+                DisplayItem::PushTransform(rotate(23.0, 110.0, 95.0)),
+                DisplayItem::Rect { rect: Rect::new(40.3, 50.7, 140.0, 90.0), color: Color::rgb(30, 90, 200), radius: 9.0 },
+                text(60.2, 100.3, Vec::new()),
+                DisplayItem::PopTransform,
+            ]),
+            ("circle clip", vec![
+                DisplayItem::PushClipPath {
+                    bounds: Rect::new(20.0, 20.0, 180.0, 150.0),
+                    path: std::sync::Arc::new(ellipse_path(Point::new(110.3, 95.1), 83.7, 71.9)),
+                    evenodd: false,
+                    anchor: Point::new(20.0, 20.0),
+                    rounded: None,
+                },
+                DisplayItem::Rect { rect: Rect::new(10.0, 10.0, 200.0, 170.0), color: Color::rgb(200, 40, 40), radius: 0.0 },
+                DisplayItem::PopClip,
+            ]),
+        ];
+        for (name, items) in cases {
+            for scale in [1.0, 1.5, 2.625, 3.0] {
+                let view = TileView::new(scale);
+                let (w, h) = ((220.0 * scale) as u32, (190.0 * scale) as u32);
+                let whole = raster_whole(&items, w, h, &view, &fonts);
+                assert!(inked(&whole) > 0, "{name}");
+                for tile in [37, 64, 100, 256] {
+                    let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                    let d = compare(&whole, &grid);
+                    assert_eq!(d, PixelDiff::default(), "{name}, scale {scale}, tile {tile}: {} px, delta {}", d.pixels, d.max_delta);
+                }
+            }
+        }
+    }
+}

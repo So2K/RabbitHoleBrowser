@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 
 mod solid;
 pub use solid::{SolidBand, SolidBudget};
+mod tile;
+pub use tile::{compare, item_kinds_in, items_at, raster_grid, raster_tile, raster_whole, PixelDiff, TileRect, TileView, CULL_MARGIN, TILE_SIZE};
 
 /// Scale x, scale y, translation x, translation y.
 type Aff = (f32, f32, f32, f32);
@@ -1299,14 +1301,14 @@ fn uniform_radius(r: &Radii) -> Option<f32> {
 /// the pixel grid onto itself (mirrors, offsets).
 fn snap(r: Rect, canvas: &Canvas) -> Rect {
     let m = canvas.transform();
-    if !rabbithole_gfx::path::is_identity(&m) {
+    if !is_unit_shift(&m) {
         // Under mirrors / offsets the pixel grid maps onto itself: snap
         // the device rect and map it back.
         if m[1] == 0.0 && m[2] == 0.0 && m[0].abs() == 1.0 && m[3].abs() == 1.0 {
             let (ax, bx) = (m[0] * r.x + m[4], m[0] * (r.x + r.w) + m[4]);
             let (ay, by) = (m[3] * r.y + m[5], m[3] * (r.y + r.h) + m[5]);
-            let (x0, x1) = (ax.min(bx).round(), ax.max(bx).round());
-            let (y0, y1) = (ay.min(by).round(), ay.max(by).round());
+            let (x0, x1) = (round_half_up(ax.min(bx)), round_half_up(ax.max(bx)));
+            let (y0, y1) = (round_half_up(ay.min(by)), round_half_up(ay.max(by)));
             if (x1 <= x0 && r.w > 0.0) || (y1 <= y0 && r.h > 0.0) {
                 return r;
             }
@@ -1317,6 +1319,20 @@ fn snap(r: Rect, canvas: &Canvas) -> Rect {
         return r;
     }
     snap_edges(r)
+}
+
+/// Round to the nearest whole number, halves up. Unlike `f32::round` (halves
+/// away from zero) it commutes with whole-pixel shifts, so a canvas whose
+/// origin lies a whole number of pixels away snaps the same way.
+pub(crate) fn round_half_up(v: f32) -> f32 {
+    (v as f64 + 0.5).floor() as f32
+}
+
+/// The canvas maps CSS px to device px one to one, shifted by whole pixels
+/// (the identity, or a tile of a larger surface at unit scale): the page's
+/// own pixel snapping applies.
+fn is_unit_shift(m: &Matrix) -> bool {
+    m[0] == 1.0 && m[3] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[4].fract() == 0.0 && m[5].fract() == 0.0
 }
 
 /// Whole device pixels `(x, y, w, h)` that the raster of a child frame covers
@@ -1348,8 +1364,8 @@ fn frame_raster_rect(r: Rect, image: &rabbithole_gfx::Image, canvas: &Canvas, ex
 }
 
 fn snap_edges(r: Rect) -> Rect {
-    let (x0, y0) = (r.x.round(), r.y.round());
-    let (x1, y1) = ((r.x + r.w).round(), (r.y + r.h).round());
+    let (x0, y0) = (round_half_up(r.x), round_half_up(r.y));
+    let (x1, y1) = (round_half_up(r.x + r.w), round_half_up(r.y + r.h));
     if (x1 <= x0 && r.w > 0.0) || (y1 <= y0 && r.h > 0.0) {
         return r;
     }
@@ -1761,16 +1777,18 @@ fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st:
     if w == 0 || h == 0 {
         return Some((Vec::new(), Vec::new()));
     }
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
+        c.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
         let mut s = State { dx: sdx, dy: sdy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin: st.fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
@@ -1820,17 +1838,28 @@ fn device_bounds_padded(canvas: &Canvas, r: Rect, pad: f32) -> Option<(i32, i32,
 /// canvas clips.
 pub(crate) fn draw_device_pixels(canvas: &mut Canvas, rgba: Vec<u8>, x0: i32, y0: i32, w: usize, h: usize) {
     let img = rabbithole_gfx::Image::new(w as u32, h as u32, rgba);
-    let inv = crate::tree::invert_matrix(canvas.transform());
-    if let Some(inv) = inv {
-        canvas.push_transform(inv);
-    }
     let smooth = canvas.image_smoothing;
     canvas.image_smoothing = false;
-    canvas.draw_image(&img, Rect::new(x0 as f32, y0 as f32, w as f32, h as f32), 1.0);
+    // Under no transform at all: the pixels land where they are, whichever
+    // transform the canvas has (cancelling it with its inverse leaves rounding
+    // that depends on the canvas' position on the surface).
+    canvas.draw_image_untransformed(&img, Rect::new(x0 as f32, y0 as f32, w as f32, h as f32), 1.0);
     canvas.image_smoothing = smooth;
-    if inv.is_some() {
-        canvas.pop_transform();
+}
+
+/// Whether the painter's own translation alone places things on `canvas`
+/// (no scale or rotation on it): `Some(offset)` where `offset` is how far the
+/// page's pixels are shifted on the canvas: nothing on a whole canvas, and
+/// the tile's position on a tile at scale 1. A group rendered offscreen then
+/// gets the same arithmetic whether it is painted on the whole surface or on
+/// a tile of it.
+fn plain_base(canvas: &Canvas) -> Option<(i32, i32)> {
+    let m = canvas.transform();
+    if rabbithole_gfx::path::is_identity(&m) {
+        return Some((0, 0));
     }
+    let (ox, oy) = canvas.origin;
+    (m == [1.0, 0.0, 0.0, 1.0, -(ox as f32), -(oy as f32)]).then_some((ox, oy))
 }
 
 fn device_scale(m: &Matrix) -> f32 {
@@ -1851,19 +1880,42 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
         return;
     }
     let pad = if svg.is_some() { 0.0 } else { crate::filter::spread(filters) * device_scale(&canvas.transform()) };
-    let Some((x0, y0, w, h)) = device_bounds_padded(canvas, local, pad) else { return };
+    let Some((mut x0, mut y0, mut w, mut h)) = device_bounds_padded(canvas, local, pad) else { return };
+    // A lone wide blur is computed on a reduced copy: its blocks start on the
+    // surface's own multiples of the reduction, whichever part of the surface
+    // (tile) this canvas is.
+    let reduction = match (svg, filters) {
+        (None, [rabbithole_style::FilterOp::Blur(sigma)]) => crate::filter::blur_reduction(sigma * device_scale(&canvas.transform())),
+        _ => 1,
+    };
+    // Every blur averages blocks that start at its buffer's origin (a wide
+    // one again inside its reduced copy): the buffer starts on a multiple of
+    // the largest block, so the blocks do not depend on the tile either.
+    let align = if svg.is_some() { 1 } else { crate::filter::blur_alignment(filters, device_scale(&canvas.transform())).max(reduction) };
+    if align > 1 {
+        let f = align as i32;
+        let (ax, ay) = ((canvas.origin.0 + x0).rem_euclid(f), (canvas.origin.1 + y0).rem_euclid(f));
+        x0 -= ax;
+        y0 -= ay;
+        w += ax as usize;
+        h += ay as usize;
+    }
+    let origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
     // Without a canvas transform the offset goes into the painter's own
     // translation, so boxes snap to pixels exactly as on the page.
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
+        c.origin = origin;
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
-        let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+        let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
         let mut s = State { dx: sdx, dy: sdy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
         for it in items {
@@ -1873,16 +1925,17 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
     };
     // A lone wide blur only needs a reduced copy of the group: render it
     // at 1 / f of the size, blur it and enlarge it (about f² times cheaper).
-    if let (None, [rabbithole_style::FilterOp::Blur(sigma)]) = (svg, filters) {
+    if let (None, [rabbithole_style::FilterOp::Blur(_)]) = (svg, filters) {
         let scale = device_scale(&canvas.transform());
-        let f = crate::filter::blur_reduction(sigma * scale);
+        let f = reduction;
         if f > 1 {
             let (rw, rh) = ((w as usize).div_ceil(f), (h as usize).div_ceil(f));
-            let mr = rabbithole_style::multiply_matrix([1.0 / f as f32, 0.0, 0.0, 1.0 / f as f32, 0.0, 0.0], m);
             let render_small = |bg: Color| {
                 let mut c = Canvas::new(rw as u32, rh as u32);
+                c.origin = (origin.0 / f as i32, origin.1 / f as i32);
                 c.clear(bg);
-                c.push_transform(mr);
+                let reduced = rabbithole_style::multiply_matrix([1.0 / f as f32, 0.0, 0.0, 1.0 / f as f32, 0.0, 0.0], canvas.surface_transform());
+                c.push_surface_transform(reduced);
                 let mut s = State { dx: st.dx, dy: st.dy, frames: Vec::new(), clips: Vec::new(), layers: Vec::new(), fixed_saved: None, fixed_origin: st.fixed_origin, ext: st.ext, mask: None, blend: 0, views: Vec::new() };
                 let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
                 for it in items {
@@ -1917,15 +1970,17 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
 fn offscreen_rgba(bounds: Rect, items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<(i32, i32, usize, usize, crate::filter::Pixels)> {
     let local = bounds.translate(st.dx, st.dy);
     let (x0, y0, w, h) = device_bounds(canvas, local)?;
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let render = |bg: Color| {
         let mut c = Canvas::new(w as u32, h as u32);
+        c.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
         c.clear(bg);
-        let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
-        let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+        let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
+        let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
         if !plain {
-            c.push_transform(m);
+            c.push_surface_transform(canvas.surface_transform());
         }
         let mut s = State::nested(sdx, sdy, fixed_origin, st.ext);
         let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
@@ -2059,20 +2114,23 @@ fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, font
         return;
     }
     let Some((x0, y0, w, h)) = device_bounds(canvas, local) else { return };
-    let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
-    let plain = rabbithole_gfx::path::is_identity(&canvas.transform());
+    let plain_base = plain_base(canvas);
+    let plain = plain_base.is_some();
+    let (bx, by) = plain_base.unwrap_or((0, 0));
     let mut cb = Canvas::new(w as u32, h as u32);
     let mut cw = Canvas::new(w as u32, h as u32);
+    cb.origin = (canvas.origin.0 + x0, canvas.origin.1 + y0);
+    cw.origin = cb.origin;
     cb.clear(Color::BLACK);
     cw.clear(Color::WHITE);
-    let (sdx, sdy) = if plain { (st.dx - x0 as f32, st.dy - y0 as f32) } else { (st.dx, st.dy) };
+    let (sdx, sdy) = if plain { (st.dx - (bx + x0) as f32, st.dy - (by + y0) as f32) } else { (st.dx, st.dy) };
     if !plain {
-        cb.push_transform(m);
-        cw.push_transform(m);
+        cb.push_surface_transform(canvas.surface_transform());
+        cw.push_surface_transform(canvas.surface_transform());
     }
     // Fixed items are in viewport coordinates: shift their origin with
     // the offscreen origin too.
-    let fixed_origin = if plain { (st.fixed_origin.0 - x0 as f32, st.fixed_origin.1 - y0 as f32) } else { st.fixed_origin };
+    let fixed_origin = if plain { (st.fixed_origin.0 - (bx + x0) as f32, st.fixed_origin.1 - (by + y0) as f32) } else { st.fixed_origin };
     let mut sb = State::nested(sdx, sdy, fixed_origin, st.ext);
     let mut sw = State::nested(sdx, sdy, fixed_origin, st.ext);
     let all = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
@@ -2191,10 +2249,10 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 let rule = if *evenodd { rabbithole_gfx::FillRule::EvenOdd } else { rabbithole_gfx::FillRule::NonZero };
                 // Follow the box when `snap` moves it to device pixels.
                 let (mut dx, mut dy) = (dx, dy);
-                if rabbithole_gfx::path::is_identity(&canvas.transform()) {
+                if is_unit_shift(&canvas.transform()) {
                     let (ax, ay) = (anchor.x + dx, anchor.y + dy);
-                    dx += ax.round() - ax;
-                    dy += ay.round() - ay;
+                    dx += round_half_up(ax) - ax;
+                    dy += round_half_up(ay) - ay;
                 }
                 if let Some((r, radii)) = rounded.filter(|(_, q)| q.iter().any(|(h, v)| *h > 0.0 && *v > 0.0)) {
                     canvas.push_clip_rounded(r.translate(dx, dy), radii);
@@ -2228,7 +2286,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 canvas.push_transform(mm);
                 st.frames.push(Frame::Canvas);
                 let local = match crate::tree::invert_matrix(canvas.transform()) {
-                    Some(inv) => rabbithole_gfx::path::transform_rect_bounds(&inv, device_view),
+                    Some(inv) => rabbithole_gfx::path::transform_rect_bounds(&inv, canvas.clip()),
                     None => Rect::new(0.0, 0.0, 0.0, 0.0),
                 };
                 st.views.push(local);
@@ -2285,7 +2343,8 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
         }
         DisplayItem::Transform3d(g) => {
             if st.ext {
-                crate::paint3d::paint_group(g, canvas, fonts, st, device_view);
+                let region = canvas.clip();
+                crate::paint3d::paint_group(g, canvas, fonts, st, region);
             } else {
                 for it in &g.items {
                     paint_item(it, canvas, fonts, st, device_view);
@@ -2412,7 +2471,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             oblique,
         } => {
             let (px, py) = (x + dx, y + dy);
-            if py + size < view.y - 2.0 || py - size * 1.5 > view.bottom() + 2.0 || px > view.right() {
+            if !text_in_view(px, py, *size, shadows, view) {
                 return;
             }
             if *word_spacing != 0.0 {
@@ -2514,7 +2573,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
             if a.intersect(&view).is_empty() {
                 return;
             }
-            let o = if rabbithole_gfx::path::is_identity(&canvas.transform()) { Point { x: (origin.x + dx).round(), y: (origin.y + dy).round() } } else { Point { x: origin.x + dx, y: origin.y + dy } };
+            let o = if is_unit_shift(&canvas.transform()) { Point { x: round_half_up(origin.x + dx), y: round_half_up(origin.y + dy) } } else { Point { x: origin.x + dx, y: origin.y + dy } };
             canvas.image_smoothing = !*pixelated;
             let image = if image.vector.is_some() {
                 let m = canvas.transform();
@@ -2573,6 +2632,17 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Whether a text run with its baseline origin at (`px`, `py`), or one of its
+/// shadows (offset and blurred), can reach `view`. The run's own extent is
+/// bounded vertically and on the right (nothing is culled on the left).
+fn text_in_view(px: f32, py: f32, size: f32, shadows: &[Shadow], view: Rect) -> bool {
+    let reaches = |ox: f32, oy: f32, pad: f32| {
+        let (x, y) = (px + ox, py + oy);
+        !(y + size + pad < view.y - 2.0 || y - size * 1.5 - pad > view.bottom() + 2.0 || x - pad > view.right())
+    };
+    reaches(0.0, 0.0, 0.0) || shadows.iter().any(|s| reaches(s.x, s.y, s.blur.abs() * 3.0 + 2.0))
+}
+
 fn draw_text_basic(canvas: &mut Canvas, fonts: &FontContext, font: FontId, size: f32, text: &str, px: f32, py: f32, color: Color, letter_spacing: f32) {
     if letter_spacing.abs() < 0.01 {
         canvas.draw_text(fonts, font, size, text, px, py, color);
