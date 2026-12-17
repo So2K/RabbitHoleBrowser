@@ -230,6 +230,8 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     let mut until_reached: Option<Duration> = None;
     // Window pixels a present with damage would copy, against whole presents.
     let (mut damage, mut damage_px, mut whole_px, mut presents) = (super::present_damage::DamageTracker::default(), 0u64, 0u64, 0u64);
+    // What the frames' tiles changed (the UI's tile store): tiles sent with new pixels, tiles already held, pixel bytes of the new ones.
+    let (mut tile_store, mut tiles_sent, mut tiles_same, mut tile_bytes, mut tile_frames) = (super::content::TileStore::new(), 0u64, 0u64, 0u64, 0u64);
     while start.elapsed() < duration {
         let tick = Instant::now();
         if let Some(expr) = &opts.until {
@@ -255,6 +257,13 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                 }
                 FromContent::Frame(f) => {
                     frames += 1;
+                    if let Some(t) = &f.tiles {
+                        let d = tile_store.apply(t);
+                        tile_frames += 1;
+                        tiles_sent += d.changed.len() as u64;
+                        tiles_same += d.unchanged as u64;
+                        tile_bytes += d.bytes as u64;
+                    }
                     first_paint.get_or_insert(t.duration_since(start));
                     first_frame_from_nav.get_or_insert(t.duration_since(nav_sent));
                     if let Some(at) = scrolls_sent.iter().position(|(y, _)| *y == f.scroll.1) {
@@ -369,6 +378,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     println!("load finished: {}", fmt(done));
     if presents > 0 {
         println!("window copy bytes with damage: {} of {} ({} presents)", damage_px * 4, whole_px * 4, presents);
+    }
+    if tile_frames > 0 {
+        println!("tile frames: {tile_frames}, tiles sent: {tiles_sent}, tiles unchanged: {tiles_same}, tile bytes: {tile_bytes}");
     }
     println!("frames received: {frames}, UI iterations: {iterations}, iterations over 16 ms: {stalls_over_16}");
     println!("worst UI-thread stall: {:.1} ms", worst.as_secs_f64() * 1000.0);
