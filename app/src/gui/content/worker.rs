@@ -1665,6 +1665,8 @@ impl Worker {
         if self.fast_images_active {
             self.cache = None;
             self.layer_cache.clear();
+            self.tiles.reset();
+            self.layer_tiles.reset();
         }
         self.fast_images_active = false;
         self.scale_anim_until = None;
@@ -2126,6 +2128,9 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
+            // Tiles drawn with the quicker scaling must not outlive it either.
+            self.tiles.reset();
+            self.layer_tiles.reset();
         }
         self.fast_images_active = fast_now;
         self.scale_anim_until = until;
