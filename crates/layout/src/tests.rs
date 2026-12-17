@@ -2651,3 +2651,71 @@ fn a_wide_blur_filter_under_a_page_scale_stays_fast_and_in_bounds() {
     assert!(((mid >> 8) & 0xff) as i32 - 128 <= 4 && (mid >> 16) & 0xff <= 4, "{mid:06x}");
     assert!(took.as_millis() < 3000, "{took:?}");
 }
+
+/// A page of the text kinds painting treats differently.
+const TEXT_PAGE: &str = "<div id=a>office ffi fl affluent efficient waffle</div>\
+<div id=b>spaced letters office</div>\
+<div id=c>words spaced apart in a line</div>\
+<div id=d>justified text that has to wrap around over several lines to be spread out by justification, office waffle ffi</div>\
+<div id=e>Small Caps Text Office</div>\
+<div id=f>&#1488;&#1489;&#1490; abc (x) &#1491; &#1575;&#1604;&#1593;&#1585;&#1576;&#1610;&#1577; 123</div>\
+<div id=g>a\tb\tc\td</div>\
+<div id=h>&#20013;&#25991; fallback &#128512; smile &#9731; e&#769;</div>\
+<div id=i>shadowed text with blur</div>\
+<div id=j>italic synthesized oblique serif</div>\
+<div id=k>rotated text office</div>\
+<div id=l>mixed <b>bold</b> <i>italic</i> <code>mono</code> runs</div>";
+
+const TEXT_CSS: &str = "html,body{margin:0;background:white} div{font-size:17px;margin:3px 8px;width:380px;color:#223}\
+#b{letter-spacing:2px} #c{word-spacing:9px} #d{text-align:justify} #e{font-variant:small-caps;font-size:20px}\
+#f{direction:ltr} #g{white-space:pre;tab-size:4} #i{text-shadow:2px 3px 4px #800, -1px 1px 0 #080}\
+#j{font-family:serif;font-style:italic} #k{transform:rotate(7deg);width:200px;letter-spacing:0.5px}";
+
+/// Paint `items` on a canvas of `w` x `h` device pixels at `scale`, the
+/// canvas showing the page from device row `y0`.
+fn paint_text_page(items: &[DisplayItem], fonts: &dyn rabbithole_gfx::TextRaster, w: u32, h: u32, scale: f32, y0: u32) -> Vec<u32> {
+    let mut c = Canvas::new(w, h);
+    c.clear(rabbithole_gfx::Color::WHITE);
+    c.push_transform([scale, 0.0, 0.0, scale, 0.0, -(y0 as f32)]);
+    crate::paint::paint_items(items, &mut c, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+    c.pop_transform();
+    c.data
+}
+
+#[test]
+fn raster_fonts_paint_like_the_context_from_four_threads() {
+    let fx = Fixture::new(TEXT_PAGE, TEXT_CSS);
+    let list = fx.display_list();
+    assert!(list.items.iter().filter(|i| matches!(i, DisplayItem::Text { .. })).count() >= 12);
+    for scale in [1.0f32, 1.5, 2.625, 3.0] {
+        let (w, h) = ((420.0 * scale) as u32, 480);
+        let h = (h as f32 * scale) as u32 / 8 * 8;
+        let full = paint_text_page(&list.items, &fx.fonts, w, h, scale, 0);
+        let view = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let rf = crate::paint::prepare_raster_fonts(&list.items, &fx.fonts, 0.0, 0.0, view, (0.0, 0.0));
+        assert!(rf.run_count() > 0);
+        // Four threads paint the whole page at once from the one snapshot.
+        let pages: Vec<Vec<u32>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let (rf, items) = (&rf, &list.items);
+                    s.spawn(move || paint_text_page(items, rf, w, h, scale, 0))
+                })
+                .collect();
+            handles.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(rf.misses(), 0, "scale {scale}: text the preparation missed");
+        for (i, page) in pages.iter().enumerate() {
+            let differing = full.iter().zip(page).filter(|(a, b)| a != b).count();
+            assert_eq!(differing, 0, "scale {scale}: thread {i}: {differing} pixels differ from the context");
+        }
+        // Painting a band on its own canvas is not what this test is about (blur
+        // and rounding at a band edge differ even with the context); report it.
+        let band = paint_text_page(&list.items, &fx.fonts, w, h / 2 / 8 * 8, scale, h / 2 / 8 * 8);
+        let off = (h / 2 / 8 * 8 * w) as usize;
+        let band_diff = band.iter().zip(&full[off..]).filter(|(a, b)| a != b).count();
+        eprintln!("scale {scale}: context band vs context whole page: {band_diff} px");
+        // Something was drawn.
+        assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
+    }
+}

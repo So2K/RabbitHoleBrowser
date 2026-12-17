@@ -106,23 +106,23 @@ pub(crate) enum FaceSource {
 /// needs its cmap, advances and kerning, while the normal painter already
 /// reads individual outlines from the original SFNT.
 pub(crate) struct ParsedFace {
-    metrics: fontdue::Font,
+    pub(crate) metrics: fontdue::Font,
     // Only populated if the outline painter cannot handle a glyph.
-    raster: std::cell::OnceCell<Option<fontdue::Font>>,
+    raster: std::sync::OnceLock<Option<fontdue::Font>>,
     source: FaceBytes,
 }
 
 impl ParsedFace {
-    pub(crate) fn new(source: FaceBytes) -> Option<Rc<Self>> {
+    pub(crate) fn new(source: FaceBytes) -> Option<Arc<Self>> {
         let tables = crate::font_ext::sfnt::metric_tables(&source, source.index);
         let metrics = match tables.as_deref() {
             Some(t) => fontdue::Font::from_bytes(t, fontdue_settings()).ok()?,
             None => fontdue::Font::from_bytes(source.as_slice(), fontdue_settings_at(source.index)).ok()?,
         };
-        Some(Rc::new(Self { metrics, raster: Default::default(), source }))
+        Some(Arc::new(Self { metrics, raster: Default::default(), source }))
     }
 
-    fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
+    pub(crate) fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
         match self.raster.get_or_init(|| fontdue::Font::from_bytes(self.source.as_slice(), fontdue_settings_at(self.source.index)).ok()) {
             Some(font) => font.rasterize_indexed(glyph, size),
             None => (fontdue::Metrics::default(), Vec::new()),
@@ -147,7 +147,7 @@ pub(crate) struct FaceSlot {
     /// `@font-face` metric override descriptors.
     pub metric_overrides: crate::MetricOverrides,
     pub source: FaceSource,
-    pub font: RefCell<Option<Rc<ParsedFace>>>,
+    pub font: RefCell<Option<Arc<ParsedFace>>>,
     pub failed: Cell<bool>,
 }
 
@@ -213,6 +213,87 @@ pub struct FontMemory {
     pub fallback_entries: usize,
 }
 
+/// The direction a leading RLO / LRO (put there by bidi layout) forces on a
+/// run, and the length of that prefix.
+pub(crate) fn bidi_override_prefix(text: &str) -> (Option<bool>, usize) {
+    match text.chars().next() {
+        Some('\u{202E}') => (Some(true), 3),
+        Some('\u{202D}') => (Some(false), 3),
+        _ => (None, 0),
+    }
+}
+
+/// A glyph of a face without layout tables, in font units.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlainGlyph {
+    pub(crate) glyph: u16,
+    pub(crate) kern: Option<f32>,
+    pub(crate) adv: f32,
+    /// Takes letter spacing (not a zero-width character).
+    pub(crate) spaced: bool,
+    pub(crate) byte: usize,
+}
+
+#[derive(Debug)]
+pub(crate) enum RunSeg {
+    /// A tab (`tab`: advance of a space in units and the face's upem) or a
+    /// zero-width character.
+    Special { primary: usize, tab: Option<(f32, f32)>, byte: usize },
+    /// Shaped by the OpenType shaper.
+    Units { face: usize, start: usize, run: Arc<crate::shaping::UnitRun> },
+    Plain { face: usize, upem: f32, glyphs: Vec<PlainGlyph> },
+}
+
+/// Text shaped without a size: see [`FontContext::shape_run`].
+#[derive(Debug, Default)]
+pub struct ShapedRun {
+    pub(crate) segs: Vec<RunSeg>,
+}
+
+impl ShapedRun {
+    /// The glyphs at `size` with `letter_spacing` after each glyph. The
+    /// float operations are those `shape` always did.
+    pub fn position(&self, size: f32, letter_spacing: f32) -> Vec<ShapedGlyph> {
+        let mut out = Vec::new();
+        let mut x = 0.0f32;
+        for seg in &self.segs {
+            match seg {
+                RunSeg::Special { primary, tab, byte } => {
+                    let adv = match tab {
+                        Some((space, upem)) => (size / upem) * space * 4.0 + letter_spacing,
+                        None => 0.0,
+                    };
+                    out.push(ShapedGlyph { font: FontId(*primary), glyph: ZERO_WIDTH_GLYPH, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: *byte });
+                    x += adv;
+                }
+                RunSeg::Units { face, start, run } => {
+                    let scale = size / run.upem.max(1.0);
+                    for g in &run.glyphs {
+                        let mut adv = g.x_advance as f32 * scale;
+                        if adv != 0.0 {
+                            adv += letter_spacing;
+                        }
+                        out.push(ShapedGlyph { font: FontId(*face), glyph: g.glyph, x, advance: adv, dx: g.x_offset as f32 * scale, dy: g.y_offset as f32 * scale, byte_index: start + g.cluster as usize });
+                        x += adv;
+                    }
+                }
+                RunSeg::Plain { face, upem, glyphs } => {
+                    let scale = size / upem;
+                    for g in glyphs {
+                        if let Some(k) = g.kern {
+                            x += k * scale;
+                        }
+                        let adv = scale * g.adv + if g.spaced { letter_spacing } else { 0.0 };
+                        out.push(ShapedGlyph { font: FontId(*face), glyph: g.glyph, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: g.byte });
+                        x += adv;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 pub struct FontContext {
     pub(crate) faces: Rc<RefCell<Vec<FaceSlot>>>,
     /// Lower-cased family name → face indices.
@@ -227,7 +308,7 @@ pub struct FontContext {
     local_generation: Cell<u64>,
     /// (face, glyph, size×4, subpixel quarter | 0x80 when not grid-fitted)
     /// → bitmap
-    cache: Rc<RefCell<HashMap<(usize, u16, u32, u8), Rc<GlyphBitmap>>>>,
+    pub(crate) store: Arc<crate::glyph_store::GlyphStore>,
     /// (primary face, char) → face that has the char (None = nowhere)
     fallback_cache: RefCell<HashMap<(usize, char), Option<usize>>>,
     /// Android: (base generation, (generic, weight, italic) → the host's
@@ -245,11 +326,9 @@ pub struct FontContext {
     pub(crate) system_loaded: Rc<Cell<bool>>,
     /// OpenType shaping state (face data, shaped-run cache).
     pub(crate) shaping: Rc<crate::shaping::ShapingState>,
-    /// (face, glyph, size×4) → color rendering (None: not a color glyph).
-    pub(crate) color_cache: Rc<RefCell<HashMap<(usize, u16, u32), Option<Rc<crate::color_glyph::ColorGlyph>>>>>,
     /// Face → outline data for grid-fitted rasterization (None: rasterize
     /// with fontdue, unfitted).
-    hint_faces: Rc<RefCell<HashMap<usize, Option<Rc<crate::glyph_raster::HintFace>>>>>,
+    hint_faces: Rc<RefCell<HashMap<usize, Option<Arc<crate::glyph_raster::HintFace>>>>>,
     /// Lower-cased families whose web fonts are loading in their
     /// `font-display` block period: text asking for them first is laid out
     /// with the fallback but painted invisible.
@@ -362,14 +441,41 @@ pub(crate) fn fontdue_settings() -> fontdue::FontSettings {
     }
 }
 
+/// [`FontContext::metrics`] from the face and its overrides.
+pub(crate) fn line_metrics_of(face: &ParsedFace, overrides: Option<crate::MetricOverrides>, size: f32) -> LineMetrics {
+    let mut m = match face.metrics.horizontal_line_metrics(size) {
+        Some(m) => LineMetrics {
+            ascent: m.ascent.max(0.0),
+            descent: m.descent.abs(),
+            line_gap: m.line_gap.max(0.0),
+        },
+        None => LineMetrics {
+            ascent: size * 0.9,
+            descent: size * 0.25,
+            line_gap: 0.0,
+        },
+    };
+    if let Some(o) = overrides {
+        if let Some(a) = o.ascent {
+            m.ascent = a * size;
+        }
+        if let Some(d) = o.descent {
+            m.descent = d * size;
+        }
+        if let Some(g) = o.line_gap {
+            m.line_gap = g * size;
+        }
+    }
+    m
+}
+
 impl FontContext {
     /// Memory held for text: (faces with SFNT data loaded, bytes of that
     /// data, cached glyph bitmaps, bytes of those).
     pub fn memory_report(&self) -> (usize, usize, usize, usize) {
         let (faces, data) = self.shaping.data_report();
-        let cache = self.cache.borrow();
-        let glyph_bytes = cache.values().map(|g| g.coverage.len()).sum();
-        (faces, data, cache.len(), glyph_bytes)
+        let glyph_bytes = self.store.bitmaps.fold(0usize, |a, g| a + g.coverage.len());
+        (faces, data, self.store.bitmaps.len(), glyph_bytes)
     }
 
     /// Where the text memory goes, per kind of face (see [`FontMemory`]).
@@ -434,15 +540,16 @@ impl FontContext {
             m.sfnt_holder_bytes += bytes * holders;
             m.max_holders = m.max_holders.max(*holders);
         }
-        let g = self.cache.borrow();
-        m.glyph_count = g.len();
-        m.glyph_bytes = g.values().map(|b| b.coverage.capacity() + std::mem::size_of::<GlyphBitmap>() + 64).sum();
-        let c = self.color_cache.borrow();
-        m.color_glyph_count = c.len();
-        m.color_glyph_bytes = c.values().flatten().map(|cg| {
-            let (a, b) = cg.image.heap_bytes();
-            a + b
-        }).sum();
+        m.glyph_count = self.store.bitmaps.len();
+        m.glyph_bytes = self.store.bitmaps.fold(0usize, |a, b| a + b.coverage.capacity() + std::mem::size_of::<GlyphBitmap>() + 64);
+        m.color_glyph_count = self.store.colors.len();
+        m.color_glyph_bytes = self.store.colors.fold(0usize, |a, cg| match cg {
+            Some(cg) => {
+                let (x, y) = cg.image.heap_bytes();
+                a + x + y
+            }
+            None => a,
+        });
         m.hint_faces = self.hint_faces.borrow().values().filter(|h| h.is_some()).count();
         m.fallback_entries = self.fallback_cache.borrow().len();
         m.web_sfnt_charged = self.web_sfnt_bytes.get();
@@ -461,8 +568,7 @@ impl FontContext {
     /// Bundled and web fonts stay: their bytes exist nowhere else. Faces
     /// are parsed again on first use.
     pub fn trim_memory(&self) {
-        self.cache.borrow_mut().clear();
-        self.color_cache.borrow_mut().clear();
+        self.store.clear();
         self.hint_faces.borrow_mut().clear();
         self.shaping.trim();
         for slot in self.faces.borrow().iter() {
@@ -502,7 +608,7 @@ impl FontContext {
             web_sfnt_bytes: Rc::new(Cell::new(0)),
             seen_base_generation: Cell::new(0),
             local_generation: Cell::new(0),
-            cache: Rc::new(RefCell::new(HashMap::new())),
+            store: crate::glyph_store::GlyphStore::new(),
             fallback_cache: RefCell::new(HashMap::new()),
             host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
@@ -510,7 +616,6 @@ impl FontContext {
             cover_last: Cell::new(None),
             system_loaded: Rc::new(Cell::new(false)),
             shaping: Default::default(),
-            color_cache: Rc::new(RefCell::new(HashMap::new())),
             hint_faces: Rc::new(RefCell::new(HashMap::new())),
             blocked: RefCell::new(Vec::new()),
         };
@@ -558,7 +663,7 @@ impl FontContext {
             web_sfnt_bytes: self.web_sfnt_bytes.clone(),
             seen_base_generation: Cell::new(self.base_generation.get()),
             local_generation: Cell::new(0),
-            cache: self.cache.clone(),
+            store: self.store.clone(),
             fallback_cache: RefCell::new(HashMap::new()),
             host_generic: RefCell::new((0, HashMap::new())),
             line_cache: RefCell::new(Default::default()),
@@ -566,7 +671,6 @@ impl FontContext {
             cover_last: Cell::new(None),
             system_loaded: self.system_loaded.clone(),
             shaping: self.shaping.clone(),
-            color_cache: self.color_cache.clone(),
             hint_faces: self.hint_faces.clone(),
             blocked: RefCell::new(Vec::new()),
         }
@@ -699,7 +803,7 @@ impl FontContext {
 
     /// The parsed font for a face index, loading it on first use. Faces
     /// that fail to load (or out-of-range ids) resolve to the bundled sans.
-    pub(crate) fn face(&self, idx: usize) -> Rc<ParsedFace> {
+    pub(crate) fn face(&self, idx: usize) -> Arc<ParsedFace> {
         match self.try_face(idx) {
             Some(f) => f,
             None => self.try_face(SANS).expect("bundled sans"),
@@ -715,18 +819,18 @@ impl FontContext {
         }
     }
 
-    pub(crate) fn try_face(&self, idx: usize) -> Option<Rc<ParsedFace>> {
+    pub(crate) fn try_face(&self, idx: usize) -> Option<Arc<ParsedFace>> {
         let faces = self.faces.borrow();
         let slot = faces.get(idx)?;
         if let Some(f) = slot.font.borrow().as_ref() {
-            return Some(Rc::clone(f));
+            return Some(Arc::clone(f));
         }
         if slot.failed.get() {
             return None;
         }
         match self.face_bytes(idx).and_then(ParsedFace::new) {
             Some(face) => {
-                *slot.font.borrow_mut() = Some(Rc::clone(&face));
+                *slot.font.borrow_mut() = Some(Arc::clone(&face));
                 Some(face)
             }
             None => {
@@ -742,30 +846,7 @@ impl FontContext {
     /// are zero), as Chrome reads them on Linux; then the face's
     /// `@font-face` metric overrides.
     pub fn metrics(&self, font: FontId, size: f32) -> LineMetrics {
-        let mut m = match self.face(font.0).metrics.horizontal_line_metrics(size) {
-            Some(m) => LineMetrics {
-                ascent: m.ascent.max(0.0),
-                descent: m.descent.abs(),
-                line_gap: m.line_gap.max(0.0),
-            },
-            None => LineMetrics {
-                ascent: size * 0.9,
-                descent: size * 0.25,
-                line_gap: 0.0,
-            },
-        };
-        if let Some(o) = self.metric_overrides(font.0) {
-            if let Some(a) = o.ascent {
-                m.ascent = a * size;
-            }
-            if let Some(d) = o.descent {
-                m.descent = d * size;
-            }
-            if let Some(g) = o.line_gap {
-                m.line_gap = g * size;
-            }
-        }
-        m
+        line_metrics_of(&self.face(font.0), self.metric_overrides(font.0), size)
     }
 
     /// The used `line-height: normal` of `font` at `size` (CSS Inline 3
@@ -1083,13 +1164,9 @@ impl FontContext {
     pub fn shape_with(&self, font: FontId, size: f32, text: &str, letter_spacing: f32, features: crate::ShapeFeatures) -> Vec<ShapedGlyph> {
         // A leading RLO / LRO (put there by bidi layout) gives the whole run
         // its direction: right-to-left runs come out in visual order.
-        let (forced, skip) = match text.chars().next() {
-            Some('\u{202E}') => (Some(true), 3),
-            Some('\u{202D}') => (Some(false), 3),
-            _ => (None, 0),
-        };
+        let (forced, skip) = bidi_override_prefix(text);
         let text = &text[skip..];
-        let mut out = self.shape_dir(font, size, text, letter_spacing, features, forced);
+        let mut out = self.shape_run(font, text, features, forced).position(size, letter_spacing);
         if skip > 0 {
             for g in &mut out {
                 g.byte_index += skip;
@@ -1098,13 +1175,14 @@ impl FontContext {
         out
     }
 
-    fn shape_dir(&self, font: FontId, size: f32, text: &str, letter_spacing: f32, features: crate::ShapeFeatures, forced: Option<bool>) -> Vec<ShapedGlyph> {
+    /// Shape `text` into a scale-independent run: faces, fallback, direction
+    /// and glyph ids are decided here; [`ShapedRun::position`] then applies
+    /// a size and letter spacing. `shape_with` is exactly `shape_run` +
+    /// `position`.
+    pub(crate) fn shape_run(&self, font: FontId, text: &str, features: crate::ShapeFeatures, forced: Option<bool>) -> ShapedRun {
         let primary = self.resolve_index(font.0);
         let primary_face = self.face(primary);
-        let mut out = Vec::with_capacity(text.len());
-        let mut x = 0.0f32;
-        // Segment the text into runs of one face; tabs and zero-width
-        // characters are runs of their own (`face == usize::MAX`).
+        let mut out: Vec<RunSeg> = Vec::new();
         const SPECIAL: usize = usize::MAX;
         let mut segs: Vec<(usize, usize, usize, bool)> = Vec::new(); // (start, end, face, rtl)
         let dirs = match forced {
@@ -1119,9 +1197,6 @@ impl FontContext {
             let face = if ch == '\t' || (is_zero_width(ch) && !joiner) {
                 SPECIAL
             } else {
-                // Combining marks, variation selectors and joiners stay
-                // with the preceding character's face when it can shape
-                // them.
                 let prev = segs.last().map(|s| s.2).filter(|&f| f != SPECIAL);
                 match prev {
                     Some(pf) if is_mark_like(ch) && (joiner || self.face(pf).metrics.lookup_glyph_index(ch) != 0) => pf,
@@ -1129,8 +1204,6 @@ impl FontContext {
                     _ => self.lookup(primary, ch).0,
                 }
             };
-            // Right-to-left runs are shaped on their own (the shaper lays
-            // them out in visual order).
             let rtl = dirs.as_ref().map(|d| d[ci]).unwrap_or(false);
             ci += 1;
             match segs.last_mut() {
@@ -1142,72 +1215,55 @@ impl FontContext {
             let run = &text[start..end];
             if face_idx == SPECIAL {
                 let ch = run.chars().next().unwrap_or(' ');
-                let adv = if ch == '\t' {
+                let tab = if ch == '\t' {
                     let space = primary_face.metrics.lookup_glyph_index(' ');
-                    primary_face.metrics.metrics_indexed(space, size).advance_width * 4.0 + letter_spacing
+                    let upem = primary_face.metrics.units_per_em();
+                    // The advance at size == upem is the unscaled value.
+                    Some((primary_face.metrics.metrics_indexed(space, upem).advance_width, upem))
                 } else {
-                    0.0
+                    None
                 };
-                out.push(ShapedGlyph { font: FontId(primary), glyph: ZERO_WIDTH_GLYPH, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: start });
-                x += adv;
+                out.push(RunSeg::Special { primary, tab, byte: start });
                 continue;
             }
             if self.wants_shaping(face_idx) {
                 let dir = if forced.is_some() || seg_rtl { Some(seg_rtl) } else { None };
                 if let Some(units) = self.shape_units(face_idx, run, features, dir) {
-                    let scale = size / units.upem.max(1.0);
-                    for g in &units.glyphs {
-                        let mut adv = g.x_advance as f32 * scale;
-                        if adv != 0.0 {
-                            adv += letter_spacing;
-                        }
-                        out.push(ShapedGlyph {
-                            font: FontId(face_idx),
-                            glyph: g.glyph,
-                            x,
-                            advance: adv,
-                            dx: g.x_offset as f32 * scale,
-                            dy: g.y_offset as f32 * scale,
-                            byte_index: start + g.cluster as usize,
-                        });
-                        x += adv;
-                    }
+                    out.push(RunSeg::Units { face: face_idx, start, run: units });
                     continue;
                 }
             }
             // No layout tables: advances plus `kern` pairs (right-to-left
             // runs in reverse, with mirrored brackets).
             let face = self.face(face_idx);
+            let upem = face.metrics.units_per_em();
             let mut prev: Option<u16> = None;
             let chars: Vec<(usize, char)> = if seg_rtl {
                 run.char_indices().rev().map(|(i, c)| (i, mirror_bracket(c))).collect()
             } else {
                 run.char_indices().collect()
             };
+            let mut glyphs = Vec::with_capacity(chars.len());
             for (bi, ch) in chars {
                 let glyph = face.metrics.lookup_glyph_index(ch);
-                if let Some(pg) = prev {
-                    if let Some(k) = face.metrics.horizontal_kern_indexed(pg, glyph, size) {
-                        x += k;
-                    }
-                }
-                let adv = face.metrics.metrics_indexed(glyph, size).advance_width + if is_zero_width(ch) { 0.0 } else { letter_spacing };
-                out.push(ShapedGlyph { font: FontId(face_idx), glyph, x, advance: adv, dx: 0.0, dy: 0.0, byte_index: start + bi });
-                x += adv;
+                let kern = prev.and_then(|pg| face.metrics.horizontal_kern_indexed(pg, glyph, upem));
+                let adv = face.metrics.metrics_indexed(glyph, upem).advance_width;
+                glyphs.push(PlainGlyph { glyph, kern, adv, spaced: !is_zero_width(ch), byte: start + bi });
                 prev = Some(glyph);
             }
+            out.push(RunSeg::Plain { face: face_idx, upem, glyphs });
         }
-        out
+        ShapedRun { segs: out }
     }
 
     /// Rasterize (cached) a glyph at a given size, grid-fitted vertically.
-    pub fn rasterize(&self, font: FontId, glyph: u16, size: f32) -> Rc<GlyphBitmap> {
+    pub fn rasterize(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap> {
         self.rasterize_subpixel(font, glyph, size, 0)
     }
 
     /// Rasterize a glyph without grid fitting, for glyphs drawn rotated or
     /// skewed (the pixel grid is not the glyph's).
-    pub fn rasterize_unhinted(&self, font: FontId, glyph: u16, size: f32) -> Rc<GlyphBitmap> {
+    pub fn rasterize_unhinted(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap> {
         self.rasterize_key(font, glyph, size, 0, false)
     }
 
@@ -1215,60 +1271,16 @@ impl FontContext {
     /// positioning), grid-fitted vertically like FreeType's "slight"
     /// hinting: horizontal edges land on whole pixels relative to the
     /// baseline, horizontal positions are untouched.
-    pub fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Rc<GlyphBitmap> {
+    pub fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
         self.rasterize_key(font, glyph, size, quarter % 4, true)
     }
 
-    fn rasterize_key(&self, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Rc<GlyphBitmap> {
-        let face_idx = self.resolve_index(font.0);
-        let key = (face_idx, glyph, (size * 4.0).round().max(0.0) as u32, quarter | if hinted { 0 } else { 0x80 });
-        if let Some(b) = self.cache.borrow().get(&key) {
-            return Rc::clone(b);
-        }
-        let bitmap = if glyph == ZERO_WIDTH_GLYPH || size <= 0.0 {
-            GlyphBitmap {
-                width: 0,
-                height: 0,
-                left: 0,
-                top: 0,
-                coverage: Vec::new(),
-            }
-        } else if let Some(b) = self.rasterize_outline(face_idx, glyph, size, quarter, hinted) {
-            // Subpixel variants are rasterized from the shifted outline, as
-            // Skia does: the same glyph renders the same at any position.
-            b
-        } else {
-            let (m, coverage) = self.face(face_idx).rasterize(glyph, size);
-            let base = GlyphBitmap {
-                width: m.width as u32,
-                height: m.height as u32,
-                left: m.xmin,
-                top: m.ymin + m.height as i32,
-                coverage,
-            };
-            if quarter == 0 || base.is_empty() {
-                base
-            } else {
-                shift_coverage(&base, quarter as f32 / 4.0)
-            }
-        };
-        let rc = Rc::new(bitmap);
-        self.cache.borrow_mut().insert(key, Rc::clone(&rc));
-        rc
-    }
-
-    /// Rasterize a glyph from its outline (None: no outline data, use
-    /// fontdue). Glyphs without contours give an empty bitmap.
-    fn rasterize_outline(&self, face_idx: usize, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Option<GlyphBitmap> {
-        let hf = self.hint_face(face_idx)?;
-        // (No outline: fontdue renders the glyph, glyph 0 for bad ids.)
-        let fitted = hf.fitted(glyph, size, hinted)?;
-        let r = crate::glyph_raster::rasterize(&fitted.cmds, size / hf.upem, quarter as f32 / 4.0, &fitted.knots);
-        Some(GlyphBitmap { width: r.width, height: r.height, left: r.left, top: r.top, coverage: r.coverage })
+    fn rasterize_key(&self, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Arc<GlyphBitmap> {
+        crate::raster_fonts::rasterize_key(self, font, glyph, size, quarter, hinted)
     }
 
     /// Outline data of a face (cached; None when its bytes do not parse).
-    fn hint_face(&self, face_idx: usize) -> Option<Rc<crate::glyph_raster::HintFace>> {
+    pub(crate) fn hint_face(&self, face_idx: usize) -> Option<Arc<crate::glyph_raster::HintFace>> {
         if let Some(h) = self.hint_faces.borrow().get(&face_idx) {
             return h.clone();
         }
@@ -1281,7 +1293,7 @@ impl FontContext {
             }
         };
         let bytes = bytes.or_else(|| self.face_bytes(face_idx));
-        let made = bytes.and_then(crate::glyph_raster::HintFace::new).map(Rc::new);
+        let made = bytes.and_then(crate::glyph_raster::HintFace::new).map(Arc::new);
         self.hint_faces.borrow_mut().insert(face_idx, made.clone());
         made
     }
@@ -1400,7 +1412,7 @@ pub(crate) fn match_score(s: &FaceSlot, weight: u16, italic: bool, stretch: u16)
 
 /// Shift a coverage bitmap right by `frac` (0..1) pixels with linear
 /// resampling (adds one column).
-fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
+pub(crate) fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
     let w = b.width as usize;
     let h = b.height as usize;
     let nw = w + 1;
@@ -1613,6 +1625,46 @@ mod tests {
         assert_eq!(spaced.len(), 2);
     }
 
+    /// Digest of the shaped output over a text corpus; the value printed
+    /// must not change across the shape/position split (compared against the
+    /// parent commit by hand).
+    #[test]
+    fn shape_digest_over_corpus() {
+        let fc = FontContext::new();
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        let texts = [
+            "Hello, world", "office ffi fl affluent", "a\tb\tc", "zero\u{200B}width\u{200D}join", "\u{202E}abc\u{202C}",
+            "\u{5d0}\u{5d1}\u{5d2} abc (x) \u{5d3}", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} 123", "e\u{301} a\u{308}",
+            "\u{1F600} smile \u{2603}", "\u{4e2d}\u{6587} fallback", "AV To Ty kerning", "",
+        ];
+        for fam in [Family::Sans, Family::Serif, Family::Mono] {
+            for (w, it) in [(400, false), (700, true)] {
+                let f = fc.select(fam, w, it);
+                for t in texts {
+                    for size in [8.0f32, 13.0, 16.0, 21.0, 24.0, 39.375, 48.0] {
+                        for ls in [0.0f32, 0.5, 3.0, -1.0] {
+                            for g in fc.shape(f, size, t, ls) {
+                                mix(g.font.0 as u64);
+                                mix(g.glyph as u64);
+                                mix(g.x.to_bits() as u64);
+                                mix(g.advance.to_bits() as u64);
+                                mix(g.dx.to_bits() as u64);
+                                mix(g.dy.to_bits() as u64);
+                                mix(g.byte_index as u64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("SHAPE_DIGEST {h:016x}");
+        assert_ne!(h, 0xcbf29ce484222325);
+    }
+
     #[test]
     fn rasterize_cached() {
         let fc = FontContext::new();
@@ -1620,7 +1672,7 @@ mod tests {
         let g = fc.shape(f, 20.0, "A", 0.0)[0];
         let a = fc.rasterize(g.font, g.glyph, 20.0);
         let b = fc.rasterize(g.font, g.glyph, 20.0);
-        assert!(Rc::ptr_eq(&a, &b));
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert!(a.width > 5 && a.height > 10);
         assert!(a.top > 0);
         assert!(a.coverage.iter().any(|&c| c == 255));

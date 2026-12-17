@@ -14,7 +14,7 @@ use crate::display_list::{DisplayItem, Group3d};
 use crate::filter::Pixels;
 use crate::paint::{draw_device_pixels, paint_item, State};
 use rabbithole_gfx::mat4::{self, Mat4};
-use rabbithole_gfx::{Canvas, Color, FontContext, Matrix, Rect};
+use rabbithole_gfx::{Canvas, Color, Matrix, Rect, TextRaster};
 
 /// One plane of a 3D rendering context.
 struct Plane<'a> {
@@ -246,7 +246,7 @@ fn visible_local(d: &Mat4, local: Rect, region: Rect) -> Option<Rect> {
 
 const MAX_TEXELS: f32 = 16.0e6;
 
-fn render_plane(items: &[&DisplayItem], d: &Mat4, region: Rect, fonts: &FontContext, st: &State, under: Option<&Canvas>) -> Option<Texture> {
+fn render_plane(items: &[&DisplayItem], d: &Mat4, region: Rect, fonts: &dyn TextRaster, st: &State, under: Option<&Canvas>) -> Option<Texture> {
     let e = extent(items.iter().copied())?.translate(st.dx, st.dy);
     // A margin keeps the sampling at the edges smooth.
     let e = Rect::new(e.x - 1.0, e.y - 1.0, e.w + 2.0, e.h + 2.0);
@@ -543,7 +543,7 @@ impl Compositor {
 }
 
 /// Paint a 3D group onto the canvas.
-pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &FontContext, st: &State, device_view: Rect) {
+pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &State, device_view: Rect) {
     let region = canvas.clip().intersect(&device_view).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
     if region.is_empty() {
         return;

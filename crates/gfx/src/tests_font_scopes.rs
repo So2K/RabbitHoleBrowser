@@ -63,7 +63,7 @@ fn repeated_navigation_interns_data_and_full_binding_metadata() {
     assert_ne!(first, bold);
     assert!(!a.needs_synthetic_italic(italic, true));
     assert!(!a.needs_synthetic_bold(bold, 700));
-    assert!(Rc::ptr_eq(&a.face(first.0), &a.face(italic.0)));
+    assert!(std::sync::Arc::ptr_eq(&a.face(first.0), &a.face(italic.0)));
     let faces = host.faces.borrow();
     let crate::font::FaceSource::Bytes(original) = &faces[first.0].source else { panic!() };
     let crate::font::FaceSource::Bytes(other) = &faces[bold.0].source else { panic!() };

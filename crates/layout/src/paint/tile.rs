@@ -6,7 +6,7 @@
 
 use super::paint_items;
 use crate::display_list::DisplayItem;
-use rabbithole_gfx::{Canvas, Color, FontContext, Rect};
+use rabbithole_gfx::{Canvas, Color, Rect, TextRaster};
 
 /// The default tile edge, in device pixels.
 pub const TILE_SIZE: u32 = 256;
@@ -65,7 +65,7 @@ fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas 
 /// Raster `tile` of the surface `items` paint (a balanced run of display
 /// items, e.g. a layer of `DisplayList::layer_plan` or the whole list) into
 /// its own canvas. Opaque output over `view.background`.
-pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts: &FontContext) -> Canvas {
+pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
     let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
     let s = view.scale;
     canvas.push_surface_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
@@ -83,7 +83,7 @@ pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts
 
 /// The area `0, 0, width, height` painted as one canvas, the way a full
 /// paint does it (the reference tiles are compared with).
-pub fn raster_whole(items: &[DisplayItem], width: u32, height: u32, view: &TileView, fonts: &FontContext) -> Canvas {
+pub fn raster_whole(items: &[DisplayItem], width: u32, height: u32, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
     let mut canvas = base_canvas(width, height, (0, 0), view.background);
     let s = view.scale;
     if (s - 1.0).abs() > 1e-3 {
@@ -96,7 +96,7 @@ pub fn raster_whole(items: &[DisplayItem], width: u32, height: u32, view: &TileV
 
 /// The area `0, 0, width, height` rastered as a grid of `tile_size` tiles
 /// (the last row and column are smaller) and stitched into one canvas.
-pub fn raster_grid(items: &[DisplayItem], width: u32, height: u32, tile_size: u32, view: &TileView, fonts: &FontContext) -> Canvas {
+pub fn raster_grid(items: &[DisplayItem], width: u32, height: u32, tile_size: u32, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
     let mut out = Canvas::new(width, height);
     let ts = tile_size.max(1);
     let mut y = 0;
@@ -233,7 +233,7 @@ pub fn items_at(items: &[DisplayItem], x: u32, y: u32, view: &TileView) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rabbithole_gfx::FontId;
+    use rabbithole_gfx::{FontContext, FontId};
     use rabbithole_style::Shadow;
 
     fn text(x: f32, y: f32, shadows: Vec<Shadow>) -> DisplayItem {

@@ -77,7 +77,7 @@ pub(crate) struct HintFace {
     pub zones: Vec<Zone>,
     /// Recently fitted outlines by (glyph, size×4, fitted): the subpixel
     /// variants of a glyph share one.
-    fitted: std::cell::RefCell<std::collections::HashMap<(u16, u32, bool), std::rc::Rc<Fitted>>>,
+    fitted: std::sync::Mutex<std::collections::HashMap<(u16, u32, bool), std::sync::Arc<Fitted>>>,
 }
 
 /// A glyph outline with its fitting knots at one size.
@@ -124,15 +124,15 @@ impl HintFace {
 
     /// The outline of `glyph` with its fitting knots at `size` (none when
     /// not `hinted`), cached; None when the glyph has no outline.
-    pub(crate) fn fitted(&self, glyph: u16, size: f32, hinted: bool) -> Option<std::rc::Rc<Fitted>> {
+    pub(crate) fn fitted(&self, glyph: u16, size: f32, hinted: bool) -> Option<std::sync::Arc<Fitted>> {
         let key = (glyph, (size * 4.0).round().max(0.0) as u32, hinted);
-        if let Some(f) = self.fitted.borrow().get(&key) {
+        if let Some(f) = self.fitted.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(f.clone());
         }
         let cmds = self.outline(glyph)?;
         let knots = if hinted { fit_knots(&cmds, self.upem, &self.zones, size / self.upem) } else { Vec::new() };
-        let f = std::rc::Rc::new(Fitted { cmds, knots });
-        let mut cache = self.fitted.borrow_mut();
+        let f = std::sync::Arc::new(Fitted { cmds, knots });
+        let mut cache = self.fitted.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= FITTED_CAP {
             cache.clear();
         }

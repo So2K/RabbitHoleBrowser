@@ -2,7 +2,8 @@
 //! paths, layers and image transforms.
 
 use crate::canvas::{blend, blend_image, span_coverage, span_coverage_len, Bounds, Canvas, Color, FillRule, Layer, LineCap, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
-use crate::font::{FontContext, FontId, ZERO_WIDTH_GLYPH};
+use crate::font::{FontId, ZERO_WIDTH_GLYPH};
+use crate::raster_fonts::TextRaster;
 use crate::image::Image;
 use crate::paint::Shader;
 use crate::path::{
@@ -49,6 +50,28 @@ fn shadow_mask_cached(key: Vec<u32>, make: impl FnOnce() -> Mask) -> std::rc::Rc
         c.map.insert(key, m.clone());
     });
     m
+}
+
+/// Scale of the capitals standing in for lowercase letters in small caps.
+const SMALL_CAPS_SCALE: f32 = 0.8;
+
+/// The runs [`Canvas::draw_text_ext`] shapes and draws for `text`, each with
+/// its size factor: the text itself, or (small caps) lowercase letters as
+/// scaled capitals. Painting and font preparation share this.
+pub fn text_runs(text: &str, small_caps: bool) -> Vec<(String, f32)> {
+    let mut runs: Vec<(String, f32)> = Vec::new();
+    if small_caps {
+        for ch in text.chars() {
+            let (c, s) = if ch.is_lowercase() { (ch.to_uppercase().collect::<String>(), SMALL_CAPS_SCALE) } else { (ch.to_string(), 1.0) };
+            match runs.last_mut() {
+                Some((t, rs)) if *rs == s => t.push_str(&c),
+                _ => runs.push((c, s)),
+            }
+        }
+    } else {
+        runs.push((text.to_string(), 1.0));
+    }
+    runs
 }
 
 impl Canvas {
@@ -580,7 +603,7 @@ impl Canvas {
     /// Text with an optional blur (text-shadow). `blur == 0` is a plain
     /// offset draw.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_shadow(&mut self, fonts: &FontContext, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, letter_spacing: f32, color: Color, blur: f32) {
+    pub fn draw_text_shadow(&mut self, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, letter_spacing: f32, color: Color, blur: f32) {
         if blur <= 0.5 {
             self.draw_text_ext(fonts, font, size, text, x, baseline_y, color, letter_spacing, false, false);
             return;
@@ -647,7 +670,7 @@ impl Canvas {
     /// (sheared glyphs) for faces lacking italic. Returns the advance in
     /// user units.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_text_ext(&mut self, fonts: &FontContext, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, color: Color, letter_spacing: f32, small_caps: bool, oblique: bool) -> f32 {
+    pub fn draw_text_ext(&mut self, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, color: Color, letter_spacing: f32, small_caps: bool, oblique: bool) -> f32 {
         if text.is_empty() || size <= 0.0 {
             return 0.0;
         }
@@ -660,21 +683,9 @@ impl Canvas {
         let origin = transform_point(&m, Point::new(x, baseline_y));
         let so = transform_point(&self.surface_transform(), Point::new(x, baseline_y));
         let mut pen = 0.0f32; // device-space advance along the baseline
-        let small_scale = 0.8;
 
         // Split the text into runs with their own size (small caps).
-        let mut runs: Vec<(String, f32)> = Vec::new();
-        if small_caps {
-            for ch in text.chars() {
-                let (c, s) = if ch.is_lowercase() { (ch.to_uppercase().collect::<String>(), small_scale) } else { (ch.to_string(), 1.0) };
-                match runs.last_mut() {
-                    Some((t, rs)) if *rs == s => t.push_str(&c),
-                    _ => runs.push((c, s)),
-                }
-            }
-        } else {
-            runs.push((text.to_string(), 1.0));
-        }
+        let runs = text_runs(text, small_caps);
         let shear = if oblique { (12.0f32).to_radians().tan() } else { 0.0 };
         // Rotation part of the transform (device units per device unit),
         // normalised so that glyph bitmaps rendered at `dsize` map 1:1.
