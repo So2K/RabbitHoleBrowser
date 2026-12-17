@@ -2403,6 +2403,7 @@ impl Worker {
             scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
             scrollstats::add(Stat::TilesReused, out.work.reused as u64);
             scrollstats::add(Stat::TileRasterUs, out.work.raster_ns / 1000);
+            scrollstats::add(Stat::TileIndexUs, out.work.index_ns / 1000);
             self.paint_stats.tiles_rastered += out.work.rastered as u64;
             self.paint_stats.tiles_reused += out.work.reused as u64;
             self.paint_stats.tile_nanos += out.work.raster_ns;

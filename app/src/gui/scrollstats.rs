@@ -116,7 +116,7 @@ pub fn content_report() {
     }
     let ms = |c: C| take(c) as f32 / 1000.0;
     let line = format!(
-        "content dt={:.1}s full={} part={} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} js={:.1}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1}",
+        "content dt={:.1}s full={} part={} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} js={:.1}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1} index_ms={:.2}",
         (now - last) as f32 / 1000.0,
         take(C::Full),
         take(C::Partial),
@@ -142,6 +142,7 @@ pub fn content_report() {
         take(C::TilesRastered),
         take(C::TilesReused),
         ms(C::TileRasterUs),
+        ms(C::TileIndexUs),
     );
     log_line(&line);
 }
@@ -195,8 +196,10 @@ pub enum C {
     /// the minor page faults the UI thread took meanwhile.
     UiBlitUs,
     UiBlitFaults,
+    /// Content side: time building the item index of the tiled base.
+    TileIndexUs,
 }
-const NC: usize = 42;
+const NC: usize = 43;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -362,7 +365,7 @@ impl ScrollStats {
         self.pending.retain(|&(t, _, _)| now.duration_since(t) < Duration::from_millis(1500));
         self.unanswered += (before - self.pending.len()) as u32;
         let line = format!(
-            "dt={dt:.1}s sends={} frames={} ui_ms={fm:.1}/{fp:.1}/{fx:.1} cb={}/{:.0}px lat_ms={lm:.1}/{lp:.1}({}) unans={} stall={:.1}({}) | full={full} part={part} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1}",
+            "dt={dt:.1}s sends={} frames={} ui_ms={fm:.1}/{fp:.1}/{fx:.1} cb={}/{:.0}px lat_ms={lm:.1}/{lp:.1}({}) unans={} stall={:.1}({}) | full={full} part={part} paint={:.1}/{:.1} layout={:.1} base={:.1} layers={:.1} copy={:.1} scrollev={}/{:.1} tick={}/{:.1} render={:.1} img={}/{:.1} present={:.1} plan={:.1} tail={:.1} cbytes={} tiles={}/{} tile_ms={:.1} index_ms={:.2}",
             self.sends,
             self.frames.len(),
             self.cb_frames,
@@ -391,6 +394,7 @@ impl ScrollStats {
             take(C::TilesRastered),
             take(C::TilesReused),
             ms(C::TileRasterUs),
+            ms(C::TileIndexUs),
         );
         let n = self.frames.len().max(1) as f32;
         let per = |c: C| take(c) as f32 / 1000.0 / n;
@@ -411,7 +415,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx, C::UiBlitUs, C::UiBlitFaults] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx, C::UiBlitUs, C::UiBlitFaults, C::TileIndexUs] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

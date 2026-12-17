@@ -96,6 +96,7 @@ pub(super) struct TileWork {
     /// Tiles still rastering in the background after this paint.
     pub pending: u32,
     pub index_built: bool,
+    pub index_ns: u64,
 }
 
 /// The inputs of one paint of the base layer.
@@ -479,7 +480,9 @@ impl TiledBase {
                 }
             }
             if (!jobs.is_empty() || !later.is_empty()) && self.index.is_none() {
+                let t = Instant::now();
                 self.index = Some(Arc::new(ItemIndex::build_items(input.items, &input.sticky)));
+                work.index_ns = t.elapsed().as_nanos() as u64;
                 self.totals.index_builds += 1;
                 work.index_built = true;
             }
