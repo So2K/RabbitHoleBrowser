@@ -3166,6 +3166,10 @@ pub struct AnimationState {
     /// While more than 0, animations advance at most every this many ms (the
     /// embedder sets it while the paints they cause change no pixel).
     pub throttle_ms: f64,
+    /// Standing lower bound on the interval between advances (ms), kept by
+    /// the embedder for pages whose frame rate it caps. Unlike
+    /// `throttle_ms` it is not cleared by input or by paints that change pixels.
+    pub pace_ms: f64,
     /// Engine time (ms) of the last advance.
     last_advance: f64,
     /// Elements whose computed style declares transitions: their styles
@@ -3929,8 +3933,9 @@ impl Engine {
             return false;
         }
         let now = now_ms(self);
-        if page.anim.throttle_ms > 0.0 && now - page.anim.last_advance < page.anim.throttle_ms && page.anim.events.is_empty() {
-            page.anim.next_due = Some(page.anim.last_advance + page.anim.throttle_ms);
+        let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
+        if min_interval > 0.0 && now - page.anim.last_advance < min_interval && page.anim.events.is_empty() {
+            page.anim.next_due = Some(page.anim.last_advance + min_interval);
             return false;
         }
         page.anim.last_advance = now;

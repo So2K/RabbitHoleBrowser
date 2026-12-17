@@ -518,6 +518,37 @@ mod tests {
     }
 
     #[test]
+    fn frames_queued_faster_than_the_present_thread_runs_are_coalesced() {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        fn counted(job: &Job) -> bool {
+            COUNT.fetch_add(1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            job.canvas[1] == 0
+        }
+        set_gate(true);
+        let mut p = Presenter { present: Some(counted), ..Default::default() };
+        let mut canvas = Canvas::new(4, 2);
+        let (mut produced, mut accepted) = (0, 0);
+        let start = std::time::Instant::now();
+        // A producer that never waits: it only paints when `begin` hands it a canvas.
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            produced += 1;
+            if p.begin(&mut canvas, true, redraw) {
+                paint(&mut canvas, 7);
+                p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw);
+                accepted += 1;
+            }
+            std::thread::yield_now();
+        }
+        p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
+        let presented = COUNT.load(SeqCst);
+        assert!(presented <= accepted, "{presented} presented of {accepted}");
+        assert!(produced > presented, "{produced} attempts, {presented} presents");
+        // The present job costs 5 ms: at most one present per 5 ms however fast frames come.
+        assert!(presented <= 300 / 5 + 2, "{presented} presents");
+    }
+
+    #[test]
     fn a_failed_frame_wakes_the_ui_and_drain_returns_its_buffer() {
         set_gate(true);
         fn fail(job: &Job) -> bool {

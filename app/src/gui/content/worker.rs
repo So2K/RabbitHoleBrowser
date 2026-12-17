@@ -339,6 +339,8 @@ struct Worker {
     last_sent: Option<LastSent>,
     /// Consecutive paints that changed no pixel.
     quiet_paints: u32,
+    /// The user has sent input to this renderer.
+    interacted: bool,
     cache: Option<PaintCache>,
     /// Drawn size of each image item at the last paint, and when it last changed.
     image_sizes: std::collections::HashMap<(usize, u32), ([f32; 4], Option<Instant>)>,
@@ -443,6 +445,7 @@ impl Worker {
             painted: None,
             last_sent: None,
             quiet_paints: 0,
+            interacted: false,
             cache: None,
             image_sizes: Default::default(),
             fast_images_active: false,
@@ -540,6 +543,7 @@ impl Worker {
                 match m {
                     Inbox::Ui(msg) => {
                         if is_user_input(&msg) {
+                            self.interacted = true;
                             self.last_input = Instant::now();
                         }
                         self.handle(msg)
@@ -803,6 +807,7 @@ impl Worker {
         let st = if self.active { scrollstats::start() } else { None };
         // A tab nobody sees paints nothing: its animations step at the throttled rate.
         if !self.active && !anim_throttle_off() { page.anim.throttle_ms = ANIM_QUIET_MS; }
+        page.anim.pace_ms = anim_pace_ms(self.config.embedding.is_some(), self.interacted, embed_anim_fps());
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {
@@ -4194,6 +4199,15 @@ mod settle_tests {
     }
 
     #[test]
+    fn animation_pace_applies_only_to_untouched_embedded_frames_when_set() {
+        assert_eq!(anim_pace_ms(true, false, None), 0.0, "off by default");
+        assert_eq!(anim_pace_ms(false, false, Some(30.0)), 0.0, "top-level pages are never paced");
+        assert_eq!(anim_pace_ms(true, true, Some(30.0)), 0.0, "interaction lifts the cap");
+        assert!((anim_pace_ms(true, false, Some(30.0)) - 33.333).abs() < 0.01);
+        assert_eq!(anim_pace_ms(true, false, Some(0.0)), 0.0);
+    }
+
+    #[test]
     fn settle_deadline_forces_even_when_busy() {
         assert_eq!(settle_step(MS(5000), MS(600), true, true), SettleStep::Run { forced: true });
         assert_eq!(settle_step(MS(5000), MS(600), false, true), SettleStep::Run { forced: false });
@@ -4254,6 +4268,29 @@ fn frame_remote_revision(_: &Frame) -> u64 { 0 }
 fn no_fixed_scroll_reuse() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_FIXED_SCROLL_REUSE").is_some())
+}
+
+/// Minimum interval between animation steps (ms) for a page that has not
+/// received input, given a frame-rate cap: only frames embedded in another
+/// page are capped, and only when `fps` is set.
+fn anim_pace_ms(embedded: bool, interacted: bool, fps: Option<f64>) -> f64 {
+    match fps {
+        Some(fps) if embedded && !interacted && fps > 0.0 => 1000.0 / fps,
+        _ => 0.0,
+    }
+}
+
+/// Opt-in cap on the frame rate of animations in embedded frames nobody has
+/// interacted with: `RH_EMBED_ANIM_FPS=30`, or on Android
+/// `setprop debug.rabbithole.embedfps 30` before the frame starts. Off by default.
+fn embed_anim_fps() -> Option<f64> {
+    static FPS: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *FPS.get_or_init(|| {
+        let v = std::env::var("RH_EMBED_ANIM_FPS").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.embedfps")));
+        v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| *f >= 1.0)
+    })
 }
 
 /// Longest interval between animation steps while the paints they cause change nothing (ms).

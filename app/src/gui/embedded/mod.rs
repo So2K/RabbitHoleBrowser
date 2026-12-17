@@ -613,7 +613,9 @@ impl Tree {
                     log::info!("isolation embedded frame tab={} epoch={}", sender.tab, sender.epoch);
                 }
                 doc.frame = Some(frame);
-                if active { app.request_redraw(); }
+                // A frame clipped away entirely is inactive and shows nothing:
+                // its updates need no redraw.
+                if active && !self.nodes[pos].spec.clip.is_empty() { app.request_redraw(); }
                 return;
             }
             FromContent::VideoReady => {}
