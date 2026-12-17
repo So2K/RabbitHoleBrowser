@@ -267,6 +267,11 @@ pub(super) fn split_run<'a>(kind: LayerKind, items: &'a [DisplayItem], base: usi
     let mut reach = 0usize;
     for id in &order {
         let g = &groups[id];
+        // A container that is not scrolled and holds another one (a clipping wrapper a few pixels
+        // taller than its box) is not the scroller: what moves is inside it.
+        if g.iter().all(|s| s.2.offset == (0.0, 0.0)) && valid.iter().any(|v| v.2.id != *id && g.iter().any(|s| s.0 < v.0 && v.1 < s.1)) {
+            continue;
+        }
         let (start, end) = (g[0].0, g[g.len() - 1].1);
         // Spans of one container never overlap each other (a later span nested in an earlier one is another container's).
         if (start >= reach || accepted.is_empty()) && g.windows(2).all(|w| w[0].1 < w[1].0) {
@@ -450,6 +455,29 @@ mod tests {
         assert_eq!(count(&pieces[0], |i| matches!(i, DisplayItem::Text { .. })), 1);
         assert_eq!(count(&pieces[2], |i| matches!(i, DisplayItem::Text { .. })), 1);
         assert_eq!(count(&pieces[1], |i| matches!(i, DisplayItem::Text { .. })), 2);
+    }
+
+    #[test]
+    fn an_unscrolled_clipping_wrapper_around_a_scroller_is_not_the_scroller() {
+        let outer = Rect::new(0.0, 0.0, 300.0, 300.0);
+        let inner = Rect::new(0.0, 50.0, 300.0, 200.0);
+        let items = vec![
+            DisplayItem::PushClip(outer),
+            rect(0.0, 0.0, 300.0, 50.0),
+            DisplayItem::PushClip(inner),
+            text(4.0, 60.0 - 40.0, "row"),
+            DisplayItem::PopClip,
+            DisplayItem::PopClip,
+        ];
+        let spans = vec![span(1, 0, 5, outer, (0.0, 0.0)), span(2, 2, 4, inner, (0.0, 40.0))];
+        let pieces = split_run(LayerKind::Scroll, &items, 0, &spans, 16);
+        let sc = pieces.iter().find_map(|p| p.scroller).expect("a scroller");
+        assert_eq!(sc.clip, inner);
+        assert_eq!(sc.offset, (0.0, 40.0));
+        // Scrolled, the outer container is the scroller and the inner one moves with it.
+        let spans = vec![span(1, 0, 5, outer, (0.0, 10.0)), span(2, 2, 4, inner, (0.0, 40.0))];
+        let pieces = split_run(LayerKind::Scroll, &items, 0, &spans, 16);
+        assert!(pieces.iter().all(|p| p.scroller.map_or(true, |s| s.clip == outer)));
     }
 
     #[test]
