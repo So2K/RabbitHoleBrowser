@@ -408,6 +408,8 @@ struct Worker {
     image_counts: std::collections::HashMap<usize, u32>,
     /// The tiled base layer (`RH_TILES=1`): the tiles the base canvas is composited from.
     tiles: tiled::TiledBase,
+    /// Is the base layer made from tiles? Read once, when the tab starts.
+    tiled_base: bool,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -511,6 +513,7 @@ impl Worker {
             scale_anim_until: None,
             image_counts: Default::default(),
             tiles: tiled::TiledBase::new(),
+            tiled_base: tiled::base_on(),
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -2233,7 +2236,7 @@ impl Worker {
         let mut old_origin = None;
         // The base canvas from tiles: pages whose base does not move with the
         // scroll, that need nothing a tile cannot see, at a whole device origin.
-        let tiled_ok = reusable && tiled::base_on() && base_end > 0
+        let tiled_ok = reusable && self.tiled_base && base_end > 0
             && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3
             && !tiled::needs_whole_paint(&page.display_list.items[..base_end]);
         let mut fresh_tiled: Option<Canvas> = None;
