@@ -2306,7 +2306,7 @@ impl Worker {
                 page_scroll: page.page_scroll,
                 viewport_css: (page.viewport.width, page.viewport.height),
             };
-            if tiled_layers::TiledLayers::check(&input).is_ok() {
+            if self.layer_tiles.check(&input).is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
                 tile_layers = Some(self.layer_tiles.update(&input, &mut work));
                 self.paint_stats.layer_tiles_rastered += work.rastered as u64;

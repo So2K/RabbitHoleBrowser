@@ -158,6 +158,9 @@ pub(super) struct TiledLayers {
     /// by a layer that changed kind.
     gen: u64,
     pub totals: LayerWork,
+    /// Are the scrollers layers of their own? Read once, as the worker starts: a plan whose
+    /// pieces change under the tiles starts them over.
+    scrollers: bool,
 }
 
 /// The inputs of one paint.
@@ -206,7 +209,7 @@ pub(super) enum Decline {
 
 impl TiledLayers {
     pub fn new() -> TiledLayers {
-        TiledLayers { runs: Vec::new(), gen: 1 << 40, totals: LayerWork::default() }
+        TiledLayers { runs: Vec::new(), gen: 1 << 40, totals: LayerWork::default(), scrollers: scrollers_on() }
     }
 
     pub fn reset(&mut self) {
@@ -221,7 +224,7 @@ impl TiledLayers {
 
     /// Can the plan's runs be tiled? (Backdrop runs, 3D planes and anchors
     /// that cannot be described are painted the old way.)
-    pub fn check(input: &LayerInput) -> Result<(), Decline> {
+    pub fn check(&self, input: &LayerInput) -> Result<(), Decline> {
         let mut tiles = 0usize;
         for (kind, range) in input.runs {
             match kind {
@@ -239,7 +242,7 @@ impl TiledLayers {
             }
             let (w, h) = if *kind == LayerKind::Fixed { input.viewport_dev } else { input.canvas.size };
             // A scroller cut out of the run is a layer of its own (the window of the run at most, twice more for the pieces around it).
-            let cuts = if scrollers_on() { input.scrollers.iter().filter(|s| s.item >= range.start && s.end < range.end).map(|s| s.id).collect::<std::collections::HashSet<_>>().len().min(8) } else { 0 };
+            let cuts = if self.scrollers { input.scrollers.iter().filter(|s| s.item >= range.start && s.end < range.end).map(|s| s.id).collect::<std::collections::HashSet<_>>().len().min(8) } else { 0 };
             tiles += ((w as usize).div_ceil(TILE_SIZE as usize) + 1) * ((h as usize).div_ceil(TILE_SIZE as usize) + 1) * (1 + 2 * cuts);
         }
         if tiles > MAX_TILES {
@@ -254,7 +257,7 @@ impl TiledLayers {
     /// into pieces (the scrollers and what is around them), each of them a
     /// run of its own.
     pub fn update(&mut self, input: &LayerInput, work: &mut LayerWork) -> Vec<RunFrame> {
-        let cut = scrollers_on() && !input.scrollers.is_empty();
+        let cut = self.scrollers && !input.scrollers.is_empty();
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
@@ -477,7 +480,12 @@ impl TiledLayers {
             let (a, b) = (st.inner, sc.inner);
             let same_scopes = a.0 == b.0 && run.items.len() - a.1 == items.len() - b.1 && DisplayList::same_fixed_items(&run.items[..a.0], &items[..b.0]);
             if same_scopes {
-                damage = scroll_diff(&run.items[a.0..a.1], &items[b.0..b.1], -(o.0 - st.at.0), -(o.1 - st.at.1));
+                let (old_in, new_in) = (&run.items[a.0..a.1], &items[b.0..b.1]);
+                // Not scrolled since: what changed is found the way a run's is.
+                damage = if o == st.at { items_damage(old_in, new_in, (0.0, 0.0)) } else { None };
+                if damage.is_none() {
+                    damage = scroll_diff(old_in, new_in, -(o.0 - st.at.0), -(o.1 - st.at.1));
+                }
             }
             if damage.as_ref().is_some_and(|r| r.is_empty()) && o == st.at {
                 // Nothing moved or changed: the old items stay.
