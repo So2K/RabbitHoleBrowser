@@ -179,6 +179,26 @@ fn an_inner_scroll_rasters_only_the_exposed_tiles() {
     assert!(on_total * 3 <= off_total, "on {on_total} vs off {off_total}");
 }
 
+/// The shell with a wrapper a little taller inside than its box (it clips, so it is a scroll container that sits at offset 0).
+fn overflowing_shell(rows: &str) -> String {
+    shell(rows, "").replace("fixed footer</div>", "fixed footer</div><div style='height:16px'></div>")
+}
+
+#[test]
+fn a_clipping_wrapper_taller_inside_than_its_box_does_not_hide_the_scroller_and_steps_land_on_device_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let page = overflowing_shell(&rows(80));
+    // Steps of 20 CSS px: 52.5 device px at scale 2.625, so the scroll lands on whole device pixels.
+    let list = steps(&to_all(&[20.0, 40.0, 60.0, 80.0, 100.0, 120.0, 140.0, 160.0]));
+    for (tab, dev) in [(1690, DEV1), (1692, DEV2)] {
+        let on = raster_counts(tab, &page, dev, &list, true);
+        let off = raster_counts(tab + 1, &page, dev, &list, false);
+        eprintln!("overflowing wrapper layer tiles rastered per step: on {on:?} off {off:?}");
+        let (on_total, off_total): (u64, u64) = (on.iter().sum(), off.iter().sum());
+        assert!(on_total * 2 <= off_total, "the scroller layer rasters half at most: on {on_total} vs off {off_total}");
+    }
+}
+
 #[test]
 fn a_scroller_layer_presents_like_the_untiled_scroller_after_flattening() {
     let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());

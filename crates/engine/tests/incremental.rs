@@ -1509,3 +1509,20 @@ fn inserted_document_sheet_next_to_shadow_trees() {
         check(&engine, &mut page, css);
     }
 }
+
+#[test]
+fn a_user_scroll_of_a_container_lands_on_a_device_pixel() {
+    let (mut engine, mut page) = load(
+        r#"<html><body><div id="sc" style="overflow:auto;height:100px;width:200px"><div style="height:2000px">x</div></div></body></html>"#,
+    );
+    engine.set_device_pixel_ratio(2.625);
+    let sc = id(&page, "sc");
+    let r = page.rect_of(sc).unwrap();
+    for _ in 0..7 {
+        assert!(engine.scroll_at(&mut page, r.x + 5.0, r.y + 5.0, 0.0, 20.0));
+        let y = engine.element_scroll(&page, sc).unwrap().0 .1;
+        assert!(((y * 2.625).round() - y * 2.625).abs() < 1e-3, "offset {y} is not a whole device pixel");
+    }
+    let y = engine.element_scroll(&page, sc).unwrap().0 .1;
+    assert!((y - 140.0).abs() < 2.0, "{y}");
+}

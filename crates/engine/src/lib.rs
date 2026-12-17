@@ -2888,6 +2888,18 @@ impl Engine {
         if (nx, ny) == info.offset {
             return false;
         }
+        // A step by the user lands on a whole device pixel, so the
+        // contents move by whole pixels and what was painted can be kept. A step too small to move
+        // a pixel keeps its fraction.
+        let snap = |old: f32, new: f32, max: f32| {
+            if new == old {
+                return new;
+            }
+            let dpr = self.device_pixel_ratio.max(1.0);
+            let to = ((new * dpr).round() / dpr).clamp(0.0, max);
+            if to != old { to } else { new }
+        };
+        let (nx, ny) = (snap(info.offset.0, nx, max_x), snap(info.offset.1, ny, max_y));
         self.apply_scroll_offset(page, info.node, (nx, ny));
         true
     }
