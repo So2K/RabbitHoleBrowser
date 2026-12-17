@@ -17,6 +17,7 @@ mod build;
 pub mod clip_path;
 mod counters;
 mod damage;
+pub mod item_index;
 mod flex;
 mod first_letter;
 mod float;
@@ -52,6 +53,7 @@ mod tests_multicol;
 pub use damage::{anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_list_damage_diag, damage as display_list_damage, picture_damage as picture_display_list_damage, video_damage as video_display_list_damage, merge_rects as merge_damage};
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};
 pub use scroll_anchor::ScrollAnchor;
+pub use item_index::{IndexStats, ItemIndex};
 pub use display_list::{DisplayItem, DisplayList, LayerKind, LayerPlan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
 pub use tree::{
     BoxKind, Flow, Formatting, Fragment, FragmentKind, InlineItem, LayoutBox, LayoutTree, LineBox, Marker, ScrollInfo,
