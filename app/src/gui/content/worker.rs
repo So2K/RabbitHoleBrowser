@@ -2757,8 +2757,10 @@ impl Worker {
         #[cfg(target_os = "android")]
         let mut merged = false;
         #[cfg(target_os = "android")]
-        let frame_pixels = if share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && layers.iter().any(|l| l.motion == LayerMotion::Scroll) {
+        let frame_pixels = if share_base && !defer_copy && plan.is_some() && frame_pixels.is_none() && scroll_rows_can_merge(&layers, nested_sticky) {
             // Merging paints into the frame's pixels: they need their own copy.
+            // (Not when every scrolling layer lies above a layer that can draw
+            // anywhere, such as a fixed header: nothing would be merged.)
             scrollstats::add(Stat::CopyBytes, cv.data.len() as u64 * 4);
             Some(Pixels::from_slice(w, h, &cv.data))
         } else {
@@ -4062,6 +4064,24 @@ fn merge_scroll_layers(canvas: &mut Canvas, layers: Vec<Arc<PageLayer>>, scale: 
     out
 }
 
+/// Whether [`merge_scroll_layers`] could merge any rows of `layers` into the
+/// frame's pixels: some scrolling layer lies below every layer that can draw
+/// anywhere (a fixed layer, or a sticky one with no bounded travel).
+#[cfg(any(test, target_os = "android"))]
+fn scroll_rows_can_merge(layers: &[Arc<PageLayer>], nested_sticky: bool) -> bool {
+    for layer in layers {
+        match layer.motion {
+            LayerMotion::Scroll => return true,
+            LayerMotion::Sticky { patch, .. } if !nested_sticky && patch.port.is_none() => {
+                // Its travel may cover only some rows: later scrolling layers may merge.
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[cfg(any(test, target_os = "android"))]
 fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
     let mut budget = super::MobileLayerBudget::new();
@@ -4157,6 +4177,27 @@ fn merged_scroll_rows_compose_like_their_layers_at_every_scroll() {
     let kept = merge_scroll_layers(&mut other, layers.clone(), 1.0, true);
     assert_eq!(other.data, base.data);
     assert!(kept.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+}
+
+#[test]
+fn scroll_layers_above_a_fixed_layer_need_no_merge_copy() {
+    use rabbithole_engine::layout::paint::RasterForeground;
+    let (w, h) = (8u32, 120u32);
+    let layer = |motion, top: u32, n: u32| {
+        let band = (Rect::new(0.0, top as f32, w as f32, n as f32), RasterForeground::from_parts(w as usize, vec![0xff00_ff00; (w * n) as usize]).unwrap());
+        Arc::new(PageLayer::from_bands(motion, vec![band]).unwrap())
+    };
+    // A box animated above a fixed header: the merge would keep every layer.
+    let layers = vec![layer(LayerMotion::Fixed, 0, 4), layer(LayerMotion::Scroll, 60, 10)];
+    assert!(!scroll_rows_can_merge(&layers, false));
+    let base = Canvas::from_pixels(w, h, (0..w * h).collect());
+    let mut canvas = Canvas::from_pixels(w, h, base.data.clone());
+    let kept = merge_scroll_layers(&mut canvas, layers.clone(), 1.0, false);
+    assert_eq!(canvas.data, base.data);
+    assert!(kept.len() == layers.len() && kept.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+    // Below the fixed layer (or with none) the rows can join the frame's pixels.
+    assert!(scroll_rows_can_merge(&[layer(LayerMotion::Scroll, 60, 10), layer(LayerMotion::Fixed, 0, 4)], false));
+    assert!(!scroll_rows_can_merge(&[layer(LayerMotion::Fixed, 0, 4)], false));
 }
 
 #[test]
