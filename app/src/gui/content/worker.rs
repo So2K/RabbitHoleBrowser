@@ -181,18 +181,24 @@ struct PaintCache {
 enum CacheCanvas {
     Own(Canvas),
     Shared { width: u32, height: u32, buf: Arc<super::frame::SharedBuf> },
+    /// No pixels: the base layer went out as tiles (`tiled::transport_on`),
+    /// the tiles are the base's own. Zero-sized to every pixel consumer.
+    Tiled { width: u32, height: u32 },
 }
 
 impl CacheCanvas {
-    fn width(&self) -> u32 { match self { CacheCanvas::Own(c) => c.width, CacheCanvas::Shared { width, .. } => *width } }
-    fn height(&self) -> u32 { match self { CacheCanvas::Own(c) => c.height, CacheCanvas::Shared { height, .. } => *height } }
-    fn bytes(&self) -> usize { match self { CacheCanvas::Own(c) => c.data.len() * 4, CacheCanvas::Shared { buf, .. } => buf.0.len() * 4 } }
+    fn width(&self) -> u32 { match self { CacheCanvas::Own(c) => c.width, CacheCanvas::Shared { width, .. } => *width, CacheCanvas::Tiled { .. } => 0 } }
+    fn height(&self) -> u32 { match self { CacheCanvas::Own(c) => c.height, CacheCanvas::Shared { height, .. } => *height, CacheCanvas::Tiled { .. } => 0 } }
+    fn bytes(&self) -> usize { match self { CacheCanvas::Own(c) => c.data.len() * 4, CacheCanvas::Shared { buf, .. } => buf.0.len() * 4, CacheCanvas::Tiled { .. } => 0 } }
+    /// The size of the window the tiles of the last paint covered.
+    fn tiled_size(&self) -> Option<(u32, u32)> { match self { CacheCanvas::Tiled { width, height } => Some((*width, *height)), _ => None } }
 
     /// A canvas to repaint from scratch: nothing is copied for it.
     fn into_spare(self) -> Option<Canvas> {
         match self {
             CacheCanvas::Own(c) => Some(c),
             CacheCanvas::Shared { width, height, buf } => Arc::try_unwrap(buf).ok().map(|b| Canvas::from_pixels(width, height, b.0)),
+            CacheCanvas::Tiled { .. } => None,
         }
     }
 
@@ -211,6 +217,7 @@ impl CacheCanvas {
                 };
                 Canvas::from_pixels(width, height, data)
             }
+            CacheCanvas::Tiled { width, height } => Canvas::new(width, height),
         }
     }
 }
@@ -283,6 +290,9 @@ struct LastSent {
     background: Color,
     remote_revision: u64,
     containers: Arc<Vec<super::frame::ScrollContainer>>,
+    /// The tiles of the frame: the store's generation counter, the window's
+    /// device origin and size.
+    tiles: Option<(u64, (i32, i32), (u32, u32))>,
 }
 
 /// What the last frame covered.
@@ -410,6 +420,8 @@ struct Worker {
     tiles: tiled::TiledBase,
     /// Is the base layer made from tiles? Read once, when the tab starts.
     tiled_base: bool,
+    /// Do frames carry the base layer as tiles (`RH_TILES_NO_TRANSPORT=1` off)? Read once, when the tab starts.
+    tile_transport: bool,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -514,6 +526,7 @@ impl Worker {
             image_counts: Default::default(),
             tiles: tiled::TiledBase::new(),
             tiled_base: tiled::base_on(),
+            tile_transport: tiled::transport_on(),
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -2240,10 +2253,21 @@ impl Worker {
             && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3
             && !tiled::needs_whole_paint(&page.display_list.items[..base_end]);
         let mut fresh_tiled: Option<Canvas> = None;
+        // Nothing is painted over the page's pixels but layers (the UI's
+        // highlights, rings and carets are layers with a plan; without one,
+        // only an idle overlay set leaves the pixels alone).
+        let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
+            && Self::ring_node(self.focus, None, page).is_none();
+        // The base goes out as tiles, not composited into a canvas: nothing
+        // below reads those pixels (no backdrop layer) or draws over them.
+        let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !cfg!(target_os = "android");
+        // (tiles, device origin of the window): what the frame carries.
+        let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
         if !tiled_ok {
             // Painted another way: what the tiles hold is out of date.
             self.tiles.reset();
         }
+        self.tiles.set_compose(!transport);
         if tiled_ok {
             let dev_origin = ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32);
             let mut canvas = None;
@@ -2251,8 +2275,9 @@ impl Worker {
             let mut damage = None;
             if let Some(c) = self.cache.take() {
                 old_origin = Some(c.origin);
+                let same_size = if transport { c.canvas.tiled_size() == Some((w, h)) } else { c.canvas.width() == w && c.canvas.height() == h };
                 let same = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
-                    && c.canvas.width() == w && c.canvas.height() == h && c.origin.0 == origin.0
+                    && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
                 if same {
                     let dy = (dev_origin.1 - (c.origin.1 * s).round() as i32) as i64;
@@ -2260,12 +2285,19 @@ impl Worker {
                         .map(|d| d.into_iter().map(|r| Rect::new(r.x + c.origin.0, r.y + c.origin.1, r.w, r.h)).collect::<Vec<_>>());
                     pp.reason = if damage.is_some() { "tiles" } else { "tiles-damage-none" };
                     pp.dy = dy;
-                    let mut cv = c.canvas.into_canvas();
-                    if dy.unsigned_abs() < h as u64 {
-                        shift_rows(&mut cv, dy);
-                        reuse = Some(dy);
+                    if transport {
+                        // The tiles are the base's pixels: nothing to shift.
+                        if dy.unsigned_abs() < h as u64 {
+                            reuse = Some(dy);
+                        }
+                    } else {
+                        let mut cv = c.canvas.into_canvas();
+                        if dy.unsigned_abs() < h as u64 {
+                            shift_rows(&mut cv, dy);
+                            reuse = Some(dy);
+                        }
+                        canvas = Some(cv);
                     }
-                    canvas = Some(cv);
                 } else {
                     pp.reason = "tiles-incompatible";
                     canvas = c.canvas.into_spare();
@@ -2283,7 +2315,11 @@ impl Worker {
                 damage: if reuse.is_some() { damage } else { None },
                 focus_row: ((sy + vp.height / 2.0) * s) as i32,
             };
-            let out = self.tiles.update(canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)), reuse, &input);
+            let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
+            let out = self.tiles.update(canvas, reuse, &input);
+            if transport {
+                exported = Some((self.tiles.export(dev_origin, (w, h)), dev_origin));
+            }
             scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
             scrollstats::add(Stat::TilesReused, out.work.reused as u64);
             scrollstats::add(Stat::TileRasterUs, out.work.raster_ns / 1000);
@@ -2429,16 +2465,14 @@ impl Worker {
         // over a copy.
         // A paint with no pixel to change and nothing drawn over the page, after a frame
         // the UI has, may need no frame at all: its pixels are copied only if it does.
-        let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
-            && Self::ring_node(self.focus, None, page).is_none();
-        let defer_copy = plan.is_none() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
+        let defer_copy = !transport && plan.is_none() && no_pixel_damage && partial_paint && overlays_idle && !skip_send_off()
             && video_paint.is_none() && !video_update && self.last_sent.as_ref().is_some_and(|l| l.layers.is_empty());
         // The frame can use the cache's own pixels when nothing is painted over
         // them (layers carry the overlays; with no plan an idle overlay set
         // draws nothing): no copy at all.
-        let share_base = share_canvas() && (plan.is_some() || overlays_idle);
+        let share_base = !transport && share_canvas() && (plan.is_some() || overlays_idle);
         let (mut frame_canvas, frame_pixels) = match &plan {
-            _ if defer_copy || share_base => (Canvas::new(1, 1), None),
+            _ if defer_copy || share_base || transport => (Canvas::new(1, 1), None),
             Some(_) => {
                 scrollstats::add(Stat::CopyBytes, cv.data.len() as u64 * 4);
                 (Canvas::new(1, 1), Some(Pixels::from_slice(w, h, &cv.data)))
@@ -2581,8 +2615,8 @@ impl Worker {
         // UI highlights and carets go above the page's own layers. A frame with
         // any of them, or with layers merged or flattened into its pixels, is
         // never taken for a repeat of the last one.
-        let mut pure_frame = plan.is_some() || defer_copy;
-        if defer_copy {
+        let mut pure_frame = plan.is_some() || defer_copy || transport;
+        if defer_copy || (transport && plan.is_none()) {
         } else if plan.is_none() {
             self.paint_overlays(&mut frame_canvas, Overlays::All, origin, (origin.0 - sx, origin.1 - sy));
         } else {
@@ -2675,9 +2709,10 @@ impl Worker {
         let mut cache_canvas = std::mem::replace(&mut cv, Canvas::new(1, 1));
         // The frame and the cache hold one buffer; the next paint takes it back
         // once the frame is gone.
-        let shared_buf = ((defer_copy || share_base) && frame_pixels.is_none()).then(|| Arc::new(super::frame::SharedBuf(std::mem::take(&mut cache_canvas.data))));
+        let shared_buf = ((defer_copy || share_base) && !transport && frame_pixels.is_none()).then(|| Arc::new(super::frame::SharedBuf(std::mem::take(&mut cache_canvas.data))));
         let cache_canvas = match &shared_buf {
             Some(buf) => CacheCanvas::Shared { width: cache_canvas.width, height: cache_canvas.height, buf: buf.clone() },
+            None if transport => CacheCanvas::Tiled { width: w, height: h },
             None => CacheCanvas::Own(cache_canvas),
         };
         self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: cache_canvas, origin, scale: s });
@@ -2722,6 +2757,7 @@ impl Worker {
         let pixels_t = scrollstats::start();
         let canvas = Arc::new(match (&shared_buf, defer_copy) {
             (_, true) => Pixels::from_slice(1, 1, &[0]),
+            (None, false) if transport => Pixels::default(),
             (Some(buf), false) => Pixels::from_shared(w, h, buf.clone()),
             (None, false) => frame_pixels.unwrap_or_else(|| {
                 Pixels::from_canvas(&mut frame_canvas)
@@ -2739,6 +2775,11 @@ impl Worker {
             video,
             seq: self.frame_seq,
             canvas,
+            tiles: exported.take().map(|(updates, dev_origin)| super::tiles::TiledFrame::new(Arc::new(super::tiles::LayerTree {
+                layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true }],
+                scale: s,
+                background: if page.background.a > 0 { page.background } else { Color::WHITE },
+            }), updates)),
             origin,
             scale: s,
             scroll: (sx, sy),
@@ -2764,10 +2805,11 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev)),
         };
-        let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
+        let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
-            && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
+            && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.tiles == sig.tiles && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {
@@ -2793,7 +2835,7 @@ impl Worker {
                 let data = match self.cache.as_ref().map(|c| &c.canvas) {
                     Some(CacheCanvas::Own(c)) => c.data.clone(),
                     Some(CacheCanvas::Shared { buf, .. }) => buf.0.clone(),
-                    None => Vec::new(),
+                    Some(CacheCanvas::Tiled { .. }) | None => Vec::new(),
                 };
                 let mut copy = Canvas::from_pixels(w, h, data);
                 frame.canvas = Arc::new(Pixels::from_canvas(&mut copy));

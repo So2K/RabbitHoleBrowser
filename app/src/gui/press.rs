@@ -134,6 +134,7 @@ mod tests {
             remote_revision: 0,
             seq: 1,
             canvas: Arc::new(Pixels::from_slice(1, 1, &[PAGE])),
+            tiles: None,
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),

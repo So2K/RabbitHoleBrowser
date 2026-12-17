@@ -11,12 +11,12 @@ use std::sync::Mutex as StdMutex;
 pub(super) static SWITCH: StdMutex<()> = StdMutex::new(());
 
 /// Device size and scale of a view.
-type Dev = (u32, u32, f32);
-const DEV1: Dev = (800, 600, 1.0);
-const DEV2: Dev = (1080, 1800, 2.625);
+pub(super) type Dev = (u32, u32, f32);
+pub(super) const DEV1: Dev = (800, 600, 1.0);
+pub(super) const DEV2: Dev = (1080, 1800, 2.625);
 
 #[derive(Clone, Copy)]
-enum Step {
+pub(super) enum Step {
     Scroll(f32),
     Eval(&'static str),
 }
@@ -31,12 +31,12 @@ struct Shot {
     tiled: u64,
 }
 
-fn stats(tab: u64) -> super::super::worker::PaintStats {
+pub(super) fn stats(tab: u64) -> super::super::worker::PaintStats {
     super::super::worker::TEST_PAINT_STATS.lock().unwrap().iter().find(|e| e.0 == tab).map(|e| e.1).unwrap_or_default()
 }
 
 /// The last frame received, once nothing else arrives for `quiet`.
-fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<Frame> {
+pub(super) fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<Frame> {
     let mut last = None;
     let mut wait = first;
     while let Some((_, FromContent::Frame(f))) = wait_for(rx, tab, wait, is_frame) {
@@ -46,13 +46,13 @@ fn settle(rx: &Received, tab: u64, first: Duration, quiet: Duration) -> Option<F
     last
 }
 
-fn present(f: &Frame, scroll: (f32, f32), dev: Dev) -> Vec<u32> {
+pub(super) fn present(f: &Frame, scroll: (f32, f32), dev: Dev) -> Vec<u32> {
     let mut dst = Canvas::new(dev.0, dev.1);
     f.present(&mut dst, rabbithole_engine::gfx::Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32), scroll, dev.2);
     dst.data
 }
 
-fn diff(a: &[u32], b: &[u32], w: u32) -> String {
+pub(super) fn diff(a: &[u32], b: &[u32], w: u32) -> String {
     let bad: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| i).collect();
     let first = bad.first().map(|&i| (i as u32 % w, i as u32 / w, a[i], b[i]));
     format!("{} pixels differ, first at {first:x?}", bad.len())
@@ -128,7 +128,7 @@ fn both_within(tab: u64, name: &str, html: &str, dev: Dev, steps: &[Step], toler
     on
 }
 
-fn text_page() -> String {
+pub(super) fn text_page() -> String {
     let mut body = String::new();
     for i in 0..120 {
         let (r, g, b) = ((i * 37) % 200 + 30, (i * 71) % 200 + 30, (i * 11) % 200 + 30);
@@ -140,7 +140,7 @@ fn text_page() -> String {
     format!("<!doctype html><html><body style='margin:0;font:15px sans-serif'>{body}</body></html>")
 }
 
-const SCROLLS: &[Step] = &[
+pub(super) const SCROLLS: &[Step] = &[
     Step::Scroll(137.3), Step::Scroll(421.7), Step::Scroll(1000.9), Step::Scroll(2500.1), Step::Scroll(2400.4),
     Step::Scroll(50.5), Step::Scroll(4000.0), Step::Scroll(3999.0), Step::Scroll(0.0),
 ];

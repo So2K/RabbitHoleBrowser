@@ -1759,7 +1759,7 @@ mod scrollbar_tests {
             tab.frame = Some(Frame {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 remote_revision: 0,
-                seq: 1, canvas: Arc::new(Pixels::default()), origin: (0.0, 0.0),
+                seq: 1, canvas: Arc::new(Pixels::default()), tiles: None, origin: (0.0, 0.0),
                 scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
                 #[cfg(target_os = "android")]
                 hold_scroll: false,

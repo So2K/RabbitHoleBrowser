@@ -1097,7 +1097,7 @@ impl App {
 
     /// Memory held by the UI thread for painted frames and its own canvas.
     fn ui_buffer_bytes(&self) -> (usize, usize) {
-        let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.canvas.data.len() * 4 + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
+        let frames: usize = self.tabs.iter().filter_map(|t| t.frame.as_ref()).map(|f| f.pixel_bytes() + f.layers.iter().map(|l| l.approx_bytes()).sum::<usize>()).sum();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let frames: usize = frames + self.tabs.iter().map(|t| t.embeds.bytes()).sum::<usize>();
         (self.canvas.data.capacity() * 4, frames)
@@ -1133,9 +1133,12 @@ impl App {
             if let Some(f) = &mut tab.frame {
                 // The content thread repaints when the tab is shown again.
                 f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
+                f.tiles = None;
                 f.layers.clear();
                 f.video.clear();
             }
+            tab.tile_store.forget();
+            tab.tile_damage.unknown();
         }
     }
 
@@ -2448,6 +2451,22 @@ impl App {
                 if active {
                     self.stats.scroll.frame_arrived(frame.scroll.1);
                     rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
+                }
+                {
+                    let tab = &mut self.tabs[idx];
+                    match &frame.tiles {
+                        Some(t) => {
+                            let d = tab.tile_store.apply(t);
+                            scrollstats::add(scrollstats::C::TilesSent, d.changed.len() as u64);
+                            scrollstats::add(scrollstats::C::TilesSame, d.unchanged as u64);
+                            scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
+                            tab.tile_damage.add(&d);
+                        }
+                        None => {
+                            tab.tile_store.forget();
+                            tab.tile_damage.unknown();
+                        }
+                    }
                 }
                 self.tabs[idx].frame = Some(frame);
                 self.press_after_frame(tab_id);

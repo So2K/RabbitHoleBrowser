@@ -14,7 +14,9 @@
 //! content thread is busy and catch up later.
 
 mod frame;
+mod tile_store;
 mod tiled;
+pub(crate) mod tiles;
 mod worker;
 #[cfg(target_os = "android")]
 pub(in crate::gui) use worker::embedded_keyboard_scroll;
@@ -22,6 +24,14 @@ pub(in crate::gui) use worker::embedded_keyboard_scroll;
 #[cfg(test)]
 mod tests;
 
+/// This process sends frames to another one that cannot take tiles.
+#[allow(dead_code)]
+pub(crate) fn disable_tile_transport() {
+    tiled::disable_transport();
+}
+
+pub use tile_store::{Delta as TileDelta, TileDamage, TileStore};
+pub use tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 #[cfg(any(test, target_os = "android"))]

@@ -80,6 +80,10 @@ pub struct Tab {
     pub(super) last_used: u64,
     /// Latest painted frame.
     pub frame: Option<Frame>,
+    /// Which tiles of the tab's frames the window has: what changed with each frame.
+    pub tile_store: super::content::TileStore,
+    /// Window damage the tiles give since the page was last drawn.
+    pub tile_damage: super::content::TileDamage,
     pub title: String,
     /// URL being shown (for the address bar).
     pub current_url: Option<Url>,
@@ -147,6 +151,8 @@ impl Tab {
             isolation_notice: None,
             last_used: next_use_stamp(),
             frame: None,
+            tile_store: Default::default(),
+            tile_damage: Default::default(),
             title: String::from("New tab"),
             current_url: None,
             history: Vec::new(),

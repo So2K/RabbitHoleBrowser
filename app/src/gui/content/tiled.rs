@@ -19,6 +19,7 @@ use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSour
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
 use rabbithole_engine::layout::{DisplayItem, ItemIndex};
+use super::tiles::{TileBuf, TileData, TileKey, TileUpdate};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -113,13 +114,16 @@ pub(super) struct TiledBase {
     /// Raster the tiles of a paint in the process' raster pool
     /// (`RH_TILES_NO_POOL=1`: all on the tab thread).
     use_pool: bool,
+    /// Composite the tiles into the canvas `update` is given. Off when the
+    /// tiles themselves are sent (`export`): the canvas is not touched.
+    compose: bool,
     gen: u64,
     pub totals: TileTotals,
 }
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, use_pool: rabbithole_engine::tiles::feature("POOL"), gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
     }
 
     /// Forget every tile (the page was painted another way, or changed beyond
@@ -137,6 +141,47 @@ impl TiledBase {
 
     pub fn is_empty(&self) -> bool {
         self.tiles.is_empty()
+    }
+
+    /// Hand the tiles over instead of compositing them into a canvas: the
+    /// canvas passed to `update` is left alone, and every tile under the
+    /// window keeps its pixels.
+    pub fn set_compose(&mut self, on: bool) {
+        if self.compose != on {
+            self.compose = on;
+            // The pixels of the other mode's canvas are not ours to rely on.
+            self.reset();
+        }
+    }
+
+    /// The counter `gen` has reached: it differs between two calls when a
+    /// tile was rastered in between.
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    /// Every tile under the `size` window at device `origin`, in the form a
+    /// frame carries. Tiles the store lacks or let go of are left out.
+    pub fn export(&self, origin: (i32, i32), size: (u32, u32)) -> Vec<TileUpdate> {
+        let ts = TILE_SIZE as i32;
+        let (col0, col1) = (origin.0.div_euclid(ts), (origin.0 + size.0 as i32 - 1).div_euclid(ts));
+        let (row0, row1) = (origin.1.div_euclid(ts), (origin.1 + size.1 as i32 - 1).div_euclid(ts));
+        let mut out = Vec::new();
+        for row in row0..=row1 {
+            for col in col0..=col1 {
+                let Some(t) = self.tiles.get(&(col, row)) else { continue };
+                let data = match &t.content {
+                    Content::Solid(p) => TileData::Solid(*p),
+                    Content::Pixels(a) => match TileBuf::owned(a.clone()) {
+                        Some(b) => TileData::Pixels(b),
+                        None => continue,
+                    },
+                    Content::Dropped => continue,
+                };
+                out.push(TileUpdate { key: TileKey { layer: 0, col, row }, gen: t.gen, data });
+            }
+        }
+        out
     }
 
     /// Tiles held (tests, diagnostics).
@@ -164,8 +209,8 @@ impl TiledBase {
         }
         self.scale = input.scale;
         self.background = input.background;
-        if reuse.is_none() {
-            // Dropped tiles have no pixels to put on a canvas built anew.
+        if reuse.is_none() || !self.compose {
+            // Dropped tiles have no pixels to put on a canvas built anew (or to send).
             self.tiles.retain(|_, t| !matches!(t.content, Content::Dropped));
         }
         // Tiles under the canvas.
@@ -327,7 +372,9 @@ impl TiledBase {
                         let (bx0, bx1) = ((tx + px0 - x0).max(0), (tx + px1 - x0).min(w as i32));
                         let (by0, by1) = ((ty + py0 - y0).max(0), (ty + py1 - y0).min(h as i32));
                         if bx0 < bx1 && by0 < by1 {
-                            blit(&mut canvas, &self.tiles[&key], (tx, ty), (x0, y0), (bx0, bx1), (by0, by1));
+                            if self.compose {
+                                blit(&mut canvas, &self.tiles[&key], (tx, ty), (x0, y0), (bx0, bx1), (by0, by1));
+                            }
                             regions.push(Rect::new(bx0 as f32, by0 as f32, (bx1 - bx0) as f32, (by1 - by0) as f32));
                         }
                         work.rastered += 1;
@@ -369,15 +416,19 @@ impl TiledBase {
                     }
                 }
                 let tile = &self.tiles[&key];
-                for (ry0, ry1) in rows {
-                    blit(&mut canvas, tile, (tx, ty), (x0, y0), (cx0, cx1), (ry0, ry1));
+                if self.compose {
+                    for (ry0, ry1) in rows {
+                        blit(&mut canvas, tile, (tx, ty), (x0, y0), (cx0, cx1), (ry0, ry1));
+                    }
                 }
                 if rastered {
                     regions.push(Rect::new(cx0 as f32, cy0 as f32, (cx1 - cx0) as f32, (cy1 - cy0) as f32));
                 }
             }
         }
-        self.enforce_budget(input.focus_row);
+        if self.compose {
+            self.enforce_budget(input.focus_row);
+        }
         self.canvas_origin = Some((x0, y0));
         self.totals.rastered += work.rastered as u64;
         self.totals.reused += work.reused as u64;
@@ -455,6 +506,37 @@ pub(super) fn needs_whole_paint(items: &[DisplayItem]) -> bool {
         D::MaskComposite(parts) => parts.iter().any(|(items, ..)| needs_whole_paint(items)),
         _ => false,
     })
+}
+
+static NO_WIRE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This process cannot send tiles to the browser (a renderer on a platform
+/// without the tile wire): frames carry canvases.
+#[allow(dead_code)]
+pub(super) fn disable_transport() {
+    NO_WIRE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+static TRANSPORT_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tests: force tile transport on or off (`None`: as the environment says).
+#[cfg(test)]
+pub(super) fn set_transport_test_override(on: Option<bool>) {
+    TRANSPORT_TEST.store(match on { None => 0, Some(true) => 1, Some(false) => 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Do frames carry the tiled base as tiles (`RH_TILES=1`, not switched off by
+/// `RH_TILES_NO_TRANSPORT=1` or `RH_TILES_NO_BASE=1`)?
+pub(super) fn transport_on() -> bool {
+    if NO_WIRE.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    match TRANSPORT_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return base_on(),
+        2 => return false,
+        _ => {}
+    }
+    base_on() && rabbithole_engine::tiles::feature("TRANSPORT")
 }
 
 /// Is the tiled base on (`RH_TILES=1`, not switched off by `RH_TILES_NO_BASE=1`)?

@@ -1535,6 +1535,8 @@ struct TabCtx {
     inbox: Sender<Inbox>,
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pool: Mutex<Pool>,
+    #[cfg(target_os = "linux")]
+    tiles: Mutex<super::tile_pool::TileSender>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
     busy: Arc<AtomicU64>,
@@ -1626,7 +1628,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "linux")] tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1716,6 +1718,52 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
     lock(pool).release(reserved);
 }
 
+/// Send a frame whose base layer is tiles: the tiles the browser lacks go
+/// into free slots of the tab's tile buffers (asking for another buffer when
+/// they do not fit). False: nothing was sent (no room, or the message cannot
+/// be queued): the caller sends the whole canvas.
+#[cfg(target_os = "linux")]
+fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
+    use super::tile_pool::{max_grants, Need, GRANT_BYTES};
+    let Some(tiles) = &frame.tiles else { return false };
+    let prepared = loop {
+        let need = match lock(&ctx.tiles).prepare(tiles) {
+            Ok(p) => break p,
+            Err(need) => need,
+        };
+        if need == Need::Full {
+            return false;
+        }
+        // The tiles are not locked while we wait: the reader thread releases into them.
+        let Some(link) = FD_LINK.get() else { return false };
+        let Some((id, buf)) = link.alloc(tab, epoch, super::protocol::BUFFER_TILES, 0, GRANT_BYTES) else { return false };
+        let mut sender = lock(&ctx.tiles);
+        if sender.grants() >= max_grants() {
+            out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer: id });
+            return false;
+        }
+        sender.add_grant(id, buf);
+    };
+    let mut w = Writer::new();
+    write_frame_metadata(&mut w, frame, video);
+    super::codec::encode_tiles(&tiles.tree, &prepared.wire, &mut w);
+    if w.buf.len() > super::transport::MAX_PAYLOAD - 64 {
+        lock(&ctx.tiles).rollback(prepared);
+        return false;
+    }
+    let written = prepared.wire.iter().filter(|t| matches!(t.data, super::codec::WireTileData::Slot { .. })).count() * crate::gui::content::tiles::TILE_BYTES;
+    let payload = to_bytes(&ToBrowser::TileFrame { tab, epoch, meta: w.buf });
+    if out.0.send(Outbound::Control(payload)).is_ok() {
+        lock(&ctx.tiles).commit(prepared);
+        // The copy into the slots is the frame's only copy.
+        crate::gui::scrollstats::add(crate::gui::scrollstats::C::CopyBytes, written as u64);
+        true
+    } else {
+        lock(&ctx.tiles).rollback(prepared);
+        false
+    }
+}
+
 /// Reserve the frame storage before handing the result to the writer.
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // The browser composites the video: it gets the plane with the frame and
@@ -1723,6 +1771,14 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // One layer at most (see `run`); the engine paints any other video.
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
+    if frame.tiles.is_some() {
+        #[cfg(target_os = "linux")]
+        if send_tile_frame(out, ctx, tab, epoch, &frame, video.as_ref()) {
+            return;
+        }
+        // No tile slots to be had (or another platform): the whole canvas, composed here.
+        frame = frame.flattened();
+    }
     #[cfg(any(target_os = "macos", target_os = "android"))]
     let meta = {
         let meta = frame_metadata(&frame, video.as_ref());
@@ -1889,6 +1945,9 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
+    // Only Linux renderers have a tile wire so far: elsewhere frames carry canvases.
+    #[cfg(not(target_os = "linux"))]
+    crate::gui::content::disable_tile_transport();
     #[cfg(target_os = "android")]
     if crate::lab::isolated_browser() {
         rabbithole_engine::script::disable_avc_in_isolated_renderer();
@@ -2008,6 +2067,22 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                     ctx.frame_credits.release(buffer);
                 }
             }
+            ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => {
+                #[cfg(target_os = "linux")]
+                if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
+                    lock(&ctx.tiles).release(buffer, &slots);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (tab, epoch, buffer, slots);
+            }
+            ToRenderer::ResyncTiles { tab, epoch } => {
+                #[cfg(target_os = "linux")]
+                if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
+                    lock(&ctx.tiles).resync();
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (tab, epoch);
+            }
             ToRenderer::Granted { id, buffer } => {
                 // A descriptor is attached when granted; any other is closed with the message.
                 if let Some(link) = FD_LINK.get() {
@@ -2088,6 +2163,8 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
         | ToRenderer::StartTab { .. }
         | ToRenderer::ToTab { .. }
         | ToRenderer::Release { .. }
+        | ToRenderer::ReleaseTiles { .. }
+        | ToRenderer::ResyncTiles { .. }
         | ToRenderer::VideoRelease { .. }
         | ToRenderer::Granted { .. }
         | ToRenderer::FontCatalog { .. }
