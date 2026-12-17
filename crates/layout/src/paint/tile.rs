@@ -66,6 +66,17 @@ fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas 
 /// items, e.g. a layer of `DisplayList::layer_plan` or the whole list) into
 /// its own canvas. Opaque output over `view.background`.
 pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
+    raster_tile_with(items, None, tile, view, fonts)
+}
+
+/// [`raster_tile`] walking only the units of `items` that `index` (built
+/// over `items`) says can reach the tile: the same pixels, with the cost of
+/// the tile rather than of the whole list.
+pub fn raster_tile_indexed(items: &[DisplayItem], index: &crate::item_index::ItemIndex, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
+    raster_tile_with(items, Some(index), tile, view, fonts)
+}
+
+fn raster_tile_with(items: &[DisplayItem], index: Option<&crate::item_index::ItemIndex>, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
     let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
     let s = view.scale;
     canvas.push_surface_transform([s, 0.0, 0.0, s, 0.0, 0.0]);
@@ -76,7 +87,10 @@ pub fn raster_tile(items: &[DisplayItem], tile: TileRect, view: &TileView, fonts
         tile.w as f32 / s + 2.0 * CULL_MARGIN,
         tile.h as f32 / s + 2.0 * CULL_MARGIN,
     );
-    paint_items(items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin);
+    match index {
+        Some(index) => super::paint_items_indexed(index, items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin),
+        None => paint_items(items, &mut canvas, fonts, view.scroll.0, view.scroll.1, cull, view.fixed_origin),
+    }
     canvas.pop_transform();
     canvas
 }
