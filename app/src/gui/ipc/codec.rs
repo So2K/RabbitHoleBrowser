@@ -894,6 +894,101 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     })
 }
 
+// ------------------------------------------------------------------- tiles
+
+use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
+
+/// What a tile is on the wire: nothing new (the browser holds this
+/// generation), one colour, or a slot of a tile buffer the browser granted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireTileData {
+    Unchanged,
+    Solid(u32),
+    Slot { buffer: u32, slot: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireTile {
+    pub key: TileKey,
+    pub gen: u64,
+    pub data: WireTileData,
+}
+
+/// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
+const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1;
+/// Bytes a layer takes on the wire.
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1;
+
+/// Write the tile part of a tile frame: the layer tree and one entry per tile.
+pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
+    tree.scale.encode(w);
+    tree.background.encode(w);
+    w.len(tree.layers.len());
+    for l in &tree.layers {
+        w.bytes(&l.id.to_le_bytes());
+        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3 });
+        l.origin_dev.encode(w);
+        l.size_dev.encode(w);
+        l.offset_dev.encode(w);
+        l.opaque.encode(w);
+    }
+    w.len(tiles.len());
+    for t in tiles {
+        w.bytes(&t.key.layer.to_le_bytes());
+        t.key.col.encode(w);
+        t.key.row.encode(w);
+        w.u64(t.gen);
+        match t.data {
+            WireTileData::Unchanged => w.u8(0),
+            WireTileData::Solid(p) => { w.u8(1); w.u32(p); }
+            WireTileData::Slot { buffer, slot } => { w.u8(2); w.u32(buffer); w.u32(slot); }
+        }
+    }
+}
+
+/// Read the tile part of a tile frame. Strict: layers numbered in order and
+/// in range, windows of sane size, at most [`MAX_TILES`] tiles with keys
+/// strictly increasing and inside their layer's window, known tags only.
+/// Slots and generations are checked by the caller against what it granted
+/// and holds.
+pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireError> {
+    let scale = f32::decode(r)?;
+    let background = Color::decode(r)?;
+    let n = r.len(WIRE_LAYER_BYTES)?;
+    if n == 0 || n > MAX_LAYERS { return Err(WireError::Invalid("tile layers")); }
+    let mut layers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = u16::decode(r)?;
+        let kind = match r.u8()? {
+            0 => TileLayerKind::Base,
+            1 => TileLayerKind::Fixed,
+            2 => TileLayerKind::Sticky,
+            3 => TileLayerKind::Scroller,
+            t => return Err(WireError::Tag("TileLayerKind", t as u32)),
+        };
+        layers.push(LayerInfo { id, kind, origin_dev: <(i32, i32)>::decode(r)?, size_dev: <(u32, u32)>::decode(r)?, offset_dev: <(i32, i32)>::decode(r)?, opaque: bool::decode(r)? });
+    }
+    let tree = LayerTree { layers, scale, background };
+    if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
+    let count = r.len(WIRE_TILE_MIN)?;
+    if count > MAX_TILES { return Err(WireError::Invalid("tile count")); }
+    let mut tiles: Vec<WireTile> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = TileKey { layer: u16::decode(r)?, col: i32::decode(r)?, row: i32::decode(r)? };
+        if !key_in_window(&tree, key) { return Err(WireError::Invalid("tile key")); }
+        if tiles.last().is_some_and(|p| p.key >= key) { return Err(WireError::Invalid("tile order")); }
+        let gen = r.u64()?;
+        let data = match r.u8()? {
+            0 => WireTileData::Unchanged,
+            1 => WireTileData::Solid(r.u32()?),
+            2 => WireTileData::Slot { buffer: r.u32()?, slot: r.u32()? },
+            t => return Err(WireError::Tag("WireTileData", t as u32)),
+        };
+        tiles.push(WireTile { key, gen, data });
+    }
+    Ok((tree, tiles))
+}
+
 // ------------------------------------------------------------------- video
 
 /// Largest width or height of a video picture a renderer may send.
@@ -2048,5 +2143,85 @@ mod tests {
         let mut dst = Canvas::new(64, 48);
         let rgba = vec![200u8; 64 * 48 * 4];
         assert!(info.plane.composite(&mut dst, &rgba, (64, 48), Rect::new(0.0, 0.0, 64.0, 48.0), (0.0, 0.0), 1.0));
+    }
+
+    #[test]
+    fn tile_sections_round_trip_and_hostile_ones_are_refused() {
+        use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
+        let tree = LayerTree {
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true }],
+            scale: 2.625,
+            background: Color::rgb(1, 2, 3),
+        };
+        let (c0, c1, r0, r1) = tree.layers[0].grid();
+        let mut tiles = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                let n = tiles.len() as u32;
+                tiles.push(WireTile { key: TileKey { layer: 0, col: c, row: r }, gen: 7 + n as u64, data: match n % 3 { 0 => WireTileData::Unchanged, 1 => WireTileData::Solid(n), _ => WireTileData::Slot { buffer: 4, slot: n } } });
+            }
+        }
+        let mut w = Writer::new();
+        encode_tiles(&tree, &tiles, &mut w);
+        let (t2, tiles2) = decode_tiles(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!((t2, tiles2), (tree.clone(), tiles.clone()));
+        // Every truncation fails without panicking.
+        for cut in 0..w.buf.len() {
+            assert!(decode_tiles(&mut Reader::new(&w.buf[..cut])).is_err(), "cut at {cut}");
+        }
+        let enc = |tree: &LayerTree, tiles: &[WireTile]| { let mut w = Writer::new(); encode_tiles(tree, tiles, &mut w); w.buf };
+        let bad = |tree: &LayerTree, tiles: &[WireTile], what: &str| assert!(decode_tiles(&mut Reader::new(&enc(tree, tiles))).is_err(), "{what}");
+        // Out of range keys, order, duplicates.
+        let mut t = tiles.clone();
+        t[0].key.col += 1000;
+        bad(&tree, &t, "key outside the window");
+        let mut t = tiles.clone();
+        t[1].key = t[0].key;
+        bad(&tree, &t, "duplicate key");
+        let mut t = tiles.clone();
+        t.swap(0, 1);
+        bad(&tree, &t, "unsorted");
+        let mut t = tiles.clone();
+        t[0].key.layer = 9;
+        bad(&tree, &t, "layer out of range");
+        // Trees.
+        let mut tr = tree.clone();
+        tr.layers[0].size_dev = (0, 5);
+        bad(&tr, &[], "empty window");
+        let mut tr = tree.clone();
+        tr.layers[0].size_dev = (1 << 20, 5);
+        bad(&tr, &[], "huge window");
+        let mut tr = tree.clone();
+        tr.layers[0].id = 3;
+        bad(&tr, &[], "layer id");
+        let mut tr = tree.clone();
+        tr.scale = f32::NAN;
+        bad(&tr, &[], "NaN scale");
+        let mut tr = tree.clone();
+        tr.layers.clear();
+        bad(&tr, &[], "no layers");
+        let mut tr = tree.clone();
+        tr.layers = vec![tr.layers[0].clone(); 65];
+        bad(&tr, &[], "too many layers");
+        // A count that promises more than the message holds, and more than allowed.
+        let mut raw = enc(&tree, &tiles);
+        let count_at = enc(&tree, &[]).len() - 8;
+        raw[count_at..count_at + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert!(decode_tiles(&mut Reader::new(&raw)).is_err(), "huge count");
+        raw[count_at..count_at + 8].copy_from_slice(&((tiles.len() + 1) as u64).to_le_bytes());
+        assert!(decode_tiles(&mut Reader::new(&raw)).is_err(), "count above what is there");
+        // Unknown tags.
+        let mut raw = enc(&tree, &tiles);
+        let last = tiles.last().unwrap();
+        let tag_at = raw.len() - 1 - match last.data { WireTileData::Unchanged => 0, WireTileData::Solid(_) => 4, WireTileData::Slot { .. } => 8 };
+        raw[tag_at] = 9;
+        assert!(decode_tiles(&mut Reader::new(&raw)).is_err(), "unknown tile tag");
+        // Random bytes never panic.
+        let mut seed = 12345u64;
+        for _ in 0..2000 {
+            let n = (seed >> 3) as usize % 200;
+            let junk: Vec<u8> = (0..n).map(|_| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as u8 }).collect();
+            let _ = decode_tiles(&mut Reader::new(&junk));
+        }
     }
 }

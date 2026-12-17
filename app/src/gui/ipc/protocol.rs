@@ -74,6 +74,12 @@ pub enum ToRenderer {
     ToTab { tab: u64, epoch: u64, msg: ToContent },
     /// The browser dropped the frame that used this shared buffer.
     Release { tab: u64, epoch: u64, buffer: u32 },
+    /// The browser holds no more of the tiles in these slots of tile buffer
+    /// `buffer`: the renderer may write into them again.
+    ReleaseTiles { tab: u64, epoch: u64, buffer: u32, slots: Vec<u32> },
+    /// The browser could not use a tile frame's `Unchanged` entry (it does
+    /// not hold that tile): the renderer sends every tile again with the next one.
+    ResyncTiles { tab: u64, epoch: u64 },
     /// Answer to a [`ToBrowser::Call`].
     Reply { id: u64, payload: RpcReply },
     /// Head of the response of network stream `id` (or why it failed).
@@ -206,6 +212,8 @@ pub(super) const MAX_FRAME_GRANTS: usize = 4;
 pub const BUFFER_FRAME: u8 = 0;
 /// `AllocBuffer`/`FreeBuffer` kind: a decoded video picture.
 pub const BUFFER_VIDEO: u8 = 1;
+/// `AllocBuffer`/`FreeBuffer` kind: a pool of tile slots (`TILE_BYTES` each).
+pub const BUFFER_TILES: u8 = 2;
 
 /// Bytes of a stream's body the browser sends before it waits for `NetAck`s.
 pub const NET_WINDOW: usize = 8 * 64 * 1024;
@@ -243,6 +251,12 @@ pub enum ToBrowser {
     /// bytes). The descriptor is attached the first time a buffer id is used.
     /// `meta` is the frame without pixels (`encode_frame(.., false)`).
     Frame { tab: u64, epoch: u64, buffer: u32, buffer_len: u64, meta: Vec<u8> },
+    /// A frame whose base layer is tiles. `meta` is the frame without
+    /// canvas pixels (`encode_frame(.., false)`), the video info, then the
+    /// tiles (`encode_tiles`): changed ones live in slots of tile buffers
+    /// the browser granted this tab (`BUFFER_TILES`), the rest are colours
+    /// or `Unchanged`.
+    TileFrame { tab: u64, epoch: u64, meta: Vec<u8> },
     /// The tab's busy state changed: None idle, else how long ago the
     /// current task started.
     Busy { tab: u64, epoch: u64, since_ms_ago: Option<u64> },
@@ -441,6 +455,8 @@ impl Encode for ToRenderer {
             ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
             ToRenderer::Avc(reply) => { w.tag(16); reply.encode(w); }
             ToRenderer::StatsRequest { seq, want_memory } => { w.tag(17); seq.encode(w); want_memory.encode(w); }
+            ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => { w.tag(18); tab.encode(w); epoch.encode(w); buffer.encode(w); slots.encode(w); }
+            ToRenderer::ResyncTiles { tab, epoch } => { w.tag(19); tab.encode(w); epoch.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
         }
     }
@@ -486,6 +502,8 @@ impl Decode for ToRenderer {
             15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
             16 => ToRenderer::Avc(AvcReply::decode(r)?),
             17 => ToRenderer::StatsRequest { seq: u32::decode(r)?, want_memory: bool::decode(r)? },
+            18 => ToRenderer::ReleaseTiles { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, slots: Vec::<u32>::decode(r)? },
+            19 => ToRenderer::ResyncTiles { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
         })
     }
@@ -517,6 +535,7 @@ impl Encode for ToBrowser {
             ToBrowser::Frame { tab, epoch, buffer, buffer_len, meta } => {
                 write_frame_message(w, *tab, *epoch, *buffer, *buffer_len, |w| w.bytes(meta));
             }
+            ToBrowser::TileFrame { tab, epoch, meta } => { w.tag(23); tab.encode(w); epoch.encode(w); w.byte_vec(meta); }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
@@ -643,6 +662,7 @@ impl ToBrowser {
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
             21 => ToBrowser::Avc(AvcRequest::decode(r)?),
+            23 => ToBrowser::TileFrame { tab: u64::decode(r)?, epoch: u64::decode(r)?, meta: r.byte_vec()? },
             22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
             t => return Err(WireError::Tag("ToBrowser", t)),
         })
@@ -1354,6 +1374,7 @@ mod tests {
             ToBrowser::VideoPicture { tab: 1, epoch: 2, stream: 3, buffer: 4, buffer_len: 4096, width: 32, height: 8, seq: 9 },
             ToBrowser::AudioData { stream: 1, samples: vec![0.0, -0.5, 1.0, 0.25] },
             ToBrowser::AudioData { stream: 1, samples: Vec::new() },
+            ToBrowser::TileFrame { tab: 1, epoch: 2, meta: vec![1, 2, 3] },
             ToBrowser::NetTab { id: 7, tab: 3, epoch: 2 },
             ToBrowser::AllocBuffer { id: 1, tab: 2, epoch: 3, kind: BUFFER_VIDEO, stream: 4, len: 4096 },
             ToBrowser::FreeBuffer { tab: 2, epoch: 3, kind: BUFFER_FRAME, stream: 0, buffer: 9 },
@@ -1368,6 +1389,9 @@ mod tests {
             ToRenderer::AudioCredit { stream: 1, frames: 480, latency_s: 0.02 },
             ToRenderer::Granted { id: 5, buffer: 7 },
             ToRenderer::StatsRequest { seq: 9, want_memory: true },
+            ToRenderer::ReleaseTiles { tab: 1, epoch: 2, buffer: 3, slots: vec![0, 5, 191] },
+            ToRenderer::ReleaseTiles { tab: 1, epoch: 2, buffer: 3, slots: Vec::new() },
+            ToRenderer::ResyncTiles { tab: 4, epoch: 5 },
             ToRenderer::StatsRequest { seq: 10, want_memory: false },
             ToRenderer::FontCatalog { faces: vec![FontFace { file: 3, index: 1, family: "Example Sans".into(), full_name: "Example Sans Bold".into(), weight: 700, italic: false }] },
             ToRenderer::FontCatalog { faces: Vec::new() },

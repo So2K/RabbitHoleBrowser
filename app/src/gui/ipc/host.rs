@@ -307,6 +307,9 @@ struct TabEntry {
     /// by id, until the renderer frees them.
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
+    /// Tile buffers granted to the tab and the tiles its last tile frame listed.
+    #[cfg(target_os = "linux")]
+    tiles: Mutex<super::tile_pool::TileMirror>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
     /// The video streams the renderer sends pictures for.
@@ -832,6 +835,8 @@ impl Host {
             settings: Mutex::new(config.settings.clone()),
             busy,
             buffers: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            tiles: Default::default(),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
@@ -1528,6 +1533,22 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
                 }
             }
         }
+        ToBrowser::TileFrame { tab, epoch, meta } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (tab, epoch, meta);
+                // Only Linux renderers send tile frames: no tile pool is ever granted elsewhere.
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(entry) = process.entry(tab, epoch) else { return true };
+                return on_tile_frame(process, &entry, tab, epoch, &meta);
+            }
+        }
         ToBrowser::VideoPicture { tab, epoch, stream, buffer, buffer_len, width, height, seq: _ } => {
             if !fds.is_empty() {
                 return false;
@@ -1563,6 +1584,8 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             match kind {
                 BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
                 BUFFER_VIDEO => entry.videos.free(stream, buffer),
+                #[cfg(target_os = "linux")]
+                super::protocol::BUFFER_TILES => lock(&entry.tiles).remove_grant(buffer),
                 _ => return false,
             }
         }
@@ -1764,7 +1787,7 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
                 return false;
             }
             let entries: Vec<_> = lock(&process.tabs).values().cloned().collect();
-            let held: usize = entries.iter().map(|e| lock(&e.buffers).iter().map(|(_, b)| b.len()).sum::<usize>()).sum();
+            let held: usize = entries.iter().map(|e| held_bytes(e)).sum();
             if held.saturating_add(len) > MAX_FRAME_PROCESS_BYTES {
                 send_granted(process, id, 0, None);
                 return true;
@@ -1777,6 +1800,33 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
                 Some((buf, fd)) => {
                     let buffer = next_buffer_id();
                     lock(&entry.buffers).push((buffer, Arc::new(buf)));
+                    send_granted(process, id, buffer, Some(fd));
+                }
+                None => send_granted(process, id, 0, None),
+            }
+            true
+        }
+        #[cfg(target_os = "linux")]
+        super::protocol::BUFFER_TILES => {
+            use super::tile_pool::{GRANT_BYTES, MAX_GRANTS};
+            // Whole pools of the size the renderer's pool asks for, no more of them than a tab may hold.
+            if len != GRANT_BYTES || stream != 0 || lock(&entry.tiles).grants() >= MAX_GRANTS {
+                return false;
+            }
+            let entries: Vec<_> = lock(&process.tabs).values().cloned().collect();
+            let held: usize = entries.iter().map(|e| held_bytes(e)).sum();
+            if held.saturating_add(len) > MAX_FRAME_PROCESS_BYTES {
+                send_granted(process, id, 0, None);
+                return true;
+            }
+            let granted = SharedBuffer::create_for_peer(len).ok().and_then(|buf| {
+                let fd = buf.fd().try_clone_to_owned().ok()?;
+                Some((buf, fd))
+            });
+            match granted {
+                Some((buf, fd)) => {
+                    let buffer = next_buffer_id();
+                    lock(&entry.tiles).add_grant(buffer, Arc::new(buf));
                     send_granted(process, id, buffer, Some(fd));
                 }
                 None => send_granted(process, id, 0, None),
@@ -1825,6 +1875,48 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
     };
     let reply = to_bytes(&ToRenderer::Granted { id, buffer: buffer.unwrap_or(0) });
     let _ = process.channel.send(KIND_TO_RENDERER, &reply, &[]);
+    true
+}
+
+/// Bytes of shared buffers (frames, tiles) the tab holds.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+fn held_bytes(e: &TabEntry) -> usize {
+    let frames: usize = lock(&e.buffers).iter().map(|(_, b)| b.len()).sum();
+    #[cfg(target_os = "linux")]
+    let frames = frames + lock(&e.tiles).bytes();
+    frames
+}
+
+/// A tile frame: the frame without pixels, the video, the tiles. False: the
+/// renderer broke the protocol. A frame the browser cannot show for a benign
+/// reason (a tile it does not hold) is shown without that tile and the
+/// renderer is asked to send everything again.
+#[cfg(target_os = "linux")]
+fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch: u64, meta: &[u8]) -> bool {
+    use super::codec::decode_tiles;
+    let mut reader = Reader::new(meta);
+    let frame = decode_frame_with(&mut reader, |width, height| (width == 0 && height == 0).then(|| Arc::new(Pixels::default())));
+    let video = match reader.u8() {
+        Ok(0) => Ok(None),
+        Ok(1) => VideoInfo::decode(&mut reader).map(Some),
+        _ => Err(WireError::Invalid("video flag")),
+    };
+    let (Ok(mut frame), Ok(video), Ok((tree, wire))) = (frame, video, decode_tiles(&mut reader)) else { return false };
+    if !reader.is_empty() || !sane(&frame) {
+        return false;
+    }
+    let out = process.out.clone();
+    let release: Arc<dyn Fn(u32, u32) + Send + Sync> = Arc::new(move |buffer, slot| {
+        let _ = out.send(Some(to_bytes(&ToRenderer::ReleaseTiles { tab, epoch, buffer, slots: vec![slot] })));
+    });
+    let applied = lock(&entry.tiles).apply(Arc::new(tree), &wire, &release);
+    let Ok((tiles, resync)) = applied else { return false };
+    if resync {
+        let _ = process.out.send(Some(to_bytes(&ToRenderer::ResyncTiles { tab, epoch })));
+    }
+    frame.tiles = Some(tiles);
+    frame.video = video.into_iter().map(|info| VideoLayer::remote(info.plane, info.size, entry.videos.get_or_create(info.stream).remote.clone())).collect();
+    (entry.sink)(tab, epoch, FromContent::Frame(frame));
     true
 }
 
@@ -2960,7 +3052,7 @@ pub(crate) mod tests {
         assert_ne!(pid_of(&new), old_pid);
         load(&new, "<!doctype html><body style='margin:0;background:#00f'>b</body>");
         let blue = Color::rgb(0, 0, 255).to_u32();
-        let frame = until(&rx2, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue)));
+        let frame = until(&rx2, 30, |m| matches!(m, FromContent::Frame(f) if f.pixel(100, 5) == Some(blue)));
         assert!(frame.is_some(), "the page renders in the new process");
         assert!(gone(old_pid, 10), "the old process ended with its only tab");
     }
@@ -3011,16 +3103,95 @@ pub(crate) mod tests {
         let (handle, rx) = start(config(view()));
         load(&handle, "<!doctype html><body style='margin:0;background:#f00'>red</body>");
         let red = Color::rgb(255, 0, 0).to_u32();
-        let frame = until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 200) == Some(&red)));
+        let frame = until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.pixel(200, 5) == Some(red)));
         let Some(FromContent::Frame(frame)) = frame else { panic!("no red frame") };
-        assert!(matches!(frame.canvas.data, PixelData::Shared(..)), "pixels are backed by the shared mapping");
-        assert_eq!((frame.canvas.width as usize * frame.canvas.height as usize), frame.canvas.data.len());
+        match &frame.tiles {
+            // A tile frame: the changed tiles are views on the granted slots.
+            Some(t) => assert!(t.updates.iter().any(|u| matches!(&u.data, crate::gui::content::TileData::Pixels(crate::gui::content::TileBuf::View(..)))), "tiles are backed by the shared mapping"),
+            None => {
+                assert!(matches!(frame.canvas.data, PixelData::Shared(..)), "pixels are backed by the shared mapping");
+                assert_eq!((frame.canvas.width as usize * frame.canvas.height as usize), frame.canvas.data.len());
+            }
+        }
         drop(frame);
         // The released buffer is reused: more frames keep arriving.
         for n in 0..6 {
             handle.send(ToContent::Eval(format!("document.body.style.background='rgb({},0,0)'", 200 + n)));
             assert!(until(&rx, 20, |m| matches!(m, FromContent::Frame(_))).is_some());
         }
+    }
+
+    /// A tall page of colour bands, so that several tiles lie under the canvas.
+    #[cfg(target_os = "linux")]
+    fn bands(first: &str) -> String {
+        let mut body = format!("<div id=top style='height:300px;background:{first}'></div>");
+        for i in 0..40 {
+            body.push_str(&format!("<div style='height:120px;background:rgb({},{},{})'></div>", (i * 37) % 256, (i * 91) % 256, (i * 13) % 256));
+        }
+        format!("<!doctype html><body style='margin:0'>{body}</body>")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next_frame(rx: &Received, secs: u64, mut pred: impl FnMut(&Frame) -> bool) -> Frame {
+        match until(rx, secs, |m| matches!(m, FromContent::Frame(f) if pred(f))) {
+            Some(FromContent::Frame(f)) => f,
+            _ => panic!("no matching frame"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tile_frames_arrive_in_slots_and_only_changed_tiles_are_sent_again() {
+        use crate::gui::content::{TileBuf, TileData};
+        let _env = ChildEnv::set(&[("RH_TILES", "1")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &bands("#f00"));
+        let red = Color::rgb(255, 0, 0).to_u32();
+        let first = next_frame(&rx, 60, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(red));
+        let t1 = first.tiles.as_ref().unwrap();
+        assert!(t1.valid() && t1.updates.len() >= 4, "{} tiles", t1.updates.len());
+        assert_eq!(first.canvas.width, 0, "a tile frame carries no canvas");
+        let views = |f: &Frame| f.tiles.as_ref().unwrap().updates.iter().filter(|u| matches!(&u.data, TileData::Pixels(TileBuf::View(..)))).count();
+        assert!(views(&first) >= 1, "tiles are views on the granted slots");
+        // One band changes colour: the frame lists every tile, but only the changed ones are new views.
+        handle.send(ToContent::Eval("document.getElementById('top').style.background='#00f'".into()));
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        let second = next_frame(&rx, 30, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(blue));
+        let t2 = second.tiles.as_ref().unwrap();
+        assert_eq!(t1.updates.len(), t2.updates.len());
+        let mut same = 0;
+        for (a, b) in t1.updates.iter().zip(&t2.updates) {
+            assert_eq!(a.key, b.key);
+            if let (TileData::Pixels(x), TileData::Pixels(y)) = (&a.data, &b.data) {
+                if x.same(y) { same += 1; }
+            }
+        }
+        assert!(same >= 1 && same < t2.updates.len(), "{same} of {} tiles unchanged", t2.updates.len());
+        // Many more changes than the pool has slots: slots come back as frames are dropped.
+        drop((first, second));
+        let mut last = None;
+        for n in 0..300u32 {
+            let c = (n * 7) % 256;
+            handle.send(ToContent::Eval(format!("document.getElementById('top').style.background='rgb({c},{c},9)'")));
+            let want = Color::rgb(c as u8, c as u8, 9).to_u32();
+            let f = next_frame(&rx, 30, |f| f.pixel(10, 5) == Some(want));
+            last = Some(f.tiles.is_some());
+        }
+        assert_eq!(last, Some(true), "frames are still tile frames after 300 changes");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_tile_slots_frames_are_whole_canvases() {
+        let _env = ChildEnv::set(&[("RH_TILES", "1"), ("RH_TILES_MAX_GRANTS", "0")]);
+        let (handle, rx) = start(config(ViewSize::new(600, 500, 1.0)));
+        load(&handle, &bands("#f00"));
+        let red = Color::rgb(255, 0, 0).to_u32();
+        let f = next_frame(&rx, 60, |f| f.pixel(10, 5) == Some(red));
+        assert!(f.tiles.is_none() && f.canvas.width > 0, "a canvas frame");
+        handle.send(ToContent::Eval("document.getElementById('top').style.background='#00f'".into()));
+        let blue = Color::rgb(0, 0, 255).to_u32();
+        next_frame(&rx, 30, |f| f.tiles.is_none() && f.pixel(10, 5) == Some(blue));
     }
 
     #[test]
@@ -3915,7 +4086,7 @@ pub(crate) mod tests {
         let (handle, rx) = t.spawn(1, 1, Some(KEY_127));
         navigate(&handle, &format!("http://127.0.0.1:{port}/"));
         let blue = Color::rgb(0, 0, 255).to_u32();
-        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))).is_some(), "the stylesheet applied");
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.pixel(100, 5) == Some(blue))).is_some(), "the stylesheet applied");
         eval_until(&handle, &rx, "window.__t", "fetched");
         eval_until(&handle, &rx, "document.images[0].naturalWidth", "1");
         let seen = seen.lock().unwrap().clone();
@@ -4102,7 +4273,7 @@ pub(crate) mod tests {
         navigate(handle, &format!("http://127.0.0.1:{port}/"));
         assert!(until(rx, 30, |m| matches!(m, FromContent::Committed { .. })).is_some(), "the page loaded through the broker");
         let blue = Color::rgb(0, 0, 255).to_u32();
-        assert!(until(rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))).is_some(), "a frame was rendered");
+        assert!(until(rx, 30, |m| matches!(m, FromContent::Frame(f) if f.pixel(100, 5) == Some(blue))).is_some(), "a frame was rendered");
         let sum = eval(handle, rx, "(function(){var s=0;for(var i=0;i<1000000;i++){s=(s+(i%7)*3)%65521}return s})()");
         assert_eq!(sum, loop_checksum().to_string(), "the hot loop computed its checksum");
         eval(handle, rx, "localStorage.setItem('sb','1'); document.cookie='sbc=1; path=/'; 1");
@@ -4164,6 +4335,10 @@ pub(crate) mod tests {
     /// A tab entry in a rig's process, as `start` would make it.
     fn add_tab(process: &Arc<Process>, tab: u64, epoch: u64) -> Arc<TabEntry> {
         let (sink, _rx) = sink();
+        add_tab_with(process, tab, epoch, sink)
+    }
+
+    fn add_tab_with(process: &Arc<Process>, tab: u64, epoch: u64, sink: Sink) -> Arc<TabEntry> {
         let entry = Arc::new(TabEntry {
             embedded: None,
             sink,
@@ -4174,6 +4349,8 @@ pub(crate) mod tests {
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            tiles: Default::default(),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
@@ -4282,6 +4459,119 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!process.closing.load(Ordering::SeqCst));
+    }
+
+    /// The metadata of a tile frame of a 512 x 256 window: a frame without pixels, no video, the tiles.
+    #[cfg(target_os = "linux")]
+    fn tile_meta(tiles: &[super::super::codec::WireTile]) -> Vec<u8> {
+        use crate::gui::content::{LayerInfo, LayerTree, TileLayerKind};
+        let frame = Frame {
+            remote_revision: 0,
+            seq: 1,
+            video: Vec::new(),
+            layers: Vec::new(),
+            raster_timing: None,
+            canvas: Arc::new(Pixels::default()),
+            tiles: None,
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            scroll: (0.0, 0.0),
+            content: (512.0, 256.0),
+            background: Color::WHITE,
+            scroll_containers: Arc::new(Vec::new()),
+            blocked_buttons: Arc::new(Vec::new()),
+        };
+        let tree = LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 256), offset_dev: (0, 0), opaque: true }], scale: 1.0, background: Color::WHITE };
+        let mut w = super::super::wire::Writer::new();
+        super::super::codec::encode_frame(&frame, &mut w, false);
+        w.u8(0);
+        super::super::codec::encode_tiles(&tree, tiles, &mut w);
+        w.buf
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tile_pools_are_whole_grants_and_bounded() {
+        use super::super::protocol::BUFFER_TILES;
+        use super::super::tile_pool::{GRANT_BYTES, MAX_GRANTS};
+        // A pool of another size is a violation.
+        let (process, peer, _e) = rig_with_tabs(&[1]);
+        assert!(peer.alloc(1, 1, BUFFER_TILES, 0, GRANT_BYTES as u64 + 4096).is_none());
+        assert!(dropped(&process), "a pool of the wrong size drops the renderer");
+        // MAX_GRANTS pools are granted, the next is a violation.
+        let (process, peer, entries) = rig_with_tabs(&[1]);
+        let mut ids = Vec::new();
+        for i in 0..MAX_GRANTS {
+            ids.push(peer.alloc(10 + i as u64, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted").0);
+        }
+        assert_eq!(lock(&entries[0].tiles).grants(), MAX_GRANTS);
+        assert!(!process.closing.load(Ordering::SeqCst));
+        // Freed pools can be asked for again.
+        peer.send(&ToBrowser::FreeBuffer { tab: 1, epoch: 1, kind: BUFFER_TILES, stream: 0, buffer: ids[0] });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&entries[0].tiles).grants() == MAX_GRANTS {
+            assert!(Instant::now() < deadline, "the pool was freed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(peer.alloc(20, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).is_some());
+        assert!(peer.alloc(21, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).is_none());
+        assert!(dropped(&process), "a fourth pool drops the renderer");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tile_frames_show_granted_slots_and_name_nothing_else() {
+        use super::super::codec::{WireTile, WireTileData};
+        use super::super::protocol::BUFFER_TILES;
+        use super::super::tile_pool::GRANT_BYTES;
+        use crate::gui::content::TileKey;
+        let key = |c| TileKey { layer: 0, col: c, row: 0 };
+        let tile = |c, gen, data| WireTile { key: key(c), gen, data };
+        let (cfg, _jar) = cfg_with_jar();
+        let (process, end) = rig(&["https://a.test"], false, &cfg);
+        let (tab_sink, rx) = sink();
+        let entry = add_tab_with(&process, 1, 1, tab_sink);
+        let peer = Peer { end };
+        let (buffer, fd) = peer.alloc(1, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted");
+        let mut map = SharedBuffer::map_readwrite(fd.expect("Linux mapping"), GRANT_BYTES).unwrap();
+        map.as_mut_slice_u32()[3 * 65536 + 5 * 256 + 7] = 0x00ab_cdef;
+        // Slot 3 holds tile (0, 0); (1, 0) is a colour.
+        peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: tile_meta(&[tile(0, 4, WireTileData::Slot { buffer, slot: 3 }), tile(1, 4, WireTileData::Solid(0x0011_2233))]) });
+        let Some(FromContent::Frame(f)) = until(&rx, 10, |m| matches!(m, FromContent::Frame(_))) else { panic!("no frame") };
+        assert_eq!((f.pixel(7, 5), f.pixel(300, 10)), (Some(0x00ab_cdef), Some(0x0011_2233)));
+        // The slot is lent to the frame: freed once the frame is gone.
+        drop(f);
+        // A tile the browser holds is `Unchanged`; one it does not is dropped and the renderer is told to send all again.
+        peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: tile_meta(&[tile(0, 9, WireTileData::Unchanged), tile(1, 4, WireTileData::Unchanged)]) });
+        let Some(FromContent::Frame(f)) = until(&rx, 10, |m| matches!(m, FromContent::Frame(_))) else { panic!("no second frame") };
+        assert_eq!((f.tiles.as_ref().unwrap().updates.len(), f.pixel(300, 10)), (1, Some(0x0011_2233)));
+        let got_resync = loop {
+            match peer.recv() {
+                Some((ToRenderer::ResyncTiles { tab: 1, .. }, _)) => break true,
+                Some(_) => continue,
+                None => break false,
+            }
+        };
+        assert!(got_resync, "the renderer was asked to send every tile again");
+        assert!(!process.closing.load(Ordering::SeqCst));
+        drop(entry);
+        // Violations: an unknown buffer, a slot beyond the pool.
+        for what in ["unknown buffer", "slot beyond the pool"] {
+            let (process, end) = rig(&["https://a.test"], false, &cfg);
+            let (sink, _rx) = sink();
+            let _entry = add_tab_with(&process, 1, 1, sink);
+            let peer = Peer { end };
+            let (b, _fd) = peer.alloc(1, 1, BUFFER_TILES, 0, GRANT_BYTES as u64).expect("granted");
+            let data = if what == "unknown buffer" { WireTileData::Slot { buffer: b + 77, slot: 0 } } else { WireTileData::Slot { buffer: b, slot: 128 } };
+            peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: tile_meta(&[tile(0, 5, data)]) });
+            assert!(dropped(&process), "{what} drops the renderer");
+        }
+        // A frame that is not a tile frame at all.
+        let (process, end) = rig(&["https://a.test"], false, &cfg);
+        let _entry = add_tab(&process, 1, 1);
+        let peer = Peer { end };
+        peer.send(&ToBrowser::TileFrame { tab: 1, epoch: 1, meta: vec![1, 2, 3] });
+        assert!(dropped(&process), "garbage drops the renderer");
     }
 
     #[test]
@@ -4423,7 +4713,8 @@ pub(crate) mod tests {
 
     /// A tab whose renderer misbehaves as `mode` says (see `renderer::attack`).
     fn hostile_tab(t: &TestHost, mode: &str, tab: u64, site: &str) -> (ContentHandle, Received) {
-        let _env = ChildEnv::set(&[("RH_TEST_SHM_ATTACK", mode)]);
+        // (The attacks are on canvas frames: with the tiles on, the renderer sends canvases.)
+        let _env = ChildEnv::set(&[("RH_TEST_SHM_ATTACK", mode), ("RH_TILES_NO_TRANSPORT", "1")]);
         t.spawn(tab, 1, Some(site))
     }
 
@@ -4431,7 +4722,7 @@ pub(crate) mod tests {
 
     fn is_blue(m: &FromContent) -> bool {
         let blue = Color::rgb(0, 0, 255).to_u32();
-        matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&blue))
+        matches!(m, FromContent::Frame(f) if f.pixel(100, 5) == Some(blue))
     }
 
     #[test]
@@ -4456,7 +4747,7 @@ pub(crate) mod tests {
         // The tab keeps working: more frames, from the same (or new) buffers.
         let green = Color::rgb(0, 255, 0).to_u32();
         load(&handle, "<!doctype html><body style=\"margin:0;background:#00ff00\">y</body>");
-        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.canvas.data.get(5 * f.canvas.width as usize + 100) == Some(&green))).is_some());
+        assert!(until(&rx, 30, |m| matches!(m, FromContent::Frame(f) if f.pixel(100, 5) == Some(green))).is_some());
         assert_eq!(eval(&handle, &rx, "1+1"), "2");
     }
 
@@ -5373,6 +5664,8 @@ pub(crate) mod tests {
             settings: Mutex::new(cfg.settings.clone()),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            tiles: Default::default(),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
             nav: Mutex::default(),
