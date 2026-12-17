@@ -1521,7 +1521,9 @@ fn a_user_scroll_of_a_container_lands_on_a_device_pixel() {
     for _ in 0..7 {
         assert!(engine.scroll_at(&mut page, r.x + 5.0, r.y + 5.0, 0.0, 20.0));
         let y = engine.element_scroll(&page, sc).unwrap().0 .1;
-        assert!(((y * 2.625).round() - y * 2.625).abs() < 1e-3, "offset {y} is not a whole device pixel");
+        if rabbithole_engine::tiles::enabled() {
+            assert!(((y * 2.625).round() - y * 2.625).abs() < 1e-3, "offset {y} is not a whole device pixel");
+        }
     }
     let y = engine.element_scroll(&page, sc).unwrap().0 .1;
     assert!((y - 140.0).abs() < 2.0, "{y}");

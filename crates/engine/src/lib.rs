@@ -2888,11 +2888,12 @@ impl Engine {
         if (nx, ny) == info.offset {
             return false;
         }
-        // A step by the user lands on a whole device pixel, so the
+        // With tiled rendering a step by the user lands on a whole device pixel, so the
         // contents move by whole pixels and what was painted can be kept. A step too small to move
-        // a pixel keeps its fraction.
+        // a pixel keeps its fraction. Untiled rendering keeps the offset as it is.
+        let tiled = crate::tiles::enabled();
         let snap = |old: f32, new: f32, max: f32| {
-            if new == old {
+            if !tiled || new == old {
                 return new;
             }
             let dpr = self.device_pixel_ratio.max(1.0);
