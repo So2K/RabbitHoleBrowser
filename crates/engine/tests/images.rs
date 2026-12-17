@@ -870,15 +870,8 @@ fn animated_picture_damage_repaint_equals_a_fresh_paint() {
 #[test]
 fn animated_picture_damage_repaint_equals_a_fresh_paint_when_scaled() {
     let mut results = Vec::new();
-    for scale in [1.5f32, 2.0] {
+    for scale in [1.5f32, 2.0, 2.625, 3.0] {
         for (tag, body) in DAMAGE_PAGES {
-            // Where a static picture under the same transform does not repaint like a
-            // fresh paint either, the mismatch is the scaled repaint's, not the damage's.
-            let control = match *tag { "rotate" => Some("rotate(20deg)"), "transform3d" => Some("rotateY(30deg)"), _ => None };
-            if control.is_some_and(|t| static_transformed_damage_mismatch(t, scale) != 0) {
-                eprintln!("skipping {tag}@{scale}: the static control differs from a fresh paint too");
-                continue;
-            }
             results.push(damage_repaint_equals_fresh_paint(&format!("{tag}@{scale}"), body, Via::Damage(scale)));
         }
     }
@@ -924,23 +917,28 @@ fn static_transformed_damage_mismatch(transform: &str, scale: f32) -> usize {
     engine.render_damage_scaled(&mut page, &mut canvas, scale);
     let mut fresh = rabbithole_engine::gfx::Canvas::new(w, h);
     engine.render_scaled(&page, &mut fresh, 0.0, 0.0, scale);
-    canvas.data.iter().zip(&fresh.data).filter(|(a, b)| a != b).count()
-}
-
-/// Scaled repaints of transformed content that differ from a fresh paint
-/// even for a static picture (whatever the damage rectangle is) are not the
-/// animated pictures' doing: those shapes are skipped where the static
-/// control differs too.
-#[test]
-#[ignore = "diagnostic: shows which scaled transformed shapes differ from a fresh paint"]
-fn static_transformed_pictures_repaint_like_a_fresh_paint_at_these_scales() {
-    let mut report = Vec::new();
-    for scale in [1.0f32, 1.5, 2.0] {
-        for t in ["rotate(20deg)", "rotateY(30deg)"] {
-            report.push(format!("{t}@{scale}: {} pixels differ", static_transformed_damage_mismatch(t, scale)));
+    let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0, 0, 0usize);
+    for (i, (a, b)) in canvas.data.iter().zip(&fresh.data).enumerate() {
+        if a != b {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            x0 = x0.min(x); y0 = y0.min(y); x1 = x1.max(x); y1 = y1.max(y); n += 1;
         }
     }
-    // Known (2026-12-16, Dell): rotate and rotateY differ at scale 2.0 even for a
-    // static picture, so the scaled test above skips those shapes there.
-    eprintln!("CONTROL {}", report.join(" | "));
+    if n != 0 { eprintln!("DIFFBOX {transform}@{scale}: {n} px, box ({x0},{y0})-({x1},{y1})"); }
+    n
+}
+
+/// A damage repaint of transformed content equals a fresh paint at every scale.
+#[test]
+fn static_transformed_pictures_repaint_like_a_fresh_paint_at_these_scales() {
+    let mut errors = Vec::new();
+    for scale in [1.0f32, 1.5, 2.0, 2.625, 3.0] {
+        for t in ["rotate(20deg)", "rotateY(30deg)", "skew(15deg, 5deg)", "scale(1.3)"] {
+            let n = static_transformed_damage_mismatch(t, scale);
+            if n != 0 {
+                errors.push(format!("{t}@{scale}: {n} pixels differ from a fresh paint"));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
 }

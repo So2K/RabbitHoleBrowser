@@ -1495,6 +1495,20 @@ pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &Fo
         return;
     }
     canvas.push_clip(view);
+    // `region` is in the canvas' user space. Items under a transform of their
+    // own are culled by mapping the device area back through it, so that area
+    // must be in device pixels: under a scale the region is smaller than what
+    // it covers on the canvas, and transformed content next to the region's
+    // edge was skipped. The union with `region` stays a superset when the
+    // transform shrinks.
+    let m = canvas.transform();
+    let view = if rabbithole_gfx::path::is_identity(&m) {
+        view
+    } else {
+        let d = rabbithole_gfx::path::transform_rect_bounds(&m, view);
+        let (x0, y0) = (view.x.min(d.x), view.y.min(d.y));
+        Rect::new(x0, y0, view.right().max(d.right()) - x0, view.bottom().max(d.bottom()) - y0)
+    };
     paint_items(items, canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
     canvas.pop_clip();
 }
