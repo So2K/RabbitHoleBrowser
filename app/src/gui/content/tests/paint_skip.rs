@@ -248,10 +248,14 @@ fn seen_animations_are_not_throttled() {
     load(&h, &anim_page(true, ""));
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
     frames_for(&rx, tab, Duration::from_millis(1200));
-    let before = paints(tab);
+    let before = stats(tab);
     let frames = frames_for(&rx, tab, Duration::from_millis(1500));
-    let n = paints(tab) - before;
-    assert!(n >= 25, "only {n} paints in 1.5 s for a visible animation");
+    let after = stats(tab);
+    // How many paints fit in a second depends on the machine; whether the steps were
+    // throttled does not. A moving animation changes pixels at every paint, so none is quiet.
+    let (n, throttled) = (after.full + after.partial - before.full - before.partial, after.throttled - before.throttled);
+    assert!(n >= 3, "only {n} paints in 1.5 s for a visible animation");
+    assert!(throttled <= 1, "{throttled} of {n} paints were throttled for a visible animation");
     let seen: std::collections::BTreeSet<u32> = frames.iter().map(|f| px(f, 100, 120)).collect();
     assert!(seen.len() >= 2, "the visible animation never changed: {seen:x?}");
 }
@@ -328,7 +332,14 @@ fn throttled_animations_keep_events_promises_and_times() {
     assert!(fin.len() == 1 && (1150..=1500).contains(&fin[0].0), "finished: {log}");
     let mid = field("mid");
     let mid_time: i64 = mid.first().and_then(|m| m.1.split('/').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1);
-    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && (330..=650).contains(&mid_time), "getAnimations()/currentTime at 400 ms: {log}");
+    // The timeline moves at animation steps, so `currentTime` trails the clock by up to one
+    // throttle interval, plus whatever the machine delayed the step by. A script timer that
+    // ran late measures that delay (the tests of a run share its cores). Stuck or much slower
+    // stepping would trail by the whole 400 ms.
+    let (mid_at, ran_late) = (mid.first().map_or(-1, |m| m.0), mid.first().map_or(0, |m| (m.0 - 400).max(0)));
+    let lag = mid_at - mid_time;
+    let allowed = 100 + ran_late + 150;
+    assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time > 0 && (-5..=allowed).contains(&lag), "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms (allowed {allowed}): {log}");
     assert_eq!(field("after").first().map(|c| c.1.clone()), Some("0".into()), "getAnimations() after the end: {log}");
     assert!(during <= 40, "{during} paints in 2.4 s: the throttle was not engaged");
 }
@@ -344,12 +355,15 @@ fn a_hidden_animation_that_becomes_visible_is_no_longer_throttled() {
     let a = paints(tab);
     frames_for(&rx, tab, Duration::from_millis(1000));
     let hidden = paints(tab) - a;
-    frames_for(&rx, tab, Duration::from_millis(700));
-    let b = paints(tab);
+    frames_for(&rx, tab, Duration::from_millis(1000));
+    let b = stats(tab);
     let frames = frames_for(&rx, tab, Duration::from_millis(1000));
-    let shown = paints(tab) - b;
+    let e = stats(tab);
+    let (shown, throttled) = (e.full + e.partial - b.full - b.partial, e.throttled - b.throttled);
     assert!(hidden <= 25, "{hidden} paints in 1 s while hidden");
-    assert!(shown >= 25, "only {shown} paints in 1 s once visible");
+    // The count per second depends on the machine; the throttle must be gone, whatever it is.
+    assert!(shown >= 3, "only {shown} paints in 1 s once visible");
+    assert!(throttled <= 2, "{throttled} of {shown} paints were throttled once visible");
     let seen: std::collections::BTreeSet<u32> = frames.iter().map(|f| px(f, 100, 120)).collect();
     assert!(seen.len() >= 2, "the animation does not move once visible: {seen:x?}");
 }

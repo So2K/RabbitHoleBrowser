@@ -199,6 +199,8 @@ pub(crate) struct PaintStats {
     pub layer_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
+    /// Paints made while animation steps were throttled (the paint before it saw no change).
+    pub throttled: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -2142,6 +2144,7 @@ impl Worker {
         let no_pixel_damage = !no_damage_off() && update.as_ref().is_some_and(|(dy, regions)| *dy == 0 && regions.is_empty());
         // Paints that change no pixel: animations nobody can see. Let them advance
         // less often until a paint changes something (or the UI sends a message).
+        if page.anim.throttle_ms > 0.0 { self.paint_stats.throttled += 1; }
         self.quiet_paints = if no_pixel_damage && partial_paint { self.quiet_paints.saturating_add(1) } else { 0 };
         page.anim.throttle_ms = if self.quiet_paints >= 2 && !anim_throttle_off() { ANIM_QUIET_MS } else { 0.0 };
         pp.partial = partial_paint;
