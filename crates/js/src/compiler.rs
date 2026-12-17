@@ -203,6 +203,14 @@ fn reparse_enabled() -> bool {
     ON.with(|l| *l)
 }
 
+/// Prototype: functions whose body was skipped by the pre-parser also
+/// drop their tree (parameters and name list) and are parsed again from
+/// source when first called (`RH_SPAN_LAZY=1`).
+fn span_lazy_enabled() -> bool {
+    rabbithole_tls::thread_local!(static ON: bool = std::env::var_os("RH_SPAN_LAZY").is_some());
+    ON.with(|l| *l)
+}
+
 /// Number of functions parsed again from source (reporting, tests).
 pub fn reparse_count() -> u64 {
     REPARSES.load(std::sync::atomic::Ordering::Relaxed)
@@ -1016,7 +1024,7 @@ impl Compiler {
             && f.reparse.kind != crate::ast::ReparseKind::None
             && span.1 > span.0
             && span.1 as usize <= self.source.len()
-            && !matches!(f.body, FunctionBody::Lazy(_))
+            && (span_lazy_enabled() || !matches!(f.body, FunctionBody::Lazy(_)))
         {
             LazyFn::Span { span, pos: f.pos, is_async: f.is_async, self_binding: f.self_binding, info: f.reparse }
         } else {
