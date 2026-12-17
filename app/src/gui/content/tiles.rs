@@ -287,6 +287,39 @@ impl TiledFrame {
         }
     }
 
+    /// [`TiledFrame::blit`] of layer 0 one tile at a time (a measurement
+    /// variant: `RH_TILES_BLITBENCH=1`).
+    pub fn blit_tile_major(&self, dst: &mut Canvas, x: i32, y: i32, clip: (i32, i32, i32, i32)) {
+        let info = &self.tree.layers[0];
+        let (x0, y0) = info.origin_dev;
+        let (cx0, cy0, cx1, cy1) = clip;
+        let (cx0, cy0) = (cx0.max(0).max(-x), cy0.max(0).max(-y));
+        let (cx1, cy1) = (cx1.min(info.size_dev.0 as i32).min(dst.width as i32 - x), cy1.min(info.size_dev.1 as i32).min(dst.height as i32 - y));
+        let dw = dst.width as usize;
+        for u in self.updates.iter().filter(|u| u.key.layer == 0) {
+            let (tx, ty) = (u.key.col * TS - x0, u.key.row * TS - y0);
+            let (a0, a1) = (tx.max(cx0), (tx + TS).min(cx1));
+            let (b0, b1) = (ty.max(cy0), (ty + TS).min(cy1));
+            if a0 >= a1 || b0 >= b1 {
+                continue;
+            }
+            let n = (a1 - a0) as usize;
+            for py in b0..b1 {
+                let d = (py + y) as usize * dw + (a0 + x) as usize;
+                match &u.data {
+                    TileData::Solid(p) => dst.data[d..d + n].fill(*p),
+                    TileData::Pixels(b) => {
+                        let s = (py - ty) as usize * TILE_SIZE as usize + (a0 - tx) as usize;
+                        if let Some(src) = b.as_slice().get(s..s + n) {
+                            dst.data[d..d + n].copy_from_slice(src);
+                        }
+                    }
+                    TileData::Unchanged => {}
+                }
+            }
+        }
+    }
+
     /// Composite the transparent layer `layer` (premultiplied ARGB, source
     /// over) onto `dst` like [`TiledFrame::blit`] copies the base: the part
     /// of its window inside `clip` (window pixels), whose top-left corner is

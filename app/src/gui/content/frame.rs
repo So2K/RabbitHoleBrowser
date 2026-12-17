@@ -397,6 +397,9 @@ impl Frame {
                 blit_tiled(dst, t, x as i32, y as i32, clip);
                 self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
                 crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
+                if timer.is_some() && rabbithole_engine::tiles::opt_in("BLITBENCH") {
+                    blit_bench(t, dst.width, dst.height, x as i32, y as i32, clip);
+                }
                 if let Some(f) = faults {
                     crate::gui::scrollstats::add(crate::gui::scrollstats::C::UiBlitFaults, crate::gui::scrollstats::thread_minor_faults().saturating_sub(f));
                 }
@@ -542,6 +545,37 @@ fn blit_tiled(dst: &mut Canvas, t: &TiledFrame, x: i32, y: i32, clip: Rect) {
     if let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) {
         t.blit(0, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
     }
+}
+
+/// Measurement (`RH_TILES_BLITBENCH=1`, scroll statistics on): the same copy
+/// done two other ways, into a scratch canvas, counted apart. B: a tile at a
+/// time. C: one copy from the frame composed beforehand (the cost of
+/// composing goes to D, once per frame).
+fn blit_bench(t: &TiledFrame, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) {
+    use crate::gui::scrollstats::{add, C};
+    use std::time::Instant;
+    static SCRATCH: Mutex<(Vec<u32>, usize, usize, Option<Pixels>)> = Mutex::new((Vec::new(), 0, 0, None));
+    let Some((cx0, cy0, cx1, cy1)) = clip_ints(dw, dh, clip) else { return };
+    let mut guard = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let (data, ptr, len, composed) = &mut *guard;
+    data.resize(dw as usize * dh as usize, 0);
+    let mut scratch = Canvas::from_pixels(dw, dh, std::mem::take(data));
+    let started = Instant::now();
+    t.blit_tile_major(&mut scratch, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
+    add(C::UiBlitBUs, started.elapsed().as_micros() as u64);
+    let key = (t.updates.as_ptr() as usize, t.updates.len());
+    if (*ptr, *len) != key {
+        let started = Instant::now();
+        *composed = Some(t.compose(0, 0));
+        (*ptr, *len) = key;
+        add(C::UiBlitDUs, started.elapsed().as_micros() as u64);
+    }
+    let started = Instant::now();
+    if let Some(c) = composed {
+        blit_clipped(&mut scratch, c, x, y, clip);
+    }
+    add(C::UiBlitCUs, started.elapsed().as_micros() as u64);
+    *data = scratch.data;
 }
 
 /// Copy `src` to `dst` at (x, y), only inside `clip` (device px).
