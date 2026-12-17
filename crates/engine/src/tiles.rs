@@ -3,7 +3,8 @@
 //! Desktop: `RH_TILES=1` turns the tiles work on and `RH_TILES_NO_<FEATURE>=1`
 //! turns one feature off again. Android (`adb shell setprop`):
 //! `debug.rabbithole.tiles` = 1 and `debug.rabbithole.tno_<feature>` = 1
-//! (lowercase; names stay under the 31 character property limit).
+//! (lowercase; names stay under the 31 character property limit). Opt-in
+//! features use `RH_TILES_<FEATURE>=1` / `debug.rabbithole.ton_<feature>` = 1.
 //! Answers are read once and kept for the life of the process; tests can force
 //! the master switch with [`set_test_override`].
 
@@ -33,6 +34,11 @@ fn read_off(name: &str) -> bool {
     property_is_one(&format!("debug.rabbithole.tno_{}", name.to_ascii_lowercase()))
 }
 
+#[cfg(target_os = "android")]
+fn read_on(name: &str) -> bool {
+    property_is_one(&format!("debug.rabbithole.ton_{}", name.to_ascii_lowercase()))
+}
+
 #[cfg(not(target_os = "android"))]
 fn read_master() -> bool {
     std::env::var("RH_TILES").is_ok_and(|v| v == "1")
@@ -41,6 +47,11 @@ fn read_master() -> bool {
 #[cfg(not(target_os = "android"))]
 fn read_off(name: &str) -> bool {
     std::env::var(format!("RH_TILES_NO_{}", name.to_ascii_uppercase())).is_ok_and(|v| v == "1")
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_on(name: &str) -> bool {
+    std::env::var(format!("RH_TILES_{}", name.to_ascii_uppercase())).is_ok_and(|v| v == "1")
 }
 
 /// Is the tiles work on?
@@ -58,6 +69,13 @@ pub fn enabled() -> bool {
 /// on and the feature is not switched off?
 pub fn feature(name: &str) -> bool {
     enabled() && !read_off(name)
+}
+
+/// Is the opt-in `feature` on: the master switch is on and the feature is
+/// asked for (`RH_TILES_<FEATURE>=1`, Android `debug.rabbithole.ton_<feature>` = 1)?
+/// For tiles features measured as a loss on some machines.
+pub fn opt_in(name: &str) -> bool {
+    enabled() && read_on(name)
 }
 
 /// Tests: force the switch (`None`: read the environment again).

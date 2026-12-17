@@ -1,6 +1,6 @@
 //! Window damage for presenting only what changed (`RH_TILES=1`, off with
-//! `RH_TILES_NO_DAMAGE=1`; Android `debug.rabbithole.tiles` and
-//! `debug.rabbithole.tno_damage`).
+//! `RH_TILES_NO_DAMAGE=1`; Android: opt-in with `debug.rabbithole.tiles` and
+//! `debug.rabbithole.ton_damage`).
 //!
 //! The UI repaints its whole canvas every redraw, so what changed is found
 //! by comparing the new canvas with the one presented before it: the
@@ -43,10 +43,16 @@ pub(crate) fn union(a: Damage, b: Damage) -> Damage {
     Some(a?.union(b?))
 }
 
-/// Whether presenting with damage is on.
+/// Whether presenting with damage is on. On Android it is opt-in
+/// (`debug.rabbithole.ton_damage` = 1): on the A50 a dirty rectangle made
+/// `ANativeWindow_lock` cost about 5 ms more per frame than the swizzle it saved.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| rabbithole_engine::tiles::feature("DAMAGE"))
+    #[cfg(target_os = "android")]
+    let on = || rabbithole_engine::tiles::opt_in("DAMAGE");
+    #[cfg(not(target_os = "android"))]
+    let on = || rabbithole_engine::tiles::feature("DAMAGE");
+    *ON.get_or_init(on)
 }
 
 /// The last canvas handed to the window, to compare the next one with.
