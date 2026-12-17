@@ -3131,6 +3131,15 @@ pub(crate) mod tests {
         format!("<!doctype html><body style='margin:0'>{body}</body>")
     }
 
+    /// The last frame of a run that ends after a second without another.
+    #[cfg(target_os = "linux")]
+    fn settled(rx: &Received, mut frame: Frame) -> Frame {
+        while let Some(FromContent::Frame(f)) = until(rx, 1, |m| matches!(m, FromContent::Frame(_))) {
+            frame = f;
+        }
+        frame
+    }
+
     #[cfg(target_os = "linux")]
     fn next_frame(rx: &Received, secs: u64, mut pred: impl FnMut(&Frame) -> bool) -> Frame {
         match until(rx, secs, |m| matches!(m, FromContent::Frame(f) if pred(f))) {
@@ -3148,6 +3157,8 @@ pub(crate) mod tests {
         load(&handle, &bands("#f00"));
         let red = Color::rgb(255, 0, 0).to_u32();
         let first = next_frame(&rx, 60, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(red));
+        // The margin's tiles come from the background in follow-up frames: take the settled one.
+        let first = settled(&rx, first);
         let t1 = first.tiles.as_ref().unwrap();
         assert!(t1.valid() && t1.updates.len() >= 4, "{} tiles", t1.updates.len());
         assert_eq!(first.canvas.width, 0, "a tile frame carries no canvas");
@@ -3157,6 +3168,7 @@ pub(crate) mod tests {
         handle.send(ToContent::Eval("document.getElementById('top').style.background='#00f'".into()));
         let blue = Color::rgb(0, 0, 255).to_u32();
         let second = next_frame(&rx, 30, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(blue));
+        let second = settled(&rx, second);
         let t2 = second.tiles.as_ref().unwrap();
         assert_eq!(t1.updates.len(), t2.updates.len());
         let mut same = 0;
