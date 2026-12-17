@@ -807,7 +807,11 @@ impl Worker {
         let st = if self.active { scrollstats::start() } else { None };
         // A tab nobody sees paints nothing: its animations step at the throttled rate.
         if !self.active && !anim_throttle_off() { page.anim.throttle_ms = ANIM_QUIET_MS; }
-        page.anim.pace_ms = anim_pace_ms(self.config.embedding.is_some(), self.interacted, embed_anim_fps());
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let embedded = self.config.embedding.is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        let embedded = false;
+        page.anim.pace_ms = anim_pace_ms(embedded, self.interacted, embed_anim_fps());
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {
@@ -4199,8 +4203,22 @@ mod settle_tests {
     }
 
     #[test]
+    fn embedded_animation_cap_defaults_to_30_fps_and_can_be_overridden() {
+        assert_eq!(parse_embed_fps(None), Some(30.0));
+        assert_eq!(parse_embed_fps(Some("")), Some(30.0));
+        assert_eq!(parse_embed_fps(Some("20")), Some(20.0));
+        assert_eq!(parse_embed_fps(Some("0")), None);
+        assert_eq!(parse_embed_fps(Some("off")), None);
+        assert_eq!(parse_embed_fps(Some("junk")), Some(30.0));
+        // Cross-origin embedded, untouched: the default pace; nothing else.
+        assert!((anim_pace_ms(true, false, parse_embed_fps(None)) - 1000.0 / 30.0).abs() < 1e-9);
+        assert_eq!(anim_pace_ms(false, false, parse_embed_fps(None)), 0.0);
+        assert_eq!(anim_pace_ms(true, true, parse_embed_fps(None)), 0.0);
+    }
+
+    #[test]
     fn animation_pace_applies_only_to_untouched_embedded_frames_when_set() {
-        assert_eq!(anim_pace_ms(true, false, None), 0.0, "off by default");
+        assert_eq!(anim_pace_ms(true, false, None), 0.0, "off when the setting is off");
         assert_eq!(anim_pace_ms(false, false, Some(30.0)), 0.0, "top-level pages are never paced");
         assert_eq!(anim_pace_ms(true, true, Some(30.0)), 0.0, "interaction lifts the cap");
         assert!((anim_pace_ms(true, false, Some(30.0)) - 33.333).abs() < 0.01);
@@ -4280,16 +4298,31 @@ fn anim_pace_ms(embedded: bool, interacted: bool, fps: Option<f64>) -> f64 {
     }
 }
 
-/// Opt-in cap on the frame rate of animations in embedded frames nobody has
-/// interacted with: `RH_EMBED_ANIM_FPS=30`, or on Android
-/// `setprop debug.rabbithole.embedfps 30` before the frame starts. Off by default.
+/// Frame rate of CSS animations in embedded frames nobody has interacted
+/// with, when nothing overrides it.
+const EMBED_ANIM_FPS: f64 = 30.0;
+
+/// The cap for `setting` (`RH_EMBED_ANIM_FPS`, or on Android the property
+/// `debug.rabbithole.embedfps`): unset or empty is the default, `0` or
+/// `off` turns it off, a number of at least 1 replaces it.
+fn parse_embed_fps(setting: Option<&str>) -> Option<f64> {
+    match setting.map(str::trim) {
+        None | Some("") => Some(EMBED_ANIM_FPS),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => None,
+        Some(v) => v.parse::<f64>().ok().filter(|f| *f >= 1.0).or(Some(EMBED_ANIM_FPS)),
+    }
+}
+
+/// Cap on CSS animation steps in embedded frames nobody has interacted with
+/// (30 fps unless overridden). Video, media and animated images are not
+/// stepped by it.
 fn embed_anim_fps() -> Option<f64> {
     static FPS: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *FPS.get_or_init(|| {
         let v = std::env::var("RH_EMBED_ANIM_FPS").ok();
         #[cfg(target_os = "android")]
         let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.embedfps")));
-        v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|f| *f >= 1.0)
+        parse_embed_fps(v.as_deref())
     })
 }
 

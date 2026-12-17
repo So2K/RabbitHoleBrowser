@@ -124,3 +124,32 @@ fn a_focused_iframe_with_a_video_keeps_the_layer() {
     let last = settle(&rx, Duration::from_millis(700), Duration::from_secs(5)).unwrap_or(last);
     assert_eq!(last.video.len(), 1);
 }
+
+/// The default 30 fps cap steps CSS animations only: every picture a video
+/// gets in an untouched embedded frame still produces a frame, at once.
+#[test]
+fn embedded_untouched_frame_delivers_every_video_picture_under_the_animation_cap() {
+    let (sink, rx) = sink();
+    let mut cfg = config(ViewSize::new(800, 600, 1.0));
+    cfg.embedding = Some(crate::gui::ipc::embedding::Embedding {
+        partition: 1, ancestors: vec!["https://parent.test".into()], scripts_disabled: false, forms_disabled: false, frame_policy: vec![],
+    });
+    let h = ContentHandle::spawn(1, 1, cfg, sink.clone());
+    h.send(ToContent::SetActive(true));
+    load(&h, "<style>*{margin:0}video{display:block;width:320px;height:180px}\
+        @keyframes s{from{width:10px}to{width:200px}}#a{height:10px;background:#00f;animation:s 5s linear infinite}</style>\
+        <video id=v muted></video><div id=a></div>");
+    wait_for(&rx, 1, Duration::from_secs(20), is_frame).expect("first frame");
+    std::thread::sleep(Duration::from_millis(500));
+    let first = play(&h, &rx, false);
+    assert_eq!(first.video.len(), 1);
+    // One picture at a time, at video rate: each must come back as a frame
+    // (the animation cap would allow one per 33 ms at most).
+    let mut delivered = 0;
+    for i in 0..30u8 {
+        h.send(ToContent::TestVideoFrame { id: "v".into(), in_frame: false, phase: 1 + i % 3 });
+        if wait_for(&rx, 1, Duration::from_millis(500), is_frame).is_some() { delivered += 1; }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    assert!(delivered >= 28, "{delivered} of 30 pictures produced a frame");
+}

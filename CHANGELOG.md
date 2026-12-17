@@ -6,6 +6,14 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.75
+
+Decorative animations inside embedded frames you have not interacted with
+(for example an animated background in an advertisement or widget from
+another site) run at up to 30 frames per second, to save battery. Touching
+or typing in the frame lifts the limit. Video, audio and animated pictures
+are not limited, and neither is the page itself.
+
 ## 0.2.74
 
 Settings has a "Performance overlay" switch (off by default). When it is
