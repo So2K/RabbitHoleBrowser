@@ -62,6 +62,10 @@ enum Outbound {
     /// stays occupied through delivery and until the compositor releases it.
     #[cfg(target_os = "macos")]
     Frame { route: PixelRoute, canvas: Arc<Pixels>, payload: Vec<u8> },
+    /// The changed tiles of a tile frame, streamed into one credit before
+    /// the message that names them.
+    #[cfg(target_os = "macos")]
+    Tiles { route: PixelRoute, tiles: Vec<crate::gui::content::TileBuf>, payload: Vec<u8> },
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,17 +86,25 @@ impl Out {
 /// applies backpressure to the writer (or to the video pump).
 #[cfg(target_os = "macos")]
 fn send_pixels(channel: &Channel, route: PixelRoute, bytes: &[u8]) -> bool {
-    let Ok(total) = u32::try_from(bytes.len()) else { return false };
+    send_pixel_parts(channel, route, bytes.len(), &[bytes])
+}
+
+/// One image made of consecutive `parts` (`total` bytes), as chunks.
+#[cfg(target_os = "macos")]
+fn send_pixel_parts(channel: &Channel, route: PixelRoute, total: usize, parts: &[&[u8]]) -> bool {
+    let Ok(total) = u32::try_from(total) else { return false };
     let mut writer = Writer { buf: Vec::with_capacity(super::protocol::MAX_PIXEL_MESSAGE) };
     let mut offset = 0;
-    for data in bytes.chunks(super::pixel_chunks::MAX_CHUNK) {
-        writer.buf.clear();
-        super::protocol::PixelChunk { route, total, offset, data }.encode(&mut writer);
-        if channel.send(super::protocol::KIND_PIXEL_CHUNK, &writer.buf, &[]).is_err() {
-            channel.shutdown();
-            return false;
+    for bytes in parts {
+        for data in bytes.chunks(super::pixel_chunks::MAX_CHUNK) {
+            writer.buf.clear();
+            super::protocol::PixelChunk { route, total, offset, data }.encode(&mut writer);
+            if channel.send(super::protocol::KIND_PIXEL_CHUNK, &writer.buf, &[]).is_err() {
+                channel.shutdown();
+                return false;
+            }
+            offset += data.len() as u32;
         }
-        offset += data.len() as u32;
     }
     true
 }
@@ -199,7 +211,7 @@ impl FdLink {
             // A timed-out request can still consume the last frame slot.
             // Wait for its reply to be accounted for before asking again.
             #[cfg(target_os = "macos")]
-            if matches!(free, Some((_, _, BUFFER_FRAME, 0))) && waiting.values().any(|w| w.abandoned && w.free == free) {
+            if matches!(free, Some((_, _, BUFFER_FRAME | super::protocol::BUFFER_TILES, 0))) && waiting.values().any(|w| w.abandoned && w.free == free) {
                 return None;
             }
             waiting.insert(id, FdWaiter { tx, abandoned: false, free });
@@ -1117,14 +1129,19 @@ struct FrameCredit {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Default)]
 struct FrameCredits {
+    /// `BUFFER_FRAME` (canvases) or `BUFFER_TILES` (the tiles of a frame).
+    kind: u8,
     slots: Mutex<Vec<FrameCredit>>,
     released: Condvar,
 }
 
 #[cfg(target_os = "macos")]
 impl FrameCredits {
+    fn new(kind: u8) -> Self {
+        Self { kind, slots: Mutex::new(Vec::new()), released: Condvar::new() }
+    }
+
     fn release(&self, id: u32) {
         if let Some(slot) = lock(&self.slots).iter_mut().find(|s| s.id == id) {
             slot.busy = false;
@@ -1143,7 +1160,7 @@ impl FrameCredits {
         loop {
             slots.retain(|s| {
                 if s.busy || fits(s.capacity, bytes) { return true; }
-                out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer: s.id });
+                out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: self.kind, stream: 0, buffer: s.id });
                 false
             });
             if let Some(slot) = slots.iter_mut().find(|s| !s.busy) {
@@ -1155,7 +1172,7 @@ impl FrameCredits {
                 // can still deliver releases while we wait for the grant.
                 let extra = slots.len() >= MAX_BUFFERS;
                 drop(slots);
-                if let Some(id) = FD_LINK.get()?.credit(tab, epoch, BUFFER_FRAME, 0, bytes) {
+                if let Some(id) = FD_LINK.get()?.credit(tab, epoch, self.kind, 0, bytes) {
                     lock(&self.slots).push(FrameCredit { id, capacity: bytes, busy: true });
                     return Some(id);
                 }
@@ -1535,10 +1552,11 @@ struct TabCtx {
     inbox: Sender<Inbox>,
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pool: Mutex<Pool>,
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     tiles: Mutex<super::tile_pool::TileSender>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
+    #[cfg(target_os = "macos")]
+    tile_credits: FrameCredits,
     busy: Arc<AtomicU64>,
     last_busy: AtomicU64,
     video: Arc<VideoState>,
@@ -1628,7 +1646,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(any(target_os = "linux", target_os = "android"))] tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1722,7 +1740,7 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
 /// into free slots of the tab's tile buffers (asking for another buffer when
 /// they do not fit). False: nothing was sent (no room, or the message cannot
 /// be queued): the caller sends the whole canvas.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
     use super::tile_pool::{max_grants, Need, GRANT_BYTES};
     let Some(tiles) = &frame.tiles else { return false };
@@ -1764,6 +1782,45 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
     }
 }
 
+/// The macOS form: the changed tiles are streamed as chunks into one credit
+/// of the browser's, and the message that names them follows in order. False:
+/// nothing was sent (no credit, too many changes): the caller sends the canvas.
+#[cfg(target_os = "macos")]
+fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
+    let Some(tiles) = &frame.tiles else { return false };
+    let prepared = match lock(&ctx.tiles).prepare_chunked(tiles, &mut |bytes| ctx.tile_credits.acquire(out, tab, epoch, bytes)) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    let mut w = Writer::new();
+    write_frame_metadata(&mut w, frame, video);
+    let credit = prepared.credit;
+    let pixels = prepared.pixels;
+    let prepared = prepared.prepared;
+    super::codec::encode_tiles(&tiles.tree, &prepared.wire, &mut w);
+    if w.buf.len() > super::transport::MAX_PAYLOAD - 64 {
+        if let Some(id) = credit { ctx.tile_credits.release(id); }
+        return false;
+    }
+    let written = pixels.len() * crate::gui::content::tiles::TILE_BYTES;
+    let payload = to_bytes(&ToBrowser::TileFrame { tab, epoch, meta: w.buf });
+    let sent = match credit {
+        // The writer emits the chunks and the message in FIFO order with the tab's other messages.
+        Some(buffer) => {
+            let route = PixelRoute { tab, epoch, kind: super::protocol::BUFFER_TILES, stream: 0, buffer };
+            out.0.send(Outbound::Tiles { route, tiles: pixels, payload }).is_ok()
+        }
+        None => out.0.send(Outbound::Control(payload)).is_ok(),
+    };
+    if sent {
+        lock(&ctx.tiles).commit(prepared);
+        crate::gui::scrollstats::add(crate::gui::scrollstats::C::CopyBytes, written as u64);
+    } else if let Some(id) = credit {
+        ctx.tile_credits.release(id);
+    }
+    sent
+}
+
 /// Reserve the frame storage before handing the result to the writer.
 fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     // The browser composites the video: it gets the plane with the frame and
@@ -1772,7 +1829,6 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
     if frame.tiles.is_some() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
         if send_tile_frame(out, ctx, tab, epoch, &frame, video.as_ref()) {
             return;
         }
@@ -1837,6 +1893,16 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
                     std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), std::mem::size_of_val(pixels))
                 };
                 if !send_pixels(&channel, route, bytes) { return; }
+                payload
+            }
+            #[cfg(target_os = "macos")]
+            Outbound::Tiles { route, tiles, payload } => {
+                let parts: Vec<&[u8]> = tiles.iter().map(|t| {
+                    let px = t.as_slice();
+                    // SAFETY: an initialized u32 slice viewed as its bytes; the tiles are immutable and live until the send returns.
+                    unsafe { std::slice::from_raw_parts(px.as_ptr().cast::<u8>(), std::mem::size_of_val(px)) }
+                }).collect();
+                if !send_pixel_parts(&channel, route, tiles.len() * crate::gui::content::tiles::TILE_BYTES, &parts) { return; }
                 payload
             }
         };
@@ -1945,9 +2011,6 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
-    // Only Linux and Android renderers have a tile wire so far: elsewhere frames carry canvases.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    crate::gui::content::disable_tile_transport();
     #[cfg(target_os = "android")]
     if crate::lab::isolated_browser() {
         rabbithole_engine::script::disable_avc_in_isolated_renderer();
@@ -2054,6 +2117,8 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             ToRenderer::ToTab { tab, epoch, msg } => proc.to_tab(tab, epoch, msg),
             ToRenderer::Release { tab, epoch, buffer } => {
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
+                    #[cfg(target_os = "macos")]
+                    ctx.tile_credits.release(buffer);
                     #[cfg(any(target_os = "linux", windows))]
                     lock(&ctx.pool).release(buffer);
                     #[cfg(target_os = "android")]
@@ -2068,20 +2133,17 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                 }
             }
             ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
+                #[cfg(not(target_os = "macos"))]
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     lock(&ctx.tiles).release(buffer, &slots);
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                #[cfg(target_os = "macos")]
                 let _ = (tab, epoch, buffer, slots);
             }
             ToRenderer::ResyncTiles { tab, epoch } => {
-                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     lock(&ctx.tiles).resync();
                 }
-                #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                let _ = (tab, epoch);
             }
             ToRenderer::Granted { id, buffer } => {
                 // A descriptor is attached when granted; any other is closed with the message.

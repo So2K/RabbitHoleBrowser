@@ -1,4 +1,11 @@
-//! Tiles between a renderer process and the browser (Linux, Android).
+//! Tiles between a renderer process and the browser (Linux, Android,
+//! Windows, macOS).
+//!
+//! macOS has no shared memory: the changed tiles of a frame travel as pixel
+//! chunks into one browser-owned credit (`BUFFER_TILES`) and a tile's "slot"
+//! is its position in that credit. The browser copies them out as on
+//! Android and gives the credit back at once. Linux alone shows the slots
+//! themselves; Android, Windows and macOS copy.
 //!
 //! The browser grants a tab pools of tile slots in shared memory
 //! (`BUFFER_TILES`, [`TILE_BYTES`] per slot). The renderer ([`TileSender`])
@@ -21,6 +28,9 @@
 //! was granted, a slot in use is never accepted again, generations never go
 //! back, and the pixels may change under the browser (a torn tile).
 
+// macOS has no shared-memory slots: that side of this module is unused there.
+#![cfg_attr(target_os = "macos", allow(dead_code))]
+
 use super::codec::{WireTile, WireTileData};
 use super::shm::SharedBuffer;
 use crate::gui::content::tiles::{LayerTree, TileBuf, TileData, TileKey, TileUpdate, TiledFrame, TILE_BYTES, TILE_PIXELS};
@@ -35,6 +45,11 @@ use std::sync::{Arc, Mutex};
 pub(super) const SLOTS_PER_GRANT: usize = if cfg!(target_os = "android") { 64 } else { 128 };
 pub(super) const GRANT_BYTES: usize = SLOTS_PER_GRANT * TILE_BYTES;
 pub(super) const MAX_GRANTS: usize = 3;
+
+/// Bytes of tile copies one macOS tab may hold (its frames hold a few
+/// windows of tiles).
+#[cfg(target_os = "macos")]
+const MAC_TILE_BYTES: usize = 192 << 20;
 
 /// The browser gives slots back: the buffer and the slots of it.
 pub(super) type Release = Arc<dyn Fn(u32, &[u32]) + Send + Sync>;
@@ -65,6 +80,29 @@ pub(super) struct Prepared {
     reserved: Vec<(u32, u32)>,
     /// What the browser holds once the frame arrives.
     next: HashMap<TileKey, u64>,
+}
+
+/// macOS: a tile frame prepared for chunks: the changed tiles in slot order
+/// and the credit they go to.
+#[cfg(target_os = "macos")]
+pub(super) struct ChunkedPrepared {
+    pub prepared: Prepared,
+    pub pixels: Vec<TileBuf>,
+    pub credit: Option<u32>,
+}
+
+/// The slots a tile frame names: how many, and the buffer of the first.
+#[cfg(target_os = "macos")]
+pub(super) fn named_slots(wire: &[WireTile]) -> (usize, Option<u32>) {
+    let mut n = 0;
+    let mut first = None;
+    for t in wire {
+        if let WireTileData::Slot { buffer, .. } = t.data {
+            n += 1;
+            first.get_or_insert(buffer);
+        }
+    }
+    (n, first)
 }
 
 /// Why a frame could not be prepared.
@@ -143,6 +181,35 @@ impl TileSender {
                 }
             };
             p.wire.push(WireTile { key: u.key, gen: u.gen, data });
+        }
+        Ok(p)
+    }
+
+    /// macOS: choose the tiles of `frame` the browser lacks and their
+    /// positions in one credit. `credit(bytes)` asks for it (not called when
+    /// nothing changed). The pixels go out as chunks of that credit.
+    #[cfg(target_os = "macos")]
+    pub fn prepare_chunked(&mut self, frame: &TiledFrame, credit: &mut dyn FnMut(usize) -> Option<u32>) -> Result<ChunkedPrepared, Need> {
+        let want = frame.updates.iter().filter(|u| matches!(u.data, TileData::Pixels(_)) && self.sent.get(&u.key) != Some(&u.gen)).count();
+        if want > SLOTS_PER_GRANT || max_grants() == 0 {
+            return Err(Need::Full);
+        }
+        let id = if want > 0 { Some(credit(GRANT_BYTES).ok_or(Need::Full)?) } else { None };
+        let mut p = ChunkedPrepared { prepared: Prepared { wire: Vec::with_capacity(frame.updates.len()), reserved: Vec::new(), next: HashMap::with_capacity(frame.updates.len()) }, pixels: Vec::with_capacity(want), credit: id };
+        for u in &frame.updates {
+            p.prepared.next.insert(u.key, u.gen);
+            let held = self.sent.get(&u.key) == Some(&u.gen);
+            let data = match &u.data {
+                _ if held => WireTileData::Unchanged,
+                TileData::Unchanged => WireTileData::Unchanged,
+                TileData::Solid(c) => WireTileData::Solid(*c),
+                TileData::Pixels(px) => {
+                    let slot = p.pixels.len() as u32;
+                    p.pixels.push(px.clone());
+                    WireTileData::Slot { buffer: id.expect("a credit for the changed tiles"), slot }
+                }
+            };
+            p.prepared.wire.push(WireTile { key: u.key, gen: u.gen, data });
         }
         Ok(p)
     }
@@ -230,6 +297,17 @@ impl TileMem {
         self.used.load(Ordering::Relaxed)
     }
 
+    /// Copy one tile of `px` (exactly a tile's pixels); `None` over the limit.
+    #[cfg(target_os = "macos")]
+    fn copy_words(&self, px: &[u32]) -> Option<TileBuf> {
+        self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(TILE_BYTES).filter(|sum| *sum <= self.limit)).ok()?;
+        let mut tile = PooledTile { px: lock(&self.spare).pop().unwrap_or_default(), mem: self.clone() };
+        tile.px.clear();
+        tile.px.try_reserve_exact(TILE_PIXELS).ok()?;
+        tile.px.extend_from_slice(px);
+        TileBuf::view(Arc::new(tile), 0)
+    }
+
     /// Copy the tile at byte `offset` of `buf`; `None` over the limit.
     fn copy(&self, buf: &SharedBuffer, offset: usize) -> Option<TileBuf> {
         self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(TILE_BYTES).filter(|sum| *sum <= self.limit)).ok()?;
@@ -286,7 +364,9 @@ impl Default for Mode {
     fn default() -> Mode {
         #[cfg(target_os = "linux")]
         return Mode::Views;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        return Mode::Copy(TileMem::new(Arc::default(), MAC_TILE_BYTES));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Mode::Copy(TileMem::default())
     }
 }
@@ -353,83 +433,124 @@ impl TileMirror {
     /// Take a tile frame: the frame's tiles with `Unchanged` resolved, and
     /// whether some could not be (the renderer must send everything again).
     pub fn apply(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], release: &Release) -> Result<(TiledFrame, bool), Violation> {
-        let mut next: HashMap<TileKey, (u64, Held)> = HashMap::with_capacity(wire.len());
-        let mut starved: HashMap<TileKey, u64> = HashMap::new();
-        let mut updates = Vec::with_capacity(wire.len());
-        let mut unresolved = false;
-        let mut used: HashSet<(u32, u32)> = HashSet::new();
-        // Slots copied out, by buffer: given back once the frame is read.
-        let mut freed: Vec<(u32, Vec<u32>)> = Vec::new();
-        for t in wire {
-            let old = self.tiles.get(&t.key);
-            let held = match t.data {
-                WireTileData::Unchanged => match old {
-                    Some((g, h)) if *g == t.gen => Some(h.clone()),
-                    _ if self.starved.get(&t.key) == Some(&t.gen) => {
-                        starved.insert(t.key, t.gen);
-                        None
+        let grants = &self.grants;
+        let mode = &self.mode;
+        let resolved = resolve_frame(&self.tiles, &self.starved, wire, &mut |buffer, slot, freed| {
+            let grant = grants.iter().find(|g| g.id == buffer).ok_or(Violation::Buffer)?;
+            if slot as usize >= grant.buf.len() / TILE_BYTES { return Err(Violation::Slot); }
+            match mode {
+                #[cfg(target_os = "linux")]
+                Mode::Views => {
+                    {
+                        let mut busy = lock(&grant.busy);
+                        if busy[slot as usize] { return Err(Violation::InUse); }
+                        busy[slot as usize] = true;
                     }
-                    _ => {
-                        unresolved = true;
-                        None
-                    }
-                },
-                WireTileData::Solid(c) => {
-                    if old.is_some_and(|(g, _)| *g > t.gen) { return Err(Violation::Generation); }
-                    Some(Held::Solid(c))
+                    let lease: Arc<dyn PixelSource> = Arc::new(SlotLease { grant: grant.clone(), slot, release: release.clone() });
+                    let tile = TileBuf::view(lease, slot as usize * TILE_PIXELS).ok_or(Violation::Slot)?;
+                    Ok(Some(Held::Slot(tile)))
                 }
-                WireTileData::Slot { buffer, slot } => {
-                    if old.is_some_and(|(g, _)| *g > t.gen) { return Err(Violation::Generation); }
-                    let grant = self.grants.iter().find(|g| g.id == buffer).ok_or(Violation::Buffer)?;
-                    if slot as usize >= grant.buf.len() / TILE_BYTES { return Err(Violation::Slot); }
-                    if !used.insert((buffer, slot)) { return Err(Violation::Slot); }
-                    match &self.mode {
-                        #[cfg(target_os = "linux")]
-                        Mode::Views => {
-                            {
-                                let mut busy = lock(&grant.busy);
-                                if busy[slot as usize] { return Err(Violation::InUse); }
-                                busy[slot as usize] = true;
-                            }
-                            let lease: Arc<dyn PixelSource> = Arc::new(SlotLease { grant: grant.clone(), slot, release: release.clone() });
-                            Some(Held::Slot(TileBuf::view(lease, slot as usize * TILE_PIXELS).ok_or(Violation::Slot)?))
-                        }
-                        Mode::Copy(mem) => {
-                            match freed.iter_mut().find(|f| f.0 == buffer) {
-                                Some(f) => f.1.push(slot),
-                                None => freed.push((buffer, vec![slot])),
-                            }
-                            match mem.copy(&grant.buf, slot as usize * TILE_BYTES) {
-                                Some(tile) => Some(Held::Slot(tile)),
-                                None => {
-                                    starved.insert(t.key, t.gen);
-                                    None
-                                }
-                            }
-                        }
+                Mode::Copy(mem) => {
+                    match freed.iter_mut().find(|f| f.0 == buffer) {
+                        Some(f) => f.1.push(slot),
+                        None => freed.push((buffer, vec![slot])),
                     }
+                    Ok(mem.copy(&grant.buf, slot as usize * TILE_BYTES).map(Held::Slot))
                 }
-            };
-            if let Some(h) = held {
-                let data = match &h {
-                    Held::Solid(c) => TileData::Solid(*c),
-                    Held::Slot(b) => TileData::Pixels(b.clone()),
-                };
-                updates.push(TileUpdate { key: t.key, gen: t.gen, data });
-                next.insert(t.key, (t.gen, h));
             }
-        }
-        self.tiles = next;
-        self.starved = starved;
-        for (buffer, slots) in freed {
+        })?;
+        self.finish(tree, resolved, release)
+    }
+
+    fn finish(&mut self, tree: Arc<LayerTree>, r: Resolved, release: &Release) -> Result<(TiledFrame, bool), Violation> {
+        self.tiles = r.next;
+        self.starved = r.starved;
+        for (buffer, slots) in r.freed {
             release(buffer, &slots);
         }
-        let frame = TiledFrame::new(tree, updates);
+        let frame = TiledFrame::new(tree, r.updates);
         if !frame.valid() {
             return Err(Violation::Frame);
         }
-        Ok((frame, unresolved))
+        Ok((frame, r.unresolved))
     }
+
+    /// macOS: take a tile frame whose changed tiles are in `image`, the
+    /// pixels of credit `credit` (slot n is the n-th tile); they are copied
+    /// out, so the credit can go back at once.
+    #[cfg(target_os = "macos")]
+    pub fn apply_image(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], credit: u32, image: &[u32]) -> Result<(TiledFrame, bool), Violation> {
+        let mode = &self.mode;
+        let resolved = resolve_frame(&self.tiles, &self.starved, wire, &mut |buffer, slot, _| {
+            if buffer != credit { return Err(Violation::Buffer); }
+            let start = (slot as usize).checked_mul(TILE_PIXELS).ok_or(Violation::Slot)?;
+            let px = image.get(start..start.checked_add(TILE_PIXELS).ok_or(Violation::Slot)?).ok_or(Violation::Slot)?;
+            let Mode::Copy(mem) = mode;
+            Ok(mem.copy_words(px).map(Held::Slot))
+        })?;
+        let none: Release = Arc::new(|_, _| {});
+        self.finish(tree, resolved, &none)
+    }
+}
+
+/// What a tile frame resolved to.
+struct Resolved {
+    next: HashMap<TileKey, (u64, Held)>,
+    starved: HashMap<TileKey, u64>,
+    updates: Vec<TileUpdate>,
+    unresolved: bool,
+    /// Slots copied out, by buffer: given back once the frame is read.
+    freed: Vec<(u32, Vec<u32>)>,
+}
+
+/// Resolve `wire` against the tiles of the last frame: `Unchanged` comes
+/// from there, a slot from `slot` (None: no memory for it, the tile starves).
+fn resolve_frame(
+    tiles: &HashMap<TileKey, (u64, Held)>,
+    old_starved: &HashMap<TileKey, u64>,
+    wire: &[WireTile],
+    slot: &mut dyn FnMut(u32, u32, &mut Vec<(u32, Vec<u32>)>) -> Result<Option<Held>, Violation>,
+) -> Result<Resolved, Violation> {
+    let mut r = Resolved { next: HashMap::with_capacity(wire.len()), starved: HashMap::new(), updates: Vec::with_capacity(wire.len()), unresolved: false, freed: Vec::new() };
+    let mut used: HashSet<(u32, u32)> = HashSet::new();
+    for t in wire {
+        let old = tiles.get(&t.key);
+        let held = match t.data {
+            WireTileData::Unchanged => match old {
+                Some((g, h)) if *g == t.gen => Some(h.clone()),
+                _ if old_starved.get(&t.key) == Some(&t.gen) => {
+                    r.starved.insert(t.key, t.gen);
+                    None
+                }
+                _ => {
+                    r.unresolved = true;
+                    None
+                }
+            },
+            WireTileData::Solid(c) => {
+                if old.is_some_and(|(g, _)| *g > t.gen) { return Err(Violation::Generation); }
+                Some(Held::Solid(c))
+            }
+            WireTileData::Slot { buffer, slot: n } => {
+                if old.is_some_and(|(g, _)| *g > t.gen) { return Err(Violation::Generation); }
+                if !used.insert((buffer, n)) { return Err(Violation::Slot); }
+                let held = slot(buffer, n, &mut r.freed)?;
+                if held.is_none() {
+                    r.starved.insert(t.key, t.gen);
+                }
+                held
+            }
+        };
+        if let Some(h) = held {
+            let data = match &h {
+                Held::Solid(c) => TileData::Solid(*c),
+                Held::Slot(b) => TileData::Pixels(b.clone()),
+            };
+            r.updates.push(TileUpdate { key: t.key, gen: t.gen, data });
+            r.next.insert(t.key, (t.gen, h));
+        }
+    }
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -474,6 +595,8 @@ mod tests {
         (s, m, log, release)
     }
 
+    // (Views on the mapping: Linux shows slots directly.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_changed_tiles_use_slots_and_slots_come_back_when_views_drop() {
         let (mut s, mut m, log, release) = setup(8);
@@ -530,6 +653,8 @@ mod tests {
         assert_eq!(s.prepare(&frame(&huge, &many)).err(), Some(Need::Full));
     }
 
+    // (Views on the mapping: Linux shows slots directly.)
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_hostile_frame_is_refused_and_unchanged_without_a_tile_asks_for_a_resync() {
         let (_s, mut m, _log, release) = setup(4);
@@ -659,5 +784,110 @@ mod tests {
         assert!(!b.snapshot_range(TILE_BYTES + 2, &mut out[..4]), "not at a word boundary");
         assert!(!b.snapshot_range(usize::MAX - 3, &mut out[..4]), "no overflow");
         assert!(b.snapshot_range(2 * TILE_BYTES, &mut out[..0]), "nothing to copy at the end");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod chunk_tests {
+    use super::*;
+    use crate::gui::content::tiles::{LayerInfo, TileLayerKind};
+    use rabbithole_engine::gfx::Color;
+
+    fn tree() -> Arc<LayerTree> {
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (768, 256), offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE })
+    }
+
+    fn frame(tree: &Arc<LayerTree>, gens: &[(i32, u64, Option<u32>)]) -> TiledFrame {
+        TiledFrame::new(tree.clone(), gens.iter().map(|&(c, g, fill)| TileUpdate {
+            key: TileKey { layer: 0, col: c, row: 0 },
+            gen: g,
+            data: match fill {
+                Some(v) => TileData::Pixels(TileBuf::owned(Arc::new(vec![v; TILE_PIXELS])).unwrap()),
+                None => TileData::Solid(g as u32),
+            },
+        }).collect())
+    }
+
+    struct Cp {
+        pixels: Vec<TileBuf>,
+        credit: Option<u32>,
+        wire: Vec<WireTile>,
+        inner: Prepared,
+    }
+
+    impl Cp {
+        fn new(c: ChunkedPrepared) -> Cp {
+            Cp { pixels: c.pixels, credit: c.credit, wire: c.prepared.wire.clone(), inner: c.prepared }
+        }
+    }
+
+    /// What the browser's credit holds after the renderer streamed `p.pixels`.
+    fn credit_image(p: &Cp) -> Vec<u32> {
+        p.pixels.iter().flat_map(|t| t.as_slice().to_vec()).collect()
+    }
+
+    #[test]
+    fn only_changed_tiles_travel_and_the_browser_resolves_the_rest() {
+        let mut s = TileSender::default();
+        let mut m = TileMirror::default();
+        let t = tree();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut credit = |bytes: usize| { asked.borrow_mut().push(bytes); Some(7) };
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 2, Some(0xbb))]), &mut credit).unwrap());
+        assert_eq!((p.pixels.len(), p.credit), (2, Some(7)));
+        let (got, resync) = m.apply_image(t.clone(), &p.wire, 7, &credit_image(&p)).unwrap();
+        assert!(!resync);
+        let px = |f: &TiledFrame| f.updates.iter().map(|u| match &u.data { TileData::Pixels(b) => b.as_slice()[100], TileData::Solid(c) => *c, TileData::Unchanged => 0 }).collect::<Vec<_>>();
+        assert_eq!(px(&got), vec![0xaa, 1, 0xbb]);
+        let wire1 = p.wire.clone();
+        s.commit(p.inner);
+        // Only tile 2 changes: one tile travels; the others are `Unchanged` and cost no credit bytes.
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        assert_eq!(p.pixels.len(), 1);
+        assert!(matches!(p.wire[0].data, WireTileData::Unchanged) && matches!(p.wire[1].data, WireTileData::Unchanged));
+        let (got2, resync) = m.apply_image(t.clone(), &p.wire, 7, &credit_image(&p)).unwrap();
+        assert!(!resync);
+        assert_eq!(px(&got2), vec![0xaa, 1, 0xcc]);
+        let (TileData::Pixels(a), TileData::Pixels(b)) = (&got.updates[0].data, &got2.updates[0].data) else { panic!() };
+        assert!(a.same(b), "the unchanged tile keeps its copy");
+        s.commit(p.inner);
+        // Nothing changed: no credit is asked for.
+        let before = asked.borrow().len();
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (1, 1, None), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        assert_eq!((p.credit, p.pixels.len(), asked.borrow().len()), (None, 0, before));
+        assert!(asked.borrow().iter().all(|b| *b == GRANT_BYTES));
+        // After a resync everything travels again.
+        s.commit(p.inner);
+        s.resync();
+        let p = Cp::new(s.prepare_chunked(&frame(&t, &[(0, 1, Some(0xaa)), (2, 3, Some(0xcc))]), &mut credit).unwrap());
+        assert_eq!(p.pixels.len(), 2);
+        drop(wire1);
+    }
+
+    #[test]
+    fn a_frame_with_too_many_changes_or_no_credit_is_not_prepared() {
+        let mut s = TileSender::default();
+        let t = tree();
+        let many: Vec<_> = (0..(SLOTS_PER_GRANT as i32 + 1)).map(|c| (c, 1, Some(1))).collect();
+        assert_eq!(s.prepare_chunked(&frame(&t, &many), &mut |_| Some(1)).err(), Some(Need::Full));
+        assert_eq!(s.prepare_chunked(&frame(&t, &[(0, 1, Some(1))]), &mut |_| None).err(), Some(Need::Full));
+    }
+
+    #[test]
+    fn a_hostile_frame_is_refused() {
+        let mut m = TileMirror::default();
+        let t = tree();
+        let image = vec![5u32; 2 * TILE_PIXELS];
+        let key = |c| TileKey { layer: 0, col: c, row: 0 };
+        let w = |c, gen, data| WireTile { key: key(c), gen, data };
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 8, slot: 0 })], 7, &image).err(), Some(Violation::Buffer));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 2 })], 7, &image).err(), Some(Violation::Slot));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 7, slot: 1 })], 7, &image).err(), Some(Violation::Slot));
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: u32::MAX })], 7, &image).err(), Some(Violation::Slot));
+        m.apply_image(t.clone(), &[w(0, 5, WireTileData::Solid(1))], 7, &image).unwrap();
+        assert_eq!(m.apply_image(t.clone(), &[w(0, 4, WireTileData::Solid(1))], 7, &image).err(), Some(Violation::Generation));
+        let (f, resync) = m.apply_image(t.clone(), &[w(0, 5, WireTileData::Unchanged), w(1, 9, WireTileData::Unchanged)], 7, &image).unwrap();
+        assert!(resync);
+        assert_eq!(f.updates.len(), 1);
     }
 }

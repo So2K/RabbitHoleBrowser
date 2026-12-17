@@ -61,6 +61,12 @@ impl SnapshotBudget {
         Self { used: Arc::new(AtomicUsize::new(0)), limit }
     }
 
+    /// The byte counter and its limit, for other holders of browser-side
+    /// copies of renderer pixels (tiles) to count against the same total.
+    pub fn shared(&self) -> (Arc<AtomicUsize>, usize) {
+        (self.used.clone(), self.limit)
+    }
+
     fn reserve(&self, bytes: usize) -> Option<Arc<Slot>> {
         self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(bytes).filter(|sum| *sum <= self.limit)).ok()?;
         let mut slot = Slot { used: self.used.clone(), bytes, pixels: Mutex::new(Some(Vec::new())) };
@@ -161,6 +167,29 @@ impl SharedBuffer {
             pixels.push(pixel);
         }
         Some(Snapshot { pixels, slot: slot.clone() })
+    }
+
+    /// Copy the words `out` holds from byte `offset` of the mapping into
+    /// private memory (one tile of a tile grant). False (nothing copied)
+    /// unless the whole range lies inside the browser's read-only view at a
+    /// word boundary. The renderer may be writing: the copy can tear but
+    /// cannot fault, and nothing read here decides bounds.
+    pub fn snapshot_range(&self, offset: usize, out: &mut [u32]) -> bool {
+        if self.writable {
+            return false;
+        }
+        let Some(end) = out.len().checked_mul(4).and_then(|n| offset.checked_add(n)) else { return false };
+        if offset % 4 != 0 || end > self.len {
+            return false;
+        }
+        let first = offset / 4;
+        for (i, px) in out.iter_mut().enumerate() {
+            // SAFETY: in range of the read-only view (checked above), which
+            // stays mapped and aligned; every bit pattern is a valid pixel and
+            // no Rust reference to external memory is created.
+            *px = unsafe { self.ptr.as_ptr().add(first + i).read_volatile() };
+        }
+        true
     }
 
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
