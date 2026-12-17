@@ -36,7 +36,7 @@ pub mod transport;
 pub mod shm;
 #[cfg(target_os = "macos")]
 mod pixel_chunks;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod tile_pool;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 #[cfg_attr(windows, path = "windows/child.rs")]

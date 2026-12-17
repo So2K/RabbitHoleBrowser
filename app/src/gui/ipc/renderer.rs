@@ -1535,7 +1535,7 @@ struct TabCtx {
     inbox: Sender<Inbox>,
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     pool: Mutex<Pool>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     tiles: Mutex<super::tile_pool::TileSender>,
     #[cfg(target_os = "macos")]
     frame_credits: FrameCredits,
@@ -1628,7 +1628,7 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(target_os = "linux")] tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), #[cfg(any(target_os = "linux", target_os = "android"))] tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::default(), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
@@ -1722,7 +1722,7 @@ fn queue_shared_frame(out: &Out, pool: &Mutex<Pool>, reserved: u32, payload: Vec
 /// into free slots of the tab's tile buffers (asking for another buffer when
 /// they do not fit). False: nothing was sent (no room, or the message cannot
 /// be queued): the caller sends the whole canvas.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame, video: Option<&VideoInfo>) -> bool {
     use super::tile_pool::{max_grants, Need, GRANT_BYTES};
     let Some(tiles) = &frame.tiles else { return false };
@@ -1772,7 +1772,7 @@ fn send_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, mut frame: Frame) {
     let video = std::mem::take(&mut frame.video).into_iter().next().and_then(|layer| ctx.video.attach(layer, out, tab, epoch));
     frame.raster_timing = None;
     if frame.tiles.is_some() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if send_tile_frame(out, ctx, tab, epoch, &frame, video.as_ref()) {
             return;
         }
@@ -1945,8 +1945,8 @@ pub fn main() -> ExitCode {
 
 /// Runs the renderer until the browser closes the channel; the exit code.
 pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
-    // Only Linux renderers have a tile wire so far: elsewhere frames carry canvases.
-    #[cfg(not(target_os = "linux"))]
+    // Only Linux and Android renderers have a tile wire so far: elsewhere frames carry canvases.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     crate::gui::content::disable_tile_transport();
     #[cfg(target_os = "android")]
     if crate::lab::isolated_browser() {
@@ -2068,19 +2068,19 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                 }
             }
             ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     lock(&ctx.tiles).release(buffer, &slots);
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let _ = (tab, epoch, buffer, slots);
             }
             ToRenderer::ResyncTiles { tab, epoch } => {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 if let Some(ctx) = lock(&proc.tabs).get(&(tab, epoch)) {
                     lock(&ctx.tiles).resync();
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let _ = (tab, epoch);
             }
             ToRenderer::Granted { id, buffer } => {

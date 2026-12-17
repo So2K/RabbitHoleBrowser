@@ -118,6 +118,26 @@ impl SharedBuffer {
         unsafe { std::slice::from_raw_parts_mut(self.addr.as_ptr().cast(), self.bytes) }
     }
 
+    /// Copy the words `out` holds from byte `offset` of the mapping into
+    /// private memory (one tile of a tile grant). False (nothing copied)
+    /// unless the whole range lies inside the browser's read-only mapping
+    /// at a word boundary. The renderer may be writing: the copy can tear
+    /// but cannot fault (the object cannot shrink) and nothing read here
+    /// decides bounds.
+    pub fn snapshot_range(&self, offset: usize, out: &mut [u32]) -> bool {
+        if self.writable {
+            return false;
+        }
+        let Some(end) = out.len().checked_mul(4).and_then(|n| offset.checked_add(n)) else { return false };
+        if offset % 4 != 0 || end > self.bytes {
+            return false;
+        }
+        // SAFETY: the source range is inside the mapping (checked above), the
+        // destination is `out`, and the two cannot overlap.
+        unsafe { std::ptr::copy_nonoverlapping(self.addr.as_ptr().cast::<u8>().add(offset), out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
+        true
+    }
+
     pub fn snapshot(&self, bytes: usize, budget: &SnapshotBudget) -> Option<Snapshot> {
         if self.writable || bytes > self.bytes || check_size(bytes).is_err() {
             return None;
@@ -156,6 +176,12 @@ pub struct SnapshotBudget {
 impl SnapshotBudget {
     pub fn new(limit: usize) -> Self {
         Self { used: Arc::new(AtomicUsize::new(0)), limit }
+    }
+
+    /// The byte counter and its limit, for other holders of browser-side
+    /// copies of renderer pixels (tiles) to count against the same total.
+    pub fn shared(&self) -> (Arc<AtomicUsize>, usize) {
+        (self.used.clone(), self.limit)
     }
 
     fn reserve(&self, bytes: usize) -> Option<Arc<Slot>> {

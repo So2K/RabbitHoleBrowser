@@ -308,7 +308,7 @@ struct TabEntry {
     #[cfg(any(target_os = "linux", target_os = "android", windows))]
     buffers: Mutex<Vec<(u32, Arc<SharedBuffer>)>>,
     /// Tile buffers granted to the tab and the tiles its last tile frame listed.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     tiles: Mutex<super::tile_pool::TileMirror>,
     #[cfg(target_os = "macos")]
     buffers: Mutex<Vec<(u32, ChunkGrant<u32>)>>,
@@ -835,7 +835,7 @@ impl Host {
             settings: Mutex::new(config.settings.clone()),
             busy,
             buffers: Mutex::new(Vec::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             tiles: Default::default(),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),
@@ -1537,13 +1537,13 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             if !fds.is_empty() {
                 return false;
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             {
                 let _ = (tab, epoch, meta);
-                // Only Linux renderers send tile frames: no tile pool is ever granted elsewhere.
+                // Only Linux and Android renderers send tile frames: no tile pool is ever granted elsewhere.
                 return false;
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 let Some(entry) = process.entry(tab, epoch) else { return true };
                 return on_tile_frame(process, &entry, tab, epoch, &meta);
@@ -1584,7 +1584,7 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             match kind {
                 BUFFER_FRAME => lock(&entry.buffers).retain(|(id, _)| *id != buffer),
                 BUFFER_VIDEO => entry.videos.free(stream, buffer),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "android"))]
                 super::protocol::BUFFER_TILES => lock(&entry.tiles).remove_grant(buffer),
                 _ => return false,
             }
@@ -1806,7 +1806,7 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
             }
             true
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         super::protocol::BUFFER_TILES => {
             use super::tile_pool::{GRANT_BYTES, MAX_GRANTS};
             // Whole pools of the size the renderer's pool asks for, no more of them than a tab may hold.
@@ -1826,7 +1826,17 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
             match granted {
                 Some((buf, fd)) => {
                     let buffer = next_buffer_id();
-                    lock(&entry.tiles).add_grant(buffer, Arc::new(buf));
+                    {
+                        let mut tiles = lock(&entry.tiles);
+                        // The renderer's memory is never shown directly: changed tiles are
+                        // copied out, counted with the process's other copies.
+                        #[cfg(target_os = "android")]
+                        {
+                            let (used, limit) = process.snapshots.shared();
+                            tiles.copy_into(super::tile_pool::TileMem::new(used, limit));
+                        }
+                        tiles.add_grant(buffer, Arc::new(buf));
+                    }
                     send_granted(process, id, buffer, Some(fd));
                 }
                 None => send_granted(process, id, 0, None),
@@ -1882,7 +1892,7 @@ fn grant_buffer(process: &Arc<Process>, id: u64, tab: u64, epoch: u64, kind: u8,
 #[cfg(any(target_os = "linux", target_os = "android", windows))]
 fn held_bytes(e: &TabEntry) -> usize {
     let frames: usize = lock(&e.buffers).iter().map(|(_, b)| b.len()).sum();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     let frames = frames + lock(&e.tiles).bytes();
     frames
 }
@@ -1891,7 +1901,7 @@ fn held_bytes(e: &TabEntry) -> usize {
 /// renderer broke the protocol. A frame the browser cannot show for a benign
 /// reason (a tile it does not hold) is shown without that tile and the
 /// renderer is asked to send everything again.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch: u64, meta: &[u8]) -> bool {
     use super::codec::decode_tiles;
     let mut reader = Reader::new(meta);
@@ -1906,8 +1916,8 @@ fn on_tile_frame(process: &Arc<Process>, entry: &Arc<TabEntry>, tab: u64, epoch:
         return false;
     }
     let out = process.out.clone();
-    let release: Arc<dyn Fn(u32, u32) + Send + Sync> = Arc::new(move |buffer, slot| {
-        let _ = out.send(Some(to_bytes(&ToRenderer::ReleaseTiles { tab, epoch, buffer, slots: vec![slot] })));
+    let release: super::tile_pool::Release = Arc::new(move |buffer, slots| {
+        let _ = out.send(Some(to_bytes(&ToRenderer::ReleaseTiles { tab, epoch, buffer, slots: slots.to_vec() })));
     });
     let applied = lock(&entry.tiles).apply(Arc::new(tree), &wire, &release);
     let Ok((tiles, resync)) = applied else { return false };
@@ -4361,7 +4371,7 @@ pub(crate) mod tests {
             settings: Mutex::new(ContentSettings::new(true, true, false)),
             busy: Arc::new(AtomicU64::new(0)),
             buffers: Mutex::new(Vec::new()),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             tiles: Default::default(),
             videos: VideoStreams::default(),
             crashed: AtomicBool::new(false),

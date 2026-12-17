@@ -1,4 +1,4 @@
-//! Tiles between a renderer process and the browser (Linux).
+//! Tiles between a renderer process and the browser (Linux, Android).
 //!
 //! The browser grants a tab pools of tile slots in shared memory
 //! (`BUFFER_TILES`, [`TILE_BYTES`] per slot). The renderer ([`TileSender`])
@@ -11,6 +11,12 @@
 //! mirror replaced the tile and no frame on screen shows it), when the
 //! browser sends `ReleaseTiles`.
 //!
+//! Android (and any peer whose memory the browser does not show directly)
+//! works the other way round: the mirror copies each new tile out of its
+//! slot into a private, pooled vector counted in the process's snapshot
+//! budget, and gives the slot back at once, in one `ReleaseTiles` per
+//! buffer. Only the tiles that changed are copied.
+//!
 //! The renderer is not trusted: slots and buffers are checked against what
 //! was granted, a slot in use is never accepted again, generations never go
 //! back, and the pixels may change under the browser (a torn tile).
@@ -20,12 +26,18 @@ use super::shm::SharedBuffer;
 use crate::gui::content::tiles::{LayerTree, TileBuf, TileData, TileKey, TileUpdate, TiledFrame, TILE_BYTES, TILE_PIXELS};
 use crate::gui::content::PixelSource;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Slots in one grant (32 MiB), and most grants a tab holds.
-pub(super) const SLOTS_PER_GRANT: usize = 128;
+/// Slots in one grant, and most grants a tab holds: 32 MiB each on Linux;
+/// 16 MiB on Android (a grant is one ASharedMemory object, at most 48 MiB,
+/// and the process's mapped bytes are limited), up to 192 slots in all.
+pub(super) const SLOTS_PER_GRANT: usize = if cfg!(target_os = "android") { 64 } else { 128 };
 pub(super) const GRANT_BYTES: usize = SLOTS_PER_GRANT * TILE_BYTES;
 pub(super) const MAX_GRANTS: usize = 3;
+
+/// The browser gives slots back: the buffer and the slots of it.
+pub(super) type Release = Arc<dyn Fn(u32, &[u32]) + Send + Sync>;
 
 /// Grants this renderer asks for at most (`RH_TILES_MAX_GRANTS`, a test
 /// knob: 0 sends canvases only).
@@ -163,29 +175,119 @@ impl TileSender {
 struct HostGrant {
     id: u32,
     buf: Arc<SharedBuffer>,
+    /// Slots shown from the mapping (view mode).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     busy: Mutex<Vec<bool>>,
 }
 
 /// One slot the browser shows: the pixels are a window on the mapping, and
 /// dropping the last view gives the slot back to the renderer.
+#[cfg(target_os = "linux")]
 struct SlotLease {
     grant: Arc<HostGrant>,
     slot: u32,
-    release: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    release: Release,
 }
 
+#[cfg(target_os = "linux")]
 impl PixelSource for SlotLease {
     fn pixels(&self) -> &[u32] {
         self.grant.buf.as_slice_u32()
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for SlotLease {
     fn drop(&mut self) {
         if let Some(b) = lock(&self.grant.busy).get_mut(self.slot as usize) {
             *b = false;
         }
-        (self.release)(self.grant.id, self.slot);
+        (self.release)(self.grant.id, &[self.slot]);
+    }
+}
+
+/// Vectors kept for the next copy (the copies in use are all counted, these are not).
+const SPARE_COPIES: usize = 16;
+
+/// Where tile copies are counted and recycled: the bytes held in tiles
+/// copied out of the renderer's memory count against a limit shared with
+/// the process's other private copies of its pixels.
+#[derive(Clone, Default)]
+pub(super) struct TileMem {
+    used: Arc<AtomicUsize>,
+    limit: usize,
+    spare: Arc<Mutex<Vec<Vec<u32>>>>,
+}
+
+impl TileMem {
+    pub fn new(used: Arc<AtomicUsize>, limit: usize) -> TileMem {
+        TileMem { used, limit, spare: Default::default() }
+    }
+
+    /// Bytes counted now.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    /// Copy the tile at byte `offset` of `buf`; `None` over the limit.
+    fn copy(&self, buf: &SharedBuffer, offset: usize) -> Option<TileBuf> {
+        self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(TILE_BYTES).filter(|sum| *sum <= self.limit)).ok()?;
+        // From here the tile's drop gives the charged bytes back.
+        let mut tile = PooledTile { px: lock(&self.spare).pop().unwrap_or_default(), mem: self.clone() };
+        if tile.px.len() != TILE_PIXELS {
+            tile.px.clear();
+            tile.px.try_reserve_exact(TILE_PIXELS).ok()?;
+            tile.px.resize(TILE_PIXELS, 0);
+        }
+        if !buf.snapshot_range(offset, &mut tile.px) {
+            return None;
+        }
+        TileBuf::view(Arc::new(tile), 0)
+    }
+}
+
+/// A tile copied out of a slot; its bytes are counted while it lives.
+struct PooledTile {
+    px: Vec<u32>,
+    mem: TileMem,
+}
+
+impl PixelSource for PooledTile {
+    fn pixels(&self) -> &[u32] {
+        &self.px
+    }
+}
+
+impl Drop for PooledTile {
+    fn drop(&mut self) {
+        self.mem.used.fetch_sub(TILE_BYTES, Ordering::Relaxed);
+        let px = std::mem::take(&mut self.px);
+        if px.len() == TILE_PIXELS {
+            let mut spare = lock(&self.mem.spare);
+            if spare.len() < SPARE_COPIES {
+                spare.push(px);
+            }
+        }
+    }
+}
+
+/// How the browser shows what a slot holds.
+enum Mode {
+    /// Views on the mapping, no copy (all the renderer can do to pixels it
+    /// shares is tear them; Linux).
+    #[cfg(target_os = "linux")]
+    Views,
+    /// Private copies of the changed tiles; slots are released at once.
+    Copy(TileMem),
+}
+
+impl Default for Mode {
+    fn default() -> Mode {
+        #[cfg(target_os = "linux")]
+        return Mode::Views;
+        #[cfg(not(target_os = "linux"))]
+        Mode::Copy(TileMem::default())
     }
 }
 
@@ -194,6 +296,7 @@ impl Drop for SlotLease {
 pub(super) enum Violation {
     Buffer,
     Slot,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     InUse,
     Generation,
     Frame,
@@ -210,9 +313,25 @@ enum Held {
 pub(super) struct TileMirror {
     grants: Vec<Arc<HostGrant>>,
     tiles: HashMap<TileKey, (u64, Held)>,
+    /// Tiles the last frame listed that could not be copied (over the
+    /// memory limit), with their generations: sent `Unchanged` later, they
+    /// stay absent without asking the renderer to send everything again.
+    starved: HashMap<TileKey, u64>,
+    mode: Mode,
 }
 
 impl TileMirror {
+    /// A mirror that copies changed tiles out of the slots (and releases
+    /// them at once), counting the copies in `mem`.
+    pub fn copying(mem: TileMem) -> TileMirror {
+        TileMirror { mode: Mode::Copy(mem), ..Default::default() }
+    }
+
+    /// Switch to copies counted in `mem` (before any tile frame).
+    pub fn copy_into(&mut self, mem: TileMem) {
+        self.mode = Mode::Copy(mem);
+    }
+
     pub fn grants(&self) -> usize {
         self.grants.len()
     }
@@ -233,16 +352,23 @@ impl TileMirror {
 
     /// Take a tile frame: the frame's tiles with `Unchanged` resolved, and
     /// whether some could not be (the renderer must send everything again).
-    pub fn apply(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], release: &Arc<dyn Fn(u32, u32) + Send + Sync>) -> Result<(TiledFrame, bool), Violation> {
+    pub fn apply(&mut self, tree: Arc<LayerTree>, wire: &[WireTile], release: &Release) -> Result<(TiledFrame, bool), Violation> {
         let mut next: HashMap<TileKey, (u64, Held)> = HashMap::with_capacity(wire.len());
+        let mut starved: HashMap<TileKey, u64> = HashMap::new();
         let mut updates = Vec::with_capacity(wire.len());
         let mut unresolved = false;
         let mut used: HashSet<(u32, u32)> = HashSet::new();
+        // Slots copied out, by buffer: given back once the frame is read.
+        let mut freed: Vec<(u32, Vec<u32>)> = Vec::new();
         for t in wire {
             let old = self.tiles.get(&t.key);
             let held = match t.data {
                 WireTileData::Unchanged => match old {
                     Some((g, h)) if *g == t.gen => Some(h.clone()),
+                    _ if self.starved.get(&t.key) == Some(&t.gen) => {
+                        starved.insert(t.key, t.gen);
+                        None
+                    }
                     _ => {
                         unresolved = true;
                         None
@@ -257,13 +383,31 @@ impl TileMirror {
                     let grant = self.grants.iter().find(|g| g.id == buffer).ok_or(Violation::Buffer)?;
                     if slot as usize >= grant.buf.len() / TILE_BYTES { return Err(Violation::Slot); }
                     if !used.insert((buffer, slot)) { return Err(Violation::Slot); }
-                    {
-                        let mut busy = lock(&grant.busy);
-                        if busy[slot as usize] { return Err(Violation::InUse); }
-                        busy[slot as usize] = true;
+                    match &self.mode {
+                        #[cfg(target_os = "linux")]
+                        Mode::Views => {
+                            {
+                                let mut busy = lock(&grant.busy);
+                                if busy[slot as usize] { return Err(Violation::InUse); }
+                                busy[slot as usize] = true;
+                            }
+                            let lease: Arc<dyn PixelSource> = Arc::new(SlotLease { grant: grant.clone(), slot, release: release.clone() });
+                            Some(Held::Slot(TileBuf::view(lease, slot as usize * TILE_PIXELS).ok_or(Violation::Slot)?))
+                        }
+                        Mode::Copy(mem) => {
+                            match freed.iter_mut().find(|f| f.0 == buffer) {
+                                Some(f) => f.1.push(slot),
+                                None => freed.push((buffer, vec![slot])),
+                            }
+                            match mem.copy(&grant.buf, slot as usize * TILE_BYTES) {
+                                Some(tile) => Some(Held::Slot(tile)),
+                                None => {
+                                    starved.insert(t.key, t.gen);
+                                    None
+                                }
+                            }
+                        }
                     }
-                    let lease: Arc<dyn PixelSource> = Arc::new(SlotLease { grant: grant.clone(), slot, release: release.clone() });
-                    Some(Held::Slot(TileBuf::view(lease, slot as usize * TILE_PIXELS).ok_or(Violation::Slot)?))
                 }
             };
             if let Some(h) = held {
@@ -276,6 +420,10 @@ impl TileMirror {
             }
         }
         self.tiles = next;
+        self.starved = starved;
+        for (buffer, slots) in freed {
+            release(buffer, &slots);
+        }
         let frame = TiledFrame::new(tree, updates);
         if !frame.valid() {
             return Err(Violation::Frame);
@@ -314,7 +462,7 @@ mod tests {
         (renderer, Arc::new(browser))
     }
 
-    fn setup(slots: usize) -> (TileSender, TileMirror, Arc<Mutex<Vec<(u32, u32)>>>, Arc<dyn Fn(u32, u32) + Send + Sync>) {
+    fn setup(slots: usize) -> (TileSender, TileMirror, Arc<Mutex<Vec<(u32, u32)>>>, Release) {
         let (r, b) = grant(9, slots);
         let mut s = TileSender::default();
         s.add_grant(9, r);
@@ -322,7 +470,7 @@ mod tests {
         m.add_grant(9, b);
         let log = Arc::new(Mutex::new(Vec::new()));
         let l = log.clone();
-        let release: Arc<dyn Fn(u32, u32) + Send + Sync> = Arc::new(move |b, s| l.lock().unwrap().push((b, s)));
+        let release: Release = Arc::new(move |b, s| l.lock().unwrap().extend(s.iter().map(|s| (b, *s))));
         (s, m, log, release)
     }
 
@@ -404,5 +552,112 @@ mod tests {
         assert!(resync);
         assert_eq!(frame2.updates.len(), 1);
         drop((frame1, frame2));
+    }
+
+    /// Like `setup`, with a mirror that copies tiles (counted against `limit_tiles` tiles).
+    fn setup_copy(slots: usize, limit_tiles: usize) -> (TileSender, TileMirror, TileMem, Arc<Mutex<Vec<(u32, u32)>>>, Release) {
+        let (r, b) = grant(9, slots);
+        let mut s = TileSender::default();
+        s.add_grant(9, r);
+        let mem = TileMem::new(Arc::new(AtomicUsize::new(0)), limit_tiles * TILE_BYTES);
+        let mut m = TileMirror::copying(mem.clone());
+        m.add_grant(9, b);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        let release: Release = Arc::new(move |b, s| l.lock().unwrap().extend(s.iter().map(|s| (b, *s))));
+        (s, m, mem, log, release)
+    }
+
+    #[test]
+    fn copied_tiles_are_private_counted_and_their_slots_are_released_at_once() {
+        let (mut s, mut m, mem, log, release) = setup_copy(8, 8);
+        let t = tree(512, 256);
+        let f1 = frame(&t, &[(0, 0, 1, Some(0xaa)), (1, 0, 2, Some(0xbb))]);
+        let p = s.prepare(&f1).unwrap();
+        let wire1 = p.wire.clone();
+        s.commit(p);
+        let (got1, resync) = m.apply(t.clone(), &wire1, &release).unwrap();
+        assert!(!resync);
+        let px: Vec<u32> = got1.updates.iter().map(|u| match &u.data { TileData::Pixels(b) => b.as_slice()[777], _ => 0 }).collect();
+        assert_eq!(px, vec![0xaa, 0xbb]);
+        assert_eq!(mem.held(), 2 * TILE_BYTES);
+        // Both slots went back when the frame was read, in one call.
+        let mut freed = log.lock().unwrap().clone();
+        freed.sort();
+        assert_eq!(freed, vec![(9, 0), (9, 1)]);
+        let slots: Vec<u32> = freed.iter().map(|x| x.1).collect();
+        s.release(9, &slots);
+        assert_eq!(s.free_slots(), 8);
+        // The renderer reuses a slot: the copy the browser holds does not change.
+        let f2 = frame(&t, &[(0, 0, 1, Some(0xaa)), (1, 0, 3, Some(0xcc))]);
+        let p = s.prepare(&f2).unwrap();
+        assert!(matches!(p.wire[0].data, WireTileData::Unchanged));
+        let wire2 = p.wire.clone();
+        s.commit(p);
+        let (got2, _) = m.apply(t.clone(), &wire2, &release).unwrap();
+        let TileData::Pixels(a) = &got2.updates[0].data else { panic!() };
+        let TileData::Pixels(a1) = &got1.updates[0].data else { panic!() };
+        assert!(a.same(a1), "the unchanged tile is the same copy");
+        assert_eq!(mem.held(), 3 * TILE_BYTES, "two held by the first frame, one new");
+        let TileData::Pixels(b2) = &got2.updates[1].data else { panic!() };
+        assert_eq!(b2.as_slice()[0], 0xcc);
+        let TileData::Pixels(b1) = &got1.updates[1].data else { panic!() };
+        assert_eq!(b1.as_slice()[0], 0xbb, "the old frame still shows the old pixels");
+        drop((got1, got2));
+        assert_eq!(mem.held(), 2 * TILE_BYTES, "the mirror still holds the last frame's tiles");
+        drop(m);
+        assert_eq!(mem.held(), 0);
+    }
+
+    #[test]
+    fn copies_over_the_limit_are_left_out_without_asking_for_everything_again() {
+        let (mut s, mut m, mem, log, release) = setup_copy(8, 1);
+        let t = tree(512, 256);
+        let f1 = frame(&t, &[(0, 0, 1, Some(0xaa)), (1, 0, 2, Some(0xbb))]);
+        let p = s.prepare(&f1).unwrap();
+        let wire1 = p.wire.clone();
+        s.commit(p);
+        let (got1, resync) = m.apply(t.clone(), &wire1, &release).unwrap();
+        assert!(!resync);
+        assert_eq!(got1.updates.len(), 1, "one tile fits, the other is left out");
+        assert_eq!(mem.held(), TILE_BYTES);
+        assert_eq!(log.lock().unwrap().len(), 2, "both slots are released all the same");
+        // Next frame: both tiles `Unchanged` (the renderer thinks the browser holds both).
+        let f2 = frame(&t, &[(0, 0, 1, Some(0xaa)), (1, 0, 2, Some(0xbb))]);
+        let p = s.prepare(&f2).unwrap();
+        assert!(p.wire.iter().all(|w| matches!(w.data, WireTileData::Unchanged)));
+        let wire2 = p.wire.clone();
+        let (got2, resync) = m.apply(t.clone(), &wire2, &release).unwrap();
+        assert!(!resync, "a tile left out for memory is not asked for again");
+        assert_eq!(got2.updates.len(), 1);
+    }
+
+    #[test]
+    fn a_hostile_frame_is_refused_in_copy_mode_too() {
+        let (_s, mut m, _mem, _log, release) = setup_copy(4, 8);
+        let t = tree(512, 256);
+        let key = |c| TileKey { layer: 0, col: c, row: 0 };
+        let w = |c, gen, data| WireTile { key: key(c), gen, data };
+        assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 3, slot: 0 })], &release).err(), Some(Violation::Buffer));
+        assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 9, slot: 4 })], &release).err(), Some(Violation::Slot));
+        assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 9, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 9, slot: 1 })], &release).err(), Some(Violation::Slot));
+        let (_f, resync) = m.apply(t.clone(), &[w(0, 5, WireTileData::Slot { buffer: 9, slot: 0 })], &release).unwrap();
+        assert!(!resync);
+        assert_eq!(m.apply(t.clone(), &[w(0, 4, WireTileData::Solid(1))], &release).err(), Some(Violation::Generation));
+        // A slot named again is simply copied again: the browser holds no slot.
+        assert!(m.apply(t.clone(), &[w(0, 6, WireTileData::Slot { buffer: 9, slot: 0 })], &release).is_ok());
+    }
+
+    #[test]
+    fn a_range_snapshot_stays_inside_the_mapping() {
+        let (mut r, b) = grant(1, 2);
+        r.as_mut_slice_u32()[TILE_PIXELS + 5] = 0x1234;
+        let mut out = vec![0u32; TILE_PIXELS];
+        assert!(b.snapshot_range(TILE_BYTES, &mut out));
+        assert_eq!(out[5], 0x1234);
+        assert!(!b.snapshot_range(TILE_BYTES + 4, &mut out), "runs past the end");
+        assert!(!b.snapshot_range(TILE_BYTES + 2, &mut out[..4]), "not at a word boundary");
+        assert!(!b.snapshot_range(usize::MAX - 3, &mut out[..4]), "no overflow");
+        assert!(b.snapshot_range(2 * TILE_BYTES, &mut out[..0]), "nothing to copy at the end");
     }
 }

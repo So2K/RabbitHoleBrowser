@@ -184,6 +184,21 @@ impl SharedBuffer {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr() as *const u8, self.len) }
     }
 
+    /// Copy the words `out` holds from byte `offset` of the mapping into
+    /// private memory. False (nothing copied) unless the whole range lies
+    /// inside the mapping at a word boundary. The peer may be writing: the
+    /// copy can tear, never fault, and nothing read here decides bounds.
+    pub fn snapshot_range(&self, offset: usize, out: &mut [u32]) -> bool {
+        let Some(end) = out.len().checked_mul(4).and_then(|n| offset.checked_add(n)) else { return false };
+        if offset % 4 != 0 || end > self.len {
+            return false;
+        }
+        // SAFETY: the source range is inside the mapping (checked above), the
+        // destination is `out`, and the two cannot overlap.
+        unsafe { std::ptr::copy_nonoverlapping(self.ptr.as_ptr().add(offset), out.as_mut_ptr().cast::<u8>(), out.len() * 4) };
+        true
+    }
+
     /// Write access as bytes. Panics on a read-only mapping.
     pub fn as_mut_bytes(&mut self) -> &mut [u8] {
         assert!(self.writable, "read-only shared buffer");
