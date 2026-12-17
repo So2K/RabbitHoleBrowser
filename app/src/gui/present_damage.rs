@@ -46,7 +46,7 @@ pub(crate) fn union(a: Damage, b: Damage) -> Damage {
 /// Whether presenting with damage is on.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::gui::tiles_flag::feature("DAMAGE"))
+    *ON.get_or_init(|| rabbithole_engine::tiles::feature("DAMAGE"))
 }
 
 /// The last canvas handed to the window, to compare the next one with.

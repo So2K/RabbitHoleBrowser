@@ -1,32 +1,46 @@
 //! Switches of the tiled raster work (phase 1), off by default.
 //!
-//! `RH_TILES=1` (desktop) or the system property `debug.rabbithole.tiles` = 1
-//! (Android, `adb shell setprop`) turns the tiles work on.
-//! Today it only makes a paint hold a frame snapshot of the animated images
-//! (see `Engine::paint_snapshot`); animated-image damage is always taken from
-//! the places of the pictures in the current list (no display list clone).
+//! Desktop: `RH_TILES=1` turns the tiles work on and `RH_TILES_NO_<FEATURE>=1`
+//! turns one feature off again. Android (`adb shell setprop`):
+//! `debug.rabbithole.tiles` = 1 and `debug.rabbithole.tno_<feature>` = 1
+//! (lowercase; names stay under the 31 character property limit).
+//! Answers are read once and kept for the life of the process; tests can force
+//! the master switch with [`set_test_override`].
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
-fn flag(env: &str, _prop: &str) -> bool {
-    #[cfg(target_os = "android")]
-    {
-        extern "C" {
-            fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
-        }
-        let name = std::ffi::CString::new(_prop).unwrap();
-        let mut buf = [0 as std::ffi::c_char; 92];
-        // SAFETY: valid NUL-terminated name; `buf` is PROP_VALUE_MAX bytes and gets NUL-terminated.
-        let n = unsafe { __system_property_get(name.as_ptr(), buf.as_mut_ptr()) };
-        let _ = env;
-        n == 1 && buf[0] as u8 == b'1'
+#[cfg(target_os = "android")]
+fn property_is_one(name: &str) -> bool {
+    extern "C" {
+        fn __system_property_get(name: *const std::ffi::c_char, value: *mut std::ffi::c_char) -> i32;
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        std::env::var(env).is_ok_and(|v| v == "1")
-    }
+    let Ok(cname) = std::ffi::CString::new(name) else { return false };
+    let mut buf = [0 as std::ffi::c_char; 92];
+    // SAFETY: valid NUL-terminated name; `buf` is PROP_VALUE_MAX bytes and gets NUL-terminated.
+    let n = unsafe { __system_property_get(cname.as_ptr(), buf.as_mut_ptr()) };
+    n == 1 && buf[0] as u8 == b'1'
+}
+
+#[cfg(target_os = "android")]
+fn read_master() -> bool {
+    property_is_one("debug.rabbithole.tiles")
+}
+
+#[cfg(target_os = "android")]
+fn read_off(name: &str) -> bool {
+    property_is_one(&format!("debug.rabbithole.tno_{}", name.to_ascii_lowercase()))
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_master() -> bool {
+    std::env::var("RH_TILES").is_ok_and(|v| v == "1")
+}
+
+#[cfg(not(target_os = "android"))]
+fn read_off(name: &str) -> bool {
+    std::env::var(format!("RH_TILES_NO_{}", name.to_ascii_uppercase())).is_ok_and(|v| v == "1")
 }
 
 /// Is the tiles work on?
@@ -37,7 +51,13 @@ pub fn enabled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| flag("RH_TILES", "debug.rabbithole.tiles"))
+    *ON.get_or_init(read_master)
+}
+
+/// Is `feature` (an upper-case name such as `"COPY"`) on: the master switch is
+/// on and the feature is not switched off?
+pub fn feature(name: &str) -> bool {
+    enabled() && !read_off(name)
 }
 
 /// Tests: force the switch (`None`: read the environment again).

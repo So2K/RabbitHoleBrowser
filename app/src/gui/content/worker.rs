@@ -218,7 +218,7 @@ impl CacheCanvas {
 /// (`RH_TILES=1`, off with `RH_TILES_NO_COPY=1`).
 fn share_canvas() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::gui::tiles_flag::feature("COPY"))
+    *ON.get_or_init(|| rabbithole_engine::tiles::feature("COPY"))
 }
 
 /// A layer of the last frame, reused while its inputs paint the same pixels.

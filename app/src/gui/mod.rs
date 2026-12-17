@@ -48,7 +48,6 @@ mod overlay;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
-pub(crate) mod tiles_flag;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
