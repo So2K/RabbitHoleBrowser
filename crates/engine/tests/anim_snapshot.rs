@@ -40,7 +40,8 @@ fn a_paint_snapshot_holds_the_frame_while_ticks_advance_the_animation() {
     let mut engine = Engine::new_bundled_fonts_only();
     let (mut page, files) = page_with(&mut engine, 2);
     let _ = engine.tick(&mut page);
-    assert!(engine.paint_snapshot(&page).is_none(), "off unless RH_TILES is set");
+    rabbithole_engine::tiles::set_test_override(Some(false));
+    assert!(engine.paint_snapshot(&page).is_none(), "off unless the tiles work is on");
     rabbithole_engine::tiles::set_test_override(Some(true));
     let imgs: Vec<_> = page.images.values().filter(|i| i.is_animated()).cloned().collect();
     assert_eq!(imgs.len(), 2);
