@@ -12,6 +12,8 @@ use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
 mod solid;
+mod prepass;
+pub use prepass::prepare_raster_fonts;
 pub use solid::{SolidBand, SolidBudget};
 
 /// Scale x, scale y, translation x, translation y.
