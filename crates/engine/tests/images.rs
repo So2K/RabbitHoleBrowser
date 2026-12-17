@@ -753,7 +753,8 @@ enum Via {
 /// equal a fresh paint.
 fn damage_repaint_equals_fresh_paint(tag: &str, body: &str, via: Via) -> Result<(), String> {
     let path = gif_for_damage(tag);
-    let url = format!("file://{}", path.display());
+    // Forward slashes: in an unquoted `url()` a Windows path's backslashes are CSS escapes.
+    let url = format!("file://{}", path.display().to_string().replace('\\', "/"));
     let html = format!("<body style='margin:0;background:#dde'>{}", body.replace("{G}", &url));
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = engine.load_html(&html, base(), VP);
