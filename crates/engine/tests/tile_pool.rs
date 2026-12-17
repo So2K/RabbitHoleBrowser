@@ -91,7 +91,7 @@ fn check(files: &[PathBuf], viewport: Viewport, max_height: f32, scales: &[f32],
             let src = TileSource { items, index: Some(&index), view };
             for pool in pools {
                 for run in 0..runs {
-                    let (done, report) = raster_tiles(pool, &src, &fonts, &jobs);
+                    let (done, report) = raster_tiles(pool, &src, &page.fonts, &jobs);
                     assert_eq!((report.misses, report.failed, report.redone_with_context), (0, 0, false), "{name} scale {scale}: {report:?}");
                     let got: Vec<_> = done.iter().map(|d| (d.rect, d.pixels.clone().expect("tile"))).collect();
                     for (g, s) in got.iter().zip(&sequential) {
