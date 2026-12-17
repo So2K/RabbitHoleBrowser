@@ -115,6 +115,9 @@ pub struct Settings {
     pub cookie_consent: ConsentMode,
     /// Show memory, CPU and frame rate over the page (off by default).
     pub performance_overlay: bool,
+    /// Tiled rendering (experimental, off by default). `RH_TILES` /
+    /// `debug.rabbithole.tiles` set to 0 or 1 overrides it.
+    pub tiled_rendering: bool,
 }
 
 impl Default for Settings {
@@ -136,6 +139,7 @@ impl Default for Settings {
             smooth_scrolling: true,
             cookie_consent: ConsentMode::Off,
             performance_overlay: false,
+            tiled_rendering: false,
         }
     }
 }
@@ -148,7 +152,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -165,6 +169,7 @@ impl Settings {
             b(self.smooth_scrolling),
             self.cookie_consent.id(),
             b(self.performance_overlay),
+            b(self.tiled_rendering),
         )
     }
 
@@ -215,6 +220,7 @@ impl Settings {
             "show_bookmarks_bar" => self.show_bookmarks_bar = on,
             "smooth_scrolling" => self.smooth_scrolling = on,
             "performance_overlay" => self.performance_overlay = on,
+            "tiled_rendering" => self.tiled_rendering = on,
             "cookie_consent" => match ConsentMode::from_id(v) {
                 Some(m) => self.cookie_consent = m,
                 None => return false,
@@ -256,9 +262,14 @@ mod tests {
             smooth_scrolling: false,
             cookie_consent: ConsentMode::Reject,
             performance_overlay: true,
+            tiled_rendering: true,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());
+        assert!(!Settings::default().tiled_rendering, "tiled rendering is off by default");
+        assert!(Settings::default().serialize().contains("tiled_rendering=0\n"));
+        assert!(Settings::parse("tiled_rendering=1").tiled_rendering);
+        assert!(!Settings::parse("tiled_rendering=0\nimages=1").tiled_rendering);
         let p = Settings::parse("javascript=0\nimages=0\nbogus=1");
         assert!(!p.javascript && !p.images);
         let dir = std::env::temp_dir().join(format!("rh-settings-{}", std::process::id()));

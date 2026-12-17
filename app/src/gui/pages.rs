@@ -483,6 +483,7 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     body.push_str(&toggle_row("Bookmarks bar", "Ctrl+Shift+B", "show_bookmarks_bar", s.show_bookmarks_bar));
     body.push_str(&toggle_row("Smooth scrolling", "Animate wheel and keyboard scrolling", "smooth_scrolling", s.smooth_scrolling));
     body.push_str(&toggle_row("Performance overlay", "Memory, CPU and frame rate over the page. Memory counts each process's own pages (PSS, with swapped pages); graphics memory is not included.", "performance_overlay", s.performance_overlay));
+    body.push_str(&toggle_row("Tiled rendering (experimental)", "Paints pages in tiles to scroll faster. Applies to tabs and pages opened after the change.", "tiled_rendering", s.tiled_rendering));
     body.push_str("</table></div>");
 
     body.push_str("<h2>Content</h2><div class=\"card\"><table>");

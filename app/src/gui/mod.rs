@@ -427,6 +427,8 @@ impl App {
         }
         engine.loader.fetcher.cookies = Some(cookies.clone());
         let settings = Settings::load(&profile.settings_path());
+        // Before anything paints: the tiles switch reads this.
+        rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
@@ -780,6 +782,7 @@ impl App {
             download_dir: self.download_dir(),
             ask_download: self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
+            tiles: self.settings.tiled_rendering,
         }
     }
 
@@ -832,6 +835,7 @@ impl App {
         }
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
+        rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
         self.broadcast_settings();
         match key {
             "theme" => {

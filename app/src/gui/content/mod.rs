@@ -93,6 +93,8 @@ pub struct ContentSettings {
     pub ask_download: bool,
     /// Automatic handling of cookie-consent dialogs.
     pub consent: crate::autocookies::ConsentPolicy,
+    /// The "Tiled rendering (experimental)" setting.
+    pub tiles: bool,
 }
 
 impl ContentSettings {
@@ -107,6 +109,7 @@ impl ContentSettings {
             download_dir: std::env::temp_dir(),
             ask_download: false,
             consent: crate::autocookies::ConsentPolicy::default(),
+            tiles: false,
         }
     }
 }

@@ -3257,6 +3257,43 @@ pub(crate) mod tests {
         next_frame(&rx, 30, |f| f.tiles.is_none() && f.pixel(10, 5) == Some(blue));
     }
 
+    /// A renderer with the tiled rendering setting as given and `RH_TILES` as given
+    /// (empty: not set): are its frames tile frames (`true`) or canvases (`false`)?
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn frames_are_tiles(setting: bool, env: &str, tiles: bool) {
+        let _env = ChildEnv::set(&[("RH_TILES", env)]);
+        let mut cfg = config(ViewSize::new(600, 500, 1.0));
+        cfg.settings.tiles = setting;
+        let (handle, rx) = start(cfg);
+        load(&handle, &bands("#f00"));
+        let red = Color::rgb(255, 0, 0).to_u32();
+        if tiles {
+            next_frame(&rx, 60, |f| f.tiles.is_some() && f.pixel(10, 5) == Some(red));
+        } else {
+            let f = next_frame(&rx, 60, |f| f.pixel(10, 5) == Some(red));
+            assert!(f.tiles.is_none() && f.canvas.width > 0, "setting {setting}, RH_TILES '{env}': a canvas frame");
+            // Later frames stay canvases too.
+            handle.send(ToContent::Eval("document.getElementById('top').style.background='#00f'".into()));
+            let blue = Color::rgb(0, 0, 255).to_u32();
+            let f = next_frame(&rx, 30, |f| f.pixel(10, 5) == Some(blue));
+            assert!(f.tiles.is_none(), "still canvases");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_tiled_rendering_setting_reaches_the_renderer() {
+        frames_are_tiles(true, "", true);
+        frames_are_tiles(false, "", false);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_explicit_rh_tiles_wins_over_the_setting() {
+        frames_are_tiles(true, "0", false);
+        frames_are_tiles(false, "1", true);
+    }
+
     #[test]
     fn tab_panic_reports_crashed() {
         let (handle, rx) = start(config(view()));

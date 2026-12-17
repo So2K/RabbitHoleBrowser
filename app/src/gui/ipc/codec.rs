@@ -477,6 +477,7 @@ impl Encode for ContentSettings {
         self.download_dir.encode(w);
         self.ask_download.encode(w);
         self.consent.encode(w);
+        self.tiles.encode(w);
     }
 }
 impl Decode for ContentSettings {
@@ -491,6 +492,7 @@ impl Decode for ContentSettings {
             download_dir: std::path::PathBuf::decode(r)?,
             ask_download: bool::decode(r)?,
             consent: ConsentPolicy::decode(r)?,
+            tiles: bool::decode(r)?,
         })
     }
 }

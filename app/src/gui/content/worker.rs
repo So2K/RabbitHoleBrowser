@@ -466,6 +466,8 @@ impl Worker {
         // The JS heap of a page that is replaced is freed in slices from the
         // loop (see `teardown_slice`), not in the navigation's turn.
         rabbithole_js::heap::defer_teardown(true);
+        // The tiles switches below are read once per tab: give them this tab's setting first.
+        rabbithole_engine::tiles::set_setting(config.settings.tiles);
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
@@ -1323,6 +1325,7 @@ impl Worker {
         let s = if self.config.embedding.as_ref().is_some_and(|e| e.scripts_disabled) {
             ContentSettings { javascript: false, ..s }
         } else { s };
+        rabbithole_engine::tiles::set_setting(s.tiles);
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
         self.engine.loader.load_images = s.images;
