@@ -493,9 +493,12 @@
       if (object) return sourceFailed(el, s, MEDIA_ERR_SRC_NOT_SUPPORTED, 'Unsupported srcObject');
       // preload=none: wait for play() (or a later load).
       const preload = (el.getAttribute('preload') || '').toLowerCase();
-      // A video that may not start loads nothing (no decoder, no pictures)
-      // until it is tapped: the poster, if any, is all it shows.
-      const blocked = el.localName === 'video' && !autoplayPermitted(el, s);
+      // A video that asks to start by itself (`autoplay`) but may not loads
+      // nothing (no decoder, no pictures) until it is tapped: the poster, if
+      // any, is all it shows. A video that does not ask loads as `preload`
+      // says, so pages and tests that watch its load and error events (or
+      // its metadata) still see them.
+      const blocked = el.localName === 'video' && !autoplayPermitted(el, s) && el.hasAttribute('autoplay');
       if (!s.forceLoad && (blocked || (preload === 'none' && !el.hasAttribute('autoplay')))) {
         if (blocked) { s.blockedPlay = true; blockedVideos.add(el); syncUi(el, s); }
         s.preloadNone = true;

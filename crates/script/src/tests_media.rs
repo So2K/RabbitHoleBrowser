@@ -466,6 +466,33 @@ fn video_without_a_tap_stays_paused_and_loads_nothing() {
 }
 
 #[test]
+fn blocked_video_that_does_not_ask_to_autoplay_still_reports_load_and_error() {
+    // Pages (and conformance tests) append a plain `<video src>` and wait for
+    // its load or error event; only a video that asks to autoplay is held.
+    null_audio();
+    crate::set_autoplay_allowed(false);
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        window.log = [];
+        const bad = document.createElement('video');
+        bad.addEventListener('error', () => log.push('error:' + bad.error.code));
+        bad.src = 'data:video/mp4;base64,' + btoa('not media at all'.repeat(40));
+        document.body.appendChild(bad);
+        const ok = document.createElement('video');
+        ok.addEventListener('loadedmetadata', () => log.push('loadedmetadata'));
+        ok.src = 'data:audio/wav;base64,' + btoa(String.fromCharCode(...new Uint8Array(wav(1, 8000))));
+        document.body.appendChild(ok);
+        window.ok = ok;
+        "#
+    ));
+    let out = pump(&mut env, &mut host, 30.0, "log.includes('loadedmetadata') && log.some(e => e.startsWith('error'))", "log.join(',') + '|' + ok.paused");
+    assert!(out.contains("error:4"), "{out}");
+    assert!(out.contains("loadedmetadata"), "{out}");
+    assert!(out.ends_with("|true'"), "{out}");
+}
+
+#[test]
 fn video_play_from_the_pages_button_works_inside_the_taps_activation() {
     let (mut env, mut host) = blocked_video_setup();
     let button = env.doc.find_element("button").unwrap();

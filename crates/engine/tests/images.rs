@@ -533,6 +533,49 @@ fn new_image_is_never_deferred_and_script_src_follows_position() {
 }
 
 #[test]
+fn images_never_in_the_document_fire_load_and_error_with_deferral_on() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<script>
+        window.log = [];
+        var ok = new Image();
+        ok.onload = () => log.push('new-ok:' + ok.naturalWidth);
+        ok.onerror = () => log.push('new-ok-error');
+        ok.src = 'blue_40x20.png';
+        var bad = new Image();
+        bad.onload = () => log.push('new-bad-load');
+        bad.onerror = () => log.push('new-bad-error');
+        bad.src = 'does-not-exist.png';
+        var det = document.createElement('img');
+        det.onload = () => log.push('detached-ok:' + det.naturalWidth);
+        det.onerror = () => log.push('detached-ok-error');
+        det.src = 'red_20x10.png';
+        var detbad = document.createElement('img');
+        detbad.onload = () => log.push('detached-bad-load');
+        detbad.onerror = () => log.push('detached-bad-error');
+        detbad.src = 'does-not-exist.png';
+        </script>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    let log = eval(&engine, &mut page, "log.sort().join(',')");
+    assert_eq!(log, "'detached-bad-error,detached-ok:20,new-bad-error,new-ok:40'");
+}
+
+#[test]
+fn connected_far_image_is_still_deferred_next_to_detached_ones() {
+    let mut engine = engine_without_prefetch();
+    let html = far_page(r#"<img id=far src="red_20x10.png" width=20 height=10><script>
+        window.log = [];
+        var loose = new Image();
+        loose.onload = () => log.push('loose');
+        loose.src = 'blue_40x20.png';
+        </script>"#);
+    let mut page = engine.load_html(&html, base(), VP);
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "log.join(',')"), "'loose'");
+    assert!(!page.images.contains_key(&by_id(&page, "far")), "the connected far image still waits");
+}
+
+#[test]
 fn far_background_image_waits_for_scroll() {
     let mut engine = engine_without_prefetch();
     let html = r#"<body style="margin:0"><div style="height:9000px"></div>
