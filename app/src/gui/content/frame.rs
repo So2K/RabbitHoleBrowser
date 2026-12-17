@@ -393,8 +393,13 @@ impl Frame {
         }
         match &self.tiles {
             Some(t) => {
+                let (timer, faults) = (crate::gui::scrollstats::start(), crate::gui::scrollstats::on().then(crate::gui::scrollstats::thread_minor_faults));
                 blit_tiled(dst, t, x as i32, y as i32, clip);
                 self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
+                crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
+                if let Some(f) = faults {
+                    crate::gui::scrollstats::add(crate::gui::scrollstats::C::UiBlitFaults, crate::gui::scrollstats::thread_minor_faults().saturating_sub(f));
+                }
             }
             None => blit_clipped(dst, &self.canvas, x as i32, y as i32, clip),
         }

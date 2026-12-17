@@ -191,8 +191,12 @@ pub enum C {
     TilesSame,
     TileBytes,
     TileDamagePx,
+    /// UI side: time copying the tiles of a frame to the window canvas and
+    /// the minor page faults the UI thread took meanwhile.
+    UiBlitUs,
+    UiBlitFaults,
 }
-const NC: usize = 40;
+const NC: usize = 42;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -393,7 +397,7 @@ impl ScrollStats {
         let presented = take(C::UiPresented);
         let np = presented.max(1) as f32;
         let pp = |c: C| take(c) as f32 / 1000.0 / np;
-        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={} tsent={} tsame={} tbytes={} tdmg={}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes), take(C::TilesSent), take(C::TilesSame), take(C::TileBytes), take(C::TileDamagePx));
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={} tsent={} tsame={} tbytes={} tdmg={} ublit={:.2} ufault={:.1}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes), take(C::TilesSent), take(C::TilesSame), take(C::TileBytes), take(C::TileDamagePx), per(C::UiBlitUs), take(C::UiBlitFaults) as f32 / 1000.0 / n);
         log_line(&line);
         self.reset();
     }
@@ -407,7 +411,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx, C::UiBlitUs, C::UiBlitFaults] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);
@@ -417,4 +421,18 @@ impl ScrollStats {
 
 fn take_keep(c: C) -> u64 {
     VALUES[c as usize].load(Relaxed)
+}
+
+/// Minor page faults of the calling thread so far (0 where unknown).
+pub fn thread_minor_faults() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const RUSAGE_THREAD: libc::c_int = 1;
+        // SAFETY: getrusage fills a plain struct we own.
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } == 0 {
+            return ru.ru_minflt as u64;
+        }
+    }
+    0
 }
