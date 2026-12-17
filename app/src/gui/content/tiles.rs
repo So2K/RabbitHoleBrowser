@@ -246,28 +246,42 @@ impl TiledFrame {
             return;
         }
         let dw = dst.width as usize;
-        for ((c, r), u) in self.layer_tiles(layer) {
-            let Some(u) = u else { continue };
-            // The tile's rectangle in window pixels, cut to the clip.
-            let (tx, ty) = (c * TS - x0, r * TS - y0);
-            let (a0, a1) = (tx.max(cx0), (tx + TS).min(cx1));
+        let (c0, c1, r0, r1) = info.grid();
+        let ts = TILE_SIZE as usize;
+        // Row by row of the window, across the tiles of a tile row: the
+        // destination is written in order (a tile at a time strides through
+        // a window as tall as the screen, a page of memory per row).
+        // (destination column, width, offset in the tile row, the tile's pixels or colour)
+        let mut segs: Vec<(usize, usize, usize, Result<&[u32], u32>)> = Vec::with_capacity((c1 - c0 + 1).max(0) as usize);
+        for r in r0..=r1 {
+            let ty = r * TS - y0;
             let (b0, b1) = (ty.max(cy0), (ty + TS).min(cy1));
-            if a0 >= a1 || b0 >= b1 {
+            if b0 >= b1 {
                 continue;
             }
-            let n = (a1 - a0) as usize;
+            segs.clear();
+            for c in c0..=c1 {
+                let tx = c * TS - x0;
+                let (a0, a1) = (tx.max(cx0), (tx + TS).min(cx1));
+                if a0 >= a1 {
+                    continue;
+                }
+                let src = match self.tile(TileKey { layer: layer as u16, col: c, row: r }).map(|u| &u.data) {
+                    Some(TileData::Solid(p)) => Err(*p),
+                    Some(TileData::Pixels(b)) if b.as_slice().len() == TILE_PIXELS => Ok(b.as_slice()),
+                    _ => continue,
+                };
+                segs.push(((a0 + x) as usize, (a1 - a0) as usize, (a0 - tx) as usize, src));
+            }
             for py in b0..b1 {
-                let d = (py + y) as usize * dw + (a0 + x) as usize;
-                match &u.data {
-                    TileData::Solid(p) => dst.data[d..d + n].fill(*p),
-                    TileData::Pixels(b) => {
-                        let px = b.as_slice();
-                        let s = (py - ty) as usize * TILE_SIZE as usize + (a0 - tx) as usize;
-                        if let Some(src) = px.get(s..s + n) {
-                            dst.data[d..d + n].copy_from_slice(src);
-                        }
+                let row = (py + y) as usize * dw;
+                let tile_row = (py - ty) as usize * ts;
+                for &(dx, n, off, src) in &segs {
+                    let d = row + dx;
+                    match src {
+                        Err(p) => dst.data[d..d + n].fill(p),
+                        Ok(px) => dst.data[d..d + n].copy_from_slice(&px[tile_row + off..tile_row + off + n]),
                     }
-                    TileData::Unchanged => {}
                 }
             }
         }
