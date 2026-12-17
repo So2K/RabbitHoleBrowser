@@ -50,6 +50,9 @@ pub(super) struct Tile {
     /// Counts the times a tile of this store was rastered.
     pub gen: u64,
     pub content: Content,
+    /// Part of the tile (tile pixels: x0, y0, x1, y1) that damage made stale
+    /// and that is rastered again at the next paint.
+    pub dirty: Option<(i32, i32, i32, i32)>,
 }
 
 /// Counters over the life of a store.
@@ -188,7 +191,23 @@ impl TiledBase {
                     let (r0, r1) = ((dy0.div_euclid(ts as i64)).max(row0 as i64), ((dy1 - 1).div_euclid(ts as i64)).min(row1 as i64));
                     for row in r0..=r1 {
                         for col in c0..=c1 {
-                            self.tiles.remove(&(col as i32, row as i32));
+                            let key = (col as i32, row as i32);
+                            // The damaged part of the tile, in tile pixels.
+                            let (tx, ty) = (col * ts as i64, row * ts as i64);
+                            let part = ((dx0 - tx).max(0) as i32, (dy0 - ty).max(0) as i32, (dx1 - tx).min(ts as i64) as i32, (dy1 - ty).min(ts as i64) as i32);
+                            let Some(t) = self.tiles.get_mut(&key) else { continue };
+                            let merged = match t.dirty {
+                                Some(d) => (d.0.min(part.0), d.1.min(part.1), d.2.max(part.2), d.3.max(part.3)),
+                                None => part,
+                            };
+                            let area = (merged.2 - merged.0) as i64 * (merged.3 - merged.1) as i64;
+                            // Little of the tile, with its pixels at hand: raster only that.
+                            // Else (or with no pixels to patch): the whole tile again.
+                            if matches!(t.content, Content::Dropped) || area * 2 > ts as i64 * ts as i64 {
+                                self.tiles.remove(&key);
+                            } else {
+                                t.dirty = Some(merged);
+                            }
                         }
                     }
                 }
@@ -231,9 +250,45 @@ impl TiledBase {
                         _ => Content::Pixels(Arc::new(tile.data)),
                     };
                     self.gen += 1;
-                    self.tiles.insert(key, Tile { gen: self.gen, content });
+                    self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
                     work.rastered += 1;
                     rastered = true;
+                }
+                // Damage left part of the tile stale: raster just that part
+                // over the tile's pixels and show it on the canvas.
+                let mut patched = false;
+                if !rastered {
+                    if let Some((px0, py0, px1, py1)) = self.tiles.get_mut(&key).and_then(|t| t.dirty.take()) {
+                        if self.index.is_none() {
+                            self.index = Some(ItemIndex::build_items(input.items, &input.sticky));
+                        }
+                        let t = Instant::now();
+                        let part = raster_tile_indexed(input.items, self.index.as_ref().expect("index"), TileRect::new(tx + px0, ty + py0, (px1 - px0) as u32, (py1 - py0) as u32), &view, input.fonts);
+                        work.raster_ns += t.elapsed().as_nanos() as u64;
+                        self.gen += 1;
+                        let gen = self.gen;
+                        let tile = self.tiles.get_mut(&key).expect("tile");
+                        let mut pixels = match std::mem::replace(&mut tile.content, Content::Dropped) {
+                            Content::Pixels(a) => Arc::try_unwrap(a).unwrap_or_else(|a| (*a).clone()),
+                            Content::Solid(p) => vec![p; (TILE_SIZE * TILE_SIZE) as usize],
+                            Content::Dropped => unreachable!("dropped tiles are removed by damage"),
+                        };
+                        let pw = (px1 - px0) as usize;
+                        for r in 0..(py1 - py0) as usize {
+                            let dst = (py0 as usize + r) * TILE_SIZE as usize + px0 as usize;
+                            pixels[dst..dst + pw].copy_from_slice(&part.data[r * pw..(r + 1) * pw]);
+                        }
+                        tile.content = Content::Pixels(Arc::new(pixels));
+                        tile.gen = gen;
+                        let (bx0, bx1) = ((tx + px0 - x0).max(0), (tx + px1 - x0).min(w as i32));
+                        let (by0, by1) = ((ty + py0 - y0).max(0), (ty + py1 - y0).min(h as i32));
+                        if bx0 < bx1 && by0 < by1 {
+                            blit(&mut canvas, &self.tiles[&key], (tx, ty), (x0, y0), (bx0, bx1), (by0, by1));
+                            regions.push(Rect::new(bx0 as f32, by0 as f32, (bx1 - bx0) as f32, (by1 - by0) as f32));
+                        }
+                        work.rastered += 1;
+                        patched = true;
+                    }
                 }
                 let tile = &self.tiles[&key];
                 if matches!(tile.content, Content::Solid(_)) && rastered {
@@ -248,7 +303,9 @@ impl TiledBase {
                 };
                 if !rastered {
                     if rows.is_empty() {
-                        work.reused += 1;
+                        if !patched {
+                            work.reused += 1;
+                        }
                         continue;
                     }
                     // A tile whose pixels were let go and that the canvas
@@ -266,9 +323,9 @@ impl TiledBase {
                             _ => Content::Pixels(Arc::new(c.data)),
                         };
                         self.gen += 1;
-                        self.tiles.insert(key, Tile { gen: self.gen, content });
+                        self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
                         work.rastered += 1;
-                    } else {
+                    } else if !patched {
                         work.reused += 1;
                     }
                 }
