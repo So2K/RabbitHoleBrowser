@@ -688,6 +688,34 @@ fn mismatches(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x != y).count()
 }
 
+/// Receive the frame a request produced, then wait for the ones that follow
+/// (the tiled base rasters the prepaint margin in the background and folds it
+/// in with a later frame) until the canvas matches `reference`. The first
+/// frame may show the page's background in margin rows, but never in the
+/// rows the viewport shows: those match the reference at once.
+fn settled_frame(rx: &Received, what: &str, scroll_y: Option<f32>, reference: impl Fn(&Frame) -> Vec<u32>) -> Frame {
+    let want = |m: &FromContent| matches!(m, FromContent::Frame(f) if scroll_y.map_or(true, |y| f.scroll.1 == y));
+    let (_, f) = wait_for(rx, 1, Duration::from_secs(10), want).unwrap_or_else(|| panic!("{what}: no frame"));
+    let FromContent::Frame(mut f) = f else { unreachable!() };
+    let r = reference(&f);
+    let w = f.canvas.width as usize;
+    let top = (((f.scroll.1 - f.origin.1) * f.scale).round().max(0.0) as usize).min(r.len() / w);
+    let bottom = (top + (600.0 * f.scale) as usize).min(r.len() / w);
+    let shown = mismatches(&f.canvas.data[top * w..bottom * w], &r[top * w..bottom * w]);
+    assert!(shown * 1000 < (bottom - top) * w, "{what}: {shown} pixels of the viewport rows differ in the first frame");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let bad = mismatches(&f.canvas.data, &r);
+        if bad * 1000 < r.len() {
+            return f;
+        }
+        assert!(Instant::now() < deadline, "{what}: {bad} of {} pixels still differ after the margin settled", r.len());
+        let (_, next) = wait_for(rx, 1, Duration::from_secs(10), want).unwrap_or_else(|| panic!("{what}: {bad} of {} pixels differ and no later frame came", r.len()));
+        let FromContent::Frame(n) = next else { unreachable!() };
+        f = n;
+    }
+}
+
 #[test]
 fn incremental_scroll_and_damage_match_full_paints() {
     use std::sync::atomic::Ordering;
@@ -700,11 +728,7 @@ fn incremental_scroll_and_damage_match_full_paints() {
     // Scroll past the overscan: the old pixels shift, only the strip is painted.
     for y in [700.0, 1400.0, 1000.0] {
         h.send(ToContent::Scroll { x: 0.0, y });
-        let (_, f) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == y)).expect("frame after scroll");
-        let FromContent::Frame(f) = f else { unreachable!() };
-        let reference = reference_paint(&html, &f);
-        let bad = mismatches(&f.canvas.data, &reference);
-        assert!(bad * 1000 < reference.len(), "scroll to {y}: {bad} of {} pixels differ", reference.len());
+        settled_frame(&rx, &format!("scroll to {y}"), Some(y), |f| reference_paint(&html, f));
     }
     assert!(super::worker::PARTIAL_PAINTS.load(Ordering::Relaxed) > before, "scrolling used partial paints");
     // A style change repaints only its damage.
@@ -712,11 +736,8 @@ fn incremental_scroll_and_damage_match_full_paints() {
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == 0.0)).expect("back at the top");
     let before = super::worker::PARTIAL_PAINTS.load(Ordering::Relaxed);
     h.send(ToContent::Eval("document.getElementById('a').style.color = 'blue'".into()));
-    let (_, f) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame after the style change");
-    let FromContent::Frame(f) = f else { unreachable!() };
-    let reference = reference_paint(&lines_page("blue"), &f);
-    let bad = mismatches(&f.canvas.data, &reference);
-    assert!(bad * 1000 < reference.len(), "after style change: {bad} pixels differ");
+    let blue = lines_page("blue");
+    settled_frame(&rx, "after style change", None, |f| reference_paint(&blue, f));
     assert!(super::worker::PARTIAL_PAINTS.load(Ordering::Relaxed) > before, "the style change used a partial paint");
 }
 
