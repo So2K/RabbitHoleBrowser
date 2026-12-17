@@ -202,8 +202,10 @@ pub enum C {
     UiBlitBUs,
     UiBlitCUs,
     UiBlitDUs,
+    /// UI side: time keeping the window's copy of the page when a frame arrives.
+    UiRetainUs,
 }
-const NC: usize = 46;
+const NC: usize = 47;
 #[allow(clippy::declare_interior_mutable_const)]
 const ZERO: AtomicU64 = AtomicU64::new(0);
 static VALUES: [AtomicU64; NC] = [ZERO; NC];
@@ -405,7 +407,7 @@ impl ScrollStats {
         let presented = take(C::UiPresented);
         let np = presented.max(1) as f32;
         let pp = |c: C| take(c) as f32 / 1000.0 / np;
-        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={} tsent={} tsame={} tbytes={} tdmg={} ublit={:.2} ufault={:.1} ublitB={:.2} ublitC={:.2} ublitD={:.2}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes), take(C::TilesSent), take(C::TilesSame), take(C::TileBytes), take(C::TileDamagePx), per(C::UiBlitUs), take(C::UiBlitFaults) as f32 / 1000.0 / n, per(C::UiBlitBUs), per(C::UiBlitCUs), per(C::UiBlitDUs));
+        let line = format!("{line} | ui_split uclear={:.1} uframe={:.1} uembed={:.1} uchrome={:.1} ulock={:.1} ucopy={:.1} upost={:.1} utabs={:.1} utool={:.1} utoolhit={} ulockcpu={:.1} upostcpu={:.1} upresented={presented} udropped={} udeferred={} winbytes={} tsent={} tsame={} tbytes={} tdmg={} ublit={:.2} ufault={:.1} ublitB={:.2} ublitC={:.2} ublitD={:.2} uretain={:.2}", per(C::UiClearUs), per(C::UiFrameUs), per(C::UiEmbedUs), per(C::UiChromeUs), pp(C::UiLockUs), pp(C::UiCopyUs), pp(C::UiPostUs), per(C::UiTabBarUs), per(C::UiToolbarUs), take(C::UiToolbarHits), pp(C::UiLockCpuUs), pp(C::UiPostCpuUs), take(C::UiDropped), take(C::UiDeferred), take(C::UiWinBytes), take(C::TilesSent), take(C::TilesSame), take(C::TileBytes), take(C::TileDamagePx), per(C::UiBlitUs), take(C::UiBlitFaults) as f32 / 1000.0 / n, per(C::UiBlitBUs), per(C::UiBlitCUs), per(C::UiBlitDUs), per(C::UiRetainUs));
         log_line(&line);
         self.reset();
     }
@@ -419,7 +421,7 @@ impl ScrollStats {
         self.lat.clear();
         self.unanswered = 0;
         self.stall = (0.0, "");
-        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx, C::UiBlitUs, C::UiBlitFaults, C::TileIndexUs, C::UiBlitBUs, C::UiBlitCUs, C::UiBlitDUs] {
+        for c in [C::Full, C::Partial, C::PaintUs, C::PaintMaxUs, C::LayoutUs, C::BaseUs, C::LayersUs, C::CopyUs, C::ScrollEvN, C::ScrollEvUs, C::TickN, C::TickUs, C::RenderUs, C::PresentUs, C::PlanUs, C::TailUs, C::UiClearUs, C::UiFrameUs, C::UiChromeUs, C::UiLockUs, C::UiCopyUs, C::UiPostUs, C::UiTabBarUs, C::UiToolbarUs, C::UiToolbarHits, C::UiLockCpuUs, C::UiPostCpuUs, C::UiPresented, C::UiDropped, C::UiDeferred, C::UiEmbedUs, C::CopyBytes, C::UiWinBytes, C::TilesRastered, C::TilesReused, C::TileRasterUs, C::TilesSent, C::TilesSame, C::TileBytes, C::TileDamagePx, C::UiBlitUs, C::UiBlitFaults, C::TileIndexUs, C::UiBlitBUs, C::UiBlitCUs, C::UiBlitDUs, C::UiRetainUs] {
             take(c);
         }
         rabbithole_engine::IMAGE_INSTALLS.store(0, Relaxed);

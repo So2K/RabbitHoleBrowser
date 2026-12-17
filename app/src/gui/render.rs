@@ -187,6 +187,14 @@ impl App {
             self.canvas.resize(w, h);
         }
         let idx = self.active;
+        // Only the tab on show keeps the window's copy of its page.
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if i != idx {
+                if let Some(t) = tab.frame.as_mut().and_then(|f| f.tiles.as_mut()) {
+                    t.page = None;
+                }
+            }
+        }
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();

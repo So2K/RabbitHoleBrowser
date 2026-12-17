@@ -165,12 +165,73 @@ pub struct TiledFrame {
     pub tree: Arc<LayerTree>,
     /// Sorted by key, one per tile of each layer's window.
     pub updates: Vec<TileUpdate>,
+    /// The base layer's window as one canvas, kept by the window's side
+    /// ([`TiledFrame::retain_page`]) so that showing the frame is one copy.
+    pub page: Option<Arc<Pixels>>,
 }
+
+/// Most pixels of a retained page canvas (device px).
+const MAX_RETAINED_PX: usize = 12 << 20;
 
 impl TiledFrame {
     pub fn new(tree: Arc<LayerTree>, mut updates: Vec<TileUpdate>) -> TiledFrame {
         updates.sort_by_key(|u| u.key);
-        TiledFrame { tree, updates }
+        TiledFrame { tree, updates, page: None }
+    }
+
+    /// Keep the base layer's window as one canvas, made from the one the
+    /// frame before kept (`prev`): moved by the rows the window moved, with
+    /// the tiles of `changed` drawn again and the rows it newly reaches
+    /// drawn. A frame that lacks a tile of its window keeps none (showing it
+    /// then fills what has no tile first). `tree_changed`: the scale or the
+    /// layers differ from the frame before.
+    pub fn retain_page(&mut self, prev: Option<&mut TiledFrame>, changed: &[TileKey], tree_changed: bool) {
+        self.page = None;
+        let (w, h) = self.tree.layers[0].size_dev;
+        let (x0, y0) = self.tree.layers[0].origin_dev;
+        if w == 0 || h == 0 || w as usize * h as usize > MAX_RETAINED_PX || !self.covers(0, (0, 0, w as i32, h as i32)) {
+            return;
+        }
+        let old = if tree_changed { None } else { prev.and_then(|p| p.page.take().map(|pg| (pg, p.tree.layers[0].origin_dev))) };
+        let (data, dy) = match old {
+            Some((pg, (px, py))) if (pg.width, pg.height) == (w, h) && px == x0 && (y0 - py).unsigned_abs() < h => {
+                let data = match Arc::try_unwrap(pg) {
+                    Ok(p) => p.data,
+                    Err(a) => a.data.clone(),
+                };
+                let v: Vec<u32> = match data {
+                    super::frame::PixelData::Owned(v) => v,
+                    other => other.to_vec(),
+                };
+                (v, Some(y0 - py))
+            }
+            _ => (vec![0u32; w as usize * h as usize], None),
+        };
+        let mut c = Canvas::from_pixels(w, h, data);
+        let wi = w as usize;
+        let exposed = match dy {
+            None => (0, h as i32),
+            Some(0) => (0, 0),
+            Some(d) if d > 0 => {
+                c.data.copy_within(d as usize * wi.., 0);
+                (h as i32 - d, h as i32)
+            }
+            Some(d) => {
+                let n = (-d) as usize;
+                c.data.copy_within(..(h as usize - n) * wi, n * wi);
+                (0, -d)
+            }
+        };
+        if exposed.0 < exposed.1 {
+            self.blit(0, &mut c, 0, 0, (0, exposed.0, w as i32, exposed.1));
+        }
+        if dy.is_some() {
+            for k in changed.iter().filter(|k| k.layer == 0) {
+                let (tx, ty) = (k.col * TS - x0, k.row * TS - y0);
+                self.blit(0, &mut c, 0, 0, (tx, ty, tx + TS, ty + TS));
+            }
+        }
+        self.page = Some(Arc::new(Pixels::from_canvas(&mut c)));
     }
 
     /// Is the frame well formed (what a decoder checks)? Layers and tile
@@ -521,6 +582,60 @@ mod tests {
         TiledFrame::new(tree.clone(), v)
     }
 
+    /// A frame whose tile (c, r) shows version `ver(c, r)`: its pixels follow from both.
+    fn versioned(tree: &Arc<LayerTree>, ver: &dyn Fn(i32, i32) -> u32) -> TiledFrame {
+        let (c0, c1, r0, r1) = tree.layers[0].grid();
+        let mut v = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                let seed = (c * 7919 + r * 104729) as u32 ^ ver(c, r).wrapping_mul(2654435761);
+                let px: Vec<u32> = (0..TILE_PIXELS as u32).map(|i| (seed ^ i.wrapping_mul(40503)) & 0xff_ffff).collect();
+                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: ver(c, r) as u64, data: TileData::Pixels(TileBuf::owned(Arc::new(px)).unwrap()) });
+            }
+        }
+        TiledFrame::new(tree.clone(), v)
+    }
+
+    #[test]
+    fn a_retained_page_follows_scrolls_and_changed_tiles_exactly() {
+        let size = (600u32, 700u32);
+        let mut prev: Option<TiledFrame> = None;
+        // (origin, tiles whose version goes up)
+        let steps: [((i32, i32), &[(i32, i32)]); 8] = [
+            ((0, 0), &[]),
+            ((0, 0), &[(1, 1)]),
+            ((0, 120), &[(0, 2)]),
+            ((0, 120), &[(2, 0), (0, 3)]),
+            ((0, 40), &[]),
+            ((0, 400), &[(1, 1)]),
+            ((0, 1700), &[]),
+            ((30, 1700), &[(1, 6)]),
+        ];
+        let mut bumped: std::collections::HashMap<(i32, i32), u32> = std::collections::HashMap::new();
+        for (n, (origin, bump)) in steps.iter().enumerate() {
+            for k in *bump {
+                *bumped.entry(*k).or_insert(0) += 1;
+            }
+            let t = tree(*origin, size);
+            let mut f = versioned(&t, &|c, r| 1 + bumped.get(&(c, r)).copied().unwrap_or(0));
+            let changed: Vec<TileKey> = match &prev {
+                Some(p) => f.updates.iter().filter(|u| p.tile(u.key).map_or(true, |o| o.gen != u.gen)).map(|u| u.key).collect(),
+                None => f.updates.iter().map(|u| u.key).collect(),
+            };
+            f.retain_page(prev.as_mut(), &changed, false);
+            let page = f.page.clone().expect("a full frame keeps its page");
+            let want = f.compose(0, 0);
+            assert!(page.data[..] == want.data[..], "step {n}: the kept page differs from the tiles");
+            prev = Some(f);
+        }
+        // A frame lacking a tile keeps no page.
+        let t = tree((0, 0), size);
+        let mut f = versioned(&t, &|_, _| 1);
+        f.updates.pop();
+        f.retain_page(prev.as_mut(), &[], false);
+        assert!(f.page.is_none());
+    }
+
     #[test]
     fn grid_covers_the_window_and_blit_places_each_tile() {
         let t = tree((100, 200), (300, 300));
@@ -577,10 +692,10 @@ mod tests {
         assert!(!layer.valid());
         let mut tree2 = (*t).clone();
         tree2.layers[0].size_dev = (0, 10);
-        assert!(!TiledFrame { tree: Arc::new(tree2), updates: Vec::new() }.valid());
+        assert!(!TiledFrame { tree: Arc::new(tree2), updates: Vec::new(), page: None }.valid());
         let mut tree3 = (*t).clone();
         tree3.scale = f32::NAN;
-        assert!(!TiledFrame { tree: Arc::new(tree3), updates: good.updates.clone() }.valid());
+        assert!(!TiledFrame { tree: Arc::new(tree3), updates: good.updates.clone(), page: None }.valid());
         assert!(TileBuf::owned(Arc::new(vec![0; 10])).is_none());
     }
 }

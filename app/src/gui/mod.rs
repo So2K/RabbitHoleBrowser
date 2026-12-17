@@ -2438,7 +2438,7 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::Frame(frame) => {
+            FromContent::Frame(mut frame) => {
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].frame.is_none() {
                     if crate::lab::enabled() {
@@ -2465,6 +2465,15 @@ impl App {
                             scrollstats::add(scrollstats::C::TilesSame, d.unchanged as u64);
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
                             tab.tile_damage.add(&d);
+                            // The window's copy of the page: kept for the tab on show, one copy per redraw.
+                            if active && rabbithole_engine::tiles::feature("RETAIN") {
+                                let timer = scrollstats::start();
+                                let prev = tab.frame.as_mut().and_then(|f| f.tiles.as_mut());
+                                if let Some(t) = frame.tiles.as_mut() {
+                                    t.retain_page(prev, &d.changed, d.tree_changed);
+                                }
+                                scrollstats::end(scrollstats::C::UiRetainUs, timer);
+                            }
                         }
                         None => {
                             tab.tile_store.forget();

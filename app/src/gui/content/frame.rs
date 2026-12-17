@@ -394,7 +394,10 @@ impl Frame {
         match &self.tiles {
             Some(t) => {
                 let (timer, faults) = (crate::gui::scrollstats::start(), crate::gui::scrollstats::on().then(crate::gui::scrollstats::thread_minor_faults));
-                blit_tiled(dst, t, x as i32, y as i32, clip);
+                match &t.page {
+                    Some(page) => blit_clipped(dst, page, x as i32, y as i32, clip),
+                    None => blit_tiled(dst, t, x as i32, y as i32, clip),
+                }
                 self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
                 crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
                 if timer.is_some() && rabbithole_engine::tiles::opt_in("BLITBENCH") {
@@ -480,6 +483,9 @@ impl Frame {
     fn covers_at(&self, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) -> bool {
         match &self.tiles {
             None => covers(dw, dh, &self.canvas, x, y, clip),
+            Some(t) if t.page.as_ref().is_some_and(|p| (p.width, p.height) == self.canvas_size()) => {
+                covers(dw, dh, t.page.as_ref().expect("page"), x, y, clip)
+            }
             Some(t) => {
                 let (w, h) = self.canvas_size();
                 let Some((cx0, cy0, cx1, cy1)) = clip_ints(dw, dh, clip) else { return false };
