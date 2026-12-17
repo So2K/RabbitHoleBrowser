@@ -188,7 +188,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
         let (a, b) = v.split_once(',')?;
         Some((a.parse().ok()?, b.parse().ok()?))
     }).unwrap_or((0.0, f32::MAX));
-    // RH_BENCH_INNER=<element id>: scroll that element by 20 CSS px per loop instead of the page.
+    // RH_BENCH_INNER=<any id>: a touch scroll of 20 CSS px per loop at viewport (100, 150) (the scroller there) instead of the page.
     let inner_id: Option<String> = std::env::var("RH_BENCH_INNER").ok().filter(|v| v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     let view = ViewSize::new(w, h - 120, bench_scale);
     let config = ContentConfig {
@@ -297,8 +297,9 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
             let max = (f.content.1 - view.viewport.height).max(0.0);
             let el = start.elapsed().as_secs_f32();
             let next = if el >= scroll_window.0 && el < scroll_window.1 { (scroll + 20.0).min(max) } else { scroll };
-            if let Some(id) = inner_id.as_ref().filter(|_| el >= scroll_window.0 && el < scroll_window.1) {
-                page.handle().send(ToContent::Eval(format!("(function(e){{if(e)e.scrollTop=(e.scrollTop+20)%Math.max(1,e.scrollHeight-e.clientHeight)}})(document.getElementById('{id}'))")));
+            if inner_id.is_some() && el >= scroll_window.0 && el < scroll_window.1 {
+                // A touch scroll at a point inside the element, as a finger moves it.
+                page.handle().send(ToContent::TouchScroll { x: 100.0, y: 150.0, dx: 0.0, dy: 20.0 });
             }
             if next != scroll {
                 // A shrinking document can revisit old coordinates. Discard
