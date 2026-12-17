@@ -7,7 +7,7 @@
 //! degrades gracefully to the basic primitives.
 
 use crate::display_list::{DisplayItem, DisplayList};
-use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, Radii, Rect};
+use rabbithole_gfx::{Canvas, Color, FontContext, FontId, Matrix, Paint, Point, Radii, Rect, TextRaster};
 use rabbithole_style::{BorderStyle, Shadow, TextDecorationStyle};
 use std::sync::OnceLock;
 
@@ -77,25 +77,25 @@ pub struct VideoBackdrop {
     pub filters: Vec<rabbithole_style::FilterOp>,
 }
 
-pub fn video_plane(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<VideoPlane> {
+pub fn video_plane(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>, viewport: Rect, scale: f32, fonts: &dyn TextRaster) -> Option<VideoPlane> {
     video_plane_on_background(list, target, viewport, scale, fonts, Color::WHITE)
 }
 
 pub fn video_plane_on_background(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
-    viewport: Rect, scale: f32, fonts: &FontContext, background: Color) -> Option<VideoPlane> {
+    viewport: Rect, scale: f32, fonts: &dyn TextRaster, background: Color) -> Option<VideoPlane> {
     video_plane_in_raster(list, target, viewport, scale, fonts, background, viewport.y)
 }
 
 /// Place the video on the device grid used to blit the backing canvas. Fixed
 /// content still uses the logical viewport, including its fractional scroll.
 pub fn video_plane_in_raster(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
-    viewport: Rect, scale: f32, fonts: &FontContext, background: Color, canvas_y: f32) -> Option<VideoPlane> {
+    viewport: Rect, scale: f32, fonts: &dyn TextRaster, background: Color, canvas_y: f32) -> Option<VideoPlane> {
     video_plane_checked(list, target, viewport, scale, fonts, background, canvas_y).ok()
 }
 
 /// Like [`video_plane_in_raster`], naming the reason when the video cannot be a layer.
 pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithole_gfx::Image>,
-    viewport: Rect, scale: f32, fonts: &FontContext, background: Color, canvas_y: f32) -> Result<VideoPlane, &'static str> {
+    viewport: Rect, scale: f32, fonts: &dyn TextRaster, background: Color, canvas_y: f32) -> Result<VideoPlane, &'static str> {
     use DisplayItem as D;
     macro_rules! fallback {
         ($reason:expr, $index:expr) => {{
@@ -383,7 +383,7 @@ impl VideoPlane {
     /// path clips do not fully cover, with the page colour under them, so that
     /// `composite` can restore them after painting the rectangular picture.
     fn capture_clip_mask(&mut self, list: &[&DisplayItem], target: usize, viewport: Rect, scale: f32,
-        fonts: &FontContext, background: Color) {
+        fonts: &dyn TextRaster, background: Color) {
         use DisplayItem as D;
         let clip = self.device_clip;
         let (w, h) = (clip.w as u32, clip.h as u32);
@@ -500,7 +500,7 @@ impl VideoPlane {
     }
 
     fn capture_edges(&mut self, list: &[&DisplayItem], target: usize, viewport: Rect, scale: f32,
-        fonts: &FontContext, background: Color, dest: Rect) {
+        fonts: &dyn TextRaster, background: Color, dest: Rect) {
         let clip = self.device_clip;
         let (w, h) = (clip.w as u32, clip.h as u32);
         if w == 0 || h == 0 { return; }
@@ -632,7 +632,7 @@ impl RasterForeground {
         Some(Self { width, pixels })
     }
 
-    fn raster(list: &[&DisplayItem], target: usize, foreground: &[usize], clip: Rect, viewport: Rect, scale: f32, fonts: &FontContext) -> Option<Option<std::sync::Arc<Self>>> {
+    fn raster(list: &[&DisplayItem], target: usize, foreground: &[usize], clip: Rect, viewport: Rect, scale: f32, fonts: &dyn TextRaster) -> Option<Option<std::sync::Arc<Self>>> {
         use DisplayItem as D;
         let (w, h) = ((clip.w * scale).round() as u32, (clip.h * scale).round() as u32);
         if w == 0 || h == 0 { return None; }
@@ -809,7 +809,7 @@ impl PageLayer {
     }
 
     /// Viewport-fixed items, with the viewport as origin.
-    pub fn fixed(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext) -> Self {
+    pub fn fixed(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster) -> Self {
         // A first item that paints every pixel opaquely leaves nothing of
         // what is below: one raster over any backdrop is the layer, and the
         // second raster (over the other backdrop) would equal the first.
@@ -844,7 +844,7 @@ impl PageLayer {
     /// with ink against the output budget. A viewport-sized element with
     /// a small button in a corner can still be a very small layer.
     /// Return `None` if it needs the single-canvas path instead.
-    pub fn fixed_bounded(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, mut bytes: usize) -> Option<Self> {
+    pub fn fixed_bounded(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, mut bytes: usize) -> Option<Self> {
         if w == 0 || h == 0 {
             return Some(Self { bands: Vec::new(), solids: Vec::new(), motion: LayerMotion::Fixed });
         }
@@ -892,7 +892,7 @@ impl PageLayer {
     /// `below` (the page as shown at the frame's scroll, `w`×`h`). Where
     /// such an effect draws, the layer is opaque: a snapshot of its result
     /// that stays in place until the next repaint.
-    pub fn fixed_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, below: &Canvas) -> Self {
+    pub fn fixed_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, below: &Canvas) -> Self {
         let paint = |canvas: &mut Canvas| {
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_items(items, canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
@@ -946,7 +946,7 @@ impl PageLayer {
     /// its exact viewport position instead, so that it keeps the same
     /// pixels however the canvas origin and the scroll change.
     #[allow(clippy::too_many_arguments)]
-    pub fn scrolling(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion) -> Self {
+    pub fn scrolling(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion) -> Self {
         let shift = sticky_shift(motion, origin, scale);
         // Only raster the rows the run can paint, when they are known.
         let rows = crate::damage::run_bounds(items, origin).map(|b| {
@@ -973,7 +973,7 @@ impl PageLayer {
     /// effect draws, the layer is a snapshot that moves with the box until
     /// the next repaint.
     #[allow(clippy::too_many_arguments)]
-    pub fn scrolling_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &FontContext, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: &Canvas) -> Self {
+    pub fn scrolling_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: &Canvas) -> Self {
         let shift = sticky_shift(motion, origin, scale);
         let full = Rect::new(0.0, 0.0, w as f32, h as f32);
         let regions: Vec<Rect> = match backdrop_regions(items) {
@@ -1464,32 +1464,32 @@ impl State {
 
 }
 
-pub fn paint(list: &DisplayList, canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32) {
+pub fn paint(list: &DisplayList, canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32) {
     paint_with_fixed_origin(list, canvas, fonts, scroll_x, scroll_y, (0.0, 0.0))
 }
 
 /// Like [`paint`], with `position: fixed` content (viewport coordinates)
 /// painted at `fixed_origin` on the canvas — where the viewport lies in an
 /// overscanned canvas.
-pub fn paint_with_fixed_origin(list: &DisplayList, canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, fixed_origin: (f32, f32)) {
+pub fn paint_with_fixed_origin(list: &DisplayList, canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32, fixed_origin: (f32, f32)) {
     let view = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
     paint_items(&list.items, canvas, fonts, scroll_x, scroll_y, view, fixed_origin);
 }
 
 /// Paint only the device-space `region` (clipped; items outside it are
 /// skipped), e.g. the damage of a scroll or a style change.
-pub fn paint_region(list: &DisplayList, canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, region: Rect) {
+pub fn paint_region(list: &DisplayList, canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32, region: Rect) {
     paint_region_with_fixed_origin(list, canvas, fonts, scroll_x, scroll_y, region, (0.0, 0.0));
 }
 
 /// Paint a damaged region of an overscanned canvas at the same viewport
 /// offset as a full paint, including fixed elements overlapping the damage.
-pub fn paint_region_with_fixed_origin(list: &DisplayList, canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, region: Rect, fixed_origin: (f32, f32)) {
+pub fn paint_region_with_fixed_origin(list: &DisplayList, canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32, region: Rect, fixed_origin: (f32, f32)) {
     paint_items_region(&list.items, canvas, fonts, scroll_x, scroll_y, region, fixed_origin);
 }
 
 /// Clip as well as cull: glyphs and other ink can extend beyond the damage.
-pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, region: Rect, fixed_origin: (f32, f32)) {
+pub fn paint_items_region(items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32, region: Rect, fixed_origin: (f32, f32)) {
     let view = region.intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
     if view.is_empty() {
         return;
@@ -1640,7 +1640,7 @@ fn record_item(item: &DisplayItem, d: std::time::Duration) {
 }
 
 /// Paint a balanced range of display items using the same origin and culling as a full paint.
-pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
+pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, scroll_x: f32, scroll_y: f32, view: Rect, fixed_origin: (f32, f32)) {
     let mut st = State {
         dx: -scroll_x,
         dy: -scroll_y,
@@ -1687,7 +1687,7 @@ pub fn paint_items(items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontConte
 /// Alpha (one byte per pixel of the open layer's device bounds) of mask
 /// items: they are painted over black and over white with the current
 /// transform; where a pixel ends up the same on both, the mask is opaque.
-fn layer_mask_alpha(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<Vec<u8>> {
+fn layer_mask_alpha(items: &[DisplayItem], canvas: &Canvas, fonts: &dyn TextRaster, st: &State) -> Option<Vec<u8>> {
     if let [DisplayItem::MaskComposite(layers)] = items {
         return composite_mask(layers, canvas, fonts, st);
     }
@@ -1708,7 +1708,7 @@ fn layer_mask_alpha(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext,
 /// Mask layers combined with their compositing operators (CSS Masking 1
 /// §7.6): from the bottom layer up, each layer is the source and the
 /// layers below are the destination.
-fn composite_mask(layers: &[(Vec<DisplayItem>, u8, bool)], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<Vec<u8>> {
+fn composite_mask(layers: &[(Vec<DisplayItem>, u8, bool)], canvas: &Canvas, fonts: &dyn TextRaster, st: &State) -> Option<Vec<u8>> {
     let mut acc: Option<Vec<f32>> = None;
     for (items, op, luminance) in layers.iter().rev() {
         let (black, white) = mask_renders(items, canvas, fonts, st)?;
@@ -1738,7 +1738,7 @@ fn composite_mask(layers: &[(Vec<DisplayItem>, u8, bool)], canvas: &Canvas, font
 
 /// `items` rendered over black and over white, in the current layer's
 /// device bounds.
-fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<(Vec<u32>, Vec<u32>)> {
+fn mask_renders(items: &[DisplayItem], canvas: &Canvas, fonts: &dyn TextRaster, st: &State) -> Option<(Vec<u32>, Vec<u32>)> {
     let (x0, y0, w, h) = canvas.layer_bounds()?;
     if w == 0 || h == 0 {
         return Some((Vec::new(), Vec::new()));
@@ -1822,7 +1822,7 @@ fn device_scale(m: &Matrix) -> f32 {
 /// `filter`: render the group over black and over white offscreen,
 /// recover its RGBA, filter it and composite the result.
 #[allow(clippy::too_many_arguments)]
-fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, st: &mut State, view: Rect) {
+fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
     let local = bounds.translate(st.dx, st.dy);
     if !st.ext || local.intersect(&view).is_empty() && rabbithole_gfx::path::transform_rect_bounds(&canvas.transform(), local).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32)).is_empty() {
         if !st.ext {
@@ -1896,7 +1896,7 @@ fn paint_filtered(bounds: Rect, filters: &[rabbithole_style::FilterOp], svg: Opt
 
 /// The RGBA (premultiplied) painting of `items` within `bounds`, at the
 /// device pixels it covers: (x0, y0, w, h, pixels).
-fn offscreen_rgba(bounds: Rect, items: &[DisplayItem], canvas: &Canvas, fonts: &FontContext, st: &State) -> Option<(i32, i32, usize, usize, crate::filter::Pixels)> {
+fn offscreen_rgba(bounds: Rect, items: &[DisplayItem], canvas: &Canvas, fonts: &dyn TextRaster, st: &State) -> Option<(i32, i32, usize, usize, crate::filter::Pixels)> {
     let local = bounds.translate(st.dx, st.dy);
     let (x0, y0, w, h) = device_bounds(canvas, local)?;
     let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -(x0 as f32), -(y0 as f32)], canvas.transform());
@@ -1960,7 +1960,7 @@ fn device_rgb(canvas: &Canvas, x: i32, y: i32) -> [f32; 3] {
 }
 
 /// A blended box: its painting offscreen, blended onto the canvas pixels.
-fn paint_blended(bounds: Rect, mode: u8, opacity: f32, items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, st: &mut State, view: Rect) {
+fn paint_blended(bounds: Rect, mode: u8, opacity: f32, items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
     if !st.ext {
         for it in items {
             paint_item(it, canvas, fonts, st, view);
@@ -1990,7 +1990,7 @@ fn paint_blended(bounds: Rect, mode: u8, opacity: f32, items: &[DisplayItem], ca
 /// A blended box inside an isolated group painted in lockstep over black
 /// (`cb`) and white (`cw`): blended against the group's own backdrop,
 /// whose alpha the two renderings give.
-fn paint_blended_isolated(bounds: Rect, mode: u8, opacity: f32, items: &[DisplayItem], cb: &mut Canvas, cw: &mut Canvas, fonts: &FontContext, sb: &State) {
+fn paint_blended_isolated(bounds: Rect, mode: u8, opacity: f32, items: &[DisplayItem], cb: &mut Canvas, cw: &mut Canvas, fonts: &dyn TextRaster, sb: &State) {
     let Some((x0, y0, w, h, px)) = offscreen_rgba(bounds, items, cb, fonts, sb) else { return };
     let op = opacity.clamp(0.0, 1.0);
     let mut rk = vec![0u8; w * h * 4];
@@ -2032,7 +2032,7 @@ fn paint_blended_isolated(bounds: Rect, mode: u8, opacity: f32, items: &[Display
 /// An isolated group: painted offscreen over black and over white in
 /// lockstep (blended layers composite against the group's own, partly
 /// transparent, backdrop), then composited normally.
-fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, fonts: &FontContext, st: &mut State, view: Rect) {
+fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
     let local = bounds.translate(st.dx, st.dy);
     if !st.ext {
         for it in items {
@@ -2084,7 +2084,7 @@ fn paint_isolated(bounds: Rect, items: &[DisplayItem], canvas: &mut Canvas, font
 
 /// `backdrop-filter`: filter the canvas pixels under `rect`.
 #[allow(clippy::too_many_arguments)]
-fn paint_backdrop(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, canvas: &mut Canvas, fonts: &FontContext, st: &mut State, view: Rect) {
+fn paint_backdrop(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<&crate::filter::UrlFilters>, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, view: Rect) {
     let _ = view;
     backdrop_filter(rect, radii, filters, svg.map(|u| (u, fonts)), canvas, st.dx, st.dy, st.ext);
 }
@@ -2093,7 +2093,7 @@ fn paint_backdrop(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterO
 /// under the canvas transform) in place. `svg`: the `url()` filters with
 /// the fonts their text needs; without it, `url()` entries are skipped.
 #[allow(clippy::too_many_arguments)]
-fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<(&crate::filter::UrlFilters, &FontContext)>, canvas: &mut Canvas, dx: f32, dy: f32, ext: bool) {
+fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::FilterOp], svg: Option<(&crate::filter::UrlFilters, &dyn TextRaster)>, canvas: &mut Canvas, dx: f32, dy: f32, ext: bool) {
     let local = snap(rect.translate(dx, dy), canvas);
     if !ext {
         return;
@@ -2150,7 +2150,7 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
     canvas.pop_clip();
 }
 
-pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontContext, st: &mut State, device_view: Rect) {
+pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &mut State, device_view: Rect) {
     let (dx, dy) = (st.dx, st.dy);
     let view = st.views.last().copied().unwrap_or(device_view);
     match item {
@@ -2398,29 +2398,22 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
                 // A justified run: each word is drawn at its place, moved
                 // by the extra space after the separators before it.
                 let glyphs = fonts.shape(*font, *size, text, *letter_spacing);
-                let mut start = 0;
-                let mut seps = 0usize;
-                for (i, c) in text.char_indices() {
-                    let end = i + c.len_utf8();
-                    if crate::tree::is_word_separator(c) || end == text.len() {
-                        let off = glyphs.iter().find(|g| g.byte_index >= start).map_or(0.0, |g| g.x) + *word_spacing * seps as f32;
-                        let item = DisplayItem::Text {
-                            x: *x + off,
-                            y: *y,
-                            font: *font,
-                            size: *size,
-                            color: *color,
-                            text: text[start..end].to_string(),
-                            letter_spacing: *letter_spacing,
-                            word_spacing: 0.0,
-                            shadows: shadows.clone(),
-                            small_caps: *small_caps,
-                            oblique: *oblique,
-                        };
-                        paint_item(&item, canvas, fonts, st, device_view);
-                        start = end;
-                        seps += 1;
-                    }
+                for (start, end, seps) in word_pieces(text) {
+                    let off = glyphs.iter().find(|g| g.byte_index >= start).map_or(0.0, |g| g.x) + *word_spacing * seps as f32;
+                    let item = DisplayItem::Text {
+                        x: *x + off,
+                        y: *y,
+                        font: *font,
+                        size: *size,
+                        color: *color,
+                        text: text[start..end].to_string(),
+                        letter_spacing: *letter_spacing,
+                        word_spacing: 0.0,
+                        shadows: shadows.clone(),
+                        small_caps: *small_caps,
+                        oblique: *oblique,
+                    };
+                    paint_item(&item, canvas, fonts, st, device_view);
                 }
                 return;
             }
@@ -2551,8 +2544,26 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &FontCo
     }
 }
 
+/// The words of a justified run as (start, end, separators before it): each
+/// ends after a word separator or at the end of the text. Painting and font
+/// preparation share this split.
+pub(crate) fn word_pieces(text: &str) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut seps = 0usize;
+    for (i, c) in text.char_indices() {
+        let end = i + c.len_utf8();
+        if crate::tree::is_word_separator(c) || end == text.len() {
+            out.push((start, end, seps));
+            start = end;
+            seps += 1;
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_text_basic(canvas: &mut Canvas, fonts: &FontContext, font: FontId, size: f32, text: &str, px: f32, py: f32, color: Color, letter_spacing: f32) {
+fn draw_text_basic(canvas: &mut Canvas, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str, px: f32, py: f32, color: Color, letter_spacing: f32) {
     if letter_spacing.abs() < 0.01 {
         canvas.draw_text(fonts, font, size, text, px, py, color);
     } else {
@@ -2882,7 +2893,7 @@ mod video_plane_tests {
         Arc::new(image)
     }
 
-    fn paint_scene(list: &DisplayList, fonts: &FontContext, scale: f32) -> Canvas {
+    fn paint_scene(list: &DisplayList, fonts: &dyn TextRaster, scale: f32) -> Canvas {
         let mut c = Canvas::new((120.0 * scale) as u32, (90.0 * scale) as u32);
         c.clear(Color::WHITE);
         c.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);

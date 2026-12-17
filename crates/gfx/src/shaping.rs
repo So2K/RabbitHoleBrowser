@@ -476,7 +476,7 @@ pub struct ShapeFeatures {
 }
 
 impl ShapeFeatures {
-    fn key(self) -> u8 {
+    pub(crate) fn key(self) -> u8 {
         (self.no_ligatures as u8) | ((self.no_kerning as u8) << 1)
     }
 }

@@ -41,7 +41,16 @@ impl UrlFilters {
 
     /// Run the chain on `src`: `m` maps layout coordinates to the buffer's
     /// pixels and `scale` CSS px to pixels.
-    pub fn apply(&self, ops: &[FilterOp], src: Pixels, m: &rabbithole_gfx::Matrix, scale: f32, fonts: &rabbithole_gfx::FontContext) -> Pixels {
+    pub fn apply(&self, ops: &[FilterOp], src: Pixels, m: &rabbithole_gfx::Matrix, scale: f32, fonts: &dyn rabbithole_gfx::TextRaster) -> Pixels {
+        match fonts.font_context() {
+            Some(fc) => self.apply_with(ops, src, m, scale, fc),
+            // Painting from a raster thread: SVG text in filters uses the
+            // bundled faces of a context of the thread's own.
+            None => SVG_FILTER_FONTS.with(|fc| self.apply_with(ops, src, m, scale, fc)),
+        }
+    }
+
+    fn apply_with(&self, ops: &[FilterOp], src: Pixels, m: &rabbithole_gfx::Matrix, scale: f32, fonts: &rabbithole_gfx::FontContext) -> Pixels {
         let items = items(ops);
         let um = rabbithole_style::multiply_matrix(*m, [1.0, 0.0, 0.0, 1.0, self.rect.x, self.rect.y]);
         let element = |id: &str, mm: &rabbithole_gfx::Matrix, w: usize, h: usize| self.defs.iter().find_map(|d| d.2.render_element(fonts, id, mm, w, h));
@@ -49,6 +58,10 @@ impl UrlFilters {
         let (w, h) = (src.w, src.h);
         rabbithole_svg::filter::apply_chain(&items, &|id| self.def(id), src, &env, scale).unwrap_or_else(|| Pixels::new(w, h))
     }
+}
+
+rabbithole_tls::thread_local! {
+    static SVG_FILTER_FONTS: rabbithole_gfx::FontContext = rabbithole_gfx::FontContext::new();
 }
 
 fn items(ops: &[FilterOp]) -> Vec<FilterItem> {

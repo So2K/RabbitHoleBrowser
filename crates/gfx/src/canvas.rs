@@ -553,7 +553,7 @@ impl Canvas {
     }
 
     /// Draw `text` with its baseline at `baseline_y`, returns the advance.
-    pub fn draw_text(&mut self, fonts: &FontContext, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, color: Color) -> f32 {
+    pub fn draw_text(&mut self, fonts: &dyn crate::raster_fonts::TextRaster, font: FontId, size: f32, text: &str, x: f32, baseline_y: f32, color: Color) -> f32 {
         self.draw_text_ext(fonts, font, size, text, x, baseline_y, color, 0.0, false, false)
     }
 

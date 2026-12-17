@@ -106,7 +106,7 @@ pub(crate) enum FaceSource {
 /// needs its cmap, advances and kerning, while the normal painter already
 /// reads individual outlines from the original SFNT.
 pub(crate) struct ParsedFace {
-    metrics: fontdue::Font,
+    pub(crate) metrics: fontdue::Font,
     // Only populated if the outline painter cannot handle a glyph.
     raster: std::sync::OnceLock<Option<fontdue::Font>>,
     source: FaceBytes,
@@ -122,7 +122,7 @@ impl ParsedFace {
         Some(Arc::new(Self { metrics, raster: Default::default(), source }))
     }
 
-    fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
+    pub(crate) fn rasterize(&self, glyph: u16, size: f32) -> (fontdue::Metrics, Vec<u8>) {
         match self.raster.get_or_init(|| fontdue::Font::from_bytes(self.source.as_slice(), fontdue_settings_at(self.source.index)).ok()) {
             Some(font) => font.rasterize_indexed(glyph, size),
             None => (fontdue::Metrics::default(), Vec::new()),
@@ -213,15 +213,25 @@ pub struct FontMemory {
     pub fallback_entries: usize,
 }
 
+/// The direction a leading RLO / LRO (put there by bidi layout) forces on a
+/// run, and the length of that prefix.
+pub(crate) fn bidi_override_prefix(text: &str) -> (Option<bool>, usize) {
+    match text.chars().next() {
+        Some('\u{202E}') => (Some(true), 3),
+        Some('\u{202D}') => (Some(false), 3),
+        _ => (None, 0),
+    }
+}
+
 /// A glyph of a face without layout tables, in font units.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PlainGlyph {
-    glyph: u16,
-    kern: Option<f32>,
-    adv: f32,
+    pub(crate) glyph: u16,
+    pub(crate) kern: Option<f32>,
+    pub(crate) adv: f32,
     /// Takes letter spacing (not a zero-width character).
-    spaced: bool,
-    byte: usize,
+    pub(crate) spaced: bool,
+    pub(crate) byte: usize,
 }
 
 #[derive(Debug)]
@@ -429,6 +439,34 @@ pub(crate) fn fontdue_settings() -> fontdue::FontSettings {
         scale: 40.0,
         ..Default::default()
     }
+}
+
+/// [`FontContext::metrics`] from the face and its overrides.
+pub(crate) fn line_metrics_of(face: &ParsedFace, overrides: Option<crate::MetricOverrides>, size: f32) -> LineMetrics {
+    let mut m = match face.metrics.horizontal_line_metrics(size) {
+        Some(m) => LineMetrics {
+            ascent: m.ascent.max(0.0),
+            descent: m.descent.abs(),
+            line_gap: m.line_gap.max(0.0),
+        },
+        None => LineMetrics {
+            ascent: size * 0.9,
+            descent: size * 0.25,
+            line_gap: 0.0,
+        },
+    };
+    if let Some(o) = overrides {
+        if let Some(a) = o.ascent {
+            m.ascent = a * size;
+        }
+        if let Some(d) = o.descent {
+            m.descent = d * size;
+        }
+        if let Some(g) = o.line_gap {
+            m.line_gap = g * size;
+        }
+    }
+    m
 }
 
 impl FontContext {
@@ -808,30 +846,7 @@ impl FontContext {
     /// are zero), as Chrome reads them on Linux; then the face's
     /// `@font-face` metric overrides.
     pub fn metrics(&self, font: FontId, size: f32) -> LineMetrics {
-        let mut m = match self.face(font.0).metrics.horizontal_line_metrics(size) {
-            Some(m) => LineMetrics {
-                ascent: m.ascent.max(0.0),
-                descent: m.descent.abs(),
-                line_gap: m.line_gap.max(0.0),
-            },
-            None => LineMetrics {
-                ascent: size * 0.9,
-                descent: size * 0.25,
-                line_gap: 0.0,
-            },
-        };
-        if let Some(o) = self.metric_overrides(font.0) {
-            if let Some(a) = o.ascent {
-                m.ascent = a * size;
-            }
-            if let Some(d) = o.descent {
-                m.descent = d * size;
-            }
-            if let Some(g) = o.line_gap {
-                m.line_gap = g * size;
-            }
-        }
-        m
+        line_metrics_of(&self.face(font.0), self.metric_overrides(font.0), size)
     }
 
     /// The used `line-height: normal` of `font` at `size` (CSS Inline 3
@@ -1149,11 +1164,7 @@ impl FontContext {
     pub fn shape_with(&self, font: FontId, size: f32, text: &str, letter_spacing: f32, features: crate::ShapeFeatures) -> Vec<ShapedGlyph> {
         // A leading RLO / LRO (put there by bidi layout) gives the whole run
         // its direction: right-to-left runs come out in visual order.
-        let (forced, skip) = match text.chars().next() {
-            Some('\u{202E}') => (Some(true), 3),
-            Some('\u{202D}') => (Some(false), 3),
-            _ => (None, 0),
-        };
+        let (forced, skip) = bidi_override_prefix(text);
         let text = &text[skip..];
         let mut out = self.shape_run(font, text, features, forced).position(size, letter_spacing);
         if skip > 0 {
@@ -1265,55 +1276,11 @@ impl FontContext {
     }
 
     fn rasterize_key(&self, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Arc<GlyphBitmap> {
-        let face_idx = self.resolve_index(font.0);
-        let key = (face_idx, glyph, (size * 4.0).round().max(0.0) as u32, quarter | if hinted { 0 } else { 0x80 });
-        if let Some(b) = self.store.bitmaps.get(&key) {
-            return b;
-        }
-        let bitmap = if glyph == ZERO_WIDTH_GLYPH || size <= 0.0 {
-            GlyphBitmap {
-                width: 0,
-                height: 0,
-                left: 0,
-                top: 0,
-                coverage: Vec::new(),
-            }
-        } else if let Some(b) = self.rasterize_outline(face_idx, glyph, size, quarter, hinted) {
-            // Subpixel variants are rasterized from the shifted outline, as
-            // Skia does: the same glyph renders the same at any position.
-            b
-        } else {
-            let (m, coverage) = self.face(face_idx).rasterize(glyph, size);
-            let base = GlyphBitmap {
-                width: m.width as u32,
-                height: m.height as u32,
-                left: m.xmin,
-                top: m.ymin + m.height as i32,
-                coverage,
-            };
-            if quarter == 0 || base.is_empty() {
-                base
-            } else {
-                shift_coverage(&base, quarter as f32 / 4.0)
-            }
-        };
-        let rc = Arc::new(bitmap);
-        self.store.bitmaps.insert(key, Arc::clone(&rc));
-        rc
-    }
-
-    /// Rasterize a glyph from its outline (None: no outline data, use
-    /// fontdue). Glyphs without contours give an empty bitmap.
-    fn rasterize_outline(&self, face_idx: usize, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Option<GlyphBitmap> {
-        let hf = self.hint_face(face_idx)?;
-        // (No outline: fontdue renders the glyph, glyph 0 for bad ids.)
-        let fitted = hf.fitted(glyph, size, hinted)?;
-        let r = crate::glyph_raster::rasterize(&fitted.cmds, size / hf.upem, quarter as f32 / 4.0, &fitted.knots);
-        Some(GlyphBitmap { width: r.width, height: r.height, left: r.left, top: r.top, coverage: r.coverage })
+        crate::raster_fonts::rasterize_key(self, font, glyph, size, quarter, hinted)
     }
 
     /// Outline data of a face (cached; None when its bytes do not parse).
-    fn hint_face(&self, face_idx: usize) -> Option<Arc<crate::glyph_raster::HintFace>> {
+    pub(crate) fn hint_face(&self, face_idx: usize) -> Option<Arc<crate::glyph_raster::HintFace>> {
         if let Some(h) = self.hint_faces.borrow().get(&face_idx) {
             return h.clone();
         }
@@ -1445,7 +1412,7 @@ pub(crate) fn match_score(s: &FaceSlot, weight: u16, italic: bool, stretch: u16)
 
 /// Shift a coverage bitmap right by `frac` (0..1) pixels with linear
 /// resampling (adds one column).
-fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
+pub(crate) fn shift_coverage(b: &GlyphBitmap, frac: f32) -> GlyphBitmap {
     let w = b.width as usize;
     let h = b.height as usize;
     let nw = w + 1;

@@ -11,6 +11,7 @@ pub mod fxhash;
 pub mod font_ext;
 mod glyph_raster;
 mod glyph_store;
+pub mod raster_fonts;
 mod facebytes;
 pub mod image;
 pub mod paint;
@@ -32,11 +33,14 @@ mod tests_font_scopes;
 mod tests_font_ranges;
 #[cfg(test)]
 mod tests_line_metrics;
+#[cfg(test)]
+mod tests_raster_fonts;
 
 pub use canvas::{Canvas, Color, ColorStop, FillRule, LineCap, LineJoin, Matrix, Paint, PathSeg, Point, Radii, Rect, StrokeStyle, IDENTITY};
-pub use canvas_ext::{blend_mode_index, blend_pixel, ellipse_path, parse_svg_path, rounded_rect_path};
+pub use canvas_ext::{text_runs, blend_mode_index, blend_pixel, ellipse_path, parse_svg_path, rounded_rect_path};
 pub use font::{FaceKindMemory, FontMemory, FaceInfo, Family, FontContext, FontId, FontLimits, GlyphBitmap, LineMetrics, ShapedGlyph};
 pub use image::Image;
+pub use raster_fonts::{RasterFonts, RasterFontsBuilder, TextRaster};
 
 mod video_scale;
 

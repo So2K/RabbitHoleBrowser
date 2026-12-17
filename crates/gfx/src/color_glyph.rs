@@ -75,84 +75,74 @@ impl FontContext {
     /// The color rendering of `glyph` at `size`, if its face has one
     /// (cached).
     pub fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>> {
-        let idx = self.resolve_index(font.0);
-        if !self.has_color_tables(idx) || glyph == crate::font::ZERO_WIDTH_GLYPH {
-            return None;
-        }
-        let key = (idx, glyph, (size * 4.0).round() as u32);
-        if let Some(c) = self.store.colors.get(&key) {
-            return c;
-        }
-        let made = self.make_color_glyph(idx, glyph, size).map(Arc::new);
-        self.store.colors.insert(key, made.clone());
-        made
+        crate::raster_fonts::color_glyph(self, font, glyph, size)
     }
+}
 
-    fn make_color_glyph(&self, idx: usize, glyph: u16, size: f32) -> Option<ColorGlyph> {
-        let data = self.face_bytes(idx)?;
-        let face = ttf_parser::Face::parse(&data, data.index).ok()?;
-        if let Some(layers) = colr_layers(&face, glyph) {
-            // Composite the layer outlines (unfitted: layers fitted one by
-            // one would no longer line up).
-            let bitmaps: Vec<_> = layers.iter().map(|(g, c)| (self.rasterize_unhinted(FontId(idx), *g, size), *c)).collect();
-            let x0 = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.left).min()?;
-            let x1 = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.left + b.width as i32).max()?;
-            let top = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.top).max()?;
-            let bottom = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.top - b.height as i32).min()?;
-            let (w, h) = ((x1 - x0).max(1) as usize, (top - bottom).max(1) as usize);
-            // Premultiplied accumulation, converted to straight alpha.
-            let mut acc = vec![0f32; w * h * 4];
-            for (b, c) in &bitmaps {
-                let [r, g, bl, a] = c.unwrap_or([0, 0, 0, 255]);
-                let a = a as f32 / 255.0;
-                for y in 0..b.height as usize {
-                    for x in 0..b.width as usize {
-                        let cov = b.coverage[y * b.width as usize + x] as f32 / 255.0 * a;
-                        if cov <= 0.0 {
-                            continue;
-                        }
-                        let px = (b.left - x0) as usize + x;
-                        let py = (top - b.top) as usize + y;
-                        if px >= w || py >= h {
-                            continue;
-                        }
-                        let o = (py * w + px) * 4;
-                        for (k, v) in [r, g, bl].iter().enumerate() {
-                            acc[o + k] = *v as f32 / 255.0 * cov + acc[o + k] * (1.0 - cov);
-                        }
-                        acc[o + 3] = cov + acc[o + 3] * (1.0 - cov);
+pub(crate) fn make_color_glyph<A: crate::raster_fonts::FaceAccess + ?Sized>(a: &A, idx: usize, glyph: u16, size: f32) -> Option<ColorGlyph> {
+    let data = a.bytes(idx)?;
+    let face = ttf_parser::Face::parse(&data, data.index).ok()?;
+    if let Some(layers) = colr_layers(&face, glyph) {
+        // Composite the layer outlines (unfitted: layers fitted one by
+        // one would no longer line up).
+        let bitmaps: Vec<_> = layers.iter().map(|(g, c)| (crate::raster_fonts::rasterize_key(a, FontId(idx), *g, size, 0, false), *c)).collect();
+        let x0 = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.left).min()?;
+        let x1 = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.left + b.width as i32).max()?;
+        let top = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.top).max()?;
+        let bottom = bitmaps.iter().filter(|(b, _)| !b.is_empty()).map(|(b, _)| b.top - b.height as i32).min()?;
+        let (w, h) = ((x1 - x0).max(1) as usize, (top - bottom).max(1) as usize);
+        // Premultiplied accumulation, converted to straight alpha.
+        let mut acc = vec![0f32; w * h * 4];
+        for (b, c) in &bitmaps {
+            let [r, g, bl, a] = c.unwrap_or([0, 0, 0, 255]);
+            let a = a as f32 / 255.0;
+            for y in 0..b.height as usize {
+                for x in 0..b.width as usize {
+                    let cov = b.coverage[y * b.width as usize + x] as f32 / 255.0 * a;
+                    if cov <= 0.0 {
+                        continue;
                     }
+                    let px = (b.left - x0) as usize + x;
+                    let py = (top - b.top) as usize + y;
+                    if px >= w || py >= h {
+                        continue;
+                    }
+                    let o = (py * w + px) * 4;
+                    for (k, v) in [r, g, bl].iter().enumerate() {
+                        acc[o + k] = *v as f32 / 255.0 * cov + acc[o + k] * (1.0 - cov);
+                    }
+                    acc[o + 3] = cov + acc[o + 3] * (1.0 - cov);
                 }
             }
-            let mut rgba = vec![0u8; w * h * 4];
-            for i in 0..w * h {
-                let a = acc[i * 4 + 3];
-                if a > 0.0 {
-                    for k in 0..3 {
-                        rgba[i * 4 + k] = (acc[i * 4 + k] / a * 255.0).round().clamp(0.0, 255.0) as u8;
-                    }
-                    rgba[i * 4 + 3] = (a * 255.0).round() as u8;
+        }
+        let mut rgba = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            let a = acc[i * 4 + 3];
+            if a > 0.0 {
+                for k in 0..3 {
+                    rgba[i * 4 + k] = (acc[i * 4 + k] / a * 255.0).round().clamp(0.0, 255.0) as u8;
                 }
+                rgba[i * 4 + 3] = (a * 255.0).round() as u8;
             }
-            let image = Arc::new(Image::new(w as u32, h as u32, rgba));
-            return Some(ColorGlyph { image, left: x0 as f32, top: top as f32, width: w as f32, height: h as f32 });
         }
-        // Bitmap strikes (PNG).
-        let ppem = size.round().clamp(1.0, u16::MAX as f32) as u16;
-        let img = face.glyph_raster_image(GlyphId(glyph), ppem)?;
-        if img.format != ttf_parser::RasterImageFormat::PNG {
-            return None;
-        }
-        let decoded = image::load_from_memory_with_format(img.data, image::ImageFormat::Png).ok()?.to_rgba8();
-        let (iw, ih) = (decoded.width(), decoded.height());
-        let scale = size / img.pixels_per_em.max(1) as f32;
-        let image = Arc::new(Image::new(iw, ih, decoded.into_raw()));
-        Some(ColorGlyph {
-            image,
-            left: img.x as f32 * scale,
-            top: (img.y as f32 + ih as f32) * scale,
-            width: iw as f32 * scale,
-            height: ih as f32 * scale,
-        })
+        let image = Arc::new(Image::new(w as u32, h as u32, rgba));
+        return Some(ColorGlyph { image, left: x0 as f32, top: top as f32, width: w as f32, height: h as f32 });
     }
+    // Bitmap strikes (PNG).
+    let ppem = size.round().clamp(1.0, u16::MAX as f32) as u16;
+    let img = face.glyph_raster_image(GlyphId(glyph), ppem)?;
+    if img.format != ttf_parser::RasterImageFormat::PNG {
+        return None;
+    }
+    let decoded = image::load_from_memory_with_format(img.data, image::ImageFormat::Png).ok()?.to_rgba8();
+    let (iw, ih) = (decoded.width(), decoded.height());
+    let scale = size / img.pixels_per_em.max(1) as f32;
+    let image = Arc::new(Image::new(iw, ih, decoded.into_raw()));
+    Some(ColorGlyph {
+        image,
+        left: img.x as f32 * scale,
+        top: (img.y as f32 + ih as f32) * scale,
+        width: iw as f32 * scale,
+        height: ih as f32 * scale,
+    })
 }
