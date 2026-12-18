@@ -603,3 +603,46 @@ fn script_effects_composite_unclamped_values_and_accumulate_matrices() {
     out.sort();
     assert_eq!(out, ["matrix 0,1,-1,0,100,0", "opacity 0", "persist 0.5", "replace removed active", "step 0"]);
 }
+
+fn settle_ticks(e: &mut Engine, p: &mut Page, n: usize) {
+    for _ in 0..n {
+        e.tick(p);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_scroll_timeline_script_animation_lets_the_page_idle_and_follows_scrolling() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ScrollTimeline({{ source: s }});
+            const a = t.animate({{ opacity: [1, 0] }}, {{ timeline: tl, fill: 'both' }});
+            </script>"
+        ),
+    );
+    // Let the animation start (its ready promise, auto-aligned start time).
+    settle_ticks(&mut e, &mut p, 10);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity + ' ' + a.playState"), "'1 running'");
+    let _ = logs(&mut p);
+    // Nothing scrolls, nothing changes: no frames are asked for.
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None, "an idle scroll-driven animation requests no frames");
+    // A scroll the engine makes itself (no script, no scroll event).
+    let node = p.doc.element_by_id("s").unwrap();
+    assert!(e.set_element_scroll(&mut p, node, 0.0, 200.0));
+    assert!(p.next_script_due().is_some(), "a scroll of the source makes a frame due");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity"), "'0.5'");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None, "idle again after following the scroll");
+    // A script scroll is followed too.
+    e.eval_in_page(&mut p, "s.scrollTop = 400");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity"), "'0'");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None);
+}

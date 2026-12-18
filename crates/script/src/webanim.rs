@@ -136,10 +136,26 @@ pub struct WebAnimState {
     pub hook: Option<Value>,
     /// Animations need frames (running, pending, or events queued).
     pub active: bool,
+    /// Only scroll/view-timeline animations run: a frame is due when the
+    /// geometry stamp (scroll offsets, layout) moved, or after a wake.
+    pub watch: bool,
+    /// One frame is due (API call on a progress-based animation).
+    pub wake: bool,
+    /// Geometry stamp pushed by the embedder, and the one the last frame saw.
+    pub stamp: u64,
+    pub seen_stamp: u64,
     /// Document timeline current time (ms since the time origin).
     pub timeline: f64,
     pub registry: Option<WebAnimations>,
     pub frames_version: u64,
+}
+
+impl WebAnimState {
+    /// Animation frames are due: time-driven animations run, or only
+    /// progress-based ones do and their timelines may have moved.
+    pub fn frames_wanted(&self) -> bool {
+        self.active || (self.watch && (self.wake || self.stamp != self.seen_stamp))
+    }
 }
 
 fn registry() -> WebAnimations {
@@ -217,6 +233,26 @@ fn anim_set_active(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         }
     }
     st.webanim.active = on;
+    Ok(Value::Undefined)
+}
+
+/// `animWatch(bool)`: only progress-based animations run; frames are
+/// requested when the geometry stamp changes.
+fn anim_watch(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let on = realm.to_boolean(&arg(args, 0));
+    let st = state();
+    let mut st = st.borrow_mut();
+    if on && !st.webanim.watch {
+        st.webanim.wake = true;
+    }
+    st.webanim.watch = on;
+    Ok(Value::Undefined)
+}
+
+/// `animWake()`: one frame is needed (a progress-based animation changed
+/// through the API).
+fn anim_wake(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    state().borrow_mut().webanim.wake = true;
     Ok(Value::Undefined)
 }
 
@@ -365,9 +401,11 @@ pub(crate) fn frame(realm: &mut Realm, time: f64) -> bool {
         if time > st.webanim.timeline {
             st.webanim.timeline = time;
         }
-        if !st.webanim.active {
+        if !st.webanim.frames_wanted() {
             return false;
         }
+        st.webanim.wake = false;
+        st.webanim.seen_stamp = st.webanim.stamp;
         st.webanim.hook.clone()
     };
     let Some(hook) = hook else { return false };
@@ -502,6 +540,8 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "animTimeline", 0, anim_timeline);
     realm.define_method(o, "animSetHook", 1, anim_set_hook);
     realm.define_method(o, "animSetActive", 1, anim_set_active);
+    realm.define_method(o, "animWatch", 1, anim_watch);
+    realm.define_method(o, "animWake", 0, anim_wake);
     realm.define_method(o, "animFrames", 3, anim_frames);
     realm.define_method(o, "animProgress", 5, anim_progress);
     realm.define_method(o, "animDrop", 1, anim_drop);
