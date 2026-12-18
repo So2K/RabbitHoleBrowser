@@ -109,3 +109,14 @@ fn implicit_scope_roots_at_the_owner_parent() {
     );
     assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('in')).zIndex + '|' + getComputedStyle(document.getElementById('out')).zIndex"), "1|auto");
 }
+
+#[test]
+fn implicit_scope_in_a_shadow_root_covers_the_shadow_tree() {
+    let (e, mut page) = load(
+        "<!doctype html><div id=h><template shadowrootmode=open><style>@scope { .a { z-index: 1 } }</style><p class=a id=x>x</p></template></div><p class=a id=out>y</p>",
+    );
+    assert_eq!(
+        eval(&e, &mut page, "getComputedStyle(document.getElementById('h').shadowRoot.getElementById('x')).zIndex + '|' + getComputedStyle(document.getElementById('out')).zIndex"),
+        "1|auto"
+    );
+}

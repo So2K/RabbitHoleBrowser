@@ -122,7 +122,14 @@ impl IndexedRule {
                 let start_matches = bounds.start.as_ref().map_or_else(
                     || match (root, self.implicit_scope) {
                         (Some(root), _) => root == current,
-                        (None, Some(implicit)) => implicit == current,
+                        (None, Some(implicit)) => {
+                            // A `<style>` directly in a shadow root scopes to its host: the
+                            // top of the shadow tree stands in for it.
+                            implicit == current || (parent(current).is_none() && {
+                                let top = doc.tree_root(current);
+                                doc.is_shadow_root(top) && doc.shadow_host(top) == Some(implicit)
+                            })
+                        }
                         (None, None) => parent(current).is_none(),
                     },
                     |selectors| selectors.iter().any(|selector| rabbithole_css::matches_with(selector, doc, current, &state)),
