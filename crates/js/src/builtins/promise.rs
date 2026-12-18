@@ -140,7 +140,8 @@ pub fn resolve_promise(realm: &mut Realm, promise: ObjectId, resolution: Value) 
             }
         };
         if realm.is_callable(&then) {
-            realm.jobs.push_back(Job::ResolveThenable { promise, thenable: resolution, then });
+            let ctx = realm.async_ctx.clone();
+            realm.jobs.push_back(Job::ResolveThenable { promise, thenable: resolution, then, ctx });
             return;
         }
     }
@@ -201,8 +202,8 @@ pub fn promise_resolve(realm: &mut Realm, v: Value) -> JsResult<ObjectId> {
 
 /// Attach reactions; `capability` is the derived promise (if any).
 fn perform_then(realm: &mut Realm, promise: ObjectId, on_fulfilled: Option<Value>, on_rejected: Option<Value>, capability: Option<(Value, Value, Value)>) {
-    let fr = PromiseReaction { handler: on_fulfilled, capability: capability.clone(), native: None, native_gc_safe: false, is_reject: false };
-    let rr = PromiseReaction { handler: on_rejected, capability, native: None, native_gc_safe: false, is_reject: true };
+    let fr = PromiseReaction { handler: on_fulfilled, capability: capability.clone(), native: None, native_gc_safe: false, is_reject: false, ctx: realm.async_ctx.clone() };
+    let rr = PromiseReaction { handler: on_rejected, capability, native: None, native_gc_safe: false, is_reject: true, ctx: realm.async_ctx.clone() };
     attach_reactions(realm, promise, fr, rr);
 }
 
@@ -260,13 +261,21 @@ pub(crate) fn perform_then_native_gc_safe(realm: &mut Realm, promise: ObjectId, 
 }
 
 fn perform_then_native_with(realm: &mut Realm, promise: ObjectId, on_ok: NativeFn, on_err: NativeFn, data: Value, gc_safe: bool) {
-    let fr = PromiseReaction { handler: None, capability: None, native: Some((on_ok, data.clone())), native_gc_safe: gc_safe, is_reject: false };
-    let rr = PromiseReaction { handler: None, capability: None, native: Some((on_err, data)), native_gc_safe: gc_safe, is_reject: true };
+    let fr = PromiseReaction { handler: None, capability: None, native: Some((on_ok, data.clone())), native_gc_safe: gc_safe, is_reject: false, ctx: realm.async_ctx.clone() };
+    let rr = PromiseReaction { handler: None, capability: None, native: Some((on_err, data)), native_gc_safe: gc_safe, is_reject: true, ctx: realm.async_ctx.clone() };
     attach_reactions(realm, promise, fr, rr);
 }
 
 impl Realm {
+    /// Run a reaction with the async context it captured.
     pub(crate) fn run_reaction(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {
+        let saved = std::mem::replace(&mut self.async_ctx, reaction.ctx.clone());
+        let r = self.run_reaction_inner(reaction, argument);
+        self.async_ctx = saved;
+        r
+    }
+
+    fn run_reaction_inner(&mut self, reaction: PromiseReaction, argument: Value) -> JsResult<()> {
         if let Some((f, data)) = reaction.native {
             // Call through a temporary native function so `current_native` captures work.
             // An async function's await continuation runs all the script of the function inside this native: it

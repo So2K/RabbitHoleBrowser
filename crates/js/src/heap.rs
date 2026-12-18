@@ -405,6 +405,9 @@ pub struct PromiseReaction {
     pub native_gc_safe: bool,
     /// True for reject reactions (pass-through rethrows).
     pub is_reject: bool,
+    /// The realm's host-defined async context when the reaction was created
+    /// (see `Realm::async_ctx`); it is current while the reaction runs.
+    pub ctx: Value,
 }
 
 #[derive(Debug)]
@@ -2209,6 +2212,7 @@ pub fn trace_reaction(r: &PromiseReaction, out: &mut Vec<Value>) {
     if let Some((_, v)) = &r.native {
         push_val(out, v);
     }
+    push_val(out, &r.ctx);
 }
 
 /// Values referenced by a frame itself; the slots of an active frame are
