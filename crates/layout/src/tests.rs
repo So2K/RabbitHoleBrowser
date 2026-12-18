@@ -2719,3 +2719,23 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
     }
 }
+
+#[test]
+fn field_sizing_content_sizes_controls_to_their_text() {
+    let fx = Fixture::new(
+        "<!doctype html><input id=a value=hi><input id=b value='a much longer value here'><input id=c value=hi class=f><input id=d value='a much longer value here' class=f><textarea id=e class=f rows=8 cols=60>one\ntwo\nthree</textarea><textarea id=g rows=8>one\ntwo\nthree</textarea>",
+        "body{margin:0}.f{field-sizing:content}",
+    );
+    let tree = fx.layout();
+    let inputs = fx.find(&tree, "input");
+    let (a, b, c, d) = (inputs[0].rect.w, inputs[1].rect.w, inputs[2].rect.w, inputs[3].rect.w);
+    assert_eq!(a, b, "fixed sizing keeps the UA width");
+    assert!(c < a, "a short value shrinks the field: {c} vs {a}");
+    assert!(d > c + 40.0, "a long value widens the field: {d} vs {c}");
+    let areas = fx.find(&tree, "textarea");
+    let (e, g) = (&areas[0], &areas[1]);
+    assert!(e.rect.w < g.rect.w, "cols is ignored: {} vs {}", e.rect.w, g.rect.w);
+    assert!(e.rect.h < g.rect.h, "rows is ignored: {} vs {}", e.rect.h, g.rect.h);
+    let line = e.content_rect.h / 3.0;
+    assert!(line > 8.0 && (e.content_rect.h - 3.0 * line).abs() < 0.5, "three lines tall");
+}

@@ -2733,6 +2733,12 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// `field-sizing: content`: text fields, text areas and menus size
+    /// to their content (CSS Basic UI 4 §6).
+    pub fn field_sizing_content(&self) -> bool {
+        self.rare.is_some() && crate::props::keyword_props::computed(self, "field-sizing").is_some_and(|v| v == "content")
+    }
+
     /// The used `outline-offset` (`inset`: minus the outline width).
     pub fn used_outline_offset(&self) -> f32 {
         if self.outline_offset_inset {
