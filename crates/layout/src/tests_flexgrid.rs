@@ -1204,3 +1204,17 @@ fn flex_wrap_reverse_places_fixed_size_items_at_the_far_edge_of_a_stretched_line
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "a").rect.y, 90.0);
 }
+
+#[test]
+fn flex_border_box_image_with_only_a_height_keeps_that_border_box_height() {
+    // 30px border-box tall with 1+3px vertical padding: the content is 26px,
+    // so a 1:1 image is 26 + 2 + 4 = 32px wide, and stays 30px tall.
+    let fx = Fx::new(
+        "<div id=c><img id=a width=16 height=16></div>",
+        "body { margin: 0 } #c { display: flex; width: 40px; height: 40px; align-items: flex-start }
+         #a { box-sizing: border-box; padding: 1px 2px 3px 4px; height: 30px; min-width: 0; min-height: 0 }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 32.0);
+    assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
+}

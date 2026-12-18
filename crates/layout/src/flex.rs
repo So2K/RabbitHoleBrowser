@@ -1113,6 +1113,16 @@ impl<'a> Layouter<'a> {
                     // Replaced items: size via a temporary explicit width.
                     let mut st = (*child.style).clone();
                     st.width = Length::Px(main);
+                    // (Switching to content-box: the specified cross-axis
+                    // sizes keep meaning border-box ones.)
+                    if st.box_sizing == BoxSizing::BorderBox {
+                        let pb = it.edges.pb_v;
+                        for l in [&mut st.height, &mut st.min_height, &mut st.max_height] {
+                            if let Length::Px(v) = *l {
+                                *l = Length::Px((v - pb).max(0.0));
+                            }
+                        }
+                    }
                     st.box_sizing = BoxSizing::ContentBox;
                     if let Some(h) = forced_cross {
                         st.height = Length::Px(h);
@@ -1146,6 +1156,14 @@ impl<'a> Layouter<'a> {
                 if child.kind == BoxKind::Image {
                     let mut st = (*child.style).clone();
                     st.height = Length::Px(it.main);
+                    if st.box_sizing == BoxSizing::BorderBox {
+                        let pb = it.edges.pb_h;
+                        for l in [&mut st.width, &mut st.min_width, &mut st.max_width] {
+                            if let Length::Px(v) = *l {
+                                *l = Length::Px((v - pb).max(0.0));
+                            }
+                        }
+                    }
                     st.box_sizing = BoxSizing::ContentBox;
                     if let WidthMode::Fixed(w) = mode {
                         st.width = Length::Px(w);
