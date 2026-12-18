@@ -2,7 +2,7 @@
 //! and a width-measurement cache.
 
 use rabbithole_gfx::{FontContext, FontId};
-use rabbithole_style::{ComputedStyle, TextTransform, WhiteSpace, LANG_EL, LANG_NL, LANG_TR};
+use rabbithole_style::{ComputedStyle, TextTransform, WhiteSpace, LANG_EL, LANG_LT, LANG_NL, LANG_TR};
 use std::collections::HashMap;
 
 /// A unit of processed text.
@@ -91,6 +91,8 @@ pub(crate) fn transform_style_in(text: &str, style: &ComputedStyle, mid_word: bo
         (TextTransform::None, _) => text.to_string(),
         (TextTransform::Uppercase, LANG_TR) => text.chars().map(|c| if c == 'i' { "\u{130}".to_string() } else { c.to_uppercase().collect() }).collect(),
         (TextTransform::Uppercase, LANG_EL) => greek_upper(text),
+        (TextTransform::Uppercase, LANG_LT) => lithuanian_upper(text),
+        (TextTransform::Lowercase, LANG_LT) => lithuanian_lower(text),
         (TextTransform::Lowercase, LANG_TR) => text
             .chars()
             .map(|c| match c {
@@ -106,6 +108,43 @@ pub(crate) fn transform_style_in(text: &str, style: &ComputedStyle, mid_word: bo
     }
     if style.text_transform_extra & 2 != 0 {
         out = out.chars().map(full_size_kana).collect();
+    }
+    out
+}
+
+/// Lithuanian lowercase (SpecialCasing): an accented capital I keeps the
+/// dot of the lowercase i, which the accent would otherwise hide.
+fn lithuanian_lower(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{CC}' => out.push_str("i\u{307}\u{300}"),
+            '\u{CD}' => out.push_str("i\u{307}\u{301}"),
+            '\u{128}' => out.push_str("i\u{307}\u{303}"),
+            'I' | 'J' | '\u{12E}' => {
+                out.extend(c.to_lowercase());
+                if matches!(chars.peek(), Some('\u{300}' | '\u{301}' | '\u{303}')) {
+                    out.push('\u{307}');
+                }
+            }
+            c => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// Lithuanian uppercase: the dot above a soft-dotted letter (i, j, į) is
+/// dropped.
+fn lithuanian_upper(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut soft_dotted = false;
+    for c in text.chars() {
+        if c == '\u{307}' && soft_dotted {
+            continue;
+        }
+        soft_dotted = matches!(c, 'i' | 'j' | '\u{12F}');
+        out.extend(c.to_uppercase());
     }
     out
 }
@@ -475,6 +514,15 @@ impl<'a> Measurer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lithuanian_case_mapping_keeps_the_dot() {
+        assert_eq!(lithuanian_lower("\u{CC}"), "i\u{307}\u{300}");
+        assert_eq!(lithuanian_lower("I\u{300}"), "i\u{307}\u{300}");
+        assert_eq!(lithuanian_lower("Ix"), "ix");
+        assert_eq!(lithuanian_upper("i\u{307}\u{300}"), "I\u{300}");
+        assert_eq!(lithuanian_upper("x\u{307}"), "X\u{307}");
+    }
 
     #[test]
     fn collapses_whitespace() {
