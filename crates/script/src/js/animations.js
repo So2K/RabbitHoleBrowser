@@ -823,7 +823,7 @@
     return [items[0], items[items.length === 2 ? 1 : 0]];
   }
   class ViewTimeline extends ScrollTimeline {
-    constructor(options = undefined) {
+    constructor(options) {
       const t = Object.create(new.target ? new.target.prototype : ViewTimeline.prototype);
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw typeErr("Failed to construct 'ViewTimeline': The provided value is not of type 'ViewTimelineOptions'.");
       const o = options || {};
@@ -1462,11 +1462,14 @@
         st.startTime = null;
         st.holdTime = carried;
         st.autoAlign = newProg;
-        if (prevState === 'running' || prevState === 'finished') {
+        const tt = newProg ? null : timelineTime(t);
+        if ((prevState === 'running' || prevState === 'finished') && !newProg && tt !== null && st.rate !== 0 && carried !== null && !st.pendingTask) {
+          // Back to a time-based timeline: the current time carries over at once.
+          st.startTime = tt - carried / st.rate;
+          st.holdTime = null;
+        } else if (prevState === 'running' || prevState === 'finished') {
           if (!st.readyPending) newReady(this);
           if (st.pendingTask !== 'pause') setPending(this, 'play');
-        } else if (st.pendingTask === 'play') {
-          // stays play-pending
         }
       } else if (oldProg && newProg && st.autoAlign && st.startTime !== null && (prevState === 'running' || prevState === 'finished')) {
         // Re-align with the new timeline's range.
@@ -1493,7 +1496,8 @@
       r = finiteDouble(r, 'playbackRate');
       const st = this[S];
       st.pendingRate = null;
-      if (isProgress(st.timeline) && st.startTime !== null && st.holdTime === null && !st.pendingTask) {
+      if (isProgress(st.timeline) && st.startTime !== null && (st.holdTime === null || st.autoAlign) && !st.pendingTask) {
+        st.holdTime = null;
         // The start time stays on the range (mirrored when the direction
         // flips): the current time scales.
         if ((st.rate < 0) !== (r < 0) && timelineTime(st.timeline) !== null) st.startTime = rangeEdge(this, false) + rangeEdge(this, true) - st.startTime;
