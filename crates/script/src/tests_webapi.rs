@@ -1918,6 +1918,135 @@ fn tee_byte_streams_preserve_byob_remainders() {
 }
 
 #[test]
+fn byte_streams_follow_the_byob_request_rules() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            // read({ min }) waits for the requested number of elements and respond()
+            // invalidates the previous byobRequest.
+            let controller;
+            const rs = new ReadableStream({ type: 'bytes', start(c) { controller = c; } });
+            const reader = rs.getReader({ mode: 'byob' });
+            const pending = reader.read(new Uint16Array(4), { min: 2 });
+            await Promise.resolve();
+            const first = controller.byobRequest;
+            first.view[0] = 1; first.view[1] = 0;
+            first.respond(2);
+            log.push('stale ' + (first.view === null));
+            const second = controller.byobRequest;
+            log.push('offset ' + second.view.byteOffset);
+            second.view[0] = 2;
+            second.respond(2);
+            const { value, done } = await pending;
+            log.push(`${value.constructor.name} ${value.length} ${value[0]},${value[1]} ${done}`);
+            try { await reader.read(new Uint8Array(2), { min: 0 }); } catch (e) { log.push(e.name); }
+            try { await reader.read(new Uint8Array(2), { min: 3 }); } catch (e) { log.push(e.name); }
+            // enqueue() detaches the chunk's buffer.
+            const chunk = new Uint8Array([9, 8, 7]);
+            const before = chunk.buffer;
+            controller.enqueue(chunk);
+            log.push('detached ' + before.detached + ' ' + chunk.byteLength);
+            try { controller.enqueue(chunk); } catch (e) { log.push(e.name); }
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["stale true | offset 2 | Uint16Array 2 1,2 false | TypeError | RangeError | detached true 0 | TypeError"]);
+}
+
+#[test]
+fn piping_follows_the_specified_option_and_error_rules() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const rs = new ReadableStream({ start(c) { c.enqueue(1); } });
+            // Dictionary members are read in order and a bad signal is a TypeError.
+            const order = [];
+            const options = { get preventAbort() { order.push('abort'); }, get preventCancel() { order.push('cancel'); }, get preventClose() { order.push('close'); }, get signal() { order.push('signal'); } };
+            await rs.pipeTo(new WritableStream(), { ...options, signal: undefined }).catch(() => {});
+            for (const bad of [null, true, {}, Object.create(AbortSignal.prototype)]) {
+                try { rs.pipeThrough({ readable: new ReadableStream(), writable: new WritableStream() }, { signal: bad }); log.push('no throw'); } catch (e) { log.push(e.name); }
+            }
+            try { new ReadableStream().pipeThrough({ readable: {}, writable: new WritableStream() }); } catch (e) { log.push('brand ' + e.name); }
+            // An errored source aborts the destination with its error.
+            const events = [];
+            const source = new ReadableStream({ start(c) { c.error('boom'); } });
+            const sink = new WritableStream({ abort(r) { events.push('abort ' + r); } });
+            await source.pipeTo(sink).catch((e) => events.push('rejected ' + e));
+            log.push(events.join(','));
+            // enqueue() does not call the write algorithm synchronously.
+            let synchronous = false;
+            let ctl;
+            new ReadableStream({ start(c) { ctl = c; } }, { highWaterMark: 0 }).pipeTo(new WritableStream({ write() { synchronous = true; } }));
+            await Promise.resolve();
+            ctl.enqueue(1);
+            log.push('sync ' + synchronous);
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["TypeError | TypeError | TypeError | TypeError | brand TypeError | abort boom,rejected boom | sync false"]);
+}
+
+#[test]
+fn transform_stream_cancel_and_terminate_follow_the_current_specification() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const events = [];
+            const ts = new TransformStream({
+                transform(chunk, c) { c.enqueue(chunk + 1); },
+                cancel(reason) { events.push('cancel ' + reason); },
+                flush() { events.push('flush'); },
+            });
+            const writer = ts.writable.getWriter();
+            await writer.write(1);
+            const reader = ts.readable.getReader();
+            log.push((await reader.read()).value);
+            await reader.cancel('why');
+            log.push(events.join());
+            await writer.closed.catch((e) => log.push('closed ' + e));
+            // terminate() closes the readable and errors the writable.
+            let controller;
+            const t2 = new TransformStream({ start(c) { controller = c; } });
+            controller.terminate();
+            log.push((await t2.readable.getReader().read()).done);
+            await t2.writable.getWriter().closed.catch((e) => log.push(e.name));
+            // A null underlying source is not an object.
+            try { new ReadableStream(null); } catch (e) { log.push(e.name); }
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["2 | cancel why | closed why | true | TypeError | TypeError"]);
+}
+
+#[test]
+fn streams_are_transferable_through_structured_clone() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const rs = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue({ n: 1 }); c.close(); } });
+            const moved = structuredClone(rs, { transfer: [rs] });
+            log.push(moved instanceof ReadableStream);
+            const reader = moved.getReader();
+            log.push((await reader.read()).value);
+            log.push(JSON.stringify((await reader.read()).value));
+            log.push((await reader.read()).done);
+            const locked = new ReadableStream();
+            locked.getReader();
+            try { structuredClone(locked, { transfer: [locked] }); } catch (e) { log.push(e.name); }
+            const seen = [];
+            const ws = new WritableStream({ write(c) { seen.push(c); } });
+            const movedWs = structuredClone(ws, { transfer: [ws] });
+            const w = movedWs.getWriter();
+            await w.write('x');
+            await w.close();
+            log.push('written ' + seen.join());
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["true | a | {\"n\":1} | true | DataCloneError | written x"]);
+}
+
+#[test]
 fn live_ranges_follow_detached_adopted_nodes_and_subsequent_mutations() {
     let out = logs_of(
         "<html><body></body></html>",
