@@ -2157,37 +2157,45 @@ impl Worker {
 
     /// With a compositor: when nothing but the properties of the frame's animated layers changed
     /// since it was painted, send them and nothing else. True when it took the paint.
-    fn follow_animation(&mut self) -> bool {
-        let Some(fol) = self.anim_follow.as_ref() else { return false };
-        if !self.compositor || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
-            return false;
+    /// `RH_ANIM_FOLLOW_TRACE=1`: why a tick painted instead of following (a number per refusal site).
+    fn follow_refused(tab: u64, site: u32) -> bool {
+        if std::env::var_os("RH_ANIM_FOLLOW_TRACE").is_some() {
+            eprintln!("anim_follow refused at {site} tab={tab}");
         }
-        let Some(page) = self.page.as_mut() else { return false };
+        false
+    }
+
+    fn follow_animation(&mut self) -> bool {
+        let Some(fol) = self.anim_follow.as_ref() else { return if self.compositor { Self::follow_refused(self.tab_id, 0) } else { false } };
+        if !self.compositor || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
+            return Self::follow_refused(self.tab_id, 1);
+        }
+        let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
         let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
             && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
         if !same_view || Self::ring_node(self.focus, None, page).is_some() {
-            return false;
+            return Self::follow_refused(self.tab_id, 2);
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.remote.revision != fol.remote_revision {
-            return false;
+            return Self::follow_refused(self.tab_id, 3);
         }
         if page.frames_video_pending() || !self.engine.only_animation_changed(page) {
-            return false;
+            return Self::follow_refused(self.tab_id, 4);
         }
         // Every animated run must be a layer the compositor moves: the pixels of another one are in tiles that follow its values.
         if page.display_list.animated.len() != fol.layers.len() {
-            return false;
+            return Self::follow_refused(self.tab_id, 5);
         }
         let s = fol.scale;
         let mut changed = Vec::new();
         let mut now = Vec::with_capacity(fol.layers.len());
         for (k, &(id, n)) in fol.layers.iter().enumerate() {
-            let Some(run) = page.display_list.animated.get(n) else { return false };
-            let Some((m, opacity)) = run.values(&page.display_list.items) else { return false };
+            let Some(run) = page.display_list.animated.get(n) else { return Self::follow_refused(self.tab_id, 99) };
+            let Some((m, opacity)) = run.values(&page.display_list.items) else { return Self::follow_refused(self.tab_id, 99) };
             let props = super::tiles::LayerProps { transform: [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s], opacity };
             if !props.valid() || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-9 {
-                return false;
+                return Self::follow_refused(self.tab_id, 6);
             }
             if props != fol.props[k] {
                 changed.push((id, props));
