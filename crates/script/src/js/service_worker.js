@@ -195,7 +195,17 @@
     get(id) {
       if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'get' on 'Clients': 1 argument required, but only 0 present."));
       const key = `${id}`;
-      return Promise.resolve().then(() => key === '' ? undefined : clientById(key));
+      if (key === '') return Promise.resolve(undefined);
+      // A navigation's resulting client is found once its document is executing.
+      return new Promise(resolve => {
+        const poll = () => {
+          const found = clientById(key);
+          if (found) resolve(found);
+          else if (N.swClientPending(key)) setTimeout(poll, 5);
+          else resolve(undefined);
+        };
+        Promise.resolve().then(poll);
+      });
     }
     matchAll(options = {}) {
       return new Promise((resolve, reject) => {

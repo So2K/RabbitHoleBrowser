@@ -179,6 +179,8 @@ struct Message {
     text: String,
 }
 struct Runtime {
+    /// The client whose register()/update() created this worker: `install` waits until it has seen the result and `updatefound`.
+    job_client: Option<u64>,
     host: ScriptHost,
     doc: Document,
     url: Url,
@@ -441,6 +443,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "swTakeEvents", 0, take_events);
     realm.define_method(n, "swEventDone", 1, event_done);
     realm.define_method(n, "swPending", 1, pending_events);
+    realm.define_method(n, "swClientPending", 1, client_pending);
     realm.define_method(n, "swSkipWaiting", 0, skip_waiting);
     realm.define_method(n, "swClaim", 0, claim);
     realm.define_method(n, "swPostMessage", 3, post_message);
@@ -520,6 +523,15 @@ fn post_message(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
     };
     Ok(Value::Bool(queued))
 }
+/// `N.swClientPending(id)`: the client exists but has no document executing yet (a navigation's resulting client).
+fn client_pending(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let wanted = arg_str(realm, args, 0)?;
+    let worker = context().worker.ok_or_else(|| exception(realm, "InvalidStateError", "Not a service worker"))?;
+    let store = registry(realm)?;
+    let s = store.borrow();
+    let origin = s.workers.get(&worker).map(|w| w.script.origin()).unwrap_or_default();
+    Ok(Value::Bool(s.clients.iter().any(|(id, c)| id.to_string() == wanted && !c.execution_ready && c.url.origin() == origin)))
+}
 /// `N.swClients(type, includeUncontrolled, id)` in a service worker realm:
 /// same-origin execution-ready clients as `{id, url, type, frameType}`.
 /// A non-empty `id` selects that client whatever its type or controller.
@@ -571,16 +583,45 @@ fn deliver_messages(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut
 /// deliberately bypass the registry, including fetch(event.request).
 pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Receiver<Result<crate::fetch::FetchReply, String>>, Rc<FetchCancellation>)> {
     let c = context();
-    if c.worker.is_some() || !request.url.is_http() || state().borrow().worker_info.is_some() { return None; }
+    if c.worker.is_some() || !request.url.is_http() { return None; }
     let registry = c.registry.upgrade()?;
     let mut s = registry.borrow_mut();
     let client = c.client?;
-    let worker = s.clients.get(&client)?.controller?;
+    // A worker script request is controlled by the registration whose scope matches its URL, not by its creator.
+    let worker = if matches!(request.dest, rabbithole_net::Destination::Worker | rabbithole_net::Destination::SharedWorker) {
+        let registration = s.matching(&request.url)?;
+        s.registrations[&registration].active?
+    } else {
+        s.clients.get(&client)?.controller?
+    };
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request: request.clone(), sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
+    let mut request = request.clone();
+    // Fetch adds a default Accept header before a service worker sees the request.
+    if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
     Some((rx, token))
+}
+/// A synchronous fetch (importScripts, synchronous XHR, module imports) through the controlling worker: runs the
+/// worker's realm until it answers. `None` when no worker controls the request.
+pub(crate) fn intercept_blocking(request: &Request) -> Option<Result<crate::fetch::FetchReply, String>> {
+    let (rx, token) = intercept_fetch(request)?;
+    let registry = ServiceWorkerRegistry(context().registry.upgrade()?);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match rx.try_recv() {
+            Ok(result) => return Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Some(Err("Service worker response disconnected".into())),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            token.cancel(Some("Service worker did not respond".into()));
+            return Some(Err("Service worker did not respond".into()));
+        }
+        with_env(|env| { let now = env.now_ms(); pump_runtimes(&registry, env, now); });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 fn fetch_identity(realm: &mut Realm, args: &[Value]) -> JsResult<(Rc<RefCell<Store>>, u64)> {
     let id = realm.to_number(arg(args, 0))? as u64;
@@ -992,7 +1033,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let r = s.registrations.get_mut(&registration).unwrap();
     r.installing = Some(worker); r.script = job.script.clone(); r.cache = job.cache.clone(); r.module = job.module;
     s.set_state(worker, "installing");
-    s.runtimes.insert(worker, Runtime { host, doc, url: job.script.clone(), errors, phase: Phase::Install });
+    s.runtimes.insert(worker, Runtime { job_client: Some(job.client), host, doc, url: job.script.clone(), errors, phase: Phase::Install });
     resolve_job(&mut s, &job, registration);
     s.notify(&job.script.origin(), Notice::simple("updatefound", registration, 0));
 }
@@ -1014,7 +1055,12 @@ fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, run
         runtime.host.run_jobs(&mut wenv);
     }
     match runtime.phase {
-        Phase::Install => { dispatch(runtime, env, "install"); runtime.phase = Phase::Installing; }
+        Phase::Install => {
+            // The registering page observes `installing` and `updatefound` before the install event runs.
+            let unseen = runtime.job_client.is_some_and(|client| registry.0.borrow().clients.get(&client).is_some_and(|c| c.events.iter().any(|e| matches!(e.kind, "resolve" | "updatefound"))));
+            if unseen { return true; }
+            dispatch(runtime, env, "install"); runtime.phase = Phase::Installing;
+        }
         Phase::Installing => {
             let mut s = registry.0.borrow_mut();
             if let Some(ok) = s.workers.get_mut(&id).and_then(|w| w.event_result.take()) {
@@ -1172,6 +1218,7 @@ impl ServiceWorkerNavigationHandle {
                 request.dest = rabbithole_net::Destination::Document;
             }
             request.mode = Some(rabbithole_net::RequestMode::Navigate);
+            if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into())); }
             request.credentials = rabbithole_net::CredentialsMode::Include;
             request.redirect = rabbithole_net::RedirectMode::Manual;
             request.follow_redirects = false;
@@ -1201,7 +1248,7 @@ impl ServiceWorkerNavigationHandle {
             return result;
         }
         let result = match self.pending.as_ref().unwrap() {
-            NavigationPending::Worker(rx, _) => rx.try_recv().map(|r| r.map(|r| r.response)),
+            NavigationPending::Worker(rx, _) => rx.try_recv().map(|r| r.and_then(|r| r.into_buffered())),
             NavigationPending::Network(rx) => rx.try_recv(),
         };
         let mut response = match result {

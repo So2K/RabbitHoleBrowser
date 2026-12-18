@@ -1030,14 +1030,18 @@
       if (!arguments.length) return tooFew('addAll', 1);
       return Promise.resolve().then(() => {
         const requests = Array.from(reqs, cacheRequest);
-        const urls = requests.map(cacheURL);
-        if (new Set(urls).size !== urls.length) throw new TypeError('Cache.addAll cannot contain duplicate requests.');
         for (const r of requests) if (r.method !== 'GET' || !['http:', 'https:'].includes(new URL(r.url).protocol)) throw new TypeError('Cache requests must use HTTP(S) and GET.');
         return Promise.all(requests.map(request => g.fetch(request).then(response => {
           if (!response.ok) throw new TypeError('Cache.addAll request failed.');
           return cacheEncode(request, response);
         })));
-      }).then(entries => cacheStoreBatch(this[S], entries));
+      }).then(entries => {
+        // Each entry is compared with the earlier ones, using the earlier response's Vary.
+        for (let i = 1; i < entries.length; i++) for (let j = 0; j < i; j++) {
+          if (cacheMatches(entries[j].record, entries[i].request, {})) throw domError('Cache.addAll cannot contain duplicate requests.', 'InvalidStateError');
+        }
+        return cacheStoreBatch(this[S], entries);
+      });
     }
     put(req, response) { return Promise.resolve().then(() => cacheEncode(req, response)).then(e => cacheStoreBatch(this[S], [e])); }
     delete(req, opts = {}) {

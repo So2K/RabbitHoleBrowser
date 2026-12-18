@@ -467,7 +467,11 @@ fn aborted_old_worker_wait_until_survives_replacement_unregister_and_client_drop
     let mut page=engine.load(&format!("{}/app/start.html",server.origin),vp).unwrap();wait(&engine,&mut page,"controlled===true");
     engine.eval_in_page(&mut page,"var controller=new AbortController(),eventSeen=false,replaced=false,removed=false;fetch('old-event',{signal:controller.signal}).catch(()=>{});function check(){caches.match('/event-seen').then(r=>{if(r)eventSeen=true;else setTimeout(check,5);});}check();");
     wait(&engine,&mut page,"eventSeen===true");
+    // The replacement is held back by the old worker's pending event until the gate opens.
     engine.eval_in_page(&mut page,"controller.abort({stop:true});navigator.serviceWorker.register('new-sw.js').then(registration=>{function check(){if(registration.active&&registration.active.state==='activated'&&registration.active.scriptURL.endsWith('/new-sw.js')){replaced=true;registration.unregister().then(value=>removed=value);}else setTimeout(check,5);}check();});");
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(engine.eval_in_page(&mut page,"replaced"),"false","the new worker must wait for the old worker's pending event");
+    engine.eval_in_page(&mut page,"caches.open('lifetime').then(cache=>cache.put('/release-gate',new Response('release')));");
     wait(&engine,&mut page,"replaced===true&&removed===true");drop(page);
     let mut observer=engine.load(&format!("{}/observer.html",server.origin),vp).unwrap();
     wait(&engine,&mut observer,"completed==='completed old event'");
@@ -850,4 +854,48 @@ fn module_service_worker_imports_statically_and_rejects_import_scripts() {
     wait(&engine, &mut page, "typeof answer === 'string'");
     assert_eq!(engine.eval_in_page(&mut page, "state"), "'registered:installing'");
     assert_eq!(engine.eval_in_page(&mut page, "answer"), "'hello|TypeError|function'");
+}
+
+#[test]
+fn controlled_page_xhr_and_dedicated_worker_requests_are_intercepted() {
+    let html = r#"<!doctype html><script>
+      var controlled = false;
+      navigator.serviceWorker.register('sw.js');
+      navigator.serviceWorker.ready.then(r => controlled = navigator.serviceWorker.controller === r.active);
+    </script>"#;
+    let worker = r#"
+      onactivate = e => e.waitUntil(clients.claim());
+      onfetch = e => {
+        const path = new URL(e.request.url).pathname;
+        if (path.endsWith('/synth.txt')) e.respondWith(new Response('synth-text:' + e.request.headers.get('accept')));
+        else if (path.endsWith('/synth.js')) e.respondWith(new Response("self.imported = 'synth-script:' + 1;", { headers: { 'content-type': 'text/javascript' } }));
+      };
+    "#;
+    let dedicated = r#"
+      onmessage = async () => {
+        const fetched = await (await fetch('synth.txt')).text();
+        const xhr = await new Promise(resolve => { const x = new XMLHttpRequest(); x.open('GET', 'synth.txt'); x.onload = () => resolve(x.responseText); x.send(); });
+        importScripts('synth.js');
+        const sync = new XMLHttpRequest(); sync.open('GET', 'synth.txt', false); sync.send();
+        postMessage([fetched, xhr, self.imported, sync.responseText].join('|'));
+      };
+    "#;
+    let server = Server::new(&[
+        ("/app/page.html", "text/html", html, &[]),
+        ("/app/sw.js", "text/javascript", worker, &[]),
+        ("/app/dedicated.js", "text/javascript", dedicated, &[]),
+        ("/app/plain.txt", "text/plain", "network-text", &[]),
+    ]);
+    let mut engine = engine(); let vp = Viewport {width:320.0,height:240.0};
+    let mut page = engine.load(&format!("{}/app/page.html", server.origin), vp).unwrap();
+    wait(&engine, &mut page, "controlled === true");
+    engine.eval_in_page(&mut page, r#"
+      var xhrResult, workerResult;
+      const x = new XMLHttpRequest(); x.open('GET', 'synth.txt'); x.onload = () => xhrResult = x.responseText + '|' + x.status; x.send();
+      const w = new Worker('dedicated.js'); w.onmessage = e => workerResult = e.data; w.postMessage(1);
+    "#);
+    wait(&engine, &mut page, "typeof xhrResult === 'string' && typeof workerResult === 'string'");
+    assert_eq!(engine.eval_in_page(&mut page, "xhrResult"), "'synth-text:*/*|200'");
+    assert_eq!(engine.eval_in_page(&mut page, "workerResult"), "'synth-text:*/*|synth-text:*/*|synth-script:1|synth-text:*/*'");
+    assert!(!server.requests.lock().unwrap().iter().any(|(path, _)| path.starts_with("/app/synth")), "intercepted requests must not reach the network");
 }

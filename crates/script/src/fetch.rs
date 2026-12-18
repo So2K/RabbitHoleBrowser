@@ -2219,7 +2219,7 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 crate::host::unroot_value(realm, &reject);
             }
             FetchSink::Xhr(o, generation) => {
-                xhr_complete(realm, o, generation, r.map(|reply| reply.response), if timed_out { "timeout" } else { "error" });
+                xhr_complete(realm, o, generation, r.and_then(|reply| reply.into_buffered()), if timed_out { "timeout" } else { "error" });
                 crate::host::unroot_value(realm, &Value::Object(o));
             }
         }
@@ -2238,6 +2238,28 @@ fn connect_src_redirect_check() -> Option<(rabbithole_net::RedirectCheck, crate:
         return None;
     }
     crate::csp::redirect_check(crate::csp::RedirectKind::Url("connect-src"))
+}
+
+impl FetchReply {
+    /// The whole response, reading a live network body to its end (callers without a streaming consumer).
+    pub(crate) fn into_buffered(mut self) -> Result<rabbithole_net::Response, String> {
+        match std::mem::replace(&mut self.body, FetchReplyBody::Buffered) {
+            FetchReplyBody::Network(Some(reader)) => {
+                let mut bytes = Vec::new();
+                loop {
+                    match reader.read().recv() {
+                        Ok(Ok(chunk)) if chunk.is_empty() => break,
+                        Ok(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+                        _ => return Err("the body could not be read".into()),
+                    }
+                }
+                self.response.body = bytes;
+            }
+            FetchReplyBody::Opaque(transport) => transport.cancel(),
+            _ => {}
+        }
+        Ok(self.response)
+    }
 }
 
 /// Fetch's integrity check: with integrity metadata the whole body is read
@@ -2271,11 +2293,11 @@ fn check_integrity(mut reply: FetchReply, integrity: &str) -> Result<FetchReply,
 
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
-    do_fetch_cached(url, method, headers, body, None)
+    do_fetch_cached(url, method, headers, body, None, None)
 }
 
 /// `do_fetch` with an explicit HTTP cache mode (service worker imports under `updateViaCache: 'none'`).
-pub(crate) fn do_fetch_cached(url: &str, method: &str, headers: &[(String, String)], body: &[u8], cache: Option<rabbithole_net::cache::CacheMode>) -> Result<rabbithole_net::Response, String> {
+pub(crate) fn do_fetch_cached(url: &str, method: &str, headers: &[(String, String)], body: &[u8], cache: Option<rabbithole_net::cache::CacheMode>, dest: Option<rabbithole_net::Destination>) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
         return blob_url_request(url, method, headers);
     }
@@ -2284,6 +2306,8 @@ pub(crate) fn do_fetch_cached(url: &str, method: &str, headers: &[(String, Strin
     let headers = headers.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect();
     let mut req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
     if let Some(cache) = cache { req.cache = cache; }
+    if let Some(dest) = dest { req.dest = dest; }
+    if let Some(result) = crate::service_worker::intercept_blocking(&req) { return result.and_then(FetchReply::into_buffered); }
     with_env(|env| env.fetch(req))
 }
 
@@ -3709,6 +3733,7 @@ fn xhr_perform(request: Request) -> Result<rabbithole_net::Response, String> {
     if request.url.scheme == "blob" {
         return blob_url_request(&request.url.to_string(), &request.method, &request.headers);
     }
+    if let Some(result) = crate::service_worker::intercept_blocking(&request) { return result.and_then(FetchReply::into_buffered); }
     with_env(|env| env.fetch(request))
 }
 
@@ -3804,13 +3829,16 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
                 xhr_guard = Some(g);
             }
             let request = &request;
-            let background = with_env(|env| {
-                env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
-                    .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
-            });
+            let (background, cancellation) = match crate::service_worker::intercept_fetch(request) {
+                Some((rx, cancellation)) => (Some(FetchReceiver::Worker(rx)), Some(cancellation)),
+                None => (with_env(|env| {
+                    env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
+                        .or_else(|| env.fetch_background(request.clone()).map(FetchReceiver::Network))
+                }), None),
+            };
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)) });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)) });
                 return Ok(Value::Undefined);
             }
         }

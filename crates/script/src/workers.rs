@@ -254,8 +254,9 @@ fn worker_close(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
 /// `N.loadScriptSync(url)` → source text or null (importScripts).
 fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
-    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode()) {
-        Ok(r) if r.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()))),
+    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode(), Some(Destination::Script)) {
+        // A service worker's imports must be served with a JavaScript MIME type.
+        Ok(r) if r.status < 400 && (!crate::service_worker::is_worker(&state().borrow().service_worker) || crate::node::is_js_mime(&r.content_type)) => Ok(Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()))),
         _ => Ok(Value::Null),
     }
 }
@@ -566,7 +567,7 @@ impl ScriptHost {
         let mut index = 0;
         while let Some(pending) = self.pending_workers.get(index) {
             let response = match pending.fetch.reply.try_recv() {
-                Ok(result) => result.map(|reply| reply.response),
+                Ok(result) => result.and_then(|reply| reply.into_buffered()),
                 Err(TryRecvError::Disconnected) => Err("Worker startup response disconnected".into()),
                 Err(TryRecvError::Empty) => {
                     index += 1;
