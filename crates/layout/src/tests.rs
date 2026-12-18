@@ -2829,3 +2829,14 @@ fn float_around_a_max_content_width_child_is_as_wide_as_the_child() {
     let f = fx.find(&t, "div")[1];
     assert!(f.rect.w >= 120.0 && f.rect.w < 135.0, "float width {}", f.rect.w);
 }
+
+#[test]
+fn absolute_after_a_centered_inline_block_keeps_the_inline_static_position() {
+    for tag in ["b", "video"] {
+        let html = format!("<div id=o style='position:relative;width:400px;text-align:center'><i style='display:inline-block;width:100px;height:20px'></i><{tag} style='position:absolute;width:50px;height:20px'></{tag}></div>");
+        let fx = Fixture::new(&html, "body{margin:0}");
+        let t = fx.layout();
+        let a = fx.find(&t, tag)[0];
+        assert!((a.rect.x - 250.0).abs() < 0.5, "{tag}: x {}", a.rect.x);
+    }
+}
