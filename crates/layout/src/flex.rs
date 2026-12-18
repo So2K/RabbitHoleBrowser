@@ -1408,7 +1408,13 @@ impl<'a> Layouter<'a> {
             if row {
                 let pb = crate::block::horizontal_extras(&c.style, 0.0);
                 let border_box = c.style.box_sizing == BoxSizing::BorderBox;
-                let lo = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
+                let mut lo = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
+                // The automatic minimum size (§4.5): the item's min-content
+                // (an item with a specified width also has the smaller of
+                // the two, which is not known here).
+                if c.style.min_width.is_auto() && c.style.width.is_auto() && !is_scroll_container(&c.style) {
+                    lo = cmin;
+                }
                 let hi = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(lo);
                 let base = match c.style.flex_basis {
                     Length::Px(basis) => Some(if border_box { (basis - pb).max(0.0) } else { basis }),
