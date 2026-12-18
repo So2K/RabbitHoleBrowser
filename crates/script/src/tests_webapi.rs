@@ -5678,3 +5678,19 @@ fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
         ]
     );
 }
+
+#[test]
+fn computed_style_is_read_only() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const cs = getComputedStyle(document.body);
+        const names = [];
+        for (const f of [() => { cs.color = 'blue'; }, () => cs.setProperty('color', 'blue'), () => cs.removeProperty('color')]) {
+          try { f(); names.push('none'); } catch (e) { names.push(e.name); }
+        }
+        console.log(names.join(','), cs.parentRule);
+        "#,
+    );
+    assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
+}

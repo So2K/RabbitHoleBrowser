@@ -452,6 +452,9 @@
   }
   tag(CSSRule, 'CSSRule');
 
+  // A declaration block with its braces; an empty one is `{ }`.
+  const braced = (body) => (body ? `{ ${body} }` : '{ }');
+
   function touch(rule) {
     let r = rule;
     while (r && r[S].parentRule) r = r[S].parentRule;
@@ -492,8 +495,14 @@
     get selectorText() {
       const selector = this[S].selector;
       const nested = !!styleAncestor(this[S].parentRule, true);
-      if (!nested && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
-      return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
+      const legacy = /:(?:before|after|first-line|first-letter)\b/i.test(selector);
+      if (!nested && !legacy && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
+      let out = N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
+      // The legacy single-colon pseudo-elements serialize with two colons,
+      // and an attribute in "no namespace" drops its empty prefix.
+      if (legacy) out = out.replace(/(^|[^:\\]):(before|after|first-line|first-letter)\b/gi, (m, a, b) => `${a}::${b.toLowerCase()}`);
+      if (out.includes('[|')) out = out.replace(/\[\|(?!=)/g, '[');
+      return out;
     }
     set selectorText(v) {
       const selector = `${v}`.trim();
@@ -551,7 +560,14 @@
   tag(CSSStartingStyleRule, 'CSSStartingStyleRule');
   class CSSPageRule extends CSSGroupingRule {
     get selectorText() { return this[S].selector; }
-    set selectorText(v) { this[S].selector = String(v).trim(); touch(this); }
+    set selectorText(v) {
+      const text = String(v).trim();
+      // <ident>? followed by page pseudo-classes, no whitespace in between.
+      const m = /^((?:[-\w\u0080-\uffff]|\\.)*)((?::(?:first|left|right|blank))*)$/i.exec(text);
+      if (!m || /^[0-9]/.test(m[1])) return;
+      this[S].selector = m[1] + m[2].toLowerCase();
+      touch(this);
+    }
     get style() { return this[S].style; }
   }
   tag(CSSPageRule, 'CSSPageRule');
@@ -839,12 +855,12 @@
         case 'font-face':
           r = newRule(CSSFontFaceRule, TYPES.FONT_FACE_RULE, {});
           r[S].style = makeDecl(r, block, undefined, null, fixFontFaceDecls);
-          r[S].text = () => `@font-face { ${r[S].style.cssText} }`;
+          r[S].text = () => `@font-face ${braced(r[S].style.cssText)}`;
           break;
         case 'page': {
           r = newRule(CSSPageRule, TYPES.PAGE_RULE, { selector: rest });
           r[S].style = makeDecl(r, block);
-          r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}{ ${r[S].style.cssText} }`;
+          r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}${braced(r[S].style.cssText)}`;
           break;
         }
         case 'property': {
@@ -1322,6 +1338,7 @@
     return new Proxy(rec, {
       set(t, k, v) {
         if (isDigits(k) && !(v instanceof CSSStyleSheet)) throw new TypeError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Failed to convert value to 'CSSStyleSheet'.");
+        if (isDigits(k) && !v[S].constructed) throw domError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Can't adopt non-constructed stylesheets.", 'NotAllowedError');
         const old = t[k];
         t[k] = v;
         if (old instanceof CSSStyleSheet && !t.includes(old)) old[S].adopters.delete(target);

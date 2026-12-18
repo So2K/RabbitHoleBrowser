@@ -2768,6 +2768,9 @@ fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         let key = realm.to_property_key(arg(args, 1))?;
         return realm.get(arg(args, 0), key);
     };
+    if key == "parentRule" {
+        return Ok(Value::Null);
+    }
     match key.as_str() {
         "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
             return realm.get_str(arg(args, 0), &key);
@@ -2786,7 +2789,22 @@ fn cs_has(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(key_of(realm, args).is_some_and(|k| rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&k)))))
 }
 
-fn cs_set(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+fn cs_read_only(realm: &mut Realm) -> Value {
+    crate::misc::dom_exception(realm, "NoModificationAllowedError", "These styles are computed, and therefore read-only.")
+}
+
+/// `setProperty` / `removeProperty` on a computed style: always read-only.
+fn cs_set(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Err(cs_read_only(realm))
+}
+
+/// The proxy `set` trap: CSS properties are read-only, anything else is ignored.
+fn cs_set_trap(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(key) = key_of(realm, args) {
+        if key == "cssText" || rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&key)) {
+            return Err(cs_read_only(realm));
+        }
+    }
     Ok(Value::Bool(false))
 }
 
@@ -3245,7 +3263,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);
     realm.define_method(target, "setProperty", 2, cs_set);
-    realm.define_method(target, "removeProperty", 1, cs_empty);
+    realm.define_method(target, "removeProperty", 1, cs_set);
     if pseudo_invalid {
         realm.define_method(target, "item", 1, cs_empty);
         realm.define_property(target, "length", Value::Number(0.0), 0);
@@ -3255,7 +3273,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     }
     realm.define_property(target, "cssText", Value::str(""), 0);
     let _ = cs_zero;
-    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set), ("has", cs_has)]))
+    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
 }
 
 // ---------------------------------------------------------------- matchMedia
