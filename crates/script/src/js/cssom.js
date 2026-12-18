@@ -505,14 +505,14 @@
     get style() { return this[S].style; }
     set style(v) { this[S].style.cssText = v; }
     get styleMap() { return null; }
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     insertRule(text, index = 0) { return insertInto(this, this[S].children, text, index); }
     deleteRule(index) { deleteFrom(this, this[S].children, index); }
   }
   tag(CSSStyleRule, 'CSSStyleRule');
 
   class CSSGroupingRule extends CSSRule {
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     insertRule(text, index = 0) { return insertInto(this, this[S].children, text, index); }
     deleteRule(index) { deleteFrom(this, this[S].children, index); }
   }
@@ -609,7 +609,7 @@
   class CSSKeyframesRule extends CSSRule {
     get name() { return this[S].condition; }
     set name(v) { this[S].condition = String(v).trim(); touch(this); }
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     get length() { return this[S].children.length; }
     appendRule(text) {
       if (this[S]?.type !== TYPES.KEYFRAMES_RULE) throw new TypeError('Illegal invocation');
@@ -1018,10 +1018,21 @@
     return index;
   }
 
+  // A rule that left its sheet no longer has a parent sheet (nor do its
+  // nested rules).
+  function detachRule(rule, nested) {
+    const st = rule[S];
+    if (!st) return;
+    st.sheet = null;
+    if (!nested) st.parentRule = null;
+    if (Array.isArray(st.children)) for (const c of st.children) detachRule(c, true);
+  }
+
   function deleteFrom(owner, list, index) {
     index = Number(index) >>> 0;
     if (index >= list.length) throw domError(`Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${list.length - 1}).`, 'IndexSizeError');
     const [gone] = list.splice(index, 1);
+    if (gone) detachRule(gone);
     if (gone instanceof CSSNamespaceRule && owner instanceof CSSStyleSheet) owner[S].nsEpoch = (owner[S].nsEpoch || 0) + 1;
     if (owner instanceof CSSStyleSheet) sheetChanged(owner); else touch(owner);
   }
@@ -1058,11 +1069,17 @@
       return self;
     }
     get ownerRule() { return null; }
-    get cssRules() { ensureLoaded(this); return makeRuleList(() => this[S].rules); }
+    get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
-    insertRule(text, index = 0) { ensureLoaded(this); return insertInto(this, this[S].rules, text, index); }
-    deleteRule(index) { ensureLoaded(this); deleteFrom(this, this[S].rules, index); }
-    addRule(selector = 'undefined', style = 'undefined', index) {
+    insertRule(text, index = 0) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
+      ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
+    }
+    deleteRule(index) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
+      ensureLoaded(this); deleteFrom(this, this[S].rules, index);
+    }
+    addRule(selector = 'undefined', style = '', index) {
       ensureLoaded(this);
       if (index === undefined) index = this[S].rules.length;
       insertInto(this, this[S].rules, `${selector} { ${style} }`, index);
@@ -1077,6 +1094,7 @@
       if (!this[S].constructed) throw domError("Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.", 'NotAllowedError');
       // @import rules are ignored in constructed sheets.
       // Parsed lazily (cssRules / insertRule); the style engine gets the text.
+      for (const old of this[S].rules) detachRule(old);
       this[S].rules = [];
       this[S].source = String(text);
       this[S].loaded = false;

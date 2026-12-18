@@ -5620,3 +5620,61 @@ fn canvas_font_kerning_none_changes_measure() {
     );
     assert_eq!(out, vec!["none true"]);
 }
+
+#[test]
+fn cssom_sheet_api_arguments_identity_and_detach() {
+    let out = logs_of(
+        "<html><head><style id=s>#a { color: red } @media all { #b { color: blue } }</style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        let threw = [];
+        try { sheet.insertRule(); } catch (e) { threw.push(e.name); }
+        try { sheet.deleteRule(); } catch (e) { threw.push(e.name); }
+        console.log(threw.join(','), sheet.cssRules.length, sheet.cssRules === sheet.cssRules, sheet.rules === sheet.cssRules);
+        sheet.addRule();
+        console.log(sheet.cssRules[2].cssText);
+        const old = sheet.cssRules[0], oldMedia = sheet.cssRules[1];
+        const c = new CSSStyleSheet();
+        c.replaceSync('.x { color: red } @media all { .y { color: blue } }');
+        const x = c.cssRules[0], m = c.cssRules[1];
+        c.replaceSync('');
+        console.log(x.parentStyleSheet === null, m.parentStyleSheet === null, m.cssRules[0].parentStyleSheet === null);
+        sheet.deleteRule(0);
+        console.log(old.parentStyleSheet === null, oldMedia.parentStyleSheet === sheet);
+        console.log(CSS.escape('-'), CSS.escape('-0a'), CSS.escape('0a'), CSS.escape('a b'));
+        try { CSS.escape(); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["TypeError,TypeError 2 true true", "undefined { }", "true true true", "true true", "\\- -\\30 a \\30 a a\\ b", "TypeError"]);
+}
+
+#[test]
+fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
+    let out = logs_of(
+        "<html><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        const cases = [
+          'overflow-x: scroll; overflow-y: hidden;',
+          'overflow-x: scroll; overflow-y: scroll;',
+          'outline-width: 2px; outline-style: dotted; outline-color: blue;',
+          'list-style-type: circle; list-style-position: inside; list-style-image: none;',
+          'list-style-type: lower-alpha;',
+        ];
+        for (const c of cases) { d.style.cssText = c; console.log(d.style.cssText); }
+        d.style.cssText = 'overflow-x: scroll; overflow-y: hidden;';
+        console.log(d.style.getPropertyValue('overflow'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "overflow: scroll hidden;",
+            "overflow: scroll;",
+            "outline: 2px dotted blue;",
+            "list-style: inside circle;",
+            "list-style-type: lower-alpha;",
+            "scroll hidden",
+        ]
+    );
+}
