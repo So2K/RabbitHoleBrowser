@@ -2074,6 +2074,12 @@ fn apply_declarations(
         }
     }
 
+    // An element whose box is always a block container makes an atomic
+    // inline for `display: inline` (CSS Display §2.5).
+    if !pseudo && style.display == Display::Inline && matches!(doc.tag(node), Some("button" | "fieldset" | "textarea")) {
+        style.display = Display::InlineBlock;
+    }
+
     // Blockification (CSS Display §2.7): the root, out-of-flow and floated
     // boxes, and the children of flex/grid containers (flex/grid items,
     // including their ::before/::after).
@@ -6096,6 +6102,14 @@ mod tests {
         assert_eq!(span.color, Color::rgb(0, 0, 255));
         assert_eq!(span.display, Display::Block);
         assert_eq!(span.display_before_blockification, Display::Inline);
+    }
+
+    #[test]
+    fn display_inline_on_an_always_block_container_is_atomic() {
+        let (doc, t) = styled("<div><button>b</button><fieldset></fieldset><span>s</span></div>", "button, fieldset, span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "button").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
     }
 
     #[test]
