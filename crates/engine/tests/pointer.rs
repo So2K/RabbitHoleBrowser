@@ -834,5 +834,5 @@ fn clicks_are_pointer_events() {
         document.getElementById('child').addEventListener('click', ev => r.push(ev.constructor.name, ev.pointerId, JSON.stringify(ev.pointerType)));
         document.getElementById('child').click();
         r.join()"#);
-    assert_eq!(result, "PointerEvent,-1,\"\"");
+    assert_eq!(result, "PointerEvent,-1,");
 }

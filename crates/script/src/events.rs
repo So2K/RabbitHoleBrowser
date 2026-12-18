@@ -143,7 +143,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
                 ("isPrimary", Value::Bool(true)),
                 ("width", Value::Number(1.0)),
                 ("height", Value::Number(1.0)),
-                ("pressure", Value::Number(0.5)),
+                ("pressure", Value::Number(if *buttons != 0 { 0.5 } else { 0.0 })),
             ] {
                 realm.define_property(id, k, v, ACC);
             }

@@ -854,11 +854,11 @@ impl Engine {
         };
         self.update_pointer_hover(page, &mut out, target, x, y, m);
         if let Some(hover) = page.pointer.hover.filter(|_| document.is_for(&page.doc)) {
-            // A boundary listener can have removed the over target: the move
-            // is then reported on what is under the pointer now.
-            let current = |page: &Page| Some(hover).filter(|&t| page.doc.is_connected(t)).or_else(|| pointer_target(page, x, y));
-            if let Some(t) = current(page) {
-                self.dispatch_into(page, &mut out, t, "pointermove", mouse(x, y, NO_BUTTON, m, true, true));
+            // A boundary listener can have removed the over target: no
+            // pointermove then, but the compatibility mousemove still goes
+            // to what is under the pointer now.
+            if page.doc.is_connected(hover) {
+                self.dispatch_into(page, &mut out, hover, "pointermove", mouse(x, y, NO_BUTTON, m, true, true));
             }
             if !page.pointer.suppress_mouse && document.is_for(&page.doc) {
                 // Likewise when a pointermove listener removed its target.
