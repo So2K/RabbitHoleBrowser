@@ -1338,3 +1338,13 @@ fn flex_percent_height_in_a_nested_auto_height_column_container_is_auto() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "b").rect.h, 0.0);
 }
+
+#[test]
+fn flex_intrinsic_width_of_zero_basis_non_growing_items_keeps_their_min_content() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:30px;height:10px'></div></div></div>",
+        "body { margin: 0 } #c { display: inline-flex } #a { flex: 0 1 0px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 30.0);
+}
