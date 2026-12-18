@@ -1205,15 +1205,12 @@ fn flex_wrap_reverse_places_fixed_size_items_at_the_far_edge_of_a_stretched_line
     assert_near!(fx.by_id(&t, "a").rect.y, 90.0);
 }
 
-#[test]
-fn flex_border_box_image_with_only_a_height_keeps_that_border_box_height() {
-    // 30px border-box tall with 1+3px vertical padding: the content is 26px,
-    // so a 1:1 image is 26 + 2 + 4 = 32px wide, and stays 30px tall.
-    let fx = Fx::new(
-        "<div id=c><img id=a src=x></div>",
-        "body { margin: 0 } #c { display: flex; width: 40px; height: 40px; align-items: flex-start }
-         #a { box-sizing: border-box; padding: 1px 2px 3px 4px; height: 30px; min-width: 0; min-height: 0 }",
+fn border_box_image_size(item_css: &str) -> (f32, f32) {
+    let css = format!(
+        "body {{ margin: 0 }} #c {{ display: flex; width: 40px; height: 40px; align-items: flex-start }}
+         #a {{ box-sizing: border-box; padding: 1px 2px 3px 4px; min-width: 0; min-height: 0; {item_css} }}"
     );
+    let fx = Fx::new("<div id=c><img id=a src=x></div>", &css);
     let mut images = HashMap::new();
     images.insert(fx.doc.element_by_id("a").unwrap(), std::sync::Arc::new(rabbithole_gfx::Image::new(16, 16, vec![200u8; 16 * 16 * 4])));
     let bgs = HashMap::new();
@@ -1230,8 +1227,19 @@ fn flex_border_box_image_with_only_a_height_keeps_that_border_box_height() {
         viewport_height: 600.0,
     };
     let t = layout(&ctx);
-    assert_near!(fx.by_id(&t, "a").rect.w, 32.0);
-    assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
+    let a = fx.by_id(&t, "a");
+    (a.rect.w, a.rect.h)
+}
+
+#[test]
+fn flex_border_box_image_keeps_its_border_box_sizes() {
+    // 1:1 image with 6px horizontal and 4px vertical padding.
+    let (w, h) = border_box_image_size("height: 30px");
+    assert_near!(w, 32.0);
+    assert_near!(h, 30.0);
+    let (w, h) = border_box_image_size("min-width: 34px");
+    assert_near!(w, 34.0);
+    assert_near!(h, 32.0);
 }
 
 #[test]
