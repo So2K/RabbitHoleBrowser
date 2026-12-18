@@ -1136,8 +1136,7 @@ fn stretch_height_keeps_margins_that_do_not_collapse_through_the_container() {
     for container in ["#c { border: 1px solid }", "#c { display: flow-root }"] {
         let fx = Fx::new("<div id=c><div id=a></div></div>", &format!("{css} {container}"));
         let t = fx.layout();
-        let extra = if container.contains("border") { 0.0 } else { 0.0 };
-        assert_near!(fx.by_id(&t, "a").rect.h, 180.0 + extra);
+        assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
     }
 }
 
