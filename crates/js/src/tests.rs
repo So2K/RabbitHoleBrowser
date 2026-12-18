@@ -890,6 +890,8 @@ fn date_locale_formatting() {
     eq("new Date(Date.UTC(2026, 10, 9)).toLocaleDateString('en-US', {month: 'short', day: 'numeric', timeZone: 'UTC'})", "Nov 9");
     eq("new Date(Date.UTC(2026, 10, 9)).toLocaleDateString('en-GB', {timeZone: 'UTC'})", "09/11/2026");
     eq("new Date(Date.UTC(2026, 10, 9, 10)).toLocaleString('es-ES', {timeZone: 'UTC'})", "9/11/2026, 10:00:00");
+    eq("new Date(Date.UTC(2026, 11, 18, 15, 4, 5)).toLocaleTimeString('es-US', {timeZone: 'UTC'})", "3:04:05\u{a0}p.\u{a0}m.");
+    eq("new Date(Date.UTC(2026, 11, 18, 15, 4, 5)).toLocaleTimeString('es-MX', {timeZone: 'UTC'})", "15:04:05");
     eq("new Date(Date.UTC(2026, 10, 9)).toLocaleDateString('es', {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'})", "lunes, 9 de noviembre de 2026");
     eq("new Date(Date.UTC(2026, 10, 9)).toLocaleDateString('de-DE', {timeZone: 'UTC'})", "9.11.2026");
     eq("new Date(Date.UTC(2026, 10, 9)).toLocaleDateString('de', {day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC'})", "9. November 2026");
@@ -1040,6 +1042,9 @@ fn intl_number_format() {
     eq("(0.256).toLocaleString('en-US', {style: 'percent', maximumFractionDigits: 1})", "25.6%");
     eq("(1234.5).toLocaleString('en-US', {style: 'currency', currency: 'USD'})", "$1,234.50");
     eq("(1234.5).toLocaleString('es-ES', {style: 'currency', currency: 'EUR'})", "1234,50\u{a0}€");
+    // Latin American Spanish keeps point decimals and a leading symbol.
+    eq("(1234567.891).toLocaleString('es-US') + '|' + (1234).toLocaleString('es-US') + '|' + (1234567.891).toLocaleString('es-MX')", "1,234,567.891|1,234|1,234,567.891");
+    eq("(1234.5).toLocaleString('es-US', {style: 'currency', currency: 'USD'}) + '|' + (1234.5).toLocaleString('es-MX', {style: 'currency', currency: 'MXN'})", "$1,234.50|$1,234.50");
     eq("(12345.5).toLocaleString('de-DE', {style: 'currency', currency: 'EUR'})", "12.345,50\u{a0}€");
     eq("(1234.5).toLocaleString('en-US', {style: 'currency', currency: 'EUR'})", "€1,234.50");
     eq("(5000).toLocaleString('ja-JP', {style: 'currency', currency: 'JPY'})", "¥5,000");

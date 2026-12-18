@@ -9,31 +9,191 @@ use rabbithole_css::Token;
 const TIMING_KW: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end"];
 
 fn timing_name(c: &[Token]) -> Option<String> {
-    if let Some(kw) = values::ident(c) {
-        if TIMING_KW.contains(&kw.as_str()) {
-            return Some(kw);
+    timing_text(c, true)
+}
+
+/// `<easing-function>` list of `animation-timing-function` and
+/// `transition-timing-function` as the CSSOM serializes a specified value;
+/// None when invalid.
+pub fn timing_list_specified(tokens: &[Token]) -> Option<String> {
+    let comps = values::components(tokens);
+    let mut out = Vec::new();
+    for item in values::split_commas(&comps) {
+        let [c] = item.as_slice() else { return None };
+        out.push(timing_text(c, false)?);
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// A number in its shortest exact form (a bezier point must round-trip).
+fn fmt_easing(x: f64) -> String {
+    if x == 0.0 { "0".into() } else { format!("{}", x as f32) }
+}
+
+/// A numeric component as written: a literal number, or a simplified
+/// calculation.
+fn easing_component_text(c: &[Token], value: f64) -> String {
+    match c {
+        [Token::Function(_), ..] => crate::color_calc::parse_tree(c).map(|n| n.simplify().to_css()).unwrap_or_else(|| fmt_easing(value)),
+        _ => fmt_easing(value),
+    }
+}
+
+/// A percentage position, to six decimals.
+fn fmt_position(x: f64) -> String {
+    let s = format!("{x:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() { "0".into() } else { s.to_string() }
+}
+
+/// A `<number>` component (math functions evaluated).
+fn easing_number(c: &[Token]) -> Option<f64> {
+    match c {
+        [Token::Number(n)] => Some(f64::from(*n)),
+        [Token::Function(_), ..] => values::number(c).map(f64::from),
+        _ => None,
+    }
+}
+
+/// A `<percentage>` component: a percentage token or a calculation of
+/// percentages only.
+fn easing_percentage(c: &[Token]) -> Option<f64> {
+    match c {
+        [Token::Percentage(p)] => Some(f64::from(*p)),
+        [Token::Function(_), ..] => {
+            let node = crate::color_calc::parse_tree(c)?;
+            if node.ty() != Some(crate::color_calc::Ty::PERCENT) {
+                return None;
+            }
+            node.eval(&|_| None, &values::calc_relative_px)
         }
-        return None;
+        _ => None,
     }
-    // Keep the arguments: `cubic-bezier(0.4, 0, 0.2, 1)`, `steps(4, end)`.
+}
+
+/// An easing function in its canonical text: the computed form (every
+/// `linear()` stop positioned) or the specified one.
+fn timing_text(c: &[Token], computed: bool) -> Option<String> {
+    if let Some(kw) = values::ident(c) {
+        return Some(match kw.as_str() {
+            "step-start" => "steps(1, start)".into(),
+            "step-end" => "steps(1)".into(),
+            k if TIMING_KW.contains(&k) => kw,
+            _ => return None,
+        });
+    }
     let name = super::fn_name(c)?;
-    if name != "cubic-bezier" && name != "steps" {
-        return None;
+    let args = super::fn_args(c);
+    match name.as_str() {
+        "cubic-bezier" => {
+            let [a, b, c2, d] = args.as_slice() else { return None };
+            let one = |x: &Vec<&[Token]>| match x.as_slice() { [c] => easing_number(c), _ => None };
+            let (x1, y1, x2, y2) = (one(a)?, one(b)?, one(c2)?, one(d)?);
+            // (A literal x outside 0..1 is invalid; a calculated one clamps.)
+            let literal = |x: &Vec<&[Token]>| matches!(x.as_slice(), [[Token::Number(_)]]);
+            if (literal(a) && !(0.0..=1.0).contains(&x1)) || (literal(c2) && !(0.0..=1.0).contains(&x2)) {
+                return None;
+            }
+            let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+            if !computed {
+                let t = |x: &Vec<&[Token]>, v: f64| easing_component_text(x[0], v);
+                return Some(format!("cubic-bezier({}, {}, {}, {})", t(a, x1), t(b, y1), t(c2, x2), t(d, y2)));
+            }
+            Some(format!("cubic-bezier({}, {}, {}, {})", fmt_easing(x1), fmt_easing(y1), fmt_easing(x2), fmt_easing(y2)))
+        }
+        "steps" => {
+            let (count, pos) = match args.as_slice() {
+                [n] => (n, None),
+                [n, p] => (n, Some(p)),
+                _ => return None,
+            };
+            let [n] = count.as_slice() else { return None };
+            let pos = match pos {
+                None => "end".to_string(),
+                Some(p) => match p.as_slice() {
+                    [p] => values::ident(p).filter(|k| matches!(k.as_str(), "start" | "end" | "jump-start" | "jump-end" | "jump-both" | "jump-none"))?,
+                    _ => return None,
+                },
+            };
+            let min = if pos == "jump-none" { 2 } else { 1 };
+            let steps = match n {
+                [Token::Number(v)] if v.fract() == 0.0 && *v >= min as f32 => *v as i64,
+                [Token::Function(_), ..] => ((easing_number(n)? + 0.5).floor() as i64).max(min),
+                _ => return None,
+            };
+            let steps = if computed { steps.to_string() } else { match n { [Token::Function(_), ..] => easing_component_text(n, steps as f64), _ => steps.to_string() } };
+            Some(if pos == "end" || pos == "jump-end" { format!("steps({steps})") } else { format!("steps({steps}, {pos})") })
+        }
+        "linear" => {
+            if args.len() < 2 {
+                return None;
+            }
+            // (output, positions as written)
+            let mut stops: Vec<(f64, Vec<f64>)> = Vec::new();
+            let mut text = Vec::new();
+            for arg in &args {
+                let n = arg.iter().filter(|c| easing_number(c).is_some() && !matches!(c, [Token::Percentage(_)])).count();
+                let nums_percent = |c: &[Token]| easing_percentage(c).is_some();
+                let (output, percents): (&[Token], Vec<&[Token]>) = match arg.as_slice() {
+                    [o, rest @ ..] if n == 1 && easing_number(o).is_some() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
+                    [rest @ .., o] if n == 1 && easing_number(o).is_some() && !rest.is_empty() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
+                    _ => return None,
+                };
+                let out = easing_number(output)?;
+                let positions: Vec<f64> = percents.iter().map(|c| easing_percentage(c)).collect::<Option<_>>()?;
+                if !computed {
+                    let mut item = easing_component_text(output, out);
+                    for c in &percents {
+                        item.push(' ');
+                        item.push_str(&match c {
+                            [Token::Percentage(p)] => format!("{}%", fmt_position(f64::from(*p))),
+                            _ => crate::color_calc::parse_tree(c)?.simplify().to_css(),
+                        });
+                    }
+                    text.push(item);
+                }
+                stops.push((out, positions));
+            }
+            if !computed {
+                return Some(format!("linear({})", text.join(", ")));
+            }
+            // Expand the double-position stops, then place the stops
+            // without a position: the first at 0%, the last at 100%,
+            // positions never going back, the rest evenly between the
+            // neighbours that have one.
+            let mut flat: Vec<(f64, Option<f64>)> = Vec::new();
+            for (out, positions) in stops {
+                if positions.is_empty() { flat.push((out, None)); }
+                for p in positions { flat.push((out, Some(p))); }
+            }
+            let last = flat.len() - 1;
+            if flat[0].1.is_none() { flat[0].1 = Some(0.0); }
+            if flat[last].1.is_none() { flat[last].1 = Some(100.0_f64.max(flat[..last].iter().filter_map(|s| s.1).fold(f64::NEG_INFINITY, f64::max))); }
+            let mut max = f64::NEG_INFINITY;
+            for stop in flat.iter_mut() {
+                if let Some(p) = stop.1 {
+                    max = max.max(p);
+                    stop.1 = Some(max);
+                }
+            }
+            let mut i = 0;
+            while i < flat.len() {
+                if flat[i].1.is_some() { i += 1; continue; }
+                let start = i - 1;
+                let mut end = i;
+                while flat[end].1.is_none() { end += 1; }
+                let (from, to) = (flat[start].1?, flat[end].1?);
+                let n = (end - start) as f64;
+                for k in start + 1..end {
+                    flat[k].1 = Some(from + (to - from) * (k - start) as f64 / n);
+                }
+                i = end + 1;
+            }
+            let parts: Vec<String> = flat.iter().map(|(o, p)| format!("{} {}%", fmt_easing(*o), fmt_position(p.unwrap_or(0.0)))).collect();
+            Some(format!("linear({})", parts.join(", ")))
+        }
+        _ => None,
     }
-    let args: Vec<String> = super::fn_args(c)
-        .iter()
-        .map(|arg| {
-            arg.iter()
-                .map(|comp| match comp {
-                    [Token::Number(n)] => format!("{n}"),
-                    [Token::Ident(i)] => i.to_ascii_lowercase(),
-                    _ => String::new(),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect();
-    Some(format!("{name}({})", args.join(", ")))
 }
 
 fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {

@@ -654,6 +654,114 @@
   }
   tag(CSSKeywordValue, 'CSSKeywordValue');
 
+
+  // ------------------------------------------------------------ colors
+
+  // A channel value: `kind` is 'num' (number or percentage, RGB), 'pct'
+  // (percentage; a plain number is a fraction), 'angle', or 'any' (a
+  // number, kept as a CSSUnitValue).
+  const channelOf = (v, kind, optional) => {
+    if (v === undefined) {
+      if (optional) return new CSSUnitValue(100, 'percent');
+      if (kind === 'angle') return new CSSKeywordValue('undefined');
+      throw syntaxError('A color channel is required');
+    }
+    if (typeof v === 'number') {
+      if (kind === 'angle') return new CSSUnitValue(v, 'deg');
+      if (kind === 'any') return new CSSUnitValue(v, 'number');
+      return new CSSUnitValue(v * 100, 'percent');
+    }
+    if (v instanceof CSSKeywordValue) return v;
+    if (!(v instanceof CSSNumericValue)) throw syntaxError('Invalid color channel');
+    const t = v[S].type;
+    const clean = (keys) => BASE.every((k) => keys.includes(k) || t[k] === 0);
+    const number = clean([]);
+    const percent = clean(['percent']) && t.percent === 1;
+    const angle = clean(['angle']) && t.angle === 1;
+    const ok = kind === 'num' ? (number || percent) : kind === 'pct' ? percent : kind === 'angle' ? (angle || number) : number;
+    if (!ok) throw syntaxError('Invalid color channel');
+    return v;
+  };
+
+  class CSSColorValue extends CSSStyleValue {
+    constructor(token) {
+      if (token !== INTERNAL) ILLEGAL();
+      super(INTERNAL);
+    }
+    static parse(cssText) {
+      needs(arguments, 1, 'parse');
+      const text = String(cssText).trim();
+      const bad = () => syntaxError(`Failed to parse '${text}' as a color`);
+      if (!text || /^(?:initial|inherit|unset|revert|revert-layer|--|var\()/i.test(text)) throw bad();
+      const probe = g.document.createElement('div');
+      probe.style.color = text;
+      const got = probe.style.color;
+      if (!got) throw bad();
+      const nums = (str) => str.replace(/^[^(]*\(|\)\s*$/g, '').split(/[\s,\/]+/).filter(Boolean);
+      const pct = (x) => (x === undefined ? new CSSUnitValue(100, 'percent') : x.endsWith('%') ? new CSSUnitValue(parseFloat(x), 'percent') : new CSSUnitValue(parseFloat(x) * 100, 'percent'));
+      const hue = (x) => { const m = /^(-?[\d.e+-]+)(deg|rad|grad|turn)?$/i.exec(x); return new CSSUnitValue(parseFloat(m ? m[1] : x), m && m[2] ? m[2].toLowerCase() : 'deg'); };
+      if (/^hsla?\(/i.test(text)) { const [h, sa, l, a] = nums(text); return new CSSHSL(hue(h), pct(sa), pct(l), pct(a)); }
+      if (/^hwb\(/i.test(text)) { const [h, w, b, a] = nums(text); return new CSSHWB(hue(h), pct(w), pct(b), pct(a)); }
+      if (/^rgba?\(/i.test(got)) {
+        const [r, gg, b, a] = nums(got);
+        return new CSSRGB(new CSSUnitValue(parseFloat(r), "number"), new CSSUnitValue(parseFloat(gg), "number"), new CSSUnitValue(parseFloat(b), "number"), pct(a));
+      }
+      if (/^[a-z-]+$/i.test(got)) return new CSSKeywordValue(got.toLowerCase());
+      throw bad();
+    }
+  }
+  tag(CSSColorValue, 'CSSColorValue');
+
+  // [name, kind...] per color function, in constructor order.
+  function defineColor(name, fn, props) {
+    const C = {
+      [name]: class extends CSSColorValue {
+        constructor(...args) {
+          super(INTERNAL);
+          const slots = {};
+          props.forEach(([p, kind], i) => { slots[p] = channelOf(args[i], kind, p === 'alpha'); });
+          this[S] = { ...slots, text: null };
+        }
+        toString() {
+          const v = (p) => String(this[S][p]);
+          const ch = props.slice(0, -1).map(([p]) => v(p)).join(' ');
+          return `${fn}(${ch} / ${v('alpha')})`;
+        }
+      },
+    }[name];
+    for (const [p, kind] of props) {
+      defineProperty(C.prototype, p, {
+        get() { return this[S][p]; },
+        set(value) { this[S][p] = channelOf(value, kind, false); },
+        enumerable: true, configurable: true,
+      });
+    }
+    tag(C, name);
+    return C;
+  }
+  const CSSRGB = defineColor('CSSRGB', 'rgb', [['r', 'num'], ['g', 'num'], ['b', 'num'], ['alpha', 'pct']]);
+  const CSSHSL = defineColor('CSSHSL', 'hsl', [['h', 'angle'], ['s', 'pct'], ['l', 'pct'], ['alpha', 'pct']]);
+  const CSSHWB = defineColor('CSSHWB', 'hwb', [['h', 'angle'], ['w', 'pct'], ['b', 'pct'], ['alpha', 'pct']]);
+  const CSSLab = defineColor('CSSLab', 'lab', [['l', 'pct'], ['a', 'any'], ['b', 'any'], ['alpha', 'pct']]);
+  const CSSLCH = defineColor('CSSLCH', 'lch', [['l', 'pct'], ['c', 'any'], ['h', 'angle'], ['alpha', 'pct']]);
+  const CSSOKLab = defineColor('CSSOKLab', 'oklab', [['l', 'pct'], ['a', 'any'], ['b', 'any'], ['alpha', 'pct']]);
+  const CSSOKLCH = defineColor('CSSOKLCH', 'oklch', [['l', 'pct'], ['c', 'any'], ['h', 'angle'], ['alpha', 'pct']]);
+  class CSSColor extends CSSColorValue {
+    constructor(colorSpace, channels, alpha) {
+      super(INTERNAL);
+      const space = typeof colorSpace === 'string' ? new CSSKeywordValue(colorSpace) : colorSpace;
+      if (!(space instanceof CSSKeywordValue)) throw new TypeError('Invalid color space');
+      this[S] = { space, channels: Array.from(channels, (c) => channelOf(c, 'any', false)), alpha: channelOf(alpha, 'pct', true) };
+    }
+    get colorSpace() { return this[S].space; }
+    set colorSpace(v) { this[S].space = typeof v === 'string' ? new CSSKeywordValue(v) : v; }
+    get channels() { return this[S].channels; }
+    get alpha() { return this[S].alpha; }
+    set alpha(v) { this[S].alpha = channelOf(v, 'pct', false); }
+    toString() { return `color(${this[S].space} ${this[S].channels.join(' ')} / ${this[S].alpha})`; }
+  }
+  tag(CSSColor, 'CSSColor');
+
   class CSSVariableReferenceValue {
     constructor(variable, fallback = null) {
       variable = String(variable);
@@ -1234,6 +1342,7 @@
   define('CSSMathClamp', CSSMathClamp);
   define('CSSNumericArray', CSSNumericArray);
   define('CSSKeywordValue', CSSKeywordValue);
+  for (const [n, C] of Object.entries({ CSSColorValue, CSSRGB, CSSHSL, CSSHWB, CSSLab, CSSLCH, CSSOKLab, CSSOKLCH, CSSColor })) define(n, C);
   define('CSSUnparsedValue', CSSUnparsedValue);
   define('CSSVariableReferenceValue', CSSVariableReferenceValue);
   define('CSSImageValue', CSSImageValue);
