@@ -2569,6 +2569,35 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
     }
 }
 
+/// Whether custom property `name` reaches itself through `var()`
+/// references (in values or fallbacks).
+fn custom_property_cycles(name: &str, vars: &Vars) -> bool {
+    let mut seen: Vec<String> = Vec::new();
+    let mut work = vec![name.to_string()];
+    while let Some(current) = work.pop() {
+        let Some(value) = vars.get(&current) else { continue };
+        if seen.contains(&current) {
+            continue;
+        }
+        seen.push(current.clone());
+        let mut i = 0;
+        while i < value.len() {
+            if matches!(&value[i], Token::Function(f) if f.eq_ignore_ascii_case("var")) {
+                if let Some(Token::Ident(n)) = value[i + 1..].iter().find(|t| **t != Token::Whitespace) {
+                    if n.starts_with("--") {
+                        if n.as_str() == name {
+                            return true;
+                        }
+                        work.push(n.clone());
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
 pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token>> {
     substitute_value(value, vars, depth, None)
 }
@@ -2684,7 +2713,13 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 let variable = match evaluation {
                     Some(evaluate) => evaluate.variable(&name, vars, depth),
                     None => match vars.get(&name) {
-                        Some(value) => Some(substitute_value(value, vars, depth + 1, None)?),
+                        Some(value) => match substitute_value(value, vars, depth + 1, None) {
+                            Some(v) => Some(v),
+                            // A property that depends on itself is invalid
+                            // (guaranteed-invalid), so `var()` takes its fallback.
+                            None if fallback.is_some() && custom_property_cycles(&name, vars) => None,
+                            None => return None,
+                        },
                         None => None,
                     },
                 };
@@ -5979,6 +6014,23 @@ mod tests {
         assert_eq!(p.width, Length::Px(3.0));
         assert_eq!(p.height, Length::Px(10.0));
         assert_eq!(p.margin.left, Length::Px(4.0));
+    }
+
+    #[test]
+    fn self_referencing_custom_property_takes_the_fallback() {
+        let (doc, t) = styled(
+            "<p>x</p><div>y</div><span>z</span>",
+            "p { --size: var(--size, 3px); width: var(--size, 7px); height: calc(var(--size, 1px) + 4px) } \
+             div { --a: var(--b); --b: var(--a); width: var(--a, 9px) } \
+             span { --a: var(--b); --b: var(--a); --c: var(--a, 5px); width: var(--c); height: var(--a) }",
+        );
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.width, Length::Px(7.0));
+        assert_eq!(p.height, Length::Px(5.0));
+        assert_eq!(style_of(&doc, &t, "div").width, Length::Px(9.0));
+        let span = style_of(&doc, &t, "span");
+        assert_eq!(span.width, Length::Px(5.0));
+        assert_eq!(span.height, Length::Auto);
     }
 
     #[test]
