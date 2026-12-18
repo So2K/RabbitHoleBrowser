@@ -402,9 +402,36 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
         frames.push(array(realm, row));
     }
     let frames = array(realm, frames);
+    let timeline = match &info.timeline {
+        None => Value::Null,
+        Some(t) => {
+            let source = match t.source {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            let subject = match t.subject {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            object_from(
+                realm,
+                vec![
+                    ("kind", Value::str(&t.kind)),
+                    ("source", source),
+                    ("root", Value::Bool(t.root)),
+                    ("subject", subject),
+                    ("axis", Value::str(&t.axis)),
+                    ("inset", Value::str(&t.inset)),
+                    ("rangeStart", Value::str(&t.range_start)),
+                    ("rangeEnd", Value::str(&t.range_end)),
+                ],
+            )
+        }
+    };
     object_from(
         realm,
         vec![
+            ("timeline", timeline),
             ("id", Value::Number(info.id as f64)),
             ("target", target),
             ("transition", Value::Bool(info.transition)),

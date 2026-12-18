@@ -1667,8 +1667,25 @@
     const st = a[S];
     st.info = info;
     st.name = info.name;
-    st.startTime = info.startTime;
-    st.holdTime = info.holdTime;
+    const tl = info.timeline;
+    if (tl) {
+      // Scroll-driven: the timing model keeps the times (in percent).
+      if (tl.kind) {
+        const key = [tl.kind, tl.axis, tl.inset, tl.root, !!tl.source, !!tl.subject].join('|');
+        const same = st.cssTl && st.cssTl.key === key && st.cssTl.source === tl.source && st.cssTl.subject === tl.subject;
+        if (!same) {
+          const src = tl.root ? g.document.scrollingElement : tl.source;
+          const inset = tl.inset === 'auto auto' ? undefined : tl.inset;
+          st.cssTl = { key, source: tl.source, subject: tl.subject, tl: makeTimeline(tl.kind, src, tl.axis, tl.subject, inset) };
+        }
+        st.timeline = st.cssTl.tl;
+      }
+    } else if (st.cssTl) {
+      st.cssTl = null;
+      st.timeline = docTimeline;
+    }
+    st.startTime = tl && tl.kind ? st.startTime : info.startTime;
+    st.holdTime = tl && tl.kind ? st.holdTime : info.holdTime;
     st.rate = info.rate;
     st.cssPending = !!info.pending;
     if (!st.effect) return;
