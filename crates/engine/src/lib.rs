@@ -27,6 +27,7 @@ pub mod tiles;
 mod deadpage;
 pub mod keyscroll;
 pub mod pointer;
+pub mod touch;
 pub mod reader;
 mod resources;
 mod svg_filters;
@@ -42,6 +43,7 @@ pub use select::{SelectStart, TextRun};
 
 pub use forms::{ChosenFile, ControlKind};
 pub use pointer::{ClickAction, Modifiers};
+pub use touch::{TouchAction, TouchPhase, TouchResult};
 pub use rabbithole_net::{Body, Request, StreamedResponse};
 
 use rabbithole_css::{parse_media_query, MatchState, MediaQuery, PseudoElement, Rule};
