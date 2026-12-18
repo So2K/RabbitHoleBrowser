@@ -3207,6 +3207,8 @@ fn white_space_pair(comps: &[&[Token]]) -> Option<(Option<u8>, Option<bool>)> {
             "break-spaces" if collapse.is_none() => collapse = Some(3),
             "wrap" if nowrap.is_none() => nowrap = Some(false),
             "nowrap" if nowrap.is_none() => nowrap = Some(true),
+            // `white-space-trim` keywords: valid, not implemented.
+            "discard-before" | "discard-after" | "discard-inner" => {}
             _ => return None,
         }
     }

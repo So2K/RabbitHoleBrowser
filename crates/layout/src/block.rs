@@ -526,8 +526,8 @@ pub(crate) fn inline_content_is_empty(b: &LayoutBox) -> bool {
     for it in &b.items {
         match it {
             InlineItem::Text { text, style, .. } => {
-                let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces);
-                let preserve_newlines = style.white_space == WhiteSpace::PreLine;
+                let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap) || style.white_space.is_break_spaces();
+                let preserve_newlines = style.white_space.is_pre_line();
                 for ch in text.chars() {
                     let collapsible = matches!(ch, ' ' | '\t' | '\r' | '\x0c') && !preserve || ch == '\n' && !preserve && !preserve_newlines;
                     if !collapsible {

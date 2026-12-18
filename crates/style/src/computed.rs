@@ -524,6 +524,10 @@ pub enum WhiteSpace {
     PreWrap,
     PreLine,
     BreakSpaces,
+    /// `white-space: preserve-breaks nowrap`.
+    PreLineNowrap,
+    /// `white-space: break-spaces nowrap`.
+    BreakSpacesNowrap,
 }
 
 impl ComputedStyle {
@@ -543,8 +547,7 @@ impl ComputedStyle {
 impl WhiteSpace {
     /// The layout keyword for a `white-space-collapse` (0 collapse, 1
     /// preserve, 2 preserve-breaks, 3 break-spaces) and `text-wrap-mode`
-    /// pair. The two combinations without a layout keyword of their own
-    /// (`preserve-breaks` or `break-spaces` with `nowrap`) lay out as `pre`.
+    /// pair.
     pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
         match (collapse, nowrap) {
             (0, false) => WhiteSpace::Normal,
@@ -552,6 +555,8 @@ impl WhiteSpace {
             (1, false) => WhiteSpace::PreWrap,
             (2, false) => WhiteSpace::PreLine,
             (3, false) => WhiteSpace::BreakSpaces,
+            (2, true) => WhiteSpace::PreLineNowrap,
+            (3, true) => WhiteSpace::BreakSpacesNowrap,
             _ => WhiteSpace::Pre,
         }
     }
@@ -564,16 +569,26 @@ impl WhiteSpace {
             WhiteSpace::PreWrap => (1, false),
             WhiteSpace::PreLine => (2, false),
             WhiteSpace::BreakSpaces => (3, false),
+            WhiteSpace::PreLineNowrap => (2, true),
+            WhiteSpace::BreakSpacesNowrap => (3, true),
         }
     }
+    /// `break-spaces` collapse, with either wrap mode.
+    pub fn is_break_spaces(&self) -> bool {
+        matches!(self, WhiteSpace::BreakSpaces | WhiteSpace::BreakSpacesNowrap)
+    }
+    /// `preserve-breaks` collapse, with either wrap mode.
+    pub fn is_pre_line(&self) -> bool {
+        matches!(self, WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
+    }
     pub fn collapses(&self) -> bool {
-        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
+        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
     }
     pub fn wraps(&self) -> bool {
         matches!(self, WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
     }
     pub fn preserves_newlines(&self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces | WhiteSpace::PreLineNowrap | WhiteSpace::BreakSpacesNowrap)
     }
 }
 

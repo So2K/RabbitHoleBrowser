@@ -38,7 +38,7 @@ pub(crate) fn line_rules(style: &ComputedStyle) -> lb::Rules {
             _ => 0,
         },
         cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH),
-        break_spaces: style.white_space == rabbithole_style::WhiteSpace::BreakSpaces,
+        break_spaces: style.white_space.is_break_spaces(),
     }
 }
 
@@ -1554,7 +1554,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let trailing_ls = if self.cstyle.line_height_tight { 0.0 } else { self.style(item).letter_spacing.max(0.0) };
             // Other space separators (U+3000...) at the end of a line hang
             // as well, whatever `white-space` says (but `break-spaces`).
-            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces {
+            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) &&  !self.style(item).white_space.is_break_spaces() {
                 let st = self.style(item).clone();
                 let font = self.lay.font_for(&st);
                 let sep: String = text.chars().rev().take_while(|c| lb::is_space_separator(*c)).collect();
@@ -1565,7 +1565,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
-            let hangs = wraps && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
+            let hangs = wraps &&  !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
             if fits || hangs || (!wraps && !break_before) || guard > 10_000 {
                 self.push_text(text, width, item, break_before);
                 return;
@@ -2104,10 +2104,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         {
             // Preserved spaces stay (they hang or overflow instead; right-
             // to-left lines still drop one, their hanging is not modelled).
-            let preserved = matches!(
-                item_style(self.items, self.cstyle, *item).white_space,
-                rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap | rabbithole_style::WhiteSpace::BreakSpaces
-            ) && self.cstyle.direction != Direction::Rtl;
+            let preserved_ws = item_style(self.items, self.cstyle, *item).white_space;
+            let preserved = (matches!(preserved_ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || preserved_ws.is_break_spaces())
+                && self.cstyle.direction != Direction::Rtl;
             if text.ends_with(' ') && text.len() > 1 && !preserved {
                 text.pop();
                 let style = item_style(self.items, self.cstyle, *item).clone();
@@ -3205,7 +3204,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let st = self.style(*item).clone();
             let ws = st.white_space;
             let pre_wrap = ws == rabbithole_style::WhiteSpace::PreWrap;
-            if ws != rabbithole_style::WhiteSpace::BreakSpaces && *item != MARKER_ITEM {
+            if !ws.is_break_spaces() && *item != MARKER_ITEM {
                 let hangs = |c: char| (c == ' ' && pre_wrap) || lb::is_space_separator(c);
                 let n = text.chars().rev().take_while(|c| hangs(*c)).count();
                 if n > 0 {
