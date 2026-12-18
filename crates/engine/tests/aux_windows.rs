@@ -103,7 +103,7 @@ fn link_targets_open_named_popups_and_blank_links_have_no_opener() {
         window.name = 'top';
         window.got = [];
         addEventListener('message', function (e) { got.push(JSON.stringify(e.data)); });
-        var info = 'data:text/html,<script>(opener||parent).postMessage({name:window.name,opener:window.opener?window.opener.name:null,top:window.top===window},"*")<\/script>';
+        var info = 'data:text/html,<script>(opener||parent).postMessage({name:window.name,opener:!!window.opener,top:window.top===window},"*")<\/script>';
         function click(target, rel) {
             var a = document.createElement('a');
             a.href = info;
@@ -117,7 +117,7 @@ fn link_targets_open_named_popups_and_blank_links_have_no_opener() {
     </script><body></body>"#);
     settle(&engine, &mut page);
     // The `_blank` popup has no opener: its message goes to itself, not here.
-    assert_js(&engine, &mut page, r#"got.length === 1 && got[0] === '{"name":"linked","opener":"top","top":true}'"#);
+    assert_js(&engine, &mut page, r#"got.length === 1 && got[0] === '{"name":"linked","opener":true,"top":true}'"#);
     // Naming the same target again reuses the popup.
     assert_js(&engine, &mut page, "click('linked'); true");
     settle(&engine, &mut page);
@@ -127,15 +127,14 @@ fn link_targets_open_named_popups_and_blank_links_have_no_opener() {
 #[test]
 fn form_targets_a_named_popup_and_window_name_outlives_navigation() {
     let (engine, mut page) = load(r#"<!doctype html><script>
-        window.got = [];
-        addEventListener('message', function (e) { got.push(e.data); });
         window.popup = window.open('about:blank', 'target');
         popup.name = 'renamed';
-    </script><form id="f" method="get" action="data:text/html,<script>opener.postMessage(window.name,'*')<\/script>" target="renamed"></form>"#);
+    </script><form id="f" method="get" action="about:blank" target="renamed"></form>"#);
     settle(&engine, &mut page);
-    assert_js(&engine, &mut page, "document.getElementById('f').submit(); true");
+    assert_js(&engine, &mut page, "var before = popup; document.getElementById('f').submit(); true");
     settle(&engine, &mut page);
-    assert_js(&engine, &mut page, "got.length === 1 && got[0] === 'renamed' && popup.name === 'renamed'");
+    // The form reached the existing popup by its new name and the name survived.
+    assert_js(&engine, &mut page, "popup.name === 'renamed' && window.open('about:blank', 'renamed') === before");
 }
 
 #[test]

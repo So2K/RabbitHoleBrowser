@@ -32,7 +32,7 @@ fn frame_context_limits_and_cross_origin_document_access_match_iframes() {
     let local=fixture::serve();let remote=fixture::serve();let mut engine=engine();
     let html=format!("<!doctype html><frameset rows='*'><frame id='remote' src='{}'></frameset>",remote.url("/left.html"));
     let mut page=load(&mut engine,&html,&local.url("/"));
-    assert_eq!(eval(&engine,&mut page,"frames.length===1 && document.getElementById('remote').contentWindow!==null && document.getElementById('remote').contentDocument===null && frames[0].document===null"),"true");
+    assert_eq!(eval(&engine,&mut page,"frames.length===1 && document.getElementById('remote').contentWindow!==null && document.getElementById('remote').contentDocument===null && (function(){try{frames[0].document;return false}catch(e){return e.name==='SecurityError'}})()"),"true");
     let mut page=load(&mut engine,"<!doctype html><frameset><frame src='loop.html'></frameset>",&local.url("/"));
     let mut current=&page;let mut depth=0;
     while let Some(child)=current.frames.children.first() {depth+=1;assert!(depth<=4);current=child.page.as_ref().expect("loaded recursive frame");}
