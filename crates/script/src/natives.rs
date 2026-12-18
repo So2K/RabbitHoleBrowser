@@ -959,6 +959,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomRegisteredSyntax", 1, crate::cssom::cssom_registered_syntax);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);
+    realm.define_method(o, "cssomScope", 2, crate::cssom::cssom_scope);
     realm.define_method(o, "cssomKeyframeSelector", 1, crate::cssom::cssom_keyframe_selector);
     realm.define_method(o, "cssomNamespace", 1, crate::cssom::cssom_namespace);
     realm.define_method(o, "cssomValidSelector", 3, crate::cssom::cssom_valid_selector);

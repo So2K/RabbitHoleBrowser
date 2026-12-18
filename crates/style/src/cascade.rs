@@ -96,6 +96,8 @@ pub(crate) struct IndexedRule {
     /// Enclosing `@container` queries.
     pub(crate) container: Option<std::sync::Arc<Vec<rabbithole_css::container::ContainerQuery>>>,
     pub(crate) scopes: Option<std::sync::Arc<Vec<rabbithole_css::StyleScope>>>,
+    /// What an `@scope` without a root scopes to (see `Stylesheet::implicit_scope`).
+    pub(crate) implicit_scope: Option<NodeId>,
     /// Some declaration uses `attr()` (resolved per element: the rule's
     /// styles cannot be shared between elements).
     pub(crate) uses_attr: bool,
@@ -118,7 +120,11 @@ impl IndexedRule {
             let mut chosen = None;
             while let Some(current) = candidate {
                 let start_matches = bounds.start.as_ref().map_or_else(
-                    || root.map_or_else(|| parent(current).is_none(), |root| root == current),
+                    || match (root, self.implicit_scope) {
+                        (Some(root), _) => root == current,
+                        (None, Some(implicit)) => implicit == current,
+                        (None, None) => parent(current).is_none(),
+                    },
                     |selectors| selectors.iter().any(|selector| rabbithole_css::matches_with(selector, doc, current, &state)),
                 );
                 if start_matches {
@@ -331,7 +337,7 @@ impl RuleIndex {
         }
     }
 
-    fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize) {
+    fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize, implicit_scope: Option<NodeId>) {
         for rule in rules {
             let layer = rule.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(0);
             let decls = rule.declarations.clone();
@@ -350,6 +356,7 @@ impl RuleIndex {
                     layer,
                     container: rule.container.clone(),
                     scopes: rule.scopes.clone(),
+                    implicit_scope,
                     uses_attr,
                     uses_rollback,
                     uses_custom_function,
@@ -493,27 +500,28 @@ impl ScopeIndex {
     /// Index the document-level sheets of `author` (plus the UA sheet) for
     /// `env`: the rule index and the source ids of the sheets in order.
     fn build_doc(author: &[Stylesheet], env: &MediaEnv, ua_rules: &[&StyleRule]) -> (RuleIndex, Vec<u64>, Vec<(std::sync::Arc<Vec<Rule>>, Option<String>)>) {
-        // Layer order: first appearance in document order.
-        let mut layers: HashMap<std::sync::Arc<str>, u32> = HashMap::new();
+        // Layer order: first appearance in document order, nested layers
+        // before the rules of the layer that holds them.
+        let mut appearance: Vec<std::sync::Arc<str>> = Vec::new();
         for sheet in author.iter().filter(|s| s.shadow_scopes.is_empty()) {
             let mut rules = Vec::new();
             sheet.active_rules(env, &mut rules);
             for r in rules {
                 if let Some(l) = &r.layer {
-                    let n = layers.len() as u32 + 1;
-                    layers.entry(layer_key(l, sheet_no(author, sheet))).or_insert(n);
+                    appearance.push(layer_key(l, sheet_no(author, sheet)));
                 }
             }
         }
+        let layers = rabbithole_css::rank_layers(appearance);
         let mut doc = RuleIndex::default();
-        doc.add_sheet(ua_rules, true, None, &layers, 0);
+        doc.add_sheet(ua_rules, true, None, &layers, 0, None);
         let mut doc_sources = Vec::new();
         let mut doc_rules = Vec::new();
         for sheet in author {
             if sheet.shadow_scopes.is_empty() {
                 doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
                 let (rules, functions) = active_author_rules(sheet, env);
-                doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &layers, sheet_no(author, sheet));
+                doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &layers, sheet_no(author, sheet), sheet.implicit_scope);
                 doc.add_functions(functions, &layers, sheet_no(author, sheet));
                 doc_sources.push(sheet.source_id);
             }
@@ -528,7 +536,7 @@ impl ScopeIndex {
         let (doc, doc_sources, doc_rules) = Self::build_doc(author, env, &ua_rules);
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
-        ua_only.add_sheet(&ua_rules, true, None, &HashMap::new(), 0);
+        ua_only.add_sheet(&ua_rules, true, None, &HashMap::new(), 0, None);
         let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
@@ -558,7 +566,7 @@ impl ScopeIndex {
         fn keyframe_blocks(rules: &[Rule], visit: &mut dyn FnMut(&str, String)) {
             for rule in rules {
                 match rule {
-                    Rule::Keyframes { name, frames } => visit(name, format!("{frames:?}")),
+                    Rule::Keyframes { name, frames, .. } => visit(name, format!("{frames:?}")),
                     Rule::Media { rules, .. } | Rule::Supports { rules, .. } => keyframe_blocks(rules, visit),
                     _ => {}
                 }
@@ -644,7 +652,7 @@ impl ScopeIndex {
             let first_new = self.doc.rules.len();
             for sheet in doc_sheets.iter().skip(self.doc_sources.len()) {
                 let (rules, _) = active_author_rules(sheet, env);
-                self.doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &HashMap::new(), sheet_no(author, sheet));
+                self.doc.add_sheet(&rules, false, sheet.base_url.as_deref().map(Rc::from), &HashMap::new(), sheet_no(author, sheet), sheet.implicit_scope);
                 self.doc_rules.push((sheet.rules.clone(), sheet.base_url.clone()));
             }
             self.doc_sources = new_sources;
@@ -690,23 +698,23 @@ impl ScopeIndex {
                     let mut ix = RuleIndex::default();
                     // Each shadow tree orders its own layers by first
                     // appearance in its sheets.
-                    let mut layers: HashMap<std::sync::Arc<str>, u32> = HashMap::new();
+                    let mut appearance: Vec<std::sync::Arc<str>> = Vec::new();
                     let sheet_rules: Vec<_> = list
                         .iter()
                         .map(|&i| {
                             let (rules, functions) = active_author_rules(&author[i], env);
                             for r in &rules {
                                 if let Some(l) = &r.layer {
-                                    let n = layers.len() as u32 + 1;
-                                    layers.entry(layer_key(l, i)).or_insert(n);
+                                    appearance.push(layer_key(l, i));
                                 }
                             }
                             (rules, functions)
                         })
                         .collect();
-                    ix.add_sheet(&ua_rules, true, None, &layers, 0);
+                    let layers = rabbithole_css::rank_layers(appearance);
+                    ix.add_sheet(&ua_rules, true, None, &layers, 0, None);
                     for (&i, (rules, functions)) in list.iter().zip(sheet_rules) {
-                        ix.add_sheet(&rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i);
+                        ix.add_sheet(&rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i, author[i].implicit_scope);
                         ix.add_functions(functions, &layers, i);
                     }
                     self.shadow.push(ix);
@@ -1170,7 +1178,8 @@ fn disables_native_appearance(name: &str) -> bool {
 /// even when one parsed sheet is shared by several `<link>`s.
 fn layer_key(name: &std::sync::Arc<str>, sheet: usize) -> std::sync::Arc<str> {
     if name.contains("#anon") {
-        std::sync::Arc::from(format!("{name}@{sheet}"))
+        let parts: Vec<String> = name.split('.').map(|p| if p.starts_with("#anon") { format!("{p}@{sheet}") } else { p.to_string() }).collect();
+        std::sync::Arc::from(parts.join("."))
     } else {
         name.clone()
     }
@@ -5602,6 +5611,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if name == "all" {
+        // Only the CSS-wide keywords (and `var()`, above) are values of `all`.
+        return Some(false);
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)

@@ -141,6 +141,10 @@ pub enum Rule {
     Import {
         href: String,
         query: MediaQuery,
+        /// `layer` (empty: anonymous) or `layer(name)`.
+        layer: Option<String>,
+        /// `supports(...)` holds (true when absent).
+        supported: bool,
     },
     /// `@font-face`, `@keyframes`, `@supports` (evaluated as true when the
     /// condition uses properties we know), etc.
@@ -156,7 +160,7 @@ pub enum Rule {
     PositionTry { name: String, declarations: Vec<Declaration> },
     /// `@property --name { syntax; inherits; initial-value }` (CSS
     /// Properties and Values API), descriptors not yet validated.
-    Property { name: String, declarations: Vec<Declaration> },
+    Property { name: String, declarations: Vec<Declaration>, layer: Option<std::sync::Arc<str>> },
     Function(std::sync::Arc<FunctionRule>),
     /// `@font-feature-values <family>#` (CSS Fonts 4 §6.9.1): for each
     /// family, (block kind such as `styleset`, value name, numbers).
@@ -168,6 +172,7 @@ pub enum Rule {
     Keyframes {
         name: String,
         frames: Vec<Keyframe>,
+        layer: Option<std::sync::Arc<str>>,
     },
 }
 
@@ -237,6 +242,9 @@ pub struct Stylesheet {
     /// the embedder when it collects sheets; 0 = unknown. Lets the style
     /// engine tell which sheets changed between two collections.
     pub source_id: u64,
+    /// The element an `@scope` without a root scopes to: the parent of the
+    /// sheet's owner node (`None`: the document root).
+    pub implicit_scope: Option<usize>,
 }
 
 /// Simplified media query: a disjunction of conjunctions of features.
@@ -465,13 +473,43 @@ impl Stylesheet {
         collect(&self.rules, env, out);
     }
 
-    /// `@property` rules in source order (inside active conditional
-    /// groups too), as (name, descriptors).
-    pub fn properties<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
-        fn collect<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+    /// The layers of the sheet in order of appearance.
+    pub fn layer_appearance(&self, out: &mut Vec<std::sync::Arc<str>>) {
+        fn walk(rules: &[Rule], out: &mut Vec<std::sync::Arc<str>>) {
             for r in rules {
                 match r {
-                    Rule::Property { name, declarations } => out.push((name, declarations)),
+                    Rule::Style(StyleRule { layer: Some(l), .. }) | Rule::Property { layer: Some(l), .. } | Rule::Keyframes { layer: Some(l), .. } => out.push(l.clone()),
+                    Rule::Media { rules, .. } | Rule::Supports { rules, .. } => walk(rules, out),
+                    _ => {}
+                }
+            }
+        }
+        walk(&self.rules, out);
+    }
+
+    fn layer_ranks(&self) -> std::collections::HashMap<std::sync::Arc<str>, u32> {
+        let mut appearance = Vec::new();
+        self.layer_appearance(&mut appearance);
+        rank_layers(appearance)
+    }
+
+    /// Order `(layer, item)` pairs of one sheet for the cascade: lower
+    /// layers first, unlayered last, source order otherwise.
+    fn cascade_sorted<'a, T>(&self, mut items: Vec<(Option<&'a std::sync::Arc<str>>, T)>) -> Vec<T> {
+        if items.iter().any(|(l, _)| l.is_some()) {
+            let ranks = self.layer_ranks();
+            items.sort_by_key(|(l, _)| l.map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(0)));
+        }
+        items.into_iter().map(|(_, t)| t).collect()
+    }
+
+    /// `@property` rules in source order (inside active conditional
+    /// groups too), as (layer, name, descriptors).
+    pub fn properties<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(Option<&'a std::sync::Arc<str>>, &'a str, &'a [Declaration])>) {
+        fn collect<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(Option<&'a std::sync::Arc<str>>, &'a str, &'a [Declaration])>) {
+            for r in rules {
+                match r {
+                    Rule::Property { name, declarations, layer } => out.push((layer.as_ref(), name, declarations)),
                     Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
                     Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
@@ -481,25 +519,27 @@ impl Stylesheet {
         collect(&self.rules, env, out);
     }
 
-    /// All `@keyframes` rules as (name, frames).
+    /// All `@keyframes` rules as (name, frames), in cascade order.
     pub fn keyframes<'a>(&'a self, out: &mut Vec<(&'a str, &'a [Keyframe])>) {
-        fn walk<'a>(rules: &'a [Rule], out: &mut Vec<(&'a str, &'a [Keyframe])>) {
+        fn walk<'a>(rules: &'a [Rule], out: &mut Vec<(Option<&'a std::sync::Arc<str>>, (&'a str, &'a [Keyframe]))>) {
             for r in rules {
                 match r {
-                    Rule::Keyframes { name, frames } => out.push((name, frames)),
+                    Rule::Keyframes { name, frames, layer } => out.push((layer.as_ref(), (name, frames))),
                     Rule::Media { rules, .. } | Rule::Supports { rules, .. } => walk(rules, out),
                     _ => {}
                 }
             }
         }
-        walk(&self.rules, out);
+        let mut found = Vec::new();
+        walk(&self.rules, &mut found);
+        out.extend(self.cascade_sorted(found));
     }
 
     pub fn imports(&self) -> Vec<(String, MediaQuery)> {
         self.rules
             .iter()
             .filter_map(|r| match r {
-                Rule::Import { href, query } => Some((href.clone(), query.clone())),
+                Rule::Import { href, query, .. } => Some((href.clone(), query.clone())),
                 _ => None,
             })
             .collect()
@@ -512,26 +552,138 @@ rabbithole_tls::thread_local! {
     static ANON_LAYERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Layer names of an `@layer` prelude (`a.b, c`).
-fn layer_names(prelude: &[Token]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for t in prelude {
-        match t {
-            Token::Ident(s) => cur.push_str(s),
-            Token::Delim('.') => cur.push('.'),
-            Token::Comma => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+/// The selector token runs of an `@scope` prelude: the scoping root and
+/// the scoping limit (`None` when omitted). `None` when the prelude is
+/// invalid; `nested` allows relative selectors and `&` (inside a style rule).
+pub fn scope_prelude_parts(prelude: &[Token], nested: bool) -> Option<(Option<Vec<Token>>, Option<Vec<Token>>)> {
+    let valid = |tokens: &[Token], limit: bool| {
+        let mut parser = if limit {
+            limit_parser(tokens)
+        } else if nested {
+            selector::SelectorParser::scoped(tokens, std::sync::Arc::new(Vec::new()))
+        } else {
+            selector::SelectorParser::new(tokens)
+        };
+        parser.parse_list().is_some_and(|list| !parser.unknown_pseudo && list.iter().all(|s| s.pseudo_element.is_none()))
+    };
+    let (start, remaining) = match function::trim(prelude) {
+        [Token::OpenParen, tail @ ..] => {
+            let (start, remaining) = function::function_contents(tail)?;
+            if !valid(start, false) { return None; }
+            (Some(function::trim(start).to_vec()), function::trim(remaining))
+        }
+        remaining => (None, remaining),
+    };
+    let end = match remaining {
+        [] => None,
+        [Token::Ident(word), tail @ ..] if word.eq_ignore_ascii_case("to") => {
+            let [Token::OpenParen, tail @ ..] = function::trim(tail) else { return None };
+            let (end, rest) = function::function_contents(tail)?;
+            if !function::trim(rest).is_empty() || !valid(end, true) { return None; }
+            Some(function::trim(end).to_vec())
+        }
+        _ => return None,
+    };
+    Some((start, end))
+}
+
+/// A parser for a scoping limit: relative to `:scope` unless it names it.
+fn limit_parser(tokens: &[Token]) -> selector::SelectorParser<'_> {
+    let names_scope = tokens.windows(2).any(|w| matches!(w, [Token::Colon, Token::Ident(n)] if n.eq_ignore_ascii_case("scope")));
+    if names_scope { selector::SelectorParser::scoped(tokens, scope_root_selector()) } else { selector::SelectorParser::nested(tokens, scope_root_selector()) }
+}
+
+/// `:scope`, the anchor of the relative selectors in a scoping limit.
+fn scope_root_selector() -> std::sync::Arc<Vec<Selector>> {
+    let tokens = Tokenizer::tokenize(":scope");
+    std::sync::Arc::new(selector::SelectorParser::new(&tokens).parse_list().expect("scope root selector"))
+}
+
+/// Rank layers (1-based; 0 is for unlayered rules) from the layer paths in
+/// the order they first appear. A layer's nested layers rank below the
+/// rules of the layer itself, in order of appearance (CSS Cascade 5 §6.4.1).
+pub fn rank_layers(paths: Vec<std::sync::Arc<str>>) -> std::collections::HashMap<std::sync::Arc<str>, u32> {
+    struct Node {
+        children: Vec<(String, usize)>,
+    }
+    let mut nodes = vec![Node { children: Vec::new() }];
+    for path in &paths {
+        let mut at = 0;
+        for segment in path.split('.') {
+            at = match nodes[at].children.iter().find(|(n, _)| n == segment) {
+                Some(&(_, i)) => i,
+                None => {
+                    nodes.push(Node { children: Vec::new() });
+                    let i = nodes.len() - 1;
+                    nodes[at].children.push((segment.to_string(), i));
+                    i
                 }
-            }
-            _ => {}
+            };
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
+    // Post-order walk: children first, then the layer itself.
+    let mut ranks = std::collections::HashMap::new();
+    let mut next = 1u32;
+    let mut stack: Vec<(usize, String, usize)> = vec![(0, String::new(), 0)];
+    while let Some((node, prefix, child)) = stack.pop() {
+        if let Some((name, i)) = nodes[node].children.get(child).cloned() {
+            stack.push((node, prefix.clone(), child + 1));
+            let path = if prefix.is_empty() { name } else { format!("{prefix}.{name}") };
+            stack.push((i, path, 0));
+        } else if node != 0 {
+            ranks.insert(std::sync::Arc::from(prefix.as_str()), next);
+            next += 1;
+        }
     }
-    out
+    ranks
+}
+
+/// A `<layer-name>`: identifiers joined by `.` with nothing between them.
+fn parse_layer_name(tokens: &[Token]) -> Option<String> {
+    let tokens = function::trim(tokens);
+    let mut out = String::new();
+    let mut want_ident = true;
+    for t in tokens {
+        match (t, want_ident) {
+            (Token::Ident(s), true) if s != "-" => {
+                out.push_str(s);
+                want_ident = false;
+            }
+            (Token::Delim('.'), false) => {
+                out.push('.');
+                want_ident = true;
+            }
+            _ => return None,
+        }
+    }
+    (!want_ident && !out.is_empty()).then_some(out)
+}
+
+/// The names of an `@layer a, b.c;` statement; `None` when invalid.
+fn layer_statement_names(prelude: &[Token]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for part in prelude.split(|t| *t == Token::Comma) {
+        out.push(parse_layer_name(part)?);
+    }
+    Some(out)
+}
+
+/// The name of an `@layer name { }` block: `Some(None)` for an anonymous
+/// layer, `None` when the prelude is invalid.
+fn layer_block_name(prelude: &[Token]) -> Option<Option<String>> {
+    if function::trim(prelude).is_empty() {
+        return Some(None);
+    }
+    parse_layer_name(prelude).map(Some)
+}
+
+/// A fresh name for an anonymous layer.
+fn anonymous_layer() -> String {
+    let n = ANON_LAYERS.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    format!("#anon{n}")
 }
 
 /// Put the rules of an `@layer name { }` block (and of the layers nested
@@ -552,10 +704,26 @@ fn assign_layer(rules: &mut [Rule], name: &str) {
                     None => std::sync::Arc::from(name),
                 });
             }
+            Rule::Property { layer, .. } | Rule::Keyframes { layer, .. } => {
+                *layer = Some(match layer.as_ref() {
+                    Some(inner) => std::sync::Arc::from(format!("{name}.{inner}")),
+                    None => std::sync::Arc::from(name),
+                });
+            }
             Rule::Media { rules, .. } | Rule::Supports { rules, .. } => assign_layer(rules, name),
             _ => {}
         }
     }
+}
+
+/// The rules of a sheet imported with `layer` / `layer(name)`, placed in
+/// that layer (an empty `name` makes a fresh anonymous layer), and the rule
+/// that declares the layer: it holds whether or not the import's media
+/// query matches.
+pub fn import_into_layer(mut rules: Vec<Rule>, name: &str) -> (Rule, Vec<Rule>) {
+    let name = if name.is_empty() { anonymous_layer() } else { name.to_string() };
+    assign_layer(&mut rules, &name);
+    (Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }), rules)
 }
 
 /// Put `rules` under the container query `q` (outside the queries they
@@ -610,6 +778,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
         base_url: None,
         shadow_scopes: Vec::new(),
         source_id: 0,
+        implicit_scope: None,
     }
 }
 
@@ -736,20 +905,16 @@ impl<'a> Parser<'a> {
                                     });
                                 }
                                 "layer" => {
-                                    let mut sub = self.subparser(inner);
-                                    let mut inner_rules = if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) };
-                                    let name = layer_names(prelude).into_iter().next().unwrap_or_else(|| {
+                                    if let Some(name) = layer_block_name(prelude) {
+                                        let mut sub = self.subparser(inner);
+                                        let mut inner_rules = if let Some(p) = &parent { sub.parse_style_body(p.clone(), depth + 1) } else { sub.parse_rule_context(false, None, depth + 1) };
                                         // An anonymous layer is unique.
-                                        let n = ANON_LAYERS.with(|c| {
-                                            c.set(c.get() + 1);
-                                            c.get()
-                                        });
-                                        format!("#anon{n}")
-                                    });
-                                    // Register the layer even when it is empty.
-                                    rules.push(Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }));
-                                    assign_layer(&mut inner_rules, &name);
-                                    rules.extend(inner_rules);
+                                        let name = name.unwrap_or_else(anonymous_layer);
+                                        // Register the layer even when it is empty.
+                                        rules.push(Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(name.as_str())), container: None, scopes: None, flags: 0 }));
+                                        assign_layer(&mut inner_rules, &name);
+                                        rules.extend(inner_rules);
+                                    }
                                 }
                                 "container" => {
                                     // An invalid prelude drops the rule.
@@ -783,7 +948,7 @@ impl<'a> Parser<'a> {
                                     if let [Token::Ident(name)] = names.as_slice() {
                                         if name.starts_with("--") && name.len() > 2 {
                                             let declarations = self.subparser(inner).parse_declarations();
-                                            rules.push(Rule::Property { name: name.clone(), declarations });
+                                            rules.push(Rule::Property { name: name.clone(), declarations, layer: None });
                                         }
                                     }
                                 }
@@ -823,6 +988,7 @@ impl<'a> Parser<'a> {
                                     rules.push(Rule::Keyframes {
                                         name: kname,
                                         frames: kp.parse_keyframes(),
+                                        layer: None,
                                     });
                                 }
                                 _ => {} // page, counter-style, property, ...
@@ -847,7 +1013,7 @@ impl<'a> Parser<'a> {
                             }
                             if name == "layer" && parent.is_none() {
                                 // `@layer a, b;` fixes the order of layers.
-                                for n in layer_names(prelude) {
+                                for n in layer_statement_names(prelude).unwrap_or_default() {
                                     rules.push(Rule::Style(StyleRule { selectors: Default::default(), declarations: Default::default(), layer: Some(std::sync::Arc::from(n.as_str())), container: None, scopes: None, flags: 0 }));
                                 }
                             }
@@ -907,7 +1073,11 @@ impl<'a> Parser<'a> {
                 let [Token::OpenParen, tail @ ..] = function::trim(tail) else { return None };
                 let (end, rest) = function::function_contents(tail)?;
                 if !function::trim(rest).is_empty() { return None; }
-                Some(parse(end, None)?)
+                let mut parser = limit_parser(end);
+                parser.namespaces = self.namespaces.clone();
+                let selectors = parser.parse_list()?;
+                if parser.unknown_pseudo || selectors.iter().any(|s| s.pseudo_element.is_some()) { return None; }
+                Some(std::sync::Arc::new(selectors))
             }
             _ => return None,
         };
@@ -1163,45 +1333,50 @@ impl Nesting {
 }
 
 fn parse_import(prelude: &[Token]) -> Option<Rule> {
-    let mut it = prelude.iter().filter(|t| **t != Token::Whitespace);
-    let href = match it.next()? {
-        Token::String(s) => s.clone(),
-        Token::Url(u) => u.clone(),
-        Token::Function(f) if f.eq_ignore_ascii_case("url") => match it.next()? {
+    let prelude = function::trim(prelude);
+    let (href, used) = match prelude.first()? {
+        Token::String(s) => (s.clone(), 1),
+        Token::Url(u) => (u.clone(), 1),
+        Token::Function(f) if f.eq_ignore_ascii_case("url") => match prelude.get(1)? {
             Token::String(s) => {
-                // skip ')'
-                it.next();
-                s.clone()
+                // `url("x")`: skip the closing parenthesis too.
+                let close = prelude[2..].iter().position(|t| *t == Token::CloseParen)?;
+                (s.clone(), 2 + close + 1)
             }
             _ => return None,
         },
         _ => return None,
     };
-    let rest: Vec<Token> = it.cloned().collect();
-    // Skip `layer(...)`/`supports(...)` prefixes.
-    let mut i = 0;
-    while i < rest.len() {
-        match &rest[i] {
-            Token::Function(f) if f.eq_ignore_ascii_case("layer") || f.eq_ignore_ascii_case("supports") => {
-                let mut depth = 1;
-                i += 1;
-                while i < rest.len() && depth > 0 {
-                    match rest[i] {
-                        Token::Function(_) | Token::OpenParen => depth += 1,
-                        Token::CloseParen => depth -= 1,
-                        _ => {}
-                    }
-                    i += 1;
+    let mut rest = function::trim(&prelude[used..]);
+    // `layer` | `layer(<layer-name>)`, then `supports(...)`, then media.
+    let mut layer = None;
+    match rest.first() {
+        Some(Token::Ident(f)) if f.eq_ignore_ascii_case("layer") => {
+            layer = Some(String::new());
+            rest = function::trim(&rest[1..]);
+        }
+        Some(Token::Function(f)) if f.eq_ignore_ascii_case("layer") => {
+            if let Some((inner, after)) = function::function_contents(&rest[1..]) {
+                if let Some(name) = parse_layer_name(inner) {
+                    layer = Some(name);
+                    rest = function::trim(after);
                 }
             }
-            Token::Ident(f) if f.eq_ignore_ascii_case("layer") => i += 1,
-            _ => break,
+        }
+        _ => {}
+    }
+    let mut supported = true;
+    if let Some(Token::Function(f)) = rest.first() {
+        if f.eq_ignore_ascii_case("supports") {
+            if let Some((inner, after)) = function::function_contents(&rest[1..]) {
+                supported = supports::evaluate_script_condition(inner);
+                rest = function::trim(after);
+            }
         }
     }
-    let query = parse_media_tokens(&rest[i..]);
-    Some(Rule::Import { href, query })
+    let query = parse_media_tokens(rest);
+    Some(Rule::Import { href, query, layer, supported })
 }
-
 
 pub fn parse_media_tokens(toks: &[Token]) -> MediaQuery {
     parse_media_tokens_at_depth(toks, 0)
@@ -1593,6 +1768,45 @@ mod tests {
         assert!(!q("(min-width: max(100px, 900px))"));
         assert!(q("(max-width: clamp(100px, 1000px, 850px))"));
         assert!(!q("(min-width: calc(100px + 2))"));
+    }
+
+    #[test]
+    fn import_conditions_are_parsed() {
+        let imports = |css: &str| -> Vec<(Option<String>, bool)> {
+            parse_stylesheet(css).rules.iter().filter_map(|r| match r { Rule::Import { layer, supported, .. } => Some((layer.clone(), *supported)), _ => None }).collect()
+        };
+        assert_eq!(imports("@import url(a.css);"), [(None, true)]);
+        assert_eq!(imports("@import 'a.css' layer;"), [(Some(String::new()), true)]);
+        assert_eq!(imports("@import url('a.css') layer(a.b) supports(display: grid) screen;"), [(Some("a.b".into()), true)]);
+        assert_eq!(imports("@import url(a.css) supports(not (display: grid));"), [(None, false)]);
+        assert_eq!(imports("@import url(a.css) layer supports(display: block);"), [(Some(String::new()), true)]);
+        // An invalid layer() is read as a (never matching) media query.
+        assert_eq!(imports("@import url(a.css) layer(a b);"), [(None, true)]);
+    }
+
+    #[test]
+    fn layer_names_are_validated() {
+        let layers = |css: &str| parse_stylesheet(css).rules.iter().filter_map(|r| match r { Rule::Style(s) => s.layer.as_ref().map(|l| l.to_string()), _ => None }).collect::<Vec<_>>();
+        assert_eq!(layers("@layer a, b.c;"), ["a", "b.c"]);
+        assert!(layers("@layer;").is_empty());
+        assert!(layers("@layer a . b;").is_empty());
+        assert!(layers("@layer 123 { p { color: red } }").is_empty());
+        assert!(layers("@layer foo.123 { p { color: red } }").is_empty());
+        assert!(layers("@layer a, b { p { color: red } }").is_empty());
+        assert_eq!(layers("@layer a.b { p { color: red } }"), ["a.b", "a.b"]);
+    }
+
+    #[test]
+    fn scope_preludes_are_checked() {
+        let parts = |s: &str| scope_prelude_parts(&Tokenizer::tokenize(s), false).map(|(a, b)| (a.is_some(), b.is_some()));
+        assert_eq!(parts("(.a) to (.b)"), Some((true, true)));
+        assert_eq!(parts("(.a)to (.b)"), Some((true, true)));
+        assert_eq!(parts(""), Some((false, false)));
+        assert_eq!(parts("to (.a)"), Some((false, true)));
+        assert_eq!(parts("()"), None);
+        assert_eq!(parts("(div::before)"), None);
+        assert_eq!(parts("div"), None);
+        assert_eq!(parts("(.a) from (.c)"), None);
     }
 
     #[test]

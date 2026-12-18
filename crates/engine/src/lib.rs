@@ -1225,6 +1225,9 @@ impl Loader {
                     }
                     h.finish() | 1
                 };
+                // `@scope` without a root scopes to the owner's parent
+                // (the host, when the owner is a shadow root's child).
+                sheet.implicit_scope = elem.and_then(|e| doc.parent(e)).map(|p| if doc.is_shadow_root(p) { doc.shadow_host(p).unwrap_or(p) } else { p }).filter(|&p| p != Document::ROOT);
                 if let Some(root) = scope {
                     sheet.shadow_scopes = vec![root];
                     shadow_sheet_of.insert(s, sheets.len());
@@ -1314,12 +1317,12 @@ impl Loader {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
         }
-        let imports: Vec<(usize, Url, MediaQuery)> = sheet
+        let imports: Vec<(usize, Url, MediaQuery, Option<String>, bool)> = sheet
             .rules
             .iter()
             .enumerate()
             .filter_map(|(i, r)| match r {
-                Rule::Import { href, query } => sheet_url.join(href).map(|u| (i, u, query.clone())),
+                Rule::Import { href, query, layer, supported } => sheet_url.join(href).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
                 _ => None,
             })
             .collect();
@@ -1330,7 +1333,8 @@ impl Loader {
             let caches = self.caches.lock().unwrap();
             imports
                 .iter()
-                .map(|(_, u, _)| u.clone())
+                .filter(|(.., supported)| *supported)
+                .map(|(_, u, ..)| u.clone())
                 .filter(|u| !caches.css.contains_key(&u.without_fragment().to_string()))
                 .collect()
         };
@@ -1339,10 +1343,10 @@ impl Loader {
         let mut new_rules = Vec::with_capacity(sheet.rules.len());
         let mut import_iter = imports.into_iter().peekable();
         for (i, rule) in Arc::unwrap_or_clone(std::mem::take(&mut sheet.rules)).into_iter().enumerate() {
-            if let Some((idx, url, query)) = import_iter.peek().cloned() {
+            if let Some((idx, url, query, layer, supported)) = import_iter.peek().cloned() {
                 if idx == i {
                     import_iter.next();
-                    let text = self.caches.lock().unwrap().css.get(&url.without_fragment().to_string()).cloned();
+                    let text = if supported { self.caches.lock().unwrap().css.get(&url.without_fragment().to_string()).cloned() } else { None };
                     if let Some(text) = text {
                         let mut imported = rabbithole_css::parse_stylesheet(&text);
                         imported.base_url = Some(url.to_string());
@@ -1350,10 +1354,13 @@ impl Loader {
                         // Nested sheets keep their own base URL through a
                         // wrapper sheet: flatten rules but url() values were
                         // not rewritten, so remember the base per rule group.
-                        new_rules.push(Rule::Media {
-                            query,
-                            rules: rebase_rules(Arc::unwrap_or_clone(imported.rules), &url.to_string()),
-                        });
+                        let mut imported_rules = rebase_rules(Arc::unwrap_or_clone(imported.rules), &url.to_string());
+                        if let Some(name) = &layer {
+                            let (declaration, rules) = rabbithole_css::import_into_layer(imported_rules, name);
+                            new_rules.push(declaration);
+                            imported_rules = rules;
+                        }
+                        new_rules.push(Rule::Media { query, rules: imported_rules });
                     }
                     continue;
                 }
@@ -3524,7 +3531,7 @@ fn discovery_sheets(doc: &Document, sheets: &[Stylesheet], prune: bool) -> Optio
     let vars = sheets.iter().any(|s| uses_custom_properties(&s.rules, &keep)) || (0..doc.node_count()).any(|n| {
         doc.attr(n, "style").is_some_and(|v| v.contains("var(") || (v.contains("--") && v.contains('(')))
     });
-    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), source_id: s.source_id }).collect())
+    Some(sheets.iter().map(|s| Stylesheet { rules: Arc::new(filter(&s.rules, vars, &keep)), base_url: s.base_url.clone(), shadow_scopes: s.shadow_scopes.clone(), source_id: s.source_id, implicit_scope: s.implicit_scope }).collect())
 }
 
 fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
@@ -3535,6 +3542,7 @@ fn wrap_media(sheet: Stylesheet, media: Option<&str>) -> Stylesheet {
             rules: Arc::new(vec![Rule::Media { query: parse_media_query(m), rules: Arc::unwrap_or_clone(sheet.rules) }]),
             shadow_scopes: sheet.shadow_scopes,
             source_id: sheet.source_id,
+            implicit_scope: sheet.implicit_scope,
         },
     }
 }

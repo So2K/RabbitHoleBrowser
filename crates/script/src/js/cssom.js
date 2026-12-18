@@ -493,8 +493,8 @@
   class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(this[S].condition.split(',').map((s) => s.trim()).filter(Boolean)); } }
   tag(CSSLayerStatementRule, 'CSSLayerStatementRule');
   class CSSScopeRule extends CSSGroupingRule {
-    get start() { const m = /^\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
-    get end() { const m = /to\s*\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
+    get start() { return this[S].scopeParts ? this[S].scopeParts[0] : null; }
+    get end() { return this[S].scopeParts ? this[S].scopeParts[1] : null; }
   }
   tag(CSSScopeRule, 'CSSScopeRule');
   class CSSStartingStyleRule extends CSSGroupingRule {}
@@ -532,11 +532,11 @@
   class CSSFontFaceRule extends CSSRule { get style() { return this[S].style; } }
   tag(CSSFontFaceRule, 'CSSFontFaceRule');
   class CSSImportRule extends CSSRule {
-    get href() { const m = /^(?:url\(\s*)?["']?([^"')\s]+)["']?\s*\)?/.exec(this[S].condition); return m ? m[1] : ''; }
-    get media() { return makeMediaList(this[S].condition.replace(/^(?:url\([^)]*\)|"[^"]*"|'[^']*')\s*/, '').replace(/(layer|supports)\([^)]*\)\s*/g, '')); }
+    get href() { return this[S].import.href; }
+    get media() { const st = this[S]; return st.mediaList || (st.mediaList = makeMediaList(st.import.media, () => { st.import.media = st.mediaList.mediaText; touch(this); })); }
     get styleSheet() { return null; }
-    get layerName() { const m = /layer(?:\(([^)]*)\))?/.exec(this[S].condition); return m ? (m[1] || '').trim() : null; }
-    get supportsText() { const m = /supports\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
+    get layerName() { return this[S].import.layer; }
+    get supportsText() { return this[S].import.supports; }
   }
   tag(CSSImportRule, 'CSSImportRule');
   class CSSNamespaceRule extends CSSRule {
@@ -659,6 +659,55 @@
   const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'function']);
   const inFunctionBody = (rule) => !!rule && (rule instanceof CSSFunctionRule || rule[S].inFunction);
 
+  // ---- @layer names and @import preludes
+
+  const identSource = '(?:--|-?(?:[A-Za-z_\\u0080-\\uffff]|\\\\[^\\n]))(?:[\\w\\u0080-\\uffff-]|\\\\[^\\n])*';
+  const layerNameRe = new RegExp('^' + identSource + '(?:\\.' + identSource + ')*$');
+  const parseLayerName = (text) => { text = text.trim(); return layerNameRe.test(text) ? text : null; };
+  // `a, b.c` -> ['a', 'b.c']; null when invalid.
+  function parseLayerStatement(text) {
+    const names = text.split(',').map(parseLayerName);
+    return names.every((n) => n !== null) ? names : null;
+  }
+
+  // The index of the parenthesis closing the one at `open` (strings skipped).
+  function matchParen(text, open) {
+    let depth = 0, quote = '';
+    for (let i = open; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) return i;
+    }
+    return -1;
+  }
+
+  // `url("x") layer(a) supports(display: grid) screen` -> its parts, or null.
+  function parseImportPrelude(text) {
+    const m = /^(?:url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"')]*))\s*\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/i.exec(text);
+    if (!m) return null;
+    const href = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]).replace(/\\(.)/g, '$1');
+    let rest = text.slice(m[0].length).trim();
+    let layer = null, supports = null;
+    let lm = /^layer(?![\w(-])/i.exec(rest);
+    if (lm) { layer = ''; rest = rest.slice(lm[0].length).trim(); }
+    else if (/^layer\(/i.test(rest)) {
+      const close = matchParen(rest, 5);
+      const name = close < 0 ? null : parseLayerName(rest.slice(6, close));
+      if (name !== null) { layer = name; rest = rest.slice(close + 1).trim(); }
+    }
+    if (/^supports\(/i.test(rest)) {
+      const close = matchParen(rest, 8);
+      if (close >= 0) { supports = rest.slice(9, close).trim(); rest = rest.slice(close + 1).trim(); }
+    }
+    return { href, layer, supports, media: rest };
+  }
+  const importText = (i) => '@import url("' + i.href.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ') + '")'
+    + (i.layer === null ? '' : i.layer === '' ? ' layer' : ` layer(${i.layer})`)
+    + (i.supports === null ? '' : ` supports(${i.supports})`)
+    + (i.media ? ' ' + i.media : '') + ';';
+
   // Build a rule object from a split chunk.
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
@@ -688,8 +737,21 @@
         case 'media': r = group(CSSMediaRule, TYPES.MEDIA_RULE, 'media'); break;
         case 'supports': r = group(CSSSupportsRule, TYPES.SUPPORTS_RULE, 'supports'); break;
         case 'container': r = group(CSSContainerRule, 0, 'container'); break;
-        case 'layer': r = group(CSSLayerBlockRule, 0, 'layer'); break;
-        case 'scope': r = group(CSSScopeRule, 0, 'scope'); break;
+        case 'layer': {
+          const name = rest === '' ? '' : parseLayerName(rest);
+          if (name === null) return null;
+          r = group(CSSLayerBlockRule, 0, 'layer');
+          r[S].condition = name;
+          break;
+        }
+        case 'scope': {
+          const parts = N.cssomScope(rest, insideStyle || inScopedBlock(parent));
+          if (!parts) return null;
+          r = group(CSSScopeRule, 0, 'scope');
+          r[S].scopeParts = parts;
+          r[S].condition = (parts[0] === null ? '' : `(${parts[0]})`) + (parts[1] === null ? '' : `${parts[0] === null ? '' : ' '}to (${parts[1]})`);
+          break;
+        }
         case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
         case 'document': case '-moz-document': r = group(CSSGroupingRule, 0, name); break;
         case 'function': {
@@ -755,10 +817,13 @@
           r[S].raw = block;
           r[S].text = () => `@font-feature-values ${r[S].condition} {${r[S].raw}}`;
           break;
-        case 'import;':
-          r = newRule(CSSImportRule, TYPES.IMPORT_RULE, { condition: rest });
-          r[S].text = () => `@import ${r[S].condition};`;
+        case 'import;': {
+          const info = parseImportPrelude(rest);
+          if (!info) return null;
+          r = newRule(CSSImportRule, TYPES.IMPORT_RULE, { condition: rest, import: info });
+          r[S].text = () => importText(r[S].import);
           break;
+        }
         case 'namespace;':
           {
             const namespace = N.cssomNamespace(rest);
@@ -767,10 +832,13 @@
           }
           r[S].text = () => `@namespace ${r[S].condition};`;
           break;
-        case 'layer;':
-          r = newRule(CSSLayerStatementRule, 0, { condition: rest });
+        case 'layer;': {
+          const names = parseLayerStatement(rest);
+          if (!names || insideStyle) return null;
+          r = newRule(CSSLayerStatementRule, 0, { condition: names.join(', ') });
           r[S].text = () => `@layer ${r[S].condition};`;
           break;
+        }
         case 'charset;':
           return null;
         default:
@@ -886,6 +954,13 @@
       if (rule instanceof CSSStyleRule && !insideStyle && !N.cssomValidSelector(rule[S].selector, false, rule[S].selector.includes('|') ? selectorNamespaces(rule) : '', true)) rule = null;
     }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
+    if (owner instanceof CSSStyleSheet) {
+      // @import (and @charset, @layer statements) lead a sheet: nothing
+      // else may precede an @import.
+      const leading = (r) => r instanceof CSSImportRule || r instanceof CSSLayerStatementRule;
+      if (rule instanceof CSSImportRule && list.slice(0, index).some((r) => !leading(r))) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+      if (!leading(rule) && list.slice(index).some((r) => r instanceof CSSImportRule)) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+    }
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');
     list.splice(index, 0, rule);
     if (rule instanceof CSSNamespaceRule && sheet) sheet[S].nsEpoch = (sheet[S].nsEpoch || 0) + 1;
