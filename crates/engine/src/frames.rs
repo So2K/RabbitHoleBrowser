@@ -2173,7 +2173,10 @@ impl Engine {
                 }
             }
             Ok(Loaded::Page(p)) => p,
-            // Downloads and failures show an empty frame.
+            // A failed load shows an empty error document with an opaque
+            // origin, which the embedder cannot reach (`contentDocument` is null).
+            Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),
+            // Downloads show an empty frame.
             _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");

@@ -2016,6 +2016,8 @@ pub(crate) struct PendingFetch {
     keepalive: Option<KeepaliveReservation>,
     /// The request's integrity metadata (empty when there is none).
     integrity: String,
+    /// Redirect targets found in violation of connect-src, to report.
+    csp_guard: Option<crate::csp::RedirectGuard>,
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     _abort: Option<AbortOnDrop>,
@@ -2131,14 +2133,20 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
             };
             let request = st.pending_fetches.remove(i);
-            return Some((request.sink, result, timed_out, request.keepalive, request.integrity));
+            return Some((request.sink, result, timed_out, request.keepalive, request.integrity, request.csp_guard));
         }
         None
     };
     let started = std::time::Instant::now();
     let mut any = false;
-    while let Some((sink, r, timed_out, keepalive, integrity)) = next_ready(realm) {
+    while let Some((sink, r, timed_out, keepalive, integrity, csp_guard)) = next_ready(realm) {
         any = true;
+        // Redirects a policy refused or reported are reported now.
+        if let Some(guard) = csp_guard {
+            for target in guard.take() {
+                crate::csp::blocks(realm, "connect-src", &target, true, None);
+            }
+        }
         let r = r.and_then(|reply| check_integrity(reply, &integrity));
         match sink {
             FetchSink::Promise(resolve, reject, url) => {
@@ -2179,6 +2187,15 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
         }
     }
     run_fetch_read_jobs(realm, started) || any
+}
+
+/// The connect-src check of each redirect target (documents only: a worker's
+/// violations are reported from its own checks).
+fn connect_src_redirect_check() -> Option<(rabbithole_net::RedirectCheck, crate::csp::RedirectGuard)> {
+    if state().borrow().worker_info.is_some() {
+        return None;
+    }
+    crate::csp::redirect_check(crate::csp::RedirectKind::Url("connect-src"))
 }
 
 /// Fetch's integrity check: with integrity metadata the whole body is read
@@ -2354,6 +2371,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             return Ok(Value::Object(p));
         }
     };
+    let mut csp_guard = None;
     if !url.starts_with("blob:") {
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
@@ -2363,6 +2381,12 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let token = rabbithole_net::CancelToken::new();
             let mut net_request = request.clone();
             net_request.cancel = Some(token.clone());
+            if navigation.is_none() {
+                if let Some((check, g)) = connect_src_redirect_check() {
+                    net_request.redirect_check = Some(check);
+                    csp_guard = Some(g);
+                }
+            }
             let rx = with_env(|env| {
                 (!buffered).then(|| env.fetch_background_stream(net_request.clone())).flatten().map(FetchReceiver::Stream)
                     .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))
@@ -2376,7 +2400,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if debug_fetch() {
                 eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
             }
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, _abort: abort });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, csp_guard, _abort: abort });
             return Ok(Value::Object(p));
         }
     }
@@ -3727,6 +3751,11 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             let token = rabbithole_net::CancelToken::new();
             let mut request = request.clone();
             request.cancel = Some(token.clone());
+            let mut xhr_guard = None;
+            if let Some((check, g)) = connect_src_redirect_check() {
+                request.redirect_check = Some(check);
+                xhr_guard = Some(g);
+            }
             let request = &request;
             let background = with_env(|env| {
                 env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
@@ -3734,7 +3763,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), _abort: Some(AbortOnDrop(token)) });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)) });
                 return Ok(Value::Undefined);
             }
         }
@@ -3743,7 +3772,20 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         crate::window::add_timer(realm, Value::Object(callback), 0.0, Vec::new(), false);
         return Ok(Value::Undefined);
     }
+    let mut sync_guard = None;
+    let request = request.map(|mut request| {
+        if let Some((check, g)) = connect_src_redirect_check() {
+            request.redirect_check = Some(check);
+            sync_guard = Some(g);
+        }
+        request
+    });
     let response = request.and_then(xhr_perform);
+    if let Some(guard) = sync_guard {
+        for target in guard.take() {
+            crate::csp::blocks(realm, "connect-src", &target, true, None);
+        }
+    }
     let failed = response.is_err();
     xhr_complete(realm, o, generation, response, "error");
     if failed {

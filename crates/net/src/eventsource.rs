@@ -300,11 +300,19 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
                 true
             }
             Err(crate::fetch::FetchError::Cors(m)) => {
+                if std::env::var_os("RH_DEBUG_NET").is_some() {
+                    eprintln!("[eventsource] {current}: CORS failure: {m}");
+                }
                 sh.state.store(CLOSED, Ordering::SeqCst);
                 emit(&sh, &tx, SseEvent::Error { reconnecting: false, message: m });
                 return;
             }
-            Err(_) => true,
+            Err(e) => {
+                if std::env::var_os("RH_DEBUG_NET").is_some() {
+                    eprintln!("[eventsource] {current}: {e}");
+                }
+                true
+            }
         };
         if !reconnect || sh.closed.load(Ordering::SeqCst) {
             return;
