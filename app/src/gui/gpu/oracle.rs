@@ -7,6 +7,7 @@ use super::soft::{compose, SoftBackend};
 use super::scene::*;
 use super::tile_cache::{CacheConfig, CacheError, TileCache};
 use crate::gui::content::tiles::TILE_PIXELS;
+use crate::gui::content::tiles::LayerProps;
 use crate::gui::content::{Frame, LayerInfo, LayerTree, Pixels, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
@@ -100,17 +101,18 @@ struct LayerSpec {
     size: (u32, u32),
     offset: (i32, i32),
     sticky: Option<StickyAnchor>,
+    props: Option<LayerProps>,
 }
 
 fn base_spec(origin: (i32, i32), size: (u32, u32)) -> LayerSpec {
-    LayerSpec { kind: TileLayerKind::Base, origin, size, offset: (0, 0), sticky: None }
+    LayerSpec { kind: TileLayerKind::Base, origin, size, offset: (0, 0), sticky: None, props: None }
 }
 
 fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64, Tile)) -> TiledFrame {
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: None })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
@@ -261,9 +263,9 @@ fn tile_layers_fixed_sticky_and_scrolling() {
     let o = origin_for(origin_dev);
     let specs = [
         base_spec(origin_dev, (700, 1300)),
-        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None },
-        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()) },
-        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None },
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None, props: None },
+        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()), props: None },
+        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None, props: None },
     ];
     let t = tiled(&specs, DPR, &plain);
     let f = frame(Some(t), vec![], o, DPR, (0.0, o.1 + 10.0));
@@ -278,7 +280,7 @@ fn tile_layers_fixed_sticky_and_scrolling() {
 #[test]
 fn layers_with_a_missing_layer_tile_and_a_solid_layer_tile() {
     let origin_dev = (0, 0);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, 1.0, &|l, c, r| match (l, c, r) {
         (1, 1, 0) => (1, Tile::Absent),
         (1, 2, 1) => (1, Tile::Solid(0x80_40_20_10)),
@@ -329,7 +331,7 @@ fn page_layer_bands_and_solids_fixed_sticky_scroll() {
 fn tile_layers_and_page_layers_together() {
     let origin_dev = (0, 600);
     let o = origin_for(origin_dev);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, DPR, &plain);
     let f = frame(Some(t), page_layers(), o, DPR, (0.0, o.1));
     check(&f, page_area(), (0.0, o.1 + 63.3), DPR, TARGET);
@@ -530,7 +532,7 @@ fn solid_tiles_need_no_texture() {
 #[test]
 fn the_base_is_one_draw_and_layers_add_one_each() {
     let origin_dev = (0, 0);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, 1.0, &plain);
     let f = frame(Some(t), page_layers(), (0.0, 0.0), 1.0, (0.0, 0.0));
     let mut cache = TileCache::new(CacheConfig::default());
@@ -647,4 +649,97 @@ fn the_cpu_fallback_composes_the_page_from_the_plan() {
     // The window canvas as the UI leaves it: the chrome, no page.
     let got = compose(&p, &chrome(TARGET.0, TARGET.1).data, TARGET.0 as usize, TARGET.1 as usize).unwrap();
     assert!(got == cpu.data);
+}
+
+fn animated_frame(props: LayerProps, offset: (i32, i32)) -> Frame {
+    let origin_dev = (0, 600);
+    let o = origin_for(origin_dev);
+    let specs = [
+        base_spec(origin_dev, (700, 1300)),
+        LayerSpec { kind: TileLayerKind::Animated, origin: origin_dev, size: (700, 1300), offset, sticky: None, props: Some(props) },
+    ];
+    let ink = [(0, 3), (1, 3), (1, 4), (2, 4), (0, 5)];
+    let t = tiled(&specs, DPR, &|l, c, r| if l == 1 && !ink.contains(&(c, r)) { (1, Tile::Absent) } else { plain(l, c, r) });
+    frame(Some(t), vec![], o, DPR, (0.0, o.1))
+}
+
+fn rotation(deg: f32, k: f32, about: (f32, f32), by: (f32, f32)) -> [f32; 6] {
+    let (s, c) = deg.to_radians().sin_cos();
+    let (a, b, cc, d) = (c * k, s * k, -s * k, c * k);
+    // About `about`: x' = M (x - about) + about + by.
+    [a, b, cc, d, about.0 - (a * about.0 + cc * about.1) + by.0, about.1 - (b * about.0 + d * about.1) + by.1]
+}
+
+#[test]
+fn animated_layers_match_the_cpu_compose() {
+    let cases: [(&str, LayerProps, (i32, i32)); 7] = [
+        ("identity", LayerProps::IDENTITY, (0, 0)),
+        ("whole translate, faded", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 7.0, -3.0], opacity: 0.5 }, (0, 0)),
+        ("whole translate, opaque, layer offset", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, -40.0, 90.0], opacity: 1.0 }, (5, -2)),
+        ("fractional translate", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 3.4, 0.7], opacity: 1.0 }, (0, 0)),
+        ("rotate and scale, faded", LayerProps { transform: rotation(20.0, 1.3, (300.0, 1500.0), (10.0, 5.0)), opacity: 0.8 }, (0, 0)),
+        ("scale down", LayerProps { transform: rotation(0.0, 0.6, (300.0, 1500.0), (0.0, 0.0)), opacity: 1.0 }, (0, 0)),
+        ("quarter turn", LayerProps { transform: rotation(90.0, 1.0, (400.0, 1500.0), (0.0, 0.0)), opacity: 0.35 }, (0, 0)),
+    ];
+    for (name, props, offset) in cases {
+        let f = animated_frame(props, offset);
+        let o = origin_for((0, 600));
+        for dy in [0.0, 37.3, 120.0] {
+            let scroll = (0.0, o.1 + dy);
+            let mut cpu = chrome(TARGET.0, TARGET.1);
+            f.present(&mut cpu, page_area(), scroll, DPR);
+            let p = plan(&input(&f, page_area(), scroll, DPR, TARGET), &SceneConfig::default());
+            assert_eq!(p.cpu, None, "{name}");
+            let mut be = soft(chrome(TARGET.0, TARGET.1));
+            let mut cache = TileCache::new(CacheConfig::default());
+            execute(&mut cache, &p, 1, &mut be).expect("fits");
+            let got = out_canvas(&be);
+            let worst = got.data.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
+            let bad = got.data.iter().zip(&cpu.data).filter(|(a, b)| a != b).count();
+            assert!(worst <= 1, "{name} at scroll +{dy}: channel difference {worst} in {bad} px");
+            if name.contains("whole") || name == "identity" {
+                assert_eq!(bad, 0, "{name} (a copy) is exact");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_animated_layer_with_unusable_props_is_an_invalid_tree() {
+    let bad = LayerProps { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 };
+    let f = animated_frame(bad, (0, 0));
+    let o = origin_for((0, 600));
+    let p = plan(&input(&f, page_area(), (0.0, o.1), DPR, TARGET), &SceneConfig::default());
+    // The tree check refuses unusable properties before anything is planned.
+    assert_eq!(p.cpu, Some(CpuReason::InvalidTree));
+}
+
+/// The frame with other properties for its animated layer (the tiles are the same memory).
+fn with_props(f: &Frame, props: LayerProps) -> Frame {
+    let mut t = f.tiles.clone().unwrap();
+    let mut tree = (*t.tree).clone();
+    tree.layers[1].props = Some(props);
+    t.tree = Arc::new(tree);
+    Frame { tiles: Some(t), ..f.clone() }
+}
+
+#[test]
+fn moving_an_animated_layer_uploads_nothing_after_the_first_frame() {
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut be = Recorder::default();
+    let o = origin_for((0, 600));
+    let f0 = animated_frame(LayerProps::IDENTITY, (0, 0));
+    let mut run = |tx: f32, opacity: f32, whole: bool| {
+        let tx = if whole { tx.round() } else { tx };
+        let f = with_props(&f0, LayerProps { transform: [1.0, 0.0, 0.0, 1.0, tx, 0.0], opacity });
+        let p = plan(&input(&f, page_area(), (0.0, o.1), DPR, TARGET), &SceneConfig::default());
+        execute(&mut cache, &p, 1, &mut be).unwrap()
+    };
+    let first = run(0.0, 1.0, true);
+    assert!(first.uploads > 0);
+    // Fade, whole moves and resampled moves: the same cells.
+    for (tx, op, whole) in [(12.0, 1.0, true), (12.5, 1.0, false), (25.25, 0.4, false), (3.0, 0.7, true)] {
+        let s = run(tx, op, whole);
+        assert_eq!(s.uploads, 0, "move {tx} fade {op}");
+    }
 }

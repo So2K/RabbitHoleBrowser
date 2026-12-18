@@ -3,7 +3,7 @@
 //! order allows, and counts what it did. The backend is the GL side (or a
 //! recording or software one in tests); nothing here touches GL.
 
-use super::scene::{Blend, CpuReason, IRect, Quad, ScenePlan, Source};
+use super::scene::{Blend, CpuReason, IRect, Quad, ScenePlan, Source, Xf};
 use super::tile_cache::{CacheError, TileCache};
 
 /// What a draw call reads.
@@ -19,12 +19,16 @@ pub enum Target {
 /// One rectangle of a batch. `Opaque` solids use `color` as `0x00RRGGBB`,
 /// `Over` solids as premultiplied ARGB; textured instances show the texels
 /// from `src` of slot `slot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Instance {
     pub dest: IRect,
     pub src: (i32, i32),
     pub slot: i32,
     pub color: u32,
+    /// Group opacity 0..=255 (255: none).
+    pub fade: u32,
+    /// Resample the cell (animated layers).
+    pub xf: Option<Xf>,
 }
 
 pub struct Batch<'a> {
@@ -118,12 +122,13 @@ pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn
 }
 
 fn instance(cache: &TileCache, q: &Quad) -> Option<(Target, Instance)> {
+    let fade = (q.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
     match q.source {
-        Source::Solid(color) => Some((Target::Array, Instance { dest: q.dest, src: (0, 0), slot: -1, color })),
-        Source::Window => Some((Target::Window, Instance { dest: q.dest, src: q.src, slot: -1, color: 0 })),
+        Source::Solid(color) => Some((Target::Array, Instance { dest: q.dest, src: (0, 0), slot: -1, color, fade, xf: None })),
+        Source::Window => Some((Target::Window, Instance { dest: q.dest, src: q.src, slot: -1, color: 0, fade: 255, xf: None })),
         Source::Tex(key) => {
             let slot = cache.slot(&key)?;
-            Some((Target::Array, Instance { dest: q.dest, src: q.src, slot: slot as i32, color: 0 }))
+            Some((Target::Array, Instance { dest: q.dest, src: q.src, slot: slot as i32, color: 0, fade, xf: q.xf }))
         }
     }
 }

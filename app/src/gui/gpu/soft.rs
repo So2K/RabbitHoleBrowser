@@ -38,6 +38,41 @@ impl SoftBackend {
     }
 }
 
+impl SoftBackend {
+    /// The pixel of window position (`x`, `y`) of an animated cell, resampled
+    /// bilinearly (premultiplied) as `animated::blend_with_props` does, or
+    /// `None` when the position belongs to another cell or shows nothing.
+    fn resample(&self, slot: usize, xf: &super::scene::Xf, x: i32, y: i32) -> Option<u32> {
+        let [ia, ib, ic, id, ie, iff] = xf.inv;
+        let (gx, gy) = (x as f32 + 0.5 - xf.base.0 as f32, y as f32 + 0.5 - xf.base.1 as f32);
+        let (ox, oy) = (xf.origin.0 as f32, xf.origin.1 as f32);
+        let (rx, ry) = (ia * gx + ic * gy + ie - ox - 0.5, ib * gx + id * gy + iff - oy - 0.5);
+        let (fx0, fy0) = (rx.floor(), ry.floor());
+        let (tx, ty) = (rx - fx0, ry - fy0);
+        let (ix, iy) = (fx0 as i64, fy0 as i64);
+        let (cx, cy) = (xf.cell.0 as i64, xf.cell.1 as i64);
+        if ix < cx || ix >= cx + super::scene::CELL as i64 || iy < cy || iy >= cy + super::scene::CELL as i64 {
+            return None;
+        }
+        let cell = &self.slots[slot];
+        let texel = |dx: i64, dy: i64| -> [u32; 4] {
+            let p = cell[((iy + dy - cy) * 256 + (ix + dx - cx)) as usize];
+            [p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255]
+        };
+        let t = [texel(0, 0), texel(1, 0), texel(0, 1), texel(1, 1)];
+        let w = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+        let mut v = [0u32; 4];
+        for k in 0..4 {
+            let sum: f32 = (0..4).map(|j| t[j][k] as f32 * w[j]).sum();
+            v[k] = (sum + 0.5) as u32;
+        }
+        if v[0] == 0 {
+            return None;
+        }
+        Some((v[0].min(255) << 24) | (v[1].min(255) << 16) | (v[2].min(255) << 8) | v[3].min(255))
+    }
+}
+
 impl SceneBackend for SoftBackend {
     fn reserve_slots(&mut self, n: u32) {
         while self.slots.len() < n as usize {
@@ -64,14 +99,19 @@ impl SceneBackend for SoftBackend {
                     if x >= self.w || y >= self.h {
                         continue;
                     }
-                    let px = match b.target {
-                        Target::Window => self.window[y * self.w + x],
-                        Target::Array if i.slot < 0 => i.color,
-                        Target::Array => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
+                    let px = match (b.target, &i.xf) {
+                        (Target::Window, _) => self.window[y * self.w + x],
+                        (Target::Array, _) if i.slot < 0 => i.color,
+                        (Target::Array, None) => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
+                        (Target::Array, Some(xf)) => match self.resample(i.slot as usize, xf, x as i32, y as i32) {
+                            Some(p) => p,
+                            None => continue,
+                        },
                     };
                     let d = &mut self.out[y * self.w + x];
                     match b.blend {
                         Blend::Opaque => *d = px & 0xff_ffff,
+                        Blend::Over if i.fade < 255 => crate::gui::content::animated::put(d, px, i.fade),
                         Blend::Over => over(d, px),
                     }
                 }

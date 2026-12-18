@@ -18,16 +18,27 @@ const VERTEX: &str = r#"
 uniform vec2 u_target;   // the surface
 uniform vec2 u_offset;   // where the canvas starts in the surface
 in vec4 a_rect;          // dest x, y, w, h (canvas px)
-in vec4 a_src;           // src x, y, slot (negative: none), unused
+in vec4 a_src;           // src x, y, slot (negative: none), fade 0..1
 in vec4 a_color;
+in vec4 a_x0;            // animated: ia, ib, ic, id
+in vec4 a_x1;            // ie, if, base x, base y
+in vec4 a_x2;            // ink origin x, y, cell x, y
 flat out vec4 v_color;
 flat out int v_slot;
+flat out float v_fade;
+flat out vec4 v_x0;
+flat out vec4 v_x1;
+flat out vec4 v_x2;
 out vec2 v_texel;
+out vec2 v_px;
 void main() {
     vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
     vec2 p = a_rect.xy + corner * a_rect.zw;
     v_texel = a_src.xy + corner * a_rect.zw;
     v_color = a_color;
+    v_fade = a_src.w;
+    v_x0 = a_x0; v_x1 = a_x1; v_x2 = a_x2;
+    v_px = p;
     v_slot = int(a_src.z + 0.5);
     vec2 s = p + u_offset;
     gl_Position = vec4(s.x / u_target.x * 2.0 - 1.0, 1.0 - s.y / u_target.y * 2.0, 0.0, 1.0);
@@ -41,23 +52,46 @@ precision highp sampler2DArray;
 #endif
 uniform sampler2DArray u_array;
 uniform sampler2D u_window;
-uniform int u_mode; // 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel
+uniform int u_mode; // 0 array texel, 1 array texel (alpha forced to 1), 2 colour, 3 window texel, 4 resampled animated cell
 flat in vec4 v_color;
 flat in int v_slot;
+flat in float v_fade;
+flat in vec4 v_x0;
+flat in vec4 v_x1;
+flat in vec4 v_x2;
 in vec2 v_texel;
+in vec2 v_px;
 out vec4 o_color;
 void main() {
-    if (u_mode == 2) { o_color = v_color; return; }
+    if (u_mode == 2) { o_color = v_color * v_fade; return; }
+    if (u_mode == 4) {
+        // As animated::blend_with_props: the pixel's centre on the grid, then at rest.
+        vec2 g = v_px - v_x1.zw;
+        vec2 r = vec2(v_x0.x * g.x + v_x0.z * g.y + v_x1.x - v_x2.x - 0.5, v_x0.y * g.x + v_x0.w * g.y + v_x1.y - v_x2.y - 0.5);
+        vec2 f0 = floor(r);
+        vec2 tt = r - f0;
+        ivec2 i0 = ivec2(f0) - ivec2(v_x2.zw);
+        if (i0.x < 0 || i0.y < 0 || i0.x >= 254 || i0.y >= 254) discard;
+        vec4 c00 = texelFetch(u_array, ivec3(i0, v_slot), 0);
+        vec4 c10 = texelFetch(u_array, ivec3(i0 + ivec2(1, 0), v_slot), 0);
+        vec4 c01 = texelFetch(u_array, ivec3(i0 + ivec2(0, 1), v_slot), 0);
+        vec4 c11 = texelFetch(u_array, ivec3(i0 + ivec2(1, 1), v_slot), 0);
+        vec4 c = mix(mix(c00, c10, tt.x), mix(c01, c11, tt.x), tt.y).bgra;
+        if (c.a <= 0.0) discard;
+        o_color = c * v_fade;
+        return;
+    }
     ivec2 t = ivec2(floor(v_texel));
     vec4 c;
     if (u_mode == 3) c = texelFetch(u_window, t, 0).bgra;
     else c = texelFetch(u_array, ivec3(t, v_slot), 0).bgra;
     if (u_mode != 0) c.a = 1.0;
-    o_color = c;
+    o_color = c * v_fade;
 }
 "#;
 
-const FLOATS_PER_INSTANCE: usize = 12;
+const FLOATS_PER_INSTANCE: usize = 24;
+const ATTRIBS: u32 = 6;
 
 pub struct ArrayBackend {
     program: glow::Program,
@@ -103,6 +137,9 @@ impl ArrayBackend {
             ctx.bind_attrib_location(program, 0, "a_rect");
             ctx.bind_attrib_location(program, 1, "a_src");
             ctx.bind_attrib_location(program, 2, "a_color");
+            ctx.bind_attrib_location(program, 3, "a_x0");
+            ctx.bind_attrib_location(program, 4, "a_x1");
+            ctx.bind_attrib_location(program, 5, "a_x2");
             ctx.link_program(program);
             if !ctx.get_program_link_status(program) {
                 return Err(format!("array shader link failed: {}", ctx.get_program_info_log(program)));
@@ -119,7 +156,7 @@ impl ArrayBackend {
             ctx.bind_vertex_array(Some(vao));
             ctx.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             let stride = (FLOATS_PER_INSTANCE * 4) as i32;
-            for i in 0..3u32 {
+            for i in 0..ATTRIBS {
                 ctx.enable_vertex_attrib_array(i);
                 ctx.vertex_attrib_pointer_f32(i, 4, glow::FLOAT, false, stride, (i * 16) as i32);
                 ctx.vertex_attrib_divisor(i, 1);
@@ -245,7 +282,10 @@ impl SceneBackend for Pass<'_> {
         s.clear();
         for i in b.instances {
             let c = if i.slot < 0 && b.target == Target::Array { rgba(i.color, b.blend) } else { [0.0; 4] };
-            s.extend_from_slice(&[i.dest.x as f32, i.dest.y as f32, i.dest.w as f32, i.dest.h as f32, i.src.0 as f32, i.src.1 as f32, i.slot as f32, 0.0, c[0], c[1], c[2], c[3]]);
+            let fade = i.fade as f32 / 255.0;
+            let x = i.xf.map_or([0.0; 12], |x| [x.inv[0], x.inv[1], x.inv[2], x.inv[3], x.inv[4], x.inv[5], x.base.0 as f32, x.base.1 as f32, x.origin.0 as f32, x.origin.1 as f32, x.cell.0 as f32, x.cell.1 as f32]);
+            s.extend_from_slice(&[i.dest.x as f32, i.dest.y as f32, i.dest.w as f32, i.dest.h as f32, i.src.0 as f32, i.src.1 as f32, i.slot as f32, fade, c[0], c[1], c[2], c[3]]);
+            s.extend_from_slice(&x);
         }
         // SAFETY: the byte view covers the floats just written.
         let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) };
@@ -257,6 +297,7 @@ impl SceneBackend for Pass<'_> {
             let mode = |i: &Instance| match (b.target, i.slot < 0, b.blend) {
                 (Target::Window, _, _) => 3,
                 (Target::Array, true, _) => 2,
+                (Target::Array, false, _) if i.xf.is_some() => 4,
                 (Target::Array, false, Blend::Opaque) => 1,
                 (Target::Array, false, Blend::Over) => 0,
             };
@@ -272,7 +313,7 @@ impl SceneBackend for Pass<'_> {
                     end += 1;
                 }
                 ctx.uniform_1_i32(self.be.u_mode.as_ref(), m);
-                for a in 0..3u32 {
+                for a in 0..ATTRIBS {
                     ctx.vertex_attrib_pointer_f32(a, 4, glow::FLOAT, false, stride, start as i32 * stride + (a * 16) as i32);
                 }
                 ctx.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, (end - start) as i32);
