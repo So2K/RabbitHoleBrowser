@@ -680,7 +680,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             }
         }
-        "scrollbar-color" | "column-gap-x"
+        "column-gap-x"
         | "image-orientation" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
         | "anchor-name" | "position-anchor" | "forced-color-adjust"
         | "-webkit-box-sizing" | "-moz-box-sizing" | "-webkit-user-drag" | "-webkit-user-modify" | "-webkit-locale"
