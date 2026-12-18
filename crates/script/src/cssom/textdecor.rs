@@ -19,7 +19,7 @@ pub(super) fn handles(name: &str) -> bool {
     )
 }
 
-fn deferred(tokens: &[Token]) -> bool {
+pub(super) fn deferred(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
 }
 
@@ -29,7 +29,7 @@ fn is_length_unit(u: &str) -> bool {
 }
 
 /// A `<length-percentage>` component in its specified form.
-fn length_percentage(name: &str, c: &[Token]) -> Option<String> {
+pub(super) fn length_percentage(name: &str, c: &[Token]) -> Option<String> {
     match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
         Some(Some(v)) => return Some(v),
         Some(None) => return None,

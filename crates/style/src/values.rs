@@ -1411,6 +1411,20 @@ pub fn set_scheme_dark(dark: bool) -> bool {
     SCHEME_DARK.with(|v| v.replace(dark))
 }
 
+rabbithole_tls::thread_local! {
+    /// The `accent-color` of the element whose declarations are being
+    /// applied (`AccentColor` / `AccentColorText` resolve against it).
+    static ACCENT: std::cell::Cell<Option<Color>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_accent(c: Option<Color>) {
+    ACCENT.with(|v| v.set(c));
+}
+
+pub fn accent() -> Option<Color> {
+    ACCENT.with(|v| v.get())
+}
+
 pub fn scheme_dark() -> bool {
     SCHEME_DARK.with(|v| v.get())
 }

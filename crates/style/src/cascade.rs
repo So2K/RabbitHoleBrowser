@@ -1943,6 +1943,16 @@ fn apply_declarations(
     }
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
+    // `accent-color` next: `AccentColor` and `AccentColorText` resolve
+    // against it (the inherited one in `accent-color` itself).
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     for (i, (matched, value)) in resolved.iter().enumerate() {
         let name = match matched.decl.name.as_str() {
             "-webkit-animation" => "animation",
@@ -1996,6 +2006,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::values::set_accent(None);
     crate::values::set_scheme_dark(previous_scheme);
     // `text-align: match-parent` on the root computes to `start`.
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(matched, v)| matched.decl.name == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {

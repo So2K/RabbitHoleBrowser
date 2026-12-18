@@ -18,6 +18,7 @@ mod svg;
 mod keywords;
 mod shapes;
 mod textdecor;
+mod ui;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
@@ -87,6 +88,7 @@ fn fmt_num(n: f32) -> String {
 fn canonical_property_name(name: String) -> String {
     match name.as_str() {
         "-webkit-filter" => "filter".into(),
+        "-webkit-appearance" => "appearance".into(),
         // Legacy grid names of the gap properties.
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
@@ -604,7 +606,7 @@ fn specified_color(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(k) = ident(c) {
         if css_wide(&k)
             || (k == "auto" && matches!(name, "caret-color" | "accent-color"))
-            || (k == "invert" && name == "outline-color")
+            || (k == "auto" && name == "outline-color")
             || parse_color_component(c).is_some() {
             return Some(k);
         }
@@ -791,6 +793,9 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(v) = textdecor::specified(name, tokens) {
+        return v;
+    }
+    if let Some(v) = ui::specified(name, tokens) {
         return v;
     }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {

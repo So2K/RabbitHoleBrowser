@@ -488,7 +488,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                             ostyle = Some(BorderStyle::Solid);
                             auto = true;
                         }
-                        "solid" | "inset" | "outset" | "groove" | "ridge" => ostyle = Some(BorderStyle::Solid),
+                        "solid" | "inset" | "outset" => ostyle = Some(BorderStyle::Solid),
+                        "groove" => ostyle = Some(BorderStyle::Groove),
+                        "ridge" => ostyle = Some(BorderStyle::Ridge),
                         "dashed" => ostyle = Some(BorderStyle::Dashed),
                         "dotted" => ostyle = Some(BorderStyle::Dotted),
                         "double" => ostyle = Some(BorderStyle::Double),
@@ -516,7 +518,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.outline_auto = auto;
             // The width is kept with `none` (it inherits as specified;
             // painting checks the style).
-            style.outline_width = width.unwrap_or(3.0);
+            style.outline_width = snap_outline_width(width.unwrap_or(3.0));
             style.outline_color = col.unwrap_or(None);
         }
         "outline-width" => {
@@ -528,7 +530,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 None => super::px(c0, ctx),
             };
             if let Some(w) = w {
-                style.outline_width = w;
+                style.outline_width = snap_outline_width(w);
             }
         }
         "outline-style" => {
@@ -536,7 +538,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.outline_auto = kw == "auto";
                 style.outline_style = match kw.as_str() {
                     "none" | "hidden" => BorderStyle::None,
-                    "auto" | "solid" | "inset" | "outset" | "groove" | "ridge" => BorderStyle::Solid,
+                    "auto" | "solid" | "inset" | "outset" => BorderStyle::Solid,
+                    "groove" => BorderStyle::Groove,
+                    "ridge" => BorderStyle::Ridge,
                     "dashed" => BorderStyle::Dashed,
                     "dotted" => BorderStyle::Dotted,
                     "double" => BorderStyle::Double,
@@ -867,4 +871,10 @@ pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
         "inline-end" => vec![logical(true, false), logical(false, false)],
         _ => return None,
     })
+}
+
+/// The computed `outline-width`: a width under 1px that is not zero rounds
+/// up to 1px, others round down (CSS Basic UI 4 §5.2).
+fn snap_outline_width(w: f32) -> f32 {
+    if w > 0.0 && w < 1.0 { 1.0 } else { w.floor() }
 }

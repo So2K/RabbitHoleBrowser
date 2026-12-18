@@ -121,6 +121,12 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
         "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
         "text-decoration-color" => color_css(s.text_decoration_color.unwrap_or(s.color)),
+        "outline" => format!(
+            "{} {} {}",
+            super::px(s.outline_width),
+            if s.outline_auto { "auto" } else { super::border_style_css(s.outline_style) },
+            color_css(s.outline_color.unwrap_or(s.color))
+        ),
         "outline-style" => if s.outline_auto { "auto".into() } else { super::border_style_css(s.outline_style).into() },
         "hyphens" => ["none", "manual", "auto"].get(usize::from(s.hyphens)).copied().unwrap_or("manual").into(),
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
