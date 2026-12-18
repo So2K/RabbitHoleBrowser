@@ -493,6 +493,10 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     if !u.is_http() {
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S), not '{url}'")));
     }
+    // connect-src governs beacons; a blocked one is reported and refused.
+    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+        return Ok(Value::Bool(false));
+    }
     let data = arg(args, 1);
     let (bytes, content_type) = if data.is_undefined() || data.is_null() {
         (Vec::new(), None)

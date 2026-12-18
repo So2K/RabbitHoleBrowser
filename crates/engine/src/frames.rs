@@ -1646,7 +1646,7 @@ impl Engine {
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let hidden = page.frame_hidden || rect.is_none();
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, forms_disabled: self.frame_sandbox(page, node).forms_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page), inherited_policy: self.inherited_policy(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, forms_disabled: self.frame_sandbox(page, node).forms_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page), inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -2184,7 +2184,7 @@ impl Engine {
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let hidden = page.frame_hidden || page.frame_content_rect(node).is_none();
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, forms_disabled: sandbox.forms_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page), inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None } };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, forms_disabled: sandbox.forms_disabled, origin_sandboxed, hidden, ancestor_origins: ancestor_origins_of(page), inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -2791,6 +2791,18 @@ pub(crate) struct FrameContext {
     /// Ancestor origins, nearest first.
     pub ancestor_origins: Vec<String>,
     pub inherited_policy: Option<Box<InheritedPolicy>>,
+    /// The creator's Content Security Policy list, which a document with a
+    /// local scheme (about:blank, about:srcdoc, blob:, data:) inherits.
+    pub inherited_csp: Vec<(String, bool)>,
+}
+
+/// The policies of `page` as `(serialized policy, report-only)` pairs: what
+/// a local-scheme frame it creates inherits (CSP3 §4.2.2).
+fn inherited_csp_of(page: &Page) -> Vec<(String, bool)> {
+    if page.csp_headers.is_empty() && page.doc.child_elements(Document::ROOT).next().is_none() {
+        return Vec::new();
+    }
+    crate::page_csp(page).into_iter().map(|p| (p.serialized.clone(), p.report_only)).collect()
 }
 
 /// The origins of the ancestors of a frame hosted by `page`: its own

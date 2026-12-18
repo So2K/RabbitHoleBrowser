@@ -506,6 +506,7 @@ impl ScriptHost {
         };
         let serial = agent::next_serial();
         crate::csp::forget_nonces(agent.realm_ptr(), index);
+        crate::csp::forget_realm_verdicts(agent.realm_ptr());
         let frame = env.frame_id();
         let realm = agent.realm_mut();
         // Set up the new realm as the running one (the agent may be running
@@ -864,6 +865,7 @@ impl ScriptHost {
         st.listeners.retain(|k, _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.listener_counts.retain(|(k, _), _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.inline_handlers.retain(|(n, _), _| n.doc != doc);
+        crate::csp::forget_handler_verdicts(doc);
     }
 
     /// The document already finished loading (a realm created after the
@@ -1550,6 +1552,14 @@ impl ScriptHost {
         })
     }
 
+    /// Content Security Policy for a `javascript:` URL navigation started
+    /// by element `node` (a click on a link): reports violations; returns
+    /// whether it must not run.
+    pub fn csp_blocks_javascript_url(&mut self, env: &mut dyn HostEnv, node: NodeId, url: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| crate::csp::blocks_javascript_url(realm, n, url))
+    }
+
     /// Report the Content Security Policy violations of a request for
     /// `url` made by element `node` (`effective`: its effective directive,
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
@@ -1565,6 +1575,10 @@ impl ScriptHost {
     pub fn csp_report_style(&mut self, env: &mut dyn HostEnv, node: NodeId, effective: &str, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
+            None if effective == "script-src-attr" => {
+                crate::csp::check_handler_attributes(realm, n);
+                false
+            }
             Some(url) => crate::csp::blocks_style_link(realm, n, url),
             None => crate::csp::blocks_inline_style(realm, n, effective, source),
         })

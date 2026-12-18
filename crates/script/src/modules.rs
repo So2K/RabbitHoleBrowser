@@ -526,6 +526,8 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
 /// top-level module's source, or null when a request is blocked or fails.
 pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     const MAX_MODULES: usize = 64;
+    // (A blocked import is reported without the position of the addModule call.)
+    let _no_source = crate::csp::no_source_scope();
     let href = host::arg_str(realm, args, 0)?;
     // Worklet module requests: CORS, with credentials for the same origin.
     let destination = if host::arg_str(realm, args, 1)? == "audio" { rabbithole_net::Destination::AudioWorklet } else { rabbithole_net::Destination::PaintWorklet };

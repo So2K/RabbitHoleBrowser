@@ -1172,10 +1172,24 @@ rabbithole_tls::thread_local! {
     static CHILDREN_PREPARED: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
 }
 
+/// [`run_script_element`] for an async script of a script-created parser:
+/// still parser-inserted for Content Security Policy (`'strict-dynamic'`
+/// trusts only nonced scripts the parser inserts).
+pub(crate) fn run_script_element_parser_async(realm: &mut Realm, n: NodeRef) {
+    PARSER_INSERTED.with(|f| f.set(true));
+    run_script_element_with(realm, n, false);
+    PARSER_INSERTED.with(|f| f.set(false));
+}
+
+rabbithole_tls::thread_local! {
+    static PARSER_INSERTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     if n.doc != 0 {
         return;
     }
+    let parser_inserted = sync || PARSER_INSERTED.with(|f| f.get());
     // HTML "prepare the script element": an element without a source
     // reference and without text is not started (setting its reference
     // later prepares it again).
@@ -1239,7 +1253,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
-            if crate::csp::blocks_script_element(realm, n, &url, sync, false) {
+            if crate::csp::blocks_script_element(realm, n, &url, parser_inserted, false) {
                 state().borrow_mut().pending_script_events.push((n, "error"));
                 schedule_script_events(realm);
                 return;
@@ -1251,7 +1265,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 state().borrow_mut().script_referrer_policies.insert(url.to_string(), p);
             }
             let policy = attribute.unwrap_or(document_policy);
-            let (redirect_check, guard) = script_redirect_check(n, sync);
+            let (redirect_check, guard) = script_redirect_check(n, parser_inserted);
             let integrity = script_integrity(n);
             // Object URLs are local, but still need the element's CSP,
             // integrity and module MIME checks before evaluating an entry.
@@ -1274,14 +1288,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 }
                 with_env(|env| env.fetch(req))
             };
-            let redirect_blocked = report_redirects(realm, n, sync, guard.as_ref());
+            let redirect_blocked = report_redirects(realm, n, parser_inserted, guard.as_ref());
             match resp {
                 _ if redirect_blocked == Some(true) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, sync, true) => {
+                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, parser_inserted, true) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
@@ -1319,7 +1333,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
             } else {
                 inline
             };
-            if crate::csp::blocks_inline_script(realm, n, &inline, sync) {
+            if crate::csp::blocks_inline_script(realm, n, &inline, parser_inserted) {
                 return;
             }
             (inline, url)

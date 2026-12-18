@@ -586,7 +586,9 @@ pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
 pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
-    let self_url = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+    // About:blank documents in frames get theirs too (their base URL).
+    let blank_base = (page.url.scheme == "about" && page.url.path == "blank" && page.base_url.is_http()).then_some(&page.base_url);
+    let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
     let mut first_meta = None;
@@ -2546,6 +2548,18 @@ impl Engine {
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
+        // Documents with a local scheme inherit their creator's policies,
+        // ahead of any of their own.
+        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || (loaded.url.scheme == "about" && matches!(loaded.url.path.as_str(), "blank" | "srcdoc"));
+        if local_scheme {
+            if let Some(f) = frame.as_mut() {
+                let mut headers = std::mem::take(&mut f.inherited_csp);
+                if !headers.is_empty() {
+                    headers.append(&mut loaded.csp_headers);
+                    loaded.csp_headers = headers;
+                }
+            }
+        }
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
@@ -2682,6 +2696,12 @@ impl Engine {
                     page.doc.csp_blocked_style_attrs.insert(n);
                 }
                 page.csp_style_violations.push((n, "style-src-attr", None, value));
+            }
+            // Inline event handler attributes are checked (and reported) as
+            // the parser creates them; the script side finds which fail.
+            let handlers: Vec<NodeId> = page.doc.descendants(Document::ROOT).filter(|&n| page.doc.element(n).is_some_and(|el| el.attrs.iter().any(|(name, _)| name.starts_with("on") && name.len() > 2))).collect();
+            for n in handlers {
+                page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
             }
         }
         if !refusals.is_empty() {

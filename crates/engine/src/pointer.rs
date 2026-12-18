@@ -1471,8 +1471,8 @@ impl Engine {
         let action = match tag.as_str() {
             "a" | "area" if is_javascript_url(page.doc.attr(a, "href").unwrap_or("")) => {
                 // `javascript:` links run their code in the page.
-                if self.scripting {
-                    let href = page.doc.attr(a, "href").unwrap_or("").trim().to_string();
+                let href = page.doc.attr(a, "href").unwrap_or("").trim().to_string();
+                if self.scripting && !self.csp_blocks_javascript_url(page, a, &href) {
                     let code = rabbithole_net::url::percent_decode(&href["javascript:".len()..]);
                     let (_, o) = self.eval_with_outcome(page, &code);
                     out.merge(o);

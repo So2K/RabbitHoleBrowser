@@ -119,6 +119,12 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
         // A new content attribute value replaces the compiled (or
         // deactivated) handler.
         state().borrow_mut().inline_handlers.remove(&(n, ty.to_string()));
+        if value.is_some() && n.doc == 0 && with_doc(0, |doc| doc.is_connected(n.node)) {
+            // Content Security Policy checks (and reports) the handler of a
+            // connected element as it is set; others when first used.
+            let source = value.unwrap_or_default();
+            crate::csp::blocks_inline_handler(realm, n, &name, source);
+        }
         crate::events::body_handler_attribute_changed(realm, n, ty);
     }
     node::record_attribute(realm, n, &name, old);

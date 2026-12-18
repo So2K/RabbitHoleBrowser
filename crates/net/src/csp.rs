@@ -244,9 +244,42 @@ pub fn x_frame_options_blocks(header_value: &str, response_origin: &str, ancesto
 /// The `application/csp-report` JSON body of a violation report (CSP3 §5.3,
 /// the deprecated format).
 pub fn csp_report_body(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str, status: u16) -> String {
+    csp_report_body_at(violation, document_uri, blocked_uri, sample, status, None)
+}
+
+/// Where a violation happened: the script's URL (as the event's
+/// `sourceFile`, see [`source_file_of`]) and position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Location {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+/// The `sourceFile` of a violation raised by code from `url` (CSP3 §2.4.2
+/// "strip URL for use in reports"): http(s) and ws(s) URLs without
+/// credentials, query and fragment; other schemes only by scheme; text that is
+/// not a URL gives "".
+pub fn source_file_of(url: &str) -> String {
+    let Some(mut u) = Url::parse_absolute(url) else { return String::new() };
+    if matches!(u.scheme.as_str(), "http" | "https" | "ws" | "wss" | "ftp") {
+        u.username.clear();
+        u.password.clear();
+        u.fragment = None;
+        u.query = None;
+        u.to_string()
+    } else {
+        u.scheme.clone()
+    }
+}
+
+/// [`csp_report_body`] for a violation raised at `at`.
+pub fn csp_report_body_at(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str, status: u16, at: Option<&Location>) -> String {
     let field = |k: &str, v: &str| format!("\"{k}\":{}", json_string(v));
+    let (line, column) = at.map_or((0, 0), |l| (l.line, l.column));
+    let source = at.filter(|l| !l.file.is_empty()).map(|l| format!("{},", field("source-file", &l.file))).unwrap_or_default();
     format!(
-        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},\"line-number\":0,\"column-number\":0,{}}}}}",
+        "{{\"csp-report\":{{{},{},{},{},{},{},{},\"status-code\":{status},{source}\"line-number\":{line},\"column-number\":{column},{}}}}}",
         field("document-uri", document_uri),
         field("referrer", ""),
         field("violated-directive", &violation.effective_directive),
@@ -280,10 +313,21 @@ pub(crate) fn json_string(s: &str) -> String {
 /// `'unsafe-inline'` when the list has no nonce or hash sources (and, for
 /// scripts, no `'strict-dynamic'`). CSP3 §6.7.3.3.
 pub fn check_inline(policies: &[Policy], effective: &str, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> Vec<Violation> {
+    check_inline_as(policies, effective, effective.ends_with("-attr"), nonce, hash)
+}
+
+/// A `javascript:` URL navigation (CSP3 "navigation" inline check): governed
+/// by `script-src-elem`, but like an attribute: a nonce never allows it and
+/// a hash needs `'unsafe-hashes'`. `hash` digests the whole URL.
+pub fn check_javascript_url(policies: &[Policy], hash: &dyn Fn(&str) -> Option<String>) -> Vec<Violation> {
+    check_inline_as(policies, "script-src-elem", true, None, hash)
+}
+
+fn check_inline_as(policies: &[Policy], effective: &str, attr: bool, nonce: Option<&str>, hash: &dyn Fn(&str) -> Option<String>) -> Vec<Violation> {
     let mut out = Vec::new();
     for p in policies {
         let Some((name, list)) = fallback_list(effective).iter().find_map(|n| p.directive(n).map(|l| (*n, l))) else { continue };
-        if inline_allowed(list, effective.starts_with("script"), effective.ends_with("-attr"), nonce, hash) {
+        if inline_allowed(list, effective.starts_with("script"), attr, nonce, hash) {
             continue;
         }
         out.push(Violation { effective_directive: effective.to_string(), violated_directive: name.to_string(), original_policy: p.serialized.clone(), report_only: p.report_only });

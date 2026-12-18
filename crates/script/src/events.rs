@@ -1977,6 +1977,12 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
+    if crate::csp::blocks_inline_handler(realm, n, &attr, &body) {
+        // Blocked handlers stay uncompiled (and unreported again) until
+        // the attribute changes.
+        state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
+        return None;
+    }
     let src = if window_error {
         format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
     } else {
@@ -2460,6 +2466,16 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };
                 (href, target)
             });
+            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
+                // A javascript: URL runs in the page, unless a policy refuses it.
+                if !crate::csp::blocks_javascript_url(realm, n, href) && target.is_none() {
+                    let code = rabbithole_net::url::percent_decode(&href[11..]);
+                    if let Err(e) = realm.eval(&code, "javascript-url") {
+                        report_error(realm, &e, "javascript-url");
+                    }
+                }
+                return;
+            }
             if let Some(url) = href.and_then(|href| resolve_url(&href)) {
                 if let Some(id) = target.as_deref().and_then(crate::frames::named_child_target) {
                     with_env(|env| env.navigate_frame(id, &url.to_string()));
