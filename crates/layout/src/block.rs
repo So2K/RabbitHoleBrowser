@@ -1424,6 +1424,13 @@ impl<'a> Layouter<'a> {
                 // stretched to it): the items' own cross sizes show the
                 // contents' extent.
                 b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).fold(content_h, f32::max)
+            } else if b.formatting == Formatting::Flex && !style.writing_mode.is_vertical() && style.flex_wrap == rabbithole_style::FlexWrap::NoWrap
+                && matches!(style.flex_direction, rabbithole_style::FlexDirection::Column | rabbithole_style::FlexDirection::ColumnReverse)
+            {
+                // A single column of items: their outer main sizes are the
+                // contents' extent (the container's own ratio height may
+                // be smaller).
+                b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).sum::<f32>().max(content_h)
             } else {
                 content_h
             };
