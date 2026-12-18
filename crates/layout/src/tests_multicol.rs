@@ -152,9 +152,13 @@ fn a_column_flex_container_is_broken_between_its_items() {
     assert_eq!(pieces.len(), 2, "{}", tree.dump());
     assert!(close(pieces[0].x, 0.0) && close(pieces[0].h, 100.0), "{pieces:?}");
     assert!(close(pieces[1].x, 100.0) && close(pieces[1].y, 0.0) && close(pieces[1].h, 40.0), "{pieces:?}");
-    let (a, b) = (fx.rect(&tree, "a"), fx.rect(&tree, "b"));
+    let a = fx.rect(&tree, "a");
     assert!(close(a.x, 0.0) && close(a.y, 0.0), "{a:?}");
-    assert!(close(b.x, 0.0) && close(b.y, 60.0) && b.h > 79.0, "{b:?}");
+    // (The second item starts at 60 in the first column and goes on in the second.)
+    let b = fx.pieces(&tree, "b");
+    assert_eq!(b.len(), 2, "{}", tree.dump());
+    assert!(close(b[0].x, 0.0) && close(b[0].y, 60.0) && close(b[0].h, 40.0), "{b:?}");
+    assert!(close(b[1].x, 100.0) && close(b[1].y, 0.0) && close(b[1].h, 40.0), "{b:?}");
 }
 
 #[test]
