@@ -33,9 +33,13 @@ struct Tab {
 
 impl Tab {
     fn start(html: &str, dev: Dev, compositor: bool) -> Tab {
-        rabbithole_engine::tiles::set_test_override(Some(true));
-        super::super::tiled_layers::set_layers_test_override(Some(true));
-        super::super::tiled::set_transport_test_override(Some(true));
+        Tab::start_with(html, dev, compositor, true)
+    }
+
+    fn start_with(html: &str, dev: Dev, compositor: bool, tiles: bool) -> Tab {
+        rabbithole_engine::tiles::set_test_override(Some(tiles));
+        super::super::tiled_layers::set_layers_test_override(Some(tiles));
+        super::super::tiled::set_transport_test_override(Some(tiles));
         let tab = unique_tab();
         let (sink, rx) = sink_raw();
         let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
@@ -164,6 +168,20 @@ fn compositor_off_never_makes_layers_or_properties() {
     assert!(got.iter().all(|m| match m { FromContent::Frame(f) => animated_layers(f).is_empty(), _ => false }));
     let s = stats(t.tab);
     assert_eq!((s.props_ticks, s.props_unchanged, s.raster_ticks), (0, 0, 0));
+}
+
+#[test]
+fn a_compositor_without_tiles_changes_nothing() {
+    // The animated layers are tile layers: with the tiles off the page paints as it always did.
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let html = page(SLIDE_FADE, "animation:k 2s linear infinite alternate;");
+    let t = Tab::start_with(&html, DEV1, true, false);
+    let got = t.collect(Duration::from_millis(1800));
+    let frames = got.iter().filter(|m| matches!(m, FromContent::Frame(_))).count();
+    assert!(frames >= 10, "{frames} frames");
+    assert!(got.iter().all(|m| match m { FromContent::Frame(f) => f.tiles.is_none(), _ => false }), "plain frames only");
+    let s = stats(t.tab);
+    assert_eq!((s.props_ticks, s.raster_ticks), (0, 0));
 }
 
 #[test]
