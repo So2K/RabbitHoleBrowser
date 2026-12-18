@@ -145,6 +145,12 @@ pub trait HostEnv {
         self.viewport()
     }
     fn scroll(&self) -> (f32, f32);
+    /// The scroll position after bringing layout up to date, with the
+    /// scroll anchoring adjustment it makes (what `scrollTop` and
+    /// `scrollY` report).
+    fn scroll_settled(&mut self) -> (f32, f32) {
+        self.scroll()
+    }
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;

@@ -1087,6 +1087,12 @@ impl Engine {
     /// here): scroll by the distance the anchor moved unless a suppression
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
+    pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
+        if page.incr.layout_current() {
+            self.scroll_anchoring(page);
+        }
+    }
+
     fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
         let toggled = std::mem::take(&mut page.incr.abspos_toggled);

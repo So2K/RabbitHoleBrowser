@@ -1660,7 +1660,7 @@ fn e_scroll_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(with_env(|env| env.scroll().1) as f64));
+        return Ok(Value::Number(with_env(|env| env.scroll_settled().1) as f64));
     }
     if let Some((_, y)) = element_scroll_offset(n) {
         return Ok(Value::Number(y as f64));
@@ -1687,7 +1687,7 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(with_env(|env| env.scroll().0) as f64));
+        return Ok(Value::Number(with_env(|env| env.scroll_settled().0) as f64));
     }
     if let Some((x, _)) = element_scroll_offset(n) {
         return Ok(Value::Number(x as f64));
