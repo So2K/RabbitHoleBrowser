@@ -16,6 +16,7 @@ use rabbithole_style::props::trigger;
 mod grid;
 mod images;
 mod svg;
+mod timeline;
 mod keywords;
 mod shapes;
 
@@ -388,6 +389,11 @@ impl DeclList {
                 self.items.retain(|(n,_,_)| n != k);
                 self.items.push((k.into(),v,important));
             }
+        } else if let Some(longhands) = timeline::expand(&name,&value) {
+            for (k,v) in longhands {
+                self.items.retain(|(n,_,_)| n != k);
+                self.items.push((k.into(),v,important));
+            }
         } else {
             self.items.push((name,value,important));
         }
@@ -458,6 +464,15 @@ impl DeclList {
         trigger::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
     }
 
+    /// A scroll-driven animation (or `animation`) shorthand from its
+    /// longhands, when they can form one.
+    fn timeline_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        let longhands = timeline::longhands(prop)?;
+        let important = self.direct(longhands[0])?.1;
+        if longhands.iter().any(|l| self.direct(l).is_none_or(|(_,imp)| imp != important)) { return None; }
+        timeline::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -484,6 +499,9 @@ impl DeclList {
             return shorthand;
         }
         if let Some(shorthand) = self.trigger_shorthand(prop) {
+            return shorthand;
+        }
+        if let Some(shorthand) = self.timeline_shorthand(prop) {
             return shorthand;
         }
         if let Some([a,b]) = paired_longhands(prop) {
@@ -548,6 +566,20 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            let mut emitted = false;
+            for shorthand in timeline::shorthands_of(property) {
+                if let Some((v,_)) = self.timeline_shorthand(shorthand).filter(|(_,imp)| imp == important) {
+                    done.extend(timeline::longhands(shorthand).unwrap_or(&[]).iter().copied());
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str(shorthand);
+                    out.push_str(": "); out.push_str(&v);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    emitted = true;
+                    break;
+                }
+            }
+            if emitted { continue; }
             if let Some(shorthand) = box_shorthand_of(property) {
                 if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
@@ -592,7 +624,8 @@ impl DeclList {
         let border = border_sides(prop);
         let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
         let trig = trigger::shorthand_longhands(prop);
-        self.items.retain(|(k,_,_)| k != prop && !trig.is_some_and(|l| l.contains(&k.as_str())) && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
+        let timeline = timeline::longhands(prop);
+        self.items.retain(|(k,_,_)| k != prop && !trig.is_some_and(|l| l.contains(&k.as_str())) && !timeline.is_some_and(|l| l.contains(&k.as_str())) && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
@@ -764,7 +797,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || trigger::is_property(name) || scroll_edge_property(name) || corner_shape_property(name)
+    timeline::handles(name) || gaps::handles(name) || trigger::is_property(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -809,6 +842,9 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if trigger::is_property(name) {
         return trigger::specified(name, tokens, &tokens_to_css);
+    }
+    if timeline::handles(name) {
+        return timeline::specified(name, tokens);
     }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
@@ -1997,6 +2033,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
     }
     if let Some(value) = gaps::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::trigger::computed(s, prop) { return value; }
+    if let Some(value) = rabbithole_style::props::timeline::computed_css(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::keyword_props::computed(s, prop) { return value; }
     match prop {
         "font-palette" => return s.rare.as_ref().and_then(|r| r.font_palette().map(|p| &**p)).unwrap_or("normal").to_string(),
@@ -2572,7 +2609,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "transition-delay" => list(s.transitions.iter().map(|t| secs(t.delay)).collect(), "0s"),
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
-        "animation-name" => list(s.animations.iter().map(|a| a.name.clone()).collect(), "none"),
+        "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { a.name.clone() }).collect(), "none"),
         "animation-duration" => list(s.animations.iter().map(|a| secs(a.duration)).collect(), "0s"),
         "animation-delay" => list(s.animations.iter().map(|a| secs(a.delay)).collect(), "0s"),
         "animation-timing-function" => list(s.animations.iter().map(|a| a.timing.clone()).collect(), "ease"),
@@ -2590,7 +2627,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if t.allow_discrete { parts.push("allow-discrete".into()); }
             if parts.is_empty() { "all".into() } else { parts.join(" ") }
         }).collect(), "all"),
-        "animation" => list(s.animations.iter().map(|a| {
+        "animation" => if !rabbithole_style::props::timeline::animation_reset_initial(s) { String::new() } else { list(s.animations.iter().map(|a| {
             let mut parts: Vec<String> = Vec::new();
             if a.duration != 0.0 || a.delay != 0.0 { parts.push(secs(a.duration)); }
             if a.timing != "ease" { parts.push(a.timing.clone()); }
@@ -2599,9 +2636,9 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if a.direction != "normal" { parts.push(a.direction.clone()); }
             if a.fill_mode != "none" { parts.push(a.fill_mode.clone()); }
             if a.paused { parts.push("paused".into()); }
-            if a.name != "none" || parts.is_empty() { parts.push(a.name.clone()); }
+            if (!a.name.is_empty() && a.name != "none") || parts.is_empty() { parts.push(if a.name.is_empty() { "none".to_string() } else { a.name.clone() }); }
             parts.join(" ")
-        }).collect(), "none"),
+        }).collect(), "none") },
         _ => return None,
     })
 }

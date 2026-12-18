@@ -141,7 +141,9 @@
     'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope',
     'timeline-trigger', 'timeline-trigger-name', 'timeline-trigger-source', 'timeline-trigger-activation-range', 'timeline-trigger-activation-range-start',
     'timeline-trigger-activation-range-end', 'timeline-trigger-active-range', 'timeline-trigger-active-range-start', 'timeline-trigger-active-range-end',
-    'animation-trigger', 'trigger-scope']);
+    'animation-trigger', 'trigger-scope',
+    'animation-timeline', 'animation-range', 'animation-range-start', 'animation-range-end', 'scroll-timeline', 'scroll-timeline-name', 'scroll-timeline-axis',
+    'view-timeline', 'view-timeline-name', 'view-timeline-axis', 'view-timeline-inset', 'timeline-scope']);
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['position-try',['position-try-order','position-try-fallbacks']],

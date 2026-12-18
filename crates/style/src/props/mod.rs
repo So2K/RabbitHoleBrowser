@@ -17,6 +17,7 @@ pub mod misc;
 pub mod motion;
 pub mod multicol;
 pub mod text;
+pub mod timeline;
 pub mod trigger;
 
 use crate::computed::*;
@@ -74,7 +75,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
 fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
         || trigger::apply(name, comps, style, ctx)
-        || keyword_props::apply(name, comps, style, &|c| px(c, ctx))
+        || keyword_props::apply(name, comps, style, &|c| px(c, ctx)) || timeline::apply(name, comps, style, ctx)
 }
 
 // ------------------------------------------------------------ shared helpers

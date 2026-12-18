@@ -2120,9 +2120,12 @@ pub struct Animation {
     pub fill_mode: String,
     /// `animation-play-state: paused`.
     pub paused: bool,
-    /// `animation-timeline`: "auto", "none", a `--name`, or "scroll()" /
-    /// "view()" for anonymous timelines.
-    pub timeline: String,
+    /// `animation-timeline` for this animation (the list entry at its
+    /// index, repeated): see `props::timeline`.
+    pub timeline: crate::props::timeline::TimelineSpec,
+    /// `animation-range-start` / `animation-range-end` for this animation.
+    pub range_start: crate::props::timeline::RangeEdge,
+    pub range_end: crate::props::timeline::RangeEdge,
 }
 
 
@@ -2712,6 +2715,9 @@ pub struct ComputedStyle {
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
+    /// Scroll-driven animation properties (`None` = all initial); see
+    /// `props::timeline`.
+    pub timelines: Option<std::rc::Rc<crate::props::timeline::TimelineProps>>,
     pub scroll_margin_top: f32,
     /// `contain`/`isolation`/`will-change` imply a stacking context.
     pub creates_stacking_context: bool,
@@ -2998,6 +3004,7 @@ impl ComputedStyle {
             transitions: Vec::new(),
             animations: Vec::new(),
             animation_composition: None,
+            timelines: None,
             scroll_margin_top: 0.0,
             creates_stacking_context: false,
             border_collapse: false,

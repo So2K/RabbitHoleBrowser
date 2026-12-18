@@ -1611,3 +1611,35 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn scroll_driven_animation_properties() {
+    use crate::props::timeline::*;
+    let s = one("animation: a 1s, b 2s; animation-timeline: scroll(root y), view(inline 10% 2em), --t, none; animation-range: entry 10% exit 90%, cover");
+    let t = s.timeline_props();
+    assert_eq!(t.animation_timeline.len(), 4);
+    assert_eq!(t.animation_timeline[0], TimelineSpec::Scroll { scroller: Scroller::Root, axis: TimelineAxis::Y });
+    assert_eq!(t.animation_timeline[0].css(), "scroll(root y)");
+    assert_eq!(t.animation_timeline[1].css(), "view(inline 10% 32px)");
+    assert_eq!(t.animation_timeline[2], TimelineSpec::Named("--t".into()));
+    // The entries repeat over the animations.
+    assert_eq!(s.animations.len(), 2);
+    assert_eq!(s.animations[0].timeline, t.animation_timeline[0]);
+    assert_eq!(s.animations[1].timeline, t.animation_timeline[1]);
+    assert_eq!(t.animation_range_start[0].css(true), "entry 10%");
+    assert_eq!(t.animation_range_end[0].css(false), "exit 90%");
+    assert_eq!(t.animation_range_end[1].css(false), "cover");
+    assert_eq!(s.animations[1].range_end, t.animation_range_end[1]);
+    assert_eq!(range_shorthand_css(&t.animation_range_start[1], &t.animation_range_end[1]), "cover");
+    // The `animation` shorthand resets them.
+    let s = one("animation-timeline: --t; animation-range-start: 10px; animation: a 1s");
+    assert!(animation_reset_initial(&s));
+    // Invalid values are ignored.
+    let s = one("animation-timeline: scroll(abc); view-timeline-inset: 1px 2px 3px; scroll-timeline-name: auto");
+    assert!(s.timelines.is_none());
+    let s = one("scroll-timeline: --a y, --b; view-timeline: --c inline 1px 2px; timeline-scope: --a, --b");
+    let t = s.timeline_props();
+    assert_eq!(computed_css(&s, "scroll-timeline").as_deref(), Some("--a y, --b"));
+    assert_eq!(computed_css(&s, "view-timeline").as_deref(), Some("--c inline 1px 2px"));
+    assert_eq!(t.timeline_scope.css(), "--a, --b");
+}
