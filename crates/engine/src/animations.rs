@@ -26,7 +26,8 @@ use rabbithole_script::{EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
-use crate::timelines::{self, RangeSpec, TimelineSpec};
+use crate::timelines;
+use rabbithole_style::props::timeline::{RangeEdge, TimelineSpec};
 use crate::{Engine, Page};
 
 /// Animatable properties.
@@ -3119,7 +3120,8 @@ enum TlPhase {
 #[derive(Debug, Clone, PartialEq)]
 struct TlBinding {
     spec: TimelineSpec,
-    range: RangeSpec,
+    start: RangeEdge,
+    end: RangeEdge,
     /// `animation-play-state: paused`: keep the last sampled progress.
     paused: bool,
     phase: TlPhase,
@@ -3128,9 +3130,9 @@ struct TlBinding {
 }
 
 impl TlBinding {
+    /// `None` for animations on the document timeline (`auto`).
     fn for_spec(spec: &rabbithole_style::Animation) -> Option<TlBinding> {
-        let t = TimelineSpec::from_computed(&spec.timeline);
-        t.is_scroll_driven().then(|| TlBinding { spec: t, range: RangeSpec::default(), paused: spec.paused, phase: TlPhase::Inactive, last: None })
+        (spec.timeline != TimelineSpec::Auto).then(|| TlBinding { spec: spec.timeline.clone(), start: spec.range_start, end: spec.range_end, paused: spec.paused, phase: TlPhase::Inactive, last: None })
     }
 }
 
@@ -3554,7 +3556,7 @@ impl Engine {
                 a.set_paused(spec.paused, now);
                 a.index = index;
                 let fresh = TlBinding::for_spec(spec);
-                if a.tl.as_ref().map(|t| (&t.spec, &t.range)) != fresh.as_ref().map(|t| (&t.spec, &t.range)) {
+                if a.tl.as_ref().map(|t| (&t.spec, t.start, t.end)) != fresh.as_ref().map(|t| (&t.spec, t.start, t.end)) {
                     // (A change of timeline restarts the sampling.)
                     a.tl = fresh;
                     if a.tl.is_some() {
@@ -3715,8 +3717,8 @@ impl Engine {
     }
 
     /// Write base + animated values into `page.styles` for `node`.
-    fn apply_overlay(&self, page: &mut Page, node: NodeId, now: f64) {
-        let Some(base) = page.anim.base.get(&node).cloned() else { return };
+    fn apply_overlay(&self, page: &mut Page, node: NodeId, now: f64) -> bool {
+        let Some(base) = page.anim.base.get(&node).cloned() else { return false };
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
@@ -3730,6 +3732,7 @@ impl Engine {
                 page.incr.style_patched(node);
             }
         }
+        changed
     }
 
     /// Apply the script effects in effect on `node` (composite order up to
@@ -3893,6 +3896,7 @@ impl Engine {
         use rabbithole_script::CssAnimationInfo;
         if let Some(t) = page.anim.transitions.iter().find(|t| t.id == id) {
             return Some(CssAnimationInfo {
+                timeline: None,
                 id,
                 node: t.node,
                 transition: true,
@@ -3932,7 +3936,22 @@ impl Engine {
                     out
                 })
                 .unwrap_or_default();
+            let timeline = a.tl.as_ref().map(|t| {
+                let mut info = rabbithole_script::CssTimelineInfo { range_start: t.start.css(true), range_end: t.end.css(false), ..Default::default() };
+                if let Some(d) = timelines::describe(page, a.node, &t.spec) {
+                    info.kind = if d.view { "view" } else { "scroll" }.into();
+                    (info.source, info.root) = match d.source {
+                        timelines::Scroller::Root => (None, true),
+                        timelines::Scroller::Node(n) => (Some(n), false),
+                    };
+                    info.subject = d.subject;
+                    info.axis = d.axis.css().into();
+                    info.inset = format!("{} {}", length_css(d.inset.start), length_css(d.inset.end));
+                }
+                info
+            });
             return Some(CssAnimationInfo {
+                timeline,
                 id,
                 node: a.node,
                 transition: false,
@@ -4022,7 +4041,6 @@ impl Engine {
             // (Sampling happens in the layout flush, which has the geometry.)
             let before = page.incr.generation();
             self.flush_layout(page);
-            self.sample_timelines_now(page);
             tl_changed = page.incr.generation() != before;
         }
         let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
@@ -4144,7 +4162,7 @@ impl Engine {
             .enumerate()
             .filter_map(|(i, a)| {
                 let t = a.tl.as_ref().filter(|t| !t.paused)?;
-                let p = if rendered(page, a.node) { timelines::progress(page, a.node, &t.spec, &t.range) } else { None };
+                let p = if rendered(page, a.node) { timelines::progress(page, a.node, &t.spec, t.start, t.end) } else { None };
                 Some((i, p))
             })
             .collect();
@@ -4204,14 +4222,13 @@ impl Engine {
         let mut patched = false;
         for n in touched {
             if page.anim.base.contains_key(&n) {
-                let gen = page.incr.generation();
-                self.apply_overlay(page, n, now);
-                patched |= page.incr.generation() != gen;
+                patched |= self.apply_overlay(page, n, now);
             }
         }
         patched
     }
- transition/animation events.
+
+    /// Deliver queued transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
         let events = std::mem::take(&mut page.anim.events);
         let mut out = ScriptOutcome::default();
@@ -4228,6 +4245,15 @@ impl Engine {
             out.merge(o);
         }
         out
+    }
+}
+
+fn length_css(l: Length) -> String {
+    match l {
+        Length::Auto => "auto".into(),
+        Length::Px(v) => format!("{v}px"),
+        Length::Percent(v) => format!("{v}%"),
+        _ => "auto".into(),
     }
 }
 

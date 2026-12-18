@@ -62,7 +62,7 @@ mod webgl;
 mod natives;
 pub use natives::cssom_counts;
 mod webanim;
-pub use webanim::{CssAnimationInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
+pub use webanim::{CssAnimationInfo, CssTimelineInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
 mod sockets;
 mod rtc;
 mod observers;

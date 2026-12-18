@@ -93,3 +93,84 @@ fn a_nonscrollable_page_has_inactive_timelines() {
     settle(&mut engine, &mut page);
     assert_eq!(width_of(&page, "bar"), 7.0, "no scroller range: the animation has no effect");
 }
+
+const NAMED: &str = "<!doctype html><style>\
+    @keyframes grow{from{width:0}to{width:100px}}\
+    body{margin:0;timeline-scope:--s}\
+    #scroller{overflow:auto;height:200px;width:300px;scroll-timeline:--s block}\
+    #inner{height:1000px}\
+    .bar{height:10px;background:#00f;width:0;animation:grow 1s linear both;animation-timeline:--s}</style>\
+    <div id=outside class=bar></div><div id=scroller><div id=inner><div id=inside class=bar></div></div></div>";
+
+#[test]
+fn named_timelines_follow_their_scroller_and_timeline_scope_reaches_siblings() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, NAMED);
+    settle(&mut engine, &mut page);
+    let scroller = page.doc.element_by_id("scroller").unwrap();
+    // Scroll range: 1000 - 200 = 800.
+    assert!(engine.set_element_scroll(&mut page, scroller, 0.0, 200.0));
+    settle(&mut engine, &mut page);
+    assert!((width_of(&page, "inside") - 25.0).abs() < 0.5, "descendant: {}", width_of(&page, "inside"));
+    assert!((width_of(&page, "outside") - 25.0).abs() < 0.5, "through timeline-scope: {}", width_of(&page, "outside"));
+}
+
+#[test]
+fn animation_range_limits_the_progress() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = PROGRESS.replace("animation-timeline:scroll()", "animation-timeline:scroll();animation-range:25% 75%");
+    let mut page = load(&mut engine, &html);
+    settle(&mut engine, &mut page);
+    // Range 350..1050 of the 1400px scroll range.
+    engine.set_page_scroll(&mut page, 0.0, 350.0);
+    settle(&mut engine, &mut page);
+    assert!(width_of(&page, "bar") < 0.5, "{}", width_of(&page, "bar"));
+    engine.set_page_scroll(&mut page, 0.0, 700.0);
+    settle(&mut engine, &mut page);
+    assert!((width_of(&page, "bar") - 50.0).abs() < 0.5, "{}", width_of(&page, "bar"));
+    engine.set_page_scroll(&mut page, 0.0, 1300.0);
+    settle(&mut engine, &mut page);
+    assert!((width_of(&page, "bar") - 100.0).abs() < 0.5, "{}", width_of(&page, "bar"));
+}
+
+#[test]
+fn animation_events_fire_as_the_progress_crosses_the_range() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = format!("{PROGRESS}<script>window.log=[];for(const t of ['animationstart','animationend'])document.getElementById('bar').addEventListener(t,e=>log.push(e.type));</script>");
+    let mut page = load(&mut engine, &html);
+    settle(&mut engine, &mut page);
+    engine.set_page_scroll(&mut page, 0.0, 500.0);
+    settle(&mut engine, &mut page);
+    engine.set_page_scroll(&mut page, 0.0, 1400.0);
+    settle(&mut engine, &mut page);
+    let log = engine.eval_in_page(&mut page, "log.join()");
+    assert!(log.contains("animationstart,animationend"), "{log}");
+}
+
+/// What the incremental paints show after a scroll is what a fresh paint
+/// shows, with tiled rendering on and off.
+fn pixels_follow_the_scroll(tiles: bool) {
+    rabbithole_engine::tiles::set_test_override(Some(tiles));
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, PROGRESS);
+    settle(&mut engine, &mut page);
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    let _ = engine.render_damage(&mut page, &mut canvas);
+    let blue = |c: &rabbithole_engine::gfx::Canvas, x: usize| c.data[5 * 800 + x] & 0xFFFFFF == 0x0000FF;
+    assert!(!blue(&canvas, 25), "no progress yet");
+    engine.set_page_scroll(&mut page, 0.0, 700.0);
+    settle(&mut engine, &mut page);
+    let _ = engine.render_damage(&mut page, &mut canvas);
+    assert!(blue(&canvas, 25) && !blue(&canvas, 75), "the bar is 50px wide at half way (tiles {tiles})");
+    let mut fresh = rabbithole_engine::gfx::Canvas::new(800, 600);
+    engine.render(&page, &mut fresh, 0.0, 700.0);
+    assert!(blue(&fresh, 25) && !blue(&fresh, 75));
+    rabbithole_engine::tiles::set_test_override(None);
+}
+
+/// (One test: the tiles switch is global to the process.)
+#[test]
+fn pixels_follow_the_scroll_with_and_without_tiles() {
+    pixels_follow_the_scroll(true);
+    pixels_follow_the_scroll(false);
+}

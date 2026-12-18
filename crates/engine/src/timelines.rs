@@ -10,7 +10,9 @@
 use crate::Page;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::Rect;
-use rabbithole_style::{Overflow, WritingMode};
+use rabbithole_style::props::timeline::{self as tl, RangeEdge, TimelineAxis, TimelineProps, TimelineScope, TimelineSpec};
+pub use rabbithole_style::props::timeline::RangeName;
+use rabbithole_style::{Length, Overflow, WritingMode};
 
 /// A timeline axis as written (`block`, `inline`, `x`, `y`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,17 @@ impl Axis {
             Axis::Y => false,
             Axis::Block => wm.is_vertical(),
             Axis::Inline => !wm.is_vertical(),
+        }
+    }
+}
+
+impl From<TimelineAxis> for Axis {
+    fn from(a: TimelineAxis) -> Axis {
+        match a {
+            TimelineAxis::Block => Axis::Block,
+            TimelineAxis::Inline => Axis::Inline,
+            TimelineAxis::X => Axis::X,
+            TimelineAxis::Y => Axis::Y,
         }
     }
 }
@@ -135,31 +148,6 @@ pub fn nearest_scroller(page: &Page, node: NodeId) -> Scroller {
     Scroller::Root
 }
 
-/// The named view timeline ranges (`animation-range-start` names).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeName {
-    Cover,
-    Contain,
-    Entry,
-    Exit,
-    EntryCrossing,
-    ExitCrossing,
-}
-
-impl RangeName {
-    pub fn parse(s: &str) -> Option<RangeName> {
-        Some(match s.to_ascii_lowercase().as_str() {
-            "cover" => RangeName::Cover,
-            "contain" => RangeName::Contain,
-            "entry" => RangeName::Entry,
-            "exit" => RangeName::Exit,
-            "entry-crossing" => RangeName::EntryCrossing,
-            "exit-crossing" => RangeName::ExitCrossing,
-            _ => return None,
-        })
-    }
-}
-
 /// Scroll offsets (start, end) of each named range of a view timeline.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewRanges {
@@ -239,111 +227,161 @@ pub fn subject_extent(page: &Page, subject: NodeId, scroller: Scroller, axis: Ax
 }
 
 /// State of the view timeline of `subject` in `scroller`.
-pub fn view_state(page: &Page, subject: NodeId, scroller: Scroller, axis: Axis, inset: (f32, f32)) -> Option<ViewState> {
+pub fn view_state(page: &Page, subject: NodeId, scroller: Scroller, axis: Axis, inset: (Length, Length)) -> Option<ViewState> {
     let scroll = scroll_state(page, scroller, axis)?;
     let (start, size) = subject_extent(page, subject, scroller, axis)?;
+    // (`auto` insets would follow `scroll-padding`: taken as 0.)
+    let inset = (inset.0.resolve(scroll.port).unwrap_or(0.0), inset.1.resolve(scroll.port).unwrap_or(0.0));
     Some(ViewState { scroll, ranges: view_ranges(start, size, scroll.port, inset) })
 }
 
-/// Which scroller `scroll()` names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollerRef {
-    Nearest,
-    Root,
-    SelfElement,
-}
-
-/// An `animation-timeline` item.
-#[derive(Debug, Clone, PartialEq)]
-pub enum TimelineSpec {
-    /// The document timeline.
-    Auto,
-    /// No timeline: the animation has no effect.
-    None,
-    /// A named timeline (`--name`).
-    Named(String),
-    Scroll { scroller: ScrollerRef, axis: Axis },
-    View { axis: Axis, inset: (Option<f32>, Option<f32>) },
-}
-
-impl TimelineSpec {
-    /// From the computed `animation-timeline` text.
-    pub fn from_computed(s: &str) -> TimelineSpec {
-        match s {
-            "" | "auto" => TimelineSpec::Auto,
-            "none" => TimelineSpec::None,
-            "scroll()" => TimelineSpec::Scroll { scroller: ScrollerRef::Nearest, axis: Axis::Block },
-            "view()" => TimelineSpec::View { axis: Axis::Block, inset: (None, None) },
-            n if n.starts_with("--") => TimelineSpec::Named(n.to_string()),
-            _ => TimelineSpec::Auto,
-        }
-    }
-
-    /// Is it driven by something other than the document timeline?
-    pub fn is_scroll_driven(&self) -> bool {
-        !matches!(self, TimelineSpec::Auto)
-    }
-}
-
-/// A length or percentage offset into a range.
+/// A timeline resolved against the layout: where its scroller is and,
+/// for a view timeline, its named ranges.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Offset {
-    Px(f32),
-    Pct(f32),
+pub struct Resolved {
+    pub scroll: ScrollState,
+    pub ranges: Option<ViewRanges>,
 }
 
-/// `animation-range-start` / `-end`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct RangeBound {
-    pub name: Option<RangeName>,
-    pub offset: Option<Offset>,
+fn timelines_of(page: &Page, node: NodeId) -> Option<&TimelineProps> {
+    page.styles.get(node).and_then(|s| s.timelines.as_deref())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct RangeSpec {
-    pub start: RangeBound,
-    pub end: RangeBound,
+/// Which `(scroll|view)-timeline-name` entries of `node` is `name`?
+/// (The last declaration wins; a view timeline beats a scroll timeline.)
+pub(crate) enum Declared {
+    Scroll(TimelineAxis),
+    View(TimelineAxis, tl::ViewInset),
 }
 
-fn bound_offset(b: RangeBound, is_end: bool, scroll: &ScrollState, ranges: Option<&ViewRanges>) -> f32 {
-    let (s, e) = match ranges {
-        Some(r) => r.get(b.name.unwrap_or(RangeName::Cover)),
-        None => (0.0, scroll.max),
-    };
-    match b.offset {
-        Some(Offset::Px(px)) => s + px,
-        Some(Offset::Pct(p)) => s + (e - s) * p / 100.0,
-        None if is_end => e,
-        None => s,
+fn declared_on(page: &Page, node: NodeId, name: &str) -> Option<Declared> {
+    let t = timelines_of(page, node)?;
+    // Each list repeats by index for the coordinated axis / inset lists.
+    let found = |names: &[tl::TimelineName]| names.iter().rposition(|n| n.as_deref() == Some(name));
+    if let Some(i) = found(&t.view_timeline_name) {
+        return Some(Declared::View(t.view_timeline_axis[i % t.view_timeline_axis.len()], t.view_timeline_inset[i % t.view_timeline_inset.len()]));
+    }
+    let i = found(&t.scroll_timeline_name)?;
+    Some(Declared::Scroll(t.scroll_timeline_axis[i % t.scroll_timeline_axis.len()]))
+}
+
+fn scoped(scope: &TimelineScope, name: &str) -> bool {
+    match scope {
+        TimelineScope::None => false,
+        TimelineScope::All => true,
+        TimelineScope::Names(n) => n.iter().any(|x| &**x == name),
     }
 }
 
-/// Progress of a scroll-driven animation of `node`: 0 at the start of its
-/// range, 1 at the end, outside [0, 1] before / after it. `None` when the
-/// timeline is inactive (no scroller, nothing to scroll, no box).
-pub fn progress(page: &Page, node: NodeId, timeline: &TimelineSpec, range: &RangeSpec) -> Option<f64> {
-    let (scroll, ranges) = match timeline {
+/// The element declaring the named timeline `name` as seen from `node`
+/// (CSS Scroll-driven Animations 1 §4.2, §4.3): the nearest ancestor (or
+/// the element itself) declaring it; an ancestor with a matching
+/// `timeline-scope` attaches the single declaration in its subtree.
+/// `None` when there is no such timeline or it is ambiguous.
+pub(crate) fn lookup_named(page: &Page, node: NodeId, name: &str) -> Option<(NodeId, Declared)> {
+    let mut cur = Some(node);
+    while let Some(a) = cur {
+        if let Some(d) = declared_on(page, a, name) {
+            return Some((a, d));
+        }
+        if timelines_of(page, a).is_some_and(|t| scoped(&t.timeline_scope, name)) {
+            let mut found = None;
+            for d in page.doc.descendants(a) {
+                if let Some(decl) = declared_on(page, d, name) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((d, decl));
+                }
+            }
+            return found;
+        }
+        cur = page.doc.flat_parent(a);
+    }
+    None
+}
+
+/// Resolve `spec` for an animation on `node`. `None`: the timeline is
+/// inactive (no scroller, nothing to scroll, no box, unknown name) or is
+/// not a scroll-driven one.
+pub fn resolve(page: &Page, node: NodeId, spec: &TimelineSpec) -> Option<Resolved> {
+    let r = match spec {
         TimelineSpec::Scroll { scroller, axis } => {
             let src = match scroller {
-                ScrollerRef::Nearest => nearest_scroller(page, node),
-                ScrollerRef::Root => Scroller::Root,
-                ScrollerRef::SelfElement => Scroller::Node(node),
+                tl::Scroller::Nearest => nearest_scroller(page, node),
+                tl::Scroller::Root => Scroller::Root,
+                tl::Scroller::SelfElement => Scroller::Node(node),
             };
-            (scroll_state(page, src, *axis)?, None)
+            Resolved { scroll: scroll_state(page, src, (*axis).into())?, ranges: None }
         }
         TimelineSpec::View { axis, inset } => {
-            let src = nearest_scroller(page, node);
-            let v = view_state(page, node, src, *axis, (inset.0.unwrap_or(0.0), inset.1.unwrap_or(0.0)))?;
-            (v.scroll, Some(v.ranges))
+            let v = view_state(page, node, nearest_scroller(page, node), (*axis).into(), (inset.start, inset.end))?;
+            Resolved { scroll: v.scroll, ranges: Some(v.ranges) }
         }
-        TimelineSpec::Auto | TimelineSpec::None | TimelineSpec::Named(_) => return None,
+        TimelineSpec::Named(name) => match lookup_named(page, node, name)? {
+            (src, Declared::Scroll(axis)) => Resolved { scroll: scroll_state(page, Scroller::Node(src), axis.into())?, ranges: None },
+            (subject, Declared::View(axis, inset)) => {
+                let v = view_state(page, subject, nearest_scroller(page, subject), axis.into(), (inset.start, inset.end))?;
+                Resolved { scroll: v.scroll, ranges: Some(v.ranges) }
+            }
+        },
+        TimelineSpec::Auto | TimelineSpec::None => return None,
     };
-    if scroll.max <= 0.0 {
-        return None;
-    }
-    let start = bound_offset(range.start, false, &scroll, ranges.as_ref());
-    let end = bound_offset(range.end, true, &scroll, ranges.as_ref());
-    let cur = scroll.offset;
+    (r.scroll.max > 0.0).then_some(r)
+}
+
+/// What an animation's timeline is attached to, for `CSSAnimation.timeline`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Described {
+    pub view: bool,
+    /// The scroll container measured.
+    pub source: Scroller,
+    pub subject: Option<NodeId>,
+    pub axis: TimelineAxis,
+    pub inset: tl::ViewInset,
+}
+
+/// Which element(s) `spec` attaches to for an animation on `node`, without
+/// looking at whether the timeline is active. `None` when it names nothing.
+pub fn describe(page: &Page, node: NodeId, spec: &TimelineSpec) -> Option<Described> {
+    let auto = tl::ViewInset::default();
+    Some(match spec {
+        TimelineSpec::Scroll { scroller, axis } => {
+            let source = match scroller {
+                tl::Scroller::Nearest => nearest_scroller(page, node),
+                tl::Scroller::Root => Scroller::Root,
+                tl::Scroller::SelfElement => Scroller::Node(node),
+            };
+            Described { view: false, source, subject: None, axis: *axis, inset: auto }
+        }
+        TimelineSpec::View { axis, inset } => Described { view: true, source: nearest_scroller(page, node), subject: Some(node), axis: *axis, inset: *inset },
+        TimelineSpec::Named(name) => match lookup_named(page, node, name)? {
+            (src, Declared::Scroll(axis)) => Described { view: false, source: Scroller::Node(src), subject: None, axis, inset: auto },
+            (subject, Declared::View(axis, inset)) => Described { view: true, source: nearest_scroller(page, subject), subject: Some(subject), axis, inset },
+        },
+        TimelineSpec::Auto | TimelineSpec::None => return None,
+    })
+}
+
+fn edge_offset(edge: RangeEdge, is_end: bool, r: &Resolved) -> f32 {
+    let (name, offset) = match edge {
+        RangeEdge::Normal => (None, if is_end { Length::Percent(100.0) } else { Length::Percent(0.0) }),
+        RangeEdge::At { name, offset } => (name, offset),
+    };
+    let (s, e) = match &r.ranges {
+        Some(v) => v.get(name.unwrap_or(RangeName::Cover)),
+        None => (0.0, r.scroll.max),
+    };
+    s + offset.resolve(e - s).unwrap_or(0.0)
+}
+
+/// Progress of a scroll-driven animation of `node` over its range: 0 at
+/// the start, 1 at the end, outside [0, 1] before / after it. `None` when
+/// the timeline is inactive.
+pub fn progress(page: &Page, node: NodeId, spec: &TimelineSpec, start: RangeEdge, end: RangeEdge) -> Option<f64> {
+    let r = resolve(page, node, spec)?;
+    let (start, end) = (edge_offset(start, false, &r), edge_offset(end, true, &r));
+    let cur = r.scroll.offset;
     Some(if (end - start).abs() < 1e-4 {
         if cur < start { -1.0 } else { 1.0 }
     } else {
