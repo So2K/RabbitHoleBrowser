@@ -1593,7 +1593,7 @@ fn intersection_observer_thresholds_decide_is_intersecting_and_root_bounds() {
     );
     host.run_timers(&mut env, 1100.0);
     host.run_jobs(&mut env);
-    let out = run(&mut env, &mut host, "console.log(log.join('\n'))");
+    let out = run(&mut env, &mut host, "console.log(log.join('\\n'))");
     // Below its only threshold: not intersecting; any overlap with threshold 0
     // is, even an edge-adjacent empty box; a negative root margin shrinks the root.
     assert_eq!(
