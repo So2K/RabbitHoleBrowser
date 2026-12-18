@@ -2200,6 +2200,12 @@ impl Worker {
         self.quiet_paints = 0;
         page.anim.throttle_ms = 0.0;
         self.paint_stats.props_ticks += 1;
+        #[cfg(test)]
+        {
+            let mut all = TEST_PAINT_STATS.lock().unwrap();
+            all.retain(|e| e.0 != self.tab_id);
+            all.push((self.tab_id, self.paint_stats));
+        }
         if changed.is_empty() {
             self.paint_stats.props_unchanged += 1;
         } else {
