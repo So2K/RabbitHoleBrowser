@@ -279,12 +279,17 @@ rabbithole_tls::thread_local! {
     /// The verdict on each inline event handler attribute checked so far
     /// (attribute value, blocked): a handler is checked when its attribute
     /// is parsed or set, and not reported again when it is compiled.
-    static HANDLER_VERDICTS: std::cell::RefCell<std::collections::HashMap<(NodeRef, String), (String, bool)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static HANDLER_VERDICTS: std::cell::RefCell<std::collections::HashMap<(usize, NodeRef, String), (String, bool)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the verdicts of the handlers of the realm at `agent` (a host is created).
+pub(crate) fn forget_realm_verdicts(agent: *const Realm) {
+    HANDLER_VERDICTS.with(|m| m.borrow_mut().retain(|(r, _, _), _| *r != agent as usize));
 }
 
 /// Forget the verdicts of the handlers of document `doc`'s nodes.
 pub(crate) fn forget_handler_verdicts(doc: u32) {
-    HANDLER_VERDICTS.with(|m| m.borrow_mut().retain(|(n, _), _| n.doc != doc));
+    HANDLER_VERDICTS.with(|m| m.borrow_mut().retain(|(_, n, _), _| n.doc != doc));
 }
 
 /// Check an inline event handler attribute (`onclick="..."`, `script-src-attr`):
@@ -296,7 +301,7 @@ pub(crate) fn blocks_inline_handler(realm: &mut Realm, n: NodeRef, attr: &str, s
     if policies.is_empty() {
         return false;
     }
-    let key = (n, attr.to_string());
+    let key = (realm as *const Realm as usize, n, attr.to_string());
     if let Some((_, blocked)) = HANDLER_VERDICTS.with(|m| m.borrow().get(&key).filter(|(s, _)| s == source).cloned()) {
         return blocked;
     }
@@ -416,7 +421,13 @@ fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Optio
     match u.scheme.as_str() {
         "ws" => u.scheme = "http".to_string(),
         "wss" => u.scheme = "https".to_string(),
-        _ => {}
+        // Other schemes (data:, blob:, ...) only by scheme.
+        "http" | "https" | "ftp" => {}
+        scheme => {
+            let scheme = scheme.to_string();
+            report_with_uri(realm, violation, blocked, &scheme, "", target);
+            return;
+        }
     }
     report_with_uri(realm, violation, blocked, &u.to_string(), "", target);
 }

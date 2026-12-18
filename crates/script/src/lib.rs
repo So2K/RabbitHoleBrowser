@@ -496,6 +496,7 @@ impl ScriptHost {
         };
         let serial = agent::next_serial();
         crate::csp::forget_nonces(agent.realm_ptr(), index);
+        crate::csp::forget_realm_verdicts(agent.realm_ptr());
         let frame = env.frame_id();
         let realm = agent.realm_mut();
         // Set up the new realm as the running one (the agent may be running
