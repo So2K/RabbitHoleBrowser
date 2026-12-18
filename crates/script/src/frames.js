@@ -3,7 +3,7 @@
 // `event.source`), cross-realm `postMessage` with structured cloning.
 // Evaluated once per realm; `post(targetId, data, targetOrigin)` and
 // `info(id, what, index)` are natives implemented by the engine.
-(function (post, info, bridgeNamespace, encodeBlob, decodeBlob) {
+(function (post, info, bridgeNamespace, encodeBlob, decodeBlob, encodeBytes, decodeBytes) {
   'use strict';
   if (typeof bridgeNamespace !== 'string' || !bridgeNamespace) throw new TypeError('Missing frame bridge namespace');
   const SELF = info(-1, 'self', 0);
@@ -119,7 +119,10 @@
         case 'Boolean': case 'Number': case 'String': case 'BigInt': return { t: 'w', id, k: tag, v: enc(v.valueOf()) };
         case 'Map': { const e = []; v.forEach((val, key) => append(e, [enc(key), enc(val)])); return { t: 'm', id, v: e }; }
         case 'Set': { const e = []; v.forEach((val) => append(e, enc(val))); return { t: 's', id, v: e }; }
-        case 'ArrayBuffer': return { t: 'ab', id, v: Array.from(new Uint8Array(v)) };
+        case 'ArrayBuffer': {
+          if (bufferDetached.call(v)) throw cloneError('ArrayBuffer');
+          return { t: 'ab', id, s: encodeBytes(v) };
+        }
         case 'Error': return { t: 'e', id, n: String(v.name), m: String(v.message) };
       }
       if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
@@ -161,7 +164,7 @@
             if (!Array.isArray(x.v) || x.l !== x.v.length) throw cloneError('Array');
             break;
           case 'ab':
-            if (!Array.isArray(x.v)) throw cloneError('ArrayBuffer');
+            if (!Array.isArray(x.v) && typeof x.s !== 'string') throw cloneError('ArrayBuffer');
             break;
           case 'o': case 'm': case 's':
             if (!Array.isArray(x.v)) throw cloneError('Collection');
@@ -190,7 +193,7 @@
         case 'm': out = new Map(); objs.set(x.id, out); for (const [k, v] of x.v) out.set(dec(k), dec(v)); return out;
         case 's': out = new Set(); objs.set(x.id, out); for (const v of x.v) out.add(dec(v)); return out;
         case 'blob': out = decodeBlob(x.v[0], x.v[1], x.v[2], x.v[3]); break;
-        case 'ab': out = new Uint8Array(x.v).buffer; break;
+        case 'ab': out = typeof x.s === 'string' ? decodeBytes(x.s) : new Uint8Array(x.v).buffer; break;
         case 'ck': out = codec.cryptoKey ? codec.cryptoKey.decode(x.v) : undefined; break;
         case 'pl': { const p = codec.platform.find((q) => q.kind === x.k); out = p ? p.decode(x.v) : undefined; break; }
         case 'ta': {
