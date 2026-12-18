@@ -2152,7 +2152,7 @@ impl Worker {
     /// May promoted animations (a compositor shows them as layers) be used? Only where the
     /// frame can carry tile layers.
     fn animated_layers_possible(&self) -> bool {
-        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport && !cfg!(target_os = "android")
+        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport
     }
 
     /// With a compositor: when nothing but the properties of the frame's animated layers changed
@@ -2477,7 +2477,7 @@ impl Worker {
         // Android merges the rows of content above sticky boxes into the base's pixels, which
         // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
         // are tiles travel in the frame and need no merge).
-        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| l.0 == LayerKind::Scroll));
+        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
         let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !merges_into_base;
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
@@ -2875,10 +2875,12 @@ impl Worker {
         let no_layers = layers.is_empty() && tile_layers.is_none();
         // Layers beyond the mobile budget are flattened into the base's pixels (below). A tile
         // frame has none: compose them from the tiles this once, and send the frame as a canvas.
+        // (Not when the plan's layers are tiles, animated ones included: they travel in the frame,
+        // and their budget is the layer pixel budget.)
         #[cfg(target_os = "android")]
         let mut frame_pixels = frame_pixels;
         #[cfg(target_os = "android")]
-        if exported.is_some() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
+        if exported.is_some() && tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
             if let Some((updates, dev_origin)) = exported.take() {
                 let background = if background.a > 0 { background } else { Color::WHITE };
                 let composed = super::tiles::TiledFrame::new(tile_tree(dev_origin, (w, h), s, background), updates).compose(0, Color { a: 255, ..background }.to_u32());
@@ -2924,11 +2926,11 @@ impl Worker {
         // the base cache clean and force repaint when the viewport moves.
         // Narrower bands may still fit.
         #[cfg(target_os = "android")]
-        if crate::lab::isolated() && !mobile_layers_fit(&layers) {
+        if tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
             layers = layers.iter().map(|l| Arc::new(l.cropped())).collect();
         }
         #[cfg(target_os = "android")]
-        let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        let flattened = tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers);
         #[cfg(target_os = "android")]
         if flattened { pure_frame = false; }
         #[cfg(target_os = "android")]
@@ -4964,11 +4966,12 @@ fn embed_anim_fps() -> Option<f64> {
 /// Longest interval between animation steps while the paints they cause change nothing (ms).
 const ANIM_QUIET_MS: f64 = 100.0;
 
-/// `RH_GPU_FAKE_COMPOSITOR=1`: act as if the UI had a compositor (benchmarks and tests; the
-/// frames then carry animated layers that only a compositor, or `Frame::present`, draws right).
+/// `RH_GPU_FAKE_COMPOSITOR=1` (Android: `debug.rabbithole.ton_fakecomp` = 1, with the tiles on): act
+/// as if the UI had a compositor (benchmarks and tests; the frames then carry animated layers that
+/// only a compositor, or `Frame::present`, draws right).
 fn fake_compositor() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("RH_GPU_FAKE_COMPOSITOR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("RH_GPU_FAKE_COMPOSITOR").is_some_and(|v| v == "1") || rabbithole_engine::tiles::opt_in("FAKECOMP"))
 }
 
 fn anim_throttle_off() -> bool {
