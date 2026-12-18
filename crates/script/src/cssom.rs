@@ -908,6 +908,26 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::props::keyword_props::specified(name, &parts);
     }
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+    {
+        let parts = rabbithole_style::values::components(tokens);
+        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none"] };
+        let max = if name == "overscroll-behavior" { 2 } else { 1 };
+        if parts.is_empty() || parts.len() > max {
+            return None;
+        }
+        let mut kws = Vec::new();
+        for c in &parts {
+            let k = rabbithole_style::values::ident(c)?;
+            if !(words.contains(&k.as_str()) || (parts.len() == 1 && css_wide(&k))) {
+                return None;
+            }
+            kws.push(k);
+        }
+        kws.dedup();
+        return Some(kws.join(" "));
+    }
     if name == "will-change" && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
         // `auto | <animateable-feature>#` (CSS Will Change 1 §2).
         let parts = rabbithole_style::values::components(tokens);

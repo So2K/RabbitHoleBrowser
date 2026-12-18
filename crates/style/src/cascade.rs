@@ -4670,6 +4670,8 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
         "min-block-size" => return Some(format!("min-{}", size(false))),
         "contain-intrinsic-inline-size" => return Some(format!("contain-intrinsic-{}", size(true))),
         "contain-intrinsic-block-size" => return Some(format!("contain-intrinsic-{}", size(false))),
+        "overscroll-behavior-inline" => return Some(if vertical { "overscroll-behavior-y" } else { "overscroll-behavior-x" }.into()),
+        "overscroll-behavior-block" => return Some(if vertical { "overscroll-behavior-x" } else { "overscroll-behavior-y" }.into()),
         "max-block-size" => return Some(format!("max-{}", size(false))),
         _ => {}
     }
