@@ -29,7 +29,11 @@ fn style(c: &[Token]) -> Option<String> {
 /// The specified value of an outline property: `None` when `name` is not
 /// one, `Some(None)` when `tokens` are invalid, else its serialization.
 pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
-    if !matches!(name, "outline" | "outline-width" | "outline-style" | "outline-offset") || deferred(tokens) {
+    if !matches!(name, "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor") || deferred(tokens) {
+        return None;
+    }
+    // (Cursor images go through the generic path.)
+    if name == "cursor" && tokens.iter().any(|t| matches!(t, Token::Function(_) | Token::Url(_))) {
         return None;
     }
     let parts = components(tokens);
@@ -47,6 +51,11 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             None => length("outline-offset", c),
         },
         ("outline", parts) => shorthand(parts),
+        ("resize", [c]) => keyword(c, &["none", "both", "horizontal", "vertical", "block", "inline"]),
+        ("box-sizing", [c]) => keyword(c, &["content-box", "border-box"]),
+        ("user-select", [c]) => keyword(c, &["auto", "text", "none", "all", "contain"]),
+        ("field-sizing", [c]) => keyword(c, &["fixed", "content"]),
+        ("cursor", parts) => cursor(parts),
         _ => None,
     })
 }
@@ -74,4 +83,21 @@ fn shorthand(parts: &[&[Token]]) -> Option<String> {
     }
     let out: Vec<String> = [w, s, col].into_iter().flatten().collect();
     (!out.is_empty()).then(|| out.join(" "))
+}
+
+fn keyword(c: &[Token], set: &[&str]) -> Option<String> {
+    let k = ident(c)?.to_ascii_lowercase();
+    set.contains(&k.as_str()).then_some(k)
+}
+
+/// A keyword `cursor` (images are left to the generic path).
+fn cursor(parts: &[&[Token]]) -> Option<String> {
+    const KEYWORDS: [&str; 36] = [
+        "auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text",
+        "vertical-text", "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "all-scroll", "col-resize",
+        "row-resize", "n-resize", "e-resize", "s-resize", "w-resize", "ne-resize", "nw-resize", "se-resize", "sw-resize",
+        "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "zoom-in", "zoom-out",
+    ];
+    let [c] = parts else { return None };
+    keyword(c, &KEYWORDS)
 }

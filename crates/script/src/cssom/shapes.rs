@@ -1,10 +1,26 @@
 //! CSSOM serialization of float exclusion shapes. Specified positions retain
 //! their authored units. Computed positions resolve to length-percentage pairs.
-use super::{position_css as length, quad, tokens_to_css};
+use super::{position_css, quad, tokens_to_css};
 use rabbithole_css::Token;
 use rabbithole_gfx::{PathSeg, Point};
 use rabbithole_style::{BasicShape, ClipPath, ControlAnchor, ControlPoint, Length, ShapeBox, ShapeCommand, ShapeRadius};
 use rabbithole_style::values::{components, ident};
+
+/// A computed length: pixels keep six significant digits.
+fn length(l: &Length) -> String {
+    match l {
+        Length::Px(v) => {
+            if *v == 0.0 {
+                return "0px".into();
+            }
+            let decimals = (5 - v.abs().log10().floor() as i32).clamp(0, 12) as usize;
+            let text = format!("{v:.decimals$}");
+            let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+            format!("{text}px")
+        }
+        other => position_css(other),
+    }
+}
 
 fn corner_values(x: &[String], y: &[String]) -> String {
     let x = quad(x);
