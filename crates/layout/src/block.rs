@@ -385,7 +385,9 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
         // The used margins of a sized box absorb the rest of the
         // containing block; next to floats only its own margins count.
         let (sml, smr) = (style.margin.left.resolve(cbw).unwrap_or(0.0), style.margin.right.resolve(cbw).unwrap_or(0.0));
-        let outer = content_w + pb_h + sml + smr;
+        // (Only the margins on the sides next to a float count; the far
+        // margin of a box that fits otherwise does not push it down.)
+        let outer = content_w + pb_h + if l > cb.x { sml } else { 0.0 } + if r < cb.x + cb.width { smr } else { 0.0 };
         // Negative inline margins cannot pull the border box over a float:
         // they count as zero, and set a lower bound on the border box
         // (it cannot be narrower than they are negative) that must fit.

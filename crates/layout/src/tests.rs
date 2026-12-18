@@ -2759,3 +2759,12 @@ fn bfc_with_positive_margin_still_shrinks_beside_a_float() {
     let n = fx.find(&t, "div")[2];
     assert!(n.rect.y < 0.01 && (n.rect.x - 19.0).abs() < 0.01 && (n.rect.w - 11.0).abs() < 0.01, "{:?}", n.rect);
 }
+
+#[test]
+fn bfc_far_side_margin_does_not_push_it_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:50px;height:100px'></div><div id=n style='overflow:hidden;margin-right:1px;width:50px;height:100px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    assert!(n.rect.y < 0.01 && (n.rect.x - 50.0).abs() < 0.01, "{:?}", n.rect);
+}
