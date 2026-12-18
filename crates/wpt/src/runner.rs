@@ -352,6 +352,19 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
                 if let Some(result) = cookie_test_driver(&engine, child, &req) {
                     return result;
                 }
+                if req["action"].as_str() == Some("window_state") {
+                    rabbithole_engine::script::set_page_hidden(req["hidden"].as_bool().unwrap_or(false));
+                    // The visibilitychange events run before the request completes.
+                    let _ = engine.tick(child);
+                    return Ok(Value::Null);
+                }
+                if req["action"].as_str() == Some("set_permission") {
+                    let name = req["name"].as_str().unwrap_or("");
+                    rabbithole_engine::script::set_permission_override(name, req["state"].as_str().unwrap_or(""));
+                    let notify = format!("self.__rhPermissionChanged && self.__rhPermissionChanged({}); 0", Value::from(name));
+                    engine.eval_in_page(child, &notify);
+                    return Ok(Value::Null);
+                }
                 perform_test_driver(&engine, child, &req).map(|()| Value::Null)
             })).unwrap_or_else(|| Err("Target browsing context was removed".to_owned()));
             let (err, value) = match res {

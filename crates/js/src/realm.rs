@@ -121,8 +121,8 @@ impl Intrinsics {
 
 pub enum Job {
     Reaction { reaction: PromiseReaction, argument: Value },
-    ResolveThenable { promise: ObjectId, thenable: Value, then: Value },
-    Callback { func: Value, this: Value, args: Vec<Value> },
+    ResolveThenable { promise: ObjectId, thenable: Value, then: Value, ctx: Value },
+    Callback { func: Value, this: Value, args: Vec<Value>, ctx: Value },
 }
 
 #[derive(Default)]
@@ -385,6 +385,11 @@ pub struct Realm {
     pub jobs: VecDeque<Job>,
     /// Values of jobs currently running (popped from `jobs`), kept alive.
     pub job_roots: Vec<Vec<Value>>,
+    /// Host-defined data that follows asynchronous continuations: promise
+    /// reactions, microtasks and thenable jobs run with the value that was
+    /// current when they were created (HostMakeJobCallback), the host sets it
+    /// around a task (scheduler.yield() inheritance).
+    pub async_ctx: Value,
     pub frames: Vec<Frame>,
     roots: Rc<RefCell<RootTable>>,
     pub console_sink: Option<ConsoleSink>,
@@ -754,6 +759,7 @@ impl Realm {
             global_lex: Default::default(),
             jobs: VecDeque::new(),
             job_roots: Vec::new(),
+            async_ctx: Value::Undefined,
             frames: Vec::new(),
             roots: Rc::new(RefCell::new(RootTable::default())),
             console_sink: None,
@@ -1297,12 +1303,14 @@ impl Realm {
                     trace_reaction(reaction, &mut tmp);
                     tmp.push(argument.clone());
                 }
-                Job::ResolveThenable { promise, thenable, then } => {
+                Job::ResolveThenable { promise, thenable, then, ctx } => {
+                    tmp.push(ctx.clone());
                     tmp.push(Value::Object(*promise));
                     tmp.push(thenable.clone());
                     tmp.push(then.clone());
                 }
-                Job::Callback { func, this, args } => {
+                Job::Callback { func, this, args, ctx } => {
+                    tmp.push(ctx.clone());
                     tmp.push(func.clone());
                     tmp.push(this.clone());
                     tmp.extend(args.iter().cloned());
@@ -1315,6 +1323,7 @@ impl Realm {
         for r in &self.job_roots {
             roots.extend(r.iter().filter_map(|v| v.as_object()));
         }
+        tmp.push(self.async_ctx.clone());
         tmp.extend(self.new_target_stack.iter().cloned());
         roots.extend(self.unhandled_rejections.iter().copied());
         roots.extend(self.rejections_handled_late.iter().copied());
@@ -2064,7 +2073,8 @@ impl Realm {
 
     /// Enqueue a host callback to run on the job queue.
     pub fn enqueue_callback(&mut self, func: Value, this: Value, args: Vec<Value>) {
-        self.jobs.push_back(Job::Callback { func, this, args });
+        let ctx = self.async_ctx.clone();
+        self.jobs.push_back(Job::Callback { func, this, args, ctx });
     }
 
     /// Drain the job (microtask) queue. Errors thrown by jobs are reported
@@ -2088,12 +2098,14 @@ impl Realm {
                     crate::heap::trace_reaction(reaction, &mut job_roots);
                     job_roots.push(argument.clone());
                 }
-                Job::ResolveThenable { promise, thenable, then } => {
+                Job::ResolveThenable { promise, thenable, then, ctx } => {
+                    job_roots.push(ctx.clone());
                     job_roots.push(Value::Object(*promise));
                     job_roots.push(thenable.clone());
                     job_roots.push(then.clone());
                 }
-                Job::Callback { func, this, args } => {
+                Job::Callback { func, this, args, ctx } => {
+                    job_roots.push(ctx.clone());
                     job_roots.push(func.clone());
                     job_roots.push(this.clone());
                     job_roots.extend(args.iter().cloned());
@@ -2102,8 +2114,18 @@ impl Realm {
             self.job_roots.push(job_roots);
             let r = match job {
                 Job::Reaction { reaction, argument } => self.run_reaction(reaction, argument),
-                Job::ResolveThenable { promise, thenable, then } => self.run_resolve_thenable(promise, thenable, then),
-                Job::Callback { func, this, args } => self.call(func, this, &args).map(|_| ()),
+                Job::ResolveThenable { promise, thenable, then, ctx } => {
+                    let saved = std::mem::replace(&mut self.async_ctx, ctx);
+                    let r = self.run_resolve_thenable(promise, thenable, then);
+                    self.async_ctx = saved;
+                    r
+                }
+                Job::Callback { func, this, args, ctx } => {
+                    let saved = std::mem::replace(&mut self.async_ctx, ctx);
+                    let r = self.call(func, this, &args).map(|_| ());
+                    self.async_ctx = saved;
+                    r
+                }
             };
             self.job_roots.pop();
             if let Err(e) = r {

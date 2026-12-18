@@ -81,6 +81,21 @@
   internal.get_named_cookie = function (name, context) {
     return request("get_named_cookie", { name: String(name) }, context || self);
   };
+  // The user's decision for a permission (descriptor.name) in this profile.
+  internal.set_permission = function (params, context) {
+    return request("set_permission", { name: String(params.descriptor && params.descriptor.name), state: String(params.state) }, context || self);
+  };
+  // The browser window is minimized (the page becomes hidden) or restored.
+  internal.minimize_window = function (context) {
+    return request("window_state", { hidden: true }, context || self).then(() => ({ x: 0, y: 0, width: 800, height: 600, state: "minimized" }));
+  };
+  internal.restore_window = function (context) {
+    return request("window_state", { hidden: false }, context || self).then(() => ({ x: 0, y: 0, width: 800, height: 600, state: "normal" }));
+  };
+  // Resizing the window shows it again (restoring a minimized one).
+  internal.set_window_rect = function (rect, context) {
+    return request("window_state", { hidden: false }, context || self).then(() => undefined);
+  };
   internal.click = async function (element, coords) {
     const c = coords || inViewCenter(element);
     return request("click", { x: c.x, y: c.y }, element.ownerDocument.defaultView);

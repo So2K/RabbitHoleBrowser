@@ -810,6 +810,10 @@ impl HostEnv for EngineEnv<'_> {
         clipboard.text = text;
         clipboard.html = html;
     }
+    fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> {
+        let clipboard = self.engine.edit_clipboard.borrow();
+        Some((clipboard.text.clone(), clipboard.html.clone()))
+    }
     fn author_white_space(&mut self, frame: Option<u64>, node: NodeId) -> bool {
         let read = |page: &Page| {
             let se = page.incr.style_engine()?;
@@ -1439,6 +1443,27 @@ impl HostEnv for EngineEnv<'_> {
         }
         let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
         Some((parent.frame_id, node))
+    }
+    fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
+        use crate::permissions_policy::{container_allows, header_allows};
+        if self.engine.has_remote_parent() { return true; }
+        let own = crate::frames::page_origin(self.page);
+        // The document's own header, then for each container up the tree its
+        // `allow` attribute and the parent's header (for the child's origin).
+        let mut ok = header_allows(self.page.permissions_policy.as_deref(), feature, &own, &own, default_self);
+        let mut child: *const Page = self.page;
+        for parent in crate::frames::ancestors() {
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
+            let (parent_origin, child_origin) = (crate::frames::page_origin(parent), crate::frames::page_origin(page));
+            ok = ok
+                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, default_self)
+                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, default_self);
+            if !ok { return false; }
+            child = parent;
+        }
+        ok
     }
     fn fullscreen_allowed(&mut self) -> bool {
         if self.engine.has_remote_parent() { return false; }

@@ -14,6 +14,7 @@ pub mod consent;
 mod cosmetic;
 pub mod diff;
 mod editing;
+mod permissions_policy;
 pub mod forms;
 pub mod frames;
 pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
@@ -638,6 +639,8 @@ pub struct LoadedPage {
     pub(crate) style_refusals: Vec<StyleRefusal>,
     /// The response's `X-Frame-Options` header values joined with ", ".
     pub x_frame_options: Option<String>,
+    /// The response's `Permissions-Policy` header values joined with ", ".
+    pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
 }
@@ -829,6 +832,8 @@ impl Loader {
         page.status = resp.status;
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
+        let policies: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
+        page.permissions_policy = (!policies.is_empty()).then(|| policies.join(", "));
         let endpoints: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("reporting-endpoints")).map(|(_, v)| v.as_str()).collect();
         if !endpoints.is_empty() {
             page.reporting_endpoints = rabbithole_net::reporting::parse_reporting_endpoints(&endpoints.join(", "), &page.url).into_iter().map(|(n, u)| (n, u.to_string())).collect();
@@ -998,6 +1003,7 @@ impl Loader {
             csp_headers: Vec::new(),
             style_refusals,
             x_frame_options: None,
+            permissions_policy: None,
             reporting_endpoints: Vec::new(),
         }
     }
@@ -2072,6 +2078,8 @@ pub struct Page {
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
+    /// The `Permissions-Policy` header of the document's response.
+    pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
@@ -2544,6 +2552,7 @@ impl Engine {
             live: LivePage::new(),
             referrer_policy,
             csp_headers: loaded.csp_headers,
+            permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
             fonts,
             url: loaded.url,

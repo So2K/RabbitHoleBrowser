@@ -70,6 +70,8 @@ mod serialization;
 mod shadow;
 mod templates;
 mod window;
+mod navapi;
+pub use navapi::set_permission_override;
 mod csp;
 mod reporting;
 mod windows;
@@ -87,6 +89,8 @@ pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorke
 mod tests;
 #[cfg(test)]
 mod tests_webapi;
+#[cfg(test)]
+mod tests_navapi;
 #[cfg(test)]
 mod tests_worker_nested_ports;
 #[cfg(test)]
@@ -165,6 +169,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:html.js", include_str!("js/html.js")),
     ("rabbithole:observers.js", include_str!("js/observers.js")),
     ("rabbithole:platform.js", include_str!("js/platform.js")),
+    ("rabbithole:navapi.js", include_str!("js/navapi.js")),
     ("rabbithole:editing.js", include_str!("js/editing.js")),
     ("rabbithole:crypto.js", include_str!("js/crypto.js")),
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
@@ -177,6 +182,11 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:observable.js", include_str!("js/observable.js")),
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
 ];
+
+/// Is the document hidden: its tab is in the background, or it is unloading.
+pub(crate) fn document_hidden() -> bool {
+    media::page_hidden() || state().borrow().unload_hidden
+}
 
 /// Timers of a throttled (offscreen embedded) document run at most this often.
 const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
@@ -548,6 +558,8 @@ impl ScriptHost {
             timer_gate: 0.0,
             grace_until: 0.0,
             last_tick: 0.0,
+            last_hidden: media::page_hidden(),
+            unload_hidden: false,
             dirty: false,
             ready_state,
             loading: ready_state == "loading",
@@ -1055,7 +1067,12 @@ impl ScriptHost {
             // ('scroll', ...)` must see it too.
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
-        self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true))
+        let result = self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true));
+        if event_type == "pagehide" && !media::page_hidden() && !std::mem::replace(&mut self.state.borrow_mut().unload_hidden, true) {
+            // Unloading a visible document hides it (after pagehide, before unload).
+            self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true));
+        }
+        result
     }
 
     /// Activate a details disclosure through the normal attribute mutation path.
@@ -1212,7 +1229,14 @@ impl ScriptHost {
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
             state().borrow_mut().last_tick = now_ms;
             realm.begin_task();
-            let mut ran = node::run_ready_script_fetches(realm);
+            // The embedder showed or hid the tab: document.hidden changed.
+            let hidden = media::page_hidden();
+            let visibility_changed = std::mem::replace(&mut state().borrow_mut().last_hidden, hidden) != hidden;
+            if visibility_changed {
+                events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true);
+            }
+            let mut ran = visibility_changed;
+            ran |= node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id. Fetch completions
@@ -1390,7 +1414,7 @@ impl ScriptHost {
             let r = r + st.time_origin;
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
-        if !st.workers.ops.is_empty() {
+        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() {
             due = Some(st.last_tick);
         }
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {

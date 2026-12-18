@@ -476,13 +476,16 @@ fn nav_vendor(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
 /// Bytes of beacons still in flight, against the keepalive quota.
 const BEACON_QUOTA: usize = 64 * 1024;
 rabbithole_tls::thread_local! {
-    static BEACONS: std::cell::RefCell<Vec<(std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BEACONS: std::cell::RefCell<Vec<(u64, std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `navigator.sendBeacon(url, data)`: queue a credentialed keepalive POST
 /// in the background. Returns false when the body exceeds what is left of
-/// the 64 KiB keepalive quota shared by beacons still in flight.
+/// the 64 KiB keepalive quota shared by the frame's beacons still in flight.
 fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present."));
+    }
     let url = arg_str(realm, args, 0)?;
     let Some(u) = resolve_url(&url) else {
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Invalid URL '{url}'")));
@@ -497,10 +500,11 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         crate::fetch::body_bytes_from_value(realm, &data)?
     };
     let size = bytes.len();
+    let frame = with_env(|env| env.frame_id());
     let in_flight = BEACONS.with(|b| {
         let mut b = b.borrow_mut();
-        b.retain(|(rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-        b.iter().map(|(_, n)| n).sum::<usize>()
+        b.retain(|(_, rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        b.iter().filter(|(f, _, _)| *f == frame).map(|(_, _, n)| n).sum::<usize>()
     });
     if size > BEACON_QUOTA.saturating_sub(in_flight) {
         return Ok(Value::Bool(false));
@@ -519,7 +523,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
     let req = req.with_dest(rabbithole_net::Destination::Empty).with_referer(referrer_source(referer)).with_referrer_policy(policy).with_mode(mode, rabbithole_net::CredentialsMode::Include);
     match with_env(|env| env.fetch_background(req.clone())) {
-        Some(rx) => BEACONS.with(|b| b.borrow_mut().push((rx, size))),
+        Some(rx) => BEACONS.with(|b| b.borrow_mut().push((frame, rx, size))),
         // Environments without background requests (tests, embedders).
         None => {
             let _ = with_env(|env| env.fetch(req));
@@ -737,7 +741,7 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
     let storage = realm.new_object();
     realm.define_method(storage, "estimate", 0, resolved_undefined);
     realm.define_property(o, "storage", Value::Object(storage), ACC);
-    realm.define_method(o, "sendBeacon", 2, nav_send_beacon);
+    realm.define_method(o, "sendBeacon", 1, nav_send_beacon);
     realm.define_method(o, "javaEnabled", 0, ret_false);
     realm.define_method(o, "vibrate", 1, ret_false);
     realm.define_method(o, "getBattery", 0, nav_get_battery);

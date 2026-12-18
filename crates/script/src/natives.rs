@@ -323,8 +323,22 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
 fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
+    let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
     with_env(|env| env.write_edit_clipboard(text, html));
+    // Tell the page's Clipboard (clipboardchange).
+    let hook = state().borrow().factories.get("clipboardStored").cloned();
+    if let Some(hook) = hook {
+        let _ = realm.call(hook, Value::Undefined, &[stored.0, stored.1]);
+    }
     Ok(Value::Undefined)
+}
+
+/// `N.editingReadClipboard()`: `[text, html|null]` of the editing clipboard,
+/// or null when the embedder has none.
+fn editing_read_clipboard(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    let Some((text, html)) = with_env(|env| env.read_edit_clipboard()) else { return Ok(Value::Null) };
+    let html = html.map_or(Value::Null, |h| Value::str(&h));
+    Ok(realm.new_array_value(vec![Value::str(&text), html]))
 }
 
 /// The private editing implementation attaches the operation's DataTransfer
@@ -970,6 +984,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingColor", 1, crate::cssom::editing_color);
     realm.define_method(o, "canvasColor", 1, crate::cssom::canvas_color);
     realm.define_method(o, "editingStoreClipboard", 2, editing_store_clipboard);
+    realm.define_method(o, "editingReadClipboard", 0, editing_read_clipboard);
     realm.define_method(o, "editingClipboardEvent", 5, editing_clipboard_event);
     realm.mark_gc_safe(o, "editingClipboardEvent");
     realm.define_method(o, "editingPlaintext", 1, editing_plaintext);
@@ -1033,6 +1048,11 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fullscreenState", 1, crate::element::fullscreen_state);
     realm.define_method(o, "fullscreenElements", 1, crate::element::fullscreen_elements);
     realm.define_method(o, "fullscreenAllowed", 0, crate::element::fullscreen_allowed);
+    realm.define_method(o, "permissionOverride", 1, crate::navapi::permission_override);
+    realm.define_method(o, "asyncContext", 1, crate::navapi::async_context);
+    realm.define_method(o, "permissionsPolicy", 1, crate::navapi::permissions_policy);
+    realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
+    realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
     realm.define_method(o, "orientationLock", 1, crate::element::orientation_lock_native);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);

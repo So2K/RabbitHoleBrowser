@@ -198,6 +198,11 @@ fn thread_cpu_ticks() -> u64 {
     tick(11) + tick(12)
 }
 
+/// Is the tab in the background (`document.hidden`)?
+pub(crate) fn page_hidden() -> bool {
+    PAGE_HIDDEN.with(|h| h.get())
+}
+
 /// `mediaPageHidden()`: the tab is in the background.
 fn media_page_hidden(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(PAGE_HIDDEN.with(|h| h.get())))
