@@ -761,8 +761,10 @@
   }
   function snapshot(tl) {
     const st = tl[S];
-    if (st.snap !== undefined) return st.snap;
+    // (A scroll since the snapshot invalidates it.)
+    if (st.snap !== undefined && (st.snap === null || (st.snap.sg.horiz ? st.snap.sg.scroller.scrollLeft : st.snap.sg.scroller.scrollTop) === st.snap.raw)) return st.snap;
     const v = computeGeom(tl);
+    if (v) v.raw = v.sg.horiz ? v.sg.scroller.scrollLeft : v.sg.scroller.scrollTop;
     st.snap = v;
     if (!st.snapTimer) { st.snapTimer = true; queueMicrotask(() => { st.snap = undefined; st.snapTimer = false; }); }
     return v;
