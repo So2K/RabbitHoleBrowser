@@ -32,8 +32,6 @@ const UNSUPPORTED_VALUES: &[(&str, &str)] = &[
     ("display", "math"),
     ("grid-template-rows", "masonry"),
     ("grid-template-columns", "masonry"),
-    ("text-wrap", "pretty"),
-    ("text-wrap-style", "pretty"),
 ];
 
 /// Checks `property: value` against the property grammars, which live in

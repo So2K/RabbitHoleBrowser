@@ -2719,3 +2719,36 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
     }
 }
+
+#[test]
+fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
+    let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let last_line = |wrap: &str, width: u32| {
+        let fx = Fixture::new(&format!("<div style='width:{width}px;text-wrap:{wrap}'>{words}</div>"), "");
+        let tree = fx.layout();
+        let div = &fx.find(&tree, "div")[0];
+        let lines: Vec<String> = div
+            .lines
+            .iter()
+            .map(|l| l.fragments.iter().filter_map(|f| match &f.kind { FragmentKind::Text { text, .. } => Some(text.to_string()), _ => None }).collect::<String>())
+            .collect();
+        assert_eq!(lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), words);
+        (lines.len(), lines.last().cloned().unwrap_or_default())
+    };
+    let mut lifted = false;
+    for width in (150..420).step_by(6) {
+        let (plain_lines, plain_last) = last_line("wrap", width);
+        if plain_lines < 2 || plain_last.trim().contains(' ') {
+            continue;
+        }
+        let (pretty_lines, pretty_last) = last_line("pretty", width);
+        assert_eq!(pretty_lines, plain_lines, "width {width}");
+        // (Only a word of at most a third of the width counts as an orphan.)
+        lifted |= pretty_last.trim().contains(' ');
+    }
+    assert!(lifted, "no width produced a lone last word");
+    // The other values keep the plain layout.
+    for width in (150..420).step_by(6) {
+        assert_eq!(last_line("wrap", width), last_line("stable", width));
+    }
+}

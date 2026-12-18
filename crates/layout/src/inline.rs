@@ -888,7 +888,10 @@ impl<'a> Layouter<'a> {
         // line count, found by bisection over trial layouts (groups of at
         // most 6 lines; not with floats, which trial layouts would place
         // repeatedly).
-        let balance = cstyle.text_wrap_balance && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
+        // `text-wrap: pretty` does the same for the final group only, and only
+        // when its last line is a lone short word (an orphan).
+        let pretty = cstyle.text_wrap_style == 3;
+        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
         let mut wrap_limits: Vec<Option<f32>> = Vec::new();
         let mut passes = if balance { 14 } else { 0 };
         // Per group: (lo, hi, wanted lines, balanced).
@@ -948,7 +951,15 @@ impl<'a> Layouter<'a> {
         if passes > 0 {
             if first_pass {
                 first_pass = false;
-                groups = group_stats.iter().map(|&(n, used)| (0.0, used.min(cb.width), n, (2..=6).contains(&n))).collect();
+                let last = group_stats.len().saturating_sub(1);
+                groups = group_stats
+                    .iter()
+                    .enumerate()
+                    .map(|(g, &(n, used, orphan))| {
+                        let wanted = if pretty { g == last && orphan && (2..=12).contains(&n) } else { (2..=6).contains(&n) };
+                        (0.0, used.min(cb.width), n, wanted)
+                    })
+                    .collect();
                 if clamped || !groups.iter().any(|g| g.3) {
                     passes = 0;
                 }
@@ -956,7 +967,7 @@ impl<'a> Layouter<'a> {
                 passes -= 1;
                 for (g, st) in groups.iter_mut().enumerate().filter(|(_, st)| st.3) {
                     let limit = wrap_limits.get(g).copied().flatten().unwrap_or(f32::MAX);
-                    let (n, used) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX));
+                    let (n, used, _) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX, false));
                     if !clamped && n <= st.2 && used <= limit + 0.01 {
                         st.1 = limit.min(st.1);
                     } else {
@@ -1149,7 +1160,7 @@ struct InlineLayout<'l, 'a> {
     group: usize,
     /// Per group: line count and widest line content (trailing hanging
     /// spaces and justification excluded).
-    group_stats: Vec<(usize, f32)>,
+    group_stats: Vec<(usize, f32, bool)>,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
     /// Per item, the aligned inline box moving it (see `inline_nesting`).
@@ -3216,11 +3227,25 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         let used = self.cur.x - self.cur.left - hang;
         if self.group_stats.len() <= self.group {
-            self.group_stats.resize(self.group + 1, (0, 0.0));
+            self.group_stats.resize(self.group + 1, (0, 0.0, false));
         }
+        // A lone word on the line, a third of the width or less.
+        let line_text: Option<String> = (self.cstyle.text_wrap_style == 3).then(|| {
+            self.cur
+                .frags
+                .iter()
+                .map(|f| match &f.kind {
+                    PFKind::Text { text, .. } => Some(text.as_str()),
+                    PFKind::Box(_) => None,
+                })
+                .collect::<Option<String>>()
+        }).flatten();
+        let orphan = used <= (self.cur.align_right - self.cur.left) / 3.0
+            && line_text.is_some_and(|t| !t.trim().is_empty() && !t.trim().chars().any(char::is_whitespace));
         let gs = &mut self.group_stats[self.group];
         gs.0 += 1;
         gs.1 = gs.1.max(used - self.cur.justified);
+        gs.2 = orphan;
         let free = (self.cur.align_right - self.cur.left) - used;
         let rtl = self.cstyle.direction == Direction::Rtl;
         let shift_x = if rtl {

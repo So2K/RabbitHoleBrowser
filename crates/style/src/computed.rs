@@ -526,7 +526,46 @@ pub enum WhiteSpace {
     BreakSpaces,
 }
 
+impl ComputedStyle {
+    /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
+    /// value) and derive the layout keyword.
+    pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
+        if let Some(c) = collapse {
+            self.ws_collapse = c;
+        }
+        if let Some(n) = nowrap {
+            self.ws_nowrap = n;
+        }
+        self.white_space = WhiteSpace::from_parts(self.ws_collapse, self.ws_nowrap);
+    }
+}
+
 impl WhiteSpace {
+    /// The layout keyword for a `white-space-collapse` (0 collapse, 1
+    /// preserve, 2 preserve-breaks, 3 break-spaces) and `text-wrap-mode`
+    /// pair. The two combinations without a layout keyword of their own
+    /// (`preserve-breaks` or `break-spaces` with `nowrap`) lay out as `pre`.
+    pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
+        match (collapse, nowrap) {
+            (0, false) => WhiteSpace::Normal,
+            (0, true) => WhiteSpace::Nowrap,
+            (1, false) => WhiteSpace::PreWrap,
+            (2, false) => WhiteSpace::PreLine,
+            (3, false) => WhiteSpace::BreakSpaces,
+            _ => WhiteSpace::Pre,
+        }
+    }
+    /// The `(white-space-collapse, nowrap)` pair of a `white-space` keyword.
+    pub fn parts(self) -> (u8, bool) {
+        match self {
+            WhiteSpace::Normal => (0, false),
+            WhiteSpace::Nowrap => (0, true),
+            WhiteSpace::Pre => (1, true),
+            WhiteSpace::PreWrap => (1, false),
+            WhiteSpace::PreLine => (2, false),
+            WhiteSpace::BreakSpaces => (3, false),
+        }
+    }
     pub fn collapses(&self) -> bool {
         matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
     }
@@ -2311,6 +2350,11 @@ pub struct ComputedStyle {
     /// bit 2 `hanging`.
     pub text_indent_flags: u8,
     pub white_space: WhiteSpace,
+    /// `white-space-collapse` (inherited): 0 collapse, 1 preserve, 2
+    /// preserve-breaks, 3 break-spaces. `white_space` is derived from this and
+    /// `ws_nowrap` (`text-wrap-mode: nowrap`).
+    pub ws_collapse: u8,
+    pub ws_nowrap: bool,
     pub vertical_align: VerticalAlign,
 
     pub list_style_type: ListStyleType,
@@ -2521,8 +2565,8 @@ pub struct ComputedStyle {
     pub mix_blend_mode: u8,
     /// `isolation: isolate`.
     pub isolate: bool,
-    /// `text-wrap-style: balance` (inherited).
-    pub text_wrap_balance: bool,
+    /// `text-wrap-style` (inherited): 0 auto, 1 balance, 2 stable, 3 pretty.
+    pub text_wrap_style: u8,
     /// `text-autospace` adds space between ideographs and other letters
     /// or digits (inherited; off unless specified).
     pub text_autospace: bool,
@@ -2797,6 +2841,8 @@ impl ComputedStyle {
             text_indent: Length::ZERO,
             text_indent_flags: 0,
             white_space: WhiteSpace::Normal,
+            ws_collapse: 0,
+            ws_nowrap: false,
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -2914,7 +2960,7 @@ impl ComputedStyle {
             break_inside: 0,
             orphans: 2,
             widows: 2,
-            text_wrap_balance: false,
+            text_wrap_style: 0,
             text_autospace: false,
             wrap_inside_avoid: false,
             font_synthesis_style: true,
@@ -3056,7 +3102,7 @@ impl ComputedStyle {
             text_emphasis_over: parent.text_emphasis_over,
             text_emphasis_right: parent.text_emphasis_right,
             ruby_under: parent.ruby_under,
-            text_wrap_balance: parent.text_wrap_balance,
+            text_wrap_style: parent.text_wrap_style,
             text_autospace: parent.text_autospace,
             font_synthesis_style: parent.font_synthesis_style,
             font_synthesis_small_caps: parent.font_synthesis_small_caps,
@@ -3068,6 +3114,8 @@ impl ComputedStyle {
             text_indent: parent.text_indent,
             text_indent_flags: parent.text_indent_flags,
             white_space: parent.white_space,
+            ws_collapse: parent.ws_collapse,
+            ws_nowrap: parent.ws_nowrap,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             list_style_image: parent.list_style_image.clone(),
@@ -3163,7 +3211,7 @@ impl ComputedStyle {
             && self.text_emphasis_over == o.text_emphasis_over
             && self.text_emphasis_right == o.text_emphasis_right
             && self.ruby_under == o.ruby_under
-            && self.text_wrap_balance == o.text_wrap_balance
+            && self.text_wrap_style == o.text_wrap_style
             && self.text_autospace == o.text_autospace
             && self.font_synthesis_style == o.font_synthesis_style
             && self.font_synthesis_small_caps == o.font_synthesis_small_caps
@@ -3175,6 +3223,8 @@ impl ComputedStyle {
             && self.text_indent == o.text_indent
             && self.text_indent_flags == o.text_indent_flags
             && self.white_space == o.white_space
+            && self.ws_collapse == o.ws_collapse
+            && self.ws_nowrap == o.ws_nowrap
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
             && self.visibility == o.visibility

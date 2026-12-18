@@ -90,7 +90,10 @@ fn canonical_property_name(name: String) -> String {
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
         "grid-column-gap" => "column-gap".into(),
-        _ => name,
+        _ => match rabbithole_css::legacy_alias(&name) {
+            Some(standard) => standard.into(),
+            None => name,
+        },
     }
 }
 
@@ -2024,7 +2027,11 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let get = |l: &str| Some(computed_from_style(s, l, r, cb));
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
-        "display" => display_css(s.display).to_string(),
+        "display" => match (s.webkit_box, s.display) {
+            (true, Display::Flex) => "-webkit-box".to_string(),
+            (true, Display::InlineFlex) => "-webkit-inline-box".to_string(),
+            (_, d) => display_css(d).to_string(),
+        },
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
@@ -2200,13 +2207,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::TextAlign::Justify => "justify",
         }
         .to_string(),
-        "white-space" => match s.white_space {
-            rabbithole_style::WhiteSpace::Normal => "normal",
-            rabbithole_style::WhiteSpace::Nowrap => "nowrap",
-            rabbithole_style::WhiteSpace::Pre => "pre",
-            rabbithole_style::WhiteSpace::PreWrap => "pre-wrap",
-            rabbithole_style::WhiteSpace::BreakSpaces => "break-spaces",
-            rabbithole_style::WhiteSpace::PreLine => "pre-line",
+        "white-space" => match (s.ws_collapse, s.ws_nowrap) {
+            (0, false) => "normal",
+            (0, true) => "nowrap",
+            (1, true) => "pre",
+            (1, false) => "pre-wrap",
+            (2, false) => "pre-line",
+            (3, false) => "break-spaces",
+            (2, true) => "preserve-breaks nowrap",
+            _ => "break-spaces nowrap",
         }
         .to_string(),
         "box-sizing" => if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
