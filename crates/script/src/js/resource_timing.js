@@ -111,7 +111,7 @@
     const t = nativeNow();
     if (!r) { add(url, 'fetch', start, t, t, { status: 0, responseType: 'error' }); return; }
     const h = r.headers;
-    add(url, 'fetch', start, t, t, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected,
+    add(url, 'fetch', start, t, t, { url: r.url || url, status: r.status, responseType: r.type, redirected: r.redirected && !(N.isInterceptedResponse && N.isInterceptedResponse(r)),
       contentType: essence(h.get('content-type')), contentEncoding: h.get('content-encoding'), size: contentLength(h.get('content-length')), tao: h.get('timing-allow-origin') });
   };
   exports.xhrDone = function (url, start, xhr) {

@@ -851,6 +851,8 @@ pub(crate) struct BodyData {
     network: Option<NetworkBody>,
     /// Privileged source navigation metadata; never derived from JS properties.
     pub navigation: Option<Request>,
+    /// The response was produced by a service worker (its redirects stay invisible to ResourceTiming).
+    intercepted: bool,
 }
 
 struct NetworkBody {
@@ -1022,7 +1024,7 @@ fn response_ok(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn make_response(realm: &mut Realm, url: &str, status: u16, status_text: &str, mut headers: Vec<(String, String)>, body: Option<Vec<u8>>, ty: &str) -> Value {
     let p = proto("Response");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false }));
     realm.set_class_name(o, "Response");
     realm.native_root(Value::Object(o));
     headers.retain(|(name, _)| !is_response_cookie(name));
@@ -1086,6 +1088,33 @@ pub(crate) fn take_body(realm: &mut Realm, this: &Value) -> JsResult<Vec<u8>> {
     Ok(b.bytes.clone())
 }
 
+/// The body of a Response handed to the page by a service worker
+/// (`respondWith`): bytes of a buffered body, or the live network reader of
+/// a streamed one, which moves to the intercepted request's page.
+pub(crate) fn take_body_for_reply(realm: &mut Realm, this: &Value, keep_body: bool) -> JsResult<(Vec<u8>, FetchReplyBody)> {
+    let V::Object(o) = this.v() else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    let Some(b) = realm.host_data_mut::<BodyData>(o) else {
+        return Err(realm.throw_type_error("Illegal invocation"));
+    };
+    if !b.present || !keep_body {
+        return Ok((Vec::new(), FetchReplyBody::Buffered));
+    }
+    if b.used {
+        return Err(realm.throw_type_error("body stream already read"));
+    }
+    if let Some(network) = b.network.as_mut() {
+        let Some(reader) = network.reader.take() else {
+            return realm.type_error("A streamed body must be consumed through its reader");
+        };
+        b.used = true;
+        return Ok((Vec::new(), FetchReplyBody::Network(Some(reader))));
+    }
+    b.used = true;
+    Ok((b.bytes.clone(), FetchReplyBody::Buffered))
+}
+
 pub(crate) fn has_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     fetch_body_flag(realm, args, |body| body.present)
 }
@@ -1096,6 +1125,10 @@ pub(crate) fn fetch_body_used(realm: &mut Realm, _: Value, args: &[Value]) -> Js
 
 pub(crate) fn has_network_fetch_body(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     fetch_body_flag(realm, args, |body| body.present && body.network.is_some())
+}
+
+pub(crate) fn is_intercepted_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    fetch_body_flag(realm, args, |body| body.intercepted)
 }
 
 pub(crate) fn take_opaque_fetch_completion(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1590,7 +1623,7 @@ fn response_redirect(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
 pub(crate) fn make_request(realm: &mut Realm, url: &str, method: &str, headers: Vec<(String, String)>, body: Option<Vec<u8>>) -> Value {
     let p = proto("Request");
     let o = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None }));
+    realm.set_host_data(o, Box::new(BodyData { present: body.is_some(), bytes: body.unwrap_or_default(), used: false, network: None, navigation: None, intercepted: false }));
     realm.set_class_name(o, "Request");
     let h = make_headers(realm, headers);
     realm.host_data_mut::<HeadersData>(h).unwrap().guard = HeaderGuard::Request;
@@ -1961,6 +1994,7 @@ pub(crate) struct FetchReply {
     pub status_text: String,
     pub response_type: String,
     pub redirected: bool,
+    pub intercepted: bool,
     pub body: FetchReplyBody,
 }
 
@@ -1973,7 +2007,7 @@ impl From<rabbithole_net::Response> for FetchReply {
     fn from(response: rabbithole_net::Response) -> Self {
         let status_text = response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string());
         let response_type = if response.status == 0 { "opaque" } else { "basic" }.into();
-        Self { response, status_text, response_type, redirected: false, body: FetchReplyBody::Buffered }
+        Self { response, status_text, response_type, redirected: false, intercepted: false, body: FetchReplyBody::Buffered }
     }
 }
 
@@ -1984,6 +2018,7 @@ impl From<rabbithole_net::fetch::ApiStreamResponse> for FetchReply {
             status_text: response.status_text.clone().unwrap_or_else(|| status_text(response.status).to_string()),
             response_type: streamed.head.kind.as_str().to_string(),
             redirected: streamed.head.redirected,
+            intercepted: false,
             response,
             body: match streamed.opaque_transport {
                 Some(transport) => FetchReplyBody::Opaque(transport),
@@ -2049,6 +2084,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
         let redirected = reply.response_type != "opaque" && reply.redirected;
         set_slot(realm, o, "redirected", Value::Bool(redirected));
         let opaque_completion = completion.map(|result| queue_fetch_read(realm, o, result));
+        realm.host_data_mut::<BodyData>(o).unwrap().intercepted = reply.intercepted;
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
             keepalive,
@@ -2377,7 +2413,6 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
         let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
             (Some(FetchReceiver::Worker(rx)), Some(token), None)
         } else {
-            let buffered = crate::service_worker::is_worker(&state().borrow().service_worker);
             let token = rabbithole_net::CancelToken::new();
             let mut net_request = request.clone();
             net_request.cancel = Some(token.clone());
@@ -2388,7 +2423,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
                 }
             }
             let rx = with_env(|env| {
-                (!buffered).then(|| env.fetch_background_stream(net_request.clone())).flatten().map(FetchReceiver::Stream)
+                env.fetch_background_stream(net_request.clone()).map(FetchReceiver::Stream)
                     .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))
             });
             (rx, None, Some(AbortOnDrop(token)))

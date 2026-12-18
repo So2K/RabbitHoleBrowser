@@ -792,3 +792,32 @@ fn fetch_and_xhr_send_the_effective_document_referrer_policy() {
         assert_eq!(referer, expected, "{path}");
     }
 }
+
+#[test]
+fn worker_passthrough_keeps_the_streamed_body_redirect_flag_and_opaque_redirect_type() {
+    let html = r#"<!doctype html><script>
+      var controlled = false;
+      navigator.serviceWorker.register('sw.js');
+      navigator.serviceWorker.ready.then(r => controlled = navigator.serviceWorker.controller === r.active);
+    </script>"#;
+    let worker = r#"
+      onactivate = e => e.waitUntil(clients.claim());
+      onfetch = e => { if (new URL(e.request.url).pathname.includes('/thru')) e.respondWith(fetch(e.request)); };
+    "#;
+    let server = Server::with_status(&[
+        ("/app/page.html", 200, "text/html", html, &[]),
+        ("/app/sw.js", 200, "text/javascript", worker, &[]),
+        ("/app/thru/hop", 302, "text/plain", "", &[("Location", "/app/thru/final")]),
+        ("/app/thru/final", 200, "text/plain", "final-body", &[]),
+    ]);
+    let mut engine = engine(); let vp = Viewport {width:320.0,height:240.0};
+    let mut page = engine.load(&format!("{}/app/page.html", server.origin), vp).unwrap();
+    wait(&engine, &mut page, "controlled === true");
+    engine.eval_in_page(&mut page, r#"
+      var result;
+      Promise.all([fetch('thru/hop'), fetch('thru/hop', {redirect: 'manual'})]).then(async ([followed, manual]) =>
+        result = [followed.type, followed.redirected, followed.status, await followed.text(), manual.type, manual.status, manual.redirected].join('|'));
+    "#);
+    wait(&engine, &mut page, "typeof result === 'string'");
+    assert_eq!(engine.eval_in_page(&mut page, "result"), "'basic|true|200|final-body|opaqueredirect|0|false'");
+}
