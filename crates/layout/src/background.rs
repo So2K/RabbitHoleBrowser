@@ -301,10 +301,12 @@ fn layer_natural(image: &LayerImage, images: &HashMap<String, Arc<Image>>, style
         LayerImage::Raster(img, res) => {
             // (Whole pixels, like the natural size of a `srcset` density.)
             let (w, h, r) = img.natural_dimensions();
+            // (`zoom` scales the natural size.)
+            let z = style.effective_zoom;
             if (res - 1.0).abs() < 1e-6 {
-                return (w, h, r);
+                return (w.map(|w| w * z), h.map(|h| h * z), r);
             }
-            (w.map(|w| (w / res).round().max(1.0)), h.map(|h| (h / res).round().max(1.0)), r)
+            (w.map(|w| (w / res).round().max(1.0) * z), h.map(|h| (h / res).round().max(1.0) * z), r)
         }
         LayerImage::Gradient(_) => (None, None, None),
         LayerImage::Fade(list) => {

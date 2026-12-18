@@ -1321,7 +1321,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
 fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
     let (ch, ex, ic) = crate::values::font_units(style);
-    let ctx = LengthContext { font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
+    let ctx = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
     crate::values::set_calc_context(ctx);
     let previous_color = crate::values::current_color();
     crate::values::set_current_color(Some(style.color));
@@ -1541,7 +1541,7 @@ fn cascade_matched(
     let vars = if pending.is_empty() {
         vars
     } else {
-        compute_registered(vars, &pending, &style, if is_root { style.font_size } else { root_font_size }, env)
+        compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
@@ -1569,7 +1569,7 @@ fn cascade_matched(
         if decls.is_empty() {
             continue;
         }
-        let root_fs = if is_root { out.style.font_size } else { root_font_size };
+        let root_fs = if is_root { out.style.unzoomed_font_size() } else { root_font_size };
         let vars = custom_properties(&decls, &out.vars, None, functions.as_ref(), true);
         if !Rc::ptr_eq(&vars, &out.vars) {
             out.pseudo_vars.push((which, vars.clone()));
@@ -1767,16 +1767,6 @@ fn apply_declarations(
     pseudo: bool,
     functions: Option<&FunctionSite>,
 ) -> ComputedStyle {
-    let mut style = ComputedStyle::inherit_from(parent);
-    style.author_widget_style = local.iter().any(|m| {
-        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
-    });
-    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
-        // The last declaration of the size decides who sets it.
-        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
-        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
-    }
-
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
     let mut resolved: Vec<(&Matched, std::borrow::Cow<[Token]>)> = Vec::with_capacity(local.len());
@@ -1799,6 +1789,26 @@ fn apply_declarations(
         }
     }
 
+    // `zoom`: an element that changes the effective zoom inherits the
+    // parent's lengths in its own (unzoomed) terms.
+    let own_zoom = declared_zoom(resolved.iter().map(|(m, v)| (m.decl.name.as_str(), &**v)), parent);
+    let zoomed_parent;
+    let parent = if own_zoom != 1.0 {
+        zoomed_parent = parent.zoomed(own_zoom);
+        &zoomed_parent
+    } else {
+        parent
+    };
+    let mut style = ComputedStyle::inherit_from(parent);
+    style.zoom = own_zoom;
+    style.author_widget_style = local.iter().any(|m| {
+        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
+    });
+    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
+        // The last declaration of the size decides who sets it.
+        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
+        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+    }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
     let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
@@ -1814,6 +1824,7 @@ fn apply_declarations(
         ex: pex,
         ic: pic,
         lh: if uses_lh { parent.line_height_px() } else { 0.0 },
+        zoom: style.effective_zoom,
     };
     // (Whether a font size is declared, and the size of an absolute
     // keyword: both depend on the final family, see below.)
@@ -1901,13 +1912,14 @@ fn apply_declarations(
     // Pass 2: everything else.
     let len = LengthContext {
         font_size: style.font_size,
-        root_font_size: if is_root { style.font_size } else { root_font_size },
+        root_font_size: if is_root { style.unzoomed_font_size() } else { root_font_size },
         viewport_w: env.width,
         viewport_h: env.height,
         ch,
         ex,
         ic,
         lh,
+        zoom: style.effective_zoom,
     };
     // `color` first: `currentcolor` in every other property (borders,
     // backgrounds, shadows...) is the element's final color, whatever the
@@ -2174,7 +2186,7 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
     let (ch, ex, ic) = crate::values::font_units(base);
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let len = LengthContext { font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
+    let len = LengthContext { zoom: base.effective_zoom, font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
     let keep = |_: &str, raw: &str| Some(raw.to_string());
     let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &keep };
     crate::values::set_calc_context(len);
@@ -2184,8 +2196,13 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
         }
         if d.name == "font-size" {
             let (pch, pex, pic) = crate::values::font_units(parent);
-            let pctx = LengthContext { font_size: parent.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
+            let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
+            let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
             apply_font_size(&d.value, &mut style, parent, &pctx);
+            continue;
+        }
+        if d.name == "zoom" {
+            style.zoom = declared_zoom(std::iter::once((d.name.as_str(), d.value.as_slice())), parent);
             continue;
         }
         apply_property(&d.name, &d.value, &mut style, parent, &ctx);
@@ -3934,12 +3951,47 @@ fn set_font_kerning(style: &mut ComputedStyle, kerning: Option<bool>) {
     style.font_features = if f == FontFeatureProps::default() { None } else { Some(std::rc::Rc::new(f)) };
 }
 
+/// The computed `zoom` of an element: the last valid declaration (`normal`,
+/// `0` and `0%` compute to 1).
+fn declared_zoom<'a>(decls: impl Iterator<Item = (&'a str, &'a [Token])>, parent: &ComputedStyle) -> f32 {
+    let mut zoom = 1.0;
+    for (name, value) in decls {
+        if name != "zoom" {
+            continue;
+        }
+        if let Some(w) = wide_keyword(value) {
+            zoom = if w == Wide::Inherit { parent.zoom } else { 1.0 };
+            continue;
+        }
+        let comps = values::components(value);
+        let [c] = comps.as_slice() else { continue };
+        if values::is_ident(c, "normal") {
+            zoom = 1.0;
+            continue;
+        }
+        if let Some(n) = zoom_number(c) {
+            zoom = if n == 0.0 { 1.0 } else { n };
+        }
+    }
+    zoom
+}
+
+/// A `<number [0,inf]> | <percentage [0,inf]>`, calculations included.
+pub fn zoom_number(c: &[Token]) -> Option<f32> {
+    let n = match c {
+        [Token::Number(n)] => *n,
+        [Token::Percentage(p)] => p / 100.0,
+        _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
+    };
+    (n >= 0.0 && n.is_finite()).then_some(n)
+}
+
 fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> Option<f32> {
     if let Some(w) = wide_keyword(value) {
         match w {
             Wide::Initial => {
-                style.font_size = 16.0;
-                return Some(16.0);
+                style.font_size = 16.0 * ctx.zoom;
+                return Some(16.0 * ctx.zoom);
             }
             _ => style.font_size = parent.computed_font_size(),
         }
@@ -3969,8 +4021,8 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
             }
             _ => return None,
         };
-        style.font_size = px;
-        return Some(px);
+        style.font_size = px * ctx.zoom;
+        return Some(px * ctx.zoom);
     }
     // Negative plain values are invalid (only calc() clamps).
     if matches!(comps[0], [Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
@@ -4092,9 +4144,9 @@ fn resolve_borders(style: &mut ComputedStyle) {
 fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
     if let Some(kw) = values::ident(c) {
         return match kw.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
+            "thin" => Some(1.0 * ctx.zoom),
+            "medium" => Some(3.0 * ctx.zoom),
+            "thick" => Some(5.0 * ctx.zoom),
             _ => None,
         };
     }
@@ -4729,7 +4781,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     let name = mapped.as_deref().unwrap_or(name);
 
     if let Some(w) = wide_keyword(value) {
-        let initial = ComputedStyle::initial();
+        // (Initial lengths, `medium` borders for one, are zoomed too.)
+        let initial = if style.effective_zoom == 1.0 { ComputedStyle::initial() } else { ComputedStyle::initial().zoomed(style.effective_zoom) };
         let use_parent = match w {
             Wide::Inherit => true,
             Wide::Initial => false,
@@ -5605,7 +5658,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
     }
     if props::gaps::property(name).is_some() {
@@ -5616,7 +5669,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size") {
         // [ auto? [ none | <length [0,∞]> ] ]{1,2} (one for the longhands).
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         let comps = values::components(value);
         let (mut i, mut n) = (0, 0);
         while i < comps.len() {

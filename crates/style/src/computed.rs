@@ -1649,6 +1649,36 @@ pub enum TransformOp {
     Matrix3d(Box<[f32; 16]>),
 }
 
+/// Scale the lengths of a transform function (a different zoom).
+fn scale_transform_op(op: &mut TransformOp, ratio: f32) {
+    let l = |v: &mut Length| match v {
+        Length::Px(x) | Length::Calc(x, _) => *x *= ratio,
+        _ => {}
+    };
+    match op {
+        TransformOp::Translate(x, y) => {
+            l(x);
+            l(y);
+        }
+        TransformOp::Translate3d(x, y, z) => {
+            l(x);
+            l(y);
+            *z *= ratio;
+        }
+        TransformOp::Matrix(m) => {
+            m[4] *= ratio;
+            m[5] *= ratio;
+        }
+        TransformOp::Matrix3d(m) => {
+            for t in &mut m[12..15] {
+                *t *= ratio;
+            }
+        }
+        TransformOp::Perspective(Some(d)) => *d *= ratio,
+        _ => {}
+    }
+}
+
 impl TransformOp {
     /// A 2D transform function (no z / perspective component).
     pub fn is_2d(&self) -> bool {
@@ -2216,6 +2246,11 @@ pub fn multiply_matrix(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
 /// Computed values for one element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    /// The computed `zoom` (a number; `normal`, `0` and `0%` compute to 1).
+    pub zoom: f32,
+    /// The product of the `zoom` of the element and its ancestors: the factor
+    /// absolute lengths were multiplied by at computed-value time.
+    pub effective_zoom: f32,
     pub display: Display,
     /// Display without root/item/out-of-flow blockification. Absolute static
     /// positions distinguish hypothetical block and inline-level boxes.
@@ -2738,6 +2773,8 @@ impl ComputedStyle {
     /// Initial values (the root element inherits from this).
     pub fn initial() -> ComputedStyle {
         ComputedStyle {
+            zoom: 1.0,
+            effective_zoom: 1.0,
             display: Display::Inline,
             display_before_blockification: Display::Inline,
             position: Position::Static,
@@ -3024,6 +3061,7 @@ impl ComputedStyle {
 
     pub fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         ComputedStyle {
+            effective_zoom: parent.effective_zoom,
             justify_items: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items } else { ItemAlign::Normal },
             justify_items_flags: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items_flags } else { AlignFlags(AlignFlags::NORMAL) },
             color: parent.color,
@@ -3130,7 +3168,8 @@ impl ComputedStyle {
     pub fn inherited_eq(&self, o: &ComputedStyle) -> bool {
         // (Children resolve `inherit` / `unset` of SVG properties against
         // the parent's declared ones.)
-        self.color == o.color
+        self.effective_zoom == o.effective_zoom
+            && self.color == o.color
             && self.svg_props == o.svg_props
             && self.justify_items_flags.has(AlignFlags::LEGACY) == o.justify_items_flags.has(AlignFlags::LEGACY)
             && (!self.justify_items_flags.has(AlignFlags::LEGACY) || self.justify_items == o.justify_items && self.justify_items_flags == o.justify_items_flags)
@@ -3343,6 +3382,133 @@ impl ComputedStyle {
 
     pub fn is_bold(&self) -> bool {
         self.font_weight >= 600
+    }
+
+    /// The font size as the specified (unzoomed) value, for `rem`.
+    pub fn unzoomed_font_size(&self) -> f32 {
+        if self.effective_zoom > 0.0 { self.font_size / self.effective_zoom } else { self.font_size }
+    }
+
+    /// This style as inherited into an element whose effective zoom is
+    /// `ratio` times this one's: every length that crosses the zoom boundary
+    /// (inherited values and explicit `inherit`) keeps its unzoomed value.
+    pub fn zoomed(&self, ratio: f32) -> ComputedStyle {
+        let mut s = self.clone();
+        s.effective_zoom *= ratio;
+        let l = |v: &mut Length| match v {
+            Length::Px(x) => *x *= ratio,
+            Length::Calc(x, _) => *x *= ratio,
+            _ => {}
+        };
+        let f = |v: &mut f32| *v *= ratio;
+        s.font_size *= ratio;
+        if let Some(v) = s.font_size_unadjusted.as_mut() {
+            *v *= ratio;
+        }
+        if let Some(v) = s.line_height.as_mut() {
+            *v *= ratio;
+        }
+        f(&mut s.letter_spacing);
+        f(&mut s.word_spacing);
+        if let Some(p) = s.spacing_pct.as_mut() {
+            p[0].0 *= ratio;
+            p[1].0 *= ratio;
+        }
+        l(&mut s.text_indent);
+        if s.tab_size_length {
+            f(&mut s.tab_size);
+        }
+        f(&mut s.border_spacing.0);
+        f(&mut s.border_spacing.1);
+        if let UnderlineOffset::Px(v) = &mut s.text_underline_offset {
+            *v *= ratio;
+        }
+        for sh in s.text_shadow.iter_mut() {
+            sh.x *= ratio;
+            sh.y *= ratio;
+            sh.blur *= ratio;
+            sh.spread *= ratio;
+        }
+        for v in [&mut s.width, &mut s.height, &mut s.min_width, &mut s.max_width, &mut s.min_height, &mut s.max_height, &mut s.row_gap, &mut s.column_gap] {
+            l(v);
+        }
+        for e in [&mut s.margin, &mut s.padding, &mut s.inset] {
+            for v in [&mut e.top, &mut e.right, &mut e.bottom, &mut e.left] {
+                l(v);
+            }
+        }
+        for v in [&mut s.border_width.top, &mut s.border_width.right, &mut s.border_width.bottom, &mut s.border_width.left, &mut s.outline_width, &mut s.outline_offset, &mut s.border_radius] {
+            f(v);
+        }
+        for (a, b) in s.border_radii.iter_mut() {
+            l(a);
+            l(b);
+        }
+        if let Some(v) = s.text_decoration_thickness.as_mut() {
+            *v *= ratio;
+        }
+        for v in [&mut s.computed_border_width.top, &mut s.computed_border_width.right, &mut s.computed_border_width.bottom, &mut s.computed_border_width.left, &mut s.column_rule_width] {
+            f(v);
+        }
+        if let Some(v) = s.column_width.as_mut() {
+            *v *= ratio;
+        }
+        l(&mut s.shape_margin);
+        l(&mut s.flex_basis);
+        if s.rare.as_ref().is_some_and(|r| r.scroll().is_some()) {
+            if let Some(edges) = s.rare_mut().own.as_mut().and_then(|o| o.scroll.as_mut()) {
+                for v in edges.padding.iter_mut() {
+                    l(v);
+                }
+                for v in edges.margin.iter_mut() {
+                    f(v);
+                }
+            }
+        }
+        if let VerticalAlign::Length(v) = &mut s.vertical_align {
+            *v *= ratio;
+        }
+        l(&mut s.transform_origin.0);
+        l(&mut s.transform_origin.1);
+        for op in s.transform.iter_mut() {
+            scale_transform_op(op, ratio);
+        }
+        if let Some(t) = s.transform3d.as_mut() {
+            for op in [&mut t.translate, &mut t.rotate, &mut t.scale].into_iter().flatten() {
+                scale_transform_op(op, ratio);
+            }
+            if let Some(p) = t.perspective.as_mut() {
+                *p *= ratio;
+            }
+            l(&mut t.perspective_origin.0);
+            l(&mut t.perspective_origin.1);
+        }
+        for layer in s.background_layers.iter_mut() {
+            if let BackgroundSize::Explicit(a, b) = &mut layer.size {
+                l(a);
+                l(b);
+            }
+            l(&mut layer.position.0);
+            l(&mut layer.position.1);
+        }
+        for sh in s.box_shadow.iter_mut() {
+            sh.x *= ratio;
+            sh.y *= ratio;
+            sh.blur *= ratio;
+            sh.spread *= ratio;
+        }
+        for fl in s.filters.iter_mut().chain(s.backdrop_filters.iter_mut()) {
+            match fl {
+                FilterOp::Blur(v) => *v *= ratio,
+                FilterOp::DropShadow { x, y, blur, .. } => {
+                    *x *= ratio;
+                    *y *= ratio;
+                    *blur *= ratio;
+                }
+                _ => {}
+            }
+        }
+        s
     }
 
     /// The computed `font-size` (before `font-size-adjust`).

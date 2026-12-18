@@ -127,6 +127,20 @@ fn replaced_boxes_use_their_outer_display_when_joining_lines() {
 }
 
 #[test]
+fn zoom_scales_box_lengths_and_replaced_sizes() {
+    let fx = Fixture::new(
+        "<div id=a></div><div id=b></div><img width=20 height=10 style='zoom:3'>",
+        "body{margin:0}div{width:50px;height:10px;padding:2px}#b{zoom:2}img{display:block}",
+    );
+    let tree = fx.layout();
+    let divs = fx.find(&tree, "div");
+    assert_eq!((divs[0].rect.w, divs[0].rect.h), (54.0, 14.0));
+    assert_eq!((divs[1].rect.w, divs[1].rect.h), (108.0, 28.0));
+    let img = &fx.find(&tree, "img")[0];
+    assert_eq!((img.rect.w, img.rect.h), (60.0, 30.0));
+}
+
+#[test]
 fn unloaded_images_preserve_css_and_attribute_dimensions() {
     let fx = Fixture::new(
         "<img width=80 height=30 alt='Attribute size'><img width=80 height=30 style='width:44px;height:22px' alt='CSS wins'><img width=80 height=40 style='width:60px;height:auto' alt='Attribute ratio'>",

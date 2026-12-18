@@ -1415,13 +1415,17 @@ fn collect_containers(root: &rabbithole_layout::LayoutBox) -> HashMap<NodeId, ra
                 if !s.container_size {
                     if s.writing_mode.is_vertical() { width = 0.0 } else { height = 0.0 }
                 }
+                // (Queries compare unzoomed lengths: the container's `zoom` is divided out.)
+                let zoom = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
+                width /= zoom;
+                height /= zoom;
                 out.entry(n).or_insert_with(|| rabbithole_css::container::ContainerInfo {
                     width,
                     height,
                     both_axes: s.container_size,
                     vertical: s.writing_mode.is_vertical(),
                     names: s.container_names.as_deref().cloned().unwrap_or_default(),
-                    font_size: s.font_size,
+                    font_size: s.font_size / zoom,
                 });
             }
         }

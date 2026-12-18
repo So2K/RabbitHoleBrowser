@@ -2105,7 +2105,7 @@ impl StyleEngine {
                         // rem units everywhere depend on it.
                         force = true;
                     }
-                    root_fs = out.style.font_size;
+                    root_fs = out.style.unzoomed_font_size();
                     tree.root_font_size = root_fs;
                 }
                 let style = match &old {
@@ -2181,7 +2181,7 @@ impl StyleEngine {
                 if node == html {
                     // `rem` lengths of recomputed descendants resolve
                     // against the root element's (unchanged) font size.
-                    root_fs = style.font_size;
+                    root_fs = style.unzoomed_font_size();
                 }
                 (style, vars)
             };
@@ -2281,7 +2281,7 @@ impl StyleEngine {
         for &node in chain[..=i].iter().rev() {
             let o = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = o.style.font_size;
+                root_fs = o.style.unzoomed_font_size();
             }
             vars = o.vars;
             parent = o.style;
@@ -2337,7 +2337,7 @@ impl StyleEngine {
         for &node in &chain {
             let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = out.style.font_size;
+                root_fs = out.style.unzoomed_font_size();
             }
             let style = out.style;
             vars = out.vars;

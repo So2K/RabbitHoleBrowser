@@ -96,7 +96,7 @@ pub fn initial_value(syntax: &Syntax, value: &[Token]) -> Option<Rc<[Token]>> {
     if has_viewport_units(value) {
         return Some(Rc::from(value.to_vec()));
     }
-    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 0.0 };
+    let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 0.0 };
     compute(syntax, value, &ctx).map(Rc::from)
 }
 

@@ -595,19 +595,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.inset.bottom = b;
             }
         }
-        "zoom" => {
-            // Treat a zoom factor as a font-size multiplier (approximation).
-            let f = match c0 {
-                [Token::Number(n)] => Some(*n),
-                [Token::Percentage(p)] => Some(p / 100.0),
-                _ => None,
-            };
-            if let Some(f) = f {
-                if f > 0.0 && f != 1.0 {
-                    style.font_size *= f;
-                }
-            }
-        }
+        // (`zoom` is computed with the font size, ahead of every length.)
+        "zoom" => {}
         // Only the size containment of size containers matters to layout.
         "container-type" => {
             if let Some((size, inline)) = container_type(comps) {

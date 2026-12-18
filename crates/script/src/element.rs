@@ -1405,14 +1405,23 @@ pub(crate) fn rect_list(realm: &mut Realm, rects: Vec<Value>) -> JsResult<Value>
     }
 }
 
+/// The effective `zoom` of an element: the CSSOM View lengths of an element
+/// (offset*, client*, scroll*) are in its own unzoomed pixels.
+fn element_zoom(n: NodeRef) -> f32 {
+    if n.doc != 0 {
+        return 1.0;
+    }
+    with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
+}
+
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number(node_rect(n).w.round() as f64))
+    Ok(Value::Number((node_rect(n).w / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number(node_rect(n).h.round() as f64))
+    Ok(Value::Number((node_rect(n).h / element_zoom(n)).round() as f64))
 }
 
 /// Report the offset parent in a tree scope reachable from the original
@@ -1530,7 +1539,7 @@ fn e_offset_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number(offset_position(n).1.round() as f64))
+    Ok(Value::Number((offset_position(n).1 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1538,7 +1547,7 @@ fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number(offset_position(n).0.round() as f64))
+    Ok(Value::Number((offset_position(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1584,7 +1593,7 @@ fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     if is_root_scroller(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
     }
-    Ok(Value::Number(client_size(n).0.round() as f64))
+    Ok(Value::Number((client_size(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1592,7 +1601,7 @@ fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     if is_root_scroller(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
     }
-    Ok(Value::Number(client_size(n).1.round() as f64))
+    Ok(Value::Number((client_size(n).1 / element_zoom(n)).round() as f64))
 }
 
 fn e_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1649,12 +1658,12 @@ fn set_element_scroll(realm: &mut Realm, this: &Value, n: NodeRef, x: Option<f64
 
 fn e_scroll_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollWidth")?;
-    Ok(Value::Number(scroll_size(n).0.round() as f64))
+    Ok(Value::Number((scroll_size(n).0 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
 }
 
 fn e_scroll_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollHeight")?;
-    Ok(Value::Number(scroll_size(n).1.round() as f64))
+    Ok(Value::Number((scroll_size(n).1 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
 }
 
 fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1663,7 +1672,7 @@ fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
         return Ok(Value::Number(with_env(|env| env.scroll().1) as f64));
     }
     if let Some((_, y)) = element_scroll_offset(n) {
-        return Ok(Value::Number(y as f64));
+        return Ok(Value::Number((y / element_zoom(n)) as f64));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollTop");
@@ -1680,7 +1689,7 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         });
         return Ok(Value::Undefined);
     }
-    set_element_scroll(realm, &this, n, None, Some(v));
+    set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
     Ok(Value::Undefined)
 }
 
@@ -1690,7 +1699,7 @@ fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
         return Ok(Value::Number(with_env(|env| env.scroll().0) as f64));
     }
     if let Some((x, _)) = element_scroll_offset(n) {
-        return Ok(Value::Number(x as f64));
+        return Ok(Value::Number((x / element_zoom(n)) as f64));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollLeft");
@@ -1707,7 +1716,7 @@ fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
         });
         return Ok(Value::Undefined);
     }
-    set_element_scroll(realm, &this, n, Some(v), None);
+    set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
     Ok(Value::Undefined)
 }
 
@@ -1863,7 +1872,8 @@ fn e_scroll_to(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
         });
     } else {
-        set_element_scroll(realm, &this, n, x, y);
+        let z = f64::from(element_zoom(n));
+        set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
     }
     Ok(Value::Undefined)
 }
@@ -1877,7 +1887,8 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
         });
     } else if let Some((cx, cy)) = element_scroll_offset(n) {
-        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0)), Some(cy as f64 + y.unwrap_or(0.0)));
+        let z = f64::from(element_zoom(n));
+        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
     }
     Ok(Value::Undefined)
 }
