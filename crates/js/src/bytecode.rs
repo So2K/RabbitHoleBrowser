@@ -613,7 +613,7 @@ pub struct FunctionCode {
     /// Template literal sites: (cooked strings, raw strings)
     pub templates: Vec<(Vec<Option<JsStr>>, Vec<JsStr>)>,
     /// Source text for `Function.prototype.toString`.
-    pub source: Option<Rc<str>>,
+    pub source: Option<std::sync::Arc<str>>,
     /// Byte range of this function's text in `source`.
     pub source_span: Option<(u32, u32)>,
     /// Name of the script, and, by the identity of this allocation, its

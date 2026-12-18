@@ -1,0 +1,111 @@
+//! Source texts shared by every thread of the process.
+//!
+//! Large scripts are loaded again by each same-site document of a renderer
+//! process, and every document runs on a thread of its own, so the
+//! thread-local code cache cannot share them. The text of a script is
+//! immutable, though, so one allocation can serve all of them: [`share`]
+//! returns the live allocation holding the same text when there is one.
+//! `RH_NO_SHARED_SOURCE` turns the sharing off.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Texts shorter than this are copied (the lookup costs a hash of the text).
+const MIN_LEN: usize = 64 * 1024;
+
+type Table = Mutex<HashMap<(usize, u64), Vec<Weak<str>>>>;
+
+fn table() -> &'static Table {
+    static T: OnceLock<Table> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_NO_SHARED_SOURCE").is_none())
+}
+
+fn hash(text: &str) -> u64 {
+    let b = text.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ b.len() as u64;
+    let mut chunks = b.chunks_exact(8);
+    for c in &mut chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    for &x in chunks.remainder() {
+        h = (h.rotate_left(5) ^ x as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    h
+}
+
+/// `text` as a shared allocation: the one other callers got for the same
+/// text while they still hold it, else a new one.
+pub fn share(text: &str) -> Arc<str> {
+    if text.len() < MIN_LEN || !enabled() {
+        return Arc::from(text);
+    }
+    let key = (text.len(), hash(text));
+    let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|_, v| {
+        v.retain(|w| w.strong_count() > 0);
+        !v.is_empty()
+    });
+    let slot = t.entry(key).or_default();
+    slot.retain(|w| w.strong_count() > 0);
+    for w in slot.iter() {
+        if let Some(a) = w.upgrade() {
+            if &*a == text {
+                return a;
+            }
+        }
+    }
+    let a: Arc<str> = Arc::from(text);
+    slot.push(Arc::downgrade(&a));
+    a
+}
+
+/// Forget the texts nobody holds any more. A dead entry's allocation
+/// stays reserved while its weak reference lives, so this also frees it.
+pub fn trim() {
+    let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
+    t.retain(|_, v| {
+        v.retain(|w| w.strong_count() > 0);
+        !v.is_empty()
+    });
+}
+
+/// Texts currently held in the table (tests, reporting).
+pub fn live() -> usize {
+    table().lock().unwrap_or_else(|e| e.into_inner()).values().flatten().filter(|w| w.strong_count() > 0).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_text_is_one_allocation_across_threads() {
+        let text: String = "var a = 1;\n".repeat(10_000);
+        let a = share(&text);
+        let t2 = text.clone();
+        let b = std::thread::spawn(move || share(&t2)).join().unwrap();
+        assert!(Arc::ptr_eq(&a, &b) || !enabled());
+        assert_eq!(&*a, &*b);
+        let other = share(&"var b = 2;\n".repeat(10_000));
+        assert!(!Arc::ptr_eq(&a, &other));
+    }
+
+    #[test]
+    fn small_texts_are_copied_and_dropped_texts_are_forgotten() {
+        let a = share("let x;");
+        let b = share("let x;");
+        assert!(!Arc::ptr_eq(&a, &b));
+        let text: String = "x".repeat(MIN_LEN + 5);
+        let before = live();
+        let c = share(&text);
+        assert!(live() > before || !enabled());
+        drop(c);
+        let d = share(&text);
+        assert_eq!(&*d, text.as_str());
+    }
+}

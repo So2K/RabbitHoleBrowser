@@ -80,7 +80,7 @@ impl BodyJob {
         }
     }
 
-    fn run(self, source: &std::rc::Rc<str>, batch: &Arc<Batch>) -> Result<(), ParseError> {
+    fn run(self, source: &std::sync::Arc<str>, batch: &Arc<Batch>) -> Result<(), ParseError> {
         let lb = LazyBody {
             source: source.clone(),
             start: self.start,
@@ -191,7 +191,7 @@ pub fn start(source: &str) -> Option<Validation> {
     Some(Validation {
         batch: Arc::new(Batch {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            source: Arc::from(source),
+            source: crate::srcshare::share(source),
             state: Mutex::new(BatchState::default()),
             done: Condvar::new(),
         }),
@@ -242,24 +242,9 @@ fn run(batch: &Arc<Batch>, jobs: Vec<BodyJob>) {
 }
 
 fn run_one(batch: &Arc<Batch>, job: BodyJob) {
-    rabbithole_tls::thread_local! {
-        /// The source of the batch this thread last worked on, shared by
-        /// the bodies it parses.
-        static SOURCE: std::cell::RefCell<Option<(u64, std::rc::Rc<str>)>> = const { std::cell::RefCell::new(None) };
-    }
     let skip = past_error(&batch.state.lock().unwrap(), &job);
     if !skip {
-        let src = SOURCE.with(|s| {
-            let mut s = s.borrow_mut();
-            match &*s {
-                Some((id, src)) if *id == batch.id => src.clone(),
-                _ => {
-                    let src: std::rc::Rc<str> = std::rc::Rc::from(&*batch.source);
-                    *s = Some((batch.id, src.clone()));
-                    src
-                }
-            }
-        });
+        let src = batch.source.clone();
         // A parser failure must neither leave the batch waiting nor turn
         // an unchecked function body into a successfully checked one.
         let pos = job.pos;

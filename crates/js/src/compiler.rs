@@ -179,7 +179,7 @@ pub struct LazyCode {
     class_depth: u32,
     module: Option<u32>,
     filename: Rc<str>,
-    source: Rc<str>,
+    source: std::sync::Arc<str>,
     /// See [`Compiler::outer_ctx`].
     outer_ctx: (bool, bool, bool, bool),
 }
@@ -308,7 +308,7 @@ struct FnState {
     /// scope); it has no implicit `arguments` binding.
     is_module_env: bool,
     filename: Rc<str>,
-    source: Option<Rc<str>>,
+    source: Option<std::sync::Arc<str>>,
     class_depth: u32,
     /// Direct eval call sites in this function.
     eval_sites: Vec<Rc<EvalSite>>,
@@ -386,7 +386,7 @@ pub struct Compiler {
     completion: bool,
     fns: Vec<FnState>,
     filename: Rc<str>,
-    source: Rc<str>,
+    source: std::sync::Arc<str>,
     pending_tweak: Option<Box<dyn FnOnce(&mut CodeFlags)>>,
     chain_stack: Vec<Vec<(usize, u32)>>,
     loose_chain_exits: Vec<(usize, u32)>,
@@ -581,7 +581,7 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
         completion,
         fns: Vec::new(),
         filename: Rc::from(filename),
-        source: Rc::from(source),
+        source: crate::srcshare::share(source),
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),
@@ -602,7 +602,7 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
 /// The async wrapper retains completion rules without rewriting source text.
 pub(crate) fn compile_console(program: &Program, source: &str, asynchronous: bool) -> CResult<Rc<FunctionCode>> {
     let mut c = Compiler { completion: true, fns: Vec::new(), filename: Rc::from("console"),
-        source: Rc::from(source), pending_tweak: None, chain_stack: Vec::new(), loose_chain_exits: Vec::new(),
+        source: crate::srcshare::share(source), pending_tweak: None, chain_stack: Vec::new(), loose_chain_exits: Vec::new(),
         module: None, captures: crate::captures::analyze_program(&program.body), internal_error: None,
         outer: None, eager_root: std::ptr::null(), lazy: lazy_enabled(), outer_ctx: Default::default() };
     let mut outer = FnState::new("", CodeFlags { is_script: true, ..Default::default() }, true, c.filename.clone());
@@ -643,7 +643,7 @@ pub fn compile_eval(program: &Program, site: &EvalSite, source: &str) -> CResult
         completion: true,
         fns: Vec::new(),
         filename: filename.clone(),
-        source: Rc::from(source),
+        source: crate::srcshare::share(source),
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),
@@ -686,7 +686,7 @@ pub fn compile_module(program: &Program, filename: &str, source: &str, module_id
     let mut c = Compiler {
         fns: Vec::new(),
         filename: Rc::from(filename),
-        source: Rc::from(source),
+        source: crate::srcshare::share(source),
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),

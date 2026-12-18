@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-type ScriptCacheEntry = (Rc<str>, bool, Rc<str>, Rc<FunctionCode>);
+type ScriptCacheEntry = (Rc<str>, bool, std::sync::Arc<str>, Rc<FunctionCode>);
 rabbithole_tls::thread_local! {
     static SCRIPT_CODE: RefCell<(VecDeque<ScriptCacheEntry>, usize)> = RefCell::new((VecDeque::new(), 0));
 }
@@ -25,6 +25,7 @@ rabbithole_tls::thread_local! {
 pub fn trim_thread_caches() {
     let cache = SCRIPT_CODE.with(|c| std::mem::take(&mut *c.borrow_mut()));
     drop(cache);
+    crate::srcshare::trim();
     crate::shape::clear_value_pool();
 }
 
@@ -345,7 +346,7 @@ struct GcStarted {
 
 /// What keeps a template-cache key's address from being reused.
 pub enum TemplatePin {
-    Source(std::rc::Weak<str>, std::rc::Weak<str>),
+    Source(std::sync::Weak<str>, std::rc::Weak<str>),
     Code(std::rc::Weak<FunctionCode>),
 }
 
@@ -1989,7 +1990,7 @@ impl Realm {
             // The compiler retains escaped source for toString. Reuse it as
             // the cache key when its bytes are identical to the caller's input.
             let key = t.source.as_ref().filter(|text| text.as_ref() == source)
-                .cloned().unwrap_or_else(|| Rc::from(source));
+                .cloned().unwrap_or_else(|| crate::srcshare::share(source));
             c.0.push_back((Rc::from(filename), completion, key, t.clone()));
             while c.1 > MAX_TOTAL {
                 let Some(old) = c.0.pop_front() else { break };
@@ -2335,7 +2336,7 @@ mod script_cache_tests {
                 let (_, _, key, entry) = cache.0.back().unwrap();
                 assert_eq!(key.as_ref(), source);
                 assert!(Rc::ptr_eq(entry, &code));
-                assert_eq!(Rc::ptr_eq(key, code.source.as_ref().unwrap()), shared);
+                assert_eq!(std::sync::Arc::ptr_eq(key, code.source.as_ref().unwrap()), shared);
             });
         }
     }
