@@ -576,11 +576,11 @@
     for (const e of unique) effectParent.set(e, group);
     syncNodeList(group);
   };
-  Object.defineProperties(AnimationEffect.prototype, {
-    parent: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); return effectParent.get(this) || null; }, configurable: true, enumerable: true },
-    previousSibling: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) - 1] || null; }, configurable: true, enumerable: true },
-    nextSibling: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) + 1] || null; }, configurable: true, enumerable: true },
-  });
+  Object.defineProperties(AnimationEffect.prototype, Object.getOwnPropertyDescriptors({
+    get parent() { if (!this[S]) throw new TypeError('Illegal invocation'); return effectParent.get(this) || null; },
+    get previousSibling() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) - 1] || null; },
+    get nextSibling() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) + 1] || null; },
+  }));
   const brand = (e) => { if (!(e instanceof AnimationEffect) || !e[S]) throw new TypeError('Illegal invocation'); return e; };
   hidden(AnimationEffect.prototype, 'before', function before(...effects) {
     brand(this); const p = effectParent.get(this); needEffects(effects, 'before');
@@ -607,22 +607,20 @@
   });
   hidden(AnimationEffect.prototype, 'remove', function remove() { brand(this); detach(this); });
 
-  class GroupEffect extends AnimationEffect {
+  class GroupEffect {
     constructor(children, timing = undefined) {
-      const e = Object.create(new.target ? new.target.prototype : GroupEffect.prototype);
       if (arguments.length < 1) throw new TypeError("Failed to construct 'GroupEffect': 1 argument required, but only 0 present.");
       const list = Object.create(AnimationNodeList.prototype);
       hidden(list, S, []);
-      hidden(e, S, { id: ++effectSeq, timing: timingFromOptions(timing), animation: null, version: 1, pushed: false, children: [], list, target: null, pseudo: null, frames: [] });
-      if (children !== null && children !== undefined) insertEffects(e, Array.from(children), 'end');
-      return e;
+      hidden(this, S, { children: [], list, timing: timingFromOptions(timing) });
+      if (children !== null && children !== undefined) insertEffects(this, Array.from(children), 'end');
     }
     get children() { return groupState(this).list; }
     get firstChild() { return groupState(this).children[0] || null; }
     get lastChild() { const c = groupState(this).children; return c[c.length - 1] || null; }
     clone() {
       const st = groupState(this);
-      const copy = Reflect.construct(this instanceof SequenceEffect ? SequenceEffect : GroupEffect, [st.children.map((c) => (c instanceof KeyframeEffect ? new KeyframeEffect(c) : c.clone())), null]);
+      const copy = Reflect.construct(this.constructor, [st.children.map((c) => (c instanceof KeyframeEffect ? new KeyframeEffect(c) : c)), null]);
       copy[S].timing = Object.assign({}, st.timing);
       return copy;
     }
@@ -634,8 +632,9 @@
   class SequenceEffect extends GroupEffect {
     constructor(children, timing = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to construct 'SequenceEffect': 1 argument required, but only 0 present.");
-      return Reflect.construct(GroupEffect, [children, timing], new.target || SequenceEffect);
+      super(children, timing);
     }
+    clone() { return super.clone(); }
   }
   tag(SequenceEffect, 'SequenceEffect');
 
@@ -1070,7 +1069,7 @@
   function removeReplaced() {
     const replaceable = (a) => {
       const st = a[S];
-      if (st.external || st.replaceState === 'removed' || st.timeline !== docTimeline) return false;
+      if (st.external || st.replaceState === 'removed' || !(st.timeline instanceof DocumentTimeline)) return false;
       if (playStateOf(a) !== 'finished') return false;
       const e = st.effect;
       if (!e || !e[S].target) return false;
@@ -1263,7 +1262,7 @@
         if (g.getComputedStyle(n).display === 'none') rendered = false;
       }
       if (!rendered) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
-      const props = Array.from(effectProps(e)).filter((p) => !p.startsWith('--'));
+      const props = Array.from(coveredProps(e)).filter((p) => !p.startsWith('--'));
       if (!props.length) return;
       syncEffect(this, true);
       const values = N.animCommit(target, st.seq, props);
@@ -1426,6 +1425,7 @@
   // ------------------------------------------------------ Element.animate
   const E = g.Element;
   hidden(E.prototype, 'animate', function animate(keyframes, options = undefined) {
+    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
     const effect = new KeyframeEffect(this, keyframes, options);
     let timeline = docTimeline;
     if (options !== null && typeof options === 'object' && options.timeline !== undefined) timeline = options.timeline;
@@ -1462,6 +1462,7 @@
     return css.concat(script);
   }
   hidden(E.prototype, 'getAnimations', function getAnimations(options = undefined) {
+    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
     const subtree = !!(options && options.subtree);
     let pseudo = null;
     if (options && options.pseudoElement !== undefined && options.pseudoElement !== null) {
@@ -1480,7 +1481,7 @@
     return collect((t) => t.isConnected && t.ownerDocument === this && t.getRootNode() === this);
   });
   if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { if (!(this instanceof g.ShadowRoot)) throw new TypeError('Illegal invocation'); return collect((t) => t.getRootNode() === this); });
-  Object.defineProperty(g.Document.prototype, 'timeline', { get() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return docTimeline; }, configurable: true, enumerable: true });
+  Object.defineProperty(g.Document.prototype, 'timeline', Object.assign(Object.getOwnPropertyDescriptor({ get timeline() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return docTimeline; } }, 'timeline'), { configurable: true, enumerable: true }));
 
   define('AnimationTimeline', AnimationTimeline);
   define('DocumentTimeline', DocumentTimeline);
