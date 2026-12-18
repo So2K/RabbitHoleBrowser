@@ -2768,3 +2768,13 @@ fn bfc_far_side_margin_does_not_push_it_below_a_float() {
     let n = fx.find(&t, "div")[2];
     assert!(n.rect.y < 0.01 && (n.rect.x - 50.0).abs() < 0.01, "{:?}", n.rect);
 }
+
+#[test]
+fn unbreakable_word_wider_than_the_block_still_moves_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:40px;height:30px'></div><span id=w>Supercalifragilisticexpialidocious</span></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let d = fx.find(&t, "div")[0];
+    let first = d.lines.first().expect("a line");
+    assert!(first.rect.y >= 30.0 - 0.01, "line y {}", first.rect.y);
+}
