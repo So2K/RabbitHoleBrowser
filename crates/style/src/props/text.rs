@@ -653,11 +653,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             _ => return true,
         },
         "text-autospace" => {
-            let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
-            if kws.len() != comps.len() {
-                return true;
+            if matches!(super::keyword_props::specified(name, comps), Some(Some(_))) {
+                super::keyword_props::apply(name, comps, style, &|_| None);
+                style.text_autospace = super::keyword_props::autospace_on(style);
             }
-            style.text_autospace = !kws.iter().any(|k| k == "no-autospace");
         }
         "text-wrap-style" => match values::ident(c0).as_deref() {
             Some("balance") => style.text_wrap_balance = true,

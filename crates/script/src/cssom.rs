@@ -17,6 +17,7 @@ mod images;
 mod svg;
 mod keywords;
 mod shapes;
+mod textprops;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
@@ -746,7 +747,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    textprops::handles(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -789,6 +790,9 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if let Some(result) = textprops::specified(name, tokens) {
+        return result;
+    }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -2393,13 +2397,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             v
         }
         "text-transform" if s.text_transform_extra & 4 != 0 => "math-auto".to_string(),
-        "text-transform" => match s.text_transform {
-            rabbithole_style::TextTransform::None => "none",
-            rabbithole_style::TextTransform::Uppercase => "uppercase",
-            rabbithole_style::TextTransform::Lowercase => "lowercase",
-            rabbithole_style::TextTransform::Capitalize => "capitalize",
+        "text-transform" => {
+            let case = match s.text_transform {
+                rabbithole_style::TextTransform::None => "",
+                rabbithole_style::TextTransform::Uppercase => "uppercase",
+                rabbithole_style::TextTransform::Lowercase => "lowercase",
+                rabbithole_style::TextTransform::Capitalize => "capitalize",
+            };
+            let mut parts: Vec<&str> = if case.is_empty() { Vec::new() } else { vec![case] };
+            if s.text_transform_extra & 1 != 0 { parts.push("full-width"); }
+            if s.text_transform_extra & 2 != 0 { parts.push("full-size-kana"); }
+            if parts.is_empty() { "none".to_string() } else { parts.join(" ") }
         }
-        .to_string(),
         "vertical-align" => match s.vertical_align {
             rabbithole_style::VerticalAlign::Baseline => "baseline".into(),
             rabbithole_style::VerticalAlign::Middle => "middle".into(),

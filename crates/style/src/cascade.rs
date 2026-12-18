@@ -3435,7 +3435,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
         "text-wrap-style" => to.text_wrap_balance = from.text_wrap_balance,
-        "text-autospace" => to.text_autospace = from.text_autospace,
+        "text-autospace" => {
+            to.text_autospace = from.text_autospace;
+            props::keyword_props::copy(prop, from, to);
+        }
         "wrap-inside" => to.wrap_inside_avoid = from.wrap_inside_avoid,
         "text-wrap" => {
             to.text_wrap_balance = from.text_wrap_balance;

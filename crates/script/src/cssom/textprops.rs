@@ -1,0 +1,199 @@
+//! Specified values of the text properties whose keywords and lengths the
+//! CSSOM validates itself, in their canonical serialization.
+use super::tokens_to_css;
+use rabbithole_css::Token;
+use rabbithole_style::values;
+
+/// Properties handled here.
+pub(super) fn handles(name: &str) -> bool {
+    matches!(
+        name,
+        "text-transform" | "word-break" | "overflow-wrap" | "word-wrap" | "line-break" | "hyphens" | "text-justify" | "text-align-last"
+            | "hyphenate-character" | "text-indent" | "tab-size" | "letter-spacing" | "word-spacing" | "text-align"
+            | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align"
+    )
+}
+
+fn substituted(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+}
+
+fn css_wide(k: &str) -> bool {
+    matches!(k, "inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule")
+}
+
+fn keyword(parts: &[&[Token]], set: &[&str]) -> Option<String> {
+    let [c] = parts else { return None };
+    let k = values::ident(c)?;
+    set.contains(&k.as_str()).then_some(k)
+}
+
+/// A `<length>` (unitless zero allowed) or a percentage, as text.
+fn length(c: &[Token], percent: bool, negative: bool) -> Option<String> {
+    match c {
+        [Token::Number(n)] if *n == 0.0 => Some("0px".into()),
+        [Token::Dimension(v, _)] if negative || *v >= 0.0 => Some(tokens_to_css(c)),
+        [Token::Percentage(v)] if percent && (negative || *v >= 0.0) => Some(tokens_to_css(c)),
+        _ => None,
+    }
+}
+
+/// `Some(Some(css))` for a valid value, `Some(None)` for an invalid one,
+/// `None` when this module leaves the value to the generic path.
+pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
+    if !handles(name) || substituted(tokens) {
+        return None;
+    }
+    let parts = values::components(tokens);
+    if let [c] = parts.as_slice() {
+        if let Some(k) = values::ident(c).filter(|k| css_wide(k)) {
+            return Some(Some(k));
+        }
+    }
+    if parts.is_empty() {
+        return Some(None);
+    }
+    let has_function = tokens.iter().any(|t| matches!(t, Token::Function(_)));
+    Some(match name {
+        "text-transform" => text_transform(&parts),
+        "word-break" => keyword(&parts, &["normal", "break-all", "keep-all", "break-word", "manual", "auto-phrase"]),
+        "overflow-wrap" | "word-wrap" => keyword(&parts, &["normal", "break-word", "anywhere"]),
+        "line-break" => keyword(&parts, &["auto", "loose", "normal", "strict", "anywhere"]),
+        "hyphens" => keyword(&parts, &["none", "manual", "auto"]),
+        "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]),
+        "text-align" | "text-align-last" => {
+            let [c] = parts.as_slice() else { return Some(None) };
+            let Some(k) = values::ident(c) else { return Some(None) };
+            let k = k.as_str();
+            let ok = matches!(k, "start" | "end" | "left" | "right" | "center" | "justify" | "match-parent")
+                || (name == "text-align" && matches!(k, "justify-all" | "-webkit-left" | "-webkit-right" | "-webkit-center" | "-moz-left" | "-moz-right" | "-moz-center" | "-webkit-match-parent"))
+                || (name == "text-align-last" && k == "auto");
+            ok.then(|| k.to_string())
+        }
+        "hyphenate-character" => match parts.as_slice() {
+            [c] if values::is_ident(c, "auto") => Some("auto".into()),
+            [[Token::String(s)]] => Some(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))),
+            _ => None,
+        },
+        "letter-spacing" | "word-spacing" => {
+            if has_function {
+                return None;
+            }
+            let [c] = parts.as_slice() else { return Some(None) };
+            if values::is_ident(c, "normal") { Some("normal".into()) } else { length(c, true, true) }
+        }
+        "tab-size" => {
+            if has_function {
+                return None;
+            }
+            match parts.as_slice() {
+                [[Token::Number(n)]] if *n >= 0.0 => Some(tokens_to_css(tokens)),
+                [c] => length(c, false, false),
+                _ => None,
+            }
+        }
+        "text-indent" => text_indent(&parts),
+        _ => rabbithole_style::props::keyword_props::specified(name, &parts)?,
+    })
+}
+
+fn text_transform(parts: &[&[Token]]) -> Option<String> {
+    if let [c] = parts {
+        if let Some(k) = values::ident(c) {
+            if matches!(k.as_str(), "none" | "math-auto") {
+                return Some(k);
+            }
+        }
+    }
+    let (mut case, mut width, mut kana) = (None, false, false);
+    for c in parts {
+        match values::ident(c)?.as_str() {
+            k @ ("uppercase" | "lowercase" | "capitalize") if case.is_none() => case = Some(k.to_string()),
+            "full-width" if !width => width = true,
+            "full-size-kana" if !kana => kana = true,
+            _ => return None,
+        }
+    }
+    let mut out: Vec<String> = case.into_iter().collect();
+    if width {
+        out.push("full-width".into());
+    }
+    if kana {
+        out.push("full-size-kana".into());
+    }
+    Some(out.join(" "))
+}
+
+fn text_indent(parts: &[&[Token]]) -> Option<String> {
+    let (mut len, mut hanging, mut each_line) = (None, false, false);
+    for c in parts {
+        match values::ident(c).as_deref() {
+            Some("hanging") if !hanging => hanging = true,
+            Some("each-line") if !each_line => each_line = true,
+            Some(_) => return None,
+            None if len.is_none() => {
+                len = Some(match c {
+                    [Token::Function(_), ..] => match rabbithole_style::specified_math::specified("text-indent", c, &tokens_to_css) {
+                        Some(Some(v)) => v,
+                        Some(None) => return None,
+                        None => tokens_to_css(c),
+                    },
+                    _ => length(c, true, true)?,
+                })
+            }
+            None => return None,
+        }
+    }
+    let mut out = len?;
+    if hanging {
+        out.push_str(" hanging");
+    }
+    if each_line {
+        out.push_str(" each-line");
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, value: &str) -> Option<Option<String>> {
+        specified(name, &rabbithole_css::Tokenizer::tokenize(value))
+    }
+
+    #[test]
+    fn text_transform_canonical_and_invalid() {
+        assert_eq!(spec("text-transform", "full-width lowercase"), Some(Some("lowercase full-width".into())));
+        assert_eq!(spec("text-transform", "full-size-kana full-width capitalize"), Some(Some("capitalize full-width full-size-kana".into())));
+        assert_eq!(spec("text-transform", "none full-width"), Some(None));
+        assert_eq!(spec("text-transform", "uppercase math-auto"), Some(None));
+        assert_eq!(spec("text-transform", "uppercase uppercase"), Some(None));
+    }
+
+    #[test]
+    fn autospace_canonical_and_invalid() {
+        assert_eq!(spec("text-autospace", "insert punctuation ideograph-alpha"), Some(Some("ideograph-alpha punctuation insert".into())));
+        assert_eq!(spec("text-autospace", "normal punctuation"), Some(None));
+        assert_eq!(spec("text-autospace", "auto insert"), Some(None));
+    }
+
+    #[test]
+    fn keyword_and_length_validation() {
+        assert_eq!(spec("word-break", "auto"), Some(None));
+        assert_eq!(spec("word-break", "break-all keep-all"), Some(None));
+        assert_eq!(spec("hyphens", "auto auto"), Some(None));
+        assert_eq!(spec("letter-spacing", "0"), Some(Some("0px".into())));
+        assert_eq!(spec("letter-spacing", "20"), Some(None));
+        assert_eq!(spec("word-spacing", "normal 10px"), Some(None));
+        assert_eq!(spec("tab-size", "-10px"), Some(None));
+        assert_eq!(spec("tab-size", "30%"), Some(None));
+        assert_eq!(spec("text-indent", "each-line hanging 10px"), Some(Some("10px hanging each-line".into())));
+        assert_eq!(spec("text-indent", "hanging"), Some(None));
+        assert_eq!(spec("text-indent", "auto"), Some(None));
+        assert_eq!(spec("text-spacing-trim", "none"), Some(None));
+        assert_eq!(spec("text-align", "start end"), Some(None));
+        assert_eq!(spec("hyphenate-character", "normal"), Some(None));
+        assert_eq!(spec("hyphenate-character", "\"=\""), Some(Some("\"=\"".into())));
+    }
+}

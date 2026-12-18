@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "text-autospace", true, "normal";
 }
 
 /// The property a name stands for (aliases included).
@@ -111,6 +112,43 @@ fn single(comps: &[&[Token]], set: &[&str]) -> Option<String> {
         [c] => one_of(c, set),
         _ => None,
     }
+}
+
+/// `text-autospace`: `normal | auto | no-autospace | [ideograph-alpha ||
+/// ideograph-numeric || punctuation] || [insert | replace]`, canonical order.
+fn autospace(comps: &[&[Token]]) -> Option<String> {
+    if let [c] = comps {
+        if let Some(k) = one_of(c, &["normal", "auto", "no-autospace"]) {
+            return Some(k);
+        }
+    }
+    let (mut alpha, mut numeric, mut punct, mut mode) = (false, false, false, None);
+    for c in comps {
+        match values::ident(c)?.as_str() {
+            "ideograph-alpha" if !alpha => alpha = true,
+            "ideograph-numeric" if !numeric => numeric = true,
+            "punctuation" if !punct => punct = true,
+            k @ ("insert" | "replace") if mode.is_none() => mode = Some(k.to_string()),
+            _ => return None,
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (on, name) in [(alpha, "ideograph-alpha"), (numeric, "ideograph-numeric"), (punct, "punctuation")] {
+        if on {
+            out.push(name.into());
+        }
+    }
+    out.extend(mode);
+    (!out.is_empty()).then(|| out.join(" "))
+}
+
+/// The canonical text of a specified value of one of these properties:
+/// `None` when `name` is not one of them, `Some(None)` when the value is
+/// invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
+    let name = canonical(name);
+    index(name)?;
+    Some(parse(name, comps, &|_| None))
 }
 
 fn custom_ident(c: &[Token]) -> Option<String> {
@@ -220,6 +258,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             }
             _ => return None,
         },
+        "text-autospace" => autospace(comps)?,
         "text-box-trim" => single(comps, &["none", "trim-start", "trim-end", "trim-both"])?,
         "text-decoration-skip" => single(comps, &["none", "auto"])?,
         "text-group-align" => single(comps, &["none", "start", "end", "left", "right", "center"])?,
@@ -271,6 +310,11 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
     } else {
         style.rare_mut().set_own(|o| edit(&mut o.keywords));
     }
+}
+
+/// Is the (computed) `text-autospace` one that spaces anything out?
+pub fn autospace_on(style: &ComputedStyle) -> bool {
+    computed(style, "text-autospace").is_none_or(|v| v != "no-autospace")
 }
 
 /// Apply a declaration of one of these properties. Returns false for
