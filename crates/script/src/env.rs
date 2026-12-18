@@ -105,6 +105,8 @@ pub trait HostEnv {
     }
     /// Update the embedder's in-memory editing clipboard.
     fn write_edit_clipboard(&mut self, _text: String, _html: Option<String>) {}
+    /// The embedder's in-memory editing clipboard: plain text and HTML.
+    fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> { None }
     fn author_white_space(&mut self, _frame: Option<u64>, _node: NodeId) -> bool { false }
     fn computed_style(&mut self, node: NodeId) -> Option<Rc<ComputedStyle>>;
     /// The current styles of `node` and its flat-tree element ancestors
@@ -390,6 +392,13 @@ pub trait HostEnv {
     }
     /// Is the "fullscreen" permissions-policy feature enabled in this
     /// document (default allowlist `'self'`)? Top-level documents: yes.
+    /// Is the permissions-policy `feature` enabled in this document: allowed by
+    /// every ancestor's `Permissions-Policy` header and the `allow` attribute of
+    /// each container, else by the feature's default allowlist (`'self'` when
+    /// `default_self`, `*` otherwise)?
+    fn permissions_policy_allows(&mut self, _feature: &str, _default_self: bool) -> bool {
+        true
+    }
     fn fullscreen_allowed(&mut self) -> bool {
         true
     }
