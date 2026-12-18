@@ -28,8 +28,6 @@ pub fn property_enabled(name: &str) -> bool {
 /// Values we do not implement for otherwise supported properties.
 const UNSUPPORTED_VALUES: &[(&str, &str)] = &[
     ("display", "masonry"),
-    ("display", "ruby"),
-    ("display", "math"),
     ("grid-template-rows", "masonry"),
     ("grid-template-columns", "masonry"),
     ("text-wrap", "pretty"),

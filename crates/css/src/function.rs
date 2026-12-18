@@ -107,11 +107,25 @@ pub fn unbrace(tokens: &[Token]) -> &[Token] {
 pub fn valid_calls(value: &[Token]) -> bool {
     value.iter().enumerate().all(|(index, token)| {
         let Token::Function(name) = token else { return true };
+        if name.eq_ignore_ascii_case("var") {
+            // var( <custom-property-name> [, <declaration-value>?]? )
+            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return true };
+            let inner = trim(inner);
+            return match inner {
+                [Token::Ident(n), tail @ ..] if n.starts_with("--") && n.len() > 2 => matches!(trim_start(tail).first(), None | Some(Token::Comma)),
+                _ => false,
+            };
+        }
         if !name.starts_with("--") { return true; }
         if name.len() == 2 { return false; }
         let Some((inner, _)) = function_contents(&value[index + 1..]) else { return false };
         arguments(inner).into_iter().all(valid_argument)
     })
+}
+
+fn trim_start(mut tokens: &[Token]) -> &[Token] {
+    while let [Token::Whitespace, rest @ ..] = tokens { tokens = rest; }
+    tokens
 }
 
 fn valid_argument(argument: &[Token]) -> bool {
