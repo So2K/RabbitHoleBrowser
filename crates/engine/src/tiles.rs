@@ -3,7 +3,9 @@
 //! Desktop: `RH_TILES=0` turns the tiles work off (`RH_TILES=1` forces it on) and `RH_TILES_NO_<FEATURE>=1`
 //! turns one feature off again. Android (`adb shell setprop`):
 //! `debug.rabbithole.tiles` = 0 or 1 and `debug.rabbithole.tno_<feature>` = 1
-//! (lowercase; names stay under the 31 character property limit). Opt-in
+//! (lowercase; names stay under the 31 character property limit): for example
+//! `tno_layers` = 1 and `tno_scrollers` = 1 turn the tiled fixed, sticky and
+//! scrolling layers and the tiled overflow scrollers off. Opt-in
 //! features use `RH_TILES_<FEATURE>=1` / `debug.rabbithole.ton_<feature>` = 1.
 //! Answers are read once and kept for the life of the process; tests can force
 //! the master switch with [`set_test_override`].

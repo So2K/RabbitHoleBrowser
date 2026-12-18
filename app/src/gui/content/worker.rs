@@ -2327,8 +2327,12 @@ impl Worker {
             && !no_page_layers();
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
-        let plan_limit = if self.tiled_layers_on && self.tiled_base && !cfg!(target_os = "android") { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
+        let plan_limit = if self.tiled_layers_on && self.tiled_base { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
         let plan = if layered { page.display_list.layer_plan_with_limit(plan_limit) } else { Err("no-fixed") };
+        let nested_sticky = has_nested_sticky(&page.display_list);
+        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
+        // The canvas origin is on a whole device pixel: tiles can be cut at it.
+        let whole_origin = ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3;
         // A transparent, viewport-sized container says little about the
         // ink in it. Stage its fixed runs before splitting the base. This
         // lets a separate sticky bar keep its motion on a sparse page.
@@ -2345,7 +2349,15 @@ impl Worker {
                 if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan) {
                     return Err("nested-sticky-frame");
                 }
-                staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                // Layers that are tiles are bounded by the tile budgets, not by this one: only a
+                // plan the layer tiles decline is staged (and flattened when it does not fit).
+                let tiled = self.tiled_layers_on && self.tiled_base && scroll_free && whole_origin && !nested_sticky
+                    && layers_are_scroll_free(&page.display_list, &plan)
+                    && !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)))
+                    && self.layer_tiles.would_take(&tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None));
+                if !tiled {
+                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                }
             }
             Ok(plan)
         });
@@ -2382,8 +2394,6 @@ impl Worker {
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
-        let nested_sticky = has_nested_sticky(&page.display_list);
-        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
             None => !has_page_fixed,
@@ -2425,28 +2435,13 @@ impl Worker {
         let mut old_origin = None;
         // The plan's runs from tiles: each is a transparent layer with its own tile grid.
         let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
-        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && !cfg!(target_os = "android")
-            && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3)
-        {
-            let input = tiled_layers::LayerInput {
-                items: &page.display_list.items,
-                sticky: &page.display_list.sticky,
-                runs: &p.layers,
-                fonts: &page.fonts,
-                font_generation: page.fonts.selection_generation(),
-                scale: s,
-                viewport_dev: (w, self.view.height),
-                canvas: tiled_layers::Window { origin: ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32), size: (w, h) },
-                scrollers: &page.display_list.scrollers,
-                // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
-                animated: (want_layers && !tiled::needs_whole_paint(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]),
-                content: (page.content_width(), page.content_height()),
-                page_scroll: page.page_scroll,
-                viewport_css: (page.viewport.width, page.viewport.height),
-            };
+        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && whole_origin) {
+            // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
+            let animated = (want_layers && !tiled::needs_whole_paint(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
+            let input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
             if self.layer_tiles.check(&input).is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
-                tile_layers = Some(self.layer_tiles.update(&input, &mut work));
+                let frames = self.layer_tiles.update(&input, &mut work);
                 self.paint_stats.layer_tiles_rastered += work.rastered as u64;
                 self.paint_stats.layer_tiles_reused += work.reused as u64;
                 self.paint_stats.layer_rasters += work.runs_rastered as u64;
@@ -2455,6 +2450,12 @@ impl Worker {
                 scrollstats::add(Stat::TilesRastered, work.rastered as u64);
                 scrollstats::add(Stat::TilesReused, work.reused as u64);
                 scrollstats::add(Stat::TileRasterUs, work.raster_ns / 1000);
+                // Holding more pixels than the budget allows: the layers are painted the old way for a while.
+                if self.layer_tiles.over_budget() {
+                    if scrollstats::on() { scrollstats::trace("layer tiles over budget"); }
+                } else {
+                    tile_layers = Some(frames);
+                }
             }
         }
         if tile_layers.is_none() {
@@ -2474,8 +2475,9 @@ impl Worker {
         // The base goes out as tiles, not composited into a canvas: nothing
         // below reads those pixels (no backdrop layer) or draws over them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
-        // tiles do not hold: a page with such layers is sent as a canvas.
-        let merges_into_base = cfg!(target_os = "android") && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| l.0 == LayerKind::Scroll));
+        // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
+        // are tiles travel in the frame and need no merge).
+        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| l.0 == LayerKind::Scroll));
         let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !merges_into_base;
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
@@ -2870,7 +2872,7 @@ impl Worker {
         // frame's pixels: the same picture at every scroll, with fewer
         // layer pixels to send and to composite on each UI frame.
         #[cfg(target_os = "android")]
-        let no_layers = layers.is_empty();
+        let no_layers = layers.is_empty() && tile_layers.is_none();
         // Layers beyond the mobile budget are flattened into the base's pixels (below). A tile
         // frame has none: compose them from the tiles this once, and send the frame as a canvas.
         #[cfg(target_os = "android")]
@@ -4143,6 +4145,26 @@ fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: C
         scale,
         background,
     })
+}
+
+/// The inputs of the layer tiles for a plan's runs: the page, the window of the canvas
+/// (`size` device px at `origin` CSS px) and the viewport in device px.
+fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<usize>)], scale: f32, viewport_dev: (u32, u32), size: (u32, u32), origin: (f32, f32), animated: Option<&'a [rabbithole_engine::layout::AnimatedRun]>) -> tiled_layers::LayerInput<'a> {
+    tiled_layers::LayerInput {
+        items: &page.display_list.items,
+        sticky: &page.display_list.sticky,
+        runs,
+        fonts: &page.fonts,
+        font_generation: page.fonts.selection_generation(),
+        scale,
+        viewport_dev,
+        canvas: tiled_layers::Window { origin: ((origin.0 * scale).round() as i32, (origin.1 * scale).round() as i32), size },
+        scrollers: &page.display_list.scrollers,
+        animated,
+        content: (page.content_width(), page.content_height()),
+        page_scroll: page.page_scroll,
+        viewport_css: (page.viewport.width, page.viewport.height),
+    }
 }
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
