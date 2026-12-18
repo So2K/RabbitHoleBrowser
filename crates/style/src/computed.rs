@@ -2220,6 +2220,9 @@ pub struct ComputedStyle {
     /// Display without root/item/out-of-flow blockification. Absolute static
     /// positions distinguish hypothetical block and inline-level boxes.
     pub display_before_blockification: Display,
+    /// The display of the nearest ancestor that generates a box: a child of
+    /// a `display: contents` element is laid out in that ancestor's context.
+    pub box_parent_display: Display,
     pub position: Position,
     /// UA-controlled overlay of an element currently rendered in the top layer.
     pub overlay: bool,
@@ -2747,6 +2750,7 @@ impl ComputedStyle {
         ComputedStyle {
             display: Display::Inline,
             display_before_blockification: Display::Inline,
+            box_parent_display: Display::Inline,
             position: Position::Static,
             overlay: false,
             position_area: Default::default(),
