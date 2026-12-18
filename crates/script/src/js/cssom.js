@@ -255,14 +255,63 @@
 
   const kebab = (p) => p === 'cssFloat' ? 'float' : p.startsWith('--') ? p : p.replace(/^(webkit)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
 
+  // @font-face `src`: a comma list of url()/local() sources, each with
+  // optional format(<string>|<ident>) then tech(<ident>#) components. A
+  // source that does not parse is dropped; with none left the descriptor is.
+  // tech() keywords serialize in lower case.
+  const FONT_TECH = new Set(['features-opentype', 'features-aat', 'features-graphite', 'color-colrv0', 'color-colrv1', 'color-svg', 'color-sbix', 'color-cbdt', 'variations', 'palettes', 'incremental']);
+  function splitTop(text, sep) {
+    const out = [];
+    let depth = 0, quote = '', start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+      else if (depth === 0 && (sep === ',' ? c === ',' : /\s/.test(c))) { out.push(text.slice(start, i)); start = i + 1; }
+    }
+    out.push(text.slice(start));
+    return out.map((x) => x.trim()).filter((x) => x !== '');
+  }
+  function normalizeFontSrc(value) {
+    const items = [];
+    for (const item of splitTop(value, ',')) {
+      const parts = splitTop(item, ' ');
+      if (!parts.length || !/^(?:url|local)\(.*\)$/is.test(parts[0])) continue;
+      let ok = true, stage = 0;
+      const out = [parts[0]];
+      for (const p of parts.slice(1)) {
+        let m;
+        if ((m = /^format\(\s*(?:"[^"]*"|'[^']*'|[^\s,()"']+)\s*\)$/i.exec(p)) && stage < 1) { stage = 1; out.push(p); }
+        else if ((m = /^tech\((.*)\)$/is.exec(p)) && stage < 2) {
+          const kws = m[1].split(',').map((k) => k.trim());
+          if (!kws.length || !kws.every((k) => FONT_TECH.has(k.toLowerCase()))) { ok = false; break; }
+          stage = 2;
+          out.push('tech(' + kws.map((k) => k.toLowerCase()).join(', ') + ')');
+        } else { ok = false; break; }
+      }
+      if (ok) items.push(out.join(' '));
+    }
+    return items.length ? items.join(', ') : null;
+  }
+  function fixFontFaceDecls(decls) {
+    const out = [];
+    for (const d of decls) {
+      if (d[0] === 'src') { const v = normalizeFontSrc(d[1]); if (v === null) continue; out.push([d[0], v, ...d.slice(2)]); }
+      else out.push(d);
+    }
+    return out;
+  }
+
   // ------------------------------------------------ CSSStyleDeclaration
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
-  function makeDecl(rule, text, allowed, parsed = null) {
+  function makeDecl(rule, text, allowed, parsed = null, fix = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
-    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed); return this.parsed; }, set(v) { this.parsed = v; } });
+    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = fix ? fix(parseDecls(this.raw, allowed)) : parseDecls(this.raw, allowed); return this.parsed; }, set(v) { this.parsed = v; } });
     const changed = () => { if (st.rule) touch(st.rule); };
     const get = (p) => declarationValue(st.decls,p)[1];
     const set = (p, v, imp) => {
@@ -279,6 +328,7 @@
         const same = st.decls.filter(([k]) => k === name);
         if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
       }
+      if (fix && v !== '') { const fixed = fix([[p, v, !!imp]]); if (!fixed.length) return; v = fixed[0][1]; }
       st.decls = dropDeclaration(st.decls,p);
       if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
       changed();
@@ -323,7 +373,7 @@
       },
       set(t, k, v) {
         if (typeof k === 'symbol') { t[k] = v; return true; }
-        if (k === 'cssText') { st.decls = parseDecls(String(v), allowed); changed(); return true; }
+        if (k === 'cssText') { st.decls = fix ? fix(parseDecls(String(v), allowed)) : parseDecls(String(v), allowed); changed(); return true; }
         if (allowed && !allowed.has(kebab(k))) { t[k] = v; return true; }
         set(kebab(k), v, false);
         return true;
@@ -726,7 +776,7 @@
         }
         case 'font-face':
           r = newRule(CSSFontFaceRule, TYPES.FONT_FACE_RULE, {});
-          r[S].style = makeDecl(r, block);
+          r[S].style = makeDecl(r, block, undefined, null, fixFontFaceDecls);
           r[S].text = () => `@font-face { ${r[S].style.cssText} }`;
           break;
         case 'page': {

@@ -5434,3 +5434,189 @@ fn style_sheet_list_reads_do_not_rescan_the_document() {
     "#);
     assert_eq!(out, vec!["true true 0 2 1 6"]);
 }
+
+#[test]
+fn document_prerendering_and_was_discarded() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const d = Object.getOwnPropertyDescriptor(Document.prototype, 'prerendering');
+        console.log(document.prerendering, document.wasDiscarded, typeof d.get, d.enumerable, 'onprerenderingchange' in document, document.onprerenderingchange);
+        let n = 0;
+        document.onprerenderingchange = () => n++;
+        document.dispatchEvent(new Event('prerenderingchange'));
+        console.log(n);
+        "#,
+    );
+    assert_eq!(out, vec!["false false function true true null", "1"]);
+}
+
+#[test]
+fn event_timing_interfaces() {
+    let out = logs_of(
+        "<html><body><button id=b>x</button></body></html>",
+        r#"
+        const types = PerformanceObserver.supportedEntryTypes;
+        console.log(types.includes('event'), types.includes('first-input'), types.indexOf('first-input') > types.indexOf('event'));
+        const ec = performance.eventCounts;
+        console.log(ec instanceof EventCounts, ec.size, ec.get('click'), ec.has('keydown'), ec.has('mousemove'), [...ec.keys()].length === ec.size, Object.prototype.toString.call(ec));
+        console.log(typeof PerformanceEventTiming, PerformanceEventTiming.prototype instanceof PerformanceEntry, performance.interactionCount);
+        try { new PerformanceEventTiming(); } catch (e) { console.log(e.constructor.name); }
+        try { new EventCounts(); } catch (e) { console.log(e.constructor.name); }
+        const seen = [];
+        new PerformanceObserver((l) => { for (const e of l.getEntries()) seen.push(e.entryType + ':' + e.name); }).observe({ type: 'event', durationThreshold: 0 });
+        document.getElementById('b').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        console.log('untrusted', performance.eventCounts.get('click'), seen.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true true",
+            "true 36 0 true false true [object EventCounts]",
+            "function true 0",
+            "TypeError",
+            "TypeError",
+            "untrusted 0 0",
+        ]
+    );
+}
+
+#[test]
+fn event_timing_counts_trusted_events() {
+    use crate::tests::find;
+    let (mut env, mut host) = setup("<button>go</button>");
+    let button = find(&env, "button");
+    run(
+        &mut env,
+        &mut host,
+        "globalThis.fi = []; globalThis.ev = [];
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) fi.push(e.entryType + ':' + e.name + ':' + e.interactionId + ':' + (e.target ? e.target.localName : 'null') + ':' + e.cancelable); }).observe({ type: 'first-input' });
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) ev.push(e.name); }).observe({ type: 'event', durationThreshold: 16 });",
+    );
+    host.dispatch_event(&mut env, button, "click", crate::EventInit::simple(true, true));
+    for t in [500.0, 1000.0, 1500.0, 2000.0, 3000.0] {
+        env.now = t;
+        host.run_timers(&mut env, t);
+        host.run_jobs(&mut env);
+    }
+    let out = run(&mut env, &mut host, "console.log(performance.eventCounts.get('click')); console.log(fi.join()); console.log(ev.join()); console.log(performance.getEntriesByType('first-input').length, performance.getEntriesByType('event').length)");
+    assert_eq!(out[0], "1");
+    assert_eq!(out[1], "first-input:click:0:button:true");
+    // The mock clock jumps between the event and its frame: the long
+    // duration reaches the observer.
+    assert_eq!(out[2], "click", "{out:?}");
+    assert_eq!(out[3], "1 0");
+}
+
+#[test]
+fn media_session_api() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const ms = navigator.mediaSession;
+        console.log(ms instanceof MediaSession, ms === navigator.mediaSession, ms.metadata, ms.playbackState);
+        const md = new MediaMetadata({ title: 't', artist: 'a', album: 'b', artwork: [{ src: 'cover.png', sizes: '64x64', type: 'image/png' }] });
+        ms.metadata = md;
+        console.log(ms.metadata === md, md.title, md.artwork.length, md.artwork[0].src.endsWith('/cover.png'), Object.isFrozen(md.artwork), MediaMetadata.length, md.chapterInfo.length);
+        ms.playbackState = 'playing'; ms.playbackState = 'bogus';
+        console.log(ms.playbackState);
+        const thrown = (f) => { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } };
+        console.log(thrown(() => ms.setActionHandler('play', () => {})), thrown(() => ms.setActionHandler('nope', null)), thrown(() => ms.setActionHandler('pause', 5)), thrown(() => ms.metadata = {}));
+        console.log(thrown(() => ms.setPositionState({ duration: 10, position: 2, playbackRate: 1.5 })), thrown(() => ms.setPositionState({ duration: -1 })), thrown(() => ms.setPositionState({ duration: 10, position: 11 })), thrown(() => ms.setPositionState({ duration: 10, playbackRate: 0 })), thrown(() => ms.setPositionState({ position: 1 })), thrown(() => ms.setPositionState()), thrown(() => ms.setPositionState(null)));
+        console.log(thrown(() => new MediaMetadata({ artwork: [{}] })), thrown(() => new MediaMetadata('x')), MediaSession.prototype.setActionHandler.length, MediaSession.prototype.setPositionState.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true null none",
+            "true t 1 true true 0 0",
+            "playing",
+            "ok TypeError TypeError TypeError",
+            "ok TypeError TypeError TypeError TypeError ok ok",
+            "TypeError TypeError 2 0",
+        ]
+    );
+}
+
+#[test]
+fn request_init_priority_is_accepted_but_not_exposed() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const r = new Request('/x', { priority: 'high' });
+        console.log('priority' in r);
+        try { new Request('/x', { priority: 'urgent' }); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["false", "TypeError"]);
+}
+
+#[test]
+fn canvas_filter_validation() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const set = (v) => { ctx.filter = v; return ctx.filter; };
+        console.log(ctx.filter, set('blur(5px)'), set('BLUR( 2px )  brightness(150%)'), set('nonsense'), set('blur(5)'), set('drop-shadow(2px 3px 4px red)'), set('none'));
+        const oc = new OffscreenCanvas(4, 4).getContext('2d');
+        oc.filter = 'grayscale(1)';
+        console.log(oc.filter);
+        "#,
+    );
+    assert_eq!(out, vec!["none blur(5px) blur(2px) brightness(150%) blur(2px) brightness(150%) blur(2px) brightness(150%) drop-shadow(2px 3px 4px red) none", "grayscale(1)"]);
+}
+
+#[test]
+fn font_face_src_tech_parsing_and_supports() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url(a.ttf) tech(color-COLRv0, Variations)'));
+        console.log(JSON.stringify([src('url(a.ttf) tech()'), src('url(a.ttf) tech("variations")'), src('url(a.ttf) tech(bogus)'), src('url(a.ttf) tech(variations) format(woff)')]));
+        console.log(src('url(a.ttf) format(woff2) tech(variations), url(b.ttf) tech(bogus)'));
+        console.log(CSS.supports('font-tech(variations)'), CSS.supports('font-tech(palettes)'), CSS.supports('font-tech(features-opentype)'), CSS.supports('font-tech(bogus)'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(a.ttf) tech(color-colrv0, variations)",
+            r#"["","","",""]"#,
+            "url(a.ttf) format(woff2) tech(variations)",
+            "true true true false",
+        ]
+    );
+}
+
+#[test]
+fn mouse_event_page_and_offset_follow_client_for_untrusted_events() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const e = new PointerEvent('pointerdown', { clientX: 0.25, clientY: 1.5, screenX: 3.75 });
+        console.log(e.pageX, e.pageY, e.offsetX, e.offsetY, e.screenX, UIEvent.length, MouseEvent.length, PointerEvent.length, KeyboardEvent.length);
+        "#,
+    );
+    assert_eq!(out, vec!["0.25 1.5 0.25 1.5 3.75 1 1 1 1"]);
+}
+
+#[test]
+fn canvas_font_kerning_none_changes_measure() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.font = '40px sans-serif';
+        const normal = ctx.measureText('AVAVAV To').width;
+        ctx.fontKerning = 'none';
+        const none = ctx.measureText('AVAVAV To').width;
+        console.log(ctx.fontKerning, none >= normal);
+        "#,
+    );
+    assert_eq!(out, vec!["none true"]);
+}

@@ -1136,6 +1136,8 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "styleSheets", d_style_sheets, None);
     acc(realm, "implementation", d_implementation, None);
     acc(realm, "hidden", d_hidden, None);
+    acc(realm, "prerendering", d_hidden, None);
+    acc(realm, "wasDiscarded", d_hidden, None);
     acc(realm, "pointerLockElement", d_null, None);
     acc(realm, "pictureInPictureElement", d_null, None);
     acc(realm, "fonts", d_fonts, None);
@@ -1187,7 +1189,7 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "exitFullscreen", 0, fonts_load);
     m(realm, "exitPointerLock", 0, d_null);
     m(realm, "getAnimations", 0, impl_empty_array);
-    crate::events::install_handler_props(realm, d, &["readystatechange", "DOMContentLoaded", "visibilitychange", "selectionchange", "fullscreenchange", "pointerlockchange"]);
+    crate::events::install_handler_props(realm, d, &["readystatechange", "DOMContentLoaded", "visibilitychange", "prerenderingchange", "freeze", "resume", "selectionchange", "fullscreenchange", "pointerlockchange"]);
     crate::events::install_handler_props(realm, d, crate::element::EVENT_HANDLER_NAMES);
 }
 

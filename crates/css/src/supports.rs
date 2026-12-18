@@ -162,7 +162,7 @@ impl<'a> Cond<'a> {
                 Some(match f.as_str() {
                     "selector" => selector_supported(inner),
                     "font-format" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "woff" | "woff2" | "truetype" | "opentype" | "collection")),
-                    "font-tech" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "features-opentype" | "color-colrv0" | "color-cbdt" | "color-sbix")),
+                    "font-tech" => single_ident(inner).is_some_and(|f| font_tech_supported(&f)),
                     "at-rule" => at_rule_supported(inner),
                     _ => false,
                 })
@@ -279,6 +279,23 @@ fn selector_supported(toks: &[Token]) -> bool {
     }
 }
 
+/// Font technologies `font-tech()` and `@font-face` `tech()` accept as
+/// supported (compared lower case): the OpenType layout features, variable
+/// fonts, CPAL palettes and the COLR v0, sbix and CBDT color glyph
+/// formats. COLR v1 is not painted yet, so it stays unsupported.
+pub fn font_tech_supported(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "features-opentype" | "variations" | "palettes" | "color-colrv0" | "color-cbdt" | "color-sbix")
+}
+
+/// Every font technology keyword of the CSS Fonts specification, for
+/// parsing `@font-face` `tech()` lists (supported or not).
+pub fn font_tech_known(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "features-opentype" | "features-aat" | "features-graphite" | "color-colrv0" | "color-colrv1" | "color-svg" | "color-sbix" | "color-cbdt" | "variations" | "palettes" | "incremental"
+    )
+}
+
 /// The single identifier argument of `font-format()` / `font-tech()`.
 fn single_ident(toks: &[Token]) -> Option<String> {
     match toks {
@@ -337,6 +354,10 @@ mod tests {
         assert!(!ok("font-format(truetype opentype)"));
         assert!(!ok("font-format(\"woff\")"));
         assert!(!ok("font-tech(features-opentype, color-COLRv0)"));
+        assert!(ok("font-tech(variations)"));
+        assert!(ok("font-tech(PALETTES)"));
+        assert!(!ok("font-tech(color-COLRv1)"));
+        assert!(!ok("font-tech(feature-opentype)"));
         assert!(ok("at-rule(@supports) and at-rule( @media )"));
         assert!(ok("at-rule(@support\\73)"));
         assert!(!ok("at-rule(@foo)"));
