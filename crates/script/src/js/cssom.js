@@ -773,6 +773,13 @@
           break;
         }
         case 'keyframes': case '-webkit-keyframes': case '-moz-keyframes': {
+          {
+            // `<custom-ident> | <string>`: no CSS-wide keyword, `default` or `none`, no empty string.
+            const nm = rest.trim();
+            const quoted = /^"(?:[^"\\\n]|\\.)+"$|^'(?:[^'\\\n]|\\.)+'$/.test(nm);
+            const ident = /^(?:--|-?[A-Za-z_\u0080-\uffff\\])(?:[\w\-\u0080-\uffff]|\\.)*$/.test(nm) && !/^(?:none|default|initial|inherit|unset|revert|revert-layer)$/i.test(nm);
+            if (!quoted && !ident) return null;
+          }
           r = newRule(CSSKeyframesRule, TYPES.KEYFRAMES_RULE, { condition: unq(rest) });
           r[S].children = splitRules(block || '').map((c) => parseChunk(c, sheet, r, true)).filter(Boolean);
           const kw = name;

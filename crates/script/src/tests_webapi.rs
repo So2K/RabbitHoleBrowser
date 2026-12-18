@@ -5434,3 +5434,37 @@ fn style_sheet_list_reads_do_not_rescan_the_document() {
     "#);
     assert_eq!(out, vec!["true true 0 2 1 6"]);
 }
+
+#[test]
+fn transition_shorthand_expands_and_validates_in_the_cssom() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const s = document.getElementById('d').style;
+        s.transition = '1s -3s cubic-bezier(0, -2, 1, 3) top';
+        console.log(s.transition, '|', s.transitionProperty, '|', s.transitionDuration, '|', s.transitionTimingFunction, '|', s.transitionDelay, '|', s.transitionBehavior);
+        s.transition = 'allow-discrete display 3s';
+        console.log(s.transition);
+        s.transition = 'asdf display';
+        console.log(s.transition);
+        s.transitionTimingFunction = 'step-start, steps(2, end)';
+        console.log(s.transitionTimingFunction);
+        s.transitionTimingFunction = 'cubic-bezier(-0.1, 0.1, 0.5, 0.9)';
+        console.log(s.transitionTimingFunction);
+        s.transitionProperty = 'top, initial';
+        console.log(s.transitionProperty);
+        s.transitionProperty = 'ALL, Foo';
+        console.log(s.transitionProperty, '|', s.cssText);
+        "#,
+    );
+    assert_eq!(out[0], "top 1s cubic-bezier(0, -2, 1, 3) -3s | top | 1s | cubic-bezier(0, -2, 1, 3) | -3s | normal");
+    assert_eq!(out[1], "display 3s allow-discrete");
+    // (An invalid assignment clears the shorthand, as for the other shorthands here.)
+    assert_eq!(out[2], "");
+    assert_eq!(out[3], "steps(1, start), steps(2)");
+    assert_eq!(out[4], "steps(1, start), steps(2)");
+    assert_eq!(out[5], "");
+    assert!(out[6].starts_with("all, Foo |"), "{}", out[6]);
+}

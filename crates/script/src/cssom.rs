@@ -352,9 +352,90 @@ fn expand_grid(name: &str, value: &str) -> Option<Vec<(&'static str,String)>> {
     rabbithole_style::props::grid_css::expand(name, &rabbithole_css::Tokenizer::tokenize(value))
 }
 
+const TRANSITION_LONGHANDS: [&str; 5] = ["transition-property", "transition-duration", "transition-timing-function", "transition-delay", "transition-behavior"];
+
+/// The longhand values of the `transition` shorthand (comma-separated
+/// lists in the order of [`TRANSITION_LONGHANDS`]). None for values kept as
+/// written (variable references) or that do not parse.
+fn expand_transition(name: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    if name != "transition" {
+        return None;
+    }
+    if css_wide(value) {
+        return Some(TRANSITION_LONGHANDS.iter().map(|l| (*l, value.to_string())).collect());
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(value);
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        return None;
+    }
+    use rabbithole_style::props::anim_valid;
+    let parts = rabbithole_style::values::components(&tokens);
+    if anim_valid::valid("transition", &parts) != Some(true) {
+        return None;
+    }
+    let mut cols: [Vec<String>; 5] = Default::default();
+    for item in rabbithole_style::values::split_commas(&parts) {
+        let (mut prop, mut dur, mut timing, mut delay, mut behavior) = ("all".to_string(), None, "ease".to_string(), "0s".to_string(), "normal".to_string());
+        for c in item {
+            if anim_valid::is_time(c) {
+                if dur.is_none() { dur = Some(tokens_to_css(c)); } else { delay = tokens_to_css(c); }
+            } else if anim_valid::is_easing(c) {
+                timing = anim_valid::easing_css(c).unwrap_or_else(|| tokens_to_css(c));
+            } else if matches!(rabbithole_style::values::ident(c).as_deref(), Some("normal" | "allow-discrete")) {
+                behavior = tokens_to_css(c).to_ascii_lowercase();
+            } else if let [Token::Ident(k)] = c {
+                prop = if k.eq_ignore_ascii_case("all") || k.eq_ignore_ascii_case("none") { k.to_ascii_lowercase() } else { k.clone() };
+            }
+        }
+        for (col, v) in cols.iter_mut().zip([prop, dur.unwrap_or_else(|| "0s".into()), timing, delay, behavior]) {
+            col.push(v);
+        }
+    }
+    Some(TRANSITION_LONGHANDS.iter().copied().zip(cols.into_iter().map(|c| c.join(", "))).collect())
+}
+
+/// The `transition` shorthand from its five longhand lists: per item the
+/// shortest form (`<property> <duration> <easing> <delay> <behavior>` with
+/// initial values left out). None when the lists differ in length.
+fn combine_transition(values: &[&str]) -> Option<String> {
+    if values.iter().any(|v| css_wide(v)) {
+        return values.iter().all(|v| *v == values[0]).then(|| values[0].to_string());
+    }
+    let lists: Vec<Vec<String>> = values
+        .iter()
+        .map(|v| {
+            let tokens = rabbithole_css::Tokenizer::tokenize(v);
+            let parts = rabbithole_style::values::components(&tokens);
+            rabbithole_style::values::split_commas(&parts).iter().map(|item| item.iter().map(|c| tokens_to_css(c)).collect::<Vec<_>>().join(" ")).collect()
+        })
+        .collect();
+    let n = lists[0].len();
+    if lists.iter().any(|l| l.len() != n) {
+        return None;
+    }
+    let items: Vec<String> = (0..n)
+        .map(|i| {
+            let (prop, dur, timing, delay, behavior) = (&lists[0][i], &lists[1][i], &lists[2][i], &lists[3][i], &lists[4][i]);
+            let mut parts: Vec<&str> = Vec::new();
+            if prop != "all" { parts.push(prop); }
+            if dur != "0s" || delay != "0s" { parts.push(dur); }
+            if timing != "ease" { parts.push(timing); }
+            if delay != "0s" { parts.push(delay); }
+            if behavior != "normal" { parts.push(behavior); }
+            if parts.is_empty() { "all".to_string() } else { parts.join(" ") }
+        })
+        .collect();
+    Some(items.join(", "))
+}
+
 impl DeclList {
     fn push(&mut self, name: String, value: String, important: bool) {
-        if let Some(longhands) = expand_place(&name,&value) {
+        if let Some(longhands) = expand_transition(&name, &value) {
+            for (k, v) in longhands {
+                self.items.retain(|(n, _, _)| n != k);
+                self.items.push((k.into(), v, important));
+            }
+        } else if let Some(longhands) = expand_place(&name,&value) {
             self.items.extend(longhands.into_iter().map(|(k,v)| (k.into(),v,important)));
         } else if let Some(sides) = border_sides(&name) {
             let parts = if css_wide(&value) { Some([value.clone(), value.clone(), value.clone()]) } else { border_parts(&value) };
@@ -447,6 +528,18 @@ impl DeclList {
         combine_box(&texts).map(|v| (v,important))
     }
 
+    /// The `transition` shorthand from its longhands, when all five are set
+    /// alike.
+    fn transition_shorthand(&self) -> Option<(String, bool)> {
+        let values: Vec<(&str, bool)> = TRANSITION_LONGHANDS.iter().map(|l| self.direct(l)).collect::<Option<_>>()?;
+        let important = values[0].1;
+        if values.iter().any(|(_, imp)| *imp != important) {
+            return None;
+        }
+        let texts: Vec<&str> = values.iter().map(|(v, _)| *v).collect();
+        combine_transition(&texts).map(|v| (v, important))
+    }
+
     /// A gap decoration shorthand from its longhands, when they can form one.
     fn gap_shorthand(&self, prop: &str) -> Option<(String,bool)> {
         if !gaps::handles(prop) || rabbithole_style::props::gaps::is_longhand(prop) { return None; }
@@ -488,6 +581,9 @@ impl DeclList {
         }
         if rabbithole_style::props::grid_css::longhands(prop).is_some() {
             return self.grid_shorthand(prop).unwrap_or_default();
+        }
+        if prop == "transition" {
+            return self.transition_shorthand().unwrap_or_default();
         }
         if let Some(shorthand) = self.box_shorthand(prop) {
             return shorthand;
@@ -580,6 +676,16 @@ impl DeclList {
                 }
             }
             if emitted { continue; }
+            if TRANSITION_LONGHANDS.contains(&property) {
+                if let Some((v, _)) = self.transition_shorthand().filter(|(_, imp)| imp == important) {
+                    done.extend(TRANSITION_LONGHANDS);
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str("transition: "); out.push_str(&v);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    continue;
+                }
+            }
             if let Some(shorthand) = box_shorthand_of(property) {
                 if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
@@ -625,7 +731,8 @@ impl DeclList {
         let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
         let trig = trigger::shorthand_longhands(prop);
         let timeline = timeline::longhands(prop);
-        self.items.retain(|(k,_,_)| k != prop && !trig.is_some_and(|l| l.contains(&k.as_str())) && !timeline.is_some_and(|l| l.contains(&k.as_str())) && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
+        let transition: &[&str] = if prop == "transition" { &TRANSITION_LONGHANDS } else { &[] };
+        self.items.retain(|(k,_,_)| k != prop && !transition.contains(&k.as_str()) && !trig.is_some_and(|l| l.contains(&k.as_str())) && !timeline.is_some_and(|l| l.contains(&k.as_str())) && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
@@ -845,6 +952,44 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if timeline::handles(name) {
         return timeline::specified(name, tokens);
+    }
+    {
+        // Transition and animation longhands: reject what their grammars do.
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if !wide && !substituted && rabbithole_style::props::anim_valid::valid(name, &parts) == Some(false) {
+            return None;
+        }
+        if !wide && !substituted && name == "animation-name" {
+            let items: Vec<String> = rabbithole_style::values::split_commas(&parts)
+                .iter()
+                .map(|item| match item.as_slice() {
+                    [[Token::Ident(k)]] if k.eq_ignore_ascii_case("none") => "none".to_string(),
+                    [[Token::Ident(k)]] => k.clone(),
+                    [[Token::String(k)]] => animation_name_css(k),
+                    other => other.iter().map(|c| tokens_to_css(c)).collect::<Vec<_>>().join(" "),
+                })
+                .collect();
+            return Some(items.join(", "));
+        }
+        if !wide && !substituted && name == "transition-property" {
+            let items: Vec<String> = rabbithole_style::values::split_commas(&parts)
+                .iter()
+                .map(|item| match item.as_slice() {
+                    [[Token::Ident(k)]] if k.eq_ignore_ascii_case("all") || k.eq_ignore_ascii_case("none") => k.to_ascii_lowercase(),
+                    other => other.iter().map(|c| tokens_to_css(c)).collect::<Vec<_>>().join(" "),
+                })
+                .collect();
+            return Some(items.join(", "));
+        }
+        if !wide && !substituted && matches!(name, "transition-timing-function" | "animation-timing-function") {
+            let items: Vec<String> = rabbithole_style::values::split_commas(&parts)
+                .iter()
+                .map(|item| item.iter().map(|c| rabbithole_style::props::anim_valid::easing_css(c).unwrap_or_else(|| tokens_to_css(c))).collect::<Vec<_>>().join(" "))
+                .collect();
+            return Some(items.join(", "));
+        }
     }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
@@ -2491,6 +2636,17 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
             out
         }
+        "text-decoration-inset" => {
+            let l = |v: &rabbithole_style::Length| match v {
+                rabbithole_style::Length::Percent(p) => format!("{}%", effects::num(*p)),
+                rabbithole_style::Length::Px(x) => px(*x),
+                rabbithole_style::Length::Calc(x, p) if *x == 0.0 => format!("{}%", effects::num(*p)),
+                rabbithole_style::Length::Calc(x, p) => format!("calc({}% + {})", effects::num(*p), px(*x)),
+                _ => "0px".into(),
+            };
+            let (a, b) = s.text_decoration_inset;
+            if a == b { l(&a) } else { format!("{} {}", l(&a), l(&b)) }
+        }
         "outline-offset" => if s.outline_offset_inset { "inset".into() } else { px(s.outline_offset) },
         "flex-grow" => effects::num(s.flex_grow),
         "flex-shrink" => effects::num(s.flex_shrink),
@@ -2606,6 +2762,33 @@ fn physical_border_prop(p: &str, rtl: bool) -> Option<String> {
     matches!(prop, "color" | "style" | "width").then(|| format!("border-{side}-{prop}"))
 }
 
+/// A keyframes name serialized as an identifier (escaped), or as a string
+/// when an identifier would read as a keyword.
+fn animation_name_css(name: &str) -> String {
+    const KEYWORDS: &[&str] = &["none", "default", "initial", "inherit", "unset", "revert", "revert-layer"];
+    if KEYWORDS.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+        return format!("\"{name}\"");
+    }
+    let mut out = String::new();
+    let first = name.chars().next();
+    let needs_hex = |c: char| c.is_ascii_digit();
+    let mut chars = name.chars().peekable();
+    if first.is_some_and(needs_hex) {
+        let c = chars.next().unwrap();
+        out.push_str(&format!("\\{:x} ", c as u32));
+    } else if name.starts_with('-') && name[1..].chars().next().is_some_and(needs_hex) {
+        out.push('-');
+        chars.next();
+        let c = chars.next().unwrap();
+        out.push_str(&format!("\\{:x} ", c as u32));
+    } else if name == "-" {
+        return "\\-".into();
+    }
+    let rest: String = chars.collect();
+    push_escaped_ident(&mut out, &rest);
+    out
+}
+
 /// Computed `transition-*` / `animation-*` longhands for `getComputedStyle`.
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
     let secs = |v: f32| format!("{}s", (v * 1000.0).round() / 1000.0);
@@ -2617,7 +2800,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
         "transition-delay" => list(s.transitions.iter().map(|t| secs(t.delay)).collect(), "0s"),
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
-        "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { a.name.clone() }).collect(), "none"),
+        "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { animation_name_css(&a.name) }).collect(), "none"),
         "animation-duration" => list(s.animations.iter().map(|a| secs(a.duration)).collect(), "0s"),
         "animation-delay" => list(s.animations.iter().map(|a| secs(a.delay)).collect(), "0s"),
         "animation-timing-function" => list(s.animations.iter().map(|a| a.timing.clone()).collect(), "ease"),

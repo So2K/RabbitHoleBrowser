@@ -101,6 +101,7 @@ enum Prop {
     ColumnRuleStyle,
     ColumnFill,
     BorderSpacing,
+    TextDecorationInset,
     BorderCollapse,
     EmptyCells,
     CaptionSide,
@@ -386,7 +387,7 @@ discrete_props![
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
     "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
-    "transform-style",
+    "transform-style", "display",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
     "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "hanging-punctuation", "ime-mode",
@@ -447,6 +448,9 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
 struct DiscreteValue {
     css: String,
     style: Rc<ComputedStyle>,
+    /// `display`: `none` against another value flips at any progress
+    /// strictly between 0 and 1 (CSS Display 3 animation type).
+    display: bool,
 }
 
 impl PartialEq for DiscreteValue {
@@ -541,6 +545,7 @@ const ALL: &[Prop] = &[
     Prop::ColumnRuleStyle,
     Prop::ColumnFill,
     Prop::BorderSpacing,
+    Prop::TextDecorationInset,
     Prop::BorderCollapse,
     Prop::EmptyCells,
     Prop::CaptionSide,
@@ -683,6 +688,7 @@ impl Prop {
             Prop::ColumnRuleStyle => "column-rule-style",
             Prop::ColumnFill => "column-fill",
             Prop::BorderSpacing => "border-spacing",
+            Prop::TextDecorationInset => "text-decoration-inset",
             Prop::BorderCollapse => "border-collapse",
             Prop::EmptyCells => "empty-cells",
             Prop::CaptionSide => "caption-side",
@@ -1235,6 +1241,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         // (Horizontal and vertical spacing interpolate as a pair.)
         BorderSpacing => Val::Radius((Length::Px(s.border_spacing.0), Length::Px(s.border_spacing.1))),
+        TextDecorationInset => Val::Radius(s.text_decoration_inset),
         BorderCollapse => Val::Keyword(s.border_collapse as u8),
         EmptyCells => Val::Keyword(s.empty_cells_hide as u8),
         CaptionSide => Val::Keyword(s.caption_side_bottom as u8),
@@ -1303,7 +1310,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         } else {
             s.background_layers.iter().map(|l| l.position).collect()
         }),
-        Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
+        Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), display: name == "display" }),
     }
 }
 
@@ -1389,6 +1396,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (ColumnFill, Val::Keyword(k)) => s.column_fill_auto = *k != 0,
+        (TextDecorationInset, Val::Radius(p)) => s.text_decoration_inset = *p,
         (BorderSpacing, Val::Radius((h, v))) => {
             let px = |l: &Length| if let Length::Px(x) = l { x.max(0.0) } else { 0.0 };
             s.border_spacing = (px(h), px(v));
@@ -2837,8 +2845,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some((lerp(*x as f32, *y as f32, t) + 0.5).floor() as i32)),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(x)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(y))) => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(*x, *y, t)))
+        (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
@@ -2896,6 +2904,18 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Val::V(*x, *xc)
             } else {
                 Val::V(*y, *yc)
+            }
+        }
+        (Val::Discrete(x), Val::Discrete(y)) if x.display && y.display && (x.css == "none") != (y.css == "none") => {
+            // The value other than `none` shows for 0 < t < 1.
+            if t <= 0.0 {
+                a.clone()
+            } else if t >= 1.0 {
+                b.clone()
+            } else if x.css == "none" {
+                b.clone()
+            } else {
+                a.clone()
             }
         }
         _ => discrete(),
@@ -3060,11 +3080,26 @@ struct Transition {
     easing: Easing,
     timing: String,
     started: bool,
+    /// The longhand a `background-position-x` / `-y` transition was declared
+    /// for (the position animates as one value; events name the longhand).
+    longhand: Option<&'static str>,
+    /// Follows a parent's transition of the same property whose value this
+    /// element inherits: it animates the value but fires no events and is not
+    /// exposed to scripts.
+    hidden: bool,
 }
 
 impl Transition {
+    fn event_name(&self) -> &'static str {
+        self.longhand.unwrap_or_else(|| self.prop.name())
+    }
+
     fn value_at(&self, now: f64) -> Val {
-        let local = self.clock.local(now).unwrap_or(0.0);
+        self.value_with(&self.clock, now)
+    }
+
+    fn value_with(&self, clock: &Clock, now: f64) -> Val {
+        let local = clock.local(now).unwrap_or(0.0);
         let t = ((local - self.delay) / self.duration.max(1e-9)).clamp(0.0, 1.0) as f32;
         interpolate(&self.from, &self.to, ease(&self.easing, t))
     }
@@ -3448,17 +3483,50 @@ impl Engine {
             if let Some(i) = running {
                 // Replaced or no longer transitioned: cancel.
                 let t = page.anim.transitions.remove(i);
-                page.anim.events.push(QueuedEvent { node, ty: "transitioncancel", name: p.name().into(), elapsed: ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32, transition: true });
+                if !t.hidden {
+                    page.anim.events.push(QueuedEvent { node, ty: "transitioncancel", name: t.event_name().into(), elapsed: ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32, transition: true });
+                }
             }
             let Some(spec) = spec else { continue };
             if from == to {
                 continue;
             }
+            // An element without a box before the change (`display: none`)
+            // has no before-change style to transition from.
+            if before.display.is_none() {
+                continue;
+            }
+            // `currentcolor` computes to itself: a border color that stays
+            // `currentcolor` does not change when `color` does.
+            if running.is_none() && is_current_color(before, p) && is_current_color(after, p) {
+                continue;
+            }
+            // A value that only changes because it is inherited from a parent
+            // transitioning the same property starts no transition of its own.
+            // (Or whose font-relative length moves with a `font-size` transition the parent starts in the same change.)
+            let generation = page.anim.generation;
+            let follows = page.doc.parent(node).is_some_and(|parent| {
+                page.anim.transitions.iter().any(|t| {
+                    t.node == parent
+                        && !t.hidden
+                        && ((t.prop == p && t.to == to && t.from == from)
+                            || (t.prop == Prop::FontSize && t.generation == generation && p != Prop::FontSize && !matches!(to, Val::C(_) | Val::Cw(_))))
+                })
+            });
             // Normally only interpolable pairs start a transition.
             if !spec.allow_discrete && !interpolable(&from, &to) {
                 continue;
             }
-            page.anim.events.push(QueuedEvent { node, ty: "transitionrun", name: p.name().into(), elapsed: 0.0, transition: true });
+            let longhand = (p == Prop::BackgroundPosition)
+                .then(|| match spec.property.trim().to_ascii_lowercase().as_str() {
+                    "background-position-x" => Some("background-position-x"),
+                    "background-position-y" => Some("background-position-y"),
+                    _ => None,
+                })
+                .flatten();
+            if !follows {
+                page.anim.events.push(QueuedEvent { node, ty: "transitionrun", name: longhand.unwrap_or(p.name()).into(), elapsed: 0.0, transition: true });
+            }
             page.anim.next_id += 1;
             page.anim.transitions.push(Transition {
                 id: page.anim.next_id,
@@ -3473,6 +3541,8 @@ impl Engine {
                 easing: parse_easing(&spec.timing),
                 timing: spec.timing.clone(),
                 started: false,
+                longhand,
+                hidden: follows,
             });
         }
     }
@@ -3585,7 +3655,9 @@ impl Engine {
         a.transitions.retain(|t| {
             if t.node == node {
                 let elapsed = ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32;
-                ev.push(QueuedEvent { node, ty: "transitioncancel", name: t.prop.name().into(), elapsed, transition: true });
+                if !t.hidden {
+                    ev.push(QueuedEvent { node, ty: "transitioncancel", name: t.event_name().into(), elapsed, transition: true });
+                }
                 false
             } else {
                 true
@@ -3609,8 +3681,17 @@ impl Engine {
 
     fn css_animation_style(&self, page: &Page, node: NodeId, base: &ComputedStyle, now: f64) -> ComputedStyle {
         let mut style = base.clone();
-        for t in page.anim.transitions.iter().filter(|t| t.node == node && !t.clock.idle()) {
-            set(&mut style, t.prop, &t.value_at(now));
+        for t in page.anim.transitions.iter().filter(|t| t.node == node) {
+            // A follower keeps the pace of the parent transition it mirrors
+            // (scripts seek that one).
+            let clock = if t.hidden {
+                page.doc.parent(node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
+            } else {
+                &t.clock
+            };
+            if !clock.idle() {
+                set(&mut style, t.prop, &t.value_with(clock, now));
+            }
         }
         // Composite order: position in `animation-name`.
         let mut anims: Vec<&Animation> = page.anim.animations.iter().filter(|a| a.node == node).collect();
@@ -3812,7 +3893,7 @@ impl Engine {
                 id,
                 node: t.node,
                 transition: true,
-                name: t.prop.name().to_string(),
+                name: t.event_name().to_string(),
                 start_time: t.clock.start,
                 hold_time: t.clock.hold,
                 pending: t.clock.pending,
@@ -3878,7 +3959,7 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| rendered(page, t.node))
+            .filter(|t| !t.hidden && rendered(page, t.node))
             .map(|t| t.id)
             .chain(page.anim.animations.iter().filter(|a| rendered(page, a.node)).map(|a| a.id))
             .collect();
@@ -3897,7 +3978,7 @@ impl Engine {
         let mut node = None;
         if let Some(t) = page.anim.transitions.iter_mut().find(|t| t.id == id) {
             if !t.clock.idle() && clock.idle() {
-                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.prop.name().into(), elapsed: 0.0, transition: true });
+                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.event_name().into(), elapsed: 0.0, transition: true });
             }
             t.clock = clock;
             node = Some(t.node);
@@ -3951,6 +4032,17 @@ impl Engine {
         // Transitions: start / end.
         let mut i = 0;
         while i < page.anim.transitions.len() {
+            let t = &page.anim.transitions[i];
+            if t.hidden {
+                // A follower ends with the parent transition it mirrors.
+                let (node, prop) = (t.node, t.prop);
+                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop));
+                if !alive {
+                    page.anim.transitions.remove(i);
+                    nodes.push(node);
+                    continue;
+                }
+            }
             let t = &mut page.anim.transitions[i];
             nodes.push(t.node);
             let Some(local) = t.clock.local(now) else {
@@ -3959,14 +4051,18 @@ impl Engine {
             };
             if !t.started && local >= t.delay {
                 t.started = true;
-                let (node, name) = (t.node, t.prop.name().to_string());
-                page.anim.events.push(QueuedEvent { node, ty: "transitionstart", name, elapsed: 0.0, transition: true });
+                let (node, name) = (t.node, t.event_name().to_string());
+                if !t.hidden {
+                    page.anim.events.push(QueuedEvent { node, ty: "transitionstart", name, elapsed: 0.0, transition: true });
+                }
             }
             let t = &page.anim.transitions[i];
             if local >= t.delay + t.duration && t.clock.rate > 0.0 {
                 let t = page.anim.transitions.remove(i);
                 page.anim.ended.insert(t.id);
-                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitionend", name: t.prop.name().into(), elapsed: (t.duration / 1000.0) as f32, transition: true });
+                if !t.hidden {
+                    page.anim.events.push(QueuedEvent { node: t.node, ty: "transitionend", name: t.event_name().into(), elapsed: (t.duration / 1000.0) as f32, transition: true });
+                }
             } else {
                 i += 1;
             }
@@ -4035,7 +4131,8 @@ impl Engine {
         let events = std::mem::take(&mut page.anim.events);
         let mut out = ScriptOutcome::default();
         for e in events {
-            if !page.doc.is_connected(e.node) {
+            // (A removed element still gets its cancel events.)
+            if !page.doc.is_connected(e.node) && !e.ty.ends_with("cancel") {
                 continue;
             }
             let init = EventInit {
@@ -4410,6 +4507,33 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
 }
 
 /// Can `a` and `b` be interpolated (not just swapped at 50%)?
+/// The offset of a `vertical-align` that interpolates as a length
+/// (`baseline` is `0px`).
+fn vertical_align_px(v: &rabbithole_style::VerticalAlign) -> Option<f32> {
+    match v {
+        rabbithole_style::VerticalAlign::Baseline => Some(0.0),
+        rabbithole_style::VerticalAlign::Length(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Whether `p` is a color property whose computed value is `currentcolor`
+/// (which computes to itself, so it does not change with `color`).
+fn is_current_color(s: &ComputedStyle, p: Prop) -> bool {
+    use rabbithole_style::GapEntry;
+    let all_current = |list: &[GapEntry<Option<Color>>]| list.iter().all(|e| matches!(e, GapEntry::One(None)));
+    match p {
+        Prop::BorderTopColor | Prop::BorderRightColor | Prop::BorderBottomColor | Prop::BorderLeftColor => {
+            let e = &s.border_color_is_current;
+            [e.top, e.right, e.bottom, e.left][border_side(p)]
+        }
+        Prop::OutlineColor => s.outline_color.is_none(),
+        Prop::ColumnRuleColor => all_current(&rabbithole_style::props::gaps::column_lists(s).2),
+        Prop::RowRuleColor => rabbithole_style::props::gaps::row_color(s).is_none_or(all_current),
+        _ => false,
+    }
+}
+
 fn interpolable(a: &Val, b: &Val) -> bool {
     match (a, b) {
         // (`visibility` interpolates when one end is visible; `hidden` and
@@ -4426,7 +4550,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && lerp_ray(x, y, 0.5).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
+        (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),

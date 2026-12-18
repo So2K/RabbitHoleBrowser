@@ -11,7 +11,11 @@ const TIMING_KW: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-o
 pub fn timing_name(c: &[Token]) -> Option<String> {
     if let Some(kw) = values::ident(c) {
         if TIMING_KW.contains(&kw.as_str()) {
-            return Some(kw);
+            return Some(match kw.as_str() {
+                "step-start" => "steps(1, start)".into(),
+                "step-end" => "steps(1)".into(),
+                _ => kw,
+            });
         }
         return None;
     }
@@ -33,6 +37,10 @@ pub fn timing_name(c: &[Token]) -> Option<String> {
                 .join(" ")
         })
         .collect();
+    // (`end` / `jump-end` is the default step position.)
+    if name == "steps" && args.len() == 2 && matches!(args[1].as_str(), "end" | "jump-end") {
+        return Some(format!("steps({})", args[0]));
+    }
     Some(format!("{name}({})", args.join(", ")))
 }
 
@@ -58,7 +66,12 @@ fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {
                 match kw.as_str() {
                     "normal" => t.allow_discrete = false,
                     "allow-discrete" => t.allow_discrete = true,
-                    _ => t.property = kw,
+                    // (Property names keep their case; `all` / `none` are keywords.)
+                    "all" | "none" => t.property = kw,
+                    _ => t.property = match c {
+                        [Token::Ident(s)] => s.clone(),
+                        _ => kw,
+                    },
                 }
             }
         }
@@ -174,7 +187,7 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
         [Token::Ident(name) | Token::String(name)] => Some(name.clone()),
         _ => None,
     }) {
-        if names.len() == 1 && names[0] == "none" {
+        if comps.len() == 1 && values::is_ident(comps[0], "none") {
             style.animations.clear();
         } else {
             each_animation(style, names, |animation, name| {
@@ -411,16 +424,23 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "transition" => style.transitions = parse_transitions(comps),
         "transition-property" => {
-            if let Some(v) = single_list(comps, |c| values::ident(c)) {
+            let name = |c: &[Token]| match c {
+                [Token::Ident(s)] if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("none") => Some(s.to_ascii_lowercase()),
+                [Token::Ident(s)] => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(v) = single_list(comps, name) {
                 if v.len() == 1 && v[0] == "none" {
                     style.transitions.clear();
+                } else if v.iter().any(|n| n == "none") {
+                    // (`none` cannot be listed with other properties.)
                 } else {
                     each_transition(style, v, |t, p| t.property = p);
                 }
             }
         }
         "transition-duration" => {
-            if let Some(v) = single_list(comps, super::seconds) {
+            if let Some(v) = single_list(comps, |c| super::seconds(c).filter(|s| *s >= 0.0)) {
                 each_transition(style, v, |t, d| t.duration = d);
             }
         }
@@ -445,9 +465,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
-            // (`auto` is the initial duration: no scroll timeline is
-            // supported for it to resolve against, so it is 0.)
-            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { super::seconds(c) }) {
+            // (`auto` is the initial duration; it is 0s for time-based animations.)
+            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { super::seconds(c).filter(|s| *s >= 0.0) }) {
                 each_animation(style, v, |a, d| a.duration = d);
             }
         }

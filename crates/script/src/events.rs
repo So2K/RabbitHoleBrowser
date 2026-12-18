@@ -186,9 +186,10 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             realm.define_property(id, "relatedTarget", related, ACC);
         }
         Some(EventDetail::Animation { name, elapsed, pseudo, transition }) => {
-            realm.define_property(id, if *transition { "propertyName" } else { "animationName" }, Value::str(name), ACC);
-            realm.define_property(id, "elapsedTime", Value::Number(*elapsed as f64), ACC);
-            realm.define_property(id, "pseudoElement", Value::str(pseudo), ACC);
+            // (Read by the prototype getters of AnimationEvent / TransitionEvent.)
+            realm.define_property(id, if *transition { "__propertyName" } else { "__animationName" }, Value::str(name), HIDDEN);
+            realm.define_property(id, "__elapsedTime", Value::Number(*elapsed as f64), HIDDEN);
+            realm.define_property(id, "__pseudoElement", Value::str(pseudo), HIDDEN);
         }
         Some(EventDetail::Wheel { .. }) | Some(EventDetail::None) | None => {}
     }
