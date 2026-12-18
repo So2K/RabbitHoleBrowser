@@ -6,6 +6,27 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.76
+
+Tiled rendering is on by default. Pages are painted in tiles, and after a
+change only the damaged tiles are repainted and copied to the window, so
+scrolling and small animations cost less. On desktop, fixed, sticky and
+scrolling parts of a page are tiled as separate layers. The "Tiled
+rendering" switch in Settings turns it off for tabs opened afterwards;
+`RH_TILES=0` (on Android, the `debug.rabbithole.tiles` property set to 0)
+turns it off regardless of the setting.
+
+Fixes found while testing tiled rendering: clicks on fixed or sticky frames
+from another site reach the frame again after the page has scrolled, and an
+animated element over a fixed header no longer makes every frame copy the
+whole canvas. One more CSS reference test passes (`ch` units in vertical
+writing mode).
+
+Correction to 0.2.75: its notes said that, in our tests, pages with many
+embeds no longer had their renderer killed by Android. That was too
+optimistic. On a phone with 4 GB of memory, a page with 12 embeds still has
+its renderer killed when it reaches about 1.6 GB.
+
 ## 0.2.75
 
 Decorative animations inside embedded frames you have not interacted with
