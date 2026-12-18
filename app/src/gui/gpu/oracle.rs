@@ -743,3 +743,8 @@ fn moving_an_animated_layer_uploads_nothing_after_the_first_frame() {
         assert_eq!(s.uploads, 0, "move {tx} fade {op}");
     }
 }
+
+// Real GL against the same fixtures (skipped where no GL context can be made).
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "gl_harness.rs"]
+mod gl_harness;

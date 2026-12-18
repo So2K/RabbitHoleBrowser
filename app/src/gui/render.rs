@@ -34,7 +34,10 @@ impl App {
         // can wait for the window's lock while a frame is being queued).
         #[cfg(target_os = "android")]
         let resize = self.surface_geometry != Some((nw, nh));
-        #[cfg(not(target_os = "android"))]
+        // Desktop: softbuffer leaves the window to the GPU presenter while that is on.
+        #[cfg(all(unix, not(target_os = "android")))]
+        let resize = !self.gpu_desktop.wanted();
+        #[cfg(not(any(target_os = "android", all(unix, not(target_os = "android")))))]
         let resize = true;
         if resize {
             if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
@@ -62,7 +65,9 @@ impl App {
         // present thread, the canvas holds only the chrome.
         #[cfg(target_os = "android")]
         let scene = if threaded { self.gpu_scene(w, h) } else { None };
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(unix, not(target_os = "android")))]
+        let scene = if self.gpu_desktop.wanted() { self.gpu_scene(w, h) } else { None };
+        #[cfg(not(any(target_os = "android", all(unix, not(target_os = "android")))))]
         let scene: Option<super::gpu::ui::SceneJob> = None;
         let on_gpu = scene.is_some();
         let mut picture = self.paint_scene(w, h, on_gpu);
@@ -79,6 +84,33 @@ impl App {
                     return;
                 }
                 self.presenter.set_scene(None);
+            }
+        }
+        // Desktop: the GL surface of the window, when the GPU presenter is on.
+        #[cfg(all(unix, not(target_os = "android")))]
+        if self.gpu_desktop.wanted() {
+            if let Some(window) = self.window.clone() {
+                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let size = (w as usize, h as usize);
+                let key = [size.0, size.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &v| (acc ^ v as u64).wrapping_mul(0x100_0000_01b3));
+                let skip = scene.as_ref().and_then(|s| s.page_rows());
+                let dirty = self.present_damage.diff_skipping(&self.canvas.data, size.0, size.1, key, skip);
+                let input = super::gpu::desktop::FrameInput { canvas: &self.canvas.data, size, bg, dirty, scene: scene.as_ref() };
+                let present = perf::timer(Counter::PresentNs);
+                let shown = self.gpu_desktop.present(&window, &input);
+                drop(present);
+                if shown {
+                    if let Some((timing, path)) = picture { timing.composited(path); }
+                    self.log_video_summary();
+                    return;
+                }
+                // What the window shows is unknown: the CPU present is whole.
+                self.present_damage.reset();
+                if !resize {
+                    if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
+                        return;
+                    }
+                }
             }
         }
         // Not queued: the page the GPU would have drawn is painted now.
