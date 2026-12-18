@@ -1471,9 +1471,8 @@ impl Worker {
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
             if page.has_scripts() {
-                for ev in ["beforeunload", "pagehide", "unload"] {
-                    let _ = self.engine.dispatch_window_event(page, ev);
-                }
+                let _ = self.engine.dispatch_window_event(page, "beforeunload");
+                self.engine.unload_page(page);
             }
         }
         self.generation += 1;

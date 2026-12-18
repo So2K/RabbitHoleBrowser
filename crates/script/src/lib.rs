@@ -1715,7 +1715,10 @@ impl Drop for ScriptHost {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }
-        for pending in &self.state.borrow().pending_fetches { if let Some(token) = &pending.cancellation { token.set(true); } }
+        for pending in &mut self.state.borrow_mut().pending_fetches {
+            if let Some(token) = &pending.cancellation { token.set(true); }
+            pending.detach_for_unload();
+        }
         drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);
     }

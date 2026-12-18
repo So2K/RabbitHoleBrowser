@@ -1174,13 +1174,72 @@ impl Engine {
         }
     }
 
+    /// A document leaves its browsing context (its iframe was removed or it
+    /// is being replaced): fire `pagehide` and `unload` at it and at the
+    /// documents nested in it. Requests its handlers start with `keepalive`
+    /// outlive the document.
+    pub(crate) fn unload_document(&self, parent: &mut Page, child: &mut Page) {
+        let _ancestor = AncestorGuard::push(parent);
+        self.unload_tree(child);
+    }
+
+    /// `pagehide` and `unload` of the documents that left `page`'s frames,
+    /// queued while one of its scripts was still running.
+    pub(crate) fn unload_leaving_documents(&self, page: &mut Page) {
+        for (mut child, frames) in std::mem::take(&mut page.script.leaving) {
+            self.unload_document(page, &mut child);
+            let mut registry = self.frames.borrow_mut();
+            for id in frames {
+                registry.remove_tree(id);
+            }
+        }
+    }
+
+    /// A top-level document is being left (navigation, close): `pagehide`
+    /// and `unload` at it and then at the documents of its frames.
+    pub fn unload_page(&self, page: &mut Page) {
+        if !page.script.leaving.is_empty() && page.has_scripts() {
+            self.unload_leaving_documents(page);
+        }
+        if page.has_scripts() {
+            for event in ["pagehide", "unload"] {
+                let _ = self.dispatch_window_event(page, event);
+            }
+        }
+        for i in 0..page.frames.children.len() {
+            self.with_child(page, i, |child| self.unload_tree(child));
+        }
+    }
+
+    fn unload_tree(&self, page: &mut Page) {
+        let _detached = DetachedFrameGuard::push(page);
+        if !page.script.leaving.is_empty() && page.has_scripts() {
+            self.unload_leaving_documents(page);
+        }
+        if page.has_scripts() {
+            for event in ["pagehide", "unload"] {
+                let _ = self.dispatch_window_event(page, event);
+            }
+        }
+        for i in 0..page.frames.children.len() {
+            self.with_child(page, i, |child| self.unload_tree(child));
+        }
+    }
+
     pub(crate) fn retire_detached_frames(&self, page: &mut Page) {
         for node in page.doc.take_detached_frame_owners() {
             let Some(index) = Self::child_index(page, node) else { continue };
-            let frame = page.frames.children.remove(index);
+            let mut frame = page.frames.children.remove(index);
+            // A document that unloads stays in the registry until then.
+            let unloads = frame.page.is_some();
+            if let Some(child) = frame.page.take() {
+                page.script.leaving.push((child, vec![frame.id]));
+            }
             {
                 let mut registry = self.frames.borrow_mut();
-                registry.remove_tree(frame.id);
+                if !unloads {
+                    registry.remove_tree(frame.id);
+                }
                 if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
                     owner.children.retain(|&id| id != frame.id);
                 }
@@ -1253,19 +1312,27 @@ impl Engine {
         let lazy_base = if scan.uses_fallback_base { page.frames.lazy_history_base.as_deref().cloned() } else { None };
         let iframes = scan.nodes.clone();
         let sources = scan.sources.clone();
-        let mut reg = self.frames.borrow_mut();
-        // Removed iframes drop their browsing context.
-        let before = page.frames.children.len();
-        page.frames.children.retain(|c| {
-            let keep = iframes.contains(&c.node);
-            if !keep {
-                page.doc.untrack_frame_owner(c.node);
-                if c.remote.is_some() && c.image.is_some() { page.images.remove(&c.node); }
-                reg.remove_tree(c.id);
+        // Removed iframes unload and drop their browsing context.
+        let mut gone = Vec::new();
+        let mut k = 0;
+        while k < page.frames.children.len() {
+            if iframes.contains(&page.frames.children[k].node) {
+                k += 1;
+            } else {
+                gone.push(page.frames.children.remove(k));
             }
-            keep
-        });
-        let mut changed = before != page.frames.children.len();
+        }
+        let mut changed = !gone.is_empty();
+        for mut c in gone {
+            page.doc.untrack_frame_owner(c.node);
+            if c.remote.is_some() && c.image.is_some() { page.images.remove(&c.node); }
+            match c.page.take() {
+                // Gone from the registry only after its `unload`.
+                Some(child) => page.script.leaving.push((child, vec![c.id])),
+                None => self.frames.borrow_mut().remove_tree(c.id),
+            }
+        }
+        let mut reg = self.frames.borrow_mut();
         for (&node, source) in iframes.iter().zip(sources) {
             match page.frames.children.iter_mut().find(|c| c.node == node) {
                 Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
@@ -2195,14 +2262,20 @@ impl Engine {
         // A mature response commits the document before its first parser
         // script. While that script calls back into its parent, lookups
         // reach this Page through DETACHED instead of the previous Page.
+        let was_initial = page.frames.children[i].initial_document;
         if let Some(old) = page.frames.children[i].page.take() {
-            let mut reg = self.frames.borrow_mut();
-            for descendant in &old.frames.children {
-                reg.remove_tree(descendant.id);
-            }
-            drop(reg);
+            let descendants: Vec<u64> = old.frames.children.iter().map(|d| d.id).collect();
             if let Some(host) = page.script.host.as_mut() {
                 host.forget_frame_document(id);
+            }
+            if was_initial {
+                let mut reg = self.frames.borrow_mut();
+                for descendant in descendants {
+                    reg.remove_tree(descendant);
+                }
+            } else {
+                // The old document unloads once no script of this page runs.
+                page.script.leaving.push((old, descendants));
             }
         }
         {

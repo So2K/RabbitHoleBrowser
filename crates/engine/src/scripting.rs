@@ -51,6 +51,10 @@ impl Default for DialogPolicy {
 pub struct ScriptState {
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
+    /// Documents that left this page's frames (iframe removed or replaced)
+    /// and still owe their `pagehide` and `unload`: run once no script of
+    /// this page is on the stack.
+    pub(crate) leaving: Vec<(Box<Page>, Vec<u64>)>,
     frame_task_scope: OnceCell<Rc<()>>,
     /// The agent of `host`'s realm, also while the host runs (taken out of
     /// `host`): same-origin frames created meanwhile join it.
@@ -2795,6 +2799,9 @@ impl Engine {
                 eprintln!("[settle-engine] restyle done in {:?}", t.elapsed());
             }
             out.relayout = true;
+        if !page.script.leaving.is_empty() && page.script.host.is_some() {
+            self.unload_leaving_documents(page);
+        }
         } else if page.incr.dirty() {
             // Layout was flushed for a script query; finish the display list.
             self.relayout_only(page);

@@ -2021,6 +2021,18 @@ pub(crate) struct PendingFetch {
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     _abort: Option<AbortOnDrop>,
+    /// A keepalive request: it outlives the document that made it.
+    pub(crate) survives_unload: bool,
+}
+impl PendingFetch {
+    /// The document is going away: a keepalive request keeps going.
+    pub(crate) fn detach_for_unload(&mut self) {
+        if self.survives_unload {
+            if let Some(abort) = self._abort.take() {
+                std::mem::forget(abort);
+            }
+        }
+    }
 }
 /// Cancels a request that is still waiting for its response head when the
 /// page stops caring about it.
@@ -2363,6 +2375,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             return Ok(Value::Object(p));
         }
     }
+    let survives_unload = keepalive;
     let keepalive = match reserve_keepalive(&request, keepalive) {
         Ok(reservation) => reservation,
         Err(()) => {
@@ -2400,7 +2413,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if debug_fetch() {
                 eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
             }
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, csp_guard, _abort: abort });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, csp_guard, _abort: abort, survives_unload });
             return Ok(Value::Object(p));
         }
     }
@@ -3763,7 +3776,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)) });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)), survives_unload: false });
                 return Ok(Value::Undefined);
             }
         }
