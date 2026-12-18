@@ -35,7 +35,7 @@
     get duration() { return this[S].duration; }
     get id() { return this[S].id; }
     get navigationId() { return this[S].navigationId; }
-    toJSON() { if (!this || typeof this !== 'object' || !this[S]) throw new TypeError("Illegal invocation"); const o = {}; for (let p = Object.getPrototypeOf(this); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) { const d = Object.getOwnPropertyDescriptor(p, k); if (d.get && !(k in o)) { const v = this[k]; if (typeof v !== 'function' && typeof v !== 'object' || v === null || k === 'detail') o[k] = v; } } return o; }
+    toJSON() { if (!this || typeof this !== 'object' || !this[S]) throw new TypeError("Illegal invocation"); const o = {}; for (let p = Object.getPrototypeOf(this); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) { const d = Object.getOwnPropertyDescriptor(p, k); if (d.get && !(k in o)) { const v = this[k]; if (typeof v !== 'function' && typeof v !== 'object' || v === null || k === 'detail' || k === 'intersectionRect') o[k] = v; } } return o; }
   }
   tag(PerformanceEntry, 'PerformanceEntry');
   function entry(C, data) {
@@ -374,6 +374,8 @@
   const allSupported = () => (SUPPORTED_EXTRA.length ? SUPPORTED.concat(SUPPORTED_EXTRA) : SUPPORTED);
   const dropCounts = { resource: 0 };
   const longTasks = [];
+  const elementEntries = [];
+  const sideBuffers = { longtask: longTasks, element: elementEntries };
   const droppedSum = (types) => { let n = 0; for (const t of types) n += dropCounts[t] || 0; return n; };
   noteDropped = (type, n) => {
     dropCounts[type] = (dropCounts[type] || 0) + n;
@@ -414,7 +416,7 @@
         st.mode = 'single';
         st.types.add(type);
         if (options.buffered) {
-          const buffered = type === 'resource' ? resourceBuffer.slice() : type === 'longtask' ? longTasks.slice() : entries.filter((e) => e.entryType === type);
+          const buffered = type === 'resource' ? resourceBuffer.slice() : sideBuffers[type] ? sideBuffers[type].slice() : entries.filter((e) => e.entryType === type);
           if (buffered.length) { st.queue.push(...buffered); if (!st.scheduled) { st.scheduled = true; setTimeout(() => deliver(this), 0); } }
         }
       }
@@ -497,7 +499,7 @@
         else if (tn === 'svg' && el.namespaceURI === 'http://www.w3.org/2000/svg') contentful = !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject');
         else if (tn === 'input' || tn === 'textarea') contentful = /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '';
         if (!contentful && (/url\(/.test(cs.content) || /url\(/.test(cs.backgroundImage) || /url\(/.test(cs.borderImageSource) || /url\(/.test(cs.maskImage || cs.webkitMaskImage || ''))) contentful = document.readyState === 'complete';
-        if (contentful && inDoc(el.getBoundingClientRect())) return { fp: true, fcp: true };
+        if (contentful && inDoc(el === root || el === body ? { left: 0, top: 0, right: dw, bottom: dh, width: dw, height: dh } : el.getBoundingClientRect())) return { fp: true, fcp: true };
         // Text directly inside the element.
         for (let n = el.firstChild; n; n = n.nextSibling) {
           if (n.nodeType === 3 && /\S/.test(n.data.replace(/\u00a0/g, 'x')) && !transparentText(cs)) {
@@ -567,7 +569,7 @@
         return v;
       };
       const clip = (r) => { const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0); return w > 0 && h > 0 ? w * h : 0; };
-      const now = nativeNow();
+      const now = frameTime;
       const els = body.querySelectorAll('*');
       const limit = Math.min(els.length, 3000);
       let cand = null;
@@ -660,7 +662,9 @@
       const t = frameTime;
       for (const el of els) {
         const cs = g.getComputedStyle(el);
-        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0) continue;
+        let hiddenUp = cs.visibility === 'hidden';
+        for (let a = el; a && !hiddenUp; a = a.parentElement) { const c = g.getComputedStyle(a); hiddenUp = c.display === 'none' || parseFloat(c.opacity) <= 0; }
+        if (hiddenUp) continue;
         const r = el.getBoundingClientRect();
         const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
         if (!(w > 0 && h > 0)) continue;
@@ -668,16 +672,16 @@
         if (el.localName === 'img') {
           if (!(el.complete && el.naturalWidth > 0)) continue;
           url = el.currentSrc || el.src; nw = el.naturalWidth; nh = el.naturalHeight; kind = 'image-paint'; key = 'img:' + url;
-        } else if (/url\(/.test(cs.backgroundImage) && document.readyState === 'complete') {
-          const m = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*))\s*\)/.exec(cs.backgroundImage);
-          url = m ? (m[1] ?? m[2] ?? m[3]) : ''; kind = 'image-paint'; key = 'bg:' + url;
         } else if ([...el.childNodes].some((n) => n.nodeType === 3 && /\S/.test(n.data))) {
           kind = 'text-paint'; key = 'text';
         } else continue;
         if (reported.get(el) === key) continue;
         reported.set(el, key);
         const rect = new g.DOMRectReadOnly(Math.max(r.left, 0), Math.max(r.top, 0), w, h);
-        record(entry(PerformanceElementTiming, { name: kind, entryType: 'element', startTime: t, renderTime: t, loadTime: kind === 'text-paint' ? 0 : t, intersectionRect: rect, identifier: el.getAttribute('elementtiming'), naturalWidth: nw, naturalHeight: nh, id: el.id, element: el, url }));
+        const ee = entry(PerformanceElementTiming, { name: kind, entryType: 'element', startTime: t, renderTime: t, loadTime: kind === 'text-paint' ? 0 : t, intersectionRect: rect, identifier: el.getAttribute('elementtiming'), naturalWidth: nw, naturalHeight: nh, id: el.id, element: el, url });
+        if (elementEntries.length >= 150) elementEntries.shift();
+        elementEntries.push(ee);
+        for (const o of observers) if (o[S].types.has('element')) { o[S].queue.push(ee); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
       }
       return false;
     });
