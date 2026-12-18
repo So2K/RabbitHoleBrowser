@@ -1639,7 +1639,9 @@ impl Loader {
         // Only fetch families that some element actually asks for. (Styles
         // mostly repeat their neighbours' family lists: skip repeats.)
         let mut used: HashSet<String> = HashSet::new();
-        let mut last: Option<&Vec<String>> = None;
+        // The (weight, italic) pairs each family is asked for.
+        let mut used_styles: HashMap<String, HashSet<(u16, bool)>> = HashMap::new();
+        let mut last: Option<(&Vec<String>, u16, bool)> = None;
         for s in styles
             .styles
             .iter()
@@ -1647,12 +1649,15 @@ impl Loader {
             .chain(styles.before.iter().flatten())
             .chain(styles.after.iter().flatten())
         {
-            if last.is_some_and(|l| *l == s.font_family_list) {
+            let italic = s.font_style == rabbithole_style::FontStyle::Italic;
+            if last.is_some_and(|(l, w, i)| *l == s.font_family_list && w == s.font_weight && i == italic) {
                 continue;
             }
-            last = Some(&s.font_family_list);
+            last = Some((&s.font_family_list, s.font_weight, italic));
             for f in &s.font_family_list {
-                used.insert(f.trim_matches('"').to_ascii_lowercase());
+                let name = f.trim_matches('"').to_ascii_lowercase();
+                used_styles.entry(name.clone()).or_default().insert((s.font_weight, italic));
+                used.insert(name);
             }
         }
         // Characters the page shows (text and generated content), so faces
@@ -1711,10 +1716,71 @@ impl Loader {
         let mut picked: Vec<(FontFace, Url)> = Vec::new();
         let mut credentialed: HashSet<String> = HashSet::new();
         let mut integrity: HashMap<String, String> = HashMap::new();
-        for face in &styles.font_faces {
+        // Font services declare every weight of a family (a dozen or more
+        // faces per family). When the faces in use do not fit the budget,
+        // fetch only those that match a weight and style the page asks for,
+        // so the families declared last (icon fonts) are reached.
+        let candidates = styles.font_faces.iter().filter(|f| {
+            let family = f.family.to_ascii_lowercase();
+            also.is_some_and(|a| a.contains(&family)) || (used.contains(&family) && covers(&f.unicode_range))
+        });
+        let needed: Option<HashSet<usize>> = (candidates.count() > self.max_fonts).then(|| {
+            let mut keep = HashSet::new();
+            for (i, face) in styles.font_faces.iter().enumerate() {
+                let family = face.family.to_ascii_lowercase();
+                if also.is_some_and(|a| a.contains(&family)) || !used.contains(&family) {
+                    keep.insert(i);
+                }
+            }
+            for (family, wanted) in &used_styles {
+                let faces: Vec<usize> = (0..styles.font_faces.len()).filter(|&i| styles.font_faces[i].family.eq_ignore_ascii_case(family) && covers(&styles.font_faces[i].unicode_range)).collect();
+                for &(weight, italic) in wanted {
+                    // Style first, then the weight nearest by the CSS rules.
+                    let same: Vec<usize> = faces.iter().copied().filter(|&i| styles.font_faces[i].italic == italic).collect();
+                    let pool = if same.is_empty() { &faces } else { &same };
+                    let w = |i: usize| styles.font_faces[i].weight;
+                    let rank = |i: usize| -> (u8, i32) {
+                        let (lo, hi) = w(i);
+                        let (lo, hi) = (lo as i32, hi as i32);
+                        let want = weight as i32;
+                        if lo <= want && want <= hi {
+                            return (0, 0);
+                        }
+                        let above = lo > want;
+                        let dist = if above { lo - want } else { want - hi };
+                        // 400..=500 look up to 500 first, then below; light
+                        // weights look below first; heavy ones above first.
+                        let group = if (400..=500).contains(&weight) {
+                            if above && lo <= 500 { 1 } else if !above { 2 } else { 3 }
+                        } else if weight < 400 {
+                            if !above { 1 } else { 2 }
+                        } else if above {
+                            1
+                        } else {
+                            2
+                        };
+                        (group, dist)
+                    };
+                    if let Some(&best) = pool.iter().min_by_key(|&&i| rank(i)) {
+                        keep.insert(best);
+                        // Faces split by `unicode-range` share a weight.
+                        for &i in pool.iter() {
+                            if styles.font_faces[i].weight == styles.font_faces[best].weight {
+                                keep.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+            keep
+        });
+        for (index, face) in styles.font_faces.iter().enumerate() {
             let family = face.family.to_ascii_lowercase();
             let forced = also.is_some_and(|a| a.contains(&family));
             if !forced && (!used.contains(&family) || !covers(&face.unicode_range)) {
+                continue;
+            }
+            if needed.as_ref().is_some_and(|keep| !keep.contains(&index)) {
                 continue;
             }
             if skip(face) {
