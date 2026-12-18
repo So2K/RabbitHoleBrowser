@@ -2819,3 +2819,12 @@ fn min_width_fit_content_length_contributes_its_clamped_size() {
     let o = fx.find(&t, "div")[0];
     assert!((o.rect.w - 100.0).abs() < 0.01, "outer width {}", o.rect.w);
 }
+
+#[test]
+fn stretched_replaced_box_beside_a_float_keeps_its_ratio() {
+    let html = "<div style='width:200px'><div style='float:left;width:100px;height:100px'></div><img id=i width=1 height=1 style='display:block;width:stretch'></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let i = fx.find(&t, "img")[0];
+    assert!((i.rect.w - 100.0).abs() < 0.01 && (i.rect.h - 100.0).abs() < 0.01, "{:?}", i.rect);
+}

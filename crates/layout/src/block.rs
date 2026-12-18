@@ -1102,7 +1102,7 @@ impl<'a> Layouter<'a> {
         if b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto() {
             mode = WidthMode::ShrinkToFit;
         }
-        let (mut content_w, ml, mr, replaced_h) = if b.formatting == Formatting::TableWrapper {
+        let (mut content_w, ml, mr, mut replaced_h) = if b.formatting == Formatting::TableWrapper {
             // The wrapper is as wide as its table; auto margins center it.
             let avail = cbw - ml.unwrap_or(0.0) - mr.unwrap_or(0.0);
             let w = self.wrapped_table_width(b, avail, mode);
@@ -1169,6 +1169,14 @@ impl<'a> Layouter<'a> {
             }
         }
 
+        // A replaced box stretched to the space beside floats keeps its
+        // ratio at the narrower width.
+        if b.kind == BoxKind::Image && rabbithole_style::is_stretch(style.width) && replaced_h.is_some() {
+            let (w2, h2) = self.replaced_size(b, Some(content_w + pb_h + ml + mr), cb.height, pb_h);
+            if (w2 - content_w).abs() < 0.5 {
+                replaced_h = Some(h2);
+            }
+        }
         b.rect = Rect::new(x, y, content_w + pb_h, 0.0);
         b.content_rect = Rect::new(x + bw.left + pad.left, y + bw.top + pad.top, content_w, 0.0);
 
