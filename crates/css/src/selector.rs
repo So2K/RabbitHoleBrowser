@@ -796,6 +796,10 @@ impl<'a> SelectorParser<'a> {
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
+                        // (A view transition pseudo-element missing its argument.)
+                        if lname.starts_with("view-transition") {
+                            self.vt_seen = true;
+                        }
                     }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
@@ -1002,8 +1006,8 @@ impl<'a> SelectorParser<'a> {
                     "has" => {
                         let mut sub = self.subparser(inner);
                         sub.in_has = true;
-                        let list = sub.parse_relative_list()?;
-                        if sub.vt_seen || sub.unknown_pseudo {
+                        let list = sub.parse_relative_list();
+                        if sub.vt_seen {
                             return None;
                         }
                         Pseudo::Has(list)
@@ -1070,14 +1074,12 @@ impl<'a> SelectorParser<'a> {
     }
 
     /// `:has()` argument: a list of relative selectors (`> a`, `+ b`, `c`).
-    /// `:has()` takes an unforgiving relative selector list: any invalid
-    /// part, or an empty list, makes the whole selector invalid.
-    fn parse_relative_list(&mut self) -> Option<Vec<(Combinator, Selector)>> {
+    fn parse_relative_list(&mut self) -> Vec<(Combinator, Selector)> {
         let mut list = Vec::new();
         loop {
             self.skip_ws();
             if self.peek().is_none() {
-                return None;
+                break;
             }
             let comb = match self.peek() {
                 Some(Token::Delim('>')) => {
@@ -1095,9 +1097,23 @@ impl<'a> SelectorParser<'a> {
                 _ => Combinator::Descendant,
             };
             self.skip_ws();
+            let start = self.pos;
             match self.parse_complex() {
                 Some(s) => list.push((comb, s)),
-                None => return None,
+                None => {
+                    while let Some(t) = self.peek() {
+                        if *t == Token::Comma {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    // A dropped part that names a view transition
+                    // pseudo-element makes the whole selector invalid.
+                    let dropped = &self.toks[start..self.pos];
+                    if dropped.windows(3).any(|w| matches!(w, [Token::Colon, Token::Colon, Token::Ident(n) | Token::Function(n)] if n.to_ascii_lowercase().starts_with("view-transition"))) {
+                        self.vt_seen = true;
+                    }
+                }
             }
             self.skip_ws();
             if self.peek() == Some(&Token::Comma) {
@@ -1106,11 +1122,7 @@ impl<'a> SelectorParser<'a> {
                 break;
             }
         }
-        self.skip_ws();
-        if self.peek().is_some() {
-            return None;
-        }
-        Some(list)
+        list
     }
 
     fn parse_list_forgiving(&mut self) -> Vec<Selector> {
@@ -2510,8 +2522,8 @@ mod tests {
     }
 
     #[test]
-    fn has_is_not_forgiving() {
-        for s in [":has()", ":has(,a)", ":has(a,)", ":has(::view-transition-group)", ":has(::view-transition-group(default))", ":has(a, ::foo)"] {
+    fn has_rejects_view_transition_pseudo_elements() {
+        for s in [":has(::view-transition-group)", ":has(::view-transition-group(default))", ":has(a, ::view-transition-old())", ":has(::view-transition)"] {
             assert!(SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().is_none(), "{s}");
         }
         parse(":has(a, > b)");
