@@ -51,7 +51,6 @@ fn a_tick_that_only_moves_the_promoted_element_keeps_the_painted_canvas() {
     e.set_compositor_layers(&mut p, true);
     step(&e, &mut p);
     assert!(!e.only_animation_changed(&mut p), "nothing was painted yet");
-    // ... and one that animates its width makes a tick more than the compositor's.
 
     e.mark_painted(&mut p, (0.0, 0.0));
     let before = p.display_list.animated[0].values(&p.display_list.items).unwrap();
