@@ -124,7 +124,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
         }),
         Some(EventDetail::Pointer(p)) => Some(MouseFields {
             x: p.x, y: p.y, button: p.button as i32, buttons: p.buttons as u32,
-            mods: (p.ctrl, p.shift, p.alt, p.meta), count: 0.0, pointer_id: p.pointer_id, pointer_type: p.pointer_type, primary: p.primary, pressure: p.pressure, width: p.width, height: p.height,
+            mods: (p.ctrl, p.shift, p.alt, p.meta), count: f64::from(p.count), pointer_id: p.pointer_id, pointer_type: p.pointer_type, primary: p.primary, pressure: p.pressure, width: p.width, height: p.height,
         }),
         _ => None,
     };
@@ -233,9 +233,6 @@ struct MouseFields {
 fn create_touch_lists(realm: &mut Realm, id: ObjectId, t: &crate::TouchDetail) {
     let _event = realm.root_object(id);
     let (sx, sy) = with_env(|env| env.scroll());
-    for (k, v) in [("ctrlKey", t.ctrl), ("shiftKey", t.shift), ("altKey", t.alt), ("metaKey", t.meta)] {
-        realm.define_property(id, k, Value::Bool(v), ACC);
-    }
     realm.define_property(id, "detail", Value::Number(0.0), ACC);
     let mut roots = Vec::new();
     let mut lists = Vec::new();
@@ -259,6 +256,9 @@ fn create_touch_lists(realm: &mut Realm, id: ObjectId, t: &crate::TouchDetail) {
         roots.push(realm.root_object(array));
         lists.push(Value::Object(array));
     }
+    let mods = realm.new_array(vec![Value::Bool(t.ctrl), Value::Bool(t.shift), Value::Bool(t.alt), Value::Bool(t.meta)]);
+    roots.push(realm.root_object(mods));
+    lists.push(Value::Object(mods));
     let factory = state().borrow().factories.get("touchEvent").cloned();
     if let Some(factory) = factory {
         let _ = realm.call(factory, Value::Object(id), &lists);

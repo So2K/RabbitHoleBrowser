@@ -271,6 +271,8 @@ pub struct PointerDetail {
     /// Contact size in CSS px.
     pub width: f32,
     pub height: f32,
+    /// `UIEvent.detail` (the click count of a compatibility `click`).
+    pub count: u8,
 }
 
 /// One contact in a `TouchEvent` list.
