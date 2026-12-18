@@ -787,7 +787,7 @@ impl<'a> Layouter<'a> {
         }
         LayoutTree {
             root,
-            width: vp_w.max(max_r.min(vp_w * 4.0)),
+            width: vp_w.max(max_r.min(100_000.0)),
             height: doc_h,
             viewport: (vp_w, vp_h),
             uses_counters,
@@ -3396,7 +3396,7 @@ fn inline_containing_blocks(b: &LayoutBox) -> HashMap<rabbithole_dom::NodeId, Re
 /// Union of a box's border box, its fragments and its descendants
 /// (respecting clips) — the area it occupies for scroll-size purposes.
 pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
-    content_bounds_scoped(b, true, true)
+    content_bounds_scoped(b, true, true, true, MarginArea::Exact)
 }
 
 /// Is `c` in flow, or an out-of-flow box whose containing block is inside
@@ -3419,13 +3419,58 @@ fn contained_out_of_flow(c: &LayoutBox, abs_in: bool, fixed_in: bool) -> bool {
     }
 }
 
+/// The area of a box that counts as its scrollable overflow.
+#[derive(Clone, Copy)]
+enum MarginArea {
+    /// The border box.
+    None,
+    /// The margin box united with the border box (a negative margin does not shrink it).
+    Union,
+    /// The margin box.
+    Exact,
+}
+
+impl MarginArea {
+    /// The area of the children of a box with `style`: flex and grid items
+    /// count with their margin area (laid out turned, in a vertical writing
+    /// mode, their margins are not kept per physical side: those use
+    /// `otherwise` united with the border box, as the rest do), else `otherwise`.
+    fn of_items(style: &rabbithole_style::ComputedStyle, otherwise: MarginArea) -> MarginArea {
+        use rabbithole_style::Display;
+        let items = matches!(style.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+        match (items, style.writing_mode.is_vertical()) {
+            (true, false) => MarginArea::Exact,
+            (true, true) => MarginArea::Union,
+            _ => otherwise,
+        }
+    }
+
+    fn of(self, b: &LayoutBox, transformed: bool) -> Rect {
+        match self {
+            _ if transformed => b.rect,
+            MarginArea::None => b.rect,
+            MarginArea::Union => b.rect.union(&b.margin_rect()),
+            MarginArea::Exact => b.margin_rect(),
+        }
+    }
+}
+
 /// [`content_bounds`] of a descendant of a scroll container, leaving out
 /// out-of-flow boxes whose containing block is outside the container.
-fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool) -> Rect {
+///
+/// `margin`: which area of the box counts (the margin areas of flex and grid
+/// items do, as written; the children of a scroll container add theirs
+/// without ever shrinking their border box; those of deeper boxes collapse
+/// or stay inside their parent, unless `nested`).
+fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bool, margin: MarginArea) -> Rect {
     // A transformed box contributes its transformed border box (its auto
     // margins, turned, must not extend the overflow).
     let transformed = b.style.has_transform();
-    let mut r = if transformed { b.rect } else { b.margin_rect() };
+    let mut r = margin.of(b, transformed);
+    // The bottom margin collapsed through the box (its last child's) ends the scrolling area too.
+    if !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
+        r.h = b.rect.bottom() + b.collapsed_bottom_margin - r.y;
+    }
     if b.flow == Flow::Absolute && b.fixed {
         return r;
     }
@@ -3442,14 +3487,16 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool) -> Rect {
     let abs_in = abs_in || contains_absolutes(&b.style);
     let fixed_in = fixed_in || b.style.establishes_fixed_containing_block();
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
-        let cr = content_bounds_scoped(c, abs_in, fixed_in);
+        // (A box that starts a new block formatting context keeps its descendants' margins inside.)
+        let area = if nested { MarginArea::Exact } else { MarginArea::of_items(&b.style, if b.bfc_root { MarginArea::None } else { MarginArea::Union }) };
+        let cr = content_bounds_scoped(c, abs_in, fixed_in, nested, area);
         // A transformed empty box (nothing to draw) adds no overflow.
         if cr.w <= 0.0 && cr.h <= 0.0 || c.style.has_transform() && (cr.w <= 0.0 || cr.h <= 0.0) {
             continue;
         }
         r = r.union(&cr);
     }
-    let outer = b.margin_rect();
+    let outer = margin.of(b, transformed);
     // A clamped line-clamp container cuts its content's overflow at its
     // bottom edge (what is left after the clamp point is hidden).
     if b.style.line_clamp.is_some() && b.children.iter().any(|c| c.clamped) && r.bottom() > outer.bottom() {
@@ -3574,7 +3621,7 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
-        let r = content_bounds_scoped(c, abs_in, fixed_in);
+        let r = content_bounds_scoped(c, abs_in, fixed_in, false, MarginArea::of_items(style, MarginArea::Union));
         // An empty box adds no overflow (as in `content_bounds`), nor do
         // the auto margins of one (moved by a relative offset).
         let empty = c.rect.w <= 0.0 && c.rect.h <= 0.0 && c.children.is_empty() && c.lines.is_empty();

@@ -273,6 +273,11 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
     }
 }
 
+/// The canonical specified value of `name`, or `None` when invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
+    parse(canonical(name), comps, &|_| None)
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {

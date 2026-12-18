@@ -4861,6 +4861,8 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
     let size = |inline: bool| if inline != vertical { "width" } else { "height" };
     match name {
         "inline-size" => return Some(size(true).into()),
+        "overflow-inline" => return Some(if vertical { "overflow-y" } else { "overflow-x" }.into()),
+        "overflow-block" => return Some(if vertical { "overflow-x" } else { "overflow-y" }.into()),
         "block-size" => return Some(size(false).into()),
         "min-inline-size" => return Some(format!("min-{}", size(true))),
         "max-inline-size" => return Some(format!("max-{}", size(true))),
