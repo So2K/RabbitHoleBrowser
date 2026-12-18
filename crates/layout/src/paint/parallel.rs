@@ -340,6 +340,13 @@ mod tests {
     use super::*;
     use rabbithole_gfx::{Color, FontId};
 
+    /// The panic hooks are process-wide, so every test that rasters on a
+    /// pool takes this lock and cannot see another test's injected panic.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn items() -> Vec<DisplayItem> {
         let mut v = vec![DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 600.0, 300.0), color: Color::rgb(240, 240, 255), radius: 0.0 }];
         for i in 0..12 {
@@ -363,6 +370,7 @@ mod tests {
 
     #[test]
     fn panics_and_misses_fall_back_to_the_tab_thread() {
+        let _serial = serial();
         let fonts = FontContext::new();
         let items = items();
         let index = ItemIndex::build_items(&items, &[]);
@@ -425,6 +433,7 @@ mod tests {
 
     #[test]
     fn a_background_batch_gives_the_urgent_tiles_first_and_the_rest_later() {
+        let _serial = serial();
         let fonts = FontContext::new();
         let items = Arc::new(items());
         let index = Arc::new(ItemIndex::build_items(&items, &[]));
@@ -452,6 +461,7 @@ mod tests {
 
     #[test]
     fn a_dropped_batch_is_cancelled() {
+        let _serial = serial();
         let fonts = FontContext::new();
         let items = Arc::new(items());
         let index = Arc::new(ItemIndex::build_items(&items, &[]));
@@ -467,6 +477,7 @@ mod tests {
 
     #[test]
     fn a_batch_tells_its_owner_once_when_it_is_done() {
+        let _serial = serial();
         let fonts = FontContext::new();
         let items = Arc::new(items());
         let index = Arc::new(ItemIndex::build_items(&items, &[]));
