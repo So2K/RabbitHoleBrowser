@@ -70,7 +70,10 @@ impl App {
         #[cfg(not(any(target_os = "android", all(unix, not(target_os = "android")))))]
         let scene: Option<super::gpu::ui::SceneJob> = None;
         let on_gpu = scene.is_some();
+        let paint_t = std::time::Instant::now();
         let mut picture = self.paint_scene(w, h, on_gpu);
+        #[cfg(target_os = "android")]
+        super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
         drop(compose);
         #[cfg(target_os = "android")]
         if threaded {

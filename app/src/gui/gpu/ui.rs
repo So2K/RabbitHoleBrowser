@@ -48,6 +48,56 @@ pub fn cache_config() -> CacheConfig {
     })
 }
 
+/// Counters of the GPU path, logged every two seconds while frames are drawn
+/// (`rh_gpu stats`): the scroll statistics switch does not have to be on.
+pub mod counters {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    pub static FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static GPU_FRAMES: AtomicU64 = AtomicU64::new(0);
+    pub static UPLOADS: AtomicU64 = AtomicU64::new(0);
+    pub static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static DRAWS: AtomicU64 = AtomicU64::new(0);
+    pub static BINDS: AtomicU64 = AtomicU64::new(0);
+    pub static PAINT_US: AtomicU64 = AtomicU64::new(0);
+    pub static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+    pub static PRESENTED: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// One UI redraw: the time the canvas took to paint.
+    pub fn redraw(paint_us: u64) {
+        FRAMES.fetch_add(1, Relaxed);
+        PAINT_US.fetch_add(paint_us, Relaxed);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let at = *last.get_or_insert(now);
+        if now.duration_since(at).as_secs() < 2 {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        let take = |c: &AtomicU64| c.swap(0, Relaxed);
+        let (frames, gpu, up, bytes, draws, binds, paint, present, shown) = (take(&FRAMES), take(&GPU_FRAMES), take(&UPLOADS), take(&UPLOAD_BYTES), take(&DRAWS), take(&BINDS), take(&PAINT_US), take(&PRESENT_US), take(&PRESENTED));
+        if frames == 0 {
+            return;
+        }
+        let secs = now.duration_since(at).as_secs_f32().max(0.001);
+        super::super::log(&format!(
+            "stats redraws/s={:.1} paint_ms={:.2} presented/s={:.1} present_ms={:.2} gpu_tile_frames={gpu} uploads={up} upload_kib={} draws/frame={:.1} binds/frame={:.1} paths={}",
+            frames as f32 / secs,
+            paint as f32 / 1000.0 / frames as f32,
+            shown as f32 / secs,
+            present as f32 / 1000.0 / shown.max(1) as f32,
+            bytes / 1024,
+            draws as f32 / gpu.max(1) as f32,
+            binds as f32 / gpu.max(1) as f32,
+            super::take_paths()
+        ));
+    }
+}
+
 static REASONS: Mutex<BTreeMap<&'static str, u64>> = Mutex::new(BTreeMap::new());
 
 /// Count one frame by the path it took: `gpu-tiles` or a CPU reason.

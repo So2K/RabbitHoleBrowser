@@ -83,6 +83,15 @@ impl Gpu {
         scrollstats::add(Stat::UiGpuDraws, st.draws as u64);
         scrollstats::add(Stat::UiGpuBinds, st.binds as u64);
         scrollstats::count(Stat::UiGpuFrames);
+        {
+            use super::ui::counters::*;
+            use std::sync::atomic::Ordering::Relaxed;
+            GPU_FRAMES.fetch_add(1, Relaxed);
+            UPLOADS.fetch_add(st.uploads as u64, Relaxed);
+            UPLOAD_BYTES.fetch_add(st.upload_bytes as u64, Relaxed);
+            DRAWS.fetch_add(st.draws as u64, Relaxed);
+            BINDS.fetch_add(st.binds as u64, Relaxed);
+        }
         Ok(())
     }
 }
@@ -102,6 +111,7 @@ impl Engine {
     /// False when nothing was posted.
     pub fn present(&mut self, inp: &FrameInput, want_gpu: bool, cpu: impl FnOnce(Damage, &[u32]) -> bool) -> bool {
         let start_cpu = thread_cpu();
+        let t_present = std::time::Instant::now();
         let mut posted = false;
         if want_gpu && self.retry.allowed() {
             match self.gpu_frame(inp) {
@@ -131,6 +141,11 @@ impl Engine {
             }
         }
         end_cpu(Stat::UiPresCpuUs, start_cpu);
+        if posted {
+            use std::sync::atomic::Ordering::Relaxed;
+            super::ui::counters::PRESENT_US.fetch_add(t_present.elapsed().as_micros() as u64, Relaxed);
+            super::ui::counters::PRESENTED.fetch_add(1, Relaxed);
+        }
         posted
     }
 
