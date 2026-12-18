@@ -24,6 +24,7 @@ pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
 pub mod tiles;
+pub mod timelines;
 mod deadpage;
 pub mod keyscroll;
 pub mod pointer;
