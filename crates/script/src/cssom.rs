@@ -1422,7 +1422,7 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
         "cssText" => return Ok(Value::str(&if visible_style_attr(n).is_some() { parse_style(n).css_text() } else { String::new() })),
         "length" => return Ok(Value::Number(parse_style(n).items.len() as f64)),
         "parentRule" => return Ok(Value::Null),
-        "setProperty" | "getPropertyValue" | "removeProperty" | "getPropertyPriority" | "item" | "toString" => {
+        "setProperty" | "getPropertyValue" | "removeProperty" | "getPropertyPriority" | "getPropertyCSSValue" | "item" | "toString" => {
             return realm.get_str(target, &key);
         }
         _ => {}
@@ -1558,6 +1558,11 @@ fn style_remove_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
     let old = list.value(&prop).0;
     set_style_prop(realm, n, &prop, "", false);
     Ok(Value::str(&old))
+}
+
+/// The removed CSSValue API: kept as a method that finds no value.
+fn style_css_value(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Null)
 }
 
 fn style_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2772,7 +2777,7 @@ fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         return Ok(Value::Null);
     }
     match key.as_str() {
-        "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
+        "getPropertyValue" | "getPropertyPriority" | "getPropertyCSSValue" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
             return realm.get_str(arg(args, 0), &key);
         }
         _ => {}
@@ -3509,6 +3514,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(csd, "getPropertyPriority", 1, style_get_property_priority);
     realm.define_method(csd, "removeProperty", 1, style_remove_property);
     realm.define_method(csd, "item", 1, style_item);
+    realm.define_method(csd, "getPropertyCSSValue", 1, style_css_value);
     realm.define_method(csd, "toString", 0, style_to_string);
     let mql = define_class(realm, "MediaQueryList", Some("EventTarget"), illegal_ctor);
     realm.define_method(mql, "addListener", 1, mql_add_listener);

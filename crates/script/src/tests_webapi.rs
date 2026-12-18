@@ -5738,3 +5738,15 @@ fn typed_om_color_values() {
     );
     assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
 }
+
+#[test]
+fn style_declaration_has_legacy_css_value_accessor() {
+    let out = logs_of(
+        "<html><head><style id=s>p { color: red }</style></head><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        console.log(typeof d.style.getPropertyCSSValue, d.style.getPropertyCSSValue('color'), document.getElementById('s').sheet.cssRules[0].style.getPropertyCSSValue('color'));
+        "#,
+    );
+    assert_eq!(out, vec!["function null null"]);
+}
