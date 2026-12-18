@@ -244,7 +244,6 @@ fn emit(sh: &Shared, tx: &Sender<SseEvent>, ev: SseEvent) {
 fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url>, sh: Arc<Shared>, tx: Sender<SseEvent>) {
     let mut parser = SseParser::new();
     let mut retry_ms: u64 = 3000;
-    let origin = url.origin();
     let mut current = url.clone();
     loop {
         if sh.closed.load(Ordering::SeqCst) {
@@ -290,7 +289,7 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             for ev in parser.feed(&buf[..n]) {
-                                emit(&sh, &tx, SseEvent::Message { event: ev.event, data: ev.data, last_event_id: ev.id, origin: origin.clone() });
+                                emit(&sh, &tx, SseEvent::Message { event: ev.event, data: ev.data, last_event_id: ev.id, origin: current.origin() });
                             }
                             if let Some(r) = parser.retry.take() {
                                 retry_ms = r;
