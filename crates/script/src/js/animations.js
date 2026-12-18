@@ -783,7 +783,7 @@
     return v;
   };
   class ScrollTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = undefined) {
       const t = Object.create(new.target ? new.target.prototype : ScrollTimeline.prototype);
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw typeErr("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
       const o = options || {};
@@ -823,7 +823,7 @@
     return [items[0], items[items.length === 2 ? 1 : 0]];
   }
   class ViewTimeline extends ScrollTimeline {
-    constructor(options) {
+    constructor(options = undefined) {
       const t = Object.create(new.target ? new.target.prototype : ViewTimeline.prototype);
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw typeErr("Failed to construct 'ViewTimeline': The provided value is not of type 'ViewTimelineOptions'.");
       const o = options || {};
@@ -898,7 +898,7 @@
   // On a progress-based timeline the end of the active phase is inclusive
   // when it is the end of the effect and the timeline stands at its end.
   function endInclusive(a, t) {
-    if (!hasProgress(a)) return false;
+    if (!hasProgress(a) || a[S].timeline[S].kind !== 'scroll') return false;
     const tt = timelineTime(a[S].timeline);
     if (tt === null || tt < 100 - 1e-6) return false;
     return Math.min(t.delay + activeDuration(t), endTimeOf(t)) === endTimeOf(t);
@@ -1212,7 +1212,7 @@
         else st.startTime = ready - cur / st.rate;
       }
     } else if (st.pendingTask === 'pause') {
-      if (st.holdTime === null && st.startTime === null && st.pauseSeek !== null && st.pauseSeek !== undefined) st.holdTime = st.pauseSeek;
+      if (st.holdTime === null && st.startTime === null && st.pauseSeek !== null && st.pauseSeek !== undefined) st.holdTime = isProgress(st.timeline) ? (ready - autoStart(a)) * st.rate : st.pauseSeek;
       st.pauseSeek = null;
       if (st.startTime !== null && st.holdTime === null) st.holdTime = (ready - st.startTime) * st.rate;
       applyPendingRate(a);
@@ -1493,10 +1493,11 @@
       r = finiteDouble(r, 'playbackRate');
       const st = this[S];
       st.pendingRate = null;
-      if (isProgress(st.timeline) && st.autoAlign && st.startTime !== null && st.holdTime === null && !st.pendingTask) {
-        // An auto-aligned start time stays on the range: the current time scales.
+      if (isProgress(st.timeline) && st.startTime !== null && st.holdTime === null && !st.pendingTask) {
+        // The start time stays on the range (mirrored when the direction
+        // flips): the current time scales.
+        if ((st.rate < 0) !== (r < 0) && timelineTime(st.timeline) !== null) st.startTime = rangeEdge(this, false) + rangeEdge(this, true) - st.startTime;
         st.rate = r;
-        realign(this);
         updateFinishedState(this, false, false);
         return;
       }
