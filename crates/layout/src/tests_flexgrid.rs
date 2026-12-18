@@ -1313,3 +1313,18 @@ fn flex_column_item_min_content_min_height_wins_over_a_smaller_max_height() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
 }
+
+#[test]
+fn grid_safe_center_keeps_an_overflowing_item_at_the_start() {
+    let fx = Fx::new(
+        "<div id=g><div id=a></div></div><div id=h><div id=b></div></div>",
+        "body { margin: 0 } #g, #h { display: grid; grid-template-columns: 150px; grid-template-rows: 50px; justify-items: safe center; align-items: safe center }
+         #h { justify-items: unsafe center; align-items: center }
+         #a, #b { width: 180px; height: 80px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.x, 0.0);
+    assert_near!(fx.by_id(&t, "a").rect.y, 0.0);
+    assert_near!(fx.by_id(&t, "b").rect.x, -15.0);
+    assert_near!(fx.by_id(&t, "b").rect.y - fx.by_id(&t, "h").rect.y, -15.0);
+}

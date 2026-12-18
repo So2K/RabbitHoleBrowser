@@ -480,6 +480,7 @@ impl<'a> Layouter<'a> {
             column_names: !rows&&it.fixed.is_some(),
             row_names: rows&&it.fixed.is_some(),
             parent_lanes_auto: it.fixed.is_none(),
+            safe: (false, false),
         }
     }
 
