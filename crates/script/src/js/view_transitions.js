@@ -135,7 +135,7 @@
     const st = {
       object: t, root, callback, phase: 'pending-capture', types: typeSet[S].items, typeSet,
       updateDone: deferred(), ready: deferred(), finished: deferred(),
-      callbackScheduled: false, update: null, updateWaiters: [], timer: 0, waits: [],
+      callbackScheduled: false, captured: false, update: null, updateWaiters: [], timer: 0, waits: [],
       finishedResolved: false, viewport: null,
     };
     typeSet[S].owner = st;
@@ -212,7 +212,7 @@
   function skip(st, reason) {
     if (st.phase === 'done') return;
     if (st.phase === 'pending-capture') scheduleUpdateCallback(st);
-    engine(st, 'skip');
+    if (st.captured) engine(st, 'skip');
     clearActive(st);
     clearTimeout(st.timer);
     st.phase = 'done';
@@ -239,6 +239,7 @@
       skip(st, domError('Skipped view transition due to the document being hidden.', 'InvalidStateError'));
       return;
     }
+    st.captured = true;
     const r = engine(st, 'capture-old');
     if (typeof r === 'string') { skip(st, fromEngine(r)); return; }
     st.viewport = [g.innerWidth, g.innerHeight];
