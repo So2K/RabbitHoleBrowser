@@ -646,6 +646,47 @@ fn class_list_style_and_attributes() {
 }
 
 #[test]
+fn overflow_shorthand_and_scroll_properties_validate_and_serialize() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        d.style.overflowX = 'auto'; d.style.overflowY = 'hidden';
+        console.log(d.style.overflow);
+        d.style.overflow = 'scroll visible';
+        console.log(d.style.overflow, d.style.overflowX, d.style.overflowY, d.getAttribute('style'));
+        d.style.overflow = 'none';
+        console.log(d.style.overflow);
+        d.style.overflow = 'hidden hidden';
+        console.log(d.style.overflow);
+        d.style.scrollbarGutter = 'both-edges stable';
+        console.log(d.style.scrollbarGutter);
+        d.style.scrollbarGutter = 'auto stable';
+        console.log(d.style.scrollbarGutter);
+        for (const v of ['10px content-box', 'padding-box', 'border-box 0px', '-5px border-box', 'margin-box', '50px 50px', 'calc(100% - 5px)']) {
+          d.style.overflowClipMargin = ''; d.style.overflowClipMargin = v;
+          console.log(JSON.stringify(v), JSON.stringify(d.style.overflowClipMargin));
+        }
+    "#,
+    );
+    assert_eq!(out[0], "auto hidden");
+    assert_eq!(out[1], "scroll visible scroll visible overflow: scroll visible;");
+    assert_eq!(out[2], "scroll visible");
+    assert_eq!(out[3], "hidden");
+    assert_eq!(out[4], "stable both-edges");
+    assert_eq!(out[5], "stable both-edges");
+    assert_eq!(out[6], "\"10px content-box\" \"content-box 10px\"");
+    assert_eq!(out[7], "\"padding-box\" \"0px\"");
+    assert_eq!(out[8], "\"border-box 0px\" \"border-box\"");
+    assert_eq!(out[9], "\"-5px border-box\" \"border-box -5px\"");
+    assert_eq!(out[10], "\"margin-box\" \"\"");
+    assert_eq!(out[11], "\"50px 50px\" \"\"");
+    assert_eq!(out[12], "\"calc(100% - 5px)\" \"\"");
+}
+
+#[test]
 fn events_bubbling_capture_and_default() {
     let (mut env, mut host) = setup(r#"<div id="outer"><div id="inner"><button id="btn" onclick="window.inlineRan = (window.inlineRan||0)+1">x</button></div></div>"#);
     let out = run(
@@ -1089,7 +1130,7 @@ fn geometry_match_media_and_scroll() {
         console.log(window.innerWidth, innerHeight, scrollY, matchMedia('(max-width: 1200px)').matches, matchMedia('(min-width: 1200px)').matches);
         d.scrollIntoView();
         console.log(window.scrollY);
-        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.documentElement.clientWidth);
+        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.body.clientWidth);
         window.scrollBy({ top: 8 }); console.log(pageYOffset);
     "#,
     );

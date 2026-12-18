@@ -147,6 +147,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
         "gap" => Some(["row-gap","column-gap"]),
         "contain-intrinsic-size" => Some(["contain-intrinsic-width","contain-intrinsic-height"]),
         "position-try" => Some(["position-try-order","position-try-fallbacks"]),
+        "overflow" => Some(["overflow-x","overflow-y"]),
         _ => None,
     }
 }
@@ -311,6 +312,9 @@ fn border_side_css(parts: [&str; 3]) -> String {
 
 fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") }
 
+/// A value of `overflow-x` / `overflow-y` (`overlay` is a legacy alias of `auto`).
+fn overflow_keyword(k: &str) -> bool { matches!(k, "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay") }
+
 fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     let [align,justify] = paired_longhands(name)?;
     if css_wide(value) { return Some([(align,value.into()),(justify,value.into())]); }
@@ -320,6 +324,11 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
         let (width, rest) = intrinsic_size_value(&parts)?;
         let height = match rest { [] => width.clone(), _ => match intrinsic_size_value(rest)? { (h, []) => h, _ => return None } };
         return Some([(align,width),(justify,height)]);
+    }
+    if name == "overflow" {
+        let valid = |c: &[Token]| rabbithole_style::values::ident(c).filter(|k| overflow_keyword(k));
+        let (x, y) = match parts.as_slice() { [a] => (valid(*a)?, valid(*a)?), [a, b] => (valid(*a)?, valid(*b)?), _ => return None };
+        return Some([(align,x),(justify,y)]);
     }
     if name == "gap" {
         let row = gap_specified(parts.first()?)?;
@@ -547,6 +556,7 @@ impl DeclList {
             if let Some((next,other,priority)) = items.peek() {
                 let shorthand = match (property,next.as_str()) {
                     ("position-try-order","position-try-fallbacks") => Some("position-try"),
+                    ("overflow-x","overflow-y") => Some("overflow"),
                     ("align-items","justify-items") => Some("place-items"),
                     ("align-self","justify-self") => Some("place-self"),
                     ("align-content","justify-content") => Some("place-content"),
@@ -746,7 +756,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin") || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -798,6 +808,62 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "row-gap" | "column-gap") && rabbithole_style::values::components(tokens).len() != 1 {
         return None;
+    }
+    if matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+    {
+        use rabbithole_style::values::ident;
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        match name {
+            "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" => {
+                let max = if name == "overflow" { 2 } else { 1 };
+                if parts.is_empty() || parts.len() > max {
+                    return None;
+                }
+                let words: Vec<String> = parts.iter().map(|c| ident(c).filter(|k| overflow_keyword(k))).collect::<Option<_>>()?;
+                return Some(if words.len() == 2 && words[0] != words[1] { words.join(" ") } else { words[0].clone() });
+            }
+            "scrollbar-gutter" => return rabbithole_style::props::keyword_props::specified(name, &parts),
+            _ => {
+                // <visual-box> || <length> (padding-box and a zero length are the defaults).
+                let (mut area, mut len): (Option<String>, Option<String>) = (None, None);
+                if parts.is_empty() || parts.len() > 2 {
+                    return None;
+                }
+                for c in &parts {
+                    if let Some(k) = ident(c).filter(|k| matches!(k.as_str(), "content-box" | "padding-box" | "border-box")) {
+                        if area.replace(k).is_some() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let text = match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                        Some(Some(v)) => v,
+                        Some(None) => return None,
+                        None => match c {
+                            [Token::Number(n)] if *n == 0.0 => "0px".to_string(),
+                            [Token::Dimension(..)] => tokens_to_css(c),
+                            _ => return None,
+                        },
+                    };
+                    if len.replace(text).is_some() {
+                        return None;
+                    }
+                }
+                let zero = len.as_deref().is_none_or(|l| l == "0px");
+                return Some(match (area.as_deref().filter(|a| *a != "padding-box"), len) {
+                    (None, l) => l.unwrap_or_else(|| "0px".into()),
+                    (Some(a), _) if zero => a.to_string(),
+                    (Some(a), Some(l)) => format!("{a} {l}"),
+                    (Some(a), None) => a.to_string(),
+                });
+            }
+        }
     }
     if matches!(name, "row-gap" | "column-gap") {
         if let [c] = rabbithole_style::values::components(tokens).as_slice() {
@@ -2166,7 +2232,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "right" => length_css(&s.inset.right, cb.w),
         "bottom" => length_css(&s.inset.bottom, cb.h),
         "z-index" => s.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".into()),
-        "overflow" | "overflow-x" | "overflow-y" => {
+        "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" => {
             let word = |o: rabbithole_style::Overflow| match o {
                 rabbithole_style::Overflow::Visible => "visible",
                 rabbithole_style::Overflow::Hidden => "hidden",
@@ -2174,11 +2240,19 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 rabbithole_style::Overflow::Auto => "auto",
                 rabbithole_style::Overflow::Clip => "clip",
             };
+            // A visible axis next to a scrolling or hidden one computes to auto.
+            use rabbithole_style::Overflow as O;
+            let (mut ox, mut oy) = (s.overflow_x, s.overflow_y);
+            let fix = |o: O, other: O| if o == O::Visible && matches!(other, O::Hidden | O::Scroll | O::Auto) { O::Auto } else { o };
+            (ox, oy) = (fix(ox, oy), fix(oy, ox));
+            let vertical = s.writing_mode.is_vertical();
             match prop {
-                "overflow-y" => word(s.overflow_y).to_string(),
-                "overflow-x" => word(s.overflow_x).to_string(),
-                _ if s.overflow_x == s.overflow_y => word(s.overflow_x).to_string(),
-                _ => format!("{} {}", word(s.overflow_x), word(s.overflow_y)),
+                "overflow-block" => word(if vertical { ox } else { oy }).to_string(),
+                "overflow-inline" => word(if vertical { oy } else { ox }).to_string(),
+                "overflow-y" => word(oy).to_string(),
+                "overflow-x" => word(ox).to_string(),
+                _ if ox == oy => word(ox).to_string(),
+                _ => format!("{} {}", word(ox), word(oy)),
             }
         }
         "list-style-type" => {

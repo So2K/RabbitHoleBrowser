@@ -83,7 +83,7 @@ pub fn property_expect(name: &str, components: usize) -> Expect {
         | "column-width" | "column-rule-width" | "perspective" | "border-spacing" | "scroll-margin"
         | "scroll-margin-top" | "scroll-margin-right" | "scroll-margin-bottom" | "scroll-margin-left"
         | "scroll-margin-block" | "scroll-margin-inline" | "scroll-margin-block-start" | "scroll-margin-block-end"
-        | "scroll-margin-inline-start" | "scroll-margin-inline-end" | "-webkit-text-stroke-width" => Length,
+        | "scroll-margin-inline-start" | "scroll-margin-inline-end" | "overflow-clip-margin" | "-webkit-text-stroke-width" => Length,
         "opacity" | "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity" | "scale" | "zoom" => NumberPercentage,
         "z-index" | "order" | "flex-grow" | "flex-shrink" | "orphans" | "widows" | "column-count" | "font-weight"
         | "animation-iteration-count" | "-webkit-line-clamp" | "math-depth" => Number,
