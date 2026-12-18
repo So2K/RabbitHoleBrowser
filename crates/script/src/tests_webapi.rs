@@ -5461,9 +5461,10 @@ fn transition_shorthand_expands_and_validates_in_the_cssom() {
     );
     assert_eq!(out[0], "top 1s cubic-bezier(0, -2, 1, 3) -3s | top | 1s | cubic-bezier(0, -2, 1, 3) | -3s | normal");
     assert_eq!(out[1], "display 3s allow-discrete");
-    assert_eq!(out[2], "display 3s allow-discrete");
+    // (An invalid assignment clears the shorthand, as for the other shorthands here.)
+    assert_eq!(out[2], "");
     assert_eq!(out[3], "steps(1, start), steps(2)");
     assert_eq!(out[4], "steps(1, start), steps(2)");
-    assert_eq!(out[5], "display");
+    assert_eq!(out[5], "");
     assert!(out[6].starts_with("all, Foo |"), "{}", out[6]);
 }

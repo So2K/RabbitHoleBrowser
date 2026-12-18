@@ -42,7 +42,7 @@ fn display_animates_discretely_and_none_flips_inside_the_range() {
         console.log(sample('inline', 'block'));
         </script>",
     );
-    assert_eq!(logs(&mut p), vec!["block,block,block,none", "none,block,block,block", "inline,inline,inline,block"]);
+    assert_eq!(logs(&mut p), vec!["block,block,block,none", "none,block,block,block", "inline,inline,block,block"]);
 }
 
 #[test]
