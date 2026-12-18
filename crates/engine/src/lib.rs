@@ -2854,7 +2854,12 @@ impl Engine {
         if page.incr.layout_current() && !page.doc.has_mutations() {
             self.select_scroll_anchor(page);
         }
-        if page.incr.depends_on_page_scroll(&page.layout) {
+        if page.layout.viewport_anchored {
+            // Fixed boxes anchored to scrolling content (or the reverse) move
+            // with the page scroll: only a new layout places them.
+            page.incr.invalidate_layout();
+            self.relayout_only(page);
+        } else if page.incr.depends_on_page_scroll(&page.layout) {
             self.rebuild_display_list(page);
         } else {
             // Only sticky boxes move: patch their translations in place.
@@ -2915,7 +2920,11 @@ impl Engine {
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
-        if !page.incr.dirty() && page.layout.set_scroll_offset(&page.doc, node, offset) {
+        // Anchored boxes follow their anchors through scrolling, which only a
+        // new layout resolves.
+        let anchored = page.styles.any_position_area
+            && page.doc.descendants(node).any(|n| page.styles.get(n).is_some_and(|s| s.anchor_names.is_some() || s.needs_anchor_layout()));
+        if !page.incr.dirty() && !anchored && page.layout.set_scroll_offset(&page.doc, node, offset) {
             // Clean layout: scroll by translating the container's contents.
             page.incr.scrolled(node, offset);
             self.rebuild_display_list(page);

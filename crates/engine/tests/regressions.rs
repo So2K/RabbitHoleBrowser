@@ -2045,3 +2045,72 @@ fn printable_keys_fire_keypress_after_an_uncanceled_keydown() {
     }
     assert_eq!(eval(&e, &mut page, "sent.join(',') + '|' + t.value"), "a,press:32,b|");
 }
+
+const SCROLLED_ANCHOR: &str = "body{margin:0}#s{overflow:scroll;width:100px;height:50px}#a{anchor-name:--a;height:50px;width:50px}#sp{height:50px}#t{position:absolute;position-anchor:--a;position-area:bottom right;width:60px;height:20px}";
+
+#[test]
+fn a_target_is_hidden_while_its_anchor_is_scrolled_out_of_view() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, &format!("<style>{SCROLLED_ANCHOR}</style><div id=s><div id=a>anchor</div><div id=sp></div></div><div id=t>target</div>"));
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+    eval(&e, &mut page, "s.scrollTop = 50");
+    assert!(!painted_text(&page).contains("target"), "{}", painted_text(&page));
+    eval(&e, &mut page, "s.scrollTop = 0");
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+    // `always` shows it whatever happens to the anchor.
+    eval(&e, &mut page, "t.style.positionVisibility = 'always'; s.scrollTop = 50");
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+}
+
+#[test]
+fn a_target_follows_its_anchor_through_scrolling() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, &format!("<style>{SCROLLED_ANCHOR}#t{{position-visibility:always}}</style><div id=s><div id=a>anchor</div><div id=sp></div></div><div id=t>target</div>"));
+    let y = eval(&e, &mut page, "t.getBoundingClientRect().y");
+    eval(&e, &mut page, "s.scrollTop = 20");
+    let moved = eval(&e, &mut page, "t.getBoundingClientRect().y");
+    assert_eq!((y.parse::<f32>().unwrap() - moved.parse::<f32>().unwrap()).round(), 20.0, "{y} then {moved}");
+}
+
+#[test]
+fn no_overflow_hides_a_box_that_leaves_its_containing_block_with_everything_inside() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#c{position:relative;width:100px;height:100px}#o{position:absolute;top:10px;width:100px;height:100px;position-visibility:no-overflow}#i{position:absolute;width:20px;height:20px;position-visibility:no-overflow}</style><div id=c><div id=o>outer<div id=i>inner</div></div></div>");
+    let text = painted_text(&page);
+    assert!(!text.contains("outer") && !text.contains("inner"), "{text}");
+    eval(&e, &mut page, "o.style.top = '0'");
+    let text = painted_text(&page);
+    assert!(text.contains("outer") && text.contains("inner"), "{text}");
+}
+
+#[test]
+fn position_visibility_is_a_supported_property() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=a style='position-visibility:no-overflow anchors-visible'></div><div id=b style='position-visibility:always no-overflow'></div><div id=c></div>");
+    assert_eq!(eval(&e, &mut page, "[CSS.supports('position-visibility','always'),getComputedStyle(a).positionVisibility,getComputedStyle(b).positionVisibility,getComputedStyle(c).positionVisibility].join('|')"),
+        "true|anchors-visible no-overflow|anchors-visible|anchors-visible");
+}
+
+#[test]
+fn anchors_are_measured_through_their_css_transforms() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{width:50px;height:25px;margin:40px 0 0 30px;transform:scale(2);transform-origin:0 0;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:bottom span-right;width:10px;height:10px}</style><div id=a></div><div id=t></div>");
+    let r = eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y].join(','); })()");
+    assert_eq!(r, "30,90");
+}
+
+#[test]
+fn a_fixed_target_tracks_an_anchor_in_the_scrolling_document() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0;height:3000px}#a{position:absolute;top:300px;left:200px;width:100px;height:100px;anchor-name:--a}#t{position:fixed;position-anchor:--a;top:anchor(top);left:anchor(right);width:10px;height:10px;position-visibility:always}</style><div id=a></div><div id=t></div>");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().y"), "300");
+    eval(&e, &mut page, "window.scrollTo(0, 100)");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().y"), "200");
+}
+
+#[test]
+fn a_box_too_big_for_its_position_area_stays_inside_the_initial_containing_block() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{position:absolute;left:100px;top:300px;width:40px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:left center;width:300px;height:10px}</style><div id=a></div><div id=t></div>");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().x"), "0");
+}

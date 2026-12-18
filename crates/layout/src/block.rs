@@ -181,6 +181,13 @@ pub(crate) struct Layouter<'a> {
     /// out is a scroll container (its scrollable overflow extends past
     /// its end edges).
     abs_cb_scroll: bool,
+    /// The containing block of the absolutely positioned boxes being laid
+    /// out is the initial containing block, whose scrollable overflow only
+    /// extends toward the end edges of the root's writing mode.
+    abs_cb_icb: bool,
+    /// Size of the document that fixed boxes are positioned against: they
+    /// may overflow toward the end edges only where the viewport scrolls.
+    doc_extent: (f32, f32),
     /// Line clamping of a block container in progress (`line-clamp`
     /// counts the lines of its block descendants in the same formatting
     /// context).
@@ -597,6 +604,8 @@ impl<'a> Layouter<'a> {
             cb_rtl: false,
             abs_cb_rtl: false,
             abs_cb_scroll: false,
+            abs_cb_icb: true,
+            doc_extent: (0.0, 0.0),
             clamp: None,
             grid_work: Default::default(),
             grid_publication: Default::default(),
@@ -709,16 +718,32 @@ impl<'a> Layouter<'a> {
         let mut best = HashMap::new();
         let mut tree = initial;
         loop {
-            let available = std::mem::take(&mut areas.available_space);
+            let mut available = std::mem::take(&mut areas.available_space);
+            let mut viewport_anchored = areas.viewport_anchored;
+            let mut physical: HashMap<rabbithole_dom::NodeId,Rect> = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
             if !areas.is_empty() {
-                let mut positioned = Self::new(self.ctx);
-                positioned.anchor_areas = areas;
-                tree = positioned.layout_pass(None);
-                tree.resolved_anchor_styles = positioned.anchor_areas.lengths;
+                let mut passes = if areas.chained { 3 } else { 0 };
+                loop {
+                    let mut positioned = Self::new(self.ctx);
+                    positioned.anchor_areas = areas;
+                    tree = positioned.layout_pass(None);
+                    tree.resolved_anchor_styles = positioned.anchor_areas.lengths;
+                    if passes == 0 { break; }
+                    passes -= 1;
+                    // Anchors that are themselves anchored have moved.
+                    areas = crate::anchor::placements(self.ctx,&tree,&choices);
+                    available = std::mem::take(&mut areas.available_space);
+                    viewport_anchored = areas.viewport_anchored;
+                    physical = areas.areas.iter().map(|(id,p)| (*id,p.physical)).collect();
+                }
+                tree.viewport_anchored = viewport_anchored;
             } else if !choices.is_empty() || !tree.resolved_anchor_styles.is_empty() {
                 tree = Self::new(self.ctx).layout_pass(None);
             }
-            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best) { return tree; }
+            if !crate::anchor::advance_fallbacks(self.ctx,&tree,&mut pending,&mut choices,&available,&mut best) {
+                crate::anchor::hide_targets(self.ctx,&mut tree,&physical);
+                return tree;
+            }
             areas = crate::anchor::placements(self.ctx,&tree,&choices);
         }
     }
@@ -745,8 +770,10 @@ impl<'a> Layouter<'a> {
         self.layout_block(&mut root, &cb, top, &mut bfc, WidthMode::Fill);
         let t_layout = t0.elapsed();
         let mut doc_h = (root.rect.bottom() + root.collapsed_bottom_margin.max(0.0)).max(vp_h);
-        let icb = Rect::new(0.0, 0.0, vp_w, doc_h);
+        // The initial containing block has the size of the viewport, not of the document.
+        let icb = Rect::new(0.0, 0.0, vp_w, vp_h);
         if root.style.position == Position::Static {
+            self.doc_extent = (root.rect.right().max(vp_w), doc_h);
             self.layout_abs_descendants(&mut root, icb);
         }
         let root_definite = height_definite(&root, true);
@@ -765,6 +792,7 @@ impl<'a> Layouter<'a> {
             viewport: (vp_w, vp_h),
             uses_counters,
             resolved_anchor_styles: Default::default(),
+            viewport_anchored: false,
             fragmented: Default::default(),
         }
     }
@@ -2630,7 +2658,9 @@ impl<'a> Layouter<'a> {
         let saved = std::mem::replace(&mut self.fixed_cb, b.style.establishes_fixed_containing_block());
         let saved_rtl = std::mem::replace(&mut self.abs_cb_rtl, b.style.direction == rabbithole_style::Direction::Rtl);
         let saved_scroll = std::mem::replace(&mut self.abs_cb_scroll, crate::flex::is_scroll_container(&b.style));
+        let saved_icb = std::mem::replace(&mut self.abs_cb_icb, false);
         self.layout_abs_descendants(b, cb);
+        self.abs_cb_icb = saved_icb;
         self.fixed_cb = saved;
         self.abs_cb_rtl = saved_rtl;
         self.abs_cb_scroll = saved_scroll;
@@ -2832,12 +2862,20 @@ impl<'a> Layouter<'a> {
         let anchored = if self.anchor_areas.is_empty() { None } else {
             c.abs_node().and_then(|n| self.anchor_areas.areas.get(&n)).copied()
         };
+        let containing = cb;
         let cb = anchored.map_or(cb,|a| a.area);
+        // `anchor-center` aligns in the inset-modified containing block, whose
+        // auto insets are zero.
+        let centered = if self.anchor_areas.is_empty() || anchored.is_some() { None } else {
+            c.abs_node().and_then(|n| self.anchor_areas.centers.get(&n)).copied()
+        };
         let auto = anchored.map(|_| 0.0);
-        let l = style.inset.left.resolve(cb.w).or(auto);
-        let r = style.inset.right.resolve(cb.w).or(auto);
-        let t = style.inset.top.resolve(cb.h).or(auto);
-        let btm = style.inset.bottom.resolve(cb.h).or(auto);
+        let auto_x = auto.or(centered.and_then(|k| k.x).map(|_| 0.0));
+        let auto_y = auto.or(centered.and_then(|k| k.y).map(|_| 0.0));
+        let l = style.inset.left.resolve(cb.w).or(auto_x);
+        let r = style.inset.right.resolve(cb.w).or(auto_x);
+        let t = style.inset.top.resolve(cb.h).or(auto_y);
+        let btm = style.inset.bottom.resolve(cb.h).or(auto_y);
         let ml = style.margin.left.resolve_or_zero(cb.w);
         let mr = style.margin.right.resolve_or_zero(cb.w);
         let mt = style.margin.top.resolve_or_zero(cb.w);
@@ -3028,11 +3066,32 @@ impl<'a> Layouter<'a> {
         // in the inset-modified containing block when both insets are set.
         let (mut x, mut y) = (x, y);
         if let Some(area) = anchored {
+            // A box too big for its area stays within the scrollable area of
+            // the initial containing block, which cannot be scrolled toward
+            // its start edges.
+            let viewport = (c.style.position == Position::Fixed && !fixed_cb) || c.is_top_layer_root();
+            let icb = self.abs_cb_icb || viewport;
+            let icb_rtl = icb && self.ctx.doc.html_element().and_then(|n| self.ctx.styles.get(n))
+                .is_some_and(|s| s.direction == rabbithole_style::Direction::Rtl);
+            let (vw,vh) = (self.ctx.viewport_width,self.ctx.viewport_height);
+            let scrollable = [!viewport || self.doc_extent.0 > vw + 0.5, !viewport || self.doc_extent.1 > vh + 0.5];
+            let within_icb = |pos: f32, outer: f32, (start,end): (f32,f32), (cb_start,cb_end): (f32,f32), start_is_end: bool, axis: usize, flags: rabbithole_style::AlignFlags| {
+                if !icb || outer <= end - start || flags.has(rabbithole_style::AlignFlags::UNSAFE) { return pos; }
+                let (mut low, mut high) = (cb_start.min(start), cb_end.max(end));
+                if !flags.has(rabbithole_style::AlignFlags::SAFE) && scrollable[axis] {
+                    if start_is_end { low = f32::NEG_INFINITY } else { high = f32::INFINITY }
+                }
+                if outer > high - low { if start_is_end { high - outer } else { low } } else { pos.clamp(low,high - outer) }
+            };
             if matches!(style.justify_self,ItemAlign::Auto | ItemAlign::Normal) && !style.margin.left.is_auto() && !style.margin.right.is_auto() {
-                x = area.align[0].offset(cb.x+l.unwrap_or(0.),cb.right()-r.unwrap_or(0.),area.center.0,c.rect.w+ml+mr)+ml;
+                let outer = c.rect.w+ml+mr;
+                let (start,end) = (cb.x+l.unwrap_or(0.),cb.right()-r.unwrap_or(0.));
+                x = within_icb(area.align[0].offset(start,end,area.center.0,outer),outer,(start,end),(containing.x,containing.right()),icb_rtl,0,style.justify_self_flags)+ml;
             }
             if matches!(style.align_self,ItemAlign::Auto | ItemAlign::Normal) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() {
-                y = area.align[1].offset(cb.y+t.unwrap_or(0.),cb.bottom()-btm.unwrap_or(0.),area.center.1,c.rect.h+mt+mb)+mt;
+                let outer = c.rect.h+mt+mb;
+                let (start,end) = (cb.y+t.unwrap_or(0.),cb.bottom()-btm.unwrap_or(0.));
+                y = within_icb(area.align[1].offset(start,end,area.center.1,outer),outer,(start,end),(containing.y,containing.bottom()),false,1,style.align_self_flags)+mt;
             }
         }
         if let Some(sr) = static_rect {
@@ -3058,8 +3117,13 @@ impl<'a> Layouter<'a> {
                 }
                 (Some(l), Some(r)) if sized_w && !style.margin.left.is_auto() && !style.margin.right.is_auto() => {
                     if let Some(f) = abs_align_fraction_bl(js, jm, sr.rtl, own_x, true) {
+                        let free = cb.w - l - r - outer_w;
+                        let f = centered.and_then(|k| k.x).map_or(f, |center| if free.abs() < 0.001 { f } else { (center - outer_w / 2.0 - (cb.x + l)) / free });
                         let unsafe_ = style.justify_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
-                        x = overflow_aligned_start((cb.x + l, cb.w - l - r), (cb.x, cb.right()), outer_w, f, jm.safe, unsafe_, sr.rtl, self.abs_cb_scroll) + ml;
+                        x = overflow_aligned_start((cb.x + l, cb.w - l - r), (cb.x, cb.right()), outer_w, f, jm.safe, unsafe_, sr.rtl, self.abs_cb_scroll);
+                        // Centering on an anchor never pushes a box that fits out of the inset-modified containing block.
+                        if centered.is_some_and(|k| k.x.is_some()) && !unsafe_ && outer_w <= cb.w - l - r { x = x.clamp(cb.x + l, cb.right() - r - outer_w); }
+                        x += ml;
                     }
                 }
                 _ => {}
@@ -3073,8 +3137,12 @@ impl<'a> Layouter<'a> {
                 }
                 (Some(t), Some(bt)) if (sized_h || fit_h) && !style.margin.top.is_auto() && !style.margin.bottom.is_auto() => {
                     if let Some(f) = abs_align_fraction_bl(al, am, false, own_y, false) {
+                        let free = cb.h - t - bt - outer_h;
+                        let f = centered.and_then(|k| k.y).map_or(f, |center| if free.abs() < 0.001 { f } else { (center - outer_h / 2.0 - (cb.y + t)) / free });
                         let unsafe_ = style.align_self_flags.0 & rabbithole_style::AlignFlags::UNSAFE != 0;
-                        y = overflow_aligned_start((cb.y + t, cb.h - t - bt), (cb.y, cb.bottom()), outer_h, f, am.safe, unsafe_, false, self.abs_cb_scroll) + mt;
+                        y = overflow_aligned_start((cb.y + t, cb.h - t - bt), (cb.y, cb.bottom()), outer_h, f, am.safe, unsafe_, false, self.abs_cb_scroll);
+                        if centered.is_some_and(|k| k.y.is_some()) && !unsafe_ && outer_h <= cb.h - t - bt { y = y.clamp(cb.y + t, cb.bottom() - bt - outer_h); }
+                        y += mt;
                     }
                 }
                 _ => {}

@@ -2228,6 +2228,7 @@ pub struct ComputedStyle {
     pub anchor_names: Option<std::rc::Rc<[String]>>,
     pub position_anchor: Option<std::rc::Rc<str>>,
     pub position_try_order: crate::props::anchor::TryOrder,
+    pub position_visibility: crate::props::anchor::PositionVisibility,
     pub position_try_fallbacks: Option<std::rc::Rc<[crate::props::anchor::TryOption]>>,
     pub float: Float,
     pub clear: Clear,
@@ -2753,6 +2754,7 @@ impl ComputedStyle {
             anchor_names: None,
             position_anchor: None,
             position_try_order: Default::default(),
+            position_visibility: Default::default(),
             position_try_fallbacks: None,
             float: Float::None,
             clear: Clear::None,
@@ -3253,9 +3255,29 @@ impl ComputedStyle {
             .into_iter().any(Length::is_anchor_query)
     }
 
+    /// Does the box depend on its default anchor: `position-area`,
+    /// `anchor-center`, or an `anchor()` / `anchor-size()` without a name?
+    pub fn references_default_anchor(&self) -> bool {
+        if !self.position_area.is_none() || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER)
+            || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER) { return true; }
+        [self.inset.top,self.inset.right,self.inset.bottom,self.inset.left,
+         self.width,self.min_width,self.max_width,self.height,self.min_height,self.max_height,
+         self.margin.top,self.margin.right,self.margin.bottom,self.margin.left]
+            .into_iter().filter(|l| l.is_anchor_query()).any(|l| {
+                let Length::Math(id) = l else { return false };
+                let Some(node) = math_node(id) else { return false };
+                let found = std::cell::Cell::new(false);
+                node.eval_anchors(0.0,&|q| { if q.name.is_none() { found.set(true); } None });
+                found.get()
+            })
+    }
+
     pub fn needs_anchor_layout(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed) &&
-            (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths())
+            (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths()
+                || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER) || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER)
+                || self.position_visibility.no_overflow || self.position_visibility.anchors_valid
+                || (self.position_visibility.anchors_visible && self.position_anchor.is_some()))
     }
 
     pub fn has_transform(&self) -> bool {
