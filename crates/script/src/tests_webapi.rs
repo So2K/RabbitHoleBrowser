@@ -5633,3 +5633,11 @@ fn fetch_later_abort_frees_quota() {
     let out = run(&mut env, &mut host, "console.log(again.activated)");
     assert_eq!(out, ["true"]);
 }
+
+/// `document.location = url` forwards to `location.href`.
+#[test]
+fn document_location_setter_forwards_to_href() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    let out = run(&mut env, &mut host, "document.location = '#next'; console.log(location.hash, document.location.href === location.href);");
+    assert_eq!(out, ["#next true"]);
+}
