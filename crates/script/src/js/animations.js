@@ -299,7 +299,7 @@
 
   // Effect timing at `local` (ms or null) for an animation playing
   // forwards (`backwards` false) or backwards.
-  function computeTiming(t, local, backwards) {
+  function computeTiming(t, local, backwards, inclEnd) {
     const dur = iterDuration(t);
     const active = activeDuration(t);
     const end = endTimeOf(t);
@@ -309,7 +309,7 @@
     const beforeEnd = Math.max(Math.min(t.delay, end), 0);
     const activeEnd = Math.max(Math.min(t.delay + active, end), 0);
     if (local < beforeEnd || (backwards && local === beforeEnd)) r.phase = 'before';
-    else if (local > activeEnd || (!backwards && local === activeEnd)) r.phase = 'after';
+    else if (local > activeEnd || (!backwards && local === activeEnd && !inclEnd)) r.phase = 'after';
     else r.phase = 'active';
     if (r.phase === 'before') { if (fill === 'backwards' || fill === 'both') r.activeTime = Math.max(local - t.delay, 0); }
     else if (r.phase === 'active') r.activeTime = local - t.delay;
@@ -724,8 +724,10 @@
       if (!sg.horiz) { vs = 0; ve = sg.size; }
     } else {
       const r = sg.el.getBoundingClientRect();
-      if (sg.horiz) { vs = r.left + sg.el.clientLeft; ve = vs + sg.size; ss = rect.left; se = rect.right; }
-      else { vs = r.top + sg.el.clientTop; ve = vs + sg.size; ss = rect.top; se = rect.bottom; }
+      // (The scrollport starts inside the border.)
+      const bw = (side) => parseFloat(sg.cs.getPropertyValue('border-' + side + '-width')) || 0;
+      if (sg.horiz) { vs = r.left + bw('left'); ve = vs + sg.size; ss = rect.left; se = rect.right; }
+      else { vs = r.top + bw('top'); ve = vs + sg.size; ss = rect.top; se = rect.bottom; }
     }
     const L = se - ss;
     const s = sg.flipped ? (ve - se) + sg.pos : (ss - vs) + sg.pos;
@@ -890,6 +892,14 @@
     return n;
   }
   const hasProgress = (a) => isProgress(a[S].timeline);
+  // On a progress-based timeline the end of the active phase is inclusive
+  // when it is the end of the effect and the timeline stands at its end.
+  function endInclusive(a, t) {
+    if (!hasProgress(a)) return false;
+    const tt = timelineTime(a[S].timeline);
+    if (tt === null || tt < 100 - 1e-6) return false;
+    return Math.min(t.delay + activeDuration(t), endTimeOf(t)) === endTimeOf(t);
+  }
   // API values of the animation's times.
   const pubTime = (a, v) => (v === null || !hasProgress(a) ? v : pctValue(v));
   function readTime(a, v, what) {
@@ -933,7 +943,7 @@
       const backwards = a ? a[S].rate < 0 : false;
       const prog = !!a && hasProgress(a);
       const t = prog ? timingOf(a) : st.timing;
-      const r = computeTiming(t, local, backwards);
+      const r = computeTiming(t, local, backwards, prog && endInclusive(a, t));
       const out = this.getTiming();
       out.duration = r.dur;
       out.fill = t.fill === 'auto' ? 'none' : t.fill;
@@ -942,7 +952,9 @@
     }
     updateTiming(timing) {
       const st = this[S];
-      st.timing = applyTiming(st.timing, timing);
+      const next = applyTiming(st.timing, timing);
+      if (st.animation && hasProgress(st.animation) && next.iterations === Infinity) throw new TypeError("Failed to execute 'updateTiming' on 'AnimationEffect': iterations cannot be infinite for an animation with a progress-based timeline.");
+      st.timing = next;
       const a = st.animation;
       if (a) { updateFinishedState(a, false, false); touch(a); }
     }
@@ -1052,7 +1064,7 @@
   function playStateOf(a) {
     const st = a[S];
     const ct = currentTimeOf(a);
-    if (ct === null && !st.pendingTask && !(st.startTime !== null && isProgress(st.timeline))) return 'idle';
+    if (ct === null && !st.pendingTask && st.startTime === null) return 'idle';
     if (st.cssPending) return 'running';
     if (st.pendingTask === 'pause' || (st.startTime === null && st.pendingTask !== 'play')) return 'paused';
     const rate = st.pendingRate !== null ? st.pendingRate : st.rate;
@@ -1147,11 +1159,12 @@
     } else if (rate === 0 && ct === null) seek = 0;
     if (seek === null && st.startTime === null && ct === null) seek = 0;
     const prog = isProgress(st.timeline);
-    if (prog) st.autoAlign = true;
-    if (seek !== null) st.holdTime = seek;
+    if (prog && autoRewind) st.autoAlign = true;
+    // (An auto-aligned animation has no current time until its start time is set.)
+    if (seek !== null) { if (prog && st.autoAlign) { st.holdTime = null; st.startTime = null; } else st.holdTime = seek; }
     if (st.holdTime !== null) st.startTime = null;
     if (st.pendingTask) { setPending(a, null); hasPendingReady = true; }
-    if (st.holdTime === null && seek === null && !abortedPause && st.pendingRate === null && !prog) return;
+    if (st.holdTime === null && seek === null && !abortedPause && st.pendingRate === null && !(prog && autoRewind)) return;
     if (!hasPendingReady) newReady(a);
     setPending(a, 'play');
     updateFinishedState(a, false, false);
@@ -1168,7 +1181,8 @@
         seek = effectEnd(a);
       }
     }
-    if (seek !== null) st.holdTime = seek;
+    st.pauseSeek = null;
+    if (seek !== null) { if (isProgress(st.timeline)) st.pauseSeek = seek; else st.holdTime = seek; }
     let hasPendingReady = false;
     if (st.pendingTask === 'play') { setPending(a, null); hasPendingReady = true; }
     if (!hasPendingReady) newReady(a);
@@ -1195,6 +1209,8 @@
         else st.startTime = ready - cur / st.rate;
       }
     } else if (st.pendingTask === 'pause') {
+      if (st.holdTime === null && st.startTime === null && st.pauseSeek !== null && st.pauseSeek !== undefined) st.holdTime = st.pauseSeek;
+      st.pauseSeek = null;
       if (st.startTime !== null && st.holdTime === null) st.holdTime = (ready - st.startTime) * st.rate;
       applyPendingRate(a);
       st.startTime = null;
@@ -1270,7 +1286,7 @@
     if (!e) return null;
     const base = timingOf(a);
     const t = fillBoth ? Object.assign({}, base, { fill: 'both' }) : base;
-    return computeTiming(t, currentTimeOf(a), a[S].rate < 0);
+    return computeTiming(t, currentTimeOf(a), a[S].rate < 0, endInclusive(a, t));
   }
   // [rows, signature of the resolved timeline offsets]
   function framesForEngine(e) {
@@ -1449,6 +1465,11 @@
         } else if (st.pendingTask === 'play') {
           // stays play-pending
         }
+      } else if (oldProg && newProg && st.autoAlign && st.startTime !== null && (prevState === 'running' || prevState === 'finished')) {
+        // Re-align with the new timeline's range.
+        st.startTime = null; st.holdTime = null;
+        if (!st.readyPending) newReady(this);
+        if (st.pendingTask !== 'pause') setPending(this, 'play');
       } else if (st.startTime !== null) st.holdTime = null;
       if (newProg) realign(this);
       updateFinishedState(this, false, false);
@@ -1469,6 +1490,13 @@
       r = finiteDouble(r, 'playbackRate');
       const st = this[S];
       st.pendingRate = null;
+      if (isProgress(st.timeline) && st.autoAlign && st.startTime !== null && st.holdTime === null && !st.pendingTask) {
+        // An auto-aligned start time stays on the range: the current time scales.
+        st.rate = r;
+        realign(this);
+        updateFinishedState(this, false, false);
+        return;
+      }
       const previous = currentTimeOf(this);
       st.rate = r;
       if (previous !== null) setCurrentTime(this, previous);
@@ -1521,7 +1549,7 @@
       const tt = timelineTime(st.timeline);
       if (tt === null) throw domError("Failed to execute 'reverse' on 'Animation': Cannot reverse an animation with no active timeline", 'InvalidStateError');
       const original = st.pendingRate;
-      st.pendingRate = -(st.pendingRate !== null ? st.pendingRate : st.rate);
+      { const cur = st.pendingRate !== null ? st.pendingRate : st.rate; st.pendingRate = cur === 0 ? 0 : -cur; }
       try { play(this, true); } catch (e) { st.pendingRate = original; throw e; }
     }
     updatePlaybackRate(r) {
