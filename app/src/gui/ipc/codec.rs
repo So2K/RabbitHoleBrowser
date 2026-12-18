@@ -42,7 +42,7 @@ use rabbithole_engine::{Modifiers, Viewport};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, ViewSize};
+use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -549,6 +549,8 @@ impl Encode for PageState {
         self.focus_control.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
+        self.touch_blocking.encode(w);
+        self.touch_listeners.encode(w);
         self.scroll_lock_x.encode(w);
         self.scroll_lock_y.encode(w);
         self.has_selection.encode(w);
@@ -569,6 +571,8 @@ impl Decode for PageState {
             focus_control: Option::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
+            touch_blocking: bool::decode(r)?,
+            touch_listeners: bool::decode(r)?,
             scroll_lock_x: bool::decode(r)?,
             scroll_lock_y: bool::decode(r)?,
             has_selection: bool::decode(r)?,
@@ -1304,9 +1308,27 @@ impl Encode for ToContent {
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
+            ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => {
+                w.tag(43);
+                seq.encode(w);
+                w.tag(match phase {
+                    TouchPhase::Start => 0,
+                    TouchPhase::Move => 1,
+                    TouchPhase::End => 2,
+                    TouchPhase::Cancel => 3,
+                });
+                id.encode(w);
+                x.encode(w);
+                y.encode(w);
+                mods.encode(w);
+                cancelable.encode(w);
+            }
+            ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
+            #[cfg(test)]
+            ToContent::TestTouchCompat => w.tag(253),
             #[cfg(test)]
             ToContent::TestVideoFrame { .. } => w.tag(254),
         }
@@ -1391,6 +1413,22 @@ impl Decode for ToContent {
             },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             42 => ToContent::Throttle(bool::decode(r)?),
+            43 => ToContent::Touch {
+                seq: u32::decode(r)?,
+                phase: match r.tag()? {
+                    0 => TouchPhase::Start,
+                    1 => TouchPhase::Move,
+                    2 => TouchPhase::End,
+                    3 => TouchPhase::Cancel,
+                    t => return Err(WireError::Tag("TouchPhase", t)),
+                },
+                id: u32::decode(r)?,
+                x: f32::decode(r)?,
+                y: f32::decode(r)?,
+                mods: Modifiers::decode(r)?,
+                cancelable: bool::decode(r)?,
+            },
+            44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1438,6 +1476,7 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::PressRejected => w.tag(37),
+            FromContent::TouchAck { seq, prevented, touch_action } => { w.tag(38); seq.encode(w); prevented.encode(w); touch_action.encode(w); }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
@@ -1493,6 +1532,7 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             37 => FromContent::PressRejected,
+            38 => FromContent::TouchAck { seq: u32::decode(r)?, prevented: bool::decode(r)?, touch_action: u8::decode(r)? },
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
@@ -1557,11 +1597,13 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
+            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             #[cfg(test)] T::RepaintEveryScroll => 255,
+            #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 40 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1578,11 +1620,11 @@ mod tests {
             F::ShortcutLinks(_) => 34,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
-            F::PressRejected => 37,
+            F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 38 } else { 36 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 39 } else { 37 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1636,6 +1678,11 @@ mod tests {
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::Throttle(true),
+            T::Touch { seq: 7, phase: TouchPhase::Start, id: 2, x: 1.5, y: 2.5, mods: mods(), cancelable: true },
+            T::Touch { seq: 8, phase: TouchPhase::Move, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: false },
+            T::Touch { seq: 9, phase: TouchPhase::End, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: false },
+            T::Touch { seq: 10, phase: TouchPhase::Cancel, id: 2, x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false },
+            T::TouchPointerCancel { id: 2, mods: mods() },
         ]
     }
 
@@ -1699,7 +1746,7 @@ mod tests {
                 editing: true, key_listeners: false, focused: true,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
-                wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
+                wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
             }),
@@ -1739,6 +1786,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,
+            F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
         ]
     }
 
