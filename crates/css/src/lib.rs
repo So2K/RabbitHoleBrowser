@@ -1065,6 +1065,9 @@ impl<'a> Parser<'a> {
                         }
                     } else if value.is_empty() {
                         continue;
+                    } else if value.windows(2).any(|w| w[0] == Token::Delim('!') && matches!(&w[1], Token::Ident(i) if i.eq_ignore_ascii_case("important"))) {
+                        // A second `!important` (or one in the middle) invalidates it.
+                        continue;
                     }
                     if !function::valid_calls(&value) {
                         continue;

@@ -1254,7 +1254,9 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
         let Some(current) = vars.get(name) else { continue };
         // (A keyword left after substitution counts as written.)
         let keyword = wide_keyword(rabbithole_css::function::trim(current)).or_else(|| {
-            let uses = current.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+            // (Only when the value itself spells a keyword next to the var().)
+            let spells = current.iter().any(|t| matches!(t, Token::Ident(i) if wide_keyword(&[Token::Ident(i.clone())]).is_some()));
+            let uses = spells && current.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
             let value = if uses { resolve_custom_property(name, &vars)? } else { return None };
             wide_keyword(rabbithole_css::function::trim(&value))
         });
