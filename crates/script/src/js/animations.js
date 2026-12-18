@@ -524,7 +524,7 @@
   }
   tag(AnimationTimeline, 'AnimationTimeline');
   class DocumentTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = undefined) {
       const t = Object.create(new.target ? new.target.prototype : DocumentTimeline.prototype);
       let origin = 0;
       if (options !== undefined && options !== null) origin = finiteDouble(options.originTime === undefined ? 0 : options.originTime, 'originTime');
