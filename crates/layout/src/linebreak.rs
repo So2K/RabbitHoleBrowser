@@ -107,6 +107,105 @@ fn sa_mark(c: char) -> bool {
     matches!(c as u32, 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x0EB1 | 0x0EB4..=0x0EBC | 0x0EC8..=0x0ECE | 0x102B..=0x103E | 0x1056..=0x1059 | 0x105E..=0x1060 | 0x1062..=0x1064 | 0x1067..=0x106D | 0x1071..=0x1074 | 0x1082..=0x108D | 0x108F | 0x109A..=0x109D | 0x17B4..=0x17D3 | 0x17DD | 0x1A55..=0x1A7F)
 }
 
+/// The scripts written without spaces that UAX #14 leaves to a dictionary.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Complex {
+    Thai,
+    Lao,
+    Khmer,
+    Myanmar,
+    Javanese,
+}
+
+fn complex_script(c: char) -> Option<Complex> {
+    Some(match c as u32 {
+        0x0E01..=0x0E5B => Complex::Thai,
+        0x0E81..=0x0EDF => Complex::Lao,
+        0x1780..=0x17FF => Complex::Khmer,
+        0x1000..=0x109F => Complex::Myanmar,
+        0xA980..=0xA9DF => Complex::Javanese,
+        _ => return None,
+    })
+}
+
+/// Is `c` a combining mark of one of these scripts (never starts a unit)?
+fn complex_mark(c: char) -> bool {
+    sa_mark(c) || matches!(c as u32, 0xA980..=0xA983 | 0xA9B3..=0xA9C0 | 0x1039 | 0x103A | 0x17D2)
+}
+
+/// A syllable start inside a word of `script`: the fallback line breaking
+/// for the scripts without spaces (no dictionary here). `p` is the
+/// previous character, `c` the candidate, `next` the one after it.
+/// `forced`: the run since the last opportunity is long, so any syllable
+/// start will do.
+fn complex_opportunity(script: Complex, p: char, c: char, next: Option<char>, forced: bool) -> bool {
+    let (pu, cu) = (p as u32, c as u32);
+    match script {
+        Complex::Thai | Complex::Lao => {
+            let (lead, cons) = if script == Complex::Thai { (0x0E40..=0x0E44u32, 0x0E01..=0x0E2Eu32) } else { (0x0EC0..=0x0EC4, 0x0E81..=0x0EAE) };
+            let ends = if script == Complex::Thai {
+                matches!(pu, 0x0E30 | 0x0E32 | 0x0E33 | 0x0E35 | 0x0E37 | 0x0E39 | 0x0E2F | 0x0E45 | 0x0E46 | 0x0E48..=0x0E4B)
+            } else {
+                matches!(pu, 0x0EB0 | 0x0EB2 | 0x0EB3 | 0x0EB5 | 0x0EB7 | 0x0EB9 | 0x0EC6 | 0x0EC8..=0x0ECB)
+            };
+            if lead.contains(&cu) {
+                return !lead.contains(&pu);
+            }
+            cons.contains(&cu) && !lead.contains(&pu) && (forced || ends)
+        }
+        Complex::Khmer => (matches!(cu, 0x1780..=0x17B3)) && pu != 0x17D2 && (forced || !matches!(pu, 0x1780..=0x17B3)),
+        Complex::Myanmar => {
+            matches!(cu, 0x1000..=0x1021 | 0x1023..=0x102A | 0x103F)
+                && pu != 0x1039
+                && !matches!(next.map(|n| n as u32), Some(0x1039 | 0x103A))
+                && (forced || !matches!(pu, 0x1000..=0x1021))
+        }
+        Complex::Javanese => {
+            matches!(cu, 0xA984..=0xA9B2) && pu != 0xA9C0 && next.map(|n| n as u32) != Some(0xA9C0) && (forced || !matches!(pu, 0xA984..=0xA9B2))
+        }
+    }
+}
+
+/// Add the syllable-level opportunities of the scripts written without
+/// spaces to `out` (byte offsets, kept sorted).
+fn complex_breaks(word: &str, out: &mut Vec<usize>) {
+    if word.is_ascii() || !word.chars().any(|c| complex_script(c).is_some()) {
+        return;
+    }
+    let chars: Vec<(usize, char)> = word.char_indices().collect();
+    let before = out.len();
+    let mut since = 0usize;
+    for (k, &(i, c)) in chars.iter().enumerate() {
+        let Some(script) = complex_script(c) else {
+            since = 0;
+            continue;
+        };
+        if complex_mark(c) {
+            continue;
+        }
+        let Some(&(_, p)) = k.checked_sub(1).and_then(|j| chars.get(j)) else {
+            since = 1;
+            continue;
+        };
+        if complex_script(p) != Some(script) {
+            since = 1;
+            continue;
+        }
+        let next = chars.get(k + 1).map(|n| n.1);
+        let limit = if script == Complex::Thai || script == Complex::Lao { 4 } else { 3 };
+        if complex_opportunity(script, p, c, next, since >= limit) {
+            out.push(i);
+            since = 1;
+        } else {
+            since += 1;
+        }
+    }
+    if out.len() > before {
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+
 /// East Asian Width F, W or H (for LB30's exception on wide brackets).
 fn wide(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
@@ -348,6 +447,7 @@ pub(crate) fn split_points(rules: &Rules, word: &str, out: &mut Vec<usize>) {
         before = prev;
         prev = Some(u);
     }
+    complex_breaks(word, out);
 }
 
 #[cfg(test)]
@@ -406,6 +506,25 @@ mod tests {
         assert_eq!(split(r, "$100.00"), vec!["$100.00"]);
         let all = Rules { word_break: 3, ..r };
         assert_eq!(split(all, "ab,c"), vec!["a", "b,", "c"]);
+    }
+
+    #[test]
+    fn thai_breaks_at_syllables() {
+        let r = Rules::default();
+        assert_eq!(split(r, "ประเทศไทย"), vec!["ประ", "เทศ", "ไทย"]);
+        let long = split(r, "ทรัพยากรธรรมชาติ");
+        assert!(long.len() > 1, "{long:?}");
+        assert_eq!(long.concat(), "ทรัพยากรธรรมชาติ");
+    }
+
+    #[test]
+    fn other_complex_scripts_wrap() {
+        let r = Rules::default();
+        for w in ["ភាសាខ្មែរភាសាខ្មែរ", "မြန်မာဘာသာစကား", "ພາສາລາວພາສາລາວພາສາລາວ", "ꦱꦧꦼꦤ꧀ꦲꦸꦩꦠ꧀ꦩꦤꦸꦁ"] {
+            let parts = split(r, w);
+            assert!(parts.len() > 1, "{w}: {parts:?}");
+            assert_eq!(parts.concat(), w);
+        }
     }
 
     #[test]
