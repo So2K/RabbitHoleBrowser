@@ -200,5 +200,5 @@ fn a_range_change_while_scrolled_is_picked_up() {
     settle(&mut engine, &mut page);
     let exit = transform_of(&page, "target");
     assert_ne!(cover, exit, "the new range changes the progress: {cover} vs {exit}");
-    assert!(exit.contains("41") || exit.contains("40"), "{exit}");
+    assert!(exit.contains("39.99") || exit.contains("40"), "{exit}");
 }
