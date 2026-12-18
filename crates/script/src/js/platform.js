@@ -827,10 +827,9 @@
         const scope = new URL(options.scope === undefined ? './' : `${options.scope}`, options.scope === undefined ? script.href : swBase());
         const type = options.type === undefined ? 'classic' : `${options.type}`;
         if (type !== 'classic' && type !== 'module') throw new TypeError('Invalid service worker type.');
-        if (type === 'module') throw domError('Module service workers are not implemented yet.', 'NotSupportedError');
         const cache = options.updateViaCache === undefined ? 'imports' : `${options.updateViaCache}`;
         if (!['imports', 'all', 'none'].includes(cache)) throw new TypeError('Invalid updateViaCache value.');
-        const id = N.swRegister(script.href, scope.href, cache, !!update);
+        const id = N.swRegister(script.href, scope.href, cache, !!update, type === 'module');
         swPending.set(id, { resolve, reject });
       } catch (e) { reject(e); }
     });
@@ -848,7 +847,7 @@
       if (!swBrand(this, ServiceWorkerRegistration)) return illegal();
       const r = swRegData(this[S].id);
       if (!r || !r.registered) return Promise.reject(domError('The registration was unregistered.', 'InvalidStateError'));
-      return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache }, true);
+      return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache, type: r.module ? 'module' : 'classic' }, true);
     }
     unregister() { if (!swBrand(this, ServiceWorkerRegistration)) return illegal(); return Promise.resolve(N.swUnregister(this[S].id)); }
   }

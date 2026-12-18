@@ -143,6 +143,7 @@ struct Client {
 }
 struct Registration {
     id: u64,
+    module: bool,
     scope: Url,
     script: Url,
     cache: String,
@@ -157,6 +158,7 @@ struct Registration {
 }
 struct Worker {
     registration: u64,
+    module: bool,
     script: Url,
     source: String,
     state: &'static str,
@@ -187,6 +189,7 @@ struct Job {
     script: Url,
     scope: Url,
     cache: String,
+    module: bool,
 }
 #[derive(Clone)]
 struct Notice {
@@ -309,6 +312,7 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let script = arg_str(realm, args, 0)?;
     let scope = arg_str(realm, args, 1)?;
     let cache = arg_str(realm, args, 2)?;
+    let module = realm.to_boolean(&arg(args, 4));
     let c = context();
     let client = c.client.ok_or_else(|| exception(realm, "InvalidStateError", "Only clients can register service workers"))?;
     let store = registry(realm)?;
@@ -316,7 +320,7 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (script, scope) = validate(realm, &client_url, &script, &scope)?;
     let mut s = store.borrow_mut();
     let id = s.id();
-    s.jobs.push_back(Job { id, client, script, scope, cache });
+    s.jobs.push_back(Job { id, client, script, scope, cache, module });
     Ok(Value::Number(id as f64))
 }
 fn unregister(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -376,7 +380,7 @@ fn snapshot(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let origin = with_env(|e| e.document_url().origin());
     let mut registrations = Vec::new();
     for r in s.registrations.values().filter(|r| r.scope.origin() == origin) {
-        registrations.push(object(realm, &[("id", Value::Number(r.id as f64)), ("scope", Value::str(&r.scope.to_string())), ("script", Value::str(&r.script.to_string())), ("cache", Value::str(&r.cache)), ("registered", Value::Bool(r.registered)), ("installing", id_value(r.installing)), ("waiting", id_value(r.waiting)), ("active", id_value(r.active))]));
+        registrations.push(object(realm, &[("id", Value::Number(r.id as f64)), ("scope", Value::str(&r.scope.to_string())), ("script", Value::str(&r.script.to_string())), ("cache", Value::str(&r.cache)), ("module", Value::Bool(r.module)), ("registered", Value::Bool(r.registered)), ("installing", id_value(r.installing)), ("waiting", id_value(r.waiting)), ("active", id_value(r.active))]));
     }
     let mut workers = Vec::new();
     for (&id, w) in s.workers.iter().filter(|(_, w)| w.script.origin() == origin) {
@@ -387,7 +391,7 @@ fn snapshot(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let registrations = realm.new_array_value(registrations); realm.native_root(registrations.clone());
     let workers = realm.new_array_value(workers); realm.native_root(workers.clone());
     let worker_reg = c.worker.and_then(|id| s.workers.get(&id)).map(|w| w.registration);
-    Ok(object(realm, &[("registrations", registrations), ("workers", workers), ("controller", id_value(controller)), ("ready", id_value(ready)), ("worker", id_value(c.worker)), ("client", id_value(c.client)), ("registration", id_value(worker_reg))]))
+    Ok(object(realm, &[("registrations", registrations), ("workers", workers), ("controller", id_value(controller)), ("ready", id_value(ready)), ("worker", id_value(c.worker)), ("client", id_value(c.client)), ("registration", id_value(worker_reg)), ("module", Value::Bool(c.worker.and_then(|id| s.workers.get(&id)).is_some_and(|w| w.module)))]))
 }
 fn take_events(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let store = registry(realm)?;
@@ -408,7 +412,7 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
     realm.define_method(n, "cacheQuery", 4, cache_query);
-    realm.define_method(n, "swRegister", 4, register);
+    realm.define_method(n, "swRegister", 5, register);
     realm.define_method(n, "swUnregister", 1, unregister);
     realm.define_method(n, "swSnapshot", 0, snapshot);
     realm.define_method(n, "swTakeEvents", 0, take_events);
@@ -913,20 +917,20 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
         let mut s = registry.0.borrow_mut();
         if let Some(id) = existing {
             let r = &s.registrations[&id];
-            if r.waiting.or(r.active).is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source) {
+            if r.waiting.or(r.active).is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source && s.workers[&id].module == job.module) {
                 s.registrations.get_mut(&id).unwrap().cache = job.cache.clone();
                 resolve_job(&mut s, &job, id); return;
             }
             id
         } else {
             let id = s.id();
-            s.registrations.insert(id, Registration { id, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None, preload_enabled: false, preload_header: "true".into() });
+            s.registrations.insert(id, Registration { id, module: job.module, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None, preload_enabled: false, preload_header: "true".into() });
             id
         }
     };
     let worker = {
         let mut s = registry.0.borrow_mut(); let id = s.id();
-        s.workers.insert(id, Worker { registration, script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
+        s.workers.insert(id, Worker { registration, module: job.module, script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
         id
     };
     let mut doc = Document::new();
@@ -934,7 +938,8 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let scope = ServiceWorkerScope { registry: Rc::downgrade(&registry.0), worker };
     let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope) };
     let mut host = ScriptHost::new_worker(&mut wenv, "", false, worker as u32);
-    if let Err(message) = host.run_script(&mut wenv, &source, &job.script.to_string(), false) {
+    let started = if job.module { host.run_external_module(&mut wenv, &source, &job.script.to_string()) } else { host.run_script(&mut wenv, &source, &job.script.to_string(), false) };
+    if let Err(message) = started {
         let mut s = registry.0.borrow_mut(); s.set_state(worker, "redundant");
         if s.registrations[&registration].active.is_none() && s.registrations[&registration].waiting.is_none() { s.registrations.get_mut(&registration).unwrap().registered = false; }
         reject_job(&mut s, &job, "TypeError", &message); return;
@@ -942,7 +947,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     host.run_jobs(&mut wenv);
     let mut s = registry.0.borrow_mut();
     let r = s.registrations.get_mut(&registration).unwrap();
-    r.installing = Some(worker); r.script = job.script.clone(); r.cache = job.cache.clone();
+    r.installing = Some(worker); r.script = job.script.clone(); r.cache = job.cache.clone(); r.module = job.module;
     s.set_state(worker, "installing");
     s.runtimes.insert(worker, Runtime { host, doc, url: job.script.clone(), errors, phase: Phase::Install });
     resolve_job(&mut s, &job, registration);

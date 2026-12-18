@@ -821,3 +821,33 @@ fn worker_passthrough_keeps_the_streamed_body_redirect_flag_and_opaque_redirect_
     wait(&engine, &mut page, "typeof result === 'string'");
     assert_eq!(engine.eval_in_page(&mut page, "result"), "'basic|true|200|final-body|opaqueredirect|0|false'");
 }
+
+#[test]
+fn module_service_worker_imports_statically_and_rejects_import_scripts() {
+    let html = r#"<!doctype html><script>
+      var state = 'pending', answer;
+      navigator.serviceWorker.register('sw.js', { type: 'module' }).then(r => {
+        state = 'registered:' + r.installing.state;
+        return navigator.serviceWorker.ready;
+      }).then(r => {
+        r.active.postMessage('ask');
+        navigator.serviceWorker.onmessage = e => answer = e.data;
+      }, e => state = 'error:' + e.name);
+    </script>"#;
+    let worker = r#"
+      import { greeting } from './lib.js';
+      let scripts = 'none';
+      try { importScripts('lib.js'); } catch (e) { scripts = e.name; }
+      onmessage = e => e.source.postMessage(greeting + '|' + scripts + '|' + (typeof importScripts));
+    "#;
+    let server = Server::new(&[
+        ("/app/page.html", "text/html", html, &[]),
+        ("/app/sw.js", "text/javascript", worker, &[]),
+        ("/app/lib.js", "text/javascript", "export const greeting = 'hello';", &[]),
+    ]);
+    let mut engine = engine(); let vp = Viewport {width:320.0,height:240.0};
+    let mut page = engine.load(&format!("{}/app/page.html", server.origin), vp).unwrap();
+    wait(&engine, &mut page, "typeof answer === 'string'");
+    assert_eq!(engine.eval_in_page(&mut page, "state"), "'registered:installing'");
+    assert_eq!(engine.eval_in_page(&mut page, "answer"), "'hello|TypeError|function'");
+}

@@ -8,6 +8,8 @@
   const g = globalThis, N = g.__rhNative, api = g.__rhSW, cloneCodec = g.__rhClone;
   const info = N.swSnapshot();
   class ServiceWorkerGlobalScope extends g.WorkerGlobalScope {}
+  // A module service worker imports with `import`: importScripts always throws.
+  if (info.module) Object.defineProperty(g, 'importScripts', { value: function importScripts() { throw new TypeError('importScripts() is disallowed in module service workers.'); }, writable: true, configurable: true });
   Object.defineProperty(ServiceWorkerGlobalScope.prototype, Symbol.toStringTag, { value: 'ServiceWorkerGlobalScope', configurable: true });
   Object.defineProperty(g, 'ServiceWorkerGlobalScope', { value: ServiceWorkerGlobalScope, configurable: true, writable: true });
   Object.setPrototypeOf(g, ServiceWorkerGlobalScope.prototype);
