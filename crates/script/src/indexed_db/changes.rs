@@ -50,6 +50,7 @@ impl Registry {
             for op in &mut db.opens {
                 op.awaiting = None;
                 op.blocked = false;
+                op.blocked_due = false;
             }
         }
         db.committed = committed;

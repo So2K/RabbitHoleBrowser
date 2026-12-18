@@ -894,6 +894,13 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
     Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
 }
 
+fn is_proxy(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::Object(object)) = args.first().map(Value::v) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(matches!(realm.obj(object).kind, rabbithole_js::ObjectKind::Proxy { .. })))
+}
+
 fn file_read_completion(realm: &mut Realm, _: Value, callbacks: &[Value]) -> JsResult<Value> {
     realm.call(arg(callbacks, 0), Value::Undefined, &[])?;
     // `load` and conditional `loadend` belong to the same task. Schedule
@@ -919,6 +926,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "lazyInitializer");
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
     realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
+    realm.define_method(o, "isProxy", 1, is_proxy);
     realm.define_method(o, "dispatchIdbEvent", 4, crate::events::dispatch_idb_event);
     realm.define_method(o, "listenIdb", 1, crate::indexed_db::listen);
     realm.define_method(o, "deferIdbCleanup", 1, crate::indexed_db::defer_cleanup);
