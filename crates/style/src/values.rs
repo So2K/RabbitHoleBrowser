@@ -1060,7 +1060,7 @@ fn parse_length_terms(c: &[Token], allow_unitless: bool) -> Option<LengthValue> 
     }
 }
 
-fn strip_function(c: &[Token]) -> &[Token] {
+pub fn strip_function(c: &[Token]) -> &[Token] {
     if c.len() >= 2 && matches!(c.last(), Some(Token::CloseParen)) {
         &c[1..c.len() - 1]
     } else if !c.is_empty() {
