@@ -1372,6 +1372,13 @@
     });
   }
 
+  // CSSStyleDeclaration is iterable over its property names.
+  if (g.CSSStyleDeclaration && !g.CSSStyleDeclaration.prototype[Symbol.iterator]) {
+    hidden(g.CSSStyleDeclaration.prototype, Symbol.iterator, function* values() {
+      for (let i = 0; i < this.length; i++) yield this.item(i);
+    });
+  }
+
   // ------------------------------------------------------------- exports
 
   define('StyleSheet', StyleSheet);

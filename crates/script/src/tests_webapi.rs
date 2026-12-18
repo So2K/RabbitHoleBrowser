@@ -5694,3 +5694,26 @@ fn computed_style_is_read_only() {
     );
     assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
 }
+
+#[test]
+fn style_declarations_are_iterable_and_page_rules_serialize() {
+    let out = logs_of(
+        "<html><head><style id=s>@page :left { } @font-face { }</style></head><body><div id=t style='color: red; width: 5px'></div></body></html>",
+        r#"
+        const names = [...document.getElementById('t').style];
+        const cs = [...getComputedStyle(document.body)].length > 10;
+        const sheet = document.getElementById('s').sheet;
+        console.log(names.join(','), cs, sheet.cssRules[0].cssText, sheet.cssRules[1].cssText);
+        const page = sheet.cssRules[0];
+        page.selectorText = 'named:First';
+        console.log(page.selectorText);
+        page.selectorText = 'named :first';
+        console.log(page.selectorText);
+        const rule = (sel) => { sheet.insertRule(sel + ' { }', 0); const r = sheet.cssRules[0]; return r.selectorText; };
+        console.log(rule('a:after'), rule('p:first-line'));
+        document.adoptedStyleSheets = [];
+        try { document.adoptedStyleSheets.push(sheet); console.log('pushed'); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
+}
