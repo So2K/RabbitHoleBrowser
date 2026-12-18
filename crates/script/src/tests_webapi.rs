@@ -2746,6 +2746,24 @@ fn structured_clone_keeps_holes_extra_array_properties_and_geometry_objects() {
 }
 
 #[test]
+fn indexeddb_reports_blocked_when_a_connection_closes_after_its_versionchange_handler() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const first = indexedDB.open('blocked-late', 1);
+        first.onsuccess = () => {
+          const db = first.result;
+          db.onversionchange = () => { console.log('versionchange'); setTimeout(() => db.close(), 0); };
+          const del = indexedDB.deleteDatabase('blocked-late');
+          del.onblocked = () => console.log('blocked');
+          del.onsuccess = () => console.log('deleted');
+        };
+        "#,
+    );
+    assert_eq!(out, ["versionchange", "blocked", "deleted"]);
+}
+
+#[test]
 fn web_crypto_digest_hmac_aes_pbkdf2() {
     let out = logs_of(
         "<html><body></body></html>",
