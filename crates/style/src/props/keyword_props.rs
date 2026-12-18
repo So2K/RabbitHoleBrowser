@@ -76,7 +76,7 @@ fn canonical(name: &str) -> &str {
 
 /// Is `name` one of these properties?
 pub fn handles(name: &str) -> bool {
-    index(canonical(name)).is_some()
+    name == "text-box" || index(canonical(name)).is_some()
 }
 
 /// Is `name` one of these properties, and inherited?
@@ -276,6 +276,16 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
+    if name == "text-box" {
+        // `normal | [ <'text-box-trim'> || <'text-box-edge'> ]`
+        let (trim, edge) = match text_box(comps, px) {
+            Some(v) => v,
+            None => return true,
+        };
+        store(style, 23, Some(Rc::from(edge)));
+        store(style, 24, Some(Rc::from(trim)));
+        return true;
+    }
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
     if let Some(v) = parse(name, comps, px) {
@@ -284,9 +294,37 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     true
 }
 
+/// The longhands of the `text-box` shorthand: (trim, edge).
+fn text_box(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<(String, String)> {
+    if let [c] = comps {
+        if values::is_ident(c, "normal") {
+            return Some(("none".into(), "auto".into()));
+        }
+    }
+    let mut trim = None;
+    let mut edge: Vec<&[Token]> = Vec::new();
+    for c in comps {
+        if let Some(k) = values::ident(c).filter(|k| ["none", "trim-start", "trim-end", "trim-both"].contains(&k.as_str())) {
+            if trim.is_some() {
+                return None;
+            }
+            trim = Some(k);
+        } else {
+            edge.push(c);
+        }
+    }
+    let edge = if edge.is_empty() { "auto".to_string() } else { parse("text-box-edge", &edge, px)? };
+    Some((trim.unwrap_or_else(|| "trim-both".into()), edge))
+}
+
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
 /// Returns false for other properties.
 pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
+    if name == "text-box" {
+        copy("text-box-trim", from, to);
+        copy("text-box-edge", from, to);
+        return true;
+    }
     let Some(i) = index(canonical(name)) else { return false };
     let inherited = PROPS[i as usize].inherited;
     let v = list(from, inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| v.clone());
