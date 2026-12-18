@@ -258,3 +258,47 @@ fn text_shadow(parts: &[&[Token]]) -> Option<String> {
     }
     (!out.is_empty()).then(|| out.join(", "))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::specified;
+
+    fn spec(name: &str, value: &str) -> Option<String> {
+        specified(name, &rabbithole_css::Tokenizer::tokenize(value)).expect("handled")
+    }
+
+    #[test]
+    fn lines_use_the_canonical_order_and_reject_repeats() {
+        assert_eq!(spec("text-decoration-line", "blink line-through underline").as_deref(), Some("underline line-through blink"));
+        assert_eq!(spec("text-decoration-line", "none underline"), None);
+        assert_eq!(spec("text-decoration-line", "underline underline"), None);
+        assert_eq!(spec("text-decoration-line", "auto"), None);
+    }
+
+    #[test]
+    fn positions_and_skips() {
+        assert_eq!(spec("text-underline-position", "right under").as_deref(), Some("under right"));
+        assert_eq!(spec("text-underline-position", "auto under"), None);
+        assert_eq!(spec("text-emphasis-position", "right under").as_deref(), Some("under"));
+        assert_eq!(spec("text-emphasis-position", "over left").as_deref(), Some("over left"));
+        assert_eq!(spec("text-emphasis-position", "auto left"), None);
+        assert_eq!(spec("text-decoration-skip-spaces", "end start").as_deref(), Some("start end"));
+        assert_eq!(spec("text-decoration-skip-spaces", "none all"), None);
+        assert_eq!(spec("text-decoration-skip-ink", "edges"), None);
+    }
+
+    #[test]
+    fn lengths_and_shorthands() {
+        assert_eq!(spec("text-decoration-thickness", "0").as_deref(), Some("0px"));
+        assert_eq!(spec("text-decoration-thickness", "otto"), None);
+        assert_eq!(spec("text-underline-offset", "from-font"), None);
+        assert_eq!(spec("text-decoration-inset", "0 0").as_deref(), Some("0px"));
+        assert_eq!(spec("text-decoration-inset", "0 auto"), None);
+        assert_eq!(spec("text-decoration", "double overline underline").as_deref(), Some("underline overline double"));
+        assert_eq!(spec("text-decoration", "red line-through green"), None);
+        assert_eq!(spec("text-decoration", "solid").as_deref(), Some("none"));
+        assert_eq!(spec("text-shadow", "10px 20px 30px lime").as_deref(), Some("lime 10px 20px 30px"));
+        assert_eq!(spec("text-shadow", "10px 20px -30px"), None);
+        assert_eq!(spec("text-shadow", "10px"), None);
+    }
+}

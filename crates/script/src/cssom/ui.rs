@@ -101,3 +101,28 @@ fn cursor(parts: &[&[Token]]) -> Option<String> {
     let [c] = parts else { return None };
     keyword(c, &KEYWORDS)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::specified;
+
+    fn spec(name: &str, value: &str) -> Option<String> {
+        specified(name, &rabbithole_css::Tokenizer::tokenize(value)).expect("handled")
+    }
+
+    #[test]
+    fn outline_values() {
+        assert_eq!(spec("outline", "dashed thin").as_deref(), Some("thin dashed"));
+        assert_eq!(spec("outline", "0").as_deref(), Some("0px"));
+        assert_eq!(spec("outline", "thin outset thick"), None);
+        assert_eq!(spec("outline", "invert solid"), None);
+        assert_eq!(spec("outline-width", "auto"), None);
+        assert_eq!(spec("outline-style", "hidden"), None);
+        assert_eq!(spec("outline-offset", "inset").as_deref(), Some("inset"));
+        assert_eq!(spec("outline-offset", "1%"), None);
+        assert_eq!(spec("resize", "auto"), None);
+        assert_eq!(spec("box-sizing", "fill-box"), None);
+        assert_eq!(spec("cursor", "en-resize"), None);
+        assert_eq!(spec("cursor", "pointer").as_deref(), Some("pointer"));
+    }
+}

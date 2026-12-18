@@ -1673,3 +1673,41 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn accent_color_keywords_resolve_against_the_accent_color() {
+    let (doc, t) = styled(
+        "<div id=a><p></p></div>",
+        "div { accent-color: rgb(1, 2, 3) } p { background-color: AccentColor; color: AccentColorText }",
+    );
+    let p = style_of(&doc, &t, "p");
+    assert_eq!(p.background_color, rabbithole_gfx::Color::rgb(1, 2, 3));
+    assert_eq!(p.color, rabbithole_gfx::Color::rgb(255, 255, 255));
+    let (doc, t) = styled("<p></p>", "p { accent-color: rgb(250, 250, 250); color: AccentColorText }");
+    assert_eq!(style_of(&doc, &t, "p").color, rabbithole_gfx::Color::rgb(0, 0, 0));
+}
+
+#[test]
+fn outline_width_snaps_and_decoration_line_keeps_blink() {
+    let s = one("outline: solid 2.75px red");
+    assert_eq!(s.outline_width, 2.0);
+    assert_eq!(one("outline: solid 0.1px red").outline_width, 1.0);
+    assert!(one("text-decoration-line: underline blink").text_decoration.blink);
+    assert_eq!(one("text-decoration-line: spelling-error").text_decoration.error, 1);
+}
+
+#[test]
+fn field_sizing_and_interactivity_are_keyword_properties() {
+    assert!(one("field-sizing: content").field_sizing_content());
+    assert!(!one("field-sizing: fixed").field_sizing_content());
+    let (doc, t) = styled("<div inert><p></p></div><p id=o></p>", "");
+    let p = style_of(&doc, &t, "p");
+    assert_eq!(crate::props::keyword_props::computed(p, "interactivity").as_deref(), Some("inert"));
+    let o = tree_find(&doc, &t, "o");
+    assert_eq!(crate::props::keyword_props::computed(o, "interactivity").as_deref(), Some("auto"));
+}
+
+fn tree_find<'a>(doc: &Document, tree: &'a StyledTree, id: &str) -> &'a ComputedStyle {
+    let n = doc.element_by_id(id).expect("element");
+    tree.get(n).expect("styled")
+}
