@@ -154,11 +154,22 @@
   // Relay a broadcast to the other realms: dedicated workers created here
   // (except the one it came from) and, when `up`, this worker's owner.
   function broadcastRelay(name, d, fromId, up) {
+    const info = N.workerInfo();
+    // A worker that has called close() sends nothing.
+    if (info && info.closing) return;
+    // Aliases of one shared worker (one object per connection) count once.
+    const fromKey = fromId === null ? null : (workerObjects.get(fromId) || {})[S]?.key;
+    const sent = new Set();
     for (const [id, w] of workerObjects) {
-      if (id === fromId || w[S].terminated || !(w instanceof Worker)) continue;
+      const st = w[S];
+      if (id === fromId || st.terminated) continue;
+      if (st.key !== undefined) {
+        if (st.key === fromKey || sent.has(st.key)) continue;
+        sent.add(st.key);
+      } else if (!(w instanceof Worker)) continue;
       send(id, { t: 'bc', name, d });
     }
-    if (up && N.workerInfo()) N.workerPost(JSON.stringify({ t: 'bc', name, d }));
+    if (up && info) N.workerPost(JSON.stringify({ t: 'bc', name, d }));
   }
   // From a child worker: deliver here, then on to the others.
   C.broadcastFromChild = (id, m) => { broadcastLocal(m.name, m.d, null); broadcastRelay(m.name, m.d, id, true); };
@@ -300,7 +311,7 @@
       const key = u + '\n' + o.name + '\u0001' + [o.type, o.credentials, o.extendedLifetime].join(',');
       const id = N.workerStart(u, o.name, key, o.type === 'module');
       const ch = new MessageChannel();
-      hidden(this, S, { port: ch.port1, id, terminated: false });
+      hidden(this, S, { port: ch.port1, id, terminated: false, key });
       workerObjects.set(id, this);
       const b = 'o' + nextWorkerBridge++;
       bridgeTo(id, ch.port2, b);

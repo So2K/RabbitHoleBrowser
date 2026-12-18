@@ -253,6 +253,12 @@ fn worker_close(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
+/// "UTF-8 decode": worker scripts ignore the response's charset and any
+/// UTF-16 byte order mark; only a UTF-8 one is removed.
+fn utf8_decode(body: &[u8]) -> String {
+    String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).into_owned()
+}
+
 /// `N.loadScriptSync(url)` -> `[source, finalUrl]` or null (importScripts).
 /// A network error, an error status and a response whose MIME type is not
 /// a JavaScript MIME type (data: and blob: URLs included) are failures.
@@ -260,7 +266,7 @@ fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let url = arg_str(realm, args, 0)?;
     match crate::fetch::do_fetch(&url, "GET", &[], &[]) {
         Ok(r) if r.status < 400 && (r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type)) => {
-            let text = Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()));
+            let text = Value::str(&utf8_decode(&r.body));
             let final_url = Value::str(&r.url.to_string());
             Ok(realm.new_array_value(vec![text, final_url]))
         }
@@ -489,6 +495,11 @@ impl ScriptHost {
                     }
                 }
                 for e in w.errors.borrow_mut().drain(..) {
+                    // A shared worker's uncaught errors are reported at its
+                    // global scope only, never at the SharedWorker objects.
+                    if w.shared.is_some() {
+                        continue;
+                    }
                     let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
                     out.push(error_message(&msg, &w.url.to_string()));
                 }
@@ -636,7 +647,7 @@ impl ScriptHost {
                 return;
             }
         };
-        let source = rabbithole_net::decode_text(&response.body, response.charset.as_deref());
+        let source = utf8_decode(&response.body);
         // The worker's URL is its script's final URL (after redirects),
         // which keeps the request's fragment unless a redirect set one.
         let url = if response.url.is_http() {
@@ -670,6 +681,15 @@ impl ScriptHost {
             }
             if module {
                 host.state.borrow_mut().workers.module = true;
+            }
+            // The worker's realm can fetch the blob URLs its creator has made so
+            // far (script-sized ones; a later revocation is not seen).
+            {
+                let creator = self.state.borrow();
+                let mut own = host.state.borrow_mut();
+                for (url, (bytes, ty)) in creator.blob_urls.iter().filter(|(_, (bytes, _))| bytes.len() <= (1 << 20)) {
+                    own.blob_urls.entry(url.clone()).or_insert_with(|| (bytes.clone(), ty.clone()));
+                }
             }
             loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);
             let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
@@ -750,7 +770,12 @@ fn worker_info(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     realm.set_str(Value::Object(o), "name", Value::str(&name))?;
     realm.set_str(Value::Object(o), "shared", Value::Bool(shared))?;
     realm.set_str(Value::Object(o), "id", Value::Number(id as f64))?;
-    let module = state().borrow().workers.module;
+    let (module, closing) = {
+        let st = state();
+        let st = st.borrow();
+        (st.workers.module, st.workers.closing)
+    };
     realm.set_str(Value::Object(o), "module", Value::Bool(module))?;
+    realm.set_str(Value::Object(o), "closing", Value::Bool(closing))?;
     Ok(Value::Object(o))
 }
