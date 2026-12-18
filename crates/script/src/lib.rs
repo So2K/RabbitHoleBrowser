@@ -852,6 +852,7 @@ impl ScriptHost {
         st.listeners.retain(|k, _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.listener_counts.retain(|(k, _), _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.inline_handlers.retain(|(n, _), _| n.doc != doc);
+        crate::csp::forget_handler_verdicts(doc);
     }
 
     /// The document already finished loading (a realm created after the
@@ -1549,6 +1550,10 @@ impl ScriptHost {
     pub fn csp_report_style(&mut self, env: &mut dyn HostEnv, node: NodeId, effective: &str, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
+            None if effective == "script-src-attr" => {
+                crate::csp::check_handler_attributes(realm, n);
+                false
+            }
             Some(url) => crate::csp::blocks_style_link(realm, n, url),
             None => crate::csp::blocks_inline_style(realm, n, effective, source),
         })

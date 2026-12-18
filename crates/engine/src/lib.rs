@@ -2688,6 +2688,12 @@ impl Engine {
                 }
                 page.csp_style_violations.push((n, "style-src-attr", None, value));
             }
+            // Inline event handler attributes are checked (and reported) as
+            // the parser creates them; the script side finds which fail.
+            let handlers: Vec<NodeId> = page.doc.descendants(Document::ROOT).filter(|&n| page.doc.element(n).is_some_and(|el| el.attrs.iter().any(|(name, _)| name.starts_with("on") && name.len() > 2))).collect();
+            for n in handlers {
+                page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
+            }
         }
         if !refusals.is_empty() {
             page.apply_style_refusals(refusals);

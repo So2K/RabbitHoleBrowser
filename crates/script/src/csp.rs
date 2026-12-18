@@ -189,7 +189,27 @@ pub(crate) fn worker_graph_blocks(realm: &Realm, url: &Url, redirected: bool) ->
 /// Report a violation found elsewhere (a worker's graph fetch) in the
 /// running realm.
 pub(crate) fn report_violation(realm: &mut Realm, violation: &Violation, blocked: &Url) {
+    // (Raised by a fetch, not by the running script: no source position.)
+    let _scope = no_source_scope();
     report(realm, violation, blocked, None);
+}
+
+/// While alive, violations carry no source position (those of fetches
+/// made for the document that no script of it raised).
+pub(crate) struct NoSource(bool);
+
+pub(crate) fn no_source_scope() -> NoSource {
+    NoSource(NO_SOURCE.with(|f| f.replace(true)))
+}
+
+impl Drop for NoSource {
+    fn drop(&mut self) {
+        NO_SOURCE.with(|f| f.set(self.0));
+    }
+}
+
+rabbithole_tls::thread_local! {
+    static NO_SOURCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The element's nonce unless the element is not nonceable (CSP3 §6.7.3.2
@@ -255,22 +275,50 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     blocked
 }
 
-/// Check an inline event handler attribute (`onclick="..."`, `script-src-attr`)
-/// before it is compiled: its nonce never counts, hashes count only with
-/// `'unsafe-hashes'`. Reports violations at `n`; returns whether it must
-/// not be compiled.
-pub(crate) fn blocks_inline_handler(realm: &mut Realm, n: NodeRef, source: &str) -> bool {
+rabbithole_tls::thread_local! {
+    /// The verdict on each inline event handler attribute checked so far
+    /// (attribute value, blocked): a handler is checked when its attribute
+    /// is parsed or set, and not reported again when it is compiled.
+    static HANDLER_VERDICTS: std::cell::RefCell<std::collections::HashMap<(NodeRef, String), (String, bool)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Forget the verdicts of the handlers of document `doc`'s nodes.
+pub(crate) fn forget_handler_verdicts(doc: u32) {
+    HANDLER_VERDICTS.with(|m| m.borrow_mut().retain(|(n, _), _| n.doc != doc));
+}
+
+/// Check an inline event handler attribute (`onclick="..."`, `script-src-attr`):
+/// its nonce never counts, hashes count only with `'unsafe-hashes'`. Reports
+/// violations at `n` the first time a value is seen; returns whether the
+/// handler must not be compiled.
+pub(crate) fn blocks_inline_handler(realm: &mut Realm, n: NodeRef, attr: &str, source: &str) -> bool {
     let policies = policies();
     if policies.is_empty() {
         return false;
     }
+    let key = (n, attr.to_string());
+    if let Some((_, blocked)) = HANDLER_VERDICTS.with(|m| m.borrow().get(&key).filter(|(s, _)| s == source).cloned()) {
+        return blocked;
+    }
     let hash = |alg: &str| digest_base64(alg, source.as_bytes());
     let violations = csp::check_inline(&policies, "script-src-attr", None, &hash);
     let blocked = violations.iter().any(|v| !v.report_only);
+    HANDLER_VERDICTS.with(|m| m.borrow_mut().insert(key, (source.to_string(), blocked)));
     for v in &violations {
         report_inline(realm, v, n, source);
     }
     blocked
+}
+
+/// Check every inline event handler attribute of element `n` (when its
+/// document is parsed, or the attribute is set).
+pub(crate) fn check_handler_attributes(realm: &mut Realm, n: NodeRef) {
+    let attrs: Vec<(String, String)> = with_doc(n.doc, |doc| {
+        doc.element(n.node).map(|el| el.attrs.iter().filter(|(name, _)| name.starts_with("on")).cloned().collect()).unwrap_or_default()
+    });
+    for (name, value) in attrs {
+        blocks_inline_handler(realm, n, &name, &value);
+    }
 }
 
 /// Check a `javascript:` URL navigation started from `n` (`script-src-elem`
@@ -381,11 +429,18 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
     if !ctor.is_object() {
         return;
     }
-    let at = realm.current_position(|file| !file.starts_with("rabbithole:")).map(|(file, line, column)| {
-        // Code without a URL of its own (inline scripts, handlers) is the document's.
-        let file = if rabbithole_net::Url::parse_absolute(&file).is_some() { file } else { document_url.to_string() };
-        csp::Location { file: csp::source_file_of(&file), line, column }
-    });
+    // Where the violation happened: the running script's position; with no
+    // script running (the parser, an element's own load), the document.
+    let at = if NO_SOURCE.with(|f| f.get()) {
+        None
+    } else {
+        let running = realm.current_position(|file| !file.starts_with("rabbithole:")).map(|(file, line, column)| {
+            // Code without a URL of its own (inline scripts, handlers) is the document's.
+            let file = if rabbithole_net::Url::parse_absolute(&file).is_some() { file } else { document_url.to_string() };
+            csp::Location { file: csp::source_file_of(&file), line, column }
+        });
+        Some(running.unwrap_or_else(|| csp::Location { file: csp::source_file_of(&document_url.to_string()), line: 0, column: 0 }))
+    };
     let init = Value::Object(realm.new_object());
     let strip = |u: &Url| {
         let mut u = u.without_fragment();

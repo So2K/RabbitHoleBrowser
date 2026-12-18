@@ -5141,8 +5141,8 @@ fn csp_inline_event_handlers_follow_script_src_attr() {
         window.ran = 0;
         const a = document.createElement('a');
         a.id = 'a';
-        a.setAttribute('onclick', 'window.ran++');
         document.body.appendChild(a);
+        a.setAttribute('onclick', 'window.ran++');
         a.click();
         a.click();
         window.result = log.join(',') + '|' + window.ran;
@@ -5173,6 +5173,20 @@ fn csp_reports_name_websockets_by_http_scheme_and_carry_the_script_position() {
         window.result = log.join('|');
     "#);
     assert_eq!(out, "'https://example.test/socket https://example.test/dir/page.html true true|https://example.test:444/s https://example.test/dir/page.html true true'");
+}
+
+/// `navigator.sendBeacon` is governed by connect-src.
+#[test]
+fn csp_connect_src_governs_send_beacon() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'self'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.violatedDirective + ' ' + e.blockedURI));
+        const a = navigator.sendBeacon('https://other.test/b', 'x');
+        const b = navigator.sendBeacon('/same-origin', 'x');
+        window.result = [a, b, log.join()].join('|');
+    "#);
+    assert_eq!(out, "'false|true|connect-src https://other.test/b'");
 }
 
 /// A click on a `javascript:` link is an inline check of the URL against
