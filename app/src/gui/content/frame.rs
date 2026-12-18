@@ -325,6 +325,13 @@ impl Frame {
         }
     }
 
+    /// Whether the frame holds layers that the compositor moves with the
+    /// scroll (fixed or sticky bands, or the layers above a tiled page's
+    /// base). Without any, everything is baked at the painted scroll.
+    pub fn has_moving_layers(&self) -> bool {
+        !self.layers.is_empty() || self.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1)
+    }
+
     /// The same frame with its tiles composed into a canvas (what a peer
     /// that does not take tiles is sent). Layers beyond the base are not
     /// part of a tile frame in this phase.

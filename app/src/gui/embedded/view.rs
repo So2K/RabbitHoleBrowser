@@ -160,7 +160,7 @@ impl Tree {
                 (owner.revision, frame)
             };
             if parent.revision != expected { continue; }
-            let baked_at = owner_frame.layers.is_empty().then_some(owner_frame.scroll);
+            let baked_at = (!owner_frame.has_moving_layers()).then_some(owner_frame.scroll);
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor,
                 parent.origin, parent.scroll, parent.clip, scale, baked_at);
             let clip = clip.intersect(&area);
@@ -202,10 +202,10 @@ impl Tree {
                 let Some(owner) = self.nodes.iter().find(|n| n.route() == Some(node.owner)).and_then(|n| n.document.as_ref()) else { continue };
                 let Some(frame) = owner.frame.as_ref() else { continue };
                 if layer.revision != owner.revision { continue; }
-                (layer.origin, layer.clip, layer.scroll, frame.layers.is_empty().then_some(frame.scroll))
+                (layer.origin, layer.clip, layer.scroll, (!frame.has_moving_layers()).then_some(frame.scroll))
             } else {
                 if root.remote_revision != self.root_revision { continue; }
-                (( area.x, area.y), area, display.scroll, root.layers.is_empty().then_some(root.scroll))
+                (( area.x, area.y), area, display.scroll, (!root.has_moving_layers()).then_some(root.scroll))
             };
             let ((x, y), clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, origin, pscroll, pclip, scale, baked_at);
             let rect = Rect::new(x, y, node.spec.rect.w * scale, node.spec.rect.h * scale)
