@@ -646,6 +646,38 @@ fn class_list_style_and_attributes() {
 }
 
 #[test]
+fn scroll_driven_animation_declarations() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        const log = [];
+        d.style.animationTimeline = 'view(1px 2px y)';
+        log.push(d.style.animationTimeline);
+        d.style.animationTimeline = 'scroll(self block)';
+        log.push(d.style.animationTimeline);
+        d.style.animationTimeline = 'scroll(abc)';
+        log.push(d.style.animationTimeline);
+        d.style.animationRange = 'entry 0% entry 100%, 100px';
+        log.push(d.style.animationRange, d.style.animationRangeStart, d.style.animationRangeEnd);
+        d.style.viewTimeline = '--a y 1px 1px, --b';
+        log.push(d.style.viewTimeline, d.style.viewTimelineInset);
+        d.style.animation = 'x 1s linear 2s infinite';
+        log.push(d.style.animation, d.style.animationDuration, d.style.animationName, d.style.animationTimeline);
+        d.style.animationRangeEnd = 'exit';
+        log.push(d.style.animation === '', d.style.animationName);
+        d.style.animation = '';
+        d.style.timelineScope = '--a, --b';
+        log.push(d.style.timelineScope, d.style.cssText);
+        console.log(log.join('|'));
+    "#,
+    );
+    assert_eq!(out[0], "view(y 1px 2px)|scroll(self)|scroll(self)|entry, 100px|entry, 100px|entry, normal|--a y 1px, --b|1px, auto|1s linear 2s infinite x|1s|x|auto|true|x|--a, --b|view-timeline: --a y 1px, --b; timeline-scope: --a, --b;");
+}
+
+#[test]
 fn events_bubbling_capture_and_default() {
     let (mut env, mut host) = setup(r#"<div id="outer"><div id="inner"><button id="btn" onclick="window.inlineRan = (window.inlineRan||0)+1">x</button></div></div>"#);
     let out = run(

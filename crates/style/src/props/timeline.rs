@@ -205,7 +205,7 @@ impl ComputedStyle {
     /// none was set).
     pub fn timeline_props(&self) -> &TimelineProps {
         match &self.timelines {
-            Some(p) => p,
+            Some(p) => &**p,
             None => INITIAL.get_or_init(TimelineProps::default),
         }
     }

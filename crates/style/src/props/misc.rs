@@ -8,7 +8,7 @@ use rabbithole_css::Token;
 
 const TIMING_KW: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end"];
 
-fn timing_name(c: &[Token]) -> Option<String> {
+pub fn timing_name(c: &[Token]) -> Option<String> {
     if let Some(kw) = values::ident(c) {
         if TIMING_KW.contains(&kw.as_str()) {
             return Some(kw);
@@ -121,9 +121,9 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
                 a.name = s.clone();
             }
         }
-        if !a.name.is_empty() || a.duration > 0.0 {
-            out.push(a);
-        }
+        // (An entry without a name still counts: the lists of the other
+        // longhands and the serialization keep it.)
+        out.push(a);
     }
     out
 }
