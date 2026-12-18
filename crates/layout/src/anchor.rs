@@ -108,8 +108,24 @@ fn container(ctx: &LayoutContext, tree: &LayoutTree, parent: Option<NodeId>) -> 
         (WritingMode::HorizontalTb,Direction::Ltr), |s| (s.writing_mode,s.direction)))
 }
 
-fn acceptable(ctx: &LayoutContext, mut anchor: NodeId, cb: Option<NodeId>, order: usize,
+/// The place of the top-layer element `node` is, or is inside, in the top layer.
+fn top_layer_slot(ctx: &LayoutContext, node: NodeId) -> Option<usize> {
+    if ctx.doc.top_layer.is_empty() { return None; }
+    let mut current = Some(node);
+    while let Some(n) = current {
+        if let Some(slot) = ctx.doc.top_layer.iter().position(|&t| t == n) { return Some(slot); }
+        current = ctx.doc.flat_parent(n);
+    }
+    None
+}
+
+fn acceptable(ctx: &LayoutContext, mut anchor: NodeId, target: NodeId, cb: Option<NodeId>, order: usize,
               orders: &HashMap<NodeId,usize>) -> bool {
+    // A box outside the top layer cannot anchor to the top layer, and one in
+    // it only to what is below or before it there.
+    if let Some(slot) = top_layer_slot(ctx,anchor) {
+        if !top_layer_slot(ctx,target).is_some_and(|own| slot <= own) { return false; }
+    }
     loop {
         let Some(style) = ctx.styles.get(anchor) else { return false; };
         let parent = containing_node(ctx,anchor,style);
@@ -538,7 +554,7 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         let lookup = |name: Option<&str>| if let Some(name) = name.or(s.position_anchor.as_deref()) {
             named.get(&(ctx.doc.tree_root(id), name_scope(ctx,id,name), name)).and_then(|candidates| {
                 candidates.iter().rev().find_map(|&a| {
-                    acceptable(ctx,a,cb_node,order,&orders).then(|| {
+                    acceptable(ctx,a,id,cb_node,order,&orders).then(|| {
                         // An anchor that is itself anchored moves once placed.
                         if ctx.styles.get(a).is_some_and(|s| s.needs_anchor_layout()) { chained.set(true); }
                         bounds(a)
@@ -649,7 +665,7 @@ fn hidden_targets(ctx: &LayoutContext, tree: &LayoutTree, areas: &HashMap<NodeId
             if let Some(name) = s.position_anchor.as_deref() {
                 named.get(&(ctx.doc.tree_root(id),name_scope(ctx,id,name),name)).and_then(|candidates| {
                     candidates.iter().rev().copied().find(|&a|
-                        !ctx.doc.is_shadow_including_inclusive_ancestor(id,a) && acceptable(ctx,a,cb_node,order,&orders))
+                        !ctx.doc.is_shadow_including_inclusive_ancestor(id,a) && acceptable(ctx,a,id,cb_node,order,&orders))
                 })
             } else {
                 ctx.doc.popover_invoker(id)

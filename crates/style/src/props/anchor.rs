@@ -121,6 +121,23 @@ mod tests {
             assert_eq!(value.to_css(true),computed);
         }
     }
+
+    #[test]
+    fn position_visibility_takes_always_or_a_set_of_keywords() {
+        let parse = |s| PositionVisibility::parse(&components(&Tokenizer::tokenize(s)));
+        for bad in ["","none","always no-overflow","no-overflow no-overflow","anchors-visible,no-overflow","1px"] {
+            assert!(parse(bad).is_none(),"{bad}");
+        }
+        for (text,css) in [
+            ("always","always"),("anchors-visible","anchors-visible"),("no-overflow","no-overflow"),
+            ("no-overflow anchors-visible","anchors-visible no-overflow"),
+            ("anchors-valid no-overflow anchors-visible","anchors-valid anchors-visible no-overflow"),
+        ] {
+            assert_eq!(parse(text).expect(text).css(),css);
+        }
+        assert_eq!(PositionVisibility::default().css(),"anchors-visible");
+    }
+
 }
 
 /// One physical axis in the nine-cell position-area grid.
@@ -336,21 +353,5 @@ impl TryOption {
             Self::Rule { name, flips } => name.as_deref().into_iter().chain(flips.iter().map(|f| f.css())).collect::<Vec<_>>().join(" "),
             Self::Area(a) => a.to_css(computed),
         }).collect::<Vec<_>>().join(", ")
-    }
-
-    #[test]
-    fn position_visibility_takes_always_or_a_set_of_keywords() {
-        let parse = |s| PositionVisibility::parse(&components(&Tokenizer::tokenize(s)));
-        for bad in ["","none","always no-overflow","no-overflow no-overflow","anchors-visible,no-overflow","1px"] {
-            assert!(parse(bad).is_none(),"{bad}");
-        }
-        for (text,css) in [
-            ("always","always"),("anchors-visible","anchors-visible"),("no-overflow","no-overflow"),
-            ("no-overflow anchors-visible","anchors-visible no-overflow"),
-            ("anchors-valid no-overflow anchors-visible","anchors-valid anchors-visible no-overflow"),
-        ] {
-            assert_eq!(parse(text).expect(text).css(),css);
-        }
-        assert_eq!(PositionVisibility::default().css(),"anchors-visible");
     }
 }
