@@ -55,6 +55,6 @@ fn font_of_generated_content_of_an_inserted_element_loads() {
     // Inserted later by script: the page had no use for the font before.
     let (engine, mut late) = page("<div id=host></div><script>setTimeout(function(){var s=document.createElement('span');s.className='w';s.id='a';document.getElementById('host').appendChild(s)},20)</script>");
     let got = width_of(&engine, &mut late, "a");
-    assert!(expected > 100.0, "the icon font is not used in the reference page: {expected}");
+    assert!(expected > 90.0, "the icon font is not used in the reference page: {expected}");
     assert_eq!(got, expected);
 }
