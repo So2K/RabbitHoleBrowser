@@ -119,6 +119,8 @@ struct TouchSeq {
     /// In-process iframe owner handling the whole sequence.
     frame: Option<NodeId>,
     pointer_cancelled: bool,
+    /// `pointerup` was dispatched: later pointer events report no buttons.
+    released: bool,
     start_prevented: bool,
     /// Element the touch pointer is over (boundary events).
     hover: Option<NodeId>,
@@ -131,6 +133,11 @@ pub(crate) struct TouchState {
     seq: Option<TouchSeq>,
     /// 1: swallow the next compatibility press, 2: swallow its release.
     pub(crate) swallow: u8,
+    /// `pointerdown` of the last sequence was cancelled: its compatibility
+    /// `mousedown`/`mouseup` are not sent (the `click` still is).
+    pub(crate) pointerdown_prevented: bool,
+    /// pointerId of the last touch pointer (compatibility clicks carry it).
+    pub(crate) last_pointer_id: i32,
 }
 
 impl TouchState {
@@ -197,7 +204,7 @@ struct Ptr {
 
 impl Ptr {
     fn init(self, ty: &str, down: bool) -> EventInit {
-        let changes_button = matches!(ty, "pointerdown" | "pointerup");
+        let changes_button = !matches!(ty, "pointermove" | "gotpointercapture" | "lostpointercapture");
         let bubbles = !matches!(ty, "pointerenter" | "pointerleave");
         let cancelable = matches!(ty, "pointerdown" | "pointermove" | "pointerup" | "pointerover" | "pointerout");
         EventInit {
@@ -218,6 +225,7 @@ impl Ptr {
                 pressure: if down { 0.5 } else { 0.0 },
                 width: CONTACT_SIZE,
                 height: CONTACT_SIZE,
+                count: 0,
             }))),
         }
     }
@@ -334,7 +342,9 @@ impl Engine {
         }
         if !nested {
             page.pointer.touch.swallow = 0;
+            page.pointer.touch.pointerdown_prevented = false;
         }
+        page.pointer.touch.last_pointer_id = 2 + id as i32;
         if let Some((node, cx, cy)) = page.frame_at_viewport(x, y) {
             let framed = self.touch_in_frame(page, node, move |child| self.touch_step(child, TouchPhase::Start, id, cx, cy, m, cancelable, true));
             if let Some(mut r) = framed {
@@ -347,6 +357,7 @@ impl Engine {
                     touch_action: action,
                     frame: Some(node),
                     pointer_cancelled: false,
+                    released: false,
                     start_prevented: r.prevented,
                     hover: None,
                     document: page.doc.weak_identity(),
@@ -369,6 +380,7 @@ impl Engine {
             touch_action,
             frame: None,
             pointer_cancelled: false,
+            released: false,
             start_prevented: false,
             hover: None,
             document: document.clone(),
@@ -386,7 +398,8 @@ impl Engine {
         // fires before the next pointer event.
         page.doc.set_pending_pointer_capture(Some(target));
         if page.doc.is_connected(target) {
-            self.dispatch_into(page, &mut out, target, "pointerdown", ptr.init("pointerdown", true));
+            let cancelled = self.dispatch_into(page, &mut out, target, "pointerdown", ptr.init("pointerdown", true));
+            page.pointer.touch.pointerdown_prevented = cancelled;
         }
         if !document.is_for(&page.doc) {
             return TouchResult { target: Some(target), touch_action, outcome: out, ..TouchResult::default() };
@@ -440,6 +453,9 @@ impl Engine {
                 let up = page.pointer.capture.filter(|&t| page.doc.is_connected(t)).or(up);
                 if let Some(t) = up.filter(|&t| page.doc.is_connected(t)) {
                     self.dispatch_into(page, &mut out, t, "pointerup", ptr.init("pointerup", false));
+                }
+                if let Some(s) = page.pointer.touch.seq.as_mut() {
+                    s.released = true;
                 }
             }
             if document.is_for(&page.doc) {
@@ -522,7 +538,7 @@ impl Engine {
             return;
         }
         let document = page.doc.weak_identity();
-        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled);
+        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled && !s.released);
         if let Some(target) = previous {
             let target = if page.doc.is_connected(target) { target } else { Document::ROOT };
             self.dispatch_into(page, out, target, "lostpointercapture", ptr.init("lostpointercapture", down));
@@ -551,7 +567,7 @@ impl Engine {
 
     /// Boundary events of the touch pointer moving to `target`.
     fn touch_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, ptr: Ptr) {
-        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled);
+        let down = page.pointer.touch.seq.as_ref().is_some_and(|s| !s.pointer_cancelled && !s.released);
         let old = page.pointer.touch.seq.as_ref().and_then(|s| s.hover).filter(|&o| page.doc.is_connected(o));
         if old == target {
             return;
@@ -600,4 +616,21 @@ impl Engine {
 
 fn seq_point(id: u32, target: NodeId, x: f32, y: f32, down: bool) -> TouchPoint {
     TouchPoint { id, target, x, y, radius_x: CONTACT_SIZE / 2.0, radius_y: CONTACT_SIZE / 2.0, force: if down { 0.5 } else { 0.0 } }
+}
+
+/// A compatibility `click`, `auxclick` or `contextmenu` after a tap is a
+/// `PointerEvent` of the touch pointer.
+pub(crate) fn touch_click_init(init: EventInit, pointer_id: i32) -> EventInit {
+    let (x, y, button, mods, count) = match init.detail {
+        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }) => (x, y, button, (ctrl, shift, alt, meta), 1),
+        Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, count }) => (x, y, button, (ctrl, shift, alt, meta), count),
+        _ => return init,
+    };
+    EventInit {
+        detail: Some(EventDetail::Pointer(Box::new(PointerDetail {
+            x, y, button: button as i8, buttons: 0, ctrl: mods.0, shift: mods.1, alt: mods.2, meta: mods.3,
+            pointer_id, pointer_type: "touch", primary: true, pressure: 0.0, width: CONTACT_SIZE, height: CONTACT_SIZE, count,
+        }))),
+        ..init
+    }
 }
