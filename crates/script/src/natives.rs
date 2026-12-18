@@ -323,7 +323,13 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
 fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
+    let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
     with_env(|env| env.write_edit_clipboard(text, html));
+    // Tell the page's Clipboard (clipboardchange).
+    let hook = state().borrow().factories.get("clipboardStored").cloned();
+    if let Some(hook) = hook {
+        let _ = realm.call(hook, Value::Undefined, &[stored.0, stored.1]);
+    }
     Ok(Value::Undefined)
 }
 

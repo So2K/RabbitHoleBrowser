@@ -4,7 +4,7 @@
 // Evaluated after platform.js, in windows and workers alike.
 (function () {
   'use strict';
-  const { setTimeout, clearTimeout } = globalThis;
+  const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
   const S = Symbol('navapi');
@@ -99,6 +99,9 @@
       return true;
     };
     function process(st) {
+      // Locks and requests of documents that went away (a removed frame) are dropped.
+      for (let i = st.held.length - 1; i >= 0; i--) if (!st.held[i].alive()) st.held.splice(i, 1);
+      for (let i = st.queue.length - 1; i >= 0; i--) if (!st.queue[i].alive()) st.queue.splice(i, 1);
       for (let i = 0; i < st.queue.length; i++) {
         const r = st.queue[i];
         if (!grantable(st, r)) continue;
@@ -107,19 +110,13 @@
       }
     }
     function grant(st, r) {
-      const rec = { id: ++lockId, name: r.name, mode: r.mode, clientId, broken: false, reject: r.reject };
+      const rec = { id: ++lockId, name: r.name, mode: r.mode, clientId: r.clientId, broken: false, reject: r.reject, alive: r.alive };
       st.held.push(rec);
-      const release = () => { const i = st.held.indexOf(rec); if (i >= 0) st.held.splice(i, 1); };
-      Promise.resolve().then(() => {
-        if (rec.broken) return;
-        let result;
-        try { result = Promise.resolve(r.callback(make(Lock, { lock: true, name: r.name, mode: r.mode }))); } catch (e) { result = Promise.reject(e); }
-        result.then((v) => { release(); r.resolve(v); process(st); }, (e) => { release(); r.reject(e); process(st); });
-      });
+      r.start(rec, () => { const i = st.held.indexOf(rec); if (i >= 0) st.held.splice(i, 1); process(st); });
     }
     class LockManager { constructor() { ILLEGAL(); } }
     const isManager = (o) => o !== null && typeof o === 'object' && S in o && o[S].locks === true;
-    const guard = () => (g.origin === 'null' ? domError('Locks are not available in an opaque origin.', 'SecurityError') : !fullyActive() ? domError('The document is not fully active.', 'InvalidStateError') : null);
+    const guard = () => (!fullyActive() ? domError('The document is not fully active.', 'InvalidStateError') : g.origin === 'null' ? domError('Locks are not available in an opaque origin.', 'SecurityError') : null);
     op(LockManager.prototype, 'request', 2, function (name, options, callback) {
       if (arguments.length < 3) { callback = options; options = undefined; }
       if (arguments.length < 2) return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': 2 arguments required, but only " + arguments.length + ' present.'));
@@ -144,7 +141,15 @@
       if (steal && (ifAvailable || mode !== 'exclusive')) return Promise.reject(domError('Stealing requires exclusive mode and cannot be combined with ifAvailable.', 'NotSupportedError'));
       if (signal && (steal || ifAvailable)) return Promise.reject(domError('An abort signal cannot be combined with steal or ifAvailable.', 'NotSupportedError'));
       return new Promise((resolve, reject) => {
-        const r = { name, mode, callback, resolve, reject };
+        // `start` runs in the requesting realm: its callback gets its own Lock.
+        const r = { name, mode, callback, resolve, reject, clientId, alive: () => !isWindow || N.documentFullyActive(), start(rec, finish) {
+          Promise.resolve().then(() => {
+            if (rec.broken) return;
+            let result;
+            try { result = Promise.resolve(callback(make(Lock, { lock: true, name, mode }))); } catch (e) { result = Promise.reject(e); }
+            result.then((v) => { finish(); resolve(v); }, (e) => { finish(); reject(e); });
+          });
+        } };
         if (signal && signal.aborted) { reject(signal.reason); return; }
         if (steal) {
           // Held locks of the name are broken: their requests fail with AbortError.
@@ -172,19 +177,39 @@
           }, { once: true });
         }
         process(st);
+        // Another document's lock may be dropped without a message when its frame
+        // goes away: keep looking while this request waits behind one.
+        if (st.queue.includes(r) && (st.held.some((h) => h.clientId !== clientId) || st.queue.some((q) => q.clientId !== clientId))) {
+          const poll = setInterval(() => { process(st); if (!st.queue.includes(r)) clearInterval(poll); }, 100);
+        }
       });
     }, isManager, true);
     op(LockManager.prototype, 'query', 0, function () {
       const refused = guard();
       if (refused) return Promise.reject(refused);
       const st = this[S];
-      return Promise.resolve({ held: st.held.map((l) => ({ name: l.name, mode: l.mode, clientId: l.clientId })), pending: st.queue.map((p) => ({ name: p.name, mode: p.mode, clientId })) });
+      return Promise.resolve({ held: st.held.map((l) => ({ name: l.name, mode: l.mode, clientId: l.clientId })), pending: st.queue.map((p) => ({ name: p.name, mode: p.mode, clientId: p.clientId })) });
     }, isManager, true);
     tag(LockManager, 'LockManager');
     define('Lock', Lock);
     define('LockManager', LockManager);
-    makeLockManager = () => make(LockManager, { locks: true, held: [], queue: [] });
-    const manager = makeLockManager();
+    makeLockManager = (shared) => make(LockManager, { locks: true, held: shared ? shared.held : [], queue: shared ? shared.queue : [] });
+    // navigator.locks is shared by the documents of the page that can reach each
+    // other (the top-most same-origin ancestor holds the table).
+    const sharedTable = () => {
+      try {
+        let w = g;
+        for (;;) {
+          let p;
+          try { p = w.parent; if (!p || p === w) break; void p.document.nodeType; } catch (e) { break; }
+          w = p;
+        }
+        const key = Symbol.for('rabbithole.locks');
+        if (!Object.prototype.hasOwnProperty.call(w, key)) Object.defineProperty(w, key, { value: { held: [], queue: [] }, configurable: true });
+        return w[key];
+      } catch (e) { return null; }
+    };
+    const manager = makeLockManager(isWindow ? sharedTable() : null);
     getter(NavProto, 'locks', function () { return manager; }, navBrand);
   }
 
@@ -529,7 +554,9 @@
     const refuse = (what, msg) => Promise.reject(domError(`Failed to execute '${what}' on 'Clipboard': ${msg}`, 'NotAllowedError'));
     const guardRead = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-read') || !policy('clipboard-read') ? refuse(what, 'Read permission denied.') : null);
     const guardWrite = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-write') || !policy('clipboard-write') ? refuse(what, 'Write permission denied.') : null);
-    const nativeText = () => { const c = N.editingReadClipboard(); return c ? c[0] : null; };
+    // What the user copied elsewhere in the browser is readable only once the
+    // embedder has granted clipboard-read; otherwise a page reads what it wrote.
+    const nativeText = () => { if (N.permissionOverride('clipboard-read') !== 'granted') return null; const c = N.editingReadClipboard(); return c ? c[0] : null; };
     const blobText = (v) => Promise.resolve(v).then((x) => (x instanceof g.Blob ? x.text() : String(x)));
     class Clipboard extends g.EventTarget { constructor() { super(); ILLEGAL(); } }
     const isClipboard = (o) => o !== null && typeof o === 'object' && S in o && o[S].clipboard === true;
@@ -584,7 +611,6 @@
         N.editingStoreClipboard(text, byType['text/html'] === undefined ? null : byType['text/html']);
         generation++;
         memory = { items: [item], text };
-        this.dispatchEvent(new g.Event('clipboardchange'));
       });
     }, isClipboard, true);
     op(Clipboard.prototype, 'writeText', 1, function (data) {
@@ -596,11 +622,28 @@
       N.editingStoreClipboard(text, null);
       generation++;
       memory = { items: [new ClipboardItem({ 'text/plain': new g.Blob([text], { type: 'text/plain' }) })], text };
-      this.dispatchEvent(new g.Event('clipboardchange'));
       return Promise.resolve();
     }, isClipboard, true);
     tag(Clipboard, 'Clipboard');
     N.installHandlers(Clipboard.prototype, ['clipboardchange']);
+    class ClipboardChangeEvent extends g.Event {
+      constructor(type, init) {
+        super(type, init);
+        const types = init && init.types !== undefined ? Array.from(init.types, String) : [];
+        hidden(this, S, { types: Object.freeze(types) });
+      }
+    }
+    getter(ClipboardChangeEvent.prototype, 'types', function () { return this[S].types; }, (o) => o !== null && typeof o === 'object' && S in o && Array.isArray(o[S].types));
+    tag(ClipboardChangeEvent, 'ClipboardChangeEvent');
+    define('ClipboardChangeEvent', ClipboardChangeEvent);
+    // Every change of the editing clipboard (copy and cut included) is announced
+    // with the standard formats it now holds.
+    N.setFactory('clipboardStored', (text, html) => {
+      const types = [];
+      if (text) types.push('text/plain');
+      if (html) types.push('text/html');
+      clipboard.dispatchEvent(new ClipboardChangeEvent('clipboardchange', { types }));
+    });
     define('Clipboard', Clipboard);
     define('ClipboardItem', ClipboardItem);
     const clipboard = make(Clipboard, { clipboard: true });
@@ -790,20 +833,34 @@
   define('Scheduler', Scheduler);
   hidden(g, 'scheduler', make(Scheduler));
 
-  // Idle callbacks run at background priority: scheduler.yield() called in
-  // one continues at that priority.
-  if (typeof g.requestIdleCallback === 'function') {
-    const rIC = g.requestIdleCallback;
+  // Idle callbacks run when the scheduler has nothing queued, at background
+  // priority: scheduler.yield() called in one continues at that priority.
+  if (typeof g.requestIdleCallback === 'function' && typeof g.cancelIdleCallback === 'function') {
+    const rIC = g.requestIdleCallback, cIC = g.cancelIdleCallback;
     const idleState = { fixed: 'background', signal: null };
-    const wrapped = { requestIdleCallback(callback, options) {
+    const inner = new Map();   // the id returned to the page -> the engine's current id
+    const wrappedRequest = { requestIdleCallback(callback, options) {
       if (typeof callback !== 'function') return rIC.call(this, callback, options);
-      return rIC.call(this, function (deadline) {
+      let id;
+      const run = (deadline) => {
+        if (conts.some((q) => q.length) || tasks.some((q) => q.length)) { inner.set(id, rIC.call(g, run, options)); return; }
+        inner.delete(id);
         const saved = N.asyncContext(idleState);
-        try { return callback.call(this, deadline); } finally { N.asyncContext(saved); }
-      }, options);
+        try { callback.call(g, deadline); } finally { N.asyncContext(saved); }
+      };
+      id = rIC.call(this, run, options);
+      inner.set(id, id);
+      return id;
     } }.requestIdleCallback;
-    Object.defineProperty(wrapped, 'length', { value: 1, configurable: true });
-    hidden(g, 'requestIdleCallback', wrapped);
+    Object.defineProperty(wrappedRequest, 'length', { value: 1, configurable: true });
+    const wrappedCancel = { cancelIdleCallback(id) {
+      const current = inner.get(id);
+      inner.delete(id);
+      return cIC.call(this, current === undefined ? id : current);
+    } }.cancelIdleCallback;
+    Object.defineProperty(wrappedCancel, 'length', { value: 1, configurable: true });
+    hidden(g, 'requestIdleCallback', wrappedRequest);
+    hidden(g, 'cancelIdleCallback', wrappedCancel);
   }
 
   // navigator.scheduling.isInputPending(): input is dispatched as its own
@@ -887,8 +944,8 @@
         try { d = shareData(data, 'share'); } catch (e) { return Promise.reject(e); }
         if (!fullyActive()) return Promise.reject(domError('The document is not fully active.', 'InvalidStateError'));
         if (!policy('web-share')) return Promise.reject(domError('Web Share is disabled by permissions policy.', 'NotAllowedError'));
-        if (!N.hasTransientActivation || !N.hasTransientActivation()) return Promise.reject(domError('Must be handling a user gesture to perform a share request.', 'NotAllowedError'));
         if (pending) return Promise.reject(domError('A earlier share had not yet completed.', 'InvalidStateError'));
+        if (!N.hasTransientActivation || !N.hasTransientActivation()) return Promise.reject(domError('Must be handling a user gesture to perform a share request.', 'NotAllowedError'));
         if (!shareable(d)) { N.consumeUserActivation(); return Promise.reject(new TypeError("Failed to execute 'share' on 'Navigator': Invalid share data.")); }
         N.consumeUserActivation();
         // No share target exists in this browser: the share fails to start.

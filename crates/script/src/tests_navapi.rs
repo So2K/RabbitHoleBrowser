@@ -232,3 +232,25 @@ fn document_permissions_policy_lists_features_and_follows_the_environment() {
     );
     assert_eq!(out, ["true true true false true true 1 0 [object PermissionsPolicy]"]);
 }
+
+#[test]
+fn unloading_a_document_fires_pagehide_then_visibilitychange_then_unload() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    run(
+        &mut env,
+        &mut host,
+        r#"
+        addEventListener('pagehide', (e) => console.log('pagehide', e instanceof PageTransitionEvent, e.persisted, document.visibilityState));
+        document.addEventListener('visibilitychange', () => console.log('visibilitychange', document.hidden, document.visibilityState));
+        addEventListener('unload', () => console.log('unload', document.visibilityState));
+        "#,
+    );
+    let mut out = Vec::new();
+    for ev in ["beforeunload", "pagehide", "unload"] {
+        let before = env.logs.len();
+        host.dispatch_window_event(&mut env, ev);
+        host.run_jobs(&mut env);
+        out.extend(env.logs[before..].iter().filter(|(l, _)| l == "log").map(|(_, m)| m.clone()));
+    }
+    assert_eq!(out, ["pagehide true false visible", "visibilitychange true hidden", "unload hidden"]);
+}
