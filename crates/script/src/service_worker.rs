@@ -163,6 +163,8 @@ struct Worker {
     pending: i64,
     /// The `updateViaCache` mode its imports were fetched with.
     cache: String,
+    /// Scripts it pulled in with importScripts and their source, compared by the update check.
+    imports: Vec<(String, String)>,
     script: Url,
     source: String,
     state: &'static str,
@@ -298,6 +300,13 @@ pub(crate) fn import_cache_mode() -> Option<rabbithole_net::cache::CacheMode> {
     let store = context().registry.upgrade()?;
     let s = store.borrow();
     (s.workers.get(&worker)?.cache == "none").then_some(rabbithole_net::cache::CacheMode::NoCache)
+}
+/// A service worker realm recorded an imported script (url, source) for the next update check.
+pub(crate) fn record_import(url: &str, source: &str) {
+    let c = context();
+    let (Some(worker), Some(store)) = (c.worker, c.registry.upgrade()) else { return };
+    let mut s = store.borrow_mut();
+    if let Some(w) = s.workers.get_mut(&worker) { w.imports.push((url.to_string(), source.to_string())); }
 }
 fn context() -> Context { state().borrow().service_worker.clone() }
 fn registry(realm: &mut Realm) -> JsResult<Rc<RefCell<Store>>> {
@@ -1001,7 +1010,20 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
         let mut s = registry.0.borrow_mut();
         if let Some(id) = existing {
             let r = &s.registrations[&id];
-            if r.waiting.or(r.active).is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source && s.workers[&id].module == job.module) {
+            let newest = r.waiting.or(r.active);
+            let same_main = newest.is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source && s.workers[&id].module == job.module);
+            let imports = newest.map(|id| s.workers[&id].imports.clone()).unwrap_or_default();
+            drop(s);
+            // An update is also due when an imported script changed (failed or missing imports count as unchanged).
+            let imports_changed = same_main && imports.iter().any(|(url, old)| {
+                let Some(url) = Url::parse_absolute(url) else { return false };
+                let mut req = Request::get(url);
+                req.dest = rabbithole_net::Destination::Script;
+                if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
+                matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
+            });
+            let mut s = registry.0.borrow_mut();
+            if same_main && !imports_changed {
                 s.registrations.get_mut(&id).unwrap().cache = job.cache.clone();
                 resolve_job(&mut s, &job, id); return;
             }
@@ -1014,7 +1036,7 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     };
     let worker = {
         let mut s = registry.0.borrow_mut(); let id = s.id();
-        s.workers.insert(id, Worker { registration, module: job.module, pending: 0, cache: job.cache.clone(), script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
+        s.workers.insert(id, Worker { registration, module: job.module, pending: 0, cache: job.cache.clone(), imports: Vec::new(), script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
         id
     };
     let mut doc = Document::new();
@@ -1232,6 +1254,8 @@ impl ServiceWorkerNavigationHandle {
                 });
                 let (tx, rx) = std::sync::mpsc::channel(); let token = Rc::new(FetchCancellation::default());
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
+                // The worker sees the navigation URL with its fragment, as the request URL keeps it.
+                let mut request = request; request.url = self.target.clone();
                 s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
                 Some(NavigationPending::Worker(rx, token))
             } else {

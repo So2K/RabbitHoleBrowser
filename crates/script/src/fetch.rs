@@ -1664,6 +1664,7 @@ pub(crate) fn make_network_request(realm: &mut Realm, source: &Request) -> Value
         ("credentials", credentials_name(source.credentials)),
         ("redirect", redirect_name(source.redirect)),
         ("destination", source.dest.as_str()),
+        ("cache", cache_mode_name(source.cache)),
         ("referrerPolicy", source.referrer_policy.as_str()),
         ("referrer", referrer.as_str()),
     ] {
@@ -1811,6 +1812,10 @@ fn request_init_member(realm: &mut Realm, init: &Value, input: &Value, name: &st
     Ok(value)
 }
 
+fn cache_mode_name(mode: rabbithole_net::cache::CacheMode) -> &'static str {
+    use rabbithole_net::cache::CacheMode::*;
+    match mode { Default => "default", NoStore => "no-store", Reload => "reload", NoCache => "no-cache", ForceCache => "force-cache", OnlyIfCached => "only-if-cached" }
+}
 fn request_cache_mode(mode: &str) -> Option<rabbithole_net::cache::CacheMode> {
     use rabbithole_net::cache::CacheMode::*;
     Some(match mode {
