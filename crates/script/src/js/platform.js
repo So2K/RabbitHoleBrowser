@@ -871,10 +871,6 @@
   method(g.Document, 'releaseEvents', function () {});
   method(g.Document, 'hasStorageAccess', function () { return Promise.resolve(true); });
   method(g.Document, 'requestStorageAccess', function () { return Promise.resolve(); });
-  method(g.Document, 'startViewTransition', function (cb) {
-    const update = Promise.resolve().then(() => (typeof cb === 'function' ? cb() : cb && cb.update ? cb.update() : undefined));
-    return { updateCallbackDone: update, ready: update, finished: update, skipTransition() {}, types: new Set() };
-  });
 
   // ------------------------------------------------------ CSSOM View extras
   const boxQuads = function () { const r = this.getBoundingClientRect ? this.getBoundingClientRect() : (() => { const rg = document.createRange(); rg.selectNodeContents(this); return rg.getBoundingClientRect(); })(); return [g.DOMQuad.fromRect(r)]; };

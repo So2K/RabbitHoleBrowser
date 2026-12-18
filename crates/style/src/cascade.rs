@@ -5625,6 +5625,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::timeline::valid(name, &values::components(value), &ctx));
     }
+    if let Some(value) = props::keyword_props::view_transition_value(name, &values::components(value)) {
+        return Some(value.is_some());
+    }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));
     }

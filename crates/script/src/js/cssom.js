@@ -589,6 +589,67 @@
   tag(CSSKeyframesRule, 'CSSKeyframesRule');
   const normKey = k => N.cssomKeyframeSelector(`${k}`);
 
+  // @view-transition { navigation: auto | none; types: none | <custom-ident>+ }
+  // (CSS View Transitions 2): descriptors are read-only on the rule.
+  const CSS_WIDE_OR_DEFAULT = new Set(['initial', 'inherit', 'unset', 'revert', 'revert-layer', 'default']);
+  const splitViewTransitionDeclarations = (text) => {
+    const out = [];
+    let depth = 0, quote = '', start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+      else if (c === ';' && depth === 0) { out.push(text.slice(start, i)); start = i + 1; }
+    }
+    out.push(text.slice(start));
+    return out;
+  };
+  const parseViewTransitionTypes = (value) => {
+    const words = [];
+    for (let i = 0, cur = ''; i <= value.length; i++) {
+      const c = value[i];
+      if (c === '\\' && i + 1 < value.length) { cur += c + value[++i]; continue; }
+      if (c === undefined || c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f') { if (cur) words.push(cur); cur = ''; } else cur += c;
+    }
+    if (!words.length) return null;
+    if (words.length === 1 && words[0].toLowerCase() === 'none') return { none: true, list: [] };
+    const list = [];
+    for (const w of words) {
+      if (!/^(?:--|-?(?:[A-Za-z_]|[^\x00-\x7F]|\\[^\n\r\f0-9A-Fa-f]|\\[0-9A-Fa-f]{1,6}[ \t\n\r\f]?))(?:[A-Za-z0-9_-]|[^\x00-\x7F]|\\[^\n\r\f0-9A-Fa-f]|\\[0-9A-Fa-f]{1,6}[ \t\n\r\f]?)*$/.test(w)) return null;
+      const ident = w.replace(/\\([0-9A-Fa-f]{1,6})[ \t\n\r\f]?|\\([\s\S])/g, (m, hex, ch) => (hex ? String.fromCodePoint(parseInt(hex, 16) || 0xFFFD) : ch));
+      const lower = ident.toLowerCase();
+      if (lower === 'none' || CSS_WIDE_OR_DEFAULT.has(lower) || ident.startsWith('-ua-')) return null;
+      list.push(ident);
+    }
+    return { none: false, list };
+  };
+  const parseViewTransitionRule = (block) => {
+    const state = { navigation: '', types: [], typesNone: false };
+    for (const declaration of splitViewTransitionDeclarations(block.replace(/\/\*[\s\S]*?\*\//g, ' '))) {
+      const i = declaration.indexOf(':');
+      if (i < 0) continue;
+      const name = declaration.slice(0, i).trim().toLowerCase();
+      const value = declaration.slice(i + 1).trim();
+      if (/!\s*important\s*$/i.test(value)) continue;
+      if (name === 'navigation') {
+        const v = value.toLowerCase();
+        if (v === 'auto' || v === 'none') state.navigation = v;
+      } else if (name === 'types') {
+        const parsed = parseViewTransitionTypes(value);
+        if (parsed) { state.types = parsed.list; state.typesNone = parsed.none; }
+      }
+    }
+    return state;
+  };
+  class CSSViewTransitionRule extends CSSRule {
+    get navigation() { return this[S].vt.navigation; }
+    get types() { return this[S].vtTypes || (this[S].vtTypes = Object.freeze(this[S].vt.types.slice())); }
+  }
+  tag(CSSViewTransitionRule, 'CSSViewTransitionRule');
+
   class CSSCounterStyleRule extends CSSRule {
     get name() { return this[S].condition; }
   }
@@ -661,7 +722,7 @@
 
   const nestedGroups = new Set(['media', 'supports', 'container', 'layer', 'scope', 'starting-style', 'document', '-moz-document']);
   const functionGroups = new Set(['media', 'supports', 'container']);
-  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'function']);
+  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'function', 'view-transition']);
   const inFunctionBody = (rule) => !!rule && (rule instanceof CSSFunctionRule || rule[S].inFunction);
 
   // Build a rule object from a split chunk.
@@ -748,6 +809,19 @@
           r = newRule(CSSPropertyRule, 0, { condition: info[0], info });
           r[S].style = makeDecl(r, block);
           r[S].text = () => info[4];
+          break;
+        }
+        case 'view-transition': {
+          if (rest !== '' || parent && !(parent instanceof CSSGroupingRule)) return null;
+          r = newRule(CSSViewTransitionRule, 0, { ...context });
+          r[S].vt = parseViewTransitionRule(block);
+          r[S].text = () => {
+            const vt = r[S].vt, parts = [];
+            if (vt.navigation) parts.push(`navigation: ${vt.navigation};`);
+            if (vt.typesNone) parts.push('types: none;');
+            else if (vt.types.length) parts.push(`types: ${vt.types.map((t) => CSS.escape(t)).join(' ')};`);
+            return `@view-transition { ${parts.join(' ')}${parts.length ? ' ' : ''}}`;
+          };
           break;
         }
         case 'counter-style':
@@ -1245,6 +1319,7 @@
   define('CSSKeyframeRule', CSSKeyframeRule);
   define('CSSKeyframesRule', CSSKeyframesRule);
   define('CSSCounterStyleRule', CSSCounterStyleRule);
+  define('CSSViewTransitionRule', CSSViewTransitionRule);
   define('CSSFontFeatureValuesRule', CSSFontFeatureValuesRule);
   define('CSSPropertyRule', CSSPropertyRule);
   define('CSSNestedDeclarations', CSSNestedDeclarations);

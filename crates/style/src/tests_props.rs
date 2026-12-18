@@ -1166,6 +1166,30 @@ fn supports_declaration_validation() {
 }
 
 #[test]
+fn view_transition_properties_parse_and_serialize() {
+    use crate::props::keyword_props::computed;
+    let get = |css: &str, name: &str| computed(&one(css), name).unwrap();
+    assert_eq!(get("view-transition-name: foo", "view-transition-name"), "foo");
+    assert_eq!(get("view-transition-name: maTch-element", "view-transition-name"), "match-element");
+    assert_eq!(get("view-transition-name: default", "view-transition-name"), "none");
+    assert_eq!(get("view-transition-name: foo foo", "view-transition-name"), "none");
+    assert_eq!(get("view-transition-class: foo bar", "view-transition-class"), "foo bar");
+    assert_eq!(get("view-transition-class: foo none", "view-transition-class"), "none");
+    assert_eq!(get("view-transition-group: nearest", "view-transition-group"), "nearest");
+    assert_eq!(get("view-transition-group: abc", "view-transition-group"), "abc");
+    assert_eq!(get("view-transition-group: foo 12px", "view-transition-group"), "normal");
+    assert_eq!(get("", "view-transition-group"), "normal");
+    let ok = |n: &str, v: &str| crate::cascade::supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(ok("view-transition-name", "foo"), Some(true));
+    assert_eq!(ok("view-transition-name", "default"), Some(false));
+    assert_eq!(ok("view-transition-name", "none none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo 12px"), Some(false));
+    assert_eq!(ok("view-transition-group", "#fff"), Some(false));
+    assert_eq!(ok("view-transition-group", "contain"), Some(true));
+}
+
+#[test]
 fn gradients_of_css4_colors_default_to_oklab() {
     let interp = |css: &str| match &one(css).background_layers[0].image {
         BackgroundImage::LinearGradient { interp, stops, .. } => (*interp, stops.iter().any(|s| s.wide.is_some())),

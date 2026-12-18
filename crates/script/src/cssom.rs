@@ -1000,6 +1000,14 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             return None;
         }
     }
+    if let Some(value) = rabbithole_style::props::keyword_props::view_transition_value(name, &rabbithole_style::values::components(tokens)) {
+        // (CSS-wide keywords and substitutions keep their text.)
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n))));
+        if wide || substituted { return Some(tokens_to_css(tokens)); }
+        return value;
+    }
     if matches!(name, "shape-outside" | "shape-margin" | "clip-path") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
         if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }

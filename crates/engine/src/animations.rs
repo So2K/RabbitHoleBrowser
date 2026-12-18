@@ -393,7 +393,7 @@ discrete_props![
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
-    "view-transition-class", "view-transition-name",
+    "view-transition-class", "view-transition-name", "view-transition-group",
 ];
 
 /// The properties a declaration of `name` animates.

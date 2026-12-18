@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "view-transition-group", false, "normal";
 }
 
 /// The property a name stands for (aliases included).
@@ -234,6 +235,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             [a] => custom_ident(a)?,
             _ => return None,
         },
+        "view-transition-group" => match comps {
+            [a] if values::is_ident(a, "normal") || values::is_ident(a, "contain") || values::is_ident(a, "nearest") => values::ident(a)?,
+            [a] => custom_ident(a)?,
+            _ => return None,
+        },
         "view-transition-class" => match comps {
             [a] if values::is_ident(a, "none") => "none".into(),
             _ => {
@@ -292,6 +298,13 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
     let v = list(from, inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| v.clone());
     store(to, i, v);
     true
+}
+
+/// The canonical text of `comps` as a value of the view transition property
+/// `name` (these properties' grammars are strict): `Some(None)` when it is
+/// invalid, `None` for other properties.
+pub fn view_transition_value(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
+    matches!(name, "view-transition-name" | "view-transition-class" | "view-transition-group").then(|| parse(name, comps, &|_| None))
 }
 
 /// The computed value of `name`, or `None` for other properties.

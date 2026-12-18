@@ -748,6 +748,18 @@ impl HostEnv for EngineEnv<'_> {
             page.script.dom_dirty = true;
         }
     }
+    fn view_transition(&mut self, op: &str) -> Result<bool, String> {
+        match op {
+            "capture-old" => self.engine.vt_capture_old(self.page).map(|()| false),
+            "capture-new" => self.engine.vt_capture_new(self.page).map(|()| false),
+            "running" => Ok(self.engine.vt_running(self.page)),
+            "end" | "skip" => {
+                self.engine.vt_end(self.page);
+                Ok(false)
+            }
+            _ => Err(format!("TypeError: unknown view transition operation {op}")),
+        }
+    }
     fn ensure_layout(&mut self) {
         if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
             self.page.script.dom_dirty = true;

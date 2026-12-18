@@ -137,6 +137,14 @@ pub struct HostState {
     pub rafs: Vec<RafCallback>,
     pub next_timer_id: u32,
     pub last_frame: f64,
+    /// Rendering is suppressed (a view transition waits for its update
+    /// callback): no animation frames run.
+    pub render_suppressed: bool,
+    /// A view transition waits for its next rendering opportunity, and the
+    /// script hook that performs the pending operations after the animation
+    /// frame callbacks.
+    pub vt_pending: bool,
+    pub vt_hook: Option<Value>,
     /// An offscreen embedded document: no animation frames, timers in
     /// one-second batches (see [`HostState::throttling`]).
     pub throttled: bool,

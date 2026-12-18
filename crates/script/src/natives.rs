@@ -578,6 +578,49 @@ fn flush_styles(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
+/// `viewTransition(op)`: forward a view transition operation to the host.
+/// Returns a boolean (the `running` answer), or the error message string.
+fn view_transition_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let op = arg_str(realm, args, 0)?;
+    Ok(match with_env(|env| env.view_transition(&op)) {
+        Ok(running) => Value::Bool(running),
+        Err(message) => Value::str(&message),
+    })
+}
+
+/// `viewTransitionSuppress(on)`: suppress rendering (no animation frames)
+/// while a view transition waits for its update callback.
+fn view_transition_suppress(_realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let on = matches!(arg(args, 0).v(), V::Bool(true));
+    state().borrow_mut().render_suppressed = on;
+    Ok(Value::Undefined)
+}
+
+/// `setViewTransitionHook(fn)`: the frame step of view transitions, called
+/// after the animation frame callbacks of a frame while `viewTransitionPending(true)`.
+fn set_view_transition_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    root_value(realm, &f);
+    state().borrow_mut().vt_hook = Some(f);
+    Ok(Value::Undefined)
+}
+
+/// `viewTransitionPending(on)`: a view transition wants the frame step.
+fn view_transition_pending(_realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    state().borrow_mut().vt_pending = matches!(arg(args, 0).v(), V::Bool(true));
+    Ok(Value::Undefined)
+}
+
+/// `viewTransitionTypes(types | null)`: set the types of the active view
+/// transition (null: none is active) for `:active-view-transition`.
+fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let arg0 = arg(args, 0);
+    let types = if arg0.is_object() { Some(string_list(realm, &arg0)?) } else { None };
+    with_doc(0, |doc| doc.set_view_transition_types(types));
+    mark_dirty();
+    Ok(Value::Undefined)
+}
+
 /// `fontLoadsPending()`: whether the engine still loads web fonts or
 /// stylesheets in the background.
 fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -925,6 +968,11 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setScriptFontFaces", 1, set_script_font_faces);
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
+    realm.define_method(o, "viewTransition", 1, view_transition_op);
+    realm.define_method(o, "viewTransitionTypes", 1, view_transition_types);
+    realm.define_method(o, "viewTransitionSuppress", 1, view_transition_suppress);
+    realm.define_method(o, "setViewTransitionHook", 1, set_view_transition_hook);
+    realm.define_method(o, "viewTransitionPending", 1, view_transition_pending);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
