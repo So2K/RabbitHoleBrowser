@@ -808,6 +808,28 @@ fn event_source_stream_and_reconnect() {
     assert!(matches!(es.next_event(t), Some(SseEvent::Error { reconnecting: false, .. })));
 }
 
+#[test]
+fn cross_origin_event_source_needs_no_preflight() {
+    let page_server = serve(Arc::new(|_r: &Req| (200, vec![], vec![])));
+    let page = page_server.url("/page");
+    let allow = page_server.origin();
+    let srv = serve(Arc::new(move |req: &Req| {
+        if req.method == "OPTIONS" {
+            return (204, hv(&[("access-control-allow-origin", &allow), ("access-control-allow-credentials", "true")]), vec![]);
+        }
+        (200, hv(&[("content-type", "text/event-stream"), ("access-control-allow-origin", &allow), ("access-control-allow-credentials", "true")]), b"data: x\n\n".to_vec())
+    }));
+    let f = fetcher();
+    let es = EventSource::connect(&f, &srv.url("/events"), true, Some(&page), None).unwrap();
+    let t = Duration::from_secs(5);
+    assert_eq!(es.next_event(t), Some(SseEvent::Open));
+    assert!(matches!(es.next_event(t), Some(SseEvent::Message { ref data, .. }) if data == "x"));
+    es.close();
+    let reqs = srv.requests();
+    assert!(reqs.iter().all(|r| r.method == "GET"), "no preflight expected: {reqs:?}");
+    assert_eq!(reqs[0].header("cache-control"), Some("no-cache"));
+}
+
 // ------------------------------------------------------------ h2 server
 
 #[derive(Clone, Copy, PartialEq)]

@@ -254,8 +254,9 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
             .with_dest(Destination::Empty)
             .with_mode(RequestMode::Cors, if with_credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin })
             .with_cache_mode(CacheMode::NoStore)
-            .with_header("Accept", "text/event-stream")
-            .with_header("Cache-Control", "no-cache");
+            // `Cache-Control: no-cache` comes with the no-store cache mode; as an author
+            // header it would be a non-safelisted one and force a CORS preflight.
+            .with_header("Accept", "text/event-stream");
         req.referer = initiator.clone();
         if !parser.last_event_id.is_empty() {
             req = req.with_header("Last-Event-ID", &parser.last_event_id);
