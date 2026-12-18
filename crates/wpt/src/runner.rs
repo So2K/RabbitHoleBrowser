@@ -354,6 +354,8 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
                 }
                 if req["action"].as_str() == Some("window_state") {
                     rabbithole_engine::script::set_page_hidden(req["hidden"].as_bool().unwrap_or(false));
+                    // The visibilitychange events run before the request completes.
+                    let _ = engine.tick(child);
                     return Ok(Value::Null);
                 }
                 if req["action"].as_str() == Some("set_permission") {

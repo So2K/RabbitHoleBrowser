@@ -92,6 +92,10 @@
   internal.restore_window = function (context) {
     return request("window_state", { hidden: false }, context || self).then(() => ({ x: 0, y: 0, width: 800, height: 600, state: "normal" }));
   };
+  // Resizing the window shows it again (restoring a minimized one).
+  internal.set_window_rect = function (rect, context) {
+    return request("window_state", { hidden: false }, context || self).then(() => undefined);
+  };
   internal.click = async function (element, coords) {
     const c = coords || inViewCenter(element);
     return request("click", { x: c.x, y: c.y }, element.ownerDocument.defaultView);
