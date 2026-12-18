@@ -369,6 +369,11 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
                 easing = Some(v);
                 continue;
             }
+            // Other `animation-*` properties and custom properties are not
+            // animated by a keyframe.
+            if (d.name.starts_with("animation-") && d.name != "animation-composition") || d.name.starts_with("--") {
+                continue;
+            }
             row.push(Value::str(&d.name));
             row.push(Value::str(v.trim()));
         }

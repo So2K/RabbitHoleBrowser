@@ -210,7 +210,7 @@
     'scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering ' +
     'stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity ' +
     'stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line ' +
-    'text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position ' +
+    'text-decoration-inset text-decoration-skip-ink text-decoration-style text-decoration-thickness text-emphasis text-emphasis-color text-emphasis-position ' +
     'text-emphasis-style text-indent text-justify text-overflow text-rendering text-shadow text-transform text-underline-offset ' +
     'text-underline-position text-wrap top touch-action transform transform-box transform-origin transform-style translate user-select ' +
     'vector-effect vertical-align visibility white-space widows orphans width word-break word-spacing word-wrap x y z-index zoom ' +
@@ -1159,9 +1159,15 @@
     es.timing = { delay: info.delay, direction: info.direction, duration: info.duration, easing: safeEasing(info.easing), endDelay: 0, fill: info.fill, iterationStart: 0, iterations: info.iterations };
     es.frames = info.keyframes.map((k) => {
       const props = new Map();
-      for (let i = 2; i + 1 < k.length; i += 2) props.set(k[i], k[i + 1]);
-      return { offset: k[0], easing: safeEasing(k[1]).css, composite: 'auto', props };
-    });
+      let composite = 'auto';
+      for (let i = 2; i + 1 < k.length; i += 2) {
+        // (`animation-composition` in a keyframe is that frame's composite
+        // operation, not an animated property.)
+        if (k[i] === 'animation-composition') { const c = String(k[i + 1]).toLowerCase(); if (c === 'replace' || c === 'add' || c === 'accumulate') composite = c; }
+        else props.set(k[i], k[i + 1]);
+      }
+      return { offset: k[0], easing: safeEasing(k[1]).css, composite, props };
+    }).filter((f) => f.props.size > 0);
   }
   // Refresh `a` from the engine; resolve its finished promise / queue its
   // finish event when it reached its end.

@@ -1611,3 +1611,30 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn transition_and_animation_longhands_are_validated() {
+    use crate::cascade::supports_declaration as check;
+    let v = |name: &str, value: &str| check(name, &rabbithole_css::Tokenizer::tokenize(value));
+    for (n, val) in [
+        ("transition-property", "top, initial"), ("transition-property", "none, one"), ("transition-property", "one two"),
+        ("transition-timing-function", "auto"), ("transition-timing-function", "cubic-bezier(-0.1, 0.1, 0.5, 0.9)"),
+        ("transition-timing-function", "cubic-bezier(1, 2, 3)"), ("transition-timing-function", "steps(0, jump-end)"),
+        ("transition-timing-function", "steps(1, jump-none)"), ("transition-timing-function", "steps(2, ())"),
+        ("transition-duration", "-500ms"), ("transition-duration", "1s 2s"), ("transition-delay", "0"),
+        ("transition", "none top"), ("transition", "initial 1s"), ("transition", "1s 2s 3s"), ("transition", "steps(1) steps(2)"),
+        ("animation-iteration-count", "-2"), ("animation-direction", "auto"), ("animation-fill-mode", "forwards backwards"),
+        ("animation-name", "12"), ("animation-name", "one, initial"), ("animation-name", "\"\""), ("animation-duration", "0"),
+    ] {
+        assert_eq!(v(n, val), Some(false), "{n}: {val}");
+    }
+    for (n, val) in [
+        ("transition-property", "none"), ("transition-property", "all, top"), ("transition-timing-function", "cubic-bezier(0, -2, 1, 3)"),
+        ("transition-timing-function", "steps(2, jump-none)"), ("transition-timing-function", "linear(0 0%, 1 100%)"),
+        ("transition-duration", "calc(2 * 3s)"), ("transition-delay", "-500ms, 1s"), ("transition", "1s -3s cubic-bezier(0, -2, 1, 3) top"),
+        ("transition", "none 1s"), ("transition", "allow-discrete display 3s ease-in-out 1s"), ("animation-name", "\"none\", both"),
+        ("animation-name", "NONE"), ("animation-iteration-count", "infinite, 2.5"), ("animation-composition", "add, accumulate"),
+    ] {
+        assert_eq!(v(n, val), Some(true), "{n}: {val}");
+    }
+}

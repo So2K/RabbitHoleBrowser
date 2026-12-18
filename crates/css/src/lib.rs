@@ -812,18 +812,21 @@ impl<'a> Parser<'a> {
                                     }
                                 }
                                 "keyframes" | "-webkit-keyframes" if parent.is_none() => {
-                                    let kname = prelude
-                                        .iter()
-                                        .find_map(|t| match t {
-                                            Token::Ident(s) | Token::String(s) => Some(s.clone()),
-                                            _ => None,
-                                        })
-                                        .unwrap_or_default();
-                                    let mut kp = self.subparser(inner);
-                                    rules.push(Rule::Keyframes {
-                                        name: kname,
-                                        frames: kp.parse_keyframes(),
-                                    });
+                                    // `<custom-ident> | <string>`: not a CSS-wide keyword,
+                                    // `default` or `none`, and not an empty string.
+                                    let names: Vec<&Token> = prelude.iter().filter(|t| **t != Token::Whitespace).collect();
+                                    let kname = match names.as_slice() {
+                                        [Token::Ident(s)] if !["none", "default", "initial", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| s.eq_ignore_ascii_case(k)) => Some(s.clone()),
+                                        [Token::String(s)] if !s.is_empty() => Some(s.clone()),
+                                        _ => None,
+                                    };
+                                    if let Some(kname) = kname {
+                                        let mut kp = self.subparser(inner);
+                                        rules.push(Rule::Keyframes {
+                                            name: kname,
+                                            frames: kp.parse_keyframes(),
+                                        });
+                                    }
                                 }
                                 _ => {} // page, counter-style, property, ...
                             }
@@ -1533,6 +1536,17 @@ mod tests {
             }).collect();
             (d.name, value)
         }).collect()
+    }
+
+    #[test]
+    fn keyframes_names_follow_the_grammar() {
+        let count = |name: &str| parse_stylesheet(&format!("@keyframes {name} {{ from {{ top: 0 }} }}")).rules.iter().filter(|r| matches!(r, Rule::Keyframes { .. })).count();
+        for bad in ["none", "DEFAULT", "initial", "revert-layer", "12", "-12", "12foo", "foo.bar", "one two", "one, two", "\"\""] {
+            assert_eq!(count(bad), 0, "{bad}");
+        }
+        for good in ["foo", "--foo", "\"none\"", "\"multi word\"", "Both"] {
+            assert_eq!(count(good), 1, "{good}");
+        }
     }
 
     #[test]

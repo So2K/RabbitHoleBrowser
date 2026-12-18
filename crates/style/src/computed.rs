@@ -2249,7 +2249,7 @@ pub struct ComputedStyle {
     pub(crate) computed_border_width: Edges<f32>,
     pub border_style: Edges<BorderStyle>,
     pub border_color: Edges<Color>,
-    pub(crate) border_color_is_current: Edges<bool>,
+    pub border_color_is_current: Edges<bool>,
     /// Single radius for all corners, px.
     pub border_radius: f32,
     /// top/right/bottom/left offsets for positioned boxes.

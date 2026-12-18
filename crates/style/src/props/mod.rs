@@ -3,6 +3,7 @@
 //! content/counters and miscellaneous properties.
 
 pub mod anchor;
+pub mod anim_valid;
 pub mod anchor_length;
 pub mod background;
 pub mod clip_path;
