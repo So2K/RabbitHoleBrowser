@@ -37,6 +37,8 @@ enum CanvasSync {
 pub struct IncrementalStats {
     pub style_full: u64,
     pub style_incremental: u64,
+    /// Animated style changes that only repainted (the layout tree took the style in place).
+    pub paint_only_patches: u64,
     pub elements_restyled: u64,
     pub layout_full: u64,
     pub layout_incremental: u64,
@@ -259,6 +261,21 @@ impl IncrementalState {
         self.layout_dirty = true;
         self.dl_dirty = true;
         self.stats.style_incremental += 1;
+        self.clear_rects();
+    }
+
+    /// Boxes are marked for layout.
+    pub(crate) fn has_box_damage(&self) -> bool {
+        !self.box_dirty.is_empty()
+    }
+
+    /// Like [`Incremental::style_patched`] for a style change the layout tree
+    /// already took in place (`LayoutTree::patch_paint_style`): only the
+    /// display list is out of date.
+    pub(crate) fn style_patched_paint_only(&mut self) {
+        self.dl_dirty = true;
+        self.stats.style_incremental += 1;
+        self.stats.paint_only_patches += 1;
         self.clear_rects();
     }
 
@@ -1866,4 +1883,10 @@ fn numbers_close(a: &str, b: &str) -> bool {
             (Err(p), Err(q)) => p == q,
             _ => false,
         })
+}
+
+/// `RH_NO_PAINT_PATCH=1` lays out for every animated style step again.
+pub(crate) fn paint_patch_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("RH_NO_PAINT_PATCH").is_ok_and(|v| v == "1"))
 }

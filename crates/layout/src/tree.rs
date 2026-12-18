@@ -1645,6 +1645,82 @@ impl LayoutTree {
         self.box_and_coordinates(doc, node).and_then(|(_, m)| m).is_some_and(|m| m[0].abs() < 0.5 && m[1].abs() > 0.5)
     }
 
+    /// Give `node`'s box the style `new` without laying out again, when the
+    /// two styles differ only in `transform` and `opacity` and nothing that
+    /// layout reads can change: the box keeps (or has not) a transform and a
+    /// stacking context, every transform is 2D, and the transformed subtree
+    /// stays inside the border box of each ancestor (so no scrollable
+    /// overflow moves). Returns false (the tree untouched) otherwise; the
+    /// caller then lays out as for any style change. Only a repaint is due
+    /// after a true.
+    pub fn patch_paint_style(&mut self, doc: &rabbithole_dom::Document, node: NodeId, new: &Rc<ComputedStyle>) -> bool {
+        /// Boxes of a subtree checked at most (a large animated subtree lays out).
+        const MAX_SUBTREE: usize = 512;
+        fn extent(b: &LayoutBox, r: &mut Rect, left: &mut usize) -> bool {
+            *r = r.union(&b.rect);
+            for c in &b.children {
+                if *left == 0 {
+                    return false;
+                }
+                *left -= 1;
+                if !extent(c, r, left) {
+                    return false;
+                }
+            }
+            true
+        }
+        let Some(path) = guided_path(&self.root, doc, node) else { return false };
+        if path.is_empty() {
+            return false;
+        }
+        let mut ancestors: Vec<Rect> = Vec::with_capacity(path.len());
+        let mut b = &self.root;
+        for &i in &path {
+            if b.style.has_transform() || b.wm_transform.is_some() {
+                return false;
+            }
+            ancestors.push(b.rect);
+            b = &b.children[i];
+        }
+        let old = b.style.clone();
+        if b.node != Some(node) || b.wm_transform.is_some() || b.pseudo.is_some() {
+            return false;
+        }
+        if old.has_motion_path() || new.has_motion_path() || old.has_transform() != new.has_transform() || (old.opacity < 1.0) != (new.opacity < 1.0) {
+            return false;
+        }
+        if !old.transform.iter().chain(new.transform.iter()).all(rabbithole_style::TransformOp::is_2d) || old.transform3d != new.transform3d {
+            return false;
+        }
+        let mut same = (**new).clone();
+        same.transform = old.transform.clone();
+        same.opacity = old.opacity;
+        if same != *old {
+            return false;
+        }
+        let mut sub = b.rect;
+        let mut left = MAX_SUBTREE;
+        let transform_changed = old.transform != new.transform;
+        if transform_changed && !extent(b, &mut sub, &mut left) {
+            return false;
+        }
+        let before = b.transformed_bounds(sub);
+        let mut b = &mut self.root;
+        for &i in &path {
+            b = &mut b.children[i];
+        }
+        b.style = new.clone();
+        if transform_changed {
+            let all = before.union(&b.transformed_bounds(sub));
+            let inside = |a: &Rect| all.x >= a.x && all.y >= a.y && all.right() <= a.right() && all.bottom() <= a.bottom();
+            if !ancestors.iter().all(inside) {
+                b.style = old;
+                return false;
+            }
+        }
+        true
+    }
+
     /// Mutable [`LayoutTree::box_of`].
     pub fn box_of_mut(&mut self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<&mut LayoutBox> {
         let path = guided_path(&self.root, doc, node)?;
