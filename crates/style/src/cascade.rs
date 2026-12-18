@@ -926,7 +926,7 @@ pub(crate) struct StyledSoFar<'a> {
 
 impl StyledSoFar<'_> {
     fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
-        vars.get(name).map(|v| substitute_vars(v, vars, 0).unwrap_or_else(|| v.to_vec()))
+        vars.get(name).map(|v| substitute_property(name, vars).unwrap_or_else(|| v.to_vec()))
     }
 
     fn same_query_value(a: &[Token], b: &[Token]) -> bool {
@@ -1283,7 +1283,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
                 Some(Wide::Inherit) => fallback(true),
                 Some(Wide::Initial) => fallback(false),
                 Some(Wide::Unset) => fallback(reg.inherits),
-                None => match substitute_vars(raw, &vars, 0) {
+                None => match substitute_property(name, &vars) {
                     Some(v) if crate::registered::matches(&reg.syntax, &v) => {
                         pending.push(name.clone());
                         Some(Rc::from(rabbithole_css::function::trim(&v)))
@@ -2596,6 +2596,16 @@ fn custom_property_cycles(name: &str, vars: &Vars) -> bool {
         }
     }
     false
+}
+
+/// The computed value of custom property `name`: invalid when the property
+/// is part of a `var()` cycle, whatever fallbacks its value has.
+pub(crate) fn substitute_property(name: &str, vars: &Vars) -> Option<Vec<Token>> {
+    let value = vars.get(name)?;
+    if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) && custom_property_cycles(name, vars) {
+        return None;
+    }
+    substitute_vars(value, vars, 0)
 }
 
 pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token>> {
