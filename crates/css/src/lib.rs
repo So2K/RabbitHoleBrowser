@@ -313,7 +313,9 @@ impl MediaAlternative {
                 ("orientation", "portrait") => env.width < env.height,
                 ("prefers-color-scheme", "light") => true,
                 ("prefers-color-scheme", "dark") => false,
-                ("prefers-reduced-motion", _) => true,
+                // No reduced-motion preference is set: only `no-preference` matches.
+                ("prefers-reduced-motion", "no-preference") => true,
+                ("prefers-reduced-motion", _) => false,
                 // A touch screen on Android, a mouse elsewhere.
                 ("hover" | "any-hover", "hover") => !cfg!(target_os = "android"),
                 ("hover" | "any-hover", "none") => cfg!(target_os = "android"),
@@ -1761,6 +1763,15 @@ mod tests {
         let d = parse_declaration_list("color: red; width:10px");
         assert_eq!(d.len(), 2);
         assert_eq!(d[1].value, vec![Token::Dimension(10.0, "px".into())]);
+    }
+
+    #[test]
+    fn reduced_motion_preference_defaults_to_no_preference() {
+        let env = MediaEnv { width: 700.0, height: 800.0, screen: true, scripting: true };
+        assert!(parse_media_query("(prefers-reduced-motion: no-preference)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion: reduce)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion)").evaluate(&env));
+        assert!(parse_media_query("not (prefers-reduced-motion)").evaluate(&env));
     }
 
     #[test]
