@@ -29,7 +29,7 @@ fn style(c: &[Token]) -> Option<String> {
 /// The specified value of an outline property: `None` when `name` is not
 /// one, `Some(None)` when `tokens` are invalid, else its serialization.
 pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
-    if !matches!(name, "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor") || deferred(tokens) {
+    if !matches!(name, "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor" | "shape-margin") || deferred(tokens) {
         return None;
     }
     // (Cursor images go through the generic path.)
@@ -51,6 +51,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             None => length("outline-offset", c),
         },
         ("outline", parts) => shorthand(parts),
+        ("shape-margin", [c]) if !matches!(c, [Token::Dimension(v, _) | Token::Percentage(v)] if *v < 0.0) => length_percentage("shape-margin", c),
         ("resize", [c]) => keyword(c, &["none", "both", "horizontal", "vertical", "block", "inline"]),
         ("box-sizing", [c]) => keyword(c, &["content-box", "border-box"]),
         ("user-select", [c]) => keyword(c, &["auto", "text", "none", "all", "contain"]),

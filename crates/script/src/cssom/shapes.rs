@@ -28,9 +28,22 @@ fn corner_values(x: &[String], y: &[String]) -> String {
     if x == y { x } else { format!("{x} / {y}") }
 }
 
+/// One specified argument: unitless zero is `0px` and math functions take
+/// their canonical form.
+fn arg(c: &[Token]) -> String {
+    match c {
+        [Token::Number(n)] if *n == 0.0 => "0px".into(),
+        [Token::Function(_), ..] => match rabbithole_style::specified_math::specified("shape-margin", c, &tokens_to_css) {
+            Some(Some(v)) => v,
+            _ => tokens_to_css(c),
+        },
+        _ => tokens_to_css(c),
+    }
+}
+
 pub(super) fn specified_position(parts: &[&[Token]]) -> String {
     let keyword = |part: &[Token]| ident(part).unwrap_or_default();
-    let mut values: Vec<String> = parts.iter().map(|p| tokens_to_css(p)).collect();
+    let mut values: Vec<String> = parts.iter().map(|p| arg(p)).collect();
     let vertical = |s: &str| matches!(s,"top" | "bottom");
     let horizontal = |s: &str| matches!(s,"left" | "right");
     match parts {
@@ -64,23 +77,32 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 let mut out: Vec<String> = if radii.iter().all(|r| ident(r).as_deref() == Some("closest-side")) {
                     Vec::new()
                 } else {
-                    radii.iter().map(|r| tokens_to_css(r)).collect()
+                    radii.iter().map(|r| arg(r)).collect()
                 };
                 if let Some(i) = at { out.push(format!("at {}",specified_position(&args[i+1..]))); }
                 out.join(" ")
             }
             "inset" => {
                 let round = args.iter().position(|v| ident(v).as_deref() == Some("round"));
-                let mut out = quad(&args[..round.unwrap_or(args.len())].iter().map(|v| tokens_to_css(v)).collect::<Vec<_>>());
+                let mut out = quad(&args[..round.unwrap_or(args.len())].iter().map(|v| arg(v)).collect::<Vec<_>>());
                 if let Some(i) = round {
                     let radii = &args[i+1..];
                     let cut = radii.iter().position(|v| matches!(*v, [Token::Delim('/')]));
-                    let x: Vec<_> = radii[..cut.unwrap_or(radii.len())].iter().map(|v| tokens_to_css(v)).collect();
-                    let y: Vec<_> = cut.map_or_else(|| x.clone(), |j| radii[j+1..].iter().map(|v| tokens_to_css(v)).collect());
+                    let x: Vec<_> = radii[..cut.unwrap_or(radii.len())].iter().map(|v| arg(v)).collect();
+                    let y: Vec<_> = cut.map_or_else(|| x.clone(), |j| radii[j+1..].iter().map(|v| arg(v)).collect());
                     out.push_str(" round ");
                     out.push_str(&corner_values(&x,&y));
                 }
                 out
+            }
+            "rect" | "xywh" => args.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" "),
+            "polygon" => {
+                let mut groups = rabbithole_style::values::split_commas(&args);
+                // `nonzero` is the default fill rule.
+                if matches!(groups.first().map(Vec::as_slice), Some([r]) if ident(r).as_deref() == Some("nonzero")) {
+                    groups.remove(0);
+                }
+                groups.iter().map(|g| g.iter().map(|a| arg(a)).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(", ")
             }
             "ray" => {
                 // Angle, size (not the default), contain, then the position.
