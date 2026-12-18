@@ -171,12 +171,16 @@ impl<'a> Layouter<'a> {
                     _ => cmax,
                 };
                 (w.min(m), w.min(m))
-            } else if matches!(style.max_width, Length::MinContent | Length::MaxContent) && !kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            } else if matches!(style.max_width, Length::MinContent | Length::MaxContent | Length::FitContent) && !kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
                 // `max-width: min-content` / `max-content` cap the box at
-                // the contents' size (the shrink-to-fit of a float around it).
+                // the contents' size (the shrink-to-fit of a float around it);
+                // `fit-content` caps each contribution at its own.
                 let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
-                let m = if style.max_width == Length::MinContent { cmin } else { cmax };
-                (w.min(m), w.min(m))
+                match style.max_width {
+                    Length::MinContent => (w.min(cmin), w.min(cmin)),
+                    Length::MaxContent => (w.min(cmax), w.min(cmax)),
+                    _ => (w.min(cmin), w.min(cmax)),
+                }
             } else if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
                 let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
                 let (lo, hi) = match style.min_width {
