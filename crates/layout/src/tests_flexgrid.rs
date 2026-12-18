@@ -1293,3 +1293,13 @@ fn flex_scroll_container_baseline_stays_inside_its_border_box() {
     let baseline = c.first_baseline().expect("baseline");
     assert!(baseline >= c.rect.y - 0.01 && baseline <= c.rect.bottom() + 0.01, "{baseline} outside {:?}", c.rect);
 }
+
+#[test]
+fn flex_item_min_content_min_width_wins_over_a_smaller_max_width() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:100px;height:10px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; width: 200px } #a { min-width: min-content; max-width: 50px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+}

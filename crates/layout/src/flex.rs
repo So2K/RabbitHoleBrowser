@@ -1146,6 +1146,14 @@ impl<'a> Layouter<'a> {
                     self.forced_content_height = None;
                     self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(main));
                     child.style = orig;
+                } else if child.style.min_width.is_intrinsic() && child.style.max_width != Length::Auto {
+                    // An intrinsic min-width wins over a smaller max-width
+                    // (§4.5); the used main size already reflects it.
+                    let mut st = (*child.style).clone();
+                    st.max_width = Length::Auto;
+                    let orig = std::mem::replace(&mut child.style, std::rc::Rc::new(st));
+                    self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(main));
+                    child.style = orig;
                 } else {
                     self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(main));
                 }
