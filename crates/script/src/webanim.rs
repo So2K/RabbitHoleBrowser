@@ -72,10 +72,34 @@ impl WebAnimRegistry {
 
 pub type WebAnimations = Rc<RefCell<WebAnimRegistry>>;
 
+/// The scroll or view timeline a CSS animation is attached to
+/// (`animation-timeline` other than `auto`).
+#[derive(Debug, Clone, Default)]
+pub struct CssTimelineInfo {
+    /// `scroll` or `view`; empty when the name resolves to no timeline
+    /// (the animation has an inactive timeline).
+    pub kind: String,
+    /// The scroll container measured (scroll and view timelines): `None`
+    /// with `root` set for the viewport.
+    pub source: Option<NodeId>,
+    pub root: bool,
+    /// The element whose box a view timeline tracks.
+    pub subject: Option<NodeId>,
+    /// `block`, `inline`, `x` or `y`.
+    pub axis: String,
+    /// `view-timeline-inset` / `view()` inset as CSS text (`auto` default).
+    pub inset: String,
+    /// `animation-range-start` / `-end` as CSS text.
+    pub range_start: String,
+    pub range_end: String,
+}
+
 /// A CSS animation or transition run by the embedder, as seen by its
 /// `CSSAnimation` / `CSSTransition` object.
 #[derive(Debug, Clone, Default)]
 pub struct CssAnimationInfo {
+    /// The scroll or view timeline driving it (`None`: document timeline).
+    pub timeline: Option<CssTimelineInfo>,
     pub id: u64,
     pub node: NodeId,
     pub transition: bool,
@@ -386,9 +410,36 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
         frames.push(array(realm, row));
     }
     let frames = array(realm, frames);
+    let timeline = match &info.timeline {
+        None => Value::Null,
+        Some(t) => {
+            let source = match t.source {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            let subject = match t.subject {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            object_from(
+                realm,
+                vec![
+                    ("kind", Value::str(&t.kind)),
+                    ("source", source),
+                    ("root", Value::Bool(t.root)),
+                    ("subject", subject),
+                    ("axis", Value::str(&t.axis)),
+                    ("inset", Value::str(&t.inset)),
+                    ("rangeStart", Value::str(&t.range_start)),
+                    ("rangeEnd", Value::str(&t.range_end)),
+                ],
+            )
+        }
+    };
     object_from(
         realm,
         vec![
+            ("timeline", timeline),
             ("id", Value::Number(info.id as f64)),
             ("target", target),
             ("transition", Value::Bool(info.transition)),

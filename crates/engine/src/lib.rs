@@ -24,6 +24,7 @@ pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
 pub mod tiles;
+pub mod timelines;
 mod deadpage;
 pub mod keyscroll;
 pub mod pointer;
@@ -2840,6 +2841,7 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        page.anim.tl_pending |= page.anim.has_timelines();
         // Scrolling invalidates the scroll anchor; select it again now
         // when the layout is current (else after the next layout, which
         // then is not adjusted).
@@ -2909,6 +2911,7 @@ impl Engine {
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
+        page.anim.tl_pending |= page.anim.has_timelines();
         if !page.incr.dirty() && page.layout.set_scroll_offset(&page.doc, node, offset) {
             // Clean layout: scroll by translating the container's contents.
             page.incr.scrolled(node, offset);
