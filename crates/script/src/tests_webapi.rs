@@ -5724,6 +5724,6 @@ fn offset_shorthand_expands_and_serializes() {
     );
     assert_eq!(
         out,
-        "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto||#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
+        "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto|#,,,,|#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
     );
 }
