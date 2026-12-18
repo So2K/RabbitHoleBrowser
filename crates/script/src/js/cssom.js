@@ -135,7 +135,7 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set(['font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
     'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope']);
@@ -146,7 +146,7 @@
   ]);
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
   const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(|(?:cross-origin|integrity|referrer-policy|calc|calc-size|calc-mix|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
-  const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name;
+  const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name === 'font-width' ? 'font-stretch' : name;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
     const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
@@ -205,7 +205,7 @@
     }
     return out.join(' ');
   }
-  function parseDecls(text, allowed, validate = false) {
+  function parseDecls(text, allowed, validate = false, kind = null) {
     if (allowed === functionDescriptors) {
       const byName = new Map();
       for (const entry of N.cssomFunctionDeclarations(text)) byName.set(entry[0], entry);
@@ -227,6 +227,22 @@
       const m = /!\s*important\s*$/i.exec(value);
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
+      if (kind === 'palette') {
+        if (important) return;
+        value = paletteDescriptor(name, value);
+        if (value === null) return;
+        for (let k = out.length - 1; k >= 0; k--) if (out[k][0] === name) out.splice(k, 1);
+        out.push([name, value, false]);
+        return;
+      }
+      if (kind === 'face') {
+        if (important) return;
+        value = N.cssomFontFaceDescriptor(name, value);
+        if (value === null) return;
+        if (name === 'font-width') name = 'font-stretch';
+        appendDeclaration(out, name, value, false);
+        return;
+      }
       if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
       if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || typedValue(value)) {
@@ -259,16 +275,21 @@
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
-  function makeDecl(rule, text, allowed, parsed = null) {
+  function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
-    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed); return this.parsed; }, set(v) { this.parsed = v; } });
+    Object.defineProperty(st, 'decls', { get() { if (!this.parsed) this.parsed = parseDecls(this.raw, allowed, false, kind); return this.parsed; }, set(v) { this.parsed = v; } });
     const changed = () => { if (st.rule) touch(st.rule); };
-    const get = (p) => declarationValue(st.decls,p)[1];
+    const get = (p) => declarationValue(st.decls, kind === 'face' && p === 'font-width' ? 'font-stretch' : p)[1];
     const set = (p, v, imp) => {
       v = v === null ? '' : `${v}`.trim();
+      if (kind === 'face') {
+        if (imp) return;
+        if (v) { v = N.cssomFontFaceDescriptor(p, v); if (v === null) return; }
+        if (p === 'font-width') p = 'font-stretch';
+      } else
       if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
-      if (v && (checkedProperties.has(p) || typedValue(v))) {
+      if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
@@ -284,7 +305,10 @@
       changed();
     };
     const cssText = () => {
-      if (allowed || st.parsed) return declarationText(st.decls, allowed === functionDescriptors);
+      if (allowed || st.parsed || kind) return declarationText(st.decls, allowed === functionDescriptors);
+      // A raw block holding a font declaration is validated: an invalid
+      // family or shorthand is dropped like any other invalid declaration.
+      if (/(^|[;{\s])font(-family)?\s*:/i.test(st.raw)) return declarationText(st.decls, false);
       const t = st.raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -304,7 +328,7 @@
       toString: () => '[object CSSStyleDeclaration]',
     };
     const prototype = allowed === functionDescriptors ? CSSFunctionDescriptors.prototype
-      : allowed ? CSSPositionTryDescriptors.prototype : g.CSSStyleDeclaration?.prototype || Object.prototype;
+      : kind === 'face' ? CSSFontFaceDescriptors.prototype : allowed ? CSSPositionTryDescriptors.prototype : g.CSSStyleDeclaration?.prototype || Object.prototype;
     const target = Object.create(prototype);
     for (const k in methods) hidden(target, k, methods[k]);
     hidden(target, S, st);
@@ -323,7 +347,7 @@
       },
       set(t, k, v) {
         if (typeof k === 'symbol') { t[k] = v; return true; }
-        if (k === 'cssText') { st.decls = parseDecls(String(v), allowed); changed(); return true; }
+        if (k === 'cssText') { st.decls = parseDecls(String(v), allowed, false, kind); changed(); return true; }
         if (allowed && !allowed.has(kebab(k))) { t[k] = v; return true; }
         set(kebab(k), v, false);
         return true;
@@ -387,7 +411,7 @@
 
   // -------------------------------------------------------------- CSSRule
 
-  const TYPES = { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14 };
+  const TYPES = { STYLE_RULE: 1, CHARSET_RULE: 2, IMPORT_RULE: 3, MEDIA_RULE: 4, FONT_FACE_RULE: 5, PAGE_RULE: 6, KEYFRAMES_RULE: 7, KEYFRAME_RULE: 8, MARGIN_RULE: 9, NAMESPACE_RULE: 10, COUNTER_STYLE_RULE: 11, SUPPORTS_RULE: 12, FONT_FEATURE_VALUES_RULE: 14, FONT_PALETTE_VALUES_RULE: 0 };
   class CSSRule {
     constructor() { ILLEGAL(); }
     get type() { return this[S].type; }
@@ -529,7 +553,22 @@
     set style(value) { this[S].style.cssText = value; }
   }
   tag(CSSPositionTryRule, 'CSSPositionTryRule');
-  class CSSFontFaceRule extends CSSRule { get style() { return this[S].style; } }
+  class CSSFontFaceDescriptors extends CSSStyleDeclaration {}
+  tag(CSSFontFaceDescriptors, 'CSSFontFaceDescriptors');
+  for (const name of ['src', 'font-family', 'font-style', 'font-weight', 'font-stretch', 'font-width', 'font-size', 'size-adjust', 'unicode-range', 'font-feature-settings', 'font-variation-settings', 'font-named-instance', 'font-display', 'font-language-override', 'ascent-override', 'descent-override', 'line-gap-override', 'superscript-position-override', 'subscript-position-override', 'superscript-size-override', 'subscript-size-override']) {
+    const idl = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    for (const key of new Set([name, idl])) {
+      Object.defineProperty(CSSFontFaceDescriptors.prototype, key, {
+        enumerable: true, configurable: true,
+        get: Object.defineProperty(function () { return this.getPropertyValue(name); }, 'name', { value: `get ${key}` }),
+        set: Object.defineProperty(function (value) { this.setProperty(name, value); }, 'name', { value: `set ${key}` }),
+      });
+    }
+  }
+  class CSSFontFaceRule extends CSSRule {
+    get style() { return this[S].style; }
+    set style(value) { this[S].style.cssText = value; }
+  }
   tag(CSSFontFaceRule, 'CSSFontFaceRule');
   class CSSImportRule extends CSSRule {
     get href() { const m = /^(?:url\(\s*)?["']?([^"')\s]+)["']?\s*\)?/.exec(this[S].condition); return m ? m[1] : ''; }
@@ -588,8 +627,215 @@
     get name() { return this[S].condition; }
   }
   tag(CSSCounterStyleRule, 'CSSCounterStyleRule');
-  class CSSFontFeatureValuesRule extends CSSRule { get fontFamily() { return this[S].condition; } }
+  // ---- @font-feature-values
+  const FEATURE_TYPES = ['swash', 'stylistic', 'ornaments', 'annotation', 'character-variant', 'styleset', 'historical-forms'];
+  const FEATURE_ATTRS = { swash: 'swash', stylistic: 'stylistic', ornaments: 'ornaments', annotation: 'annotation', 'character-variant': 'characterVariant', styleset: 'styleset', 'historical-forms': 'historicalForms' };
+  const toUnsignedLong = (v) => { const n = Number(v); if (!Number.isFinite(n)) return 0; const t = Math.trunc(n); return ((t % 4294967296) + 4294967296) % 4294967296; };
+  class CSSFontFeatureValuesMap {
+    constructor() { ILLEGAL(); }
+    get size() { return brandOf(this, CSSFontFeatureValuesMap).size; }
+    get(name) { return brandOf(this, CSSFontFeatureValuesMap).get(String(name)); }
+    has(name) { return brandOf(this, CSSFontFeatureValuesMap).has(String(name)); }
+    set(name, value) {
+      const m = brandOf(this, CSSFontFeatureValuesMap);
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'set' on 'CSSFontFeatureValuesMap': 2 arguments required.");
+      const list = value !== null && typeof value === 'object' && typeof value[Symbol.iterator] === 'function' ? Array.from(value, toUnsignedLong) : [toUnsignedLong(value)];
+      m.set(String(name), list);
+      this[S].touch();
+      return this;
+    }
+    delete(name) { const r = brandOf(this, CSSFontFeatureValuesMap).delete(String(name)); this[S].touch(); return r; }
+    clear() { brandOf(this, CSSFontFeatureValuesMap).clear(); this[S].touch(); }
+    forEach(callback) {
+      const m = brandOf(this, CSSFontFeatureValuesMap);
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'CSSFontFeatureValuesMap': The callback provided as parameter 1 is not a function.");
+      const thisArg = arguments[1];
+      for (const [k, v] of Array.from(m)) callback.call(thisArg, v, k, this);
+    }
+    entries() { return Array.from(brandOf(this, CSSFontFeatureValuesMap))[Symbol.iterator](); }
+    keys() { return Array.from(brandOf(this, CSSFontFeatureValuesMap).keys())[Symbol.iterator](); }
+    values() { return Array.from(brandOf(this, CSSFontFeatureValuesMap).values())[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  tag(CSSFontFeatureValuesMap, 'CSSFontFeatureValuesMap');
+  function brandOf(o, C) {
+    if (o === null || typeof o !== 'object' || !(o instanceof C) || !o[S]) throw new TypeError('Illegal invocation');
+    return o[S].map;
+  }
+  const makeFeatureMap = (rule) => { const m = Object.create(CSSFontFeatureValuesMap.prototype); hidden(m, S, { map: new Map(), touch: () => touch(rule) }); return m; };
+  // The family list of a @font-feature-values / @font-palette-values prelude.
+  function splitTop(text, sep) {
+    const out = []; let depth = 0, start = 0, quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '\\') i++;
+      else if (c === '(' || c === '[') depth++;
+      else if (c === ')' || c === ']') depth--;
+      else if (c === sep && depth === 0) { out.push(text.slice(start, i)); start = i + 1; }
+    }
+    out.push(text.slice(start));
+    return out;
+  }
+  function familyList(text) {
+    const items = splitTop(text, ',').map((i) => i.trim());
+    const out = [];
+    for (const item of items) {
+      if (!item || /^--/.test(item)) return null;
+      const c = N.cssomFontFaceDescriptor('font-family', item);
+      if (c === null || c === '""') return null;
+      out.push(c);
+    }
+    return out.length ? out : null;
+  }
+  const unescapeIdent = (text) => text.replace(/\\(?:([0-9a-fA-F]{1,6})[ \t\n\r\f]?|([\s\S]))/g, (_, hex, ch) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16) || 0xfffd, 0x10ffff)) : ch);
+  const IDENT = /^(?:--|-?(?:[A-Za-z_]|[^\x00-\x7f]|\\[^\n0-9a-fA-F]|\\[0-9a-fA-F]{1,6}[ \t\n\r\f]?))(?:[\w-]|[^\x00-\x7f]|\\[^\n0-9a-fA-F]|\\[0-9a-fA-F]{1,6}[ \t\n\r\f]?)*$/;
+  // The end of the block or statement starting at `i` (depth-aware).
+  function skipBlock(text, i) {
+    let depth = 0, quote = '';
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '\\') i++;
+      else if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth <= 0) return i + 1; }
+    }
+    return text.length;
+  }
+  function parseFeatureBody(rule, text) {
+    text = text.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ');
+    const maps = rule[S].maps;
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+      if (/[\s;,]/.test(text[i])) { i++; continue; }
+      if (text[i] === '@') {
+        const m = /^@(-?[A-Za-z_][\w-]*)/.exec(text.slice(i));
+        let j = i + (m ? m[0].length : 1);
+        // The prelude runs to the block or the semicolon.
+        let quote = '', depth = 0;
+        let brace = -1, end = n;
+        for (; j < n; j++) {
+          const c = text[j];
+          if (quote) { if (c === '\\') j++; else if (c === quote) quote = ''; continue; }
+          if (c === '"' || c === "'") quote = c;
+          else if (c === '(' || c === '[') depth++;
+          else if (c === ')' || c === ']') depth--;
+          else if (c === '{' && depth <= 0) { brace = j; break; }
+          else if (c === ';' && depth <= 0) { end = j + 1; break; }
+        }
+        if (brace < 0) { i = end; continue; }
+        const stop = skipBlock(text, brace);
+        const body = text.slice(brace + 1, text[stop - 1] === '}' ? stop - 1 : stop);
+        const prelude = text.slice(i + (m ? m[0].length : 1), brace).trim();
+        const type = m ? m[1].toLowerCase() : '';
+        if (!prelude && FEATURE_TYPES.includes(type)) parseFeatureDecls(maps[type], type, body);
+        i = stop;
+        continue;
+      }
+      // A declaration of the rule itself, or junk.
+      let j = i, quote = '', depth = 0, brace = -1;
+      for (; j < n; j++) {
+        const c = text[j];
+        if (quote) { if (c === '\\') j++; else if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'") quote = c;
+        else if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth--;
+        else if (c === '{' && depth <= 0) { brace = j; break; }
+        else if (c === ';' && depth <= 0) break;
+      }
+      if (brace >= 0) { i = skipBlock(text, brace); continue; }
+      const m = /^\s*font-display\s*:\s*(auto|block|swap|fallback|optional)\s*$/i.exec(text.slice(i, j));
+      if (m) rule[S].display = m[1].toLowerCase();
+      i = j + 1;
+    }
+  }
+  // The identifier at the start of `text` (escapes included) and the rest.
+  function scanName(text) {
+    let i = 0;
+    const n = text.length;
+    while (i < n && /\s/.test(text[i])) i++;
+    const start = i;
+    while (i < n) {
+      const c = text[i];
+      if (c === '\\') {
+        if (i + 1 >= n) break;
+        const m = /^\\[0-9a-fA-F]{1,6}[ \t\n\r\f]?/.exec(text.slice(i));
+        i += m ? m[0].length : 2;
+      } else if (/[\w-]/.test(c) || c.charCodeAt(0) > 127) i++;
+      else break;
+    }
+    return [text.slice(start, i), text.slice(i)];
+  }
+  function parseFeatureDecls(map, type, body) {
+    const max = { stylistic: 1, swash: 1, ornaments: 1, annotation: 1, 'character-variant': 2, styleset: 20, 'historical-forms': 1 }[type];
+    for (const decl of splitTop(body, ';')) {
+      const [rawName, rest] = scanName(decl);
+      const after = rest.trimStart();
+      if (!after.startsWith(':') || !IDENT.test(rawName)) continue;
+      const words = after.slice(1).trim().split(/\s+/);
+      if (words.length < 1 || words.length > max || !words.every((w) => /^\d+$/.test(w))) continue;
+      const values = words.map(Number);
+      if (values.some((v) => v > 4294967295)) continue;
+      map.set(unescapeIdent(rawName), values);
+    }
+  }
+  function featureValuesText(rule) {
+    const st = rule[S];
+    const parts = [];
+    if (st.display) parts.push(`font-display: ${st.display};`);
+    for (const type of FEATURE_TYPES) {
+      const map = st.maps[type][S].map;
+      if (!map.size) continue;
+      const decls = Array.from(map, ([k, v]) => `${CSS.escape(k)}: ${v.join(' ')};`);
+      parts.push(`@${type} { ${decls.join(' ')} }`);
+    }
+    return `@font-feature-values ${st.families.join(', ')} { ${parts.length ? parts.join(' ') + ' ' : ''}}`;
+  }
+  class CSSFontFeatureValuesRule extends CSSRule {
+    get fontFamily() { return this[S].families.join(', '); }
+    set fontFamily(v) { const f = familyList(String(v)); if (f) { this[S].families = f; touch(this); } }
+  }
+  for (const [type, attr] of Object.entries(FEATURE_ATTRS)) {
+    Object.defineProperty(CSSFontFeatureValuesRule.prototype, attr, {
+      get: Object.defineProperty(function () { return this[S].maps[type]; }, 'name', { value: `get ${attr}` }),
+      enumerable: true, configurable: true,
+    });
+  }
   tag(CSSFontFeatureValuesRule, 'CSSFontFeatureValuesRule');
+
+  // ---- @font-palette-values
+  const GENERIC_COLOR = /currentcolor|light-dark\(|(?:^|[^\w-])(?:canvas|canvastext|linktext|visitedtext|activetext|buttonface|buttontext|buttonborder|field|fieldtext|highlight|highlighttext|selecteditem|selecteditemtext|mark|marktext|graytext|accentcolor|accentcolortext)(?![\w-])/i;
+  function paletteDescriptor(name, value) {
+    value = value.trim();
+    switch (name) {
+      case 'font-family': return familyList(value) ? familyList(value).join(', ') : null;
+      case 'base-palette':
+        if (/^(light|dark)$/i.test(value)) return value.toLowerCase();
+        return /^\d+$/.test(value) ? String(Number(value)) : null;
+      case 'override-colors': {
+        const out = [];
+        for (const item of splitTop(value, ',')) {
+          const m = /^\s*(\d+)\s+([\s\S]+?)\s*$/.exec(item);
+          if (!m || GENERIC_COLOR.test(m[2])) return null;
+          const color = N.cssomSpecifiedValue('color', m[2]);
+          if (color === null || cssWide.has(color)) return null;
+          out.push(`${Number(m[1])} ${color}`);
+        }
+        return out.length ? out.join(', ') : null;
+      }
+      default: return null;
+    }
+  }
+  class CSSFontPaletteValuesRule extends CSSRule {
+    get name() { return this[S].name; }
+    get fontFamily() { return this[S].values['font-family'] || ''; }
+    get basePalette() { return this[S].values['base-palette'] || ''; }
+    get overrideColors() { return this[S].values['override-colors'] || ''; }
+  }
+  tag(CSSFontPaletteValuesRule, 'CSSFontPaletteValuesRule');
   class CSSPropertyRule extends CSSRule {
     get name() { return this[S].info[0]; }
     get syntax() { return this[S].info[1]; }
@@ -656,7 +902,7 @@
 
   const nestedGroups = new Set(['media', 'supports', 'container', 'layer', 'scope', 'starting-style', 'document', '-moz-document']);
   const functionGroups = new Set(['media', 'supports', 'container']);
-  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'function']);
+  const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'font-palette-values', 'function']);
   const inFunctionBody = (rule) => !!rule && (rule instanceof CSSFunctionRule || rule[S].inFunction);
 
   // Build a rule object from a split chunk.
@@ -726,7 +972,7 @@
         }
         case 'font-face':
           r = newRule(CSSFontFaceRule, TYPES.FONT_FACE_RULE, {});
-          r[S].style = makeDecl(r, block);
+          r[S].style = makeDecl(r, block, undefined, null, 'face');
           r[S].text = () => `@font-face { ${r[S].style.cssText} }`;
           break;
         case 'page': {
@@ -750,11 +996,30 @@
           r[S].style = makeDecl(r, block);
           r[S].text = () => `@counter-style ${r[S].condition} { ${r[S].style.cssText} }`;
           break;
-        case 'font-feature-values':
+        case 'font-feature-values': {
+          const families = block === null ? null : familyList(rest);
+          if (!families) return null;
           r = newRule(CSSFontFeatureValuesRule, TYPES.FONT_FEATURE_VALUES_RULE, { condition: rest });
-          r[S].raw = block;
-          r[S].text = () => `@font-feature-values ${r[S].condition} {${r[S].raw}}`;
+          r[S].families = families;
+          r[S].maps = {};
+          for (const type of FEATURE_TYPES) r[S].maps[type] = makeFeatureMap(r);
+          parseFeatureBody(r, block);
+          r[S].text = () => featureValuesText(r);
           break;
+        }
+        case 'font-palette-values': {
+          if (block === null || !IDENT.test(rest) || !rest.startsWith('--')) return null;
+          const name = unescapeIdent(rest);
+          r = newRule(CSSFontPaletteValuesRule, TYPES.FONT_PALETTE_VALUES_RULE, { condition: rest });
+          r[S].name = name;
+          r[S].values = {};
+          for (const [dn, dv] of parseDecls(block, undefined, false, 'palette')) r[S].values[dn] = dv;
+          r[S].text = () => {
+            const decls = Object.entries(r[S].values).map(([k, v]) => `${k}: ${v};`);
+            return `@font-palette-values ${CSS.escape(name)} { ${decls.length ? decls.join(' ') + ' ' : ''}}`;
+          };
+          break;
+        }
         case 'import;':
           r = newRule(CSSImportRule, TYPES.IMPORT_RULE, { condition: rest });
           r[S].text = () => `@import ${r[S].condition};`;
@@ -1241,6 +1506,9 @@
   define('CSSKeyframesRule', CSSKeyframesRule);
   define('CSSCounterStyleRule', CSSCounterStyleRule);
   define('CSSFontFeatureValuesRule', CSSFontFeatureValuesRule);
+  define('CSSFontFeatureValuesMap', CSSFontFeatureValuesMap);
+  define('CSSFontPaletteValuesRule', CSSFontPaletteValuesRule);
+  define('CSSFontFaceDescriptors', CSSFontFaceDescriptors);
   define('CSSPropertyRule', CSSPropertyRule);
   define('CSSNestedDeclarations', CSSNestedDeclarations);
   define('CSSFunctionRule', CSSFunctionRule);

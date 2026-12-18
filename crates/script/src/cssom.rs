@@ -10,6 +10,7 @@ use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
 mod effects;
+mod font_props;
 mod fonts;
 mod gaps;
 mod grid;
@@ -86,6 +87,8 @@ fn fmt_num(n: f32) -> String {
 fn canonical_property_name(name: String) -> String {
     match name.as_str() {
         "-webkit-filter" => "filter".into(),
+        // `font-width` is the new name of `font-stretch`.
+        "font-width" => "font-stretch".into(),
         // Legacy grid names of the gap properties.
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
@@ -451,6 +454,15 @@ impl DeclList {
     }
 
     fn value(&self, prop: &str) -> (String,bool) {
+        // A longhand declared after `font` that the shorthand cannot
+        // express (or a CSS-wide keyword) leaves no `font` serialization.
+        if prop == "font" {
+            if let Some(at) = self.items.iter().rposition(|(n, _, _)| n == "font") {
+                if self.items[at + 1..].iter().any(|(n, v, _)| fonts::blocks_shorthand(n, v)) {
+                    return (String::new(), false);
+                }
+            }
+        }
         if let Some((v,imp)) = self.direct(prop) {
             if keeps_source_text(prop, v) {
                 if let Some(serialized) = specified_color(prop, &rabbithole_css::Tokenizer::tokenize(v)) { return (serialized,imp); }
@@ -682,48 +694,6 @@ fn logical_validation(name: &str) -> Option<(&'static str, usize)> {
     })
 }
 
-/// `palette-mix([<color-interpolation-method>,]? [<palette> && <percentage>?]#)`
-/// with percentages in [0%, 100%].
-fn palette_mix_valid(c: &[Token]) -> bool {
-    use rabbithole_style::values::{components, ident, split_commas};
-    let [Token::Function(_), inner @ .., Token::CloseParen] = c else { return false };
-    let parts = components(inner);
-    let groups = split_commas(&parts);
-    // `[in <space> [<hue-method> hue]?]?` first, then one or more palettes.
-    let Some(first) = groups.first() else { return false };
-    let words: Vec<String> = first.iter().map(|m| ident(m)).collect::<Option<_>>().unwrap_or_default();
-    let palettes = if words.first().is_some_and(|w| w == "in") {
-        let polar = |s: &str| matches!(s, "hsl" | "hwb" | "lch" | "oklch");
-        let rect = |s: &str| matches!(s, "srgb" | "srgb-linear" | "display-p3" | "display-p3-linear" | "a98-rgb" | "prophoto-rgb" | "rec2020" | "lab" | "oklab" | "xyz" | "xyz-d50" | "xyz-d65");
-        let ok = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["in", s] => polar(s) || rect(s),
-            ["in", s, h, "hue"] => polar(s) && matches!(*h, "shorter" | "longer" | "increasing" | "decreasing"),
-            _ => false,
-        };
-        if !ok || words.len() != first.len() {
-            return false;
-        }
-        &groups[1..]
-    } else {
-        &groups[..]
-    };
-    let palette = |g: &Vec<&[Token]>| -> Option<f32> {
-        let mut pct = None;
-        let mut name = false;
-        for p in g {
-            match p {
-                [Token::Percentage(v)] if pct.is_none() && (0.0..=100.0).contains(v) => pct = Some(*v),
-                [Token::Function(f), ..] if !name && f.eq_ignore_ascii_case("palette-mix") && palette_mix_valid(p) => name = true,
-                [Token::Function(f), ..] if pct.is_none() && f.eq_ignore_ascii_case("calc") => pct = Some(50.0),
-                _ if !name && ident(p).is_some_and(|k| matches!(k.as_str(), "normal" | "light" | "dark") || k.starts_with("--")) => name = true,
-                _ => return None,
-            }
-        }
-        name.then(|| pct.unwrap_or(-1.0))
-    };
-    !palettes.is_empty() && palettes.iter().all(|g| palette(g).is_some())
-}
-
 /// `hyphenate-limit-chars` values, shortest form.
 fn hyphenate_chars_css(v: [i32; 3]) -> String {
     let one = |n: i32| if n == rabbithole_style::HYPHENATE_AUTO { "auto".to_string() } else { n.to_string() };
@@ -746,7 +716,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    font_props::handles(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -806,6 +776,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if gaps::handles(name) {
         return gaps::specified(name, tokens);
+    }
+    if font_props::handles(name) && !(matches!(name, "font-size" | "font-weight" | "font-style") && tokens.iter().any(|t| matches!(t, Token::Function(_)))) {
+        return font_props::specified(name, tokens);
     }
     if matches!(name, "font" | "font-family") && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if", "random-item"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         let parts = rabbithole_style::values::components(tokens);
@@ -884,7 +857,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return match name {
             "font-palette" => match parts.as_slice() {
                 // (`palette-mix()` is kept as written.)
-                [c @ [Token::Function(f), ..]] if f.eq_ignore_ascii_case("palette-mix") => palette_mix_valid(c).then(|| tokens_to_css(tokens)),
+                [c @ [Token::Function(f), ..]] if f.eq_ignore_ascii_case("palette-mix") => rabbithole_style::props::palette_mix::PaletteMix::parse(c).map(|m| m.serialize(false, &tokens_to_css)),
                 _ => misc::font_palette(&parts).map(|v| v.unwrap_or_else(|| "normal".into())),
             },
             "hyphenate-limit-chars" => misc::hyphenate_limit_chars(&parts).map(hyphenate_chars_css),
@@ -1276,6 +1249,36 @@ pub(crate) fn cssom_namespace(realm: &mut Realm, _: Value, args: &[Value]) -> Js
         Some((prefix, uri)) => realm.new_array_value(vec![Value::str(prefix), Value::str(uri)]),
         None => Value::Null,
     })
+}
+
+/// `cssomFontFamilies(font)`: the family names of a `font` shorthand, or
+/// null when it is invalid (or a CSS-wide keyword).
+pub(crate) fn cssom_font_families(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let value = realm.to_rust_string(arg(args, 0))?;
+    let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+    let parts = rabbithole_style::values::components(&tokens);
+    if let [c] = parts.as_slice() {
+        if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)) {
+            return Ok(Value::Null);
+        }
+    }
+    match fonts::shorthand_families(&parts) {
+        Some(names) => {
+            let items = names.iter().map(|n| Value::str(n)).collect();
+            Ok(realm.new_array_value(items))
+        }
+        None => Ok(Value::Null),
+    }
+}
+
+pub(crate) fn cssom_font_face_descriptor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = realm.to_rust_string(arg(args, 0))?;
+    let value = realm.to_rust_string(arg(args, 1))?;
+    if name == "unicode-range" {
+        return Ok(font_props::unicode_range(&value).map_or(Value::Null, |s| Value::str(&s)));
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+    Ok(font_props::font_face_descriptor(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
 
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -2135,7 +2138,9 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "font-weight" => format!("{}", s.font_weight),
         "font-style" => fonts::style_css(s),
         "font-family" => {
-            if s.font_family_list.is_empty() {
+            if let Some(all) = s.rare.as_ref().and_then(|r| r.font_generics()) {
+                all.iter().map(|f| if fonts::is_generic(f) { f.clone() } else { fonts::family_name_css(f) }).collect::<Vec<_>>().join(", ")
+            } else if s.font_family_list.is_empty() {
                 match s.font_family {
                     rabbithole_gfx::Family::Sans => "sans-serif".into(),
                     rabbithole_gfx::Family::Serif => "serif".into(),

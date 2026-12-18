@@ -77,6 +77,16 @@ pub fn math(c: &[Token], want: crate::color_calc::Ty) -> Option<f64> {
     node.eval(&|_| None, &calc_relative_px)
 }
 
+/// The percentage a calculation resolves to (`calc(sign(1rem - 1px) * 10%)`).
+pub fn calc_percentage(c: &[Token]) -> Option<f64> {
+    let node = crate::color_calc::parse_tree(c)?;
+    if node.ty_with(crate::color_calc::Ty::PERCENT)? != crate::color_calc::Ty::PERCENT {
+        return None;
+    }
+    let (px, pct) = linear_percentage(&node)?;
+    (px == 0.0).then_some(pct)
+}
+
 /// A calculation as `px + pct%` when its percentages are only summed and
 /// scaled (functions of other terms evaluated now), else None.
 fn linear_percentage(c: &crate::color_calc::Calc) -> Option<(f64, f64)> {

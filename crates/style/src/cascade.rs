@@ -3327,6 +3327,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_family = from.font_family;
             to.font_monospace_only = from.font_monospace_only;
             to.font_family_list = from.font_family_list.clone();
+            copy_font_generics(to, from);
             to.font_size = from.font_size;
             to.font_size_keyword = from.font_size_keyword;
             set_font_kerning(to, from.font_features.as_ref().and_then(|f| f.kerning));
@@ -3341,6 +3342,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_family = from.font_family;
             to.font_monospace_only = from.font_monospace_only;
             to.font_family_list = from.font_family_list.clone();
+            copy_font_generics(to, from);
         }
         "font-size" => {
             to.font_size = from.font_size;
@@ -4273,12 +4275,16 @@ fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
                 400
             } else if parent.font_weight < 550 {
                 700
-            } else {
+            } else if parent.font_weight < 900 {
                 900
+            } else {
+                parent.font_weight
             }
         }
         "lighter" => {
-            if parent.font_weight < 550 {
+            if parent.font_weight < 100 {
+                parent.font_weight
+            } else if parent.font_weight < 550 {
                 100
             } else if parent.font_weight < 750 {
                 400
@@ -4388,6 +4394,13 @@ pub fn resolve_font_shorthand(value: &[Token], parent: &ComputedStyle, context: 
 
 /// Validate the family production before any shorthand field is applied.
 /// Numeric components after a zero size are not another size or weight.
+fn copy_font_generics(to: &mut ComputedStyle, from: &ComputedStyle) {
+    let generics = from.rare.as_ref().and_then(|r| r.more.as_ref()).and_then(|m| m.font_generics.clone());
+    if generics.is_some() || to.rare.as_ref().is_some_and(|r| r.font_generics().is_some()) {
+        to.rare_mut().set_more(|m| m.font_generics = generics);
+    }
+}
+
 fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
     let mut families = Vec::new();
     for family in values::split_commas(components) {
@@ -4459,6 +4472,20 @@ fn is_size_component(c: &[Token]) -> bool {
 
 fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
     let comps = values::components(value);
+    // A system font (`caption`, `menu`, ...): 13.33px in the UI family.
+    if let [c] = comps.as_slice() {
+        if values::ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
+            return Some(FontShorthand {
+                style: None,
+                small_caps: false,
+                weight: None,
+                stretch: None,
+                size: Some(vec![Token::Dimension(40.0 / 3.0, "px".to_string())]),
+                line_height: None,
+                family: vec![Token::Ident("system-ui".to_string())],
+            });
+        }
+    }
     let mut out = FontShorthand { style: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
     let mut i = 0;
     while i < comps.len() {
@@ -5164,11 +5191,16 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                         style.font_family = fam;
                     }
                     style.font_monospace_only = props::text::monospace_only(&fam_comps);
-                    style.font_family_list = props::text::family_names(&fam_comps);
+                    props::text::set_family_list(style, &fam_comps);
                 }
                 style.font_variant_small_caps = f.small_caps;
-                // The shorthand resets font-kerning to its initial value.
-                set_font_kerning(style, None);
+                // The shorthand resets the other font longhands it cannot
+                // express to their initial values.
+                style.font_features = None;
+                style.font_size_adjust = None;
+                style.font_variation_settings.clear();
+                props::keyword_props::reset("font-optical-sizing", style);
+                props::keyword_props::reset("font-variant-emoji", style);
             }
         }
         "line-height" => {

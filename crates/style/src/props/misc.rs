@@ -812,6 +812,12 @@ fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
 /// `font-palette`: `normal` (`Some(None)`), `light`, `dark` or a
 /// `<dashed-ident>`.
 pub fn font_palette(comps: &[&[Token]]) -> Option<Option<String>> {
+    if let [c @ [Token::Function(f), ..]] = comps {
+        if f.eq_ignore_ascii_case("palette-mix") {
+            let mix = super::palette_mix::PaletteMix::parse(c)?;
+            return Some(Some(mix.serialize(true, &|t| calc_text(t))));
+        }
+    }
     let [[Token::Ident(k)]] = comps else { return None };
     let l = k.to_ascii_lowercase();
     match l.as_str() {
@@ -871,4 +877,25 @@ pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
         [Token::Function(_), ..] => values::number(c),
         _ => None,
     }
+}
+
+/// A calculation's source text.
+fn calc_text(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match t {
+            Token::Function(f) => { out.push_str(f); out.push('('); }
+            Token::Ident(s) => out.push_str(s),
+            Token::Number(n) => out.push_str(&crate::color_calc::fmt_number(*n as f64)),
+            Token::Percentage(n) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push('%'); }
+            Token::Dimension(n, u) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push_str(u); }
+            Token::Whitespace => out.push(' '),
+            Token::Comma => out.push(','),
+            Token::OpenParen => out.push('('),
+            Token::CloseParen => out.push(')'),
+            Token::Delim(c) => out.push(*c),
+            _ => {}
+        }
+    }
+    out
 }
