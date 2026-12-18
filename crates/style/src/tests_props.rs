@@ -1611,3 +1611,32 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn touch_action_grammar_and_serialization() {
+    use crate::cascade::supports_declaration as check;
+    use crate::props::keyword_props::touch_action;
+    let ser = |css: &str| {
+        let toks = rabbithole_css::Tokenizer::tokenize(css);
+        touch_action(&crate::values::components(&toks))
+    };
+    for v in ["auto", "none", "manipulation", "pan-x", "pan-y", "pan-left", "pan-up pan-right", "pinch-zoom", "pan-x pinch-zoom", "pan-y pan-x pinch-zoom"] {
+        assert!(ser(v).is_some(), "{v}");
+        let toks = rabbithole_css::Tokenizer::tokenize(v);
+        assert_eq!(check("touch-action", &toks), Some(true), "{v}");
+    }
+    assert_eq!(ser("pan-y pan-x").as_deref(), Some("pan-x pan-y"));
+    assert_eq!(ser("pinch-zoom pan-x pan-up").as_deref(), Some("pan-x pan-up pinch-zoom"));
+    assert_eq!(ser("pan-down pinch-zoom pan-left").as_deref(), Some("pan-left pan-down pinch-zoom"));
+    assert_eq!(ser("pinch-zoom pan-x pan-y").as_deref(), Some("manipulation"));
+    for v in ["auto none", "manipulation pan-x", "pan-y pan-x pan-y", "pan-x pan-left", "pinch-zoom none", "none pinch-zoom", "pan-x, pan-y", "pan", "", "pan-x 1px"] {
+        assert_eq!(ser(v), None, "{v}");
+        let toks = rabbithole_css::Tokenizer::tokenize(v);
+        assert_ne!(check("touch-action", &toks), Some(true), "{v}");
+    }
+    // The cascade keeps the canonical form.
+    let s = one("touch-action: pan-y pan-x");
+    assert_eq!(crate::props::keyword_props::computed(&s, "touch-action").as_deref(), Some("pan-x pan-y"));
+    let s = one("touch-action: auto none");
+    assert_eq!(crate::props::keyword_props::computed(&s, "touch-action").as_deref(), Some("auto"));
+}
