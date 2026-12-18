@@ -1510,6 +1510,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         first != (flags & 2 != 0)
     }
 
+    /// The end edges (border and padding) every line carries for the open
+    /// `box-decoration-break: clone` boxes: room kept at the line's end.
+    fn clone_end_w(&self) -> f32 {
+        let cw = self.content_w;
+        self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| st.border_width.right + st.padding.right.resolve_or_zero(cw)).sum()
+    }
+
     fn pending_w(&self) -> f32 {
         self.cur.pending_space.map(|p| p.0).unwrap_or(0.0) + self.cur.pending_gap
     }
@@ -1551,7 +1558,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             } else {
                 0.0
             };
-            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang <= self.cur.right + 0.01;
+            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + self.clone_end_w() <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
             let hangs = wraps && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
@@ -1592,7 +1599,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 return;
             }
             // Split the word by characters.
-            let avail = self.cur.right - self.cur.x - self.pending_w();
+            let avail = self.cur.right - self.cur.x - self.pending_w() - self.clone_end_w();
             let (head, head_w, tail) = self.split_to_fit(&text, item, avail, !self.cur.has_content, policy == BreakPolicy::Anywhere);
             if head.is_empty() {
                 if self.cur.has_content {

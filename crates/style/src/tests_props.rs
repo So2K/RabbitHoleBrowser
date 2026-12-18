@@ -1141,7 +1141,7 @@ fn supports_declaration_validation() {
         ("contain", "paint"), ("content-visibility", "auto"), ("container-type", "inline-size"), ("will-change", "transform"),
         ("touch-action", "none"), ("user-select", "none"), ("-webkit-user-select", "none"), ("appearance", "none"),
         ("scroll-behavior", "smooth"), ("overscroll-behavior", "contain"), ("accent-color", "red"), ("color-scheme", "dark"),
-        ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
+        ("box-decoration-break", "clone"), ("-webkit-box-decoration-break", "slice"), ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
         ("overflow-wrap", "anywhere"), ("text-wrap", "balance"), ("tab-size", "4"), ("caret-color", "red"), ("cursor", "pointer"),
         ("outline", "none"), ("outline-offset", "2px"), ("list-style", "none"), ("counter-reset", "x"), ("content", "'x'"),
         ("quotes", "none"), ("vertical-align", "middle"), ("z-index", "auto"), ("overflow", "clip"), ("visibility", "visible"),
@@ -1492,6 +1492,19 @@ fn incremental_restyle_resolves_rem_against_unchanged_root_font_size() {
     assert_eq!(tree.get(title).unwrap().font_size, 18.0);
     let full = style_tree_with(&doc, &sheets, &env(), &opts);
     assert_eq!(tree.get(title), full.get(title));
+}
+
+#[test]
+fn box_decoration_break_parses_both_spellings() {
+    assert!(one("box-decoration-break: clone").box_decoration_clone);
+    assert!(one("-webkit-box-decoration-break: clone").box_decoration_clone);
+    assert!(!one("box-decoration-break: slice").box_decoration_clone);
+    assert!(!one("box-decoration-break: clone; box-decoration-break: bogus; box-decoration-break: slice").box_decoration_clone);
+    assert!(one("box-decoration-break: clone; box-decoration-break: bogus").box_decoration_clone);
+    // Not inherited.
+    let (doc, tree) = styled("<div><p>x</p></div>", "div {box-decoration-break: clone}");
+    assert!(style_of(&doc, &tree, "div").box_decoration_clone);
+    assert!(!style_of(&doc, &tree, "p").box_decoration_clone);
 }
 
 #[test]

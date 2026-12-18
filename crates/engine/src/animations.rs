@@ -373,7 +373,7 @@ macro_rules! discrete_props {
 discrete_props![
     "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
     "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
-    "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
+    "box-decoration-break", "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
     "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
     "caption-side", "empty-cells", "font-variant-caps", "font-variant-ligatures", "font-variant-position",

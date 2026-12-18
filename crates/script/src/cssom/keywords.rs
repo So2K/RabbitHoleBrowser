@@ -90,6 +90,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             let (x, y) = (overscroll(s.overscroll_x), overscroll(s.overscroll_y));
             if x == y { x } else { format!("{x} {y}") }
         }
+        "box-decoration-break" | "-webkit-box-decoration-break" => if s.box_decoration_clone { "clone" } else { "slice" }.into(),
         "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
         "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
