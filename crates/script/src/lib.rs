@@ -548,6 +548,7 @@ impl ScriptHost {
             timer_gate: 0.0,
             grace_until: 0.0,
             last_tick: 0.0,
+            last_hidden: media::page_hidden(),
             dirty: false,
             ready_state,
             loading: ready_state == "loading",
@@ -1212,7 +1213,14 @@ impl ScriptHost {
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
             state().borrow_mut().last_tick = now_ms;
             realm.begin_task();
-            let mut ran = node::run_ready_script_fetches(realm);
+            // The embedder showed or hid the tab: document.hidden changed.
+            let hidden = media::page_hidden();
+            let visibility_changed = std::mem::replace(&mut state().borrow_mut().last_hidden, hidden) != hidden;
+            if visibility_changed {
+                events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true);
+            }
+            let mut ran = visibility_changed;
+            ran |= node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id. Fetch completions
@@ -1390,7 +1398,7 @@ impl ScriptHost {
             let r = r + st.time_origin;
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
-        if !st.workers.ops.is_empty() {
+        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() {
             due = Some(st.last_tick);
         }
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {
