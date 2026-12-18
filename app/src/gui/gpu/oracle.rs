@@ -648,3 +648,8 @@ fn the_cpu_fallback_composes_the_page_from_the_plan() {
     let got = compose(&p, &chrome(TARGET.0, TARGET.1).data, TARGET.0 as usize, TARGET.1 as usize).unwrap();
     assert!(got == cpu.data);
 }
+
+// Real GL against the same fixtures (skipped where no GL context can be made).
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "gl_harness.rs"]
+mod gl_harness;

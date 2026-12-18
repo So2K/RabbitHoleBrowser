@@ -119,6 +119,8 @@ pub struct GlBackend {
     target: (u32, u32),
     scissor: Option<IRect>,
     error_logged: bool,
+    /// Where frames are drawn: a framebuffer object (offscreen harness), or the window's.
+    target_fbo: Option<glow::Framebuffer>,
     /// `GL_VERSION` / `GL_RENDERER`, for logs.
     pub description: String,
     /// The `#version` header the shaders were built with.
@@ -174,6 +176,7 @@ impl GlBackend {
                 target: (1, 1),
                 scissor: None,
                 error_logged: false,
+                target_fbo: None,
                 description,
                 header,
             })
@@ -185,6 +188,11 @@ impl GlBackend {
     /// as it was, `UNPACK_ROW_LENGTH` 0).
     pub fn context(&self) -> &glow::Context {
         &self.gl
+    }
+
+    /// Draw the next frames into `fbo` instead of the window's framebuffer.
+    pub fn set_target_framebuffer(&mut self, fbo: Option<glow::Framebuffer>) {
+        self.target_fbo = fbo;
     }
 
     pub fn shader_header(&self) -> &'static str {
@@ -304,7 +312,7 @@ impl Backend for GlBackend {
             self.smooth = None;
             self.blend = None;
             let gl = &self.gl;
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, self.target_fbo);
             gl.viewport(0, 0, width as i32, height as i32);
             gl.disable(glow::SCISSOR_TEST);
             gl.disable(glow::DEPTH_TEST);

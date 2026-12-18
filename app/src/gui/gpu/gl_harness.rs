@@ -1,0 +1,302 @@
+//! Real GL against the oracle: the plans of the oracle tests are executed by
+//! [`ArrayBackend`] on an offscreen framebuffer, read back with
+//! `glReadPixels`, and compared with `Frame::present`. Opaque tiles must be
+//! identical; blended layers may differ by one level per channel (the GL
+//! blender and the CPU rounding differ). Skipped (with a note on stderr)
+//! when no GL context can be made, so CI without GL passes.
+//!
+//! `cargo test ... gl_harness -- --nocapture` prints the table of diffs;
+//! `gl_bench` (ignored) prints the present cost of scroll, fixed and
+//! damage scenes.
+
+use super::super::array_backend::ArrayBackend;
+use super::super::compositor::{Compositor, WINDOW_TEXTURE};
+use super::super::gl::GlBackend;
+use super::super::host;
+use super::super::plan::UploadPlan;
+use super::super::window::{window_frame, WindowCanvas};
+use super::*;
+use glow::HasContext;
+use std::time::Instant;
+
+/// The magenta the clear and the CPU sentinel share: a pixel the GPU forgets to draw shows.
+const BG: u32 = 0x00ff_00ff;
+
+struct Gl {
+    // Dropped in this order: GL users first, the context last.
+    array: ArrayBackend,
+    comp: Compositor<GlBackend>,
+    fbo: glow::Framebuffer,
+    size: (u32, u32),
+    description: String,
+    _ctx: host::Offscreen,
+}
+
+/// What one GL frame cost.
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    /// Upload and draw calls issued (CPU time until `end`).
+    submit_us: f64,
+    /// Until the GPU finished (`glFinish`).
+    total_us: f64,
+}
+
+impl Gl {
+    fn new(size: (u32, u32), slots: usize) -> Result<Gl, String> {
+        let mut ctx = host::offscreen()?;
+        let mut backend = GlBackend::new(ctx.take_gl())?;
+        let description = backend.description.clone();
+        let fbo = unsafe {
+            let gl = backend.context();
+            let tex = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0 as i32, size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            let fbo = gl.create_framebuffer()?;
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+            if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                return Err("offscreen framebuffer incomplete".into());
+            }
+            fbo
+        };
+        backend.set_target_framebuffer(Some(fbo));
+        let array = ArrayBackend::new(&backend, slots as u32)?;
+        Ok(Gl { array, comp: Compositor::new(backend), fbo, size, description, _ctx: ctx })
+    }
+
+    /// Draw `plan` like the presenter does (the window texture, then the
+    /// scene), returning the framebuffer as `0x00RRGGBB` rows from the top.
+    fn render(&mut self, plan: &ScenePlan, cache: &mut TileCache, epoch: u64, chrome: &Canvas, window: UploadPlan) -> (Vec<u32>, FrameStats, Timing) {
+        let t0 = Instant::now();
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let canvas = WindowCanvas { pixels: &chrome.data, size: (w, h), full: (w, h), origin: (0, 0), bg: BG };
+        let mut frame = window_frame(&canvas, window);
+        frame.draws.clear();
+        self.comp.render(&frame).expect("window frame");
+        let win = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
+        let mut pass = self.array.frame(&self.comp.backend, self.size, (0, 0), win);
+        let stats = execute(cache, plan, epoch, &mut pass).expect("fits");
+        let submit_us = t0.elapsed().as_secs_f64() * 1e6;
+        self.comp.backend_check().expect("no GL error");
+        let ctx = self.comp.backend.context();
+        let mut bytes = vec![0u8; w * h * 4];
+        unsafe {
+            ctx.finish();
+        }
+        let total_us = t0.elapsed().as_secs_f64() * 1e6;
+        unsafe {
+            ctx.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+            ctx.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut bytes)));
+        }
+        let mut out = vec![0u32; w * h];
+        for row in 0..h {
+            let src = (h - 1 - row) * w * 4;
+            for x in 0..w {
+                let p = &bytes[src + x * 4..src + x * 4 + 4];
+                out[row * w + x] = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+            }
+        }
+        (out, stats, Timing { submit_us, total_us })
+    }
+}
+
+fn gl_or_skip(size: (u32, u32), slots: usize) -> Option<Gl> {
+    match Gl::new(size, slots) {
+        Ok(g) => {
+            eprintln!("gl_harness: {}", g.description);
+            Some(g)
+        }
+        Err(e) => {
+            eprintln!("gl_harness: SKIPPED, no GL context here: {e}");
+            None
+        }
+    }
+}
+
+/// (largest channel difference, number of differing pixels, first differing pixel).
+fn diff(a: &[u32], b: &[u32], w: usize) -> (u32, usize, Option<(usize, usize, u32, u32)>) {
+    let (mut worst, mut n, mut first) = (0, 0, None);
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x != y {
+            n += 1;
+            let d = (0..3).map(|s| ((x >> (s * 8)) & 255).abs_diff((y >> (s * 8)) & 255)).max().unwrap();
+            worst = worst.max(d);
+            first.get_or_insert((i % w, i / w, *x, *y));
+        }
+    }
+    (worst, n, first)
+}
+
+struct Row {
+    name: String,
+    worst: u32,
+    pixels: usize,
+    tolerance: u32,
+}
+
+struct Report(Vec<Row>);
+
+impl Report {
+    fn add(&mut self, name: String, gl: &[u32], cpu: &[u32], tolerance: u32) {
+        let (worst, pixels, first) = diff(gl, cpu, TARGET.0 as usize);
+        eprintln!("gl_harness {name:<58} max channel diff {worst}  differing pixels {pixels}  (allowed {tolerance})");
+        if worst > tolerance {
+            let (x, y, g, c) = first.unwrap();
+            panic!("{name}: pixel ({x}, {y}) gpu {g:08x} cpu {c:08x}");
+        }
+        self.0.push(Row { name, worst, pixels, tolerance });
+    }
+}
+
+/// Render `f` at each scroll through one cache (slots are reused from frame to frame) and compare with the CPU.
+fn series(gl: &mut Gl, rep: &mut Report, label: &str, f: &Frame, area: Rect, scale: f32, scrolls: &[(f32, f32)], tolerance: u32) {
+    let mut cache = TileCache::new(CacheConfig::default());
+    for (i, &scroll) in scrolls.iter().enumerate() {
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, area, scroll, scale);
+        let p = plan(&input(f, area, scroll, scale, TARGET), &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        let upload = if i == 0 { UploadPlan::Full } else { UploadPlan::Skip };
+        let (img, _, _) = gl.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), upload);
+        rep.add(format!("{label} scroll ({:.1}, {:.1}) scale {scale}", scroll.0, scroll.1), &img, &cpu.data, tolerance);
+    }
+}
+
+#[test]
+fn gl_harness() {
+    let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
+    let mut rep = Report(Vec::new());
+    let (area, whole) = (page_area(), Rect::new(0.0, 40.0, 700.0, 800.0));
+
+    // Base tiles: fractional DPR, scrolling mid-tile, horizontal offset.
+    let origin_dev = (0, 600);
+    let o = origin_for(origin_dev);
+    let t = tiled(&[base_spec(origin_dev, (700, 1300))], DPR, &plain);
+    let f = frame(Some(t), vec![], o, DPR, (0.0, o.1));
+    let scrolls: Vec<_> = [0.0, 0.4, 37.3, 97.77, 100.77, 151.0].iter().map(|dy| (0.0, o.1 + dy)).collect();
+    series(&mut gl, &mut rep, "base tiles", &f, area, DPR, &scrolls, 0);
+    let t = tiled(&[base_spec((30, 600), (1000, 1300))], DPR, &plain);
+    let f = frame(Some(t), vec![], (30.0 / DPR, o.1), DPR, (0.0, o.1));
+    series(&mut gl, &mut rep, "base tiles, x offset", &f, area, DPR, &[(11.3, o.1 + 20.5)], 0);
+
+    // Solid, absent and unchanged tiles and the background.
+    let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &|_, c, r| match (c, r) {
+        (0, 0) => (1, Tile::Solid(0x00_11_22_33)),
+        (1, 0) => (1, Tile::Absent),
+        (2, 1) => (1, Tile::Unchanged),
+        (0, 2) => (1, Tile::Solid(0x00_44_55_66)),
+        _ => plain(0, c, r),
+    });
+    let f = frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let scrolls: Vec<_> = [0.0, 100.0, 300.0, 700.0, 900.0].iter().map(|y| (0.0, *y)).collect();
+    series(&mut gl, &mut rep, "solid/absent/unchanged tiles", &f, whole, 1.0, &scrolls, 0);
+
+    // Tile layers: fixed, sticky, scroller; then a zoom the page has not repainted for.
+    let specs = [
+        base_spec(origin_dev, (700, 1300)),
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None },
+        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()) },
+        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None },
+    ];
+    let f = frame(Some(tiled(&specs, DPR, &plain)), vec![], o, DPR, (0.0, o.1 + 10.0));
+    let scrolls: Vec<_> = [0.0, 0.4, 37.3, 120.0, 151.0].iter().map(|dy| (0.0, o.1 + 10.0 + dy)).collect();
+    series(&mut gl, &mut rep, "fixed+sticky+scroller tile layers", &f, area, DPR, &scrolls, 1);
+    series(&mut gl, &mut rep, "tile layers, zoom mismatch", &f, area, 3.0, &[(0.0, o.1 + 20.0)], 1);
+
+    // A missing layer tile and solid layer tiles.
+    let specs = [base_spec((0, 0), (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None }];
+    let t = tiled(&specs, 1.0, &|l, c, r| match (l, c, r) {
+        (1, 1, 0) => (1, Tile::Absent),
+        (1, 2, 1) => (1, Tile::Solid(0x80_40_20_10)),
+        (1, 0, 1) => (1, Tile::Solid(0)),
+        _ => plain(l, c, r),
+    });
+    let f = frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    series(&mut gl, &mut rep, "layer tiles absent/solid", &f, whole, 1.0, &[(0.0, 25.0)], 1);
+
+    // PageLayer bands and solids (fixed, sticky, scrolling); whole-pixel area and zoom mismatch.
+    let t = tiled(&[base_spec(origin_dev, (700, 1300))], DPR, &plain);
+    let f = frame(Some(t), page_layers(), o, DPR, (0.0, 228.0));
+    let scrolls: Vec<_> = [0.0, 0.4, 37.3, 120.0, 151.0].iter().map(|dy| (0.0, o.1 + dy)).collect();
+    series(&mut gl, &mut rep, "page layer bands and solids", &f, area, DPR, &scrolls, 1);
+    series(&mut gl, &mut rep, "page layers, whole-pixel area, zoom mismatch", &f, whole, 2.0, &[(0.0, o.1 + 33.0)], 1);
+
+    // Tile layers and page layers together.
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let f = frame(Some(tiled(&specs, DPR, &plain)), page_layers(), o, DPR, (0.0, o.1));
+    series(&mut gl, &mut rep, "tile layers + page layers", &f, area, DPR, &[(0.0, o.1 + 63.3)], 1);
+
+    // The scrollbar sprite: the CPU draws it at the snapped position; the GPU within the oracle's two levels,
+    // and exactly what the software executor draws.
+    let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain);
+    let f = frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    for (rect, color) in [
+        (Rect::new(688.0, 100.0, 8.0, 120.0), Color::rgba(0, 0, 0, 80)),
+        (Rect::new(688.0, 300.0, 8.0, 14.0), Color::rgba(0x80, 0x80, 0x80, 140)),
+        (Rect::new(688.0, 200.0, 9.0, 600.0), Color::rgba(0, 0, 0, 80)),
+    ] {
+        let snapped = Rect::new(rect.x.round(), rect.y.round(), rect.w.round(), rect.h.round());
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, whole, (0.0, 0.0), 1.0);
+        cpu.fill_rounded_rect(snapped, snapped.w / 2.0, color);
+        let mut inp = input(&f, whole, (0.0, 0.0), 1.0, TARGET);
+        inp.thumb = Some(ThumbSpec { rect, color });
+        let p = plan(&inp, &SceneConfig::default());
+        let mut cache = TileCache::new(CacheConfig::default());
+        let (img, _, _) = gl.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), UploadPlan::Full);
+        let mut be = soft(chrome(TARGET.0, TARGET.1));
+        execute(&mut TileCache::new(CacheConfig::default()), &p, 1, &mut be).unwrap();
+        rep.add(format!("scrollbar sprite {rect:?} vs software executor"), &img, &be.out, 1);
+        rep.add(format!("scrollbar sprite {rect:?} vs CPU"), &img, &cpu.data, 2);
+    }
+
+    // The CPU fallback plan: only the window texture is drawn.
+    let t = tiled(&[base_spec((0, 0), (700, 900))], 1.0, &plain);
+    let f = frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let mut inp = input(&f, whole, (0.0, 0.0), 1.0, TARGET);
+    inp.clear.no_popups = false;
+    let p = plan(&inp, &SceneConfig::default());
+    let ch = chrome(TARGET.0, TARGET.1);
+    let (img, s, _) = gl.render(&p, &mut TileCache::new(CacheConfig::default()), 1, &ch, UploadPlan::Full);
+    assert_eq!((s.uploads, s.draws), (0, 1));
+    rep.add("cpu plan: window texture only".into(), &img, &ch.data, 0);
+
+    // Damage: one tile changes generation between frames; only it goes up and it shows.
+    let page = |gen: u64| {
+        let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &|l, c, r| (if (c, r) == (1, 1) { gen } else { 1 }, Tile::Pix(seed_of(l, c, r) ^ if (c, r) == (1, 1) { gen as u32 * 977 } else { 0 })));
+        frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0))
+    };
+    let mut cache = TileCache::new(CacheConfig::default());
+    for (i, gen) in [1u64, 2, 3, 2].into_iter().enumerate() {
+        let f = page(gen);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, whole, (0.0, 0.0), 1.0);
+        let p = plan(&input(&f, whole, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+        let (img, s, _) = gl.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), if i == 0 { UploadPlan::Full } else { UploadPlan::Skip });
+        if i > 0 {
+            assert_eq!(s.uploads, 1, "one damaged tile is one upload");
+        }
+        rep.add(format!("damage: tile (1,1) generation {gen}"), &img, &cpu.data, 0);
+    }
+
+    // A small cache: the page walks down and slots are evicted and reused.
+    let cfg = CacheConfig { capacity_slots: 20, prefetch_per_frame: 0 };
+    let mut small = Gl::new(TARGET, 20).expect("second context");
+    let f = frame(Some(tiled(&[base_spec((0, 0), (700, 3000))], 1.0, &plain)), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let sm = Rect::new(0.0, 0.0, 700.0, 500.0);
+    let mut cache = TileCache::new(cfg);
+    let mut evicted = 0;
+    for step in (0..=8).chain((0..=8).rev()) {
+        let scroll = (0.0, step as f32 * 256.0 + 3.0);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, sm, scroll, 1.0);
+        let p = plan(&input(&f, sm, scroll, 1.0, TARGET), &SceneConfig { prefetch_px: 0 });
+        let (img, s, _) = small.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), UploadPlan::Full);
+        evicted += s.evicted;
+        rep.add(format!("eviction walk, 20 slots, scroll {:.0}", scroll.1), &img, &cpu.data, 0);
+    }
+    assert!(evicted > 0, "the walk evicted tiles");
+
+    eprintln!("gl_harness: {} cases, worst channel diff {}, differing pixels in total {}", rep.0.len(), rep.0.iter().map(|r| r.worst).max().unwrap(), rep.0.iter().map(|r| r.pixels).sum::<usize>());
+    assert!(rep.0.iter().all(|r| r.worst <= r.tolerance));
+}
