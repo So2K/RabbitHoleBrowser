@@ -822,3 +822,8 @@ fn video_is_not_composited_at_another_scroll_so_nothing_is_patched() {
     // The plan draws the page from tiles at that scroll, as `present` does.
     check(&f, area, (0.0, 130.0), 1.0, TARGET);
 }
+
+// Real GL against the same fixtures (skipped where no GL context can be made).
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "gl_harness.rs"]
+mod gl_harness;
