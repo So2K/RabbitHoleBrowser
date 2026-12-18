@@ -148,6 +148,18 @@ impl TileDamage {
         }
     }
 
+    /// Page-device rectangles (left, top, right, bottom) the window must draw
+    /// again though no tile changed (an animated layer moved or faded).
+    pub fn add_rects(&mut self, rects: Vec<DevRect>) {
+        self.rects.extend(rects);
+        if self.rects.len() > MAX_RECTS {
+            self.full = true;
+        }
+        if self.full {
+            self.rects.clear();
+        }
+    }
+
     /// A frame without tiles (or no frame): the damage is not known.
     pub fn unknown(&mut self) {
         self.full = true;
@@ -188,7 +200,7 @@ mod tests {
     }
 
     fn tree(scale: f32) -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 512), offset_dev: (0, 0), opaque: true, sticky: None }], scale, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (512, 512), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale, background: Color::WHITE })
     }
 
     #[test]

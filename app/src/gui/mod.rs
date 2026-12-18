@@ -2441,6 +2441,18 @@ impl App {
                     self.request_redraw();
                 }
             }
+            FromContent::LayerProps { seq, props } => {
+                // Only the properties of animated layers changed: the tiles stay as they are.
+                let damage = self.tabs[idx].frame.as_mut().and_then(|f| f.apply_layer_props(seq, &props));
+                let applied = damage.is_some();
+                if let Some(rects) = damage {
+                    self.tabs[idx].tile_damage.add_rects(rects);
+                }
+                if applied && active {
+                    rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
+                    self.request_redraw();
+                }
+            }
             FromContent::Frame(mut frame) => {
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].frame.is_none() {
@@ -3477,7 +3489,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
