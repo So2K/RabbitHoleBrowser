@@ -46,6 +46,14 @@
   // Is the permissions-policy feature enabled in this document?
   const policy = (feature) => N.permissionsPolicy(feature) !== false;
 
+  // Members of Navigator that WorkerNavigator does not have.
+  if (NavProto && !isWindow) for (const k of ['sendBeacon', 'share', 'canShare', 'clipboard']) delete NavProto[k];
+  // sendBeacon() is implemented natively: give it the Web IDL receiver check.
+  if (NavProto && isWindow && typeof NavProto.sendBeacon === 'function') {
+    const sendBeacon = NavProto.sendBeacon;
+    op(NavProto, 'sendBeacon', 1, function (...args) { return sendBeacon.apply(this, args); }, navBrand);
+  }
+
   // ------------------------------------------------------------------ console
   // A namespace object: [[Prototype]] is an empty object inheriting from
   // Object.prototype, operations are enumerable with the IDL lengths.
@@ -626,13 +634,16 @@
     }, isClipboard, true);
     tag(Clipboard, 'Clipboard');
     N.installHandlers(Clipboard.prototype, ['clipboardchange']);
+    let changeIds = 0;
     class ClipboardChangeEvent extends g.Event {
       constructor(type, init) {
         super(type, init);
         const types = init && init.types !== undefined ? Array.from(init.types, String) : [];
-        hidden(this, S, { types: Object.freeze(types) });
+        hidden(this, S, { types: Object.freeze(types), changeId: ++changeIds });
       }
     }
+    Object.defineProperty(ClipboardChangeEvent, 'length', { value: 1, configurable: true });
+    getter(ClipboardChangeEvent.prototype, 'changeId', function () { return this[S].changeId; }, (o) => o !== null && typeof o === 'object' && S in o && typeof o[S].changeId === 'number');
     getter(ClipboardChangeEvent.prototype, 'types', function () { return this[S].types; }, (o) => o !== null && typeof o === 'object' && S in o && Array.isArray(o[S].types));
     tag(ClipboardChangeEvent, 'ClipboardChangeEvent');
     define('ClipboardChangeEvent', ClipboardChangeEvent);
