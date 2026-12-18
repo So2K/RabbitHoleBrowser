@@ -55,7 +55,7 @@ pub struct PointerState {
     summary_space_press: Option<NodeId>,
     /// A physical mouse press can remain active after its hit node is removed.
     pub(crate) pressed: bool,
-    capture: Option<NodeId>,
+    pub(crate) capture: Option<NodeId>,
     /// The open popover related to the initial press (None for an outside press).
     popover_press: Option<NodeId>,
     /// The open dialog related to the initial press.
@@ -74,6 +74,15 @@ pub struct PointerState {
     primary_press_at: Option<(f32, f32)>,
     selection_press: Option<SelectionPress>,
     dragged: bool,
+    /// Touch input drives this page (set once by the embedder, Android
+    /// only): moves and leaves only update `:hover`, and presses and
+    /// releases fire the compatibility mouse events of a tap, never
+    /// pointer events (those come from [`Engine::touch`]).
+    pub touch_compat: bool,
+    /// The element the last compatibility `mouseover` went to.
+    compat_over: Option<NodeId>,
+    pub(crate) touch: crate::touch::TouchState,
+    pub(crate) touch_action_cache: std::cell::Cell<Option<(u64, bool)>>,
 }
 
 impl PointerState {
@@ -99,7 +108,7 @@ fn related_dialog(page: &Page, target: NodeId, x: f32, y: f32) -> Option<NodeId>
     None
 }
 
-fn pointer_target(page: &Page, x: f32, y: f32) -> Option<NodeId> {
+pub(crate) fn pointer_target(page: &Page, x: f32, y: f32) -> Option<NodeId> {
     page.node_at_viewport(x, y).or_else(|| {
         if !(0.0..page.viewport.width).contains(&x) || !(0.0..page.viewport.height).contains(&y) {
             return None;
@@ -192,7 +201,7 @@ fn counted_mouse(x: f32, y: f32, button: u8, m: Modifiers, count: u8) -> EventIn
 }
 
 /// Inclusive ancestors of `n`, innermost first.
-fn chain(doc: &Document, n: NodeId) -> Vec<NodeId> {
+pub(crate) fn chain(doc: &Document, n: NodeId) -> Vec<NodeId> {
     let mut v = vec![n];
     let mut cur = doc.parent(n);
     while let Some(p) = cur {
@@ -731,7 +740,7 @@ impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
 }
 
 impl Engine {
-    fn dispatch_into(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, ty: &str, init: EventInit) -> bool {
+    pub(crate) fn dispatch_into(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, ty: &str, init: EventInit) -> bool {
         if !page.doc.is_connected(target) {
             return false;
         }
@@ -806,6 +815,15 @@ impl Engine {
     /// target changed) and `pointermove`/`mousemove`.
     pub fn pointer_move(&self, page: &mut Page, x: f32, y: f32, m: Modifiers) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
+        if page.pointer.touch_compat {
+            let document = page.doc.weak_identity();
+            self.frame_pointer_move(page, x, y, m, None, &mut out);
+            if document.is_for(&page.doc) {
+                let target = pointer_target(page, x, y);
+                self.silent_hover(page, &mut out, target);
+            }
+            return out;
+        }
         if page.pointer.down.is_some() && page.pointer.primary_press_at.is_some_and(|(px, py)| (x - px).hypot(y - py) > SELECTION_DRAG_DISTANCE) {
             page.pointer.dragged = true;
         }
@@ -842,7 +860,45 @@ impl Engine {
         out
     }
 
+    /// Touch compatibility mode: only `:hover` follows the finger.
+    fn silent_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>) {
+        let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
+        if old != target {
+            page.pointer.hover = target;
+            if self.set_hover(page, target) {
+                out.relayout = true;
+            }
+        }
+    }
+
+    /// Mouse boundary events (`mouseout`/`mouseleave`/`mouseover`/
+    /// `mouseenter`) from the element of the last compatibility mouse
+    /// event to `target`, then `mousemove` there.
+    fn compat_mouse_move(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, x: f32, y: f32, m: Modifiers) {
+        let old = page.pointer.compat_over.filter(|&o| page.doc.is_connected(o));
+        if old != Some(target) {
+            let old_chain = old.map(|o| chain(&page.doc, o)).unwrap_or_default();
+            let new_chain = chain(&page.doc, target);
+            if let Some(o) = old {
+                self.dispatch_into(page, out, o, "mouseout", mouse(x, y, 0, m, true, true));
+                for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
+                    self.dispatch_into(page, out, n, "mouseleave", mouse(x, y, 0, m, false, false));
+                }
+            }
+            page.pointer.compat_over = Some(target);
+            self.dispatch_into(page, out, target, "mouseover", mouse(x, y, 0, m, true, true));
+            for &n in new_chain.iter().rev().filter(|n| !old_chain.contains(n)) {
+                self.dispatch_into(page, out, n, "mouseenter", mouse(x, y, 0, m, false, false));
+            }
+        }
+        self.dispatch_into(page, out, target, "mousemove", mouse(x, y, 0, m, true, true));
+    }
+
     fn update_pointer_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, x: f32, y: f32, m: Modifiers) {
+        if page.pointer.touch_compat {
+            self.silent_hover(page, out, target);
+            return;
+        }
         let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
         if old != target {
             let old_chain = old.map(|o| chain(&page.doc, o)).unwrap_or_default();
@@ -1004,6 +1060,14 @@ impl Engine {
         page.pointer.selection_press = None;
         page.pointer.dragged = false;
         page.pointer.details_summary_press = false;
+        if page.pointer.touch_compat && page.pointer.touch.swallow == 1 {
+            // The page cancelled the touch sequence: no mouse events, no
+            // focus change, no click.
+            page.pointer.touch.swallow = 2;
+            page.pointer.down = None;
+            page.pointer.pressed = false;
+            return PointerDown { prevented: true, ..PointerDown::default() };
+        }
         if let Some(d) = self.frame_pointer_down(page, x, y, button, m, count) {
             return d;
         }
@@ -1023,7 +1087,11 @@ impl Engine {
         page.pointer.pointer_modality = true;
         page.pointer.pressed = true;
         page.pointer.suppress_mouse = false;
-        if self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
+        if page.pointer.touch_compat {
+            let hover = Some(target);
+            self.silent_hover(page, &mut out, hover);
+            self.compat_mouse_move(page, &mut out, target, x, y, m);
+        } else if self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
             prevented = true;
         }
@@ -1095,6 +1163,15 @@ impl Engine {
     }
 
     pub(crate) fn finish_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: Modifiers, count: u8, dispatch_double_click: bool) -> PointerUp {
+        if page.pointer.touch_compat && page.pointer.touch.swallow == 2 {
+            page.pointer.touch.swallow = 0;
+            page.pointer.primary_press_at = None;
+            page.pointer.selection_press = None;
+            page.pointer.dragged = false;
+            page.pointer.pressed = false;
+            page.pointer.down = None;
+            return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: ScriptOutcome::default() };
+        }
         page.pointer.primary_press_at = None;
         page.pointer.selection_press = None;
         let dragged = std::mem::take(&mut page.pointer.dragged);
@@ -1162,7 +1239,9 @@ impl Engine {
                 }
             }
             let disabled = chain(&page.doc, t).into_iter().any(|n| is_disabled_control(&page.doc, n));
-            self.dispatch_into(page, &mut out, t, "pointerup", mouse(x, y, button, m, true, true));
+            if !page.pointer.touch_compat {
+                self.dispatch_into(page, &mut out, t, "pointerup", mouse(x, y, button, m, true, true));
+            }
             if document.is_for(&page.doc) {
                 self.finish_pointer_capture(page, &mut out, (x, y), button, m);
             }
