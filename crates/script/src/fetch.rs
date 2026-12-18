@@ -2108,7 +2108,7 @@ fn build_request(url: &str, method: &str, headers: Vec<(String, RequestHeaderVal
     let referer = with_env(|env| env.document_url());
     let policy = crate::window::request_referrer_policy();
     let referer = crate::window::referrer_source(referer);
-    Ok(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin))
+    Ok(crate::window::with_client_origin(request.with_referer(referer).with_referrer_policy(policy).with_dest(rabbithole_net::Destination::Empty).with_mode(rabbithole_net::RequestMode::Cors, rabbithole_net::CredentialsMode::SameOrigin)))
 }
 
 /// `RH_DEBUG_FETCH`: log script `fetch()` requests and their outcome.

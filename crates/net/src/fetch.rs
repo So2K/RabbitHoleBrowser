@@ -423,6 +423,9 @@ pub struct Request {
     pub redirect_handoff: Option<RedirectHandoff>,
     /// Abandons the request while it waits for its response head.
     pub cancel: Option<crate::client::CancelToken>,
+    /// A `navigator.sendBeacon()` request: Resource Timing reports it with
+    /// the initiator type `beacon`.
+    pub beacon: bool,
 }
 
 impl Request {
@@ -447,6 +450,7 @@ impl Request {
             redirect_check: None,
             redirect_handoff: None,
             cancel: None,
+            beacon: false,
         }
     }
     /// Continue a manually followed GET navigation with the same privacy,
@@ -878,6 +882,8 @@ pub struct TimingEvent {
     /// The final URL.
     pub url: Url,
     pub dest: Destination,
+    /// Made by `navigator.sendBeacon()`.
+    pub beacon: bool,
     /// The requesting client's origin or document URL (`initiator`, else
     /// `referer`).
     pub client: Option<Url>,
@@ -1319,6 +1325,7 @@ impl Fetcher {
             request_url: req.url.clone(),
             url: req.url.clone(),
             dest: req.dest,
+            beacon: req.beacon,
             client: req.initiator.clone().or_else(|| req.referer.clone()),
             started,
             response_at: std::time::Instant::now(),

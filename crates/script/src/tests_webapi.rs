@@ -3890,6 +3890,23 @@ fn send_beacon_checks_scheme_and_quota() {
     assert_eq!(out, "'true|false|true|true'");
 }
 
+/// A beacon is a keepalive request: a stream body is a TypeError, and a
+/// secure document cannot beacon to an insecure URL (loopback excepted).
+#[test]
+fn send_beacon_refuses_stream_bodies_and_mixed_content() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const r = [];
+        try { navigator.sendBeacon('https://example.test/b', new ReadableStream()); r.push('no-throw'); } catch (e) { r.push(e.name); }
+        r.push(navigator.sendBeacon('http://example.test/b', 'x'));
+        r.push(navigator.sendBeacon('http://localhost/b', 'x'));
+        window.result = r.join('|');
+        "#,
+    );
+    assert_eq!(out, "'TypeError|false|true'");
+}
+
 /// The URL components of `<a>` are settable (HTMLHyperlinkElementUtils):
 /// video blocks strip a flag from `a.hash` before decorating the link.
 #[test]

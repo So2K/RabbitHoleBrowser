@@ -2194,7 +2194,7 @@ impl Engine {
         let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
             name: e.request_url.to_string(),
             url: e.url.to_string(),
-            initiator_type: match e.dest {
+            initiator_type: if e.beacon { "beacon" } else { match e.dest {
                 rabbithole_net::Destination::Image => "img",
                 rabbithole_net::Destination::Style => "link",
                 rabbithole_net::Destination::Script => "script",
