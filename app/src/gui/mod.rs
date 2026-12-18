@@ -11,6 +11,7 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
+pub(crate) mod gpu;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -429,6 +430,7 @@ impl App {
         let settings = Settings::load(&profile.settings_path());
         // Before anything paints: the tiles switch reads this.
         rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
+        gpu::set_setting(settings.gpu_compositing);
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
@@ -836,6 +838,7 @@ impl App {
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
+        gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
             "theme" => {

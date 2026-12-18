@@ -32,6 +32,8 @@ rabbithole-agent.workspace = true
 rabbithole-js.workspace = true
 rabbithole-sandbox.workspace = true
 winit = "0.30"
+# OpenGL ES bindings for the GPU presenter (experimental, off by default).
+glow = "0.16"
 softbuffer = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde = { version = "1", features = ["derive"] }
