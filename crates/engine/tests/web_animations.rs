@@ -510,21 +510,3 @@ fn script_effects_composite_unclamped_values_and_accumulate_matrices() {
     out.sort();
     assert_eq!(out, ["matrix 0,1,-1,0,100,0", "opacity 0", "persist 0.5", "replace removed active", "step 0"]);
 }
-
-#[test]
-fn group_effects_keep_a_tree_of_children() {
-    let mut e = engine();
-    let mut p = load(&mut e, r#"<!doctype html><script>
-        const k = () => new KeyframeEffect(null, null);
-        const [a, b, c] = [k(), k(), k()];
-        const g = new GroupEffect([a, b]);
-        console.log(g.children.length, g.firstChild === a, g.lastChild === b, a.parent === g, a.nextSibling === b);
-        a.after(c);
-        console.log(g.children.length, a.nextSibling === c, b.previousSibling === c);
-        b.remove();
-        console.log(g.children.length, b.parent === null);
-        const s = new SequenceEffect([k()]);
-        console.log(s.clone().children.length, s instanceof GroupEffect);
-        </script>"#);
-    assert_eq!(logs(&mut p), ["2 true true true true", "3 true true", "2 true", "1 true"]);
-}

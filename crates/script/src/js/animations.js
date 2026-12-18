@@ -534,110 +534,6 @@
   tag(AnimationEffect, 'AnimationEffect');
 
 
-  // ----------------------------------------------- effect tree (Web Animations 2)
-  // Group and sequence effects keep their children as a tree (parent,
-  // siblings, insertion); their children are not scheduled by the group's
-  // timing yet.
-  const effectParent = new WeakMap();
-  class AnimationNodeList {
-    constructor() { ILLEGAL(); }
-    get length() { return this[S].length; }
-    item(index) { index = Number(index) >>> 0; return this[S][index] || null; }
-  }
-  tag(AnimationNodeList, 'AnimationNodeList');
-  const syncNodeList = (group) => {
-    const st = group[S];
-    const list = st.list;
-    for (let i = 0; i < list[S].length; i++) delete list[i];
-    list[S] = st.children.slice();
-    for (let i = 0; i < list[S].length; i++) Object.defineProperty(list, i, { value: list[S][i], configurable: true, enumerable: true });
-  };
-  const needEffects = (list, name) => {
-    for (const e of list) if (!(e instanceof AnimationEffect)) throw new TypeError(`Failed to execute '${name}': parameter is not of type 'AnimationEffect'.`);
-  };
-  const detach = (e) => {
-    const p = effectParent.get(e);
-    if (!p) return;
-    const kids = p[S].children;
-    kids.splice(kids.indexOf(e), 1);
-    effectParent.delete(e);
-    syncNodeList(p);
-  };
-  // Insert `effects` into `group` at the position of `anchor` (or the end).
-  const insertEffects = (group, effects, where) => {
-    needEffects(effects, 'insert');
-    const unique = Array.from(new Set(effects));
-    for (const e of unique) for (let n = group; n; n = effectParent.get(n)) if (n === e) throw domError('The new child is an ancestor of the parent.', 'HierarchyRequestError');
-    for (const e of unique) detach(e);
-    const kids = group[S].children;
-    let at = where === 'start' ? 0 : where === 'end' ? kids.length : kids.indexOf(where);
-    if (at < 0) at = kids.length;
-    kids.splice(at, 0, ...unique);
-    for (const e of unique) effectParent.set(e, group);
-    syncNodeList(group);
-  };
-  Object.defineProperties(AnimationEffect.prototype, Object.getOwnPropertyDescriptors({
-    get parent() { if (!this[S]) throw new TypeError('Illegal invocation'); return effectParent.get(this) || null; },
-    get previousSibling() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) - 1] || null; },
-    get nextSibling() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) + 1] || null; },
-  }));
-  const brand = (e) => { if (!(e instanceof AnimationEffect) || !e[S]) throw new TypeError('Illegal invocation'); return e; };
-  hidden(AnimationEffect.prototype, 'before', function before(...effects) {
-    brand(this); const p = effectParent.get(this); needEffects(effects, 'before');
-    if (!p) return;
-    const rest = effects.filter((e) => e !== this);
-    insertEffects(p, rest, this);
-  });
-  hidden(AnimationEffect.prototype, 'after', function after(...effects) {
-    brand(this); const p = effectParent.get(this); needEffects(effects, 'after');
-    if (!p) return;
-    const rest = effects.filter((e) => e !== this);
-    const next = p[S].children[p[S].children.indexOf(this) + 1];
-    const anchor = next && !rest.includes(next) ? next : p[S].children.slice(p[S].children.indexOf(this) + 1).find((c) => !rest.includes(c));
-    insertEffects(p, rest, anchor || 'end');
-  });
-  hidden(AnimationEffect.prototype, 'replace', function replace(...effects) {
-    brand(this); const p = effectParent.get(this); needEffects(effects, 'replace');
-    if (!p) return;
-    const rest = effects.filter((e) => e !== this);
-    const kids = p[S].children;
-    const after = kids.slice(kids.indexOf(this) + 1).find((c) => !rest.includes(c));
-    detach(this);
-    insertEffects(p, rest, after || 'end');
-  });
-  hidden(AnimationEffect.prototype, 'remove', function remove() { brand(this); detach(this); });
-
-  class GroupEffect {
-    constructor(children, timing = undefined) {
-      if (arguments.length < 1) throw new TypeError("Failed to construct 'GroupEffect': 1 argument required, but only 0 present.");
-      const list = Object.create(AnimationNodeList.prototype);
-      hidden(list, S, []);
-      hidden(this, S, { children: [], list, timing: timingFromOptions(timing) });
-      if (children !== null && children !== undefined) insertEffects(this, Array.from(children), 'end');
-    }
-    get children() { return groupState(this).list; }
-    get firstChild() { return groupState(this).children[0] || null; }
-    get lastChild() { const c = groupState(this).children; return c[c.length - 1] || null; }
-    clone() {
-      const st = groupState(this);
-      const copy = Reflect.construct(this.constructor, [st.children.map((c) => (c instanceof KeyframeEffect ? new KeyframeEffect(c) : c)), null]);
-      copy[S].timing = Object.assign({}, st.timing);
-      return copy;
-    }
-    prepend(...effects) { groupState(this); insertEffects(this, effects, 'start'); }
-    append(...effects) { groupState(this); insertEffects(this, effects, 'end'); }
-  }
-  tag(GroupEffect, 'GroupEffect');
-  function groupState(e) { const s = e && e[S]; if (!s || !s.children) throw new TypeError('Illegal invocation'); return s; }
-  class SequenceEffect extends GroupEffect {
-    constructor(children, timing = undefined) {
-      if (arguments.length < 1) throw new TypeError("Failed to construct 'SequenceEffect': 1 argument required, but only 0 present.");
-      super(children, timing);
-    }
-    clone() { return super.clone(); }
-  }
-  tag(SequenceEffect, 'SequenceEffect');
-
   const PSEUDOS = ['::before', '::after', '::marker', '::first-line', '::first-letter', '::placeholder', '::selection', '::backdrop', '::file-selector-button', '::view-transition'];
   function checkPseudo(v) {
     if (v === null || v === undefined) return null;
@@ -1502,9 +1398,6 @@
   define('DocumentTimeline', DocumentTimeline);
   define('AnimationEffect', AnimationEffect);
   define('KeyframeEffect', KeyframeEffect);
-  define('GroupEffect', GroupEffect);
-  define('SequenceEffect', SequenceEffect);
-  define('AnimationNodeList', AnimationNodeList);
   define('Animation', Animation);
   define('CSSAnimation', CSSAnimation);
   define('CSSTransition', CSSTransition);
