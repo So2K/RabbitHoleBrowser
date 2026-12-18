@@ -1468,7 +1468,7 @@ impl Loader {
         for s in styles.styles.iter().flatten() {
             consider(s);
         }
-        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
+        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()).chain(styles.marker.iter().flatten()).chain(styles.first_letter.iter().flatten()).chain(styles.first_line.iter().flatten()) {
             consider(s);
         }
         // With deferral, only the first ones are fetched before layout; the
