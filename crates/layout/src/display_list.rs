@@ -2088,7 +2088,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
         let (summaries, svgs) = (self.hits.details_summaries.len(), self.hits.svg_roots.len());
         let passive = self.hits.passive_frames.len();
+        // (Painting the contents again must not leave their nested
+        // stacking contexts marked as painted.)
+        let listed = self.listed.clone();
+        self.paint_phase(b, Phase::Floats);
         self.paint_phase(b, Phase::Content);
+        self.listed = listed;
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
         self.hits.svg_roots.truncate(svgs);
