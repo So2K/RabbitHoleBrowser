@@ -17,6 +17,7 @@ mod images;
 mod svg;
 mod keywords;
 mod shapes;
+mod transforms;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
@@ -86,6 +87,13 @@ fn fmt_num(n: f32) -> String {
 fn canonical_property_name(name: String) -> String {
     match name.as_str() {
         "-webkit-filter" => "filter".into(),
+        // Prefixed aliases of the transform properties.
+        "-webkit-transform" | "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
+        "-webkit-transform-origin" | "-moz-transform-origin" | "-ms-transform-origin" => "transform-origin".into(),
+        "-webkit-perspective" | "-moz-perspective" => "perspective".into(),
+        "-webkit-perspective-origin" | "-moz-perspective-origin" => "perspective-origin".into(),
+        "-webkit-transform-style" | "-moz-transform-style" => "transform-style".into(),
+        "-webkit-backface-visibility" | "-moz-backface-visibility" => "backface-visibility".into(),
         // Legacy grid names of the gap properties.
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
@@ -746,7 +754,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    transforms::handles(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -789,6 +797,9 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if transforms::handles(name) {
+        return transforms::specified(name, tokens);
+    }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -2295,10 +2306,12 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                         let f = 10f64.powi(scale);
                         rabbithole_style::color_calc::fmt_number((v * f).round() / f)
                     };
+                    // (An axis pointing the other way is the opposite angle.)
+                    let neg = if deg.starts_with('-') { deg[1..].to_string() } else if deg == "0" { deg.clone() } else { format!("-{deg}") };
                     match (*x, *y, *z) {
-                        (x, y, z) if x == 0.0 && y == 0.0 && z > 0.0 => format!("{deg}deg"),
-                        (x, y, z) if y == 0.0 && z == 0.0 && x > 0.0 => format!("x {deg}deg"),
-                        (x, y, z) if x == 0.0 && z == 0.0 && y > 0.0 => format!("y {deg}deg"),
+                        (x, y, z) if x == 0.0 && y == 0.0 && z != 0.0 => format!("{}deg", if z > 0.0 { &deg } else { &neg }),
+                        (x, y, z) if y == 0.0 && z == 0.0 && x != 0.0 => format!("x {}deg", if x > 0.0 { &deg } else { &neg }),
+                        (x, y, z) if x == 0.0 && z == 0.0 && y != 0.0 => format!("y {}deg", if y > 0.0 { &deg } else { &neg }),
                         (x, y, z) => format!("{x} {y} {z} {deg}deg"),
                     }
                 }

@@ -233,6 +233,7 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
 fn num_or_pct(c: &[Token]) -> Option<f32> {
     match c {
         [Token::Percentage(p)] => Some(p / 100.0),
+        [Token::Function(_), ..] => values::number(c).or_else(|| number_or_percentage(c)),
         _ => values::number(c),
     }
 }

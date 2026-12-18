@@ -5620,3 +5620,81 @@ fn canvas_font_kerning_none_changes_measure() {
     );
     assert_eq!(out, vec!["none true"]);
 }
+
+#[test]
+fn dommatrix_follows_the_geometry_spec() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const out = [];
+        const threw = (f, C) => { try { f(); return false; } catch (e) { return e instanceof C || e.name; } };
+        const m2 = new DOMMatrix().translate(10, 20).scale(2);
+        out.push(m2.is2D, String(m2), String(m2.inverse()), m2.inverse().is2D);
+        out.push(DOMMatrix.fromMatrix({ is2D: false }).toString());
+        out.push(threw(() => DOMMatrix.fromMatrix({ a: 1, m11: 2 }), TypeError));
+        out.push(threw(() => DOMMatrix.fromMatrix({ m13: 1, is2D: true }), TypeError));
+        out.push(DOMMatrix.fromMatrix({ m33: 2 }).is2D);
+        out.push(threw(() => String(new DOMMatrix([1, 0, 0, 1, 0, NaN])), DOMException));
+        const m = new DOMMatrix();
+        m.m13 = 0; m.m33 = 1;
+        out.push(m.is2D);
+        m.m33 = 5;
+        out.push(m.is2D);
+        out.push(new DOMMatrix().rotate(0, 0, 90).is2D, new DOMMatrix().rotate(90, 0, 0).is2D, new DOMMatrix().rotateFromVector(1, 0).is2D);
+        out.push(new DOMMatrix(new DOMMatrix([1, 0, 0, 1, 5, 6])).e);
+        out.push(threw(() => new DOMMatrix(null), DOMException));
+        out.push(Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'm11').get.name);
+        out.push(DOMMatrixReadOnly.prototype.multiply.length, DOMMatrixReadOnly.prototype.skewX.length);
+        out.push(threw(() => DOMMatrixReadOnly.prototype.toJSON.call({}), TypeError));
+        out.push(Object.getOwnPropertyNames(DOMMatrix).includes('fromMatrix'), Object.getOwnPropertyNames(DOMPoint).includes('fromPoint'));
+        out.push(threw(() => new DOMQuad(1), TypeError), new DOMQuad(null, undefined, {}, {}).p1.x);
+        window.result = out.join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'true|matrix(2, 0, 0, 2, 10, 20)|matrix(0.5, 0, 0, 0.5, -5, -10)|true|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)|true|true|false|true|true|false|true|false|true|5|true|get m11|0|0|true|true|true|true|0'"
+    );
+}
+
+#[test]
+fn geometry_objects_survive_structured_clone() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const p = structuredClone(new DOMPoint(1, -0, Infinity, NaN));
+        const r = structuredClone(DOMRectReadOnly.fromRect({ x: 1, y: 2, width: 3, height: 4 }));
+        const mo = new DOMMatrix([1, 2, 3, 4, 5, 6]);
+        mo.foo = 'bar';
+        const m = structuredClone(mo);
+        const q = structuredClone(new DOMQuad({ x: 1 }, { y: 2 }, {}, {}));
+        window.result = [Object.prototype.toString.call(p), p.x, Object.is(p.y, -0), p.z, p.w, Object.prototype.toString.call(r), r.right,
+          Object.prototype.toString.call(m), m.e, m.is2D, 'foo' in m, Object.prototype.toString.call(q), q.p1.x, q.p2.y].join('|');
+        "#,
+    );
+    assert_eq!(out, "'[object DOMPoint]|1|true|Infinity|NaN|[object DOMRectReadOnly]|4|[object DOMMatrix]|5|true|false|[object DOMQuad]|1|2'");
+}
+
+#[test]
+fn transform_properties_validate_and_serialize_canonically() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (p, v) => { e.style.cssText = ''; e.style[p] = v; return e.style[p]; };
+        window.result = [
+          set('transform', 'scale(250%, 1)'), set('transform', 'scaleX(7)'), set('transform', 'rotate(0) skew(90deg, 0)'),
+          set('transform', 'matrix(1, 2)'), set('transform', 'none scale(2)'), set('transform', 'perspective(1000)'),
+          set('scale', '100% 100% 1'), set('scale', '100 200 1'), set('translate', '100px 0px 0px'), set('translate', '0'),
+          set('rotate', '400grad y'), set('rotate', '0 0 -1 400grad'), set('rotate', '45deg x y'),
+          set('transform-origin', 'top'), set('transform-origin', 'bottom right 7px'), set('transform-origin', 'right left'),
+          set('perspective-origin', 'bottom 10% right 20%'), set('perspective-origin', 'auto'),
+          set('perspective', '1000'), set('perspective', '10px'), set('transform-box', 'margin-box'), set('backface-visibility', 'auto'),
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'scale(2.5, 1)|scalex(7)|rotate(0deg) skew(90deg)||||1|100 200|100px|0px|y 400grad|-400grad||center top|right bottom 7px||right 20% bottom 10%|||10px||'"
+    );
+}
