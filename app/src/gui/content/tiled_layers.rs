@@ -27,7 +27,7 @@
 //! raster would be a second implementation of all of them.
 
 use super::tiled_scrollers::{scroll_diff, split_run, Piece, ScrollerPiece};
-use super::tiles::{LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate};
+use super::tiles::{LayerInfo, LayerProps, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate};
 use rabbithole_engine::gfx::{FontContext, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
 use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
@@ -36,7 +36,7 @@ use rabbithole_engine::layout::paint::{
     raster_tile_indexed, sticky_shift, LayerMotion, LayerTile, PageLayer, TileRect, TileRef, TileView, TILE_SIZE,
 };
 use rabbithole_engine::layout::DisplayList;
-use rabbithole_engine::layout::{items_damage, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
+use rabbithole_engine::layout::{items_damage, AnimatedRun, DisplayItem, ItemIndex, LayerKind, ScrollerSpan, StickyPatch};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -178,6 +178,11 @@ pub(super) struct LayerInput<'a> {
     pub canvas: Window,
     /// The scroll containers of the display list (the plan's runs are cut around them).
     pub scrollers: &'a [ScrollerSpan],
+    /// The animated runs of the display list, when a compositor shows the
+    /// page: a plan run `Animated(n)` is then rastered once from the neutral
+    /// items of `animated[n]` and carries the run's transform and opacity as
+    /// [`LayerProps`]. `None`: such a run is painted as it is, like a scrolling run.
+    pub animated: Option<&'a [AnimatedRun]>,
     /// The size of the document (CSS px): what the list's items are culled against.
     pub content: (f32, f32),
     /// Page scroll and viewport in CSS px (a sticky box's place).
@@ -196,6 +201,9 @@ pub(super) struct RunFrame {
     pub offset: (i32, i32),
     pub sticky: Option<StickyAnchor>,
     pub motion: LayerMotion,
+    /// An `Animated` layer's properties at this paint, and its index in the display list's animated runs.
+    pub props: Option<LayerProps>,
+    pub animated: Option<usize>,
 }
 
 /// Why the page cannot be tiled this way.
@@ -236,6 +244,8 @@ impl TiledLayers {
                     }
                 }
                 LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_) => return Err(Decline::Kind),
+                // (An animated run a compositor cannot move is painted as it is, like a scrolling run.)
+                LayerKind::Animated(_) => {}
             }
             if super::tiled::needs_whole_paint(&input.items[range.clone()]) {
                 return Err(Decline::Whole);
@@ -261,6 +271,13 @@ impl TiledLayers {
         let mut pieces: Vec<Piece> = Vec::with_capacity(input.runs.len());
         for (n, (kind, range)) in input.runs.iter().enumerate() {
             let items = &input.items[range.clone()];
+            if let (LayerKind::Animated(k), Some(runs)) = (kind, input.animated) {
+                // Rastered without the transform and opacity the compositor applies.
+                if let (Some(run), Some(_)) = (runs.get(*k), animated_props(input, runs, *k, range)) {
+                    pieces.push(Piece { kind: *kind, items: std::borrow::Cow::Owned(run.neutral_items(input.items)), scroller: None });
+                    continue;
+                }
+            }
             if cut {
                 // Room for this run's pieces, leaving one for each run after it.
                 let left = MAX_PIECES.saturating_sub(pieces.len() + (input.runs.len() - n - 1));
@@ -281,7 +298,17 @@ impl TiledLayers {
             }
             let f = match piece.scroller {
                 Some(sc) => self.update_scroller(i, piece.items, sc, input, work),
-                None => Some(self.update_run(i, piece.kind, &piece.items, input, work)),
+                None => {
+                    let mut f = self.update_run(i, piece.kind, &piece.items, input, work);
+                    if let (LayerKind::Animated(n), Some(runs)) = (piece.kind, input.animated) {
+                        if let Some(props) = animated_props(input, runs, n, &input.runs[i].1) {
+                            f.kind = TileLayerKind::Animated;
+                            f.props = Some(props);
+                            f.animated = Some(n);
+                        }
+                    }
+                    Some(f)
+                }
             };
             frames.extend(f);
         }
@@ -297,7 +324,7 @@ impl TiledLayers {
         let s = input.scale;
         let run = &mut self.runs[i];
         let size = if kind == LayerKind::Fixed { input.viewport_dev } else { input.canvas.size };
-        let key = RunKey { kind: match kind { LayerKind::Fixed => 0, LayerKind::Scroll => 1, _ => 2 }, width: size.0, scale: s, fonts: input.font_generation };
+        let key = RunKey { kind: match kind { LayerKind::Fixed => 0, LayerKind::Scroll => 1, LayerKind::Animated(_) => 4, _ => 2 }, width: size.0, scale: s, fonts: input.font_generation };
         if run.key != key {
             run.tiles.clear();
             run.items.clear();
@@ -421,7 +448,7 @@ impl TiledLayers {
             }
             work.raster_ns += t.elapsed().as_nanos() as u64;
         }
-        RunFrame { run: i, kind: match kind { LayerKind::Fixed => TileLayerKind::Fixed, LayerKind::Scroll => TileLayerKind::Scroller, _ => TileLayerKind::Sticky }, window, offset: (0, 0), sticky: anchor, motion }
+        RunFrame { run: i, kind: match kind { LayerKind::Fixed => TileLayerKind::Fixed, LayerKind::Scroll | LayerKind::Animated(_) => TileLayerKind::Scroller, _ => TileLayerKind::Sticky }, window, offset: (0, 0), sticky: anchor, motion, props: None, animated: None }
     }
 
     /// A scroller's tiles: a grid anchored to its contents and a window, the
@@ -581,6 +608,8 @@ impl TiledLayers {
             ),
             sticky: None,
             motion: if fixed { LayerMotion::Fixed } else { LayerMotion::Scroll },
+            props: None,
+            animated: None,
         })
     }
 
@@ -624,8 +653,35 @@ impl TiledLayers {
 
     /// The `LayerInfo` of run `i` as layer `id` of a tree.
     pub fn info(&self, f: &RunFrame, id: u16) -> LayerInfo {
-        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: f.offset, opaque: false, sticky: f.sticky }
+        LayerInfo { id, kind: f.kind, origin_dev: f.window.origin, size_dev: f.window.size, offset_dev: f.offset, opaque: false, sticky: f.sticky, props: f.props }
     }
+}
+
+/// The compositor properties of plan run `n` (an `Animated` run of
+/// `range`): its transform and opacity in the display list, the transform
+/// in device px of the page grid. `None` when the run cannot be shown that
+/// way: the items do not have the recorded shape, the numbers are not
+/// finite, the transform is singular, or the element's rest bounds are not
+/// inside the window the layer's tiles cover (what lies outside is never
+/// rastered, so moving it into view would show it cut).
+fn animated_props(input: &LayerInput, runs: &[AnimatedRun], n: usize, range: &Range<usize>) -> Option<LayerProps> {
+    let run = runs.get(n)?;
+    if run.start != range.start || run.end != range.end || range.end > input.items.len() {
+        return None;
+    }
+    let (m, opacity) = run.values(input.items)?;
+    let s = input.scale;
+    let transform = [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s];
+    let props = LayerProps { transform, opacity };
+    if !props.valid() || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-9 {
+        return None;
+    }
+    // The rest bounds (the group's bounds, in the element's own coordinates).
+    let DisplayItem::PushLayer(b) = input.items.get(run.layer)? else { return None };
+    let (w, o) = (input.canvas.size, input.canvas.origin);
+    let (x0, y0, x1, y1) = ((b.x * s).floor(), (b.y * s).floor(), (b.right() * s).ceil(), (b.bottom() * s).ceil());
+    let inside = x0 >= o.0 as f32 && y0 >= o.1 as f32 && x1 <= o.0 as f32 + w.0 as f32 && y1 <= o.1 as f32 + w.1 as f32;
+    inside.then_some(props)
 }
 
 /// Drop the tiles the rectangles (CSS px in the run's items' coordinates;

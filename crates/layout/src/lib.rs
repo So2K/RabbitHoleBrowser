@@ -54,7 +54,7 @@ pub use damage::{anim_key, AnimSpace, AnimTable, AnimUse, diagnose as display_li
 pub use incremental::{layout_incremental, take_cache_stats, LayoutDamage};
 pub use scroll_anchor::ScrollAnchor;
 pub use item_index::{IndexStats, ItemIndex};
-pub use display_list::{DisplayItem, DisplayList, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
+pub use display_list::{AnimatedRun, DisplayItem, DisplayList, LayerKind, LayerPlan, ScrollerSpan, StickyPatch, HitEntry, HitList, HitScope, HitScopeNode};
 pub use tree::{
     BoxKind, Flow, Formatting, Fragment, FragmentKind, InlineItem, LayoutBox, LayoutTree, LineBox, Marker, ScrollInfo,
 };
@@ -156,6 +156,12 @@ pub fn build_display_list_with_highlights(tree: &LayoutTree, ctx: &LayoutContext
 /// Build a display list using the enclosing document's SVG filter resources.
 pub fn build_display_list_with_resources(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: &dyn rabbithole_svg::FilterResources) -> DisplayList {
     display_list::build(tree, ctx, highlights, Some(resources))
+}
+
+/// [`build_display_list_with_resources`], recording the simple elements of
+/// `promoted` in [`DisplayList::animated`] (see [`display_list::build_promoting`]).
+pub fn build_display_list_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: &std::collections::HashSet<rabbithole_dom::NodeId>) -> DisplayList {
+    display_list::build_promoting(tree, ctx, highlights, resources, Some(promoted))
 }
 
 /// Rasterize a display list. `scroll_x/scroll_y` are subtracted from every

@@ -898,7 +898,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
 
 // ------------------------------------------------------------------- tiles
 
-use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
+use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerProps, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
 
 /// What a tile is on the wire: nothing new (the browser holds this
 /// generation), one colour, or a slot of a tile buffer the browser granted.
@@ -919,7 +919,7 @@ pub struct WireTile {
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
 const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1;
 /// Bytes a layer takes on the wire.
-const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1;
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1;
 
 /// Write the tile part of a tile frame: the layer tree and one entry per tile.
 pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
@@ -928,11 +928,19 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
     w.len(tree.layers.len());
     for l in &tree.layers {
         w.bytes(&l.id.to_le_bytes());
-        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3 });
+        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3, TileLayerKind::Animated => 4 });
         l.origin_dev.encode(w);
         l.size_dev.encode(w);
         l.offset_dev.encode(w);
         l.opaque.encode(w);
+        match &l.props {
+            None => w.u8(0),
+            Some(p) => {
+                w.u8(1);
+                for v in p.transform { v.encode(w); }
+                p.opacity.encode(w);
+            }
+        }
         match &l.sticky {
             None => w.u8(0),
             Some(a) => {
@@ -977,9 +985,19 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             1 => TileLayerKind::Fixed,
             2 => TileLayerKind::Sticky,
             3 => TileLayerKind::Scroller,
+            4 => TileLayerKind::Animated,
             t => return Err(WireError::Tag("TileLayerKind", t as u32)),
         };
         let (origin_dev, size_dev, offset_dev, opaque) = (<(i32, i32)>::decode(r)?, <(u32, u32)>::decode(r)?, <(i32, i32)>::decode(r)?, bool::decode(r)?);
+        let props = match r.u8()? {
+            0 => None,
+            1 => {
+                let mut transform = [0.0f32; 6];
+                for v in &mut transform { *v = f32::decode(r)?; }
+                Some(LayerProps { transform, opacity: f32::decode(r)? })
+            }
+            t => return Err(WireError::Tag("LayerProps", t as u32)),
+        };
         let sticky = match r.u8()? {
             0 => None,
             1 => {
@@ -989,7 +1007,7 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("StickyAnchor", t as u32)),
         };
-        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky });
+        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props });
     }
     let tree = LayerTree { layers, scale, background };
     if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
@@ -1304,6 +1322,7 @@ impl Encode for ToContent {
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
+            ToContent::Compositor(on) => { w.tag(43); on.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
@@ -1391,6 +1410,7 @@ impl Decode for ToContent {
             },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             42 => ToContent::Throttle(bool::decode(r)?),
+            43 => ToContent::Compositor(bool::decode(r)?),
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1438,6 +1458,16 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::PressRejected => w.tag(37),
+            FromContent::LayerProps { seq, props } => {
+                w.tag(38);
+                seq.encode(w);
+                w.len(props.len());
+                for (layer, p) in props {
+                    layer.encode(w);
+                    for v in p.transform { v.encode(w); }
+                    p.opacity.encode(w);
+                }
+            }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
@@ -1493,6 +1523,21 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             37 => FromContent::PressRejected,
+            38 => {
+                let seq = u64::decode(r)?;
+                let n = r.len(2 + 7 * 4)?;
+                if n > MAX_LAYERS { return Err(WireError::Invalid("layer props count")); }
+                let mut props = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let layer = u16::decode(r)?;
+                    let mut transform = [0.0f32; 6];
+                    for v in &mut transform { *v = f32::decode(r)?; }
+                    let p = LayerProps { transform, opacity: f32::decode(r)? };
+                    if !p.valid() { return Err(WireError::Invalid("layer props")); }
+                    props.push((layer, p));
+                }
+                FromContent::LayerProps { seq, props }
+            }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
@@ -1557,11 +1602,12 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
+            T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 40 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 40 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 44 } else { 41 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1579,10 +1625,11 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37,
+            F::LayerProps { .. } => 38,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 38 } else { 36 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 39 } else { 37 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1629,7 +1676,7 @@ mod tests {
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
-            T::Shutdown, T::Crash, T::ExitFullscreen,
+            T::Shutdown, T::Crash, T::ExitFullscreen, T::Compositor(true),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1739,6 +1786,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,
+            F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
         ]
     }
 
@@ -2169,10 +2217,40 @@ mod tests {
     }
 
     #[test]
+    fn animated_layers_carry_their_properties_and_hostile_ones_are_refused() {
+        use crate::gui::content::tiles::{LayerInfo, LayerProps, LayerTree, TileLayerKind};
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props };
+        let p = LayerProps { transform: [0.5, 0.25, -0.25, 0.5, 31.5, -8.0], opacity: 0.4 };
+        let tree = LayerTree { layers: vec![base.clone(), anim(1, Some(p)), anim(2, Some(LayerProps::IDENTITY))], scale: 2.0, background: Color::WHITE };
+        let mut w = Writer::new();
+        encode_tiles(&tree, &[], &mut w);
+        let (t2, _) = decode_tiles(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!(t2, tree);
+        let refuse = |layers: Vec<LayerInfo>, what: &str| {
+            let mut w = Writer::new();
+            encode_tiles(&LayerTree { layers, scale: 2.0, background: Color::WHITE }, &[], &mut w);
+            assert!(decode_tiles(&mut Reader::new(&w.buf)).is_err(), "{what}");
+        };
+        refuse(vec![base.clone(), anim(1, None)], "an animated layer without properties");
+        let mut plain = anim(1, Some(p));
+        plain.kind = TileLayerKind::Scroller;
+        refuse(vec![base.clone(), plain], "properties on a layer that is not animated");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 }))], "not a number");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 1e12, 0.0], opacity: 1.0 }))], "out of range");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: LayerProps::IDENTITY.transform, opacity: 1.5 }))], "opacity out of range");
+        // A property message with a hostile number is refused too.
+        let msg = |props: Vec<(u16, LayerProps)>| { let mut w = Writer::new(); FromContent::LayerProps { seq: 1, props }.encode(&mut w); w.buf };
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, p)]))).is_ok());
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: [1.0, 0.0, 0.0, 1.0, f32::INFINITY, 0.0], opacity: 1.0 })]))).is_err());
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: LayerProps::IDENTITY.transform, opacity: -0.1 })]))).is_err());
+    }
+
+    #[test]
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
         let tree = LayerTree {
-            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None }],
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
             scale: 2.625,
             background: Color::rgb(1, 2, 3),
         };

@@ -336,16 +336,60 @@ impl Frame {
     /// that does not take tiles is sent). Layers beyond the base are not
     /// part of a tile frame in this phase.
     pub fn flattened(&self) -> Frame {
+        use super::tiles::TileLayerKind;
         let mut f = self.clone();
         if let Some(t) = f.tiles.take() {
             let fill = if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE };
-            f.canvas = Arc::new(t.compose(0, fill.to_u32()));
+            let mut base = t.compose(0, fill.to_u32());
+            // Animated layers have no band form: drawn into the page's pixels
+            // at their current properties (a layer below them would end up above).
+            if t.tree.layers.iter().any(|l| l.kind == super::tiles::TileLayerKind::Animated) {
+                let (w, h) = (base.width, base.height);
+                let mut c = Canvas::from_pixels(w, h, base.data.to_vec());
+                let o = t.tree.layers[0].origin_dev;
+                for (i, l) in t.tree.layers.iter().enumerate().skip(1) {
+                    if let (TileLayerKind::Animated, Some(p)) = (l.kind, &l.props) {
+                        t.blend_animated(i, &mut c, (-o.0 + l.offset_dev.0, -o.1 + l.offset_dev.1), p, (0, 0, w as i32, h as i32));
+                    }
+                }
+                base = Pixels::from_canvas(&mut c);
+            }
+            f.canvas = Arc::new(base);
             // The layers above the page become bands, under the UI's own.
             let mut layers = t.page_layers(self.scroll);
             layers.extend(f.layers.iter().cloned());
             f.layers = layers;
         }
         f
+    }
+
+    /// Give the `Animated` layers of this frame new compositor properties
+    /// (`FromContent::LayerProps`). Returns the page-grid rectangles (device
+    /// px) the change touches, the layers' ink before and after; `None`, and
+    /// nothing changed, when the message is for another frame or names a
+    /// layer that is not animated.
+    pub fn apply_layer_props(&mut self, seq: u64, props: &[(u16, super::tiles::LayerProps)]) -> Option<Vec<(i32, i32, i32, i32)>> {
+        use super::tiles::TileLayerKind;
+        if self.seq != seq {
+            return None;
+        }
+        let t = self.tiles.as_mut()?;
+        let mut tree = (*t.tree).clone();
+        let mut damage = Vec::new();
+        for (id, p) in props {
+            match tree.layers.get_mut(*id as usize) {
+                Some(l) if l.kind == TileLayerKind::Animated && p.valid() => {
+                    if let Some(ink) = t.layer_ink_bounds(*id as usize) {
+                        damage.extend(l.props.iter().map(|old| old.map_bounds(ink)));
+                        damage.push(p.map_bounds(ink));
+                    }
+                    l.props = Some(*p);
+                }
+                _ => return None,
+            }
+        }
+        t.tree = Arc::new(tree);
+        Some(damage)
     }
 
     /// The pixel at (`x`, `y`) of the base layer's window (tests).
@@ -450,6 +494,14 @@ impl Frame {
         let painted = ((painted.0 as i32), (painted.1 as i32));
         for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
             let (ox, oy) = info.offset_dev;
+            if info.kind == TileLayerKind::Animated {
+                // Moved and faded by the compositor properties, on the page grid: its origin lies where the base's window corner does, less that corner's grid position.
+                if let Some(p) = &info.props {
+                    let o = t.tree.layers[0].origin_dev;
+                    t.blend_animated(i, dst, (base.0 - o.0 + ox, base.1 - o.1 + oy), p, (cx0, cy0, cx1, cy1));
+                }
+                continue;
+            }
             let (x, y) = match (info.kind, &info.sticky) {
                 (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
                 (TileLayerKind::Sticky, Some(a)) => {

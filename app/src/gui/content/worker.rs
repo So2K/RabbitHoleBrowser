@@ -275,6 +275,27 @@ pub(crate) struct PaintStats {
     pub layer_tiles_rastered: u64,
     pub layer_tiles_reused: u64,
     pub tiled_layer_paints: u64,
+    /// With a compositor: animation ticks that only sent new layer properties
+    /// (no display list comparison against a raster, no tiles), those among them
+    /// that sent nothing (the properties had not changed), and paints (frames)
+    /// made while some element's animation was promoted to a layer.
+    pub props_ticks: u64,
+    pub props_unchanged: u64,
+    pub raster_ticks: u64,
+}
+
+/// What a tick may follow with new layer properties: the last frame sent
+/// that had animated layers, and the paint it was made for.
+struct AnimFollow {
+    seq: u64,
+    /// (layer id of the frame's tree, index into the display list's animated runs).
+    layers: Vec<(u16, usize)>,
+    /// Properties the UI has now, per layer.
+    props: Vec<super::tiles::LayerProps>,
+    scroll: (f32, f32),
+    scale: f32,
+    size: (u32, u32),
+    remote_revision: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -302,7 +323,7 @@ struct LastSent {
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32))>)>,
+    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
 }
 
 /// What the last frame covered.
@@ -437,6 +458,10 @@ struct Worker {
     /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
     tiled_layers_on: bool,
     layer_tiles: tiled_layers::TiledLayers,
+    /// The UI shows pages through a compositor that moves and fades animated layers itself
+    /// (`ToContent::Compositor`; tests and benchmarks may force it with `RH_GPU_FAKE_COMPOSITOR=1`).
+    compositor: bool,
+    anim_follow: Option<AnimFollow>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -553,6 +578,8 @@ impl Worker {
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
             layer_tiles: tiled_layers::TiledLayers::new(),
+            compositor: fake_compositor(),
+            anim_follow: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -945,6 +972,10 @@ impl Worker {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
         let embedded = false;
         page.anim.pace_ms = anim_pace_ms(embedded, self.interacted, embed_anim_fps());
+        // A tick that only sends layer properties costs no raster, so nothing slows it: cap it at the UI's frame rate.
+        if self.compositor && self.anim_follow.is_some() {
+            page.anim.pace_ms = page.anim.pace_ms.max(1000.0 / 60.0);
+        }
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {
@@ -1072,6 +1103,10 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         // Whatever the UI asked, it gets a fresh frame for the next paint.
         self.last_sent = None;
+        // (A pointer that moves without changing the page leaves its animated layers to the compositor.)
+        if !matches!(msg, ToContent::PointerMove { .. } | ToContent::PointerLeave { .. }) {
+            self.anim_follow = None;
+        }
         // Input and navigation end the throttling of animations at once.
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
             | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Key(_) | ToContent::Text(_)
@@ -1081,6 +1116,15 @@ impl Worker {
             if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
         }
         match msg {
+            ToContent::Compositor(on) => {
+                let on = on || fake_compositor();
+                if self.compositor != on {
+                    self.compositor = on;
+                    // The animated layers appear or go away: paint the page again.
+                    self.drop_paint_cache();
+                    self.layer_tiles.reset();
+                }
+            }
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => {
@@ -1675,6 +1719,7 @@ impl Worker {
     }
 
     fn drop_paint_cache(&mut self) {
+        self.anim_follow = None;
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
@@ -2104,8 +2149,75 @@ impl Worker {
         debug_time("paint", t);
     }
 
+    /// May promoted animations (a compositor shows them as layers) be used? Only where the
+    /// frame can carry tile layers.
+    fn animated_layers_possible(&self) -> bool {
+        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport && !cfg!(target_os = "android")
+    }
+
+    /// With a compositor: when nothing but the properties of the frame's animated layers changed
+    /// since it was painted, send them and nothing else. True when it took the paint.
+    fn follow_animation(&mut self) -> bool {
+        let Some(fol) = self.anim_follow.as_ref() else { return false };
+        if !self.compositor || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
+            return false;
+        }
+        let Some(page) = self.page.as_mut() else { return false };
+        let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
+            && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
+        if !same_view || Self::ring_node(self.focus, None, page).is_some() {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.remote.revision != fol.remote_revision {
+            return false;
+        }
+        if page.frames_video_pending() || !self.engine.only_animation_changed(page) {
+            return false;
+        }
+        // Every animated run must be a layer the compositor moves: the pixels of another one are in tiles that follow its values.
+        if page.display_list.animated.len() != fol.layers.len() {
+            return false;
+        }
+        let s = fol.scale;
+        let mut changed = Vec::new();
+        let mut now = Vec::with_capacity(fol.layers.len());
+        for (k, &(id, n)) in fol.layers.iter().enumerate() {
+            let Some(run) = page.display_list.animated.get(n) else { return false };
+            let Some((m, opacity)) = run.values(&page.display_list.items) else { return false };
+            let props = super::tiles::LayerProps { transform: [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s], opacity };
+            if !props.valid() || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-9 {
+                return false;
+            }
+            if props != fol.props[k] {
+                changed.push((id, props));
+            }
+            now.push(props);
+        }
+        let seq = fol.seq;
+        self.dirty = false;
+        // Nothing here costs a raster: the animation runs at its own pace.
+        self.quiet_paints = 0;
+        page.anim.throttle_ms = 0.0;
+        self.paint_stats.props_ticks += 1;
+        if changed.is_empty() {
+            self.paint_stats.props_unchanged += 1;
+        } else {
+            if let Some(f) = self.anim_follow.as_mut() {
+                f.props = now;
+            }
+            self.send(FromContent::LayerProps { seq, props: changed });
+        }
+        true
+    }
+
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
+        let want_layers = self.animated_layers_possible();
+        let from_dirty = self.dirty;
+        if let Some(page) = self.page.as_mut() {
+            self.engine.set_compositor_layers(page, want_layers);
+        }
         let pp_on = paint_prof_level() > 0;
         let pp_items = paint_prof_level() > 1;
         let mut pp = PaintProf::default();
@@ -2117,6 +2229,10 @@ impl Worker {
         scrollstats::end(Stat::LayoutUs, st);
         pp.layout_us = paint_start.elapsed().as_micros() as u64;
         self.adopt_anchor_scroll();
+        // (Not after a tile arrived from the background: that paint sends it.)
+        if from_dirty && self.follow_animation() {
+            return;
+        }
         let Some(page) = self.page.as_mut() else { return };
         // Images whose drawn size is changing (an animated scale) are drawn with the quicker
         // bilinear scaling until their size has stayed put for SCALE_SETTLE; the paint after
@@ -2192,7 +2308,7 @@ impl Worker {
         // Fixed and sticky boxes (and what is painted above them) become
         // layers the UI can keep in place while it scrolls the canvas.
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
-        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
+        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()) || !page.display_list.animated.is_empty())
             && !no_page_layers();
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
@@ -2307,6 +2423,8 @@ impl Worker {
                 viewport_dev: (w, self.view.height),
                 canvas: tiled_layers::Window { origin: ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32), size: (w, h) },
                 scrollers: &page.display_list.scrollers,
+                // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
+                animated: (want_layers && !tiled::needs_whole_paint(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]),
                 content: (page.content_width(), page.content_height()),
                 page_scroll: page.page_scroll,
                 viewport_css: (page.viewport.width, page.viewport.height),
@@ -2630,7 +2748,7 @@ impl Worker {
                 }
                 let (motion, key) = match kind {
                     LayerKind::Fixed | LayerKind::FixedBackdrop => (LayerMotion::Fixed, (w, self.view.height, s, fonts, (0.0, 0.0), (0.0, 0.0))),
-                    LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
+                    LayerKind::Scroll | LayerKind::Animated(_) => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
                 // Consume each budgeted fixed run exactly once, including
@@ -2897,7 +3015,7 @@ impl Worker {
             seq: self.frame_seq,
             canvas,
             tiles: exported.take().map(|(mut updates, dev_origin)| {
-                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }];
+                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }];
                 for (i, f) in tile_layers.iter().flatten().enumerate() {
                     infos.push(self.layer_tiles.info(f, i as u16 + 1));
                     updates.extend(self.layer_tiles.updates(f, i as u16 + 1));
@@ -2933,7 +3051,7 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev)).collect())),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
@@ -2970,6 +3088,18 @@ impl Worker {
             }
         }
         self.last_sent = Some(sig);
+        // A frame whose animated layers a compositor moves: later ticks may follow it with properties alone.
+        self.anim_follow = None;
+        if want_layers && !page.display_list.animated.is_empty() {
+            self.paint_stats.raster_ticks += 1;
+        }
+        if let (Some(t), Some(frames)) = (frame.tiles.as_ref(), tile_layers.as_ref()) {
+            let layers: Vec<(u16, usize)> = frames.iter().enumerate().filter_map(|(i, f)| f.animated.map(|n| (i as u16 + 1, n))).collect();
+            let props: Vec<super::tiles::LayerProps> = layers.iter().filter_map(|(id, _)| t.tree.layers.get(*id as usize).and_then(|l| l.props)).collect();
+            if !layers.is_empty() && props.len() == layers.len() {
+                self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame) });
+            }
+        }
         let pp_send_t = Instant::now();
         self.send(FromContent::Frame(frame));
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
@@ -3994,7 +4124,7 @@ const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 /// The layer tree of a frame whose base layer is tiles: the base layer's window.
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
-        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None }],
+        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
         scale,
         background,
     })
@@ -4796,6 +4926,13 @@ fn embed_anim_fps() -> Option<f64> {
 
 /// Longest interval between animation steps while the paints they cause change nothing (ms).
 const ANIM_QUIET_MS: f64 = 100.0;
+
+/// `RH_GPU_FAKE_COMPOSITOR=1`: act as if the UI had a compositor (benchmarks and tests; the
+/// frames then carry animated layers that only a compositor, or `Frame::present`, draws right).
+fn fake_compositor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_GPU_FAKE_COMPOSITOR").is_some_and(|v| v == "1"))
+}
 
 fn anim_throttle_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

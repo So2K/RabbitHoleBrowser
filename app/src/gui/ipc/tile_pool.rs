@@ -560,7 +560,7 @@ mod tests {
     use rabbithole_engine::gfx::Color;
 
     fn tree(w: u32, h: u32) -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE })
     }
 
     fn frame(tree: &Arc<LayerTree>, gens: &[(i32, i32, u64, Option<u32>)]) -> TiledFrame {
@@ -794,7 +794,7 @@ mod chunk_tests {
     use rabbithole_engine::gfx::Color;
 
     fn tree() -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (768, 256), offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (768, 256), offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE })
     }
 
     fn frame(tree: &Arc<LayerTree>, gens: &[(i32, u64, Option<u32>)]) -> TiledFrame {
