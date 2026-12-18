@@ -1,0 +1,68 @@
+//! Scroll snapping of scrolls made by script and the re-snap after layout.
+use rabbithole_engine::net::Url;
+use rabbithole_engine::{Engine, Page, Viewport};
+
+fn load(body: &str) -> (Engine, Page) {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let page = engine.load_html(
+        &format!("<!doctype html><style>html,body{{margin:0;padding:0}}</style>{body}"),
+        Url::parse("https://example.test/snap").unwrap(),
+        Viewport { width: 800., height: 600. },
+    );
+    (engine, page)
+}
+
+fn eval(engine: &Engine, page: &mut Page, script: &str) -> String {
+    engine.eval_in_page(page, script).trim_matches(|c| c == '\'' || c == '"').to_string()
+}
+
+const SLIDES: &str = r#"
+    <div id=port style="width:300px;height:100px;overflow:auto;display:flex;scroll-snap-type:x mandatory;scroll-padding:0 0 0 20px">
+        <div style="flex:none;width:300px;scroll-snap-align:start;scroll-margin-left:20px"></div>
+        <div style="flex:none;width:300px;scroll-snap-align:start;scroll-margin-left:20px"></div>
+        <div style="flex:none;width:300px;scroll-snap-align:start;scroll-margin-left:20px"></div>
+    </div>"#;
+
+#[test]
+fn script_scrolls_land_on_snap_positions() {
+    let (engine, mut page) = load(SLIDES);
+    // Padding and margin cancel: the slides sit at 0, 300 and 600.
+    let result = eval(&engine, &mut page, r#"
+        const port = document.getElementById('port');
+        const at = x => { port.scrollTo(x, 0); return port.scrollLeft; };
+        [at(100), at(200), at(460), at(5000)].join(',')
+    "#);
+    assert_eq!(result, "0,300,300,600");
+}
+
+#[test]
+fn without_a_snap_type_scrolls_stay_where_they_are() {
+    let (engine, mut page) = load(&SLIDES.replace("scroll-snap-type:x mandatory;", ""));
+    let result = eval(&engine, &mut page, "const p = document.getElementById('port'); p.scrollLeft = 123; String(p.scrollLeft)");
+    assert_eq!(result, "123");
+}
+
+#[test]
+fn the_viewport_snaps_too() {
+    let (engine, mut page) = load(r#"
+        <style>html{scroll-snap-type:y mandatory} section{height:600px;scroll-snap-align:start}</style>
+        <section></section><section></section><section></section>"#);
+    let result = eval(&engine, &mut page, "window.scrollTo(0, 800); String(window.scrollY)");
+    assert_eq!(result, "600");
+}
+
+#[test]
+fn a_mandatory_container_snaps_again_when_its_slides_move() {
+    let (engine, mut page) = load(r#"
+        <style>#port{width:300px;height:100px;overflow:auto;scroll-snap-type:y mandatory} .s{height:100px;scroll-snap-align:start}</style>
+        <div id=port><div class=s></div><div class=s></div><div class=s></div></div>"#);
+    let result = eval(&engine, &mut page, r#"
+        const p = document.getElementById('port');
+        p.scrollTop = 200;
+        const before = p.scrollTop;
+        for (const s of document.querySelectorAll('.s')) s.style.height = '150px';
+        p.offsetHeight;
+        String([before, p.scrollTop].join(','))
+    "#);
+    assert_eq!(result, "200,300");
+}
