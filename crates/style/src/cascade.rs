@@ -3244,6 +3244,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "position-try-order" => to.position_try_order = from.position_try_order,
         "position-try-fallbacks" => to.position_try_fallbacks = from.position_try_fallbacks.clone(),
         "position-anchor" => to.position_anchor = from.position_anchor.clone(),
+        "position-visibility" => to.position_visibility = from.position_visibility,
         "anchor-scope" => to.anchor_scope = from.anchor_scope.clone(),
         "anchor-name" => to.anchor_names = from.anchor_names.clone(),
         "float" => to.float = from.float,
@@ -4796,6 +4797,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if values::is_ident(c0,"auto") { style.position_anchor = None; }
             else if let Some(name) = props::anchor::dashed_ident(c0) { style.position_anchor = Some(name.into()); }
         }
+        "position-visibility" => {
+            if let Some(v) = props::anchor::PositionVisibility::parse(&comps) { style.position_visibility = v; }
+        }
         "position-try" => {
             if let Some((order,list)) = props::anchor::TryOrder::shorthand(&comps) {
                 style.position_try_order = order;
@@ -5644,6 +5648,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if name == "anchor-scope" { return Some(props::anchor::AnchorScope::parse(&values::components(value)).is_some()); }
     if name == "anchor-name" { return Some(props::anchor::names(&values::components(value)).is_some()); }
     if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if values::is_ident(c,"auto") || props::anchor::dashed_ident(c).is_some())); }
+    if name == "position-visibility" { return Some(props::anchor::PositionVisibility::parse(&values::components(value)).is_some()); }
     if name == "position-try" { return Some(props::anchor::TryOrder::shorthand(&values::components(value)).is_some()); }
     if name == "position-try-order" { return Some(matches!(values::components(value).as_slice(), [v] if props::anchor::TryOrder::parse(v).is_some())); }
     if name == "position-try-fallbacks" { return Some(props::anchor::TryOption::parse_list(&values::components(value)).is_some()); }
