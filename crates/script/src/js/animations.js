@@ -563,25 +563,25 @@
     }
     if (v instanceof g.CSSUnitValue) {
       const u = v.unit;
-      if (u === 'percent') return { pct: v.value, px: 0, scalar: null };
-      if (u === 'number') return { pct: 0, px: 0, scalar: v.value };
-      if (ABS_UNITS[u]) return { pct: 0, px: v.value * ABS_UNITS[u], scalar: null };
+      if (u === 'percent') return { pct: v.value, px: 0, scalar: null, len: false };
+      if (u === 'number') return { pct: 0, px: 0, scalar: v.value, len: false };
+      if (ABS_UNITS[u]) return { pct: 0, px: v.value * ABS_UNITS[u], scalar: null, len: true };
       throw typeErr(`Unit '${u}' is not allowed`);
     }
     if (v instanceof g.CSSMathSum) {
       const items = Array.from(v.values, evalNumeric);
-      if (items.every((e) => e.scalar !== null)) return { pct: 0, px: 0, scalar: items.reduce((t, e) => t + e.scalar, 0) };
+      if (items.every((e) => e.scalar !== null)) return { pct: 0, px: 0, scalar: items.reduce((t, e) => t + e.scalar, 0), len: false };
       if (items.some((e) => e.scalar !== null)) throw typeErr('Mixed units');
-      return { pct: items.reduce((t, e) => t + e.pct, 0), px: items.reduce((t, e) => t + e.px, 0), scalar: null };
+      return { pct: items.reduce((t, e) => t + e.pct, 0), px: items.reduce((t, e) => t + e.px, 0), scalar: null, len: items.some((e) => e.len) };
     }
-    if (v instanceof g.CSSMathNegate) { const e = evalNumeric(v.value); return { pct: -e.pct, px: -e.px, scalar: e.scalar === null ? null : -e.scalar }; }
+    if (v instanceof g.CSSMathNegate) { const e = evalNumeric(v.value); return { pct: -e.pct, px: -e.px, scalar: e.scalar === null ? null : -e.scalar, len: e.len }; }
     if (v instanceof g.CSSMathProduct) {
-      let r = { pct: 0, px: 0, scalar: 1 };
+      let r = { pct: 0, px: 0, scalar: 1, len: false };
       for (const x of v.values) {
         const e = evalNumeric(x);
-        if (e.scalar !== null && r.scalar !== null) r = { pct: 0, px: 0, scalar: r.scalar * e.scalar };
-        else if (e.scalar !== null) r = { pct: r.pct * e.scalar, px: r.px * e.scalar, scalar: null };
-        else if (r.scalar !== null) r = { pct: e.pct * r.scalar, px: e.px * r.scalar, scalar: null };
+        if (e.scalar !== null && r.scalar !== null) r = { pct: 0, px: 0, scalar: r.scalar * e.scalar, len: false };
+        else if (e.scalar !== null) r = { pct: r.pct * e.scalar, px: r.px * e.scalar, scalar: null, len: r.len };
+        else if (r.scalar !== null) r = { pct: e.pct * r.scalar, px: e.px * r.scalar, scalar: null, len: e.len };
         else throw typeErr('Product of two dimensions');
       }
       return r;
@@ -590,8 +590,8 @@
   }
   const lengthPercentage = (v) => {
     const e = evalNumeric(v);
-    if (e.scalar !== null) { if (e.scalar === 0) return { pct: 0, px: 0 }; throw typeErr('A length or percentage is required'); }
-    return { pct: e.pct, px: e.px };
+    if (e.scalar !== null) { if (e.scalar === 0) return { pct: 0, px: 0, len: false }; throw typeErr('A length or percentage is required'); }
+    return { pct: e.pct, px: e.px, len: e.len };
   };
   // A simplified CSSNumericValue for { pct, px }.
   function offsetValue(o) {
@@ -637,7 +637,7 @@
       if (!VIEW_RANGES.includes(name)) throw typeErr(`'${name}' is not a valid range name`);
       off = v.offset === undefined || v.offset === null ? { pct: 0, px: 0 } : lengthPercentage(v.offset);
     }
-    if (off.px !== 0) throw typeErr('A timeline offset must be a percentage');
+    if (off.len) throw typeErr('A timeline offset must be a percentage');
     return { range: name, pct: off.pct };
   }
 
@@ -684,14 +684,17 @@
     return { el, scroller, root, cs, horiz, flipped, size, max, pos };
   }
   // The nearest scroll container ancestor of a subject (the root when none).
-  function nearestScroller(subject) {
+  function nearestScroller(subject, axis) {
     if (!subject || !subject.isConnected || !rendered(subject)) return null;
     for (let n = subject.parentElement || (subject.parentNode && subject.parentNode.host) || null; n; n = n.parentElement || (n.parentNode && n.parentNode.host) || null) {
       if (isRootEl(n)) break;
       const cs = g.getComputedStyle(n);
       const d = cs.display;
       if (d === 'inline' || d === 'contents' || d === 'none') continue;
-      if (scrollish(cs.overflowX) || scrollish(cs.overflowY)) return n;
+      if (axis === undefined) { if (scrollish(cs.overflowX) || scrollish(cs.overflowY)) return n; continue; }
+      const m = writingMode(cs);
+      const horiz = axis === 'x' || (axis === 'inline' && !m.vertical) || (axis === 'block' && m.vertical);
+      if (scrollish(horiz ? cs.overflowX : cs.overflowY)) return n;
     }
     return g.document.documentElement;
   }
@@ -712,7 +715,7 @@
       return { start: 0, end: sg.max, pos: sg.pos, ranges: { scroll: [0, sg.max] }, view: false, sg };
     }
     const subject = st.subject;
-    const source = nearestScroller(subject);
+    const source = nearestScroller(subject, st.axis);
     if (!source) return null;
     const sg = sourceGeom(source, st.axis);
     if (!sg) return null;
@@ -831,7 +834,7 @@
       hidden(t, S, { progress: true, kind: 'view', source: null, subject, axis, inset, snap: undefined, snapTimer: false });
       return t;
     }
-    get source() { return nearestScroller(this[S].subject); }
+    get source() { return nearestScroller(this[S].subject, this[S].axis); }
     get subject() { return this[S].subject; }
     get startOffset() { const G = snapshot(this); return new g.CSSUnitValue(G ? G.start : 0, 'px'); }
     get endOffset() { const G = snapshot(this); return new g.CSSUnitValue(G ? G.end : 0, 'px'); }
