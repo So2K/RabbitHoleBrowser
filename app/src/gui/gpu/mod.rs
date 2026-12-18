@@ -27,6 +27,11 @@ pub mod plan;
 pub mod policy;
 pub mod window;
 
+#[cfg(target_os = "android")]
+mod egl;
+#[cfg(target_os = "android")]
+pub mod engine;
+
 pub use policy::{enabled, set_setting};
 
 /// Log a GPU presenter event (logcat tag `RabbitHole` through the Android

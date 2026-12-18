@@ -30,6 +30,8 @@ use super::scrollstats::{self, C as Stat};
 
 #[cfg(target_os = "android")]
 pub use native::{present, threaded};
+#[cfg(target_os = "android")]
+pub(crate) use native::{end_cpu, thread_cpu};
 
 #[cfg(target_os = "android")]
 mod native {
@@ -75,7 +77,7 @@ mod native {
 
     /// CPU time of the calling thread, to tell waiting from work in the
     /// lock and post counters (only while the statistics are on).
-    fn thread_cpu() -> Option<Duration> {
+    pub(crate) fn thread_cpu() -> Option<Duration> {
         if !scrollstats::on() {
             return None;
         }
@@ -85,7 +87,7 @@ mod native {
             .then(|| Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
     }
 
-    fn end_cpu(c: Stat, start: Option<Duration>) {
+    pub(crate) fn end_cpu(c: Stat, start: Option<Duration>) {
         if let (Some(a), Some(b)) = (start, thread_cpu()) {
             scrollstats::add(c, b.saturating_sub(a).as_micros() as u64);
         }
@@ -103,7 +105,7 @@ mod native {
     /// # Safety
     /// `native` must be a live `ANativeWindow` for the whole call.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn present_to(native: *mut c_void, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32, dirty: Option<DRect>) -> bool {
+    pub(crate) unsafe fn present_to(native: *mut c_void, canvas: &[u32], cw: usize, ch: usize, full: (usize, usize), origin: (usize, usize), bg: u32, dirty: Option<DRect>) -> bool {
         if canvas.len() < cw * ch {
             return false;
         }
@@ -145,7 +147,7 @@ mod native {
             // SAFETY: the locked buffer has `height` rows of `stride` 4-byte
             // pixels at `bits`, and `full` fits inside it.
             let window = unsafe { std::slice::from_raw_parts_mut(buf.bits as *mut u32, stride * buf.height as usize) };
-            compose_region(window, stride, (fw, fh), region, canvas, cw, ch, origin, bg, swizzle);
+            compose_region(window, stride, (fw, fh), region, canvas, cw, ch, origin, swizzle(bg), swizzle);
             scrollstats::add(Stat::UiWinBytes, (region.2.saturating_sub(region.0) * region.3.saturating_sub(region.1) * 4) as u64);
         }
         scrollstats::end(Stat::UiCopyUs, st);
@@ -176,6 +178,11 @@ mod native {
     /// `adb shell setprop debug.rabbithole.presentsync 1` presents on the
     /// UI thread instead (re-read every few seconds).
     pub fn threaded() -> bool {
+        // The GPU presenter owns the window's surface: the UI thread must
+        // not lock it.
+        if crate::gui::gpu::enabled() {
+            return true;
+        }
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
         static SYNC: AtomicBool = AtomicBool::new(false);
         static CHECKED: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -226,16 +233,49 @@ struct Job {
     /// What differs from the frame before it (`None`: everything), with the
     /// changes of any frame replaced before it was shown.
     dirty: Damage,
+    /// The GPU presenter was wanted when the frame was queued.
+    gpu: bool,
 }
 
 /// Copies a job to the window; false when nothing was posted.
 type PresentFn = fn(&Job) -> bool;
 
+/// What the present thread runs for each job.
+trait Sink {
+    /// Show the job; false when nothing was posted.
+    fn present(&mut self, job: &Job) -> bool;
+    /// The window is going away: give back anything tied to it.
+    fn release(&mut self) {}
+}
+
+impl Sink for PresentFn {
+    fn present(&mut self, job: &Job) -> bool {
+        self(job)
+    }
+}
+
+/// The CPU path, or the GPU one when asked for (Android).
 #[cfg(target_os = "android")]
-fn present_job(job: &Job) -> bool {
-    let Some(window) = &job.window else { return false };
-    // SAFETY: `window` holds a reference to the native window.
-    unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg, job.dirty) }
+#[derive(Default)]
+struct NativeSink(super::gpu::engine::Engine);
+
+#[cfg(target_os = "android")]
+impl Sink for NativeSink {
+    fn present(&mut self, job: &Job) -> bool {
+        let Some(window) = &job.window else { return false };
+        let input = super::gpu::engine::FrameInput { window: window.0, canvas: &job.canvas, size: job.size, full: job.full, origin: job.origin, bg: job.bg, dirty: job.dirty };
+        let cpu = |dirty: present_damage::Damage| {
+            // The CPU path keeps its own opt-in for presenting with damage.
+            let dirty = if present_damage::enabled() { dirty } else { None };
+            // SAFETY: `window` holds a reference to the native window.
+            unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg, dirty) }
+        };
+        self.0.present(&input, job.gpu, cpu)
+    }
+
+    fn release(&mut self) {
+        self.0.release();
+    }
 }
 
 #[derive(Default)]
@@ -251,6 +291,11 @@ struct Slots {
     /// A frame could not be posted (no surface, or another format): the UI
     /// presents the next one itself.
     failed: bool,
+    /// The UI asks the present thread to give back whatever it holds of the
+    /// native window (the GPU surface), before the window goes away.
+    release_requested: bool,
+    /// The GPU presenter may hold the window: a release is needed.
+    gpu_used: bool,
 }
 
 struct Shared {
@@ -286,16 +331,22 @@ pub struct Presenter {
 
 impl Presenter {
     fn shared(&mut self, redraw: fn()) -> Arc<Shared> {
-        #[cfg(target_os = "android")]
-        let present: PresentFn = present_job;
+        let no_thread = &mut self.no_thread;
         #[cfg(all(test, not(target_os = "android")))]
         let present: PresentFn = self.present.expect("test present function");
-        let no_thread = &mut self.no_thread;
         self.shared.get_or_insert_with(|| {
             let shared = Arc::new(Shared { slots: Mutex::default(), work: Condvar::new(), idle: Condvar::new() });
             let worker = shared.clone();
             // Without the thread every frame is presented by the UI.
-            *no_thread = std::thread::Builder::new().name("rh-present".into()).spawn(move || run(&worker, redraw, present)).is_err();
+            *no_thread = std::thread::Builder::new()
+                .name("rh-present".into())
+                .spawn(move || {
+                    #[cfg(target_os = "android")]
+                    run(&worker, redraw, NativeSink::default());
+                    #[cfg(all(test, not(target_os = "android")))]
+                    run(&worker, redraw, present);
+                })
+                .is_err();
             shared
         }).clone()
     }
@@ -373,18 +424,22 @@ impl Presenter {
             return false;
         }
         let size = (canvas.width as usize, canvas.height as usize);
-        let dirty = if present_damage::enabled() {
+        // The GPU presenter always works from damage (the upload is the cost it
+        // saves); the CPU path keeps its opt-in.
+        let gpu = super::gpu::enabled();
+        let dirty = if present_damage::enabled() || gpu {
             let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
             self.tracker.diff(&canvas.data, size.0, size.1, key)
         } else {
             None
         };
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty };
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
             job.dirty = if old.size == job.size { present_damage::union(job.dirty, old.dirty) } else { None };
         }
+        slots.gpu_used |= gpu;
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
                 scrollstats::count(Stat::UiDropped);
@@ -423,6 +478,19 @@ impl Presenter {
                 }
                 slots = shared.idle.wait_timeout(slots, left).unwrap_or_else(|e| e.into_inner()).0;
             }
+            // The native window goes away after this: the GPU surface made
+            // for it is destroyed first, by the present thread.
+            if release && slots.gpu_used {
+                slots.release_requested = true;
+                shared.work.notify_one();
+                while slots.release_requested {
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    slots = shared.idle.wait_timeout(slots, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+            }
             slots.waiting = false;
             std::mem::take(&mut slots.spare)
         };
@@ -448,7 +516,7 @@ fn take_buffer(canvas: &mut Canvas, mut buffer: Vec<u32>) {
     canvas.data = buffer;
 }
 
-fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
+fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
     // Whether the frame before was posted: a window that missed one is
     // written whole.
     let mut last_posted = true;
@@ -456,6 +524,14 @@ fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
         let mut job = {
             let mut slots = shared.slots();
             loop {
+                if slots.release_requested {
+                    // Not while a frame is pending: the UI drained them first.
+                    sink.release();
+                    slots.release_requested = false;
+                    slots.gpu_used = false;
+                    last_posted = false;
+                    shared.idle.notify_all();
+                }
                 if let Some(job) = slots.pending.take() {
                     slots.busy = true;
                     break job;
@@ -466,7 +542,7 @@ fn run(shared: &Shared, redraw: fn(), present: PresentFn) {
         if !last_posted {
             job.dirty = None;
         }
-        let posted = present(&job);
+        let posted = sink.present(&job);
         last_posted = posted;
         let Job { window, canvas, .. } = job;
         drop(window);
