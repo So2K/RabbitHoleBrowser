@@ -21,7 +21,11 @@ fn pointer_capture_arguments(realm: &mut Realm, this: &Value, args: &[Value], op
         return Err(realm.throw_type_error("The pointerId argument is required."));
     };
     let id = rabbithole_js::value::to_int32(realm.to_number(id.clone())?);
-    Ok((node, id == crate::events::MOUSE_POINTER_ID))
+    let active = id == crate::events::MOUSE_POINTER_ID || {
+        let frame = frame_id_of(node.doc);
+        (node.doc == 0 || frame.is_some()) && with_env(|env| env.pointer_active(frame, id))
+    };
+    Ok((node, active))
 }
 
 fn set_pointer_capture(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
