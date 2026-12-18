@@ -195,6 +195,21 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
     }
 }
 
+/// Shorthands that serialize from a fixed list of longhands, with the
+/// initial value of each (None: always written).
+fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
+    Some(match name {
+        "overflow" => &[("overflow-x", None), ("overflow-y", None)],
+        "outline" => &[("outline-width", Some("medium")), ("outline-style", Some("none")), ("outline-color", Some("currentcolor"))],
+        "list-style" => &[("list-style-position", Some("outside")), ("list-style-image", Some("none")), ("list-style-type", Some("disc"))],
+        _ => return None,
+    })
+}
+
+fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
+    ["overflow", "outline", "list-style"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+}
+
 /// The longhands of a box shorthand: four sides (top, right, bottom,
 /// left) or two flow-relative ones (start, end).
 fn box_longhands(name: &str) -> Option<&'static [&'static str]> {
@@ -496,6 +511,30 @@ impl DeclList {
         gaps::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
     }
 
+    /// A simple shorthand (overflow, outline, list-style) from its longhands.
+    fn simple_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        let longhands = simple_longhands(prop)?;
+        let values: Vec<(&str,bool)> = longhands.iter().map(|(l,_)| self.direct(l)).collect::<Option<_>>()?;
+        let important = values[0].1;
+        if values.iter().any(|(_,imp)| *imp != important) { return None; }
+        if values.iter().any(|(v,_)| css_wide(v) || v.contains("var(")) {
+            let first = values[0].0;
+            return (css_wide(first) && values.iter().all(|(v,_)| *v == first)).then(|| (first.to_string(), important));
+        }
+        let text = if prop == "overflow" {
+            if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
+        } else {
+            let mut parts: Vec<&str> = Vec::new();
+            for ((v,_),(_,initial)) in values.iter().zip(longhands) {
+                if initial.is_some_and(|i| i.eq_ignore_ascii_case(v)) { continue; }
+                parts.push(v);
+            }
+            if parts.is_empty() { parts.push(values[1 - usize::from(prop == "list-style")].0); }
+            parts.join(" ")
+        };
+        Some((text, important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -519,6 +558,9 @@ impl DeclList {
             return shorthand;
         }
         if let Some(shorthand) = self.gap_shorthand(prop) {
+            return shorthand;
+        }
+        if let Some(shorthand) = self.simple_shorthand(prop) {
             return shorthand;
         }
         if let Some([a,b]) = paired_longhands(prop) {
@@ -583,6 +625,17 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            if let Some(shorthand) = simple_shorthand_of(property) {
+                if let Some((v,_)) = self.simple_shorthand(shorthand).filter(|(_,imp)| imp == important) {
+                    done.extend(simple_longhands(shorthand).unwrap_or(&[]).iter().map(|(n,_)| *n));
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str(shorthand);
+                    out.push_str(": "); out.push_str(&v);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    continue;
+                }
+            }
             if let Some(shorthand) = box_shorthand_of(property) {
                 if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
@@ -626,9 +679,11 @@ impl DeclList {
         let grid = rabbithole_style::props::grid_css::longhands(prop);
         let sides = box_longhands(prop);
         let border = border_sides(prop);
+        let simple = simple_longhands(prop);
         let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
         self.items.retain(|(k,_,_)| k != prop && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
+            && !simple.is_some_and(|l| l.iter().any(|(n,_)| *n == k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
 }
@@ -3012,6 +3067,9 @@ fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
         let key = realm.to_property_key(arg(args, 1))?;
         return realm.get(arg(args, 0), key);
     };
+    if key == "parentRule" {
+        return Ok(Value::Null);
+    }
     match key.as_str() {
         "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
             return realm.get_str(arg(args, 0), &key);
@@ -3030,7 +3088,22 @@ fn cs_has(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(key_of(realm, args).is_some_and(|k| rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&k)))))
 }
 
-fn cs_set(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+fn cs_read_only(realm: &mut Realm) -> Value {
+    crate::misc::dom_exception(realm, "NoModificationAllowedError", "These styles are computed, and therefore read-only.")
+}
+
+/// `setProperty` / `removeProperty` on a computed style: always read-only.
+fn cs_set(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Err(cs_read_only(realm))
+}
+
+/// The proxy `set` trap: CSS properties are read-only, anything else is ignored.
+fn cs_set_trap(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(key) = key_of(realm, args) {
+        if key == "cssText" || rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&key)) {
+            return Err(cs_read_only(realm));
+        }
+    }
     Ok(Value::Bool(false))
 }
 
@@ -3489,7 +3562,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);
     realm.define_method(target, "setProperty", 2, cs_set);
-    realm.define_method(target, "removeProperty", 1, cs_empty);
+    realm.define_method(target, "removeProperty", 1, cs_set);
     if pseudo_invalid {
         realm.define_method(target, "item", 1, cs_empty);
         realm.define_property(target, "length", Value::Number(0.0), 0);
@@ -3499,7 +3572,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     }
     realm.define_property(target, "cssText", Value::str(""), 0);
     let _ = cs_zero;
-    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set), ("has", cs_has)]))
+    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
 }
 
 // ---------------------------------------------------------------- matchMedia
@@ -3697,25 +3770,35 @@ fn push_escaped_ident(out: &mut String, name: &str) {
 }
 
 fn css_escape(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
+    Ok(Value::str(&escape_css_identifier(&s)))
+}
+
+/// CSS.escape: serialize an identifier (CSSOM "serialize an identifier").
+fn escape_css_identifier(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
+    for (i, &c) in chars.iter().enumerate() {
         if c == '\0' {
             out.push('\u{fffd}');
-        } else if c.is_ascii_control() {
+        } else if c.is_ascii_control()
+            || (i == 0 && c.is_ascii_digit())
+            || (i == 1 && c.is_ascii_digit() && chars[0] == '-')
+        {
             out.push_str(&format!("\\{:x} ", c as u32));
+        } else if i == 0 && c == '-' && chars.len() == 1 {
+            out.push_str("\\-");
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
-            if i == 0 && c.is_ascii_digit() {
-                out.push_str(&format!("\\{:x} ", c as u32));
-            } else {
-                out.push(c);
-            }
+            out.push(c);
         } else {
             out.push('\\');
             out.push(c);
         }
     }
-    Ok(Value::str(&out))
+    out
 }
 
 pub(crate) fn install(realm: &mut Realm) {
