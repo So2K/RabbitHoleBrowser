@@ -1210,11 +1210,26 @@ fn flex_border_box_image_with_only_a_height_keeps_that_border_box_height() {
     // 30px border-box tall with 1+3px vertical padding: the content is 26px,
     // so a 1:1 image is 26 + 2 + 4 = 32px wide, and stays 30px tall.
     let fx = Fx::new(
-        "<div id=c><img id=a width=16 height=16></div>",
+        "<div id=c><img id=a src=x></div>",
         "body { margin: 0 } #c { display: flex; width: 40px; height: 40px; align-items: flex-start }
          #a { box-sizing: border-box; padding: 1px 2px 3px 4px; height: 30px; min-width: 0; min-height: 0 }",
     );
-    let t = fx.layout();
+    let mut images = HashMap::new();
+    images.insert(fx.doc.element_by_id("a").unwrap(), std::sync::Arc::new(rabbithole_gfx::Image::new(16, 16, vec![200u8; 16 * 16 * 4])));
+    let bgs = HashMap::new();
+    let scrolls = HashMap::new();
+    let ctx = LayoutContext {
+        doc: &fx.doc,
+        styles: &fx.styles,
+        fonts: &fx.fonts,
+        images: &images,
+        background_images: &bgs,
+        scroll_offsets: &scrolls,
+        page_scroll: (0.0, 0.0),
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+    };
+    let t = layout(&ctx);
     assert_near!(fx.by_id(&t, "a").rect.w, 32.0);
     assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
 }
