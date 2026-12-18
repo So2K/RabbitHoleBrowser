@@ -115,7 +115,7 @@ pub struct Settings {
     pub cookie_consent: ConsentMode,
     /// Show memory, CPU and frame rate over the page (off by default).
     pub performance_overlay: bool,
-    /// Tiled rendering (experimental, off by default). `RH_TILES` /
+    /// Tiled rendering (experimental, on by default). `RH_TILES` /
     /// `debug.rabbithole.tiles` set to 0 or 1 overrides it.
     pub tiled_rendering: bool,
 }
@@ -139,7 +139,7 @@ impl Default for Settings {
             smooth_scrolling: true,
             cookie_consent: ConsentMode::Off,
             performance_overlay: false,
-            tiled_rendering: false,
+            tiled_rendering: true,
         }
     }
 }
@@ -262,12 +262,12 @@ mod tests {
             smooth_scrolling: false,
             cookie_consent: ConsentMode::Reject,
             performance_overlay: true,
-            tiled_rendering: true,
+            tiled_rendering: false,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
         assert_eq!(Settings::parse(""), Settings::default());
-        assert!(!Settings::default().tiled_rendering, "tiled rendering is off by default");
-        assert!(Settings::default().serialize().contains("tiled_rendering=0\n"));
+        assert!(Settings::default().tiled_rendering, "tiled rendering is on by default");
+        assert!(Settings::default().serialize().contains("tiled_rendering=1\n"));
         assert!(Settings::parse("tiled_rendering=1").tiled_rendering);
         assert!(!Settings::parse("tiled_rendering=0\nimages=1").tiled_rendering);
         let p = Settings::parse("javascript=0\nimages=0\nbogus=1");

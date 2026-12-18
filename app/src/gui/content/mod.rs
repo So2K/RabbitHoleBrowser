@@ -110,7 +110,7 @@ impl ContentSettings {
             download_dir: std::env::temp_dir(),
             ask_download: false,
             consent: crate::autocookies::ConsentPolicy::default(),
-            tiles: false,
+            tiles: true,
         }
     }
 }

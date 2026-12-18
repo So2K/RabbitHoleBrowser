@@ -1,8 +1,8 @@
-//! Switches of the tiled raster work (phase 1), off by default.
+//! Switches of the tiled raster work (phase 1), on by default.
 //!
-//! Desktop: `RH_TILES=1` turns the tiles work on and `RH_TILES_NO_<FEATURE>=1`
+//! Desktop: `RH_TILES=0` turns the tiles work off (`RH_TILES=1` forces it on) and `RH_TILES_NO_<FEATURE>=1`
 //! turns one feature off again. Android (`adb shell setprop`):
-//! `debug.rabbithole.tiles` = 1 and `debug.rabbithole.tno_<feature>` = 1
+//! `debug.rabbithole.tiles` = 0 or 1 and `debug.rabbithole.tno_<feature>` = 1
 //! (lowercase; names stay under the 31 character property limit). Opt-in
 //! features use `RH_TILES_<FEATURE>=1` / `debug.rabbithole.ton_<feature>` = 1.
 //! Answers are read once and kept for the life of the process; tests can force
@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 static OVERRIDE: AtomicU8 = AtomicU8::new(0);
-static SETTING: AtomicBool = AtomicBool::new(false);
+static SETTING: AtomicBool = AtomicBool::new(true);
 
 #[cfg(target_os = "android")]
 fn property_is_one(name: &str) -> bool {
