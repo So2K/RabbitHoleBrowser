@@ -1281,3 +1281,15 @@ fn flex_wrap_reverse_puts_the_baseline_group_against_the_far_edge() {
     assert_near!(fx.by_id(&t, "b").rect.y, 30.0);
     assert_near!(fx.by_id(&t, "a").rect.y, 50.0);
 }
+
+#[test]
+fn flex_scroll_container_baseline_stays_inside_its_border_box() {
+    let fx = Fx::new(
+        "<div id=c><div style='width:10px;height:100px'></div></div>",
+        "body { margin: 0 } #c { display: inline-flex; overflow: hidden; height: 40px; align-items: center }",
+    );
+    let t = fx.layout();
+    let c = fx.by_id(&t, "c");
+    let baseline = c.first_baseline().expect("baseline");
+    assert!(baseline >= c.rect.y - 0.01 && baseline <= c.rect.bottom() + 0.01, "{baseline} outside {:?}", c.rect);
+}
