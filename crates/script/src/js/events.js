@@ -132,6 +132,18 @@
     defaults(TouchEvent, { touches: () => touchList([]), targetTouches: () => touchList([]), changedTouches: () => touchList([]), altKey: false, metaKey: false, ctrlKey: false, shiftKey: false });
     hidden(TouchEvent.prototype, 'getModifierState', modifierState);
     N.registerProto('TouchEvent', TouchEvent.prototype);
+    // Native touch events: rows are [identifier, target, clientX, clientY,
+    // pageX, pageY, screenX, screenY, radiusX, radiusY, rotationAngle, force].
+    N.setFactory('touchEvent', function (touches, targetTouches, changedTouches) {
+      const make = (rows) => touchList(Array.from(rows, (d) => new Touch({
+        identifier: d[0], target: d[1], clientX: d[2], clientY: d[3], pageX: d[4], pageY: d[5],
+        screenX: d[6], screenY: d[7], radiusX: d[8], radiusY: d[9], rotationAngle: d[10], force: d[11],
+      })));
+      const set = (k, v) => Object.defineProperty(this, k, { value: v, enumerable: true, configurable: true });
+      set('touches', make(touches));
+      set('targetTouches', make(targetTouches));
+      set('changedTouches', make(changedTouches));
+    });
     define('TouchEvent', TouchEvent);
     void Native;
   }

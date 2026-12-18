@@ -81,6 +81,9 @@ pub trait HostEnv {
         let (sx, sy) = self.scroll();
         Some((x + sx - rect.x - border.0, y + sy - rect.y - border.1))
     }
+    /// Is `id` the pointerId of an active pointer (the mouse, or a touch
+    /// contact in progress) in this document or a bridged frame?
+    fn pointer_active(&mut self, _frame: Option<u64>, id: i32) -> bool { id == 1 }
     /// The mouse's requested capture target in this document or a bridged frame.
     fn pending_pointer_capture(&mut self, _frame: Option<u64>) -> Option<NodeId> { None }
     /// Set a capture target in the document receiving the active press.

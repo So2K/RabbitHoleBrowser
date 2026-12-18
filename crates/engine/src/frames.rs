@@ -413,7 +413,7 @@ impl Frames {
         self.children.iter().find(|f| f.node == node)
     }
 
-    fn index_after_callback(&self, index: usize, id: u64) -> Option<usize> {
+    pub(crate) fn index_after_callback(&self, index: usize, id: u64) -> Option<usize> {
         if self.children.get(index).is_some_and(|frame| frame.id == id) {
             return Some(index);
         }
@@ -872,6 +872,7 @@ impl Engine {
     pub(crate) fn with_child<R>(&self, page: &mut Page, i: usize, f: impl FnOnce(&mut Page) -> R) -> Option<R> {
         let id = page.frames.children.get(i)?.id;
         let mut child = page.frames.children.get_mut(i)?.page.take()?;
+        child.pointer.touch_compat = page.pointer.touch_compat;
         let r = {
             let _g = AncestorGuard::push(page);
             let _detached = DetachedFrameGuard::push(&mut child);
@@ -1011,7 +1012,7 @@ impl Engine {
         Self::child_index(page, node).is_some()
     }
 
-    fn child_index(page: &Page, node: NodeId) -> Option<usize> {
+    pub(crate) fn child_index(page: &Page, node: NodeId) -> Option<usize> {
         page.frames.children.iter().position(|c| c.node == node)
     }
 }
@@ -1043,7 +1044,7 @@ impl Page {
 
     /// The child frame (iframe element, child page) at viewport point
     /// `(x, y)`, with the point in the child's viewport coordinates.
-    fn frame_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
+    pub(crate) fn frame_at_viewport(&self, x: f32, y: f32) -> Option<(NodeId, f32, f32)> {
         let node = self.node_at_viewport(x, y)?;
         let f = self.frames.get(node)?;
         if f.script_only {
@@ -2266,7 +2267,7 @@ impl Engine {
 
     /// Apply what a child frame's scripts asked for: navigations load in
     /// the frame, new windows and dialogs go to the embedder.
-    fn frame_side_effects(&self, page: &mut Page, node: NodeId, o: ScriptOutcome, out: &mut ScriptOutcome) {
+    pub(crate) fn frame_side_effects(&self, page: &mut Page, node: NodeId, o: ScriptOutcome, out: &mut ScriptOutcome) {
         out.new_windows.extend(o.new_windows);
         out.dialogs.extend(o.dialogs);
         if let Some(nav) = o.navigation {
