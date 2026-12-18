@@ -1246,12 +1246,19 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
     let mut wide: Option<Vars> = None;
     for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
         // (Cheap check first: the declaration itself is a keyword.)
-        if wide_keyword(rabbithole_css::function::trim(&m.decl.value)).is_none() || registry.contains_key(&m.decl.name) {
+        let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+        if (wide_keyword(rabbithole_css::function::trim(&m.decl.value)).is_none() && !uses_var) || registry.contains_key(&m.decl.name) {
             continue;
         }
         let name = m.decl.name.as_str();
         let Some(current) = vars.get(name) else { continue };
-        let Some(keyword) = wide_keyword(rabbithole_css::function::trim(current)) else { continue };
+        // (A keyword left after substitution counts as written.)
+        let keyword = wide_keyword(rabbithole_css::function::trim(current)).or_else(|| {
+            let uses = current.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+            let value = if uses { resolve_custom_property(name, &vars)? } else { return None };
+            wide_keyword(rabbithole_css::function::trim(&value))
+        });
+        let Some(keyword) = keyword else { continue };
         let target = match keyword {
             Wide::Initial => None,
             Wide::Inherit | Wide::Unset => parent_vars.get(name),
@@ -2583,7 +2590,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
 rabbithole_tls::thread_local! {
     /// Custom properties being resolved (innermost last), and the cycle
     /// being unwound: its first member.
-    static RESOLVING: std::cell::RefCell<(Vec<String>, Option<String>)> = std::cell::RefCell::new((Vec::new(), None));
+    static RESOLVING: std::cell::RefCell<(Vec<String>, Option<usize>)> = std::cell::RefCell::new((Vec::new(), None));
 }
 
 enum Resolved {
@@ -2597,8 +2604,8 @@ enum Resolved {
 fn resolve_variable(name: &str, value: &[Token], vars: &Vars, depth: u32) -> Resolved {
     let looping = RESOLVING.with(|r| {
         let mut r = r.borrow_mut();
-        if r.0.iter().any(|n| n == name) {
-            r.1 = Some(name.to_string());
+        if let Some(at) = r.0.iter().position(|n| n == name) {
+            r.1 = Some(r.1.map_or(at, |h| h.min(at)));
             true
         } else {
             r.0.push(name.to_string());
@@ -2611,11 +2618,12 @@ fn resolve_variable(name: &str, value: &[Token], vars: &Vars, depth: u32) -> Res
     let result = substitute_value(value, vars, depth + 1, None);
     RESOLVING.with(|r| {
         let mut r = r.borrow_mut();
+        let at = r.0.len() - 1;
         r.0.pop();
         match result {
             Some(v) => Resolved::Value(v),
-            None => match r.1.clone() {
-                Some(start) if start == name => {
+            None => match r.1 {
+                Some(start) if start == at => {
                     r.1 = None;
                     Resolved::Invalid
                 }
@@ -2649,6 +2657,8 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
         return None;
     }
     let mut out = Vec::with_capacity(value.len());
+    // A cycle was met: keep scanning for the others, but nothing comes out.
+    let mut poisoned = false;
     let mut i = 0;
     while i < value.len() {
         match &value[i] {
@@ -2756,12 +2766,13 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                         Some(value) => match resolve_variable(&name, value, vars, depth) {
                             Resolved::Value(v) => Some(v),
                             Resolved::Invalid => None,
-                            Resolved::Cycle => return None,
+                            Resolved::Cycle => { poisoned = true; None }
                         },
                         None => None,
                     },
                 };
                 match variable {
+                    _ if poisoned => {}
                     Some(value) => out.extend(value),
                     None => match fallback {
                         Some(fb) => {
@@ -2792,6 +2803,9 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 i += 1;
             }
         }
+    }
+    if poisoned {
+        return None;
     }
     if evaluation.is_some() {
         out.dedup_by(|a, b| *a == Token::Whitespace && *b == Token::Whitespace);
