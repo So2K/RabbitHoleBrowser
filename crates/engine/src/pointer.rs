@@ -49,6 +49,12 @@ pub struct PointerState {
     /// Last viewport position of the pointer, for hover refreshes after
     /// the layout or tree changes under a still pointer.
     last_pos: Option<(f32, f32)>,
+    /// What the last frame-driven refresh looked at: layout generation,
+    /// scroll offset and the over target's state. The next one only hit-tests
+    /// when it differs.
+    refresh_key: Option<(u64, u32, u32, bool)>,
+    /// Hit-tests done by frame-driven refreshes (idle frames do none).
+    pub frame_refreshes: u32,
     /// Element of the last press: keyboard scrolling starts there when
     /// nothing is focused (browsers' "scroll target").
     pub scroll_target: Option<NodeId>,
@@ -964,6 +970,20 @@ impl Engine {
             return;
         }
         if page.pointer.tracks_capture(&page.doc) || page.pointer.frame_hover.is_some() || page.pointer.frame_press.is_some() {
+            return;
+        }
+        if layout_only {
+            let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
+            let key = (page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state);
+            if page.pointer.refresh_key == Some(key) {
+                return;
+            }
+            page.pointer.frame_refreshes += 1;
+            let target = pointer_target(page, x, y);
+            self.update_pointer_hover_for(page, out, target, x, y, m, layout_only);
+            // Listeners may have changed the page: look again next frame.
+            let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
+            page.pointer.refresh_key = Some((page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state));
             return;
         }
         let target = pointer_target(page, x, y);

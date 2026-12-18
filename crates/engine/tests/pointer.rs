@@ -836,3 +836,20 @@ fn clicks_are_pointer_events() {
         r.join()"#);
     assert_eq!(result, "PointerEvent,-1,");
 }
+
+#[test]
+fn idle_frames_do_not_hit_test_under_a_resting_pointer() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    let _ = e.tick(&mut page);
+    let after_first = page.pointer.frame_refreshes;
+    for _ in 0..20 {
+        let _ = e.tick(&mut page);
+    }
+    assert_eq!(page.pointer.frame_refreshes, after_first, "idle ticks must not hit-test");
+    // A change of the page makes the next frame look again.
+    eval(&e, &mut page, "document.getElementById('child').style.height = '10px'; ''");
+    let _ = e.tick(&mut page);
+    assert!(page.pointer.frame_refreshes > after_first);
+}
