@@ -268,10 +268,18 @@ impl ShapedRun {
                 }
                 RunSeg::Units { face, start, run } => {
                     let scale = size / run.upem.max(1.0);
-                    for g in &run.glyphs {
+                    // Letter spacing goes after the last glyph of a cluster
+                    // (a base and its marks), so it never moves a mark off
+                    // its base.
+                    let mut visible = false;
+                    for (gi, g) in run.glyphs.iter().enumerate() {
                         let mut adv = g.x_advance as f32 * scale;
-                        if adv != 0.0 {
-                            adv += letter_spacing;
+                        visible |= adv != 0.0;
+                        if run.glyphs.get(gi + 1).is_none_or(|n| n.cluster != g.cluster) {
+                            if visible {
+                                adv += letter_spacing;
+                            }
+                            visible = false;
                         }
                         out.push(ShapedGlyph { font: FontId(*face), glyph: g.glyph, x, advance: adv, dx: g.x_offset as f32 * scale, dy: g.y_offset as f32 * scale, byte_index: start + g.cluster as usize });
                         x += adv;
@@ -427,7 +435,19 @@ pub fn is_zero_width(ch: char) -> bool {
 /// zero-width formatting characters (ZWSP, joiners, bidi controls ...) take
 /// none. Layout and painting both use this count.
 pub fn letter_spaced_chars(text: &str) -> usize {
-    text.chars().filter(|&c| !is_zero_width(c)).count()
+    text.chars().filter(|&c| !is_zero_width(c) && !is_combining(c)).count()
+}
+
+/// A combining mark or variation selector: it belongs to the cluster of
+/// the character before it, so `letter-spacing` does not follow it.
+pub fn is_combining(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x05BF | 0x05C1 | 0x05C2 | 0x05C4 | 0x05C5 | 0x05C7
+            | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7 | 0x06E8 | 0x06EA..=0x06ED
+            | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F | 0xFE20..=0xFE2F | 0xE0100..=0xE01EF
+    )
 }
 
 pub(crate) fn fontdue_settings_at(collection_index: u32) -> fontdue::FontSettings {
@@ -1244,11 +1264,15 @@ impl FontContext {
                 run.char_indices().collect()
             };
             let mut glyphs = Vec::with_capacity(chars.len());
-            for (bi, ch) in chars {
+            for (k, &(bi, ch)) in chars.iter().enumerate() {
                 let glyph = face.metrics.lookup_glyph_index(ch);
                 let kern = prev.and_then(|pg| face.metrics.horizontal_kern_indexed(pg, glyph, upem));
                 let adv = face.metrics.metrics_indexed(glyph, upem).advance_width;
-                glyphs.push(PlainGlyph { glyph, kern, adv, spaced: !is_zero_width(ch), byte: start + bi });
+                // The spacing follows the last character of a cluster: the
+                // base itself when the marks come before it (right to left).
+                let ends_cluster = seg_rtl || chars.get(k + 1).is_none_or(|n| !is_combining(n.1));
+                let spaced = !is_zero_width(ch) && ends_cluster && (!seg_rtl || !is_combining(ch));
+                glyphs.push(PlainGlyph { glyph, kern, adv, spaced, byte: start + bi });
                 prev = Some(glyph);
             }
             out.push(RunSeg::Plain { face: face_idx, upem, glyphs });
@@ -1573,6 +1597,18 @@ mod tests {
         assert_eq!(pick(140), expanded, "inside a range");
         assert_eq!(pick(200), expanded);
         assert_eq!(fc.select_family(&family, Family::Sans, 400, false), normal);
+    }
+
+    #[test]
+    fn letter_spacing_follows_the_cluster() {
+        assert_eq!(letter_spaced_chars("e\u{301}x\u{200B}"), 2);
+        let fc = FontContext::new();
+        let f = fc.select(Family::Sans, 400, false);
+        let glyphs = fc.shape(f, 16.0, "e\u{301}e", 5.0);
+        let plain = fc.shape(f, 16.0, "e\u{301}e", 0.0);
+        let total = |g: &[ShapedGlyph]| g.last().map(|g| g.x + g.advance).unwrap();
+        // Two clusters: the mark adds no spacing of its own.
+        assert!((total(&glyphs) - total(&plain) - 10.0).abs() < 0.01, "{} vs {}", total(&glyphs), total(&plain));
     }
 
     #[test]
