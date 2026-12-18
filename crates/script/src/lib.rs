@@ -1526,6 +1526,14 @@ impl ScriptHost {
         })
     }
 
+    /// Content Security Policy for a `javascript:` URL navigation started
+    /// by element `node` (a click on a link): reports violations; returns
+    /// whether it must not run.
+    pub fn csp_blocks_javascript_url(&mut self, env: &mut dyn HostEnv, node: NodeId, url: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| crate::csp::blocks_javascript_url(realm, n, url))
+    }
+
     /// Report the Content Security Policy violations of a request for
     /// `url` made by element `node` (`effective`: its effective directive,
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.

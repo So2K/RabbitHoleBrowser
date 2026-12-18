@@ -1167,6 +1167,14 @@ impl Realm {
         Err(self.new_error("RangeError", message))
     }
 
+    /// The script file, line and column the innermost running JavaScript
+    /// frame whose file satisfies `wanted` is at.
+    pub fn current_position(&self, wanted: impl Fn(&str) -> bool) -> Option<(String, u32, u32)> {
+        let f = self.frames.iter().rev().find(|f| wanted(&f.code().filename))?;
+        let pos = f.code().position_at(f.pc.saturating_sub(1));
+        Some((f.code().filename.to_string(), pos.line as u32, pos.column as u32))
+    }
+
     /// Render a stack trace from the current frames.
     pub fn build_stack_string(&self, kind: &str, message: &str) -> String {
         let mut s = if message.is_empty() { kind.to_string() } else { format!("{}: {}", kind, message) };

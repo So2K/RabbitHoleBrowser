@@ -2727,6 +2727,28 @@ impl Engine {
         (out, outcome)
     }
 
+    /// Content Security Policy for a `javascript:` link `node` of `page`:
+    /// reports violations; whether the navigation must not run.
+    pub fn csp_blocks_javascript_url(&self, page: &mut Page, node: NodeId, url: &str) -> bool {
+        if crate::page_csp(page).is_empty() {
+            return false;
+        }
+        let Some(mut host) = page.script.host.take() else {
+            let h = self.new_script_host(page);
+            page.script.host = Some(h);
+            return self.csp_blocks_javascript_url(page, node, url);
+        };
+        let blocked = {
+            let mut env = EngineEnv { engine: self, page };
+            host.csp_blocks_javascript_url(&mut env, node, url)
+        };
+        page.script.host = Some(host);
+        if blocked {
+            let _ = self.settle(page, false);
+        }
+        blocked
+    }
+
     /// After script activity: restyle if the DOM changed and collect
     /// side effects.
     pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {

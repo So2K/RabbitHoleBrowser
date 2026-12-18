@@ -273,6 +273,23 @@ pub(crate) fn blocks_inline_handler(realm: &mut Realm, n: NodeRef, source: &str)
     blocked
 }
 
+/// Check a `javascript:` URL navigation started from `n` (`script-src-elem`
+/// as an inline check of the whole URL). Reports violations at `n`; returns
+/// whether it must not run.
+pub(crate) fn blocks_javascript_url(realm: &mut Realm, n: NodeRef, url: &str) -> bool {
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let hash = |alg: &str| digest_base64(alg, url.as_bytes());
+    let violations = csp::check_javascript_url(&policies, &hash);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report_inline(realm, v, n, url);
+    }
+    blocked
+}
+
 /// The base64 digest of `bytes` for "sha256", "sha384" or "sha512".
 pub fn digest_base64(alg: &str, bytes: &[u8]) -> Option<String> {
     use ring::digest;
@@ -347,6 +364,12 @@ fn report(realm: &mut Realm, violation: &Violation, blocked: &Url, target: Optio
     let mut u = blocked.without_fragment();
     u.username.clear();
     u.password.clear();
+    // Reports name a WebSocket URL by its HTTP counterpart (CSP3 §2.4.2).
+    match u.scheme.as_str() {
+        "ws" => u.scheme = "http".to_string(),
+        "wss" => u.scheme = "https".to_string(),
+        _ => {}
+    }
     report_with_uri(realm, violation, blocked, &u.to_string(), "", target);
 }
 
@@ -358,6 +381,11 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
     if !ctor.is_object() {
         return;
     }
+    let at = realm.current_position(|file| !file.starts_with("rabbithole:")).map(|(file, line, column)| {
+        // Code without a URL of its own (inline scripts, handlers) is the document's.
+        let file = if rabbithole_net::Url::parse_absolute(&file).is_some() { file } else { document_url.to_string() };
+        csp::Location { file: csp::source_file_of(&file), line, column }
+    });
     let init = Value::Object(realm.new_object());
     let strip = |u: &Url| {
         let mut u = u.without_fragment();
@@ -365,7 +393,7 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         u.password.clear();
         u.to_string()
     };
-    let fields: [(&str, Value); 13] = [
+    let fields: [(&str, Value); 14] = [
         ("bubbles", Value::Bool(true)),
         ("composed", Value::Bool(true)),
         ("documentURI", Value::str(&strip(&document_url))),
@@ -374,11 +402,12 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
         ("violatedDirective", Value::str(&violation.effective_directive)),
         ("effectiveDirective", Value::str(&violation.effective_directive)),
         ("originalPolicy", Value::str(&violation.original_policy)),
-        ("sourceFile", Value::str("")),
+        ("sourceFile", Value::str(at.as_ref().map_or("", |l| l.file.as_str()))),
         ("sample", Value::str(sample)),
         ("disposition", Value::str(if violation.report_only { "report" } else { "enforce" })),
         ("statusCode", Value::Number(if document_url.is_http() { 200.0 } else { 0.0 })),
-        ("lineNumber", Value::Number(0.0)),
+        ("lineNumber", Value::Number(at.as_ref().map_or(0.0, |l| l.line as f64))),
+        ("columnNumber", Value::Number(at.as_ref().map_or(0.0, |l| l.column as f64))),
     ];
     for (key, value) in fields {
         let _ = realm.set_str(init.clone(), key, value);
@@ -398,12 +427,12 @@ fn report_with_uri(realm: &mut Realm, violation: &Violation, _blocked: &Url, blo
     // The Reporting API: the report reaches this global's observers, and
     // (from a window) the endpoint a `report-to` directive names.
     let status = if document_url.is_http() { 200 } else { 0 };
-    let body = rabbithole_net::reporting::csp_violation_body_json(violation, &document_uri, blocked_uri, sample, status);
+    let body = rabbithole_net::reporting::csp_violation_body_json_at(violation, &document_uri, blocked_uri, sample, status, at.as_ref());
     crate::reporting::generate(realm, "csp-violation", &document_uri, &body);
     if !worker && send_report_to(violation, &document_url, &document_uri, &body) {
         return;
     }
-    send_reports(violation, &document_uri, blocked_uri, sample);
+    send_reports(violation, &document_uri, blocked_uri, sample, at.as_ref());
 }
 
 /// Deliver a violation report to the `Reporting-Endpoints` endpoint named by
@@ -431,12 +460,12 @@ fn send_report_to(violation: &Violation, document_url: &Url, document_uri: &str,
 /// policy (CSP3 §5.3, the deprecated `application/csp-report` format): a
 /// background POST whose response is ignored. Endpoints are resolved
 /// against the document's URL, not its base URL.
-fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str) {
+fn send_reports(violation: &Violation, document_uri: &str, blocked_uri: &str, sample: &str, at: Option<&csp::Location>) {
     let Some(policy) = policies().into_iter().find(|p| p.serialized == violation.original_policy && p.report_only == violation.report_only) else { return };
     let Some(endpoints) = policy.directive("report-uri").filter(|e| !e.is_empty()) else { return };
     let document_url = with_env(|env| env.document_url());
     let status = if document_url.is_http() { 200 } else { 0 };
-    let body = csp::csp_report_body(violation, document_uri, blocked_uri, sample, status);
+    let body = csp::csp_report_body_at(violation, document_uri, blocked_uri, sample, status, at);
     for endpoint in endpoints {
         let Some(url) = document_url.join(endpoint).filter(|u| u.is_http()) else { continue };
         let request = rabbithole_net::Request::post(url, rabbithole_net::Body { content_type: "application/csp-report".into(), data: body.clone().into_bytes() })

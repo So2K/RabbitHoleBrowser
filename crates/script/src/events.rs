@@ -2465,6 +2465,16 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };
                 (href, target)
             });
+            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
+                // A javascript: URL runs in the page, unless a policy refuses it.
+                if !crate::csp::blocks_javascript_url(realm, n, href) && target.is_none() {
+                    let code = rabbithole_net::url::percent_decode(&href[11..]);
+                    if let Err(e) = realm.eval(&code, "javascript-url") {
+                        report_error(realm, &e, "javascript-url");
+                    }
+                }
+                return;
+            }
             if let Some(url) = href.and_then(|href| resolve_url(&href)) {
                 if let Some(id) = target.as_deref().and_then(crate::frames::named_child_target) {
                     with_env(|env| env.navigate_frame(id, &url.to_string()));

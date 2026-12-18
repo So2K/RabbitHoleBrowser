@@ -5160,6 +5160,45 @@ fn csp_inline_event_handlers_follow_script_src_attr() {
     assert_eq!(out, "'1'");
 }
 
+/// A blocked WebSocket is reported under its HTTP counterpart's scheme, and
+/// a violation raised by running script carries its file, line and column.
+#[test]
+fn csp_reports_name_websockets_by_http_scheme_and_carry_the_script_position() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.blockedURI, e.sourceFile, e.lineNumber > 0, e.columnNumber > 0].join(' ')));
+        try { new WebSocket('wss://example.test/socket'); } catch (e) {}
+        try { new WebSocket('wss://example.test:444/s'); } catch (e) {}
+        window.result = log.join('|');
+    "#);
+    assert_eq!(out, "'https://example.test/socket https://example.test/dir/page.html true true|https://example.test:444/s https://example.test/dir/page.html true true'");
+}
+
+/// A click on a `javascript:` link is an inline check of the URL against
+/// `script-src-elem`: refused (and reported) without `'unsafe-inline'`,
+/// allowed by its hash only with `'unsafe-hashes'`.
+#[test]
+fn csp_javascript_urls_are_checked_on_link_activation() {
+    let script = r#"
+        window.ran = 0;
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.violatedDirective + ' ' + e.blockedURI));
+        const a = document.createElement('a');
+        a.setAttribute('href', 'javascript:window.ran++');
+        document.body.appendChild(a);
+        a.click();
+        window.result = window.ran + '|' + log.join();
+    "#;
+    let page = |csp: &str| format!("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"{csp}\"></head>");
+    assert_eq!(result_of(&page("script-src 'self'"), script), "'0|script-src-elem inline'");
+    assert_eq!(result_of(&page("script-src 'unsafe-inline'"), script), "'1|'");
+    // sha256 of "javascript:window.ran++"
+    let hash = rabbithole_net::transport::base64_encode(ring::digest::digest(&ring::digest::SHA256, b"javascript:window.ran++").as_ref());
+    assert_eq!(result_of(&page(&format!("script-src 'unsafe-hashes' 'sha256-{hash}'")), script), "'1|'");
+    assert_eq!(result_of(&page(&format!("script-src 'sha256-{hash}'")), script), "'0|script-src-elem inline'");
+}
+
 /// A script element with an attribute containing "<script" is not
 /// nonceable: its nonce does not allow it.
 #[test]
@@ -5207,11 +5246,11 @@ fn reporting_observers_receive_csp_violation_reports() {
         live.observe();
         setTimeout(() => { fetch('/two').catch(() => {}); }, 10);
     "#);
-    let line = |path: &str| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 null null connect-src 'none'");
+    let line = |path: &str, at: u32| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 {at} https://example.test/dir/page.html connect-src 'none'");
     assert_eq!(out[0], "function,undefined,undefined,undefined,false");
-    assert_eq!(out[1], format!("buffered 1 true {}", line("one")));
-    assert_eq!(out[2], format!("buffered 1 true {}", line("two")));
-    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two")));
+    assert_eq!(out[1], format!("buffered 1 true {}", line("one", 4)));
+    assert_eq!(out[2], format!("buffered 1 true {}", line("two", 21)));
+    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two", 21)));
     assert_eq!(out[4..], ["take 1", "again 0", "end"]);
 }
 
