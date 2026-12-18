@@ -559,3 +559,47 @@ fn a_view_timeline_resolves_range_names_offsets_and_timeline_keyframe_offsets() 
         ]
     );
 }
+
+#[test]
+fn script_effects_composite_unclamped_values_and_accumulate_matrices() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div id=a></div><div id=b></div><div id=c></div><script>
+        // Keyframes are not clamped before the next effect composites them.
+        const a = document.getElementById('a');
+        a.animate({ opacity: [-1, -1] }, { duration: 1000, fill: 'both' });
+        a.animate({ opacity: [1, 1], composite: 'add' }, { duration: 1000, fill: 'both' });
+        console.log('opacity', getComputedStyle(a).opacity);
+        // Matrices accumulate by decomposition: translations add, angles add.
+        const b = document.getElementById('b');
+        b.style.transform = 'rotate(90deg)';
+        b.animate({ transform: ['translateX(100px)', 'translateX(100px)'] }, { duration: 1000, fill: 'both', composite: 'accumulate' });
+        console.log('matrix', getComputedStyle(b).transform.match(/-?[\d.e-]+/g).slice(-6).map(Number).map(v => Math.round(v * 100) / 100).join(','));
+        // Step easings use the left limit at a jump when reversed past the end.
+        const c = document.getElementById('c');
+        const anim = c.animate([{ easing: 'steps(1, start)', opacity: 0 }, { opacity: 1 }], { direction: 'reverse', duration: 1000, fill: 'both' });
+        anim.currentTime = 1001;
+        console.log('step', getComputedStyle(c).opacity);
+        // Replacement sees through shorthands.
+        const d = document.createElement('div');
+        document.body.appendChild(d);
+        const x = d.animate({ margin: '10px' }, { duration: 1, fill: 'forwards' });
+        const y = d.animate({ marginLeft: '1px', marginTop: '2px', marginRight: '3px', marginBottom: '4px' }, { duration: 1, fill: 'forwards' });
+        x.finished.then(() => requestAnimationFrame(() => console.log('replace', x.replaceState, y.replaceState)));
+        // A persisted animation composes again, before the later ones.
+        const e = document.createElement('div');
+        document.body.appendChild(e);
+        const p1 = e.animate({ opacity: 0.2 }, { duration: 1, fill: 'forwards' });
+        const p2 = e.animate({ opacity: 0.3, composite: 'add' }, { duration: 1, fill: 'forwards' });
+        p1.finished.then(() => requestAnimationFrame(() => { p1.persist(); console.log('persist', getComputedStyle(e).opacity); }));
+        </script>"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut out = logs(&mut p);
+    while std::time::Instant::now() < deadline && out.len() < 5 {
+        e.tick(&mut p);
+        out.extend(logs(&mut p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    out.sort();
+    assert_eq!(out, ["matrix 0,1,-1,0,100,0", "opacity 0", "persist 0.5", "replace removed active", "step 0"]);
+}

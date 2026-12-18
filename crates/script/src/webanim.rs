@@ -239,6 +239,9 @@ fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             }
             (Some(node), None) => {
                 r.effects.push(WebAnimEffect { id, node, frames: Rc::new(frames), frames_version: version, composite: "replace".into(), progress: None, iteration: 0.0, order: id });
+                // (Effects stay sorted by composite order: a re-added one
+                // may belong before the others.)
+                r.effects.sort_by_key(|e| e.order);
             }
             (None, Some(i)) => {
                 r.effects.remove(i);

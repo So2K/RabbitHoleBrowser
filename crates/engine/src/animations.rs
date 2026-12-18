@@ -166,6 +166,8 @@ enum Prop {
     FlexBasis,
     BackgroundPosition,
     AccentColor,
+    TextDecorationColor,
+    TextEmphasisColor,
     CaretColor,
     RowRuleWidth,
     RowRuleColor,
@@ -613,6 +615,8 @@ const ALL: &[Prop] = &[
     Prop::BackgroundPosition,
     Prop::AccentColor,
     Prop::CaretColor,
+    Prop::TextDecorationColor,
+    Prop::TextEmphasisColor,
 ];
 
 impl Prop {
@@ -752,6 +756,8 @@ impl Prop {
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
+            Prop::TextDecorationColor => "text-decoration-color",
+            Prop::TextEmphasisColor => "text-emphasis-color",
             Prop::CaretColor => "caret-color",
             Prop::RowRuleWidth => "row-rule-width",
             Prop::BackgroundSize => "background-size",
@@ -809,6 +815,8 @@ impl Prop {
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
+            "text-decoration" => self == TextDecorationColor,
+            "text-emphasis" => self == TextEmphasisColor,
             "-moz-tab-size" => self == TabSize,
             "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
             "-webkit-flex-basis" => self == FlexBasis,
@@ -1304,6 +1312,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ContainIntrinsicHeight => Val::Cis(s.contain_intrinsic_height, s.contain_intrinsic_height_auto),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
+        TextDecorationColor => Val::OptColor(s.text_decoration_color),
+        TextEmphasisColor => Val::OptColor(s.text_emphasis_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
@@ -1430,6 +1440,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (ContainIntrinsicWidth, Val::Cis(l, auto)) => (s.contain_intrinsic_width, s.contain_intrinsic_width_auto) = (*l, *auto),
         (ContainIntrinsicHeight, Val::Cis(l, auto)) => (s.contain_intrinsic_height, s.contain_intrinsic_height_auto) = (*l, *auto),
         (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
+        (TextDecorationColor, Val::OptColor(c)) => s.text_decoration_color = *c,
+        (TextEmphasisColor, Val::OptColor(c)) => s.text_emphasis_color = *c,
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
                 s.rare_mut().caret_color = *c;
@@ -2447,11 +2459,10 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
         (SkewX(x), SkewX(y)) => SkewX(lerp(*x, *y, t)),
         (SkewY(x), SkewY(y)) => SkewY(lerp(*x, *y, t)),
         (Matrix(m), Matrix(n)) => {
-            let mut o = [0.0; 6];
-            for i in 0..6 {
-                o[i] = lerp(m[i], n[i], t);
+            if matrix_is_singular(m) || matrix_is_singular(n) {
+                return None;
             }
-            Matrix(o)
+            Matrix(lerp_matrix(*m, *n, t))
         }
         (Translate(ax, ay) | Translate3d(ax, ay, _), Translate(bx, by) | Translate3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Translate3d(_, _, z) = o { *z } else { 0.0 };
@@ -2599,6 +2610,10 @@ fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<T
     }
     let ma = matrix_of(x)?;
     let mb = matrix_of(y)?;
+    // (A singular matrix cannot be decomposed: discrete animation.)
+    if matrix_is_singular(&ma) || matrix_is_singular(&mb) {
+        return None;
+    }
     Some(vec![TransformOp::Matrix(lerp_matrix(ma, mb, t))])
 }
 
@@ -2682,7 +2697,11 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
     let sc = [l(da.scale[0], db.scale[0]), l(da.scale[1], db.scale[1])];
     let angle = l(da.angle, db.angle).to_radians();
     let mm = [l(da.m[0], db.m[0]), l(da.m[1], db.m[1]), l(da.m[2], db.m[2]), l(da.m[3], db.m[3])];
-    // Recompose: rotate × m, then scale the rows.
+    recompose_2d(tr, sc, angle, mm)
+}
+
+/// Recompose a decomposed 2D matrix: rotate × m, then scale the rows.
+fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, mm: [f64; 4]) -> [f32; 6] {
     let (c, s) = (angle.cos(), angle.sin());
     let r0x = c * mm[0] + s * mm[2];
     let r0y = c * mm[1] + s * mm[3];
@@ -3242,6 +3261,9 @@ struct ScriptFrames {
     /// The parent's style they inherit from (pointer identity).
     parent: usize,
     frames: Vec<ScriptKeyframe>,
+    /// The styles themselves: while held, a change of either is a new
+    /// allocation, so the pointer identities above cannot be reused.
+    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>),
 }
 
 #[derive(Debug)]
@@ -3735,7 +3757,8 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
-        let parent_key = page.doc.parent(node).and_then(|p| page.styles.get(p)).map_or(0, |s| Rc::as_ptr(s) as usize);
+        let parent_rc = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned());
+        let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -3743,6 +3766,9 @@ impl Engine {
         } else {
             reg.effects.iter().enumerate().filter(|(_, e)| e.node == node && e.progress.is_some()).map(|(i, _)| i).collect()
         };
+        // Values the effects applied so far produced, before the style's
+        // own clamping (opacity, ...).
+        let mut raw: Vec<(Prop, Val)> = Vec::new();
         for e in indexed.into_iter().filter_map(|i| reg.effects.get(i)) {
             if upto.is_some_and(|o| e.order > o) {
                 break;
@@ -3751,19 +3777,33 @@ impl Engine {
             let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames, _held: (base.clone(), parent_rc.clone()) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
             // iteration composite.)
-            let (comp, iter_comp) = e.composite.split_once(' ').unwrap_or((e.composite.as_str(), ""));
-            let effect_composite = Composite::parse(comp).unwrap_or(Composite::Replace);
-            let iterations = if iter_comp == "accumulate" && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
-            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, iterations) {
+            // (An optional `before` marks the before flag of step easings.)
+            let mut words = e.composite.split_whitespace();
+            let effect_composite = Composite::parse(words.next().unwrap_or("replace")).unwrap_or(Composite::Replace);
+            let (mut accumulate, mut before) = (false, false);
+            for w in words {
+                match w {
+                    "accumulate" => accumulate = true,
+                    "before" => before = true,
+                    _ => {}
+                }
+            }
+            let iterations = if accumulate && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
+            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, &raw, iterations, before) {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
                 set(style, p, &v);
+                // (Later effects composite onto the unclamped value.)
+                match raw.iter_mut().find(|(q, _)| *q == p) {
+                    Some(slot) => slot.1 = v,
+                    None => raw.push((p, v)),
+                }
             }
         }
     }
@@ -3785,7 +3825,18 @@ impl Engine {
                 for d in decls.iter() {
                     props_declared(&d.name, &mut declared);
                 }
-                let values = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                // Keyframes composite before any clamping: an opacity
+                // outside 0..1 keeps its value (the style clamps it).
+                for (name, text) in &f.decls {
+                    if name.eq_ignore_ascii_case("opacity") {
+                        if let Some(x) = unclamped_opacity(text) {
+                            for v in values.iter_mut().filter(|v| v.0 == Prop::Opacity) {
+                                v.1 = Val::F(x);
+                            }
+                        }
+                    }
+                }
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -4156,13 +4207,81 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 /// their items pairwise.
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
-        (Val::T(a), Val::T(b)) if a.len() == b.len() && !a.is_empty() => match a.iter().zip(b).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() {
-            Some(list) => Val::T(list),
-            None => add_values(under, v),
-        },
+        // (Pairwise, the shorter list padded with identity functions; lists
+        // that do not match function by function accumulate as matrices.)
+        (Val::T(a), Val::T(b)) if !a.is_empty() && !b.is_empty() => {
+            let n = a.len().max(b.len());
+            let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
+                let mut v = l.to_vec();
+                v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
+                v
+            };
+            let (pa, pb) = (pad(a, b), pad(b, a));
+            let pairwise = if pa.len() == n && pb.len() == n { pa.iter().zip(&pb).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() } else { None };
+            match pairwise {
+                Some(list) => Val::T(list),
+                None => accumulate_matrices(a, b).unwrap_or_else(|| add_values(under, v)),
+            }
+        }
+        (Val::Sh(a), Val::Sh(b)) => accumulate_shadows(a, b).map(Val::Sh).unwrap_or_else(|| v.clone()),
         (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
         _ => add_values(under, v),
     }
+}
+
+/// Transform lists that do not match function by function accumulated as
+/// 2D matrices (CSS Transforms 1 §accumulation of matrices): the
+/// decomposed translations add, scales add their distance from one, the
+/// angles add. A singular matrix cannot be decomposed: the effect value
+/// replaces the underlying one. `None` when a list needs the box size or
+/// is 3D.
+fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<Val> {
+    if !a.iter().chain(b.iter()).all(TransformOp::is_2d) {
+        return None;
+    }
+    let (ma, mb) = (matrix_of(a)?, matrix_of(b)?);
+    Some(Val::T(vec![TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb))]))
+}
+
+fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
+    if matrix_is_singular(&a) || matrix_is_singular(&b) {
+        return None;
+    }
+    let (da, db) = (decompose_2d(a), decompose_2d(b));
+    let tr = [da.translate[0] + db.translate[0], da.translate[1] + db.translate[1]];
+    let sc = [da.scale[0] + db.scale[0] - 1.0, da.scale[1] + db.scale[1] - 1.0];
+    let mm = [da.m[0] + db.m[0] - 1.0, da.m[1] + db.m[1], da.m[2] + db.m[2], da.m[3] + db.m[3] - 1.0];
+    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), mm))
+}
+
+fn matrix_is_singular(m: &[f32; 6]) -> bool {
+    let det = f64::from(m[0]) * f64::from(m[3]) - f64::from(m[1]) * f64::from(m[2]);
+    det.abs() < 1e-9 || !det.is_finite()
+}
+
+/// Shadow lists accumulated pairwise, the shorter padded with transparent
+/// zero shadows (CSS Backgrounds 3 §7.3 / CSS Values 4 §accumulation).
+fn accumulate_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow]) -> Option<Vec<rabbithole_style::Shadow>> {
+    let n = a.len().max(b.len());
+    let zero = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { color: Color { a: 0, ..s.color }, x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, ..*s };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (x, y) = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => (*x, *y),
+            (Some(x), None) => (*x, zero(x)),
+            (None, Some(y)) => (zero(y), *y),
+            (None, None) => return None,
+        };
+        if x.inset != y.inset {
+            return None;
+        }
+        let sum = match resolve_sum(add_values(&Val::C(x.color), &Val::C(y.color))) {
+            Val::C(c) => c,
+            _ => return None,
+        };
+        out.push(rabbithole_style::Shadow { color: sum, x: x.x + y.x, y: x.y + y.y, blur: x.blur + y.blur, spread: x.spread + y.spread, ..x });
+    }
+    Some(out)
 }
 
 /// Two transform functions of the same kind accumulated (CSS Transforms
@@ -4176,6 +4295,7 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
         (Translate3d(x, y, z), Translate3d(u, v, w)) => Translate3d(add_lp(*x, *u)?, add_lp(*y, *v)?, z + w),
         (Scale(x, y), Scale(u, v)) => Scale(sc(*x, *u), sc(*y, *v)),
         (Scale3d(x, y, z), Scale3d(u, v, w)) => Scale3d(sc(*x, *u), sc(*y, *v), sc(*z, *w)),
+        (Matrix(m), Matrix(n)) => Matrix(accumulate_matrix_2d(*m, *n)?),
         (Rotate(r), Rotate(q)) => Rotate(r + q),
         (Rotate3d(x, y, z, r), Rotate3d(u, v, w, q)) if (x, y, z) == (u, v, w) => Rotate3d(*x, *y, *z, r + q),
         (Skew(x, y), Skew(u, v)) => Skew(x + u, y + v),
@@ -4191,7 +4311,7 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
 /// compose).
 fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
     if let (Prop::Translate | Prop::Rotate | Prop::Scale, Val::T(a), Val::T(b)) = (p, under, v) {
-        if let Some(op) = compose_individual(p, a.first(), b.first()) {
+        if let Some(op) = compose_individual(p, a.first(), b.first(), accumulate) {
             return Val::T(op.into_iter().collect());
         }
         return v.clone();
@@ -4200,7 +4320,7 @@ fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
 }
 
 /// One individual transform function added to another (`None` = `none`).
-fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>) -> Option<Option<TransformOp>> {
+fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>, accumulate: bool) -> Option<Option<TransformOp>> {
     let (Some(a), Some(b)) = (a, b) else { return Some(a.or(b).cloned()) };
     Some(Some(match p {
         Prop::Translate => {
@@ -4220,7 +4340,9 @@ fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>)
                 _ => None,
             };
             let ((x1, y1, z1, d1), (x2, y2, z2, d2)) = (parts(a)?, parts(b)?);
-            if d1 || d2 { TransformOp::Scale3d(x1 * x2, y1 * y2, z1 * z2) } else { TransformOp::Scale(x1 * x2, y1 * y2) }
+            // (Accumulation adds the factors' distances from one.)
+            let f = |p: f32, q: f32| if accumulate { p + q - 1.0 } else { p * q };
+            if d1 || d2 { TransformOp::Scale3d(f(x1, x2), f(y1, y2), f(z1, z2)) } else { TransformOp::Scale(f(x1, x2), f(y1, y2)) }
         }
         _ => {
             let parts = |t: &TransformOp| match *t {
@@ -4394,18 +4516,47 @@ fn add_values(under: &Val, v: &Val) -> Val {
 
 /// Keyframe easing, extrapolating cubic Béziers linearly outside [0, 1]
 /// (the timing function's output may overshoot).
-fn ease_ext(e: &Easing, x: f32) -> f32 {
+fn ease_ext(e: &Easing, x: f32, before: bool) -> f32 {
+    if let Easing::Steps(n, start, extra) = *e {
+        // CSS Easing 1 §2.2.1: the step function on unclamped input, with
+        // the before flag selecting the left limit at a jump.
+        let jumps = (n as i64 + extra as i64).max(1) as f32;
+        let scaled = x * n as f32;
+        let mut step = scaled.floor();
+        if start {
+            step += 1.0;
+        }
+        if before && scaled.fract() == 0.0 {
+            step -= 1.0;
+        }
+        if x >= 0.0 && step < 0.0 {
+            step = 0.0;
+        }
+        if x <= 1.0 && step > jumps {
+            step = jumps;
+        }
+        return step / jumps;
+    }
     if (0.0..=1.0).contains(&x) {
         return ease(e, x);
     }
-    match e {
-        Easing::Steps(..) => ease(e, x),
-        _ => x,
-    }
+    x
 }
 
 /// Values of a script keyframe effect at (eased) iteration `progress`
 /// over the underlying style `under` (Web Animations §5.3).
+/// An `opacity` keyframe value as written: a number or a percentage, not
+/// clamped.
+fn unclamped_opacity(text: &str) -> Option<f32> {
+    let t = text.trim();
+    let (digits, scale) = match t.strip_suffix('%') {
+        Some(d) => (d, 0.01),
+        None => (t, 1.0),
+    };
+    let x: f32 = digits.trim().parse().ok()?;
+    x.is_finite().then_some(x * scale)
+}
+
 /// `v` accumulated `n` times onto itself (by doubling); `None` for `n = 0`.
 fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
     let mut out: Option<Val> = None;
@@ -4429,7 +4580,7 @@ fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
 /// current iteration when the iteration composite is `accumulate` (else
 /// 0): the final keyframe's value accumulates that many times onto each
 /// keyframe value.
-fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, iterations: u64) -> Vec<(Prop, Val)> {
+fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, raw: &[(Prop, Val)], iterations: u64, before: bool) -> Vec<(Prop, Val)> {
     let p = progress as f32;
     let mut props: Vec<Prop> = Vec::new();
     for f in frames {
@@ -4441,7 +4592,7 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
     }
     let mut out = Vec::with_capacity(props.len());
     for pr in props {
-        let underlying = get(under, pr);
+        let underlying = raw.iter().find(|(q, _)| *q == pr).map(|(_, v)| v.clone()).unwrap_or_else(|| get(under, pr));
         // Property-specific keyframes, composited with the underlying value;
         // neutral keyframes at 0 / 1 where missing.
         let mut ks: Vec<(f32, &Easing, Val)> = Vec::new();
@@ -4499,7 +4650,7 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
             let (o1, _, v1) = &ks[i + 1];
             let span = o1 - o0;
             let t = if span.abs() < 1e-9 { 0.0 } else { (p - o0) / span };
-            interpolate(v0, v1, ease_ext(e0, t))
+            interpolate(v0, v1, ease_ext(e0, t, before))
         };
         out.push((pr, value));
     }
@@ -4844,11 +4995,50 @@ mod tests {
     }
 
     #[test]
+    fn step_easing_uses_the_before_flag_and_unclamped_input() {
+        let start = Easing::Steps(1, true, 0);
+        // The left limit at a jump with the before flag, the right one without.
+        assert_eq!(ease_ext(&start, 0.0, false), 1.0);
+        assert_eq!(ease_ext(&start, 0.0, true), 0.0);
+        // Below zero the output is not clamped to the first step's value.
+        assert_eq!(ease_ext(&start, -2.0, false), -1.0);
+        let end = Easing::Steps(1, false, 0);
+        assert_eq!(ease_ext(&end, 1.0, true), 0.0);
+        assert_eq!(ease_ext(&end, 1.0, false), 1.0);
+    }
+
+    #[test]
+    fn matrices_accumulate_by_decomposition() {
+        // rotate(90deg) onto translateX(100px): translations add, angles add.
+        let rot = [TransformOp::Rotate(std::f32::consts::FRAC_PI_2)];
+        let tr = [TransformOp::Translate(Length::Px(100.0), Length::Px(0.0))];
+        let Val::T(out) = accumulate_values(&Val::T(rot.to_vec()), &Val::T(tr.to_vec())) else { panic!() };
+        let m = matrix_of(&out).unwrap();
+        for (got, want) in m.iter().zip([0.0, 1.0, -1.0, 0.0, 100.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+        // A singular matrix cannot be decomposed: the effect value wins.
+        let singular = [TransformOp::Matrix([1.0, 1.0, 0.0, 0.0, 0.0, 100.0])];
+        let invertible = [TransformOp::Matrix([-1.0, 0.0, 0.0, -1.0, 200.0, 0.0])];
+        let Val::T(out) = accumulate_values(&Val::T(invertible.to_vec()), &Val::T(singular.to_vec())) else { panic!() };
+        assert_eq!(matrix_of(&out).unwrap(), [1.0, 1.0, 0.0, 0.0, 0.0, 100.0]);
+        assert!(lerp_transforms(&invertible, &singular, 0.5).is_none());
+    }
+
+    #[test]
+    fn shadows_accumulate_pairwise() {
+        let sh = |x: f32, c: u8| rabbithole_style::Shadow { x, y: x, blur: x, spread: 0.0, color: Color { r: c, g: c, b: c, a: 255 }, inset: false, wide: false };
+        let out = accumulate_shadows(&[sh(10.0, 100)], &[sh(5.0, 20)]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].x, out[0].blur, out[0].color.r), (15.0, 15.0, 120));
+    }
+
+    #[test]
     fn script_keyframe_intervals_and_composite() {
         let base = ComputedStyle::initial();
         let kf = |offset: f32, v: f32, easing: Easing, composite: Option<Composite>| ScriptKeyframe { offset, easing, composite, values: vec![(Prop::Opacity, Val::F(v))] };
         let frames = vec![kf(0.0, 0.0, Easing::Linear, None), kf(0.5, 1.0, Easing::Steps(1, false, 0), None), kf(1.0, 0.0, Easing::Linear, None)];
-        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, 0)[0].1.clone();
+        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, &[], 0, false)[0].1.clone();
         assert_eq!(at(0.25, Composite::Replace), Val::F(0.5));
         // steps(1) on the second interval holds its start value.
         assert_eq!(at(0.75, Composite::Replace), Val::F(1.0));
@@ -4859,6 +5049,6 @@ mod tests {
         assert_eq!(at(0.25, Composite::Add), Val::F(1.5));
         // A missing 0% keyframe takes the underlying value.
         let single = vec![kf(1.0, 0.0, Easing::Linear, None)];
-        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, 0)[0].1, Val::F(0.5));
+        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, &[], 0, false)[0].1, Val::F(0.5));
     }
 }

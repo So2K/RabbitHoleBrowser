@@ -333,6 +333,7 @@
     const directed = forwards ? simple : 1 - simple;
     const before = (r.phase === 'before' && forwards) || (r.phase === 'after' && !forwards);
     r.progress = t.easing.fn(directed, before);
+    r.before = before;
     r.iteration = iteration;
     return r;
   }
@@ -414,7 +415,8 @@
         if (kf !== undefined && kf !== null && typeof kf !== 'object' && typeof kf !== 'function') throw new TypeError('Keyframes must be objects');
         const o = kf || {};
         const composite = readComposite(o.composite);
-        const easing = o.easing === undefined ? 'linear' : String(o.easing);
+        const easingIn = o.easing;
+        const easing = easingIn === undefined ? 'linear' : String(easingIn);
         const offset = readOffset(o.offset);
         const props = new Map(readProps(o, false).filter(([css, v]) => validValue(css, v)));
         frames.push({ offset, easing, composite, props });
@@ -507,20 +509,35 @@
   // While animation frames run, the timeline only moves at frames: its
   // time is cached until the next one.
   let tlCache = null;
+  let tlClearQueued = false;
   const docTime = () => {
     if (tlCache !== null) return tlCache;
     const t = N.animTimeline();
-    if (activeFlag) tlCache = t;
+    // Within one task the time does not change (the timeline updates once
+    // per frame): hold it until the microtask checkpoint when idle.
+    tlCache = t;
+    if (!activeFlag && !tlClearQueued) {
+      tlClearQueued = true;
+      queueMicrotask(() => { tlClearQueued = false; if (!activeFlag) tlCache = null; });
+    }
     return t;
   };
   class AnimationTimeline {
     constructor() { ILLEGAL(); }
     get currentTime() {
       const st = this[S];
+      if (!st) throw new TypeError('Illegal invocation');
       if (st.progress) return progressCurrentTime(this);
       return docTime() - st.origin;
     }
-    get duration() { return this[S].progress ? pctValue(100) : null; }
+    get duration() { if (!this[S]) throw new TypeError('Illegal invocation'); return this[S].progress ? pctValue(100) : null; }
+    play(effect = null) {
+      if (!this[S]) throw new TypeError('Illegal invocation');
+      if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to execute 'play' on 'AnimationTimeline': parameter 1 is not of type 'AnimationEffect'.");
+      const a = new Animation(effect, this);
+      a.play();
+      return a;
+    }
   }
   tag(AnimationTimeline, 'AnimationTimeline');
   class DocumentTimeline extends AnimationTimeline {
@@ -955,7 +972,7 @@
       if (prog) return Object.assign(out, { duration: pctValue(r.dur), activeDuration: pctValue(r.active), currentIteration: r.iteration, endTime: pctValue(r.end), localTime: pubTime(a, local), progress: r.progress, startTime: pctValue(0) });
       return Object.assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress, startTime: 0 });
     }
-    updateTiming(timing) {
+    updateTiming(timing = undefined) {
       const st = this[S];
       const next = applyTiming(st.timing, timing);
       if (st.animation && hasProgress(st.animation) && next.iterations === Infinity) throw new TypeError("Failed to execute 'updateTiming' on 'AnimationEffect': iterations cannot be infinite for an animation with a progress-based timeline.");
@@ -965,6 +982,7 @@
     }
   }
   tag(AnimationEffect, 'AnimationEffect');
+
 
   const PSEUDOS = ['::before', '::after', '::marker', '::first-line', '::first-letter', '::placeholder', '::selection', '::backdrop', '::file-selector-button', '::view-transition'];
   function checkPseudo(v) {
@@ -987,7 +1005,7 @@
     return v;
   }
   class KeyframeEffect extends AnimationEffect {
-    constructor(target, keyframes, options) {
+    constructor(target, keyframes = undefined, options = undefined) {
       const e = Object.create(new.target ? new.target.prototype : KeyframeEffect.prototype);
       if (arguments.length === 1 && target instanceof KeyframeEffect) {
         const s = target[S];
@@ -1027,11 +1045,12 @@
       const offs = effectOffsets(this);
       return f.map((k, i) => {
         const o = { offset: isTlOffset(k.offset) ? { rangeName: k.offset.range, offset: pctValue(k.offset.pct) } : k.offset, computedOffset: offs[i], easing: k.easing, composite: k.composite };
-        for (const [css, v] of k.props) o[idlName(css)] = v;
+        for (const [css, v] of k.props) o[idlName(css)] = serializeValue(css, v);
         return o;
       });
     }
     setKeyframes(kf) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'setKeyframes' on 'KeyframeEffect': 1 argument required, but only 0 present.");
       const st = this[S];
       st.frames = processKeyframes(kf);
       st.version++;
@@ -1039,8 +1058,73 @@
     }
   }
   tag(KeyframeEffect, 'KeyframeEffect');
+  // A keyframe value as the style system serializes it (specified value),
+  // falling back to the text as written.
+  let scratchStyle = null;
+  function serializeValue(css, v) {
+    if (css.startsWith('--') || /var\(|env\(|attr\(/i.test(v)) return v;
+    try {
+      if (!scratchStyle) scratchStyle = g.document.createElement('div').style;
+      scratchStyle.cssText = '';
+      scratchStyle.setProperty(css, v);
+      const out = scratchStyle.getPropertyValue(css);
+      return out === '' ? v : out;
+    } catch (e) { return v; }
+  }
   // CSS names this effect animates.
   const effectProps = (e) => { const out = new Set(); for (const f of e[S].frames) for (const k of f.props.keys()) out.add(k); return out; };
+
+  // Properties an effect overrides, for replacing animations: shorthands
+  // expand to longhands and logical properties map to physical ones in the
+  // target's writing mode.
+  const SIDES = ['top', 'right', 'bottom', 'left'];
+  const SHORT = {
+    margin: SIDES.map((s) => 'margin-' + s), padding: SIDES.map((s) => 'padding-' + s), inset: SIDES,
+    'border-width': SIDES.map((s) => `border-${s}-width`), 'border-style': SIDES.map((s) => `border-${s}-style`), 'border-color': SIDES.map((s) => `border-${s}-color`),
+    'border-radius': ['top-left', 'top-right', 'bottom-right', 'bottom-left'].map((c) => `border-${c}-radius`),
+    'margin-block': ['margin-block-start', 'margin-block-end'], 'margin-inline': ['margin-inline-start', 'margin-inline-end'],
+    'padding-block': ['padding-block-start', 'padding-block-end'], 'padding-inline': ['padding-inline-start', 'padding-inline-end'],
+    'inset-block': ['inset-block-start', 'inset-block-end'], 'inset-inline': ['inset-inline-start', 'inset-inline-end'],
+    gap: ['row-gap', 'column-gap'], overflow: ['overflow-x', 'overflow-y'], 'border-spacing': ['border-spacing'],
+  };
+  for (const s of SIDES) SHORT['border-' + s] = [`border-${s}-width`, `border-${s}-style`, `border-${s}-color`];
+  SHORT.border = [].concat(SHORT['border-width'], SHORT['border-style'], SHORT['border-color']);
+  function physicalSide(axis, edge, cs) {
+    const vertical = /^(vertical|sideways)/.test(cs.writingMode || '');
+    const rtl = cs.direction === 'rtl';
+    if (axis === 'block') {
+      if (!vertical) return edge === 'start' ? 'top' : 'bottom';
+      const rl = cs.writingMode === 'vertical-rl' || cs.writingMode === 'sideways-rl';
+      return (edge === 'start') === rl ? 'right' : 'left';
+    }
+    if (!vertical) return (edge === 'start') !== rtl ? 'left' : 'right';
+    return (edge === 'start') !== rtl ? 'top' : 'bottom';
+  }
+  function physicalProp(css, target) {
+    let m = /^(margin|padding)-(block|inline)-(start|end)$/.exec(css);
+    let cs = null;
+    const style = () => cs || (cs = g.getComputedStyle(target));
+    if (m) return `${m[1]}-${physicalSide(m[2], m[3], style())}`;
+    m = /^border-(block|inline)-(start|end)(-(?:width|style|color))?$/.exec(css);
+    if (m) return `border-${physicalSide(m[1], m[2], style())}${m[3] || ''}`;
+    m = /^inset-(block|inline)-(start|end)$/.exec(css);
+    if (m) return physicalSide(m[1], m[2], style());
+    m = /^((?:min-|max-)?)(inline|block)-size$/.exec(css);
+    if (m) {
+      const vertical = /^(vertical|sideways)/.test(style().writingMode || '');
+      const horizontalAxis = (m[2] === 'inline') !== vertical;
+      return m[1] + (horizontalAxis ? 'width' : 'height');
+    }
+    return css;
+  }
+  function coveredProps(e) {
+    const target = e[S].target;
+    const out = new Set();
+    for (const p of effectProps(e)) {
+      for (const q of SHORT[p] || [p]) out.add(target ? physicalProp(q, target) : q);
+    }
+    return out;
+  }
 
   // --------------------------------------------------------- animations
   let animSeq = 0;
@@ -1332,7 +1416,7 @@
       N.animFrames(es.id, target, rows || framesForEngine(e));
       es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target; es.pushedSig = sig;
     }
-    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.iterationComposite === 'accumulate' ? es.composite + ' accumulate' : es.composite);
+    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.composite + (es.iterationComposite === 'accumulate' ? ' accumulate' : '') + (r.before ? ' before' : ''));
   }
 
   // Effect is current or in effect (getAnimations).
@@ -1351,7 +1435,7 @@
   function removeReplaced() {
     const replaceable = (a) => {
       const st = a[S];
-      if (st.external || st.replaceState === 'removed' || st.timeline !== docTimeline) return false;
+      if (st.external || st.replaceState === 'removed' || !(st.timeline instanceof DocumentTimeline)) return false;
       if (playStateOf(a) !== 'finished') return false;
       const e = st.effect;
       if (!e || !e[S].target) return false;
@@ -1365,13 +1449,13 @@
       const a = list[i];
       if (a[S].replaceState !== 'active') continue;
       const e = a[S].effect[S];
-      const props = effectProps(a[S].effect);
+      const props = coveredProps(a[S].effect);
       if (!props.size) continue;
       const covered = new Set();
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j][S].effect[S];
         if (b.target !== e.target || b.pseudo !== e.pseudo) continue;
-        for (const p of effectProps(list[j][S].effect)) covered.add(p);
+        for (const p of coveredProps(list[j][S].effect)) covered.add(p);
       }
       let all = true;
       for (const p of props) if (!covered.has(p)) { all = false; break; }
@@ -1515,8 +1599,8 @@
     get playState() { return playStateOf(this); }
     get replaceState() { return this[S].replaceState; }
     get pending() { return this[S].pendingTask !== null || !!this[S].cssPending; }
-    get ready() { return this[S].ready; }
-    get finished() { return this[S].finished; }
+    get ready() { const st = this[S]; return st ? st.ready : Promise.reject(new TypeError('Illegal invocation')); }
+    get finished() { const st = this[S]; return st ? st.finished : Promise.reject(new TypeError('Illegal invocation')); }
     get overallProgress() {
       const e = effectEnd(this); const t = currentTimeOf(this);
       if (t === null || !this[S].effect) return null;
@@ -1592,10 +1676,25 @@
         if (g.getComputedStyle(n).display === 'none') rendered = false;
       }
       if (!rendered) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
-      const props = Array.from(effectProps(e)).filter((p) => !p.startsWith('--'));
+      // Logical properties commit as their physical counterparts; a
+      // shorthand the style system cannot serialize commits as longhands.
+      const props = Array.from(new Set(Array.from(effectProps(e)).filter((p) => !p.startsWith('--')).map((p) => physicalProp(p, target))));
       if (!props.length) return;
       syncEffect(this, true);
-      const values = N.animCommit(target, st.seq, props);
+      const first = N.animCommit(target, st.seq, props);
+      let values = null;
+      if (first) {
+        values = [];
+        const longhands = [];
+        for (let i = 0; i + 1 < first.length; i += 2) {
+          if (first[i + 1] === '' && SHORT[first[i]]) longhands.push(...SHORT[first[i]]);
+          else values.push(first[i], first[i + 1]);
+        }
+        if (longhands.length) {
+          const more = N.animCommit(target, st.seq, longhands);
+          if (more) values.push(...more);
+        }
+      }
       syncEffect(this, false);
       if (!values) return;
       for (let i = 0; i + 1 < values.length; i += 2) target.style.setProperty(values[i], values[i + 1]);
@@ -1621,7 +1720,7 @@
   }
 
   class AnimationPlaybackEvent extends g.Event {
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
       init = init || {};
       super(type, init);
@@ -1761,7 +1860,8 @@
 
   // ------------------------------------------------------ Element.animate
   const E = g.Element;
-  hidden(E.prototype, 'animate', function animate(keyframes, options) {
+  hidden(E.prototype, 'animate', function animate(keyframes, options = undefined) {
+    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
     const effect = new KeyframeEffect(this, keyframes, options);
     let timeline = docTimeline;
     if (options !== null && typeof options === 'object' && options.timeline !== undefined) timeline = options.timeline;
@@ -1801,7 +1901,8 @@
     }).sort((x, y) => x[S].seq - y[S].seq);
     return css.concat(script);
   }
-  hidden(E.prototype, 'getAnimations', function getAnimations(options) {
+  hidden(E.prototype, 'getAnimations', function getAnimations(options = undefined) {
+    if (!(this instanceof E)) throw new TypeError('Illegal invocation');
     const subtree = !!(options && options.subtree);
     let pseudo = null;
     if (options && options.pseudoElement !== undefined && options.pseudoElement !== null) {
@@ -1816,10 +1917,11 @@
     return collect((t, p) => (t === this && p === null) || (subtree && (t === this || this.contains(t))));
   });
   hidden(g.Document.prototype, 'getAnimations', function getAnimations() {
+    if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation');
     return collect((t) => t.isConnected && t.ownerDocument === this && t.getRootNode() === this);
   });
-  if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { return collect((t) => t.getRootNode() === this); });
-  Object.defineProperty(g.Document.prototype, 'timeline', { get() { return docTimeline; }, configurable: true, enumerable: true });
+  if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { if (!(this instanceof g.ShadowRoot)) throw new TypeError('Illegal invocation'); return collect((t) => t.getRootNode() === this); });
+  Object.defineProperty(g.Document.prototype, 'timeline', Object.assign(Object.getOwnPropertyDescriptor({ get timeline() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return docTimeline; } }, 'timeline'), { configurable: true, enumerable: true }));
 
   define('AnimationTimeline', AnimationTimeline);
   define('ScrollTimeline', ScrollTimeline);
