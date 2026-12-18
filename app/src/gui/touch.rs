@@ -53,6 +53,206 @@ pub fn touch_route(over_popup: bool, over_container: bool) -> TouchRoute {
     }
 }
 
+/// `touch-action` as it travels in `FromContent::TouchAck`: the pans the
+/// page allows at the touch point (the engine's pinch and double-tap bits
+/// play no part in who owns a one-finger gesture).
+pub const TOUCH_ACTION_PAN_X: u8 = 1;
+pub const TOUCH_ACTION_PAN_Y: u8 = 2;
+/// `touch-action: auto`: any pan.
+pub const TOUCH_ACTION_AUTO: u8 = TOUCH_ACTION_PAN_X | TOUCH_ACTION_PAN_Y;
+
+/// The wire bits of an engine `touch-action`.
+pub fn action_bits(action: rabbithole_engine::TouchAction) -> u8 {
+    (if action.allows_pan(false) { TOUCH_ACTION_PAN_X } else { 0 }) | (if action.allows_pan(true) { TOUCH_ACTION_PAN_Y } else { 0 })
+}
+
+/// Does `touch-action` (wire bits) allow a pan along the vertical or
+/// horizontal axis?
+#[cfg(any(test, target_os = "android"))]
+pub fn allows_pan(bits: u8, vertical: bool) -> bool {
+    bits & if vertical { TOUCH_ACTION_PAN_Y } else { TOUCH_ACTION_PAN_X } != 0
+}
+
+/// How long the UI waits for the page to answer a cancelable touch event
+/// before it treats the gesture as the browser's (a page that is busy must
+/// not freeze scrolling).
+#[cfg(any(test, target_os = "android"))]
+pub const TOUCH_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Who a finger's gesture belongs to once it left the tap slop.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Owner {
+    #[default]
+    Undecided,
+    /// The browser pans (scrolls, flings); the page only watches.
+    Browser,
+    /// The page keeps the gesture: no scrolling, flings or long press.
+    Page,
+}
+
+/// The answer of `Gesture::verdict`.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Not yet: the page's answers are awaited until this instant at most.
+    Wait(std::time::Instant),
+    Decided(Owner),
+}
+
+/// The touch events of one finger: which cancelable messages the page
+/// answered, and who owns the gesture. No I/O: `android.rs` sends the
+/// messages and feeds back the acks.
+///
+/// Before the owner is known every move is sent as cancelable and has to
+/// be answered (when the page has blocking listeners or a `touch-action`).
+/// At the moment the finger leaves the slop the answers of everything sent
+/// so far decide (see `verdict`); later moves do not extend the wait. The
+/// page owns the gesture when a listener cancelled `touchstart` or a
+/// `touchmove`, or `touch-action` forbids the dominant axis.
+#[cfg(any(test, target_os = "android"))]
+#[derive(Debug, Clone, Default)]
+pub struct Gesture {
+    owner: Owner,
+    next_seq: u32,
+    /// Cancelable messages sent before the decision and not answered yet.
+    unacked: Vec<u32>,
+    /// When the decision started to wait, and for which messages.
+    waiting: Option<(std::time::Instant, Vec<u32>)>,
+    start_seq: Option<u32>,
+    start_prevented: bool,
+    prevented: bool,
+    /// `touch-action` bits from the answer to `touchstart`.
+    action: Option<u8>,
+    pointer_cancelled: bool,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl Gesture {
+    /// A gesture whose first message is numbered `seq`.
+    pub fn starting_at(seq: u32) -> Self {
+        Gesture { next_seq: seq, ..Default::default() }
+    }
+
+    /// The number the next message would get.
+    pub fn next_seq(&self) -> u32 {
+        self.next_seq
+    }
+
+    pub fn owner(&self) -> Owner {
+        self.owner
+    }
+
+    /// A listener cancelled `touchstart` (the long press must not fire).
+    pub fn start_prevented(&self) -> bool {
+        self.start_prevented
+    }
+
+    fn take_seq(&mut self) -> u32 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    /// The sequence number of the `Touch Start` (always cancelable).
+    pub fn start(&mut self) -> u32 {
+        let seq = self.take_seq();
+        self.start_seq = Some(seq);
+        self.unacked.push(seq);
+        seq
+    }
+
+    /// Whether a move is sent and, if so, its sequence number and whether it
+    /// is cancelable. `blocking` / `listeners`: the page's touch state.
+    pub fn moved(&mut self, blocking: bool, listeners: bool) -> Option<(u32, bool)> {
+        match self.owner {
+            Owner::Undecided if blocking || listeners => {
+                let seq = self.take_seq();
+                self.unacked.push(seq);
+                Some((seq, true))
+            }
+            Owner::Undecided => None,
+            // Every move; the UI never waits for these answers.
+            Owner::Page => Some((self.take_seq(), true)),
+            Owner::Browser => listeners.then(|| (self.take_seq(), false)),
+        }
+    }
+
+    /// The sequence number of a message without an answer (`End`, `Cancel`).
+    pub fn plain(&mut self) -> u32 {
+        self.take_seq()
+    }
+
+    /// A message that reached nobody (blocked target): nothing to wait for.
+    pub fn dropped(&mut self, seq: u32) {
+        self.unacked.retain(|&s| s != seq);
+        if let Some((_, required)) = self.waiting.as_mut() {
+            required.retain(|&s| s != seq);
+        }
+    }
+
+    /// The page answered message `seq`. Answers after the decision change
+    /// nothing but whether the long press is still wanted.
+    pub fn ack(&mut self, seq: u32, prevented: bool, action: u8) {
+        self.dropped(seq);
+        if self.start_seq == Some(seq) {
+            self.start_prevented = prevented;
+            if self.owner == Owner::Undecided {
+                self.action = Some(action);
+            }
+        }
+        if self.owner == Owner::Undecided {
+            self.prevented |= prevented;
+        }
+    }
+
+    /// Whether the gesture is decided, or until when it waits. Call it when
+    /// the finger crosses the slop (`vertical`: the dominant axis of the
+    /// movement so far), when an answer arrives and when the deadline
+    /// passes. `force`: decide with what there is (the finger lifted).
+    pub fn verdict(&mut self, now: std::time::Instant, blocking: bool, vertical: bool, force: bool) -> Verdict {
+        if self.owner != Owner::Undecided {
+            return Verdict::Decided(self.owner);
+        }
+        let denied = self.action.is_some_and(|a| !allows_pan(a, vertical));
+        if self.prevented || denied {
+            // Nothing a later answer says can give the pan back.
+            self.owner = Owner::Page;
+            return Verdict::Decided(Owner::Page);
+        }
+        let since = match &self.waiting {
+            Some((since, _)) => *since,
+            None => {
+                self.waiting = Some((now, self.unacked.clone()));
+                now
+            }
+        };
+        let answered = !blocking || self.waiting.as_ref().is_none_or(|(_, required)| required.is_empty());
+        if answered || force || now.saturating_duration_since(since) >= TOUCH_ACK_TIMEOUT {
+            self.owner = Owner::Browser;
+            return Verdict::Decided(Owner::Browser);
+        }
+        Verdict::Wait(since + TOUCH_ACK_TIMEOUT)
+    }
+
+    /// When the loop must wake up to apply the timeout.
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        if self.owner != Owner::Undecided {
+            return None;
+        }
+        self.waiting.as_ref().map(|(since, _)| *since + TOUCH_ACK_TIMEOUT)
+    }
+
+    /// Browser took the gesture and the page has not been told yet.
+    pub fn pointer_cancel_due(&mut self) -> bool {
+        let due = self.owner == Owner::Browser && !self.pointer_cancelled;
+        if due {
+            self.pointer_cancelled = true;
+        }
+        due
+    }
+}
+
 /// Fling velocity decay time constant (seconds). The glide distance after
 /// the finger lifts is about `velocity * FLING_TAU`; this is the one knob
 /// for how far a flick coasts.
@@ -184,6 +384,186 @@ mod tests {
         assert_eq!(touch_route(true, false), TouchRoute::Popup);
         assert_eq!(touch_route(true, true), TouchRoute::Popup);
         assert_eq!(TouchRoute::Content.name(), "content");
+    }
+
+    use std::time::{Duration, Instant};
+
+    const AUTO: u8 = TOUCH_ACTION_AUTO;
+
+    fn ms(t: Instant, n: u64) -> Instant {
+        t + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_page_without_blocking_listeners_never_holds_the_scroll() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start();
+        assert_eq!(g.moved(false, false), None);
+        assert_eq!(g.verdict(t, false, true, false), Verdict::Decided(Owner::Browser));
+        assert!(g.pointer_cancel_due());
+        assert!(!g.pointer_cancel_due());
+    }
+
+    #[test]
+    fn blocking_listeners_make_the_slop_crossing_wait_for_every_answer() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start();
+        let (m1, c1) = g.moved(true, true).unwrap();
+        assert!(c1);
+        assert_eq!(g.verdict(t, true, true, false), Verdict::Wait(ms(t, 200)));
+        g.ack(start, false, AUTO);
+        assert_eq!(g.verdict(ms(t, 10), true, true, false), Verdict::Wait(ms(t, 200)));
+        g.ack(m1, false, AUTO);
+        assert_eq!(g.verdict(ms(t, 20), true, true, false), Verdict::Decided(Owner::Browser));
+    }
+
+    #[test]
+    fn moves_sent_while_holding_do_not_extend_the_wait() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start();
+        assert_eq!(g.verdict(t, true, true, false), Verdict::Wait(ms(t, 200)));
+        let (late, _) = g.moved(true, true).unwrap();
+        g.ack(start, false, AUTO);
+        assert_eq!(g.verdict(ms(t, 5), true, true, false), Verdict::Decided(Owner::Browser));
+        g.ack(late, true, AUTO);
+        assert_eq!(g.owner(), Owner::Browser, "a late answer cannot take the gesture back");
+    }
+
+    #[test]
+    fn silence_for_the_timeout_hands_the_gesture_to_the_browser() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start();
+        assert_eq!(g.verdict(t, true, false, false), Verdict::Wait(ms(t, 200)));
+        assert_eq!(g.deadline(), Some(ms(t, 200)));
+        assert_eq!(g.verdict(ms(t, 199), true, false, false), Verdict::Wait(ms(t, 200)));
+        assert_eq!(g.verdict(ms(t, 200), true, false, false), Verdict::Decided(Owner::Browser));
+        assert_eq!(g.deadline(), None);
+    }
+
+    #[test]
+    fn a_dropped_message_is_not_waited_for() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start();
+        g.dropped(start);
+        assert_eq!(g.verdict(t, true, true, false), Verdict::Decided(Owner::Browser));
+    }
+
+    #[test]
+    fn a_cancelled_touchstart_gives_the_page_the_gesture_at_once() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start();
+        let (m, _) = g.moved(true, true).unwrap();
+        g.ack(start, true, AUTO);
+        assert!(g.start_prevented());
+        // The move is still unanswered: nothing it says matters.
+        assert_eq!(g.verdict(t, true, true, false), Verdict::Decided(Owner::Page));
+        g.ack(m, false, AUTO);
+        assert_eq!(g.owner(), Owner::Page);
+        assert!(!g.pointer_cancel_due());
+    }
+
+    #[test]
+    fn a_cancelled_touchmove_before_the_decision_gives_the_page_the_gesture() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        let start = g.start();
+        let (m, _) = g.moved(true, true).unwrap();
+        g.ack(start, false, AUTO);
+        assert_eq!(g.verdict(t, true, true, false), Verdict::Wait(ms(t, 200)));
+        g.ack(m, true, AUTO);
+        assert_eq!(g.verdict(ms(t, 3), true, true, false), Verdict::Decided(Owner::Page));
+        assert!(!g.start_prevented());
+    }
+
+    #[test]
+    fn touch_action_decides_by_the_dominant_axis() {
+        let t = Instant::now();
+        let decide = |action: u8, vertical: bool| {
+            let mut g = Gesture::default();
+            let start = g.start();
+            g.ack(start, false, action);
+            match g.verdict(t, true, vertical, false) {
+                Verdict::Decided(o) => o,
+                Verdict::Wait(_) => panic!("answered"),
+            }
+        };
+        assert_eq!(decide(AUTO, true), Owner::Browser);
+        assert_eq!(decide(AUTO, false), Owner::Browser);
+        assert_eq!(decide(0, true), Owner::Page, "touch-action: none");
+        assert_eq!(decide(0, false), Owner::Page);
+        assert_eq!(decide(TOUCH_ACTION_PAN_Y, false), Owner::Page, "pan-y with a horizontal drag");
+        assert_eq!(decide(TOUCH_ACTION_PAN_Y, true), Owner::Browser);
+        assert_eq!(decide(TOUCH_ACTION_PAN_X, true), Owner::Page, "pan-x with a vertical drag");
+        assert_eq!(decide(TOUCH_ACTION_PAN_X, false), Owner::Browser);
+    }
+
+    #[test]
+    fn touch_action_without_an_answer_is_auto() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start();
+        assert_eq!(g.verdict(ms(t, 500), true, true, true), Verdict::Decided(Owner::Browser));
+    }
+
+    #[test]
+    fn a_lifted_finger_decides_with_what_there_is() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.start();
+        assert!(matches!(g.verdict(t, true, true, false), Verdict::Wait(_)));
+        assert_eq!(g.verdict(ms(t, 1), true, true, true), Verdict::Decided(Owner::Browser));
+    }
+
+    #[test]
+    fn what_each_owner_sends_for_a_move() {
+        let mut g = Gesture::default();
+        g.start();
+        // Undecided: cancelable, tracked, only when the page can use it.
+        assert_eq!(g.moved(false, false), None);
+        let (a, ca) = g.moved(false, true).unwrap();
+        let (b, cb) = g.moved(true, false).unwrap();
+        assert!(ca && cb && a != b);
+        let mut browser = Gesture::default();
+        browser.start();
+        let _ = browser.verdict(Instant::now(), false, true, false);
+        assert_eq!(browser.moved(true, false), None, "only listeners get a browser pan's moves");
+        assert!(matches!(browser.moved(true, true), Some((_, false))));
+        let mut page = Gesture::default();
+        let s = page.start();
+        page.ack(s, true, AUTO);
+        let _ = page.verdict(Instant::now(), true, true, false);
+        assert!(matches!(page.moved(false, false), Some((_, true))), "the page gets every move, cancelable");
+        assert!(page.unacked.is_empty(), "and the UI never waits for them");
+    }
+
+    #[test]
+    fn sequence_numbers_are_unique_per_finger() {
+        let mut g = Gesture::default();
+        let s = g.start();
+        let m = g.moved(true, true).unwrap().0;
+        let e = g.plain();
+        assert!(s != m && m != e && s != e);
+    }
+
+    #[test]
+    fn gestures_continue_the_numbering() {
+        let mut g = Gesture::starting_at(40);
+        assert_eq!(g.start(), 40);
+        let next = g.next_seq();
+        assert_eq!(Gesture::starting_at(next).start(), 41);
+    }
+
+    #[test]
+    fn the_wire_bits_of_touch_action() {
+        assert!(allows_pan(AUTO, true) && allows_pan(AUTO, false));
+        assert!(!allows_pan(0, true) && !allows_pan(0, false));
+        assert!(allows_pan(TOUCH_ACTION_PAN_X, false) && !allows_pan(TOUCH_ACTION_PAN_X, true));
     }
 
     fn run_fling(mut v: (f32, f32), dt: f32) -> (f32, f32, f32) {

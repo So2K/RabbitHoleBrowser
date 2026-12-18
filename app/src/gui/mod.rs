@@ -2585,6 +2585,15 @@ impl App {
                 let s = self.tabs[idx].embeds.root_state(s);
                 self.tabs[idx].state = s;
             }
+            FromContent::TouchAck { seq, prevented, touch_action } => {
+                // Only the document that took the finger can answer for it.
+                #[cfg(target_os = "android")]
+                if active && self.tabs[idx].embeds.accepts_root_touch_ack() {
+                    self.touch_ack(seq, prevented, touch_action);
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = (seq, prevented, touch_action);
+            }
             FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
@@ -3474,7 +3483,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {

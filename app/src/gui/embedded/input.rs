@@ -5,7 +5,7 @@
 use super::placeholder::{Key, PLACEHOLDERS};
 use super::view::Placement;
 use super::{App, ContentHandle, Document, PageState, Route, ToContent, Tree};
-use crate::gui::content::KeyInput;
+use crate::gui::content::{KeyInput, TouchPhase};
 use rabbithole_engine::dom::NodeId;
 use rabbithole_engine::gfx::Rect;
 use rabbithole_engine::Modifiers;
@@ -45,6 +45,13 @@ pub(super) struct Input {
     retry: Cell<Option<Key>>,
     wheel: Cell<Option<Wheel>>,
     root_scroll: Cell<Option<Point>>,
+    /// Where the finger of the current touch sequence goes, latched by its
+    /// `Touch Start` for the whole sequence.
+    touch: Cell<Option<Target>>,
+    /// The last `Touch` Start or Move reached a renderer that will answer.
+    touch_sent: Cell<bool>,
+    /// The finger of the sequence (for the cancel a revoked child gets).
+    touch_id: Cell<u32>,
     /// The child that took the current Android touch drag, if any.
     #[cfg(target_os = "android")]
     drag: Cell<Option<Route>>,
@@ -92,6 +99,7 @@ impl Input {
             if owner == target { self.press.set(Some((Target::Blocked, button))); }
         }
         if self.wheel.get().is_some_and(|w| w.route == route) { self.wheel.set(None); }
+        if self.touch.get() == Some(target) { self.touch.set(Some(Target::Blocked)); }
         #[cfg(target_os = "android")]
         if self.drag.get() == Some(route) { self.drag.set(None); }
     }
@@ -261,6 +269,41 @@ impl Tree {
         false
     }
 
+    /// What the page under the current touch sequence needs from the UI:
+    /// (a listener may cancel, any listener). The sequence's own document,
+    /// not the root's, when a child took it.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_flags(&self, root: PageState) -> (bool, bool) {
+        match self.input.touch.get() {
+            Some(Target::Child(route)) => self.document(route).map_or((false, false), |d| (d.state.touch_blocking, d.state.touch_listeners)),
+            _ => (root.touch_blocking, root.touch_listeners),
+        }
+    }
+
+    /// May an answer from the root document count for the current sequence?
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn accepts_root_touch_ack(&self) -> bool {
+        self.accepts_touch_ack(None)
+    }
+
+    /// The last Touch Start or Move reached a page that will answer it.
+    #[cfg(any(test, target_os = "android"))]
+    pub(in crate::gui) fn touch_delivered(&self) -> bool {
+        self.input.touch_sent.get()
+    }
+
+    /// May an answer from `sender` (None: the root document) count for the
+    /// current sequence? Only the document that took it can answer.
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn accepts_touch_ack(&self, sender: Option<Route>) -> bool {
+        match (self.input.touch.get(), sender) {
+            (Some(Target::Child(owner)), Some(sender)) => owner == sender,
+            (Some(Target::Child(_)), None) => false,
+            (_, Some(_)) => false,
+            (_, None) => true,
+        }
+    }
+
     pub(in crate::gui) fn root_state(&self, mut state: PageState) -> PageState {
         self.input.root.set(state);
         self.update_focus(&mut state);
@@ -315,6 +358,11 @@ impl Tree {
         if let Some((Target::Child(route), button)) = self.input.press.take() {
             if let Some(doc) = self.document(route) {
                 doc.handle.send(ToContent::PointerUp { x: 0.0, y: 0.0, button, mods: Modifiers::default(), inside: false });
+            }
+        }
+        if let Some(Target::Child(route)) = self.input.touch.take() {
+            if let Some(doc) = self.document(route) {
+                doc.handle.send(ToContent::Touch { seq: 0, phase: TouchPhase::Cancel, id: self.input.touch_id.get(), x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false });
             }
         }
         self.input.wheel.set(None);
@@ -449,6 +497,17 @@ impl Tree {
                 }
                 return target != Target::Root;
             }
+            &ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => return self.route_touch(seq, phase, id, (x, y), mods, cancelable, scroll),
+            &ToContent::TouchPointerCancel { id, mods } => {
+                return match self.input.touch.get() {
+                    Some(Target::Root) => false,
+                    Some(Target::Child(route)) => {
+                        if let Some(doc) = self.document(route) { doc.handle.send(ToContent::TouchPointerCancel { id, mods }); }
+                        true
+                    }
+                    _ => true,
+                };
+            }
             #[cfg(target_os = "android")]
             &ToContent::TouchScroll { x, y, dx, dy } => {
                 let Some(route) = self.input.drag.get() else { return false };
@@ -510,6 +569,82 @@ impl Tree {
             _ => {}
         }
         false
+    }
+
+    /// A finger event. The Start picks the document under the finger and the
+    /// rest of the sequence follows it, wherever the finger goes; a frame
+    /// that is not ready, a placeholder or a revoked child gets nothing.
+    /// True consumes the message.
+    #[allow(clippy::too_many_arguments)]
+    fn route_touch(&self, seq: u32, phase: TouchPhase, id: u32, (x, y): Point, mods: Modifiers, cancelable: bool, scroll: Point) -> bool {
+        let input = &self.input;
+        if phase == TouchPhase::Start {
+            input.touch_sent.set(false);
+            let previous = input.touch_id.replace(id);
+            // A new sequence supersedes one that never ended.
+            if let Some(Target::Child(old)) = input.touch.take() {
+                if let Some(doc) = self.document(old) {
+                    doc.handle.send(ToContent::Touch { seq: 0, phase: TouchPhase::Cancel, id: previous, x: 0.0, y: 0.0, mods, cancelable: false });
+                }
+            }
+            let target = if self.hole_at((x, y), scroll).is_some() { Target::Blocked } else { self.target((x, y), scroll) };
+            return match target {
+                Target::Root => {
+                    input.touch.set(Some(Target::Root));
+                    input.touch_sent.set(true);
+                    false
+                }
+                Target::Child(route) => {
+                    match self.at(route, x, y) {
+                        Some((doc, x, y)) => {
+                            doc.touched.set(true);
+                            doc.handle.send(ToContent::Touch { seq, phase, id, x, y, mods, cancelable });
+                            input.touch.set(Some(target));
+                            input.touch_sent.set(true);
+                        }
+                        None => input.touch.set(Some(Target::Blocked)),
+                    }
+                    true
+                }
+                Target::Blocked => {
+                    input.touch.set(Some(Target::Blocked));
+                    true
+                }
+            };
+        }
+        let ends = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
+        let latched = input.touch.get();
+        if ends { input.touch.set(None); }
+        match latched {
+            Some(Target::Root) => {
+                input.touch_sent.set(true);
+                false
+            }
+            Some(Target::Child(route)) => {
+                let sent = match self.at(route, x, y) {
+                    Some((doc, x, y)) => {
+                        doc.touched.set(true);
+                        doc.handle.send(ToContent::Touch { seq, phase, id, x, y, mods, cancelable });
+                        true
+                    }
+                    // The frame moved or is not ready: the child must still
+                    // see the sequence end.
+                    None if ends => {
+                        if let Some(doc) = self.document(route) {
+                            doc.handle.send(ToContent::Touch { seq, phase: TouchPhase::Cancel, id, x: 0.0, y: 0.0, mods, cancelable: false });
+                        }
+                        false
+                    }
+                    None => false,
+                };
+                input.touch_sent.set(sent);
+                true
+            }
+            _ => {
+                input.touch_sent.set(false);
+                true
+            }
+        }
     }
 
     pub(super) fn scroll_by(&mut self, app: &mut App, pos: usize, dx: f32, dy: f32) {
@@ -688,6 +823,75 @@ mod tests {
         assert_eq!(input.consume(CHILD, 0.0, 20.0), zero);
         input.wheel.set(Some(Wheel { route: CHILD, remaining: (1.0, 1.0), at: Instant::now() - Duration::from_secs(2) }));
         assert_eq!(input.consume(CHILD, 1.0, 1.0), zero);
+    }
+
+    fn finger(phase: TouchPhase, x: f32, y: f32) -> ToContent {
+        ToContent::Touch { seq: 1, phase, id: 3, x, y, mods: Modifiers::default(), cancelable: true }
+    }
+
+    #[test]
+    fn a_touch_start_over_the_root_latches_the_whole_sequence_to_it() {
+        let tree = Tree::default();
+        let scroll = (0.0, 0.0);
+        assert!(!tree.route(&finger(TouchPhase::Start, 5.0, 5.0), scroll, None));
+        assert!(tree.touch_delivered());
+        assert_eq!(tree.input.touch.get(), Some(Target::Root));
+        assert!(!tree.route(&finger(TouchPhase::Move, 900.0, -40.0), scroll, None), "wherever the finger goes");
+        assert!(tree.touch_delivered());
+        let cancel = ToContent::TouchPointerCancel { id: 3, mods: Modifiers::default() };
+        assert!(!tree.route(&cancel, scroll, None));
+        assert!(!tree.route(&finger(TouchPhase::End, 1.0, 1.0), scroll, None));
+        assert_eq!(tree.input.touch.get(), None);
+        // Without a sequence nothing is delivered.
+        assert!(tree.route(&finger(TouchPhase::Move, 1.0, 1.0), scroll, None));
+        assert!(!tree.touch_delivered());
+        assert!(tree.route(&cancel, scroll, None));
+    }
+
+    #[test]
+    fn a_revoked_child_gets_no_more_of_its_sequence() {
+        let tree = Tree::default();
+        let scroll = (0.0, 0.0);
+        tree.input.touch.set(Some(Target::Child(CHILD)));
+        tree.input.touch_id.set(3);
+        // Its document is gone: consumed, delivered to nobody (the UI must not wait).
+        assert!(tree.route(&finger(TouchPhase::Move, 1.0, 1.0), scroll, None));
+        assert!(!tree.touch_delivered());
+        tree.input.revoke(CHILD);
+        assert_eq!(tree.input.touch.get(), Some(Target::Blocked));
+        assert!(tree.route(&finger(TouchPhase::Move, 1.0, 1.0), scroll, None));
+        assert!(!tree.touch_delivered());
+        assert!(tree.route(&finger(TouchPhase::End, 1.0, 1.0), scroll, None));
+        assert_eq!(tree.input.touch.get(), None);
+        // A child that is not revoked is another one: untouched.
+        tree.input.touch.set(Some(Target::Child(NEXT)));
+        tree.input.revoke(CHILD);
+        assert_eq!(tree.input.touch.get(), Some(Target::Child(NEXT)));
+    }
+
+    #[test]
+    fn answers_count_only_from_the_document_that_took_the_finger() {
+        let tree = Tree::default();
+        assert!(tree.accepts_touch_ack(None), "no sequence yet: the root");
+        assert!(!tree.accepts_touch_ack(Some(CHILD)));
+        tree.input.touch.set(Some(Target::Root));
+        assert!(tree.accepts_touch_ack(None));
+        assert!(!tree.accepts_touch_ack(Some(CHILD)));
+        tree.input.touch.set(Some(Target::Child(CHILD)));
+        assert!(tree.accepts_touch_ack(Some(CHILD)));
+        assert!(!tree.accepts_touch_ack(Some(NEXT)), "a replaced renderer");
+        assert!(!tree.accepts_touch_ack(None), "the root cannot answer for a child");
+    }
+
+    #[test]
+    fn the_touch_state_comes_from_the_document_of_the_sequence() {
+        let tree = Tree::default();
+        let root = PageState { touch_blocking: true, touch_listeners: true, ..Default::default() };
+        assert_eq!(tree.touch_flags(root), (true, true));
+        tree.input.touch.set(Some(Target::Root));
+        assert_eq!(tree.touch_flags(root), (true, true));
+        tree.input.touch.set(Some(Target::Child(CHILD)));
+        assert_eq!(tree.touch_flags(root), (false, false), "a child that is gone asks nothing");
     }
 
     #[test]

@@ -567,6 +567,14 @@ impl EngineEnv<'_> {
 }
 
 impl HostEnv for EngineEnv<'_> {
+    fn pointer_active(&mut self, frame: Option<u64>, id: i32) -> bool {
+        let page = match frame {
+            Some(frame) if frame != self.page.frame_id => self.scriptable_frame_page(frame),
+            _ => Some(&mut *self.page),
+        };
+        id == 1 || page.is_some_and(|page| page.pointer.touch.pointer_active(id))
+    }
+
     fn pending_pointer_capture(&mut self, frame: Option<u64>) -> Option<NodeId> {
         let page = match frame {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id)?,
@@ -580,7 +588,7 @@ impl HostEnv for EngineEnv<'_> {
             Some(id) if id != self.page.frame_id => self.scriptable_frame_page(id),
             _ => Some(&mut *self.page),
         };
-        if let Some(page) = page.filter(|page| page.pointer.pressed) {
+        if let Some(page) = page.filter(|page| page.pointer.pressed || page.pointer.touch.pointer_active_any()) {
             page.doc.set_pending_pointer_capture(Some(node));
         }
     }
