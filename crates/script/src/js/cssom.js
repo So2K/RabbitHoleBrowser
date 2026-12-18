@@ -1112,7 +1112,12 @@
       // Parsed lazily (cssRules / insertRule); the style engine gets the text.
       for (const old of this[S].rules) detachRule(old);
       this[S].rules = [];
-      this[S].source = String(text);
+      text = String(text);
+      if (/@import/i.test(text)) {
+        text = splitRules(text).filter((c) => !/^@import\b/i.test(c.prelude.trim()))
+          .map((c) => (c.block === null ? `${c.prelude};` : `${c.prelude} { ${c.block} }`)).join('\n');
+      }
+      this[S].source = text;
       this[S].loaded = false;
       sheetChanged(this);
     }
