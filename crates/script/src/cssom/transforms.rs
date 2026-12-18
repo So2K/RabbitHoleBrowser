@@ -9,7 +9,7 @@ use rabbithole_style::specified_math::specified as math_specified;
 use rabbithole_style::values::{self, LengthValue};
 
 pub(super) fn handles(name: &str) -> bool {
-    matches!(name, "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "perspective-origin" | "perspective" | "transform-box" | "backface-visibility")
+    matches!(name, "-webkit-transform" | "-webkit-perspective" | "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "perspective-origin" | "perspective" | "transform-box" | "backface-visibility")
 }
 
 fn substituted(tokens: &[Token]) -> bool {
@@ -109,13 +109,18 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<String> {
     if substituted(tokens) {
         return Some(tokens_to_css(tokens));
     }
+    let webkit = name.starts_with("-webkit-");
     match name {
         "transform-box" => keyword(&parts, &["content-box", "border-box", "fill-box", "stroke-box", "view-box"]),
         "backface-visibility" => keyword(&parts, &["visible", "hidden"]),
-        "perspective" => {
+        "perspective" | "-webkit-perspective" => {
             let [c] = parts.as_slice() else { return None };
             if values::is_ident(c, "none") {
                 return Some("none".into());
+            }
+            // (`-webkit-perspective: <number>` is in px.)
+            if let (true, [Token::Number(n)]) = (webkit, c) {
+                return (*n >= 0.0).then(|| format!("{}px", fmt_number(f64::from(*n))));
             }
             let v = length(c, false)?;
             if matches!(c, [Token::Dimension(n, _)] if *n < 0.0) {
@@ -127,7 +132,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<String> {
         "translate" => translate(&parts),
         "rotate" => rotate(&parts),
         "scale" => scale(&parts),
-        _ => transform(&parts),
+        _ => transform(&parts, webkit),
     }
 }
 
@@ -209,7 +214,8 @@ fn rotate(parts: &[&[Token]]) -> Option<String> {
                 _ => return None,
             });
             kinds.push('I');
-        } else if let Some(a) = angle(c) {
+        } else if !matches!(c, [Token::Number(_)]) && angle(c).is_some() {
+            let a = angle(c)?;
             if ang.is_some() {
                 return None;
             }
@@ -221,6 +227,10 @@ fn rotate(parts: &[&[Token]]) -> Option<String> {
         } else {
             return None;
         }
+    }
+    // A lone unitless zero is the angle 0.
+    if ang.is_none() && kinds == "N" && nums[0].zero {
+        return Some("0deg".into());
     }
     let (ac, a) = ang?;
     match kinds.as_str() {
@@ -338,7 +348,7 @@ fn origin(transform: bool, parts: &[&[Token]]) -> Option<String> {
     })
 }
 
-fn transform(parts: &[&[Token]]) -> Option<String> {
+fn transform(parts: &[&[Token]], webkit: bool) -> Option<String> {
     if let [c] = parts {
         if values::is_ident(c, "none") {
             return Some("none".into());
@@ -376,7 +386,10 @@ fn transform(parts: &[&[Token]]) -> Option<String> {
                     if matches!(args[0], [Token::Dimension(v, _)] if *v < 0.0) {
                         return None;
                     }
-                    vec![len(args[0])?]
+                    match (webkit, args[0]) {
+                        (true, [Token::Number(n)]) if *n >= 0.0 => vec![Val { text: format!("{}px", fmt_number(f64::from(*n))), zero: false, percent: false, calc: false, num: None }],
+                        _ => vec![len(args[0])?],
+                    }
                 }
             }
             _ => return None,

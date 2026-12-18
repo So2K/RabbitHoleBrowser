@@ -88,9 +88,10 @@ fn canonical_property_name(name: String) -> String {
     match name.as_str() {
         "-webkit-filter" => "filter".into(),
         // Prefixed aliases of the transform properties.
-        "-webkit-transform" | "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
+        // (-webkit-transform and -webkit-perspective keep their name: they take unitless perspective.)
+        "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
         "-webkit-transform-origin" | "-moz-transform-origin" | "-ms-transform-origin" => "transform-origin".into(),
-        "-webkit-perspective" | "-moz-perspective" => "perspective".into(),
+        "-moz-perspective" => "perspective".into(),
         "-webkit-perspective-origin" | "-moz-perspective-origin" => "perspective-origin".into(),
         "-webkit-transform-style" | "-moz-transform-style" => "transform-style".into(),
         "-webkit-backface-visibility" | "-moz-backface-visibility" => "backface-visibility".into(),
@@ -358,8 +359,80 @@ fn expand_grid(name: &str, value: &str) -> Option<Vec<(&'static str,String)>> {
     rabbithole_style::props::grid_css::expand(name, &rabbithole_css::Tokenizer::tokenize(value))
 }
 
+fn offset_ctx() -> rabbithole_style::values::LengthContext {
+    rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 }
+}
+
+/// The longhands of an `offset` shorthand value, each in its canonical
+/// form (the ones it omits at their initial values).
+fn expand_offset(value: &str) -> Option<Vec<(&'static str, String)>> {
+    use rabbithole_style::props::motion::OFFSET_LONGHANDS;
+    if css_wide(value) {
+        return Some(OFFSET_LONGHANDS.iter().map(|(k, _)| (*k, value.to_string())).collect());
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(value);
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
+        return None;
+    }
+    let parts = rabbithole_style::values::components(&tokens);
+    let split = rabbithole_style::props::motion::split_offset(&parts, &offset_ctx())?;
+    let join = |p: &[&[Token]]| p.iter().map(|c| tokens_to_css(c)).collect::<Vec<_>>().join(" ");
+    let mut out = Vec::new();
+    for (name, initial) in OFFSET_LONGHANDS {
+        let given = match name {
+            "offset-position" => split.position,
+            "offset-path" => split.path,
+            "offset-distance" => split.distance,
+            "offset-rotate" => split.rotate,
+            _ => split.anchor,
+        };
+        let text = if given.is_empty() { initial.to_string() } else { join(given) };
+        out.push((name, specified_value(name, &rabbithole_css::Tokenizer::tokenize(&text))?));
+    }
+    Some(out)
+}
+
+/// `offset` from its longhands.
+fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    use rabbithole_style::props::motion::OFFSET_LONGHANDS;
+    let v: Vec<String> = OFFSET_LONGHANDS.iter().map(|(k, _)| get(k)).collect::<Option<_>>()?;
+    if v.iter().any(|x| css_wide(x)) {
+        return v.iter().all(|x| *x == v[0]).then(|| v[0].clone());
+    }
+    let (position, path, distance, rotate, anchor) = (&v[0], &v[1], &v[2], &v[3], &v[4]);
+    let mut parts: Vec<&str> = Vec::new();
+    if position != "normal" {
+        parts.push(position);
+    }
+    let rotate_default = rotate == "auto" || rotate == "auto 0deg";
+    if path != "none" || distance != "0px" || !rotate_default {
+        parts.push(path);
+    }
+    if distance != "0px" {
+        parts.push(distance);
+    }
+    if !rotate_default {
+        parts.push(rotate);
+    }
+    let mut out = if parts.is_empty() { "none".to_string() } else { parts.join(" ") };
+    if anchor != "auto" {
+        out.push_str(" / ");
+        out.push_str(anchor);
+    }
+    Some(out)
+}
+
 impl DeclList {
     fn push(&mut self, name: String, value: String, important: bool) {
+        if name == "offset" {
+            if let Some(longhands) = expand_offset(&value) {
+                for (k, v) in longhands {
+                    self.items.retain(|(n, _, _)| n != k);
+                    self.items.push((k.into(), v, important));
+                }
+                return;
+            }
+        }
         if let Some(longhands) = expand_place(&name,&value) {
             self.items.extend(longhands.into_iter().map(|(k,v)| (k.into(),v,important)));
         } else if let Some(sides) = border_sides(&name) {
@@ -468,6 +541,15 @@ impl DeclList {
         if rabbithole_style::props::grid_css::longhands(prop).is_some() {
             return self.grid_shorthand(prop).unwrap_or_default();
         }
+        if prop == "offset" {
+            let important = self.direct("offset-path").map(|(_, imp)| imp);
+            if let Some(imp) = important {
+                let same = rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().all(|(k, _)| self.direct(k).is_some_and(|(_, i)| i == imp));
+                if same {
+                    if let Some(v) = offset_shorthand(&|k| self.direct(k).map(|(v, _)| v.to_string())) { return (v, imp); }
+                }
+            }
+        }
         if let Some(shorthand) = self.box_shorthand(prop) {
             return shorthand;
         }
@@ -539,6 +621,19 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            if rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().any(|(l, _)| *l == property) {
+                let all = rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().all(|(k, _)| self.direct(k).is_some_and(|(_, i)| i == *important));
+                if all {
+                    if let Some(v) = offset_shorthand(&|k| self.direct(k).map(|(v, _)| v.to_string())) {
+                        done.extend(rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().map(|(k, _)| *k));
+                        if !out.is_empty() { out.push(' '); }
+                        out.push_str("offset: "); out.push_str(&v);
+                        if *important { out.push_str(" !important"); }
+                        out.push(';');
+                        continue;
+                    }
+                }
+            }
             if let Some(shorthand) = box_shorthand_of(property) {
                 if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
@@ -577,6 +672,10 @@ impl DeclList {
     }
 
     fn remove(&mut self, prop: &str) {
+        if prop == "offset" {
+            self.items.retain(|(k, _, _)| k != "offset" && !rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().any(|(l, _)| l == k));
+            return;
+        }
         let longhands = paired_longhands(prop);
         let grid = rabbithole_style::props::grid_css::longhands(prop);
         let sides = box_longhands(prop);
@@ -799,6 +898,16 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if transforms::handles(name) {
         return transforms::specified(name, tokens);
+    }
+    if name == "offset" {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
+            return Some(tokens_to_css(tokens));
+        }
+        return rabbithole_style::props::motion::split_offset(&parts, &offset_ctx()).map(|_| tokens_to_css(tokens));
     }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
@@ -1742,6 +1851,11 @@ fn physical_property(prop: &str, mode: rabbithole_style::WritingMode, rtl: bool)
 
 /// Computed value of `prop` for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    let prop = match prop {
+        "-webkit-transform" => "transform",
+        "-webkit-perspective" => "perspective",
+        p => p,
+    };
     // SVG painting properties: declared tokens, inherited here.
     if n.doc == 0 && svg::handles(prop) {
         let mut chain = Vec::new();
@@ -2260,13 +2374,13 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 "none".into()
             } else if s.transform.iter().all(rabbithole_style::TransformOp::is_2d) {
                 let m = rabbithole_style::transform_matrix(&s.transform, r.w, r.h, s.font_size);
-                format!("matrix({}, {}, {}, {}, {}, {})", m[0], m[1], m[2], m[3], m[4], m[5])
+                format!("matrix({}, {}, {}, {}, {}, {})", mnum(m[0]), mnum(m[1]), mnum(m[2]), mnum(m[3]), mnum(m[4]), mnum(m[5]))
             } else {
                 let m = rabbithole_gfx::mat4::to_css(&rabbithole_style::transform_matrix_3d(&s.transform, r.w, r.h));
                 if rabbithole_gfx::mat4::is_2d(&rabbithole_gfx::mat4::from_css(&m)) {
-                    format!("matrix({}, {}, {}, {}, {}, {})", m[0], m[1], m[4], m[5], m[12], m[13])
+                    format!("matrix({}, {}, {}, {}, {}, {})", mnum(m[0]), mnum(m[1]), mnum(m[4]), mnum(m[5]), mnum(m[12]), mnum(m[13]))
                 } else {
-                    format!("matrix3d({})", m.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(", "))
+                    format!("matrix3d({})", m.iter().map(|v| mnum(*v)).collect::<Vec<_>>().join(", "))
                 }
             }
         }
@@ -2288,10 +2402,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 "rotate" => t.and_then(|t| t.rotate.as_ref()),
                 _ => t.and_then(|t| t.scale.as_ref()),
             };
-            let len = |l: &rabbithole_style::Length, base: f32| match l {
-                rabbithole_style::Length::Percent(p) if base == 0.0 => format!("{p}%"),
-                other => format!("{}px", other.resolve_or_zero(base)),
-            };
+            let len = |l: &rabbithole_style::Length, _base: f32| position_css(l);
             match op {
                 None => "none".into(),
                 Some(rabbithole_style::TransformOp::Translate3d(x, y, z)) => {
@@ -2525,6 +2636,11 @@ fn mask_layers_css(layers: &[rabbithole_style::BackgroundLayer], prop: &str) -> 
 }
 
 /// A background position component: percentages stay percentages.
+/// A matrix entry: at most six decimals.
+fn mnum(v: f32) -> String {
+    rabbithole_style::color_calc::fmt_number(f64::from(v))
+}
+
 fn position_css(l: &Length) -> String {
     match l {
         Length::Percent(p) => format!("{p}%"),

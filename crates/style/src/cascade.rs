@@ -5917,6 +5917,34 @@ mod tests {
     }
 
     #[test]
+    fn offset_shorthand_sets_every_longhand() {
+        let (doc, t) = styled("<p>x</p><div>y</div>", "p { offset: left bottom path('M 0 0 H 10') 25% reverse 30deg / right top } div { offset-distance: 9px; offset: none }");
+        let m = style_of(&doc, &t, "p").motion();
+        assert!(m.path.is_some());
+        assert_eq!(m.distance, Length::Percent(25.0));
+        assert!(m.rotate.follows_path);
+        assert_eq!(m.rotate.degrees, 210.0);
+        assert!(matches!(m.position, crate::props::motion::OffsetPosition::Coordinates(..)));
+        assert!(matches!(m.anchor, crate::props::motion::OffsetPosition::Coordinates(..)));
+        // The shorthand resets what it omits.
+        let d = style_of(&doc, &t, "div").motion();
+        assert!(d.path.is_none());
+        assert_eq!(d.distance, Length::Px(0.0));
+    }
+
+    #[test]
+    fn scale_takes_math_and_webkit_perspective_is_unitless() {
+        let (doc, t) = styled("<p>x</p><div>y</div>", "p { scale: calc(200%) 3; -webkit-perspective: 500 } div { perspective: 500; -webkit-transform: perspective(300) }");
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.transform3d.as_ref().and_then(|t| t.scale.clone()), Some(TransformOp::Scale3d(2.0, 3.0, 1.0)));
+        assert_eq!(p.perspective(), Some(500.0));
+        let d = style_of(&doc, &t, "div");
+        // (Unitless perspective is only for the prefixed forms.)
+        assert_eq!(d.perspective(), None);
+        assert_eq!(d.transform, vec![TransformOp::Perspective(Some(300.0))]);
+    }
+
+    #[test]
     fn shorthands() {
         let (doc, t) = styled(
             "<div>x</div>",

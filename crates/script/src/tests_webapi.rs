@@ -5698,3 +5698,28 @@ fn transform_properties_validate_and_serialize_canonically() {
         "'scale(2.5, 1)|scalex(7)|rotate(0deg) skew(90deg)||||1|100 200|100px|0px|y 400grad|-400grad||center top|right bottom 7px||right 20% bottom 10%|||10px||'"
     );
 }
+
+#[test]
+fn offset_shorthand_expands_and_serializes() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (v) => { e.style.cssText = ''; e.style.offset = v; return e.style.offset + '#' + [e.style.offsetPosition, e.style.offsetPath, e.style.offsetDistance, e.style.offsetRotate, e.style.offsetAnchor].join(','); };
+        window.result = [
+          set('left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom'),
+          set('top right / top left'),
+          set('path("M 0 0 H 2") reverse 50%'),
+          set('100px none auto 90deg'),
+          set('path("m 0 0 h 100") 100px 200px'),
+          set('30deg'),
+          set("path('m 1 2   v 3.00 z')"),
+          getComputedStyle(e).offsetDistance,
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto||#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
+    );
+}
