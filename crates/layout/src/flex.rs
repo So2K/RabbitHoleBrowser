@@ -1197,7 +1197,16 @@ impl<'a> Layouter<'a> {
                 } else {
                     self.forced_content_height = Some(it.main);
                     self.forced_height_indefinite = cbh.is_none() && !it.main_definite;
-                    self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                    if child.style.min_height.is_intrinsic() && child.style.max_height != Length::Auto {
+                        // (An intrinsic min-height beats a smaller max-height.)
+                        let mut st = (*child.style).clone();
+                        st.max_height = Length::Auto;
+                        let orig = std::mem::replace(&mut child.style, std::rc::Rc::new(st));
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                        child.style = orig;
+                    } else {
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                    }
                 }
                 it.cross_hyp = child.content_rect.w;
             }

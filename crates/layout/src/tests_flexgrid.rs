@@ -1303,3 +1303,13 @@ fn flex_item_min_content_min_width_wins_over_a_smaller_max_width() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
 }
+
+#[test]
+fn flex_column_item_min_content_min_height_wins_over_a_smaller_max_height() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='height:30px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-direction: column; width: 100px } #a { min-height: min-content; max-height: 10px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
+}
