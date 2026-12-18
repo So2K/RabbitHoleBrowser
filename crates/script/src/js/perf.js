@@ -497,6 +497,7 @@
     const queue = [], queued = new Set();
     let scheduled = false, lastRun = 0, stopAt = 0, mo = null, started = false, finished = false;
     let fpDone = false, fcpDone = false, lcpEnded = false, best = 0, loadRescan = true;
+    const waiting = new WeakSet();
     const lcpSeen = new WeakMap(), loadSeen = new WeakMap(), etReported = new WeakMap();
     const tc = (cs) => /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color);
     const hasUrl = (v) => !!v && v !== 'none' && /url\(/.test(v);
@@ -556,7 +557,7 @@
         const bgUrl = (styled || et) && hasUrl(cs.backgroundImage) ? urlOf(cs.backgroundImage) : null;
         const loaded = document.readyState === 'complete';
         let imgOk = false;
-        if (tn === 'img') imgOk = el.complete && el.naturalWidth > 0;
+        if (tn === 'img') { imgOk = el.complete && el.naturalWidth > 0; if (!el.complete && !waiting.has(el)) { waiting.add(el); el.addEventListener('load', () => { push(el); schedule(); }, { once: true }); } }
         const contentfulBox = imgOk || (tn === 'canvas' && el.width > 0 && el.height > 0) || (tn === 'video' && (!!el.poster || el.readyState >= 2))
           || (tn === 'svg' && !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject'))
           || ((tn === 'input' || tn === 'textarea') && /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '')
@@ -649,7 +650,6 @@
     };
     document.addEventListener('DOMContentLoaded', () => { start(); schedule(); }, { capture: true });
     g.addEventListener('load', () => { start(); schedule(); }, { capture: true });
-    document.addEventListener('load', (e) => { if (e.target && e.target.nodeType === 1) { push(e.target); schedule(); } }, { capture: true });
     g.addEventListener('pagehide', stop, { capture: true });
     for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) lcpEnded = true; }, { capture: true, passive: true });
   }
