@@ -182,7 +182,15 @@ impl<'a> Layouter<'a> {
                 let (lo, hi) = match style.min_width {
                     Length::MinContent => (cmin, cmin),
                     Length::MaxContent => (cmax, cmax),
-                    _ => (cmin, cmax),
+                    // `fit-content(<length>)` is that length clamped to the
+                    // contents' range, in both contributions.
+                    m => match fit_content_fixed(m) {
+                        Some(Some(a)) => {
+                            let v = cmax.min(adj(a).max(cmin));
+                            (v, v)
+                        }
+                        _ => (cmin, cmax),
+                    },
                 };
                 (w.max(lo), w.max(hi))
             } else {

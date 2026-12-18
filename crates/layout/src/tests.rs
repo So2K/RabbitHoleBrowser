@@ -2810,3 +2810,12 @@ fn sticky_in_a_scroller_may_use_the_scrollable_overflow_below_its_container() {
     let (_, dy) = patch.offset(port);
     assert!((dy - 200.0).abs() < 0.01, "sticky displacement {dy}");
 }
+
+#[test]
+fn min_width_fit_content_length_contributes_its_clamped_size() {
+    let html = "<div id=o style='width:min-content'><div style='width:50px;min-width:fit-content(100px)'><span style='display:inline-block;width:60px;height:10px'></span> <span style='display:inline-block;width:60px;height:10px'></span></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let o = fx.find(&t, "div")[0];
+    assert!((o.rect.w - 100.0).abs() < 0.01, "outer width {}", o.rect.w);
+}
