@@ -122,12 +122,12 @@ fn d_referrer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// `document.hidden`: documents of this host are always visible.
 fn d_hidden(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let _ = this_doc(realm, &this)?;
-    Ok(Value::Bool(crate::media::page_hidden()))
+    Ok(Value::Bool(crate::document_hidden()))
 }
 
 fn d_visibility_state(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let _ = this_doc(realm, &this)?;
-    Ok(Value::str(if crate::media::page_hidden() { "hidden" } else { "visible" }))
+    Ok(Value::str(if crate::document_hidden() { "hidden" } else { "visible" }))
 }
 
 fn d_domain(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

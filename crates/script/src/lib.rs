@@ -183,6 +183,11 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
 ];
 
+/// Is the document hidden: its tab is in the background, or it is unloading.
+pub(crate) fn document_hidden() -> bool {
+    media::page_hidden() || state().borrow().unload_hidden
+}
+
 /// Timers of a throttled (offscreen embedded) document run at most this often.
 const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
 /// An incoming message keeps a throttled document responsive this long.
@@ -554,6 +559,7 @@ impl ScriptHost {
             grace_until: 0.0,
             last_tick: 0.0,
             last_hidden: media::page_hidden(),
+            unload_hidden: false,
             dirty: false,
             ready_state,
             loading: ready_state == "loading",
@@ -1061,7 +1067,12 @@ impl ScriptHost {
             // ('scroll', ...)` must see it too.
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
-        self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true))
+        let result = self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true));
+        if event_type == "pagehide" && !media::page_hidden() && !std::mem::replace(&mut self.state.borrow_mut().unload_hidden, true) {
+            // Unloading a visible document hides it (after pagehide, before unload).
+            self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true));
+        }
+        result
     }
 
     /// Activate a details disclosure through the normal attribute mutation path.

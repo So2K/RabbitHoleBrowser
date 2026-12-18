@@ -1415,6 +1415,7 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             "input" | "beforeinput" => "InputEvent",
             "scroll" | "resize" | "load" | "unload" | "abort" | "error" | "select" => "UIEvent",
             "popstate" => "PopStateEvent",
+            "pageshow" | "pagehide" => "PageTransitionEvent",
             "hashchange" => "HashChangeEvent",
             "message" => "MessageEvent",
             _ => "Event",
