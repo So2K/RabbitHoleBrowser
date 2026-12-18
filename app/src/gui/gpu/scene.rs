@@ -121,10 +121,11 @@ pub enum CpuReason {
     /// The base layer is a canvas (flattened or untiled frame).
     CanvasFrame,
     InvalidTree,
-    /// A cross-site frame is embedded: its marker pixels must be found in
-    /// the composed page.
+    /// A cross-site frame is embedded and its pixels cannot be patched in
+    /// (they cover too much of the page, or the caller did not vouch).
     Embeds,
-    /// A video picture is composited into the page right now.
+    /// A video picture is composited into the page right now and the
+    /// patch did not apply (it covers too much of the page).
     Video,
     /// The caller did not prove this overlay absent.
     Unproven(&'static str),
@@ -262,6 +263,19 @@ pub struct SceneInput<'a> {
     pub tab: TabId,
     pub clear: Clearances,
     pub thumb: Option<ThumbSpec>,
+    pub patch: PatchInfo<'a>,
+}
+
+/// Rectangles of the page area the CPU composes while the GPU draws the
+/// rest (see `patch.rs`); they are drawn from the window texture, over the
+/// page. The default patches nothing and vouches for nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PatchInfo<'a> {
+    /// Whole device px inside the page area, merged (the caller composed
+    /// them in the window canvas).
+    pub rects: &'a [IRect],
+    /// The rectangles include every place a video picture is composited.
+    pub video_patched: bool,
 }
 
 /// A tile the frame shows, with the pixels to upload when the cache lacks
@@ -317,6 +331,9 @@ pub struct PlanStats {
     pub piece_quads: u32,
     /// Tiles the frame lists without pixels (they show the background).
     pub absent: u32,
+    /// Rectangles the CPU composed (cross-site children, video) drawn from
+    /// the window texture over the page.
+    pub patch_quads: u32,
 }
 
 #[derive(Clone)]
@@ -569,7 +586,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
         animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated)),
-        video_now: frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
+        video_now: !inp.patch.video_patched && frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {
         return ScenePlan::cpu(inp.target, area, reason);
@@ -622,6 +639,16 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
     for layer in &frame.layers {
         let at = layer.position(inp.area, canvas, painted, inp.scroll, s);
         b.page_layer(layer, inp.area, at, inp.target);
+    }
+    // What the CPU composed in the page area (children, video): the window
+    // texture shows it over the page, under the scrollbar.
+    for r in inp.patch.rects {
+        let d = r.intersect(&area).intersect(&target_rect);
+        if !d.is_empty() {
+            b.quads.push(window_quad(d));
+            b.stats.quads += 1;
+            b.stats.patch_quads += 1;
+        }
     }
     if let Some(thumb) = &inp.thumb {
         b.thumb(thumb);

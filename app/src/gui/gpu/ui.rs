@@ -3,9 +3,11 @@
 //! counters of frames by path. The plan travels to the present thread inside
 //! a [`SceneJob`].
 
-use super::scene::{cpu_plan, plan, Clearances, CpuReason, SceneConfig, SceneInput, ScenePlan, ThumbSpec};
+use super::patch;
+use super::scene::{cpu_plan, plan, Clearances, CpuReason, IRect, PatchInfo, SceneConfig, SceneInput, ScenePlan, ThumbSpec};
 use super::tile_cache::CacheConfig;
 use crate::gui::chrome::{pal, PageScrollbar};
+use crate::gui::content::clip_ints;
 use crate::gui::App;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -15,11 +17,22 @@ pub struct SceneJob {
     pub plan: ScenePlan,
     /// See `TileCache::sync`.
     pub epoch: u64,
+    /// Rectangles of the page area the UI composes in the window canvas
+    /// (children, video); the plan draws them over the page.
+    pub patches: Vec<IRect>,
 }
 
 impl SceneJob {
     /// The canvas rows the GPU draws the page into (the canvas holds nothing
     /// there that is shown).
+    /// The window canvas pixels the CPU composed in the page area, as the
+    /// damage they add to what the canvas comparison finds in the chrome.
+    pub(crate) fn patch_damage(&self) -> Option<crate::gui::present_damage::DRect> {
+        let b = patch::bounds(&self.patches)?;
+        let u = |v: i32| v.max(0) as usize;
+        Some(crate::gui::present_damage::DRect { x: u(b.x), y: u(b.y), w: u(b.w), h: u(b.h) })
+    }
+
     pub fn page_rows(&self) -> Option<(usize, usize)> {
         let a = self.plan.area;
         (self.plan.cpu.is_none() && !a.is_empty()).then(|| (a.y as usize, a.bottom() as usize))
@@ -56,6 +69,12 @@ pub fn count_path(reason: Option<CpuReason>) {
     *REASONS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_insert(0) += 1;
 }
 
+/// Count one frame of the GPU path that also patched `what` (`patch-embeds`,
+/// `patch-video`) next to its `gpu-tiles` count.
+pub fn count_patch(what: &'static str) {
+    *REASONS.lock().unwrap_or_else(|e| e.into_inner()).entry(what).or_insert(0) += 1;
+}
+
 /// The counts since the last call, as `name=n,...`.
 pub fn take_paths() -> String {
     let m = std::mem::take(&mut *REASONS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -76,15 +95,18 @@ impl App {
     }
 
     /// What is proven not to be painted over the page area right now.
-    pub(in crate::gui) fn gpu_clearances(&self) -> Clearances {
+    /// `embeds_patched`: the cross-site children (if any) are composed in
+    /// the patches the caller drew.
+    pub(in crate::gui) fn gpu_clearances(&self, embeds_patched: bool) -> Clearances {
         let tab = self.tabs.get(self.active);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let (no_embeds, no_placeholders) = match tab {
-            Some(t) => (!t.embeds.has_nodes(), t.embeds.placeholders().next().is_none() && self.dropdown.is_none()),
+            Some(t) => (embeds_patched || !t.embeds.has_nodes(), t.embeds.placeholders().next().is_none() && self.dropdown.is_none()),
             None => (false, false),
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
         let (no_embeds, no_placeholders) = (true, true);
+        let _ = embeds_patched;
         let press = self.button_press.as_ref().is_some_and(|p| tab.is_some_and(|t| t.id == p.tab_id) && !p.expired(std::time::Instant::now()));
         Clearances {
             no_embeds,
@@ -109,11 +131,14 @@ impl App {
         let chrome = self.chrome();
         let area = chrome.page_area();
         let scale = self.page_scale();
-        let clear = self.gpu_clearances();
         let vp = self.css_viewport();
+        // The page area in whole px, and what the CPU composes in it.
+        let area_px = clip_ints(w, h, area).map(|(x0, y0, x1, y1)| IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))).unwrap_or(IRect::new(0, 0, 0, 0));
+        let (patches, embeds_ok, video_ok, embed_n, video_n) = self.patch_set(area, area_px, scale);
+        let clear = self.gpu_clearances(embeds_ok);
         let tab = self.tabs.get(self.active)?;
         let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
-        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb };
+        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &patches, video_patched: video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;
         if p.cpu.is_none() {
@@ -129,6 +154,36 @@ impl App {
         if p.cpu.is_some() {
             return None;
         }
-        Some(SceneJob { plan: p, epoch: tab.tile_store.epoch })
+        if embed_n > 0 {
+            count_patch("patch-embeds");
+        }
+        if video_n > 0 {
+            count_patch("patch-video");
+        }
+        Some(SceneJob { plan: p, epoch: tab.tile_store.epoch, patches })
+    }
+
+    /// The rectangles of the page area the CPU composes while the GPU draws
+    /// the rest: cross-site children and video pictures. Returns them (merged,
+    /// whole px), whether the children and the video are covered by them
+    /// (false: over budget, the CPU composes the page), and how many of each.
+    fn patch_set(&self, area: rabbithole_engine::gfx::Rect, area_px: IRect, scale: f32) -> (Vec<IRect>, bool, bool, usize, usize) {
+        let Some(tab) = self.tabs.get(self.active) else { return (Vec::new(), true, true, 0, 0) };
+        let Some(frame) = tab.frame.as_ref() else { return (Vec::new(), true, true, 0, 0) };
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let embeds = tab.embeds.patch_rects(frame, area, tab.scroll, scale);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+        let embeds: Vec<rabbithole_engine::gfx::Rect> = Vec::new();
+        let video = frame.video_rects(area, tab.scroll, scale);
+        let (en, vn) = (embeds.len(), video.len());
+        let all = patch::merge(embeds.into_iter().chain(video).map(|r| patch::pixels_of(r, area_px)).collect());
+        // A child frame without a pixel in view needs no patch (and a child
+        // that has none yet leaves its marker, as on the CPU).
+        let ok = patch::within_budget(&all, area_px);
+        if ok {
+            (all, true, true, en, vn)
+        } else {
+            (Vec::new(), en == 0, vn == 0, 0, 0)
+        }
     }
 }

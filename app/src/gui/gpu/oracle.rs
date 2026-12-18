@@ -174,7 +174,7 @@ fn chrome(w: u32, h: u32) -> Canvas {
 }
 
 fn input<'a>(frame: &'a Frame, area: Rect, scroll: (f32, f32), scale: f32, target: (u32, u32)) -> SceneInput<'a> {
-    SceneInput { frame: Some(frame), scroll, scale, area, target, tab: 7, clear: Clearances::all(), thumb: None }
+    SceneInput { frame: Some(frame), scroll, scale, area, target, tab: 7, clear: Clearances::all(), thumb: None, patch: PatchInfo::default() }
 }
 
 fn first_diff(a: &Canvas, b: &Canvas) -> Option<(u32, u32, u32, u32)> {
@@ -647,4 +647,178 @@ fn the_cpu_fallback_composes_the_page_from_the_plan() {
     // The window canvas as the UI leaves it: the chrome, no page.
     let got = compose(&p, &chrome(TARGET.0, TARGET.1).data, TARGET.0 as usize, TARGET.1 as usize).unwrap();
     assert!(got == cpu.data);
+}
+
+// ------------------------------------------------- patches: children and video
+
+const MARKER: u32 = 0x00_c0_de_42;
+
+/// A page whose tiles (1..=2, 1..=2) are one solid marker colour, over a
+/// fixed layer that crosses the area a child will occupy.
+fn marked_frame() -> Frame {
+    let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &|l, c, r| if l == 0 && (1..=2).contains(&c) && (1..=2).contains(&r) { (1, Tile::Solid(MARKER)) } else { plain(l, c, r) });
+    frame(Some(t), page_layers(), (0.0, 0.0), 1.0, (0.0, 100.0))
+}
+
+fn whole_area() -> Rect {
+    Rect::new(0.0, 40.0, 700.0, 800.0)
+}
+
+fn irects(rects: &[Rect]) -> Vec<IRect> {
+    let area = IRect::new(0, 40, 700, 800);
+    super::patch::merge(rects.iter().map(|r| super::patch::pixels_of(*r, area)).collect())
+}
+
+/// What `Surface::put` does to the pixels of `dst` in `clip`: the child's
+/// pixel replaces each one that is the marker.
+fn put_child(dst: &mut Canvas, child: &Canvas, origin: (i32, i32), clip: Rect) {
+    for y in clip.y as i32..clip.bottom() as i32 {
+        for x in clip.x as i32..clip.right() as i32 {
+            let i = y as usize * dst.width as usize + x as usize;
+            if dst.data[i] & 0xff_ffff == MARKER {
+                dst.data[i] = child.data[(y - origin.1) as usize * child.width as usize + (x - origin.0) as usize];
+            }
+        }
+    }
+}
+
+fn child_canvas(w: u32, h: u32) -> Canvas {
+    let mut c = Canvas::new(w, h);
+    for (i, p) in c.data.iter_mut().enumerate() {
+        *p = noise(77, i as u32) & 0xff_ffff;
+    }
+    c
+}
+
+/// Execute `plan` over `window` (what the UI left in the canvas) in software.
+fn run_soft(p: &ScenePlan, window: Canvas) -> Canvas {
+    let mut be = soft(window);
+    let mut cache = TileCache::new(CacheConfig::default());
+    execute(&mut cache, p, 1, &mut be).expect("fits");
+    out_canvas(&be)
+}
+
+#[test]
+fn a_child_frame_composed_in_a_patch_equals_the_whole_page_on_the_cpu() {
+    let f = marked_frame();
+    let (area, scroll, target) = (whole_area(), (0.0, 100.0), TARGET);
+    let child = child_canvas(200, 150);
+    let at = (300, 380);
+    let clip = Rect::new(300.0, 380.0, 200.0, 150.0);
+    // The CPU path: the whole page, then the child over its marker.
+    let mut cpu = chrome(target.0, target.1);
+    f.present(&mut cpu, area, scroll, 1.0);
+    put_child(&mut cpu, &child, at, clip);
+    // The GPU path: tiles, and the child composed in the patch only.
+    let patches = irects(&[clip]);
+    let mut win = chrome(target.0, target.1);
+    let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
+    f.present_patches(&mut win, area, &rects, scroll, 1.0);
+    put_child(&mut win, &child, at, clip);
+    let mut inp = input(&f, area, scroll, 1.0, target);
+    inp.patch = PatchInfo { rects: &patches, video_patched: false };
+    let p = plan(&inp, &SceneConfig::default());
+    assert_eq!(p.cpu, None);
+    assert_eq!(p.stats.patch_quads, 1);
+    let got = run_soft(&p, win);
+    if let Some((x, y, g, w)) = first_diff(&got, &cpu) {
+        panic!("pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+    }
+    // The child really is there, partly under the fixed layer.
+    assert!(cpu.data.iter().filter(|&&p| p & 0xff_ffff == MARKER).count() > 1000, "marker still shows around the child");
+    assert_ne!(cpu.data[(400 * target.0 + 320) as usize], MARKER);
+}
+
+#[test]
+fn a_child_at_fractional_scrolls_and_the_edge_of_the_area() {
+    let f = marked_frame();
+    let area = whole_area();
+    let child = child_canvas(240, 200);
+    for (scroll_y, at) in [(100.0, (300, 700)), (100.0, (400, 30)), (131.7, (260, 330))] {
+        let clip = Rect::new(at.0 as f32, at.1 as f32, 240.0, 200.0).intersect(&area);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, area, (0.0, scroll_y), 1.0);
+        put_child(&mut cpu, &child, at, clip);
+        let patches = irects(&[clip]);
+        let mut win = chrome(TARGET.0, TARGET.1);
+        let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
+        f.present_patches(&mut win, area, &rects, (0.0, scroll_y), 1.0);
+        put_child(&mut win, &child, at, clip);
+        let mut inp = input(&f, area, (0.0, scroll_y), 1.0, TARGET);
+        inp.patch = PatchInfo { rects: &patches, video_patched: false };
+        let p = plan(&inp, &SceneConfig::default());
+        assert_eq!(p.cpu, None, "scroll {scroll_y}");
+        let got = run_soft(&p, win);
+        if let Some((x, y, g, w)) = first_diff(&got, &cpu) {
+            panic!("scroll {scroll_y} child at {at:?}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+        }
+    }
+}
+
+struct Picture(Vec<u8>);
+
+impl crate::gui::content::PictureSource for Picture {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// A video layer whose plane shows `dest` (document px at `scroll`) on the page, and
+/// whose pictures are noise.
+fn video_layer(dest: Rect, scroll_y: f32, size: (u32, u32), pixelated: bool) -> crate::gui::content::VideoLayer {
+    let clip = Rect::new(dest.x, dest.y - scroll_y, dest.w, dest.h);
+    let plane = rabbithole_engine::layout::paint::VideoPlane::from_parts(dest, Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32), clip, pixelated, None, Vec::new(), Vec::new(), clip, 0.0, Vec::new(), None);
+    let video = Arc::new(crate::gui::content::RemoteVideo::new());
+    let bytes: Vec<u8> = (0..size.0 * size.1 * 4).map(|i| (noise(5, i) >> 8) as u8).collect();
+    video.set(Arc::new(Picture(bytes)), size);
+    crate::gui::content::VideoLayer::remote(plane, size, video)
+}
+
+fn video_frame(dest: Rect, size: (u32, u32), pixelated: bool) -> Frame {
+    let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain);
+    Frame { video: vec![video_layer(dest, 100.0, size, pixelated)], ..frame(Some(t), page_layers(), (0.0, 0.0), 1.0, (0.0, 100.0)) }
+}
+
+#[test]
+fn a_video_composed_in_a_patch_equals_the_whole_page_on_the_cpu() {
+    let area = whole_area();
+    let scroll = (0.0, 100.0);
+    // Scaled up and down, pixelated, fractional edges, and crossing a fixed band.
+    for (dest, size, pixelated) in [
+        (Rect::new(100.0, 400.0, 320.0, 180.0), (160, 90), false),
+        (Rect::new(60.0, 430.0, 400.0, 200.0), (640, 360), false),
+        (Rect::new(90.0, 420.0, 330.0, 190.0), (160, 90), true),
+        (Rect::new(100.5, 400.25, 300.0, 169.5), (320, 180), false),
+    ] {
+        let f = video_frame(dest, size, pixelated);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, area, scroll, 1.0);
+        let rects = f.video_rects(area, scroll, 1.0);
+        assert_eq!(rects.len(), 1);
+        let patches = irects(&rects);
+        let mut win = chrome(TARGET.0, TARGET.1);
+        let prects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
+        f.present_patches(&mut win, area, &prects, scroll, 1.0);
+        let mut inp = input(&f, area, scroll, 1.0, TARGET);
+        // Not vouched for: the CPU composes the page.
+        assert_eq!(plan(&inp, &SceneConfig::default()).cpu, Some(CpuReason::Video));
+        inp.patch = PatchInfo { rects: &patches, video_patched: true };
+        let p = plan(&inp, &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        let got = run_soft(&p, win);
+        if let Some((x, y, g, w)) = first_diff(&got, &cpu) {
+            panic!("video {dest:?} {size:?}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+        }
+    }
+}
+
+#[test]
+fn video_is_not_composited_at_another_scroll_so_nothing_is_patched() {
+    let f = video_frame(Rect::new(100.0, 400.0, 320.0, 180.0), (160, 90), false);
+    let area = whole_area();
+    assert!(f.video_rects(area, (0.0, 130.0), 1.0).is_empty());
+    assert!(f.video_rects(area, (0.0, 100.0), 2.0).is_empty());
+    assert_eq!(f.video_rects(area, (0.0, 100.0), 1.0).len(), 1);
+    // The plan draws the page from tiles at that scroll, as `present` does.
+    check(&f, area, (0.0, 130.0), 1.0, TARGET);
 }
