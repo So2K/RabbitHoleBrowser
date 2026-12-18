@@ -94,6 +94,8 @@
     const sources = (actions || []).map(function (src) {
       return {
         type: src.type,
+        id: src.id,
+        parameters: src.parameters,
         actions: (src.actions || []).map(function (a) {
           const out = Object.assign({}, a);
           if (a.type === "pointerMove" || a.type === "scroll") {
