@@ -1673,3 +1673,28 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn scroll_keyword_properties_validate_their_values() {
+    use crate::cascade::supports_declaration;
+    let ok = |n: &str, v: &str| supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(ok("scroll-snap-type", "x mandatory"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "none"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "x y"), Some(false));
+    assert_eq!(ok("scroll-snap-type", "none both"), Some(false));
+    assert_eq!(ok("scrollbar-width", "thin auto"), Some(false));
+    assert_eq!(ok("overflow-anchor", "auto none"), Some(false));
+    assert_eq!(ok("overflow-anchor", "none"), Some(true));
+    assert_eq!(ok("overscroll-behavior", "contain none"), Some(true));
+    assert_eq!(ok("overscroll-behavior", "contain contain contain"), Some(false));
+    assert_eq!(ok("overscroll-behavior-x", "normal"), Some(false));
+    assert_eq!(ok("scrollbar-color", "red blue"), Some(true));
+    assert_eq!(ok("scrollbar-color", "red"), Some(false));
+    assert_eq!(ok("scrollbar-color", "auto auto"), Some(false));
+}
+
+#[test]
+fn scrollbar_color_computes_to_rgb() {
+    let s = one("scrollbar-color: #ff0000 rgb(0 255 0)");
+    assert_eq!(crate::props::keyword_props::computed(&s, "scrollbar-color").as_deref(), Some("rgb(255, 0, 0) rgb(0, 255, 0)"));
+}

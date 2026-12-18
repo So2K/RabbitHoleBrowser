@@ -26,6 +26,7 @@ pub mod incremental;
 pub mod tiles;
 mod deadpage;
 pub mod keyscroll;
+mod snap;
 pub mod pointer;
 pub mod reader;
 mod resources;
@@ -2964,7 +2965,9 @@ impl Engine {
         let area = scrolling_area(b);
         let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
         let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
-        if to == b.scroll_offset {
+        let current = b.scroll_offset;
+        let to = self.snap_position(page, Some(node), to);
+        if to == current {
             return false;
         }
         self.apply_scroll_offset(page, node, to);

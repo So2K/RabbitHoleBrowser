@@ -1,0 +1,240 @@
+//! CSS Scroll Snap 1 for scrolls made by script (`scrollTo`, `scrollBy`,
+//! `scrollTop = ...`, `scrollIntoView`): the position asked for moves to
+//! the closest snap position of the scroll container. User scrolling
+//! (wheel, touch, keys) keeps its own paths.
+
+use crate::{scrolling_area, Page};
+use rabbithole_dom::NodeId;
+use rabbithole_style::props::keyword_props;
+use rabbithole_style::{ComputedStyle, Direction, Position};
+
+/// A proximity container snaps only when the closest snap position is
+/// within this share of the snapport (as Chromium does).
+const PROXIMITY: f32 = 1.0 / 3.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Align {
+    None,
+    Start,
+    End,
+    Center,
+}
+
+/// One snap area on one axis, in scroll content coordinates: its
+/// (margin-expanded) edges and alignment.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AreaAxis {
+    pub lo: f32,
+    pub hi: f32,
+    pub align: Align,
+}
+
+/// `scroll-snap-type` of a style: (snaps x, snaps y, mandatory).
+pub(crate) fn snap_type(style: &ComputedStyle) -> Option<(bool, bool, bool)> {
+    let text = keyword_props::computed(style, "scroll-snap-type")?;
+    let mut words = text.split_whitespace();
+    let axis = words.next()?;
+    if axis == "none" {
+        return None;
+    }
+    let mandatory = words.next() == Some("mandatory");
+    let vertical = style.writing_mode.is_vertical();
+    let (x, y) = match axis {
+        "x" => (true, false),
+        "y" => (false, true),
+        "both" => (true, true),
+        "inline" => (!vertical, vertical),
+        "block" => (vertical, !vertical),
+        _ => return None,
+    };
+    Some((x, y, mandatory))
+}
+
+fn align_word(w: &str) -> Align {
+    match w {
+        "start" => Align::Start,
+        "end" => Align::End,
+        "center" => Align::Center,
+        _ => Align::None,
+    }
+}
+
+/// `scroll-snap-align` of an area, physical: (x, y).
+fn snap_align(style: &ComputedStyle, container_vertical: bool, rtl: bool) -> (Align, Align) {
+    let Some(text) = keyword_props::computed(style, "scroll-snap-align") else { return (Align::None, Align::None) };
+    let mut words = text.split_whitespace();
+    let block = align_word(words.next().unwrap_or("none"));
+    let inline = words.next().map_or(block, align_word);
+    let flip = |a: Align| match a {
+        Align::Start if rtl => Align::End,
+        Align::End if rtl => Align::Start,
+        a => a,
+    };
+    let inline = flip(inline);
+    if container_vertical { (block, inline) } else { (inline, block) }
+}
+
+/// The snap position on one axis closest to `desired`, or `desired` when
+/// nothing applies. `port` is the snapport's size on the axis, `pad` its
+/// start inset, `max` the largest scroll offset.
+pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas: &[AreaAxis], mandatory: bool) -> f32 {
+    let mut best: Option<(f32, f32)> = None;
+    for a in areas {
+        let start = a.lo - pad_start;
+        let end = a.hi - pad_start - port;
+        let pos = match a.align {
+            Align::None => continue,
+            Align::Start => start,
+            Align::End => end,
+            Align::Center => (a.lo + a.hi) / 2.0 - pad_start - port / 2.0,
+        };
+        let (pos, dist) = if a.hi - a.lo > port + 0.01 {
+            // An area covering the snapport: every offset that keeps it
+            // covered is a snap position.
+            let (lo, hi) = (start.min(end).clamp(0.0, max), start.max(end).clamp(0.0, max));
+            if desired >= lo && desired <= hi { (desired, 0.0) } else { let p = pos.clamp(0.0, max); (p, (p - desired).abs()) }
+        } else {
+            let p = pos.clamp(0.0, max);
+            (p, (p - desired).abs())
+        };
+        if best.is_none_or(|(_, d)| dist < d - 0.001) {
+            best = Some((pos, dist));
+        }
+    }
+    match best {
+        Some((pos, dist)) if mandatory || dist <= port * PROXIMITY => pos,
+        _ => desired,
+    }
+}
+
+impl crate::Engine {
+    /// Where a script scroll of `node` (`None`: the viewport) to `to`
+    /// lands once snapped.
+    pub(crate) fn snap_position(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> (f32, f32) {
+        self.snap_position_inner(page, node, to).unwrap_or(to)
+    }
+
+    fn snap_position_inner(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> Option<(f32, f32)> {
+        let html = page.doc.html_element()?;
+        let (style, port, origin, offset, max, scan_root) = match node {
+            None => {
+                let vp = page.viewport;
+                let st = page.styles.get(html)?.clone();
+                let max = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
+                (st, (vp.width, vp.height), (0.0, 0.0), (0.0, 0.0), max, rabbithole_dom::Document::ROOT)
+            }
+            Some(n) => {
+                let (b, r) = page.layout.box_in_document(&page.doc, n)?;
+                if !b.scroll_container {
+                    return None;
+                }
+                let p = b.padding_rect();
+                let area = scrolling_area(b);
+                let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
+                let bw = &b.style.border_width;
+                (b.style.clone(), (p.w, p.h), (r.x + bw.left, r.y + bw.top), b.scroll_offset, max, n)
+            }
+        };
+        let (snap_x, snap_y, mandatory) = snap_type(&style)?;
+        let edges = style.rare.as_ref().and_then(|r| r.scroll()).cloned().unwrap_or_default();
+        let pad = |i: usize, base: f32| edges.padding[i].resolve(base).unwrap_or(0.0);
+        // Percentages of scroll-padding are of the scrollport.
+        let (pt, pr, pb, pl) = (pad(0, port.1), pad(1, port.0), pad(2, port.1), pad(3, port.0));
+        let (port_w, port_h) = ((port.0 - pl - pr).max(0.0), (port.1 - pt - pb).max(0.0));
+        let vertical = style.writing_mode.is_vertical();
+        let rtl = style.direction == Direction::Rtl;
+        let shift = (offset.0 - origin.0, offset.1 - origin.1);
+
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for d in page.doc.descendants(scan_root) {
+            if d == html {
+                continue;
+            }
+            let Some(st) = page.styles.get(d) else { continue };
+            if st.position == Position::Fixed {
+                continue;
+            }
+            let (ax, ay) = snap_align(st, vertical, rtl);
+            if ax == Align::None && ay == Align::None {
+                continue;
+            }
+            if nearest_container(page, html, d) != node {
+                continue;
+            }
+            let Some(r) = page.layout_rect_of(d) else { continue };
+            let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
+            let (x, y) = (r.x + shift.0, r.y + shift.1);
+            xs.push(AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax });
+            ys.push(AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay });
+        }
+        let dx = to.0.clamp(0.0, max.0);
+        let dy = to.1.clamp(0.0, max.1);
+        let nx = if snap_x { snap_axis(dx, max.0, port_w, pl, &xs, mandatory) } else { dx };
+        let ny = if snap_y { snap_axis(dy, max.1, port_h, pt, &ys, mandatory) } else { dy };
+        Some((nx, ny))
+    }
+}
+
+/// The scroll container whose scrolling area holds `d`'s box: the nearest
+/// scrolling ancestor, skipping those an absolutely positioned box escapes.
+/// `None` is the viewport.
+fn nearest_container(page: &Page, html: NodeId, d: NodeId) -> Option<NodeId> {
+    let mut escaping = page.styles.get(d).is_some_and(|s| s.position == Position::Absolute);
+    let mut cur = page.doc.flat_parent(d);
+    while let Some(a) = cur {
+        if a == html {
+            return None;
+        }
+        if let Some(st) = page.styles.get(a) {
+            if escaping && st.position != Position::Static {
+                escaping = false;
+            }
+            if !escaping && page.layout.box_of(&page.doc, a).is_some_and(|b| b.scroll_container) {
+                return Some(a);
+            }
+        }
+        cur = page.doc.flat_parent(a);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(lo: f32, hi: f32, align: Align) -> AreaAxis {
+        AreaAxis { lo, hi, align }
+    }
+
+    #[test]
+    fn mandatory_snaps_to_the_closest_start() {
+        let areas = [area(0.0, 600.0, Align::Start), area(1000.0, 1600.0, Align::Start)];
+        assert_eq!(snap_axis(800.0, 3200.0, 800.0, 0.0, &areas, true), 1000.0);
+        assert_eq!(snap_axis(300.0, 3200.0, 800.0, 0.0, &areas, true), 0.0);
+    }
+
+    #[test]
+    fn proximity_only_snaps_when_close() {
+        let areas = [area(1000.0, 1200.0, Align::Start)];
+        assert_eq!(snap_axis(100.0, 3000.0, 600.0, 0.0, &areas, false), 100.0);
+        assert_eq!(snap_axis(900.0, 3000.0, 600.0, 0.0, &areas, false), 1000.0);
+    }
+
+    #[test]
+    fn padding_and_alignment_move_the_position() {
+        let areas = [area(500.0, 700.0, Align::End), area(1000.0, 1200.0, Align::Center)];
+        // End: 700 - pad(50) - port(400) = 250.
+        assert_eq!(snap_axis(240.0, 2000.0, 400.0, 50.0, &areas[..1], true), 250.0);
+        // Center: 1100 - 50 - 200 = 850.
+        assert_eq!(snap_axis(900.0, 2000.0, 400.0, 50.0, &areas[1..], true), 850.0);
+    }
+
+    #[test]
+    fn positions_clamp_to_the_scroll_range_and_covering_areas_do_not_pull() {
+        let areas = [area(3000.0, 3200.0, Align::Start)];
+        assert_eq!(snap_axis(0.0, 500.0, 400.0, 0.0, &areas, true), 500.0);
+        let big = [area(0.0, 2000.0, Align::Start)];
+        assert_eq!(snap_axis(700.0, 2000.0, 400.0, 0.0, &big, true), 700.0);
+    }
+}

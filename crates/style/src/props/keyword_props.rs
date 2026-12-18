@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "scrollbar-color", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -118,6 +119,26 @@ fn custom_ident(c: &[Token]) -> Option<String> {
         [Token::Ident(s)] if !matches!(s.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "default" | "revert" | "revert-layer") => Some(s.clone()),
         _ => None,
     }
+}
+
+/// A color as its computed text (`currentcolor` stays as written when the
+/// current color is not known).
+fn color_text(c: &[Token]) -> Option<String> {
+    let c = match values::parse_color_component(c)? {
+        values::ColorValue::Color(c) => c,
+        v @ values::ColorValue::CurrentColor => match values::resolve_current(v) {
+            Some(c) => c,
+            None => return Some("currentcolor".into()),
+        },
+    };
+    Some(if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else {
+        let alpha = f32::from(c.a) / 255.0;
+        let short = (alpha * 100.0).round() / 100.0;
+        let a = if (short * 255.0).round() as u8 == c.a { short } else { (alpha * 1000.0).round() / 1000.0 };
+        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, a)
+    })
 }
 
 fn number(c: &[Token]) -> Option<f32> {
@@ -208,6 +229,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             [a, b] if (values::is_ident(a, "stable") && values::is_ident(b, "both-edges")) || (values::is_ident(b, "stable") && values::is_ident(a, "both-edges")) => "stable both-edges".into(),
             _ => return None,
         },
+        "scrollbar-color" => match comps {
+            [a] if values::is_ident(a, "auto") => "auto".into(),
+            [a, b] => format!("{} {}", color_text(a)?, color_text(b)?),
+            _ => return None,
+        },
         "scrollbar-width" => single(comps, &["auto", "thin", "none"])?,
         "shape-rendering" => single(comps, &["auto", "optimizespeed", "crispedges", "geometricprecision"])?,
         "text-box-edge" => match comps {
@@ -282,6 +308,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
         store(style, i, Some(Rc::from(v)));
     }
     true
+}
+
+/// Are the declared components a valid value of `name`? `None` for other
+/// properties.
+pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<bool> {
+    let name = canonical(name);
+    index(name)?;
+    Some(parse(name, comps, px).is_some())
 }
 
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
