@@ -601,6 +601,8 @@
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw domError(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
       // (An empty fragment counts: `hash` is then empty, `href` ends in '#'.)
       if (u.href.includes('#')) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
+      // The argument is a protocol string, a sequence, or a WebSocketInit dictionary.
+      if (protocols !== null && typeof protocols === 'object' && typeof protocols[Symbol.iterator] !== 'function') protocols = protocols.protocols === undefined ? [] : protocols.protocols;
       const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
       if (new Set(list.map(p => p.toLowerCase())).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
       for (const p of list) if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw domError(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, 'SyntaxError');
