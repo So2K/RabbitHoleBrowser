@@ -2628,6 +2628,24 @@ fn indexeddb_upgrade_waits_for_the_connection_to_close() {
 }
 
 #[test]
+fn indexeddb_reports_blocked_when_a_connection_closes_after_its_versionchange_handler() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const first = indexedDB.open('blocked-late', 1);
+        first.onsuccess = () => {
+          const db = first.result;
+          db.onversionchange = () => { console.log('versionchange'); setTimeout(() => db.close(), 0); };
+          const del = indexedDB.deleteDatabase('blocked-late');
+          del.onblocked = () => console.log('blocked');
+          del.onsuccess = () => console.log('deleted');
+        };
+        "#,
+    );
+    assert_eq!(out, ["versionchange", "blocked", "deleted"]);
+}
+
+#[test]
 fn indexeddb_abort_restores_renamed_handles_without_reusing_deleted_wrappers() {
     let out = logs_of(
         "<html><body></body></html>",
@@ -2727,6 +2745,117 @@ fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
 }
 
 #[test]
+fn indexeddb_put_checks_keys_and_key_paths_before_queueing() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('sync-checks', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          const plain = db.createObjectStore('plain');
+          const gen = db.createObjectStore('gen', { keyPath: 'a.b', autoIncrement: true });
+          const t = (label, f) => { try { f(); console.log(label, 'no throw'); } catch (e) { console.log(label, e.name); } };
+          t('missing', () => plain.put('v'));
+          t('sparse', () => plain.put('v', [1, , 3]));
+          t('proxy', () => plain.put('v', new Proxy([1], {})));
+          t('inject', () => gen.put({ a: 5 }));
+          t('prim', () => gen.put(7));
+          t('ok', () => gen.put({}));
+          t('args', () => plain.put());
+          const big = db.createObjectStore('big', { autoIncrement: true });
+          big.put('x', 9007199254740992).onsuccess = () => {
+            const next = big.add('y');
+            next.onerror = (e) => { console.log('generator', next.error.name); e.preventDefault(); };
+          };
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "missing DataError", "sparse DataError", "proxy DataError", "inject DataError",
+        "prim DataError", "ok no throw", "args TypeError", "generator ConstraintError",
+    ]);
+}
+
+#[test]
+fn indexeddb_cursor_checks_arguments_and_state_in_spec_order() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('cursor-checks', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          const s = db.createObjectStore('s');
+          s.put('a', 1); s.put('b', 2);
+          const r = s.openCursor();
+          r.onsuccess = () => {
+            r.onsuccess = null;
+            const c = r.result;
+            const t = (label, f) => { try { f(); console.log(label, 'no throw'); } catch (e) { console.log(label, e.name); } };
+            t('back', () => c.continue(0));
+            t('invalid', () => c.continue({}));
+            t('negative', () => c.advance(-1));
+            t('zero', () => c.advance(0));
+            t('source', () => c.continuePrimaryKey(2, 2));
+            const del = c.delete();
+            console.log('delete source', del.source === c);
+            c.continue();
+            t('twice', () => c.continue());
+          };
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "back DataError", "invalid DataError", "negative TypeError", "zero TypeError",
+        "source InvalidAccessError", "delete source true", "twice InvalidStateError",
+    ]);
+}
+
+#[test]
+fn indexeddb_index_population_is_ordered_among_the_requests() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const events = [];
+        const open = indexedDB.open('index-order', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result, tx = open.transaction;
+          tx.onabort = () => events.push('abort ' + tx.error.name);
+          const s = db.createObjectStore('s');
+          const add = (n, k) => {
+            const r = s.add({ animal: 'Unicorn' }, k);
+            r.onsuccess = () => events.push(n + ' ok');
+            r.onerror = () => events.push(n + ' ' + r.error.name);
+          };
+          add('add1', 1); add('add2', 2);
+          s.createIndex('i', 'animal', { unique: true });
+          add('add3', 3);
+        };
+        open.onerror = () => console.log(events.join(','));
+        "#,
+    );
+    assert_eq!(out, ["add1 ok,add2 ok,add3 AbortError,abort ConstraintError"]);
+}
+
+#[test]
+fn indexeddb_interfaces_expose_idl_lengths_and_brand_checks() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        console.log(IDBObjectStore.prototype.put.length, IDBObjectStore.prototype.getAll.length,
+          IDBFactory.prototype.open.length, IDBCursor.prototype.continue.length,
+          IDBVersionChangeEvent.length, new IDBVersionChangeEvent('x').oldVersion,
+          new IDBVersionChangeEvent('x', { newVersion: 9007199254740991 }).newVersion);
+        for (const f of [() => IDBFactory.prototype.cmp.call(null, 1, 2),
+            () => IDBCursor.prototype.continuePrimaryKey.call({}, 1, 2),
+            () => Object.getOwnPropertyDescriptor(window, 'indexedDB').get.call({})]) {
+          try { f(); } catch (e) { console.log(e.name); }
+        }
+        "#,
+    );
+    assert_eq!(out, ["1 0 1 0 1 0 9007199254740991", "TypeError", "TypeError", "TypeError"]);
+}
+
+#[test]
 fn structured_clone_keeps_holes_extra_array_properties_and_geometry_objects() {
     let out = logs_of(
         "<html><body></body></html>",
@@ -2743,24 +2872,6 @@ fn structured_clone_keeps_holes_extra_array_properties_and_geometry_objects() {
         "#,
     );
     assert_eq!(out, ["false 3 0,2,extra", "object true", "DataCloneError", "true 3 true 5 true"]);
-}
-
-#[test]
-fn indexeddb_reports_blocked_when_a_connection_closes_after_its_versionchange_handler() {
-    let out = logs_of(
-        "<html><body></body></html>",
-        r#"
-        const first = indexedDB.open('blocked-late', 1);
-        first.onsuccess = () => {
-          const db = first.result;
-          db.onversionchange = () => { console.log('versionchange'); setTimeout(() => db.close(), 0); };
-          const del = indexedDB.deleteDatabase('blocked-late');
-          del.onblocked = () => console.log('blocked');
-          del.onsuccess = () => console.log('deleted');
-        };
-        "#,
-    );
-    assert_eq!(out, ["versionchange", "blocked", "deleted"]);
 }
 
 #[test]
