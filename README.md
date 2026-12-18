@@ -140,7 +140,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.75)
+## Status (v0.2.76)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
