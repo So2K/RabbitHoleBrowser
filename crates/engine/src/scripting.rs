@@ -1548,6 +1548,32 @@ impl HostEnv for EngineEnv<'_> {
         }
         ok
     }
+    fn frame_visible_in_top(&mut self) -> Option<[f32; 8]> {
+        let parents = crate::frames::ancestors();
+        if parents.is_empty() {
+            return None;
+        }
+        let own = self.page.viewport;
+        let mut vis = (0.0f32, 0.0f32, own.width, own.height);
+        let mut org = (0.0f32, 0.0f32);
+        let (mut top_w, mut top_h) = (own.width, own.height);
+        let mut child: *const Page = self.page;
+        for parent in parents {
+            // SAFETY: ancestors are live for the duration of the child's call.
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let node = parent.frames.children.iter().find(|c| c.id == page.frame_id)?.node;
+            let r = parent.frame_content_rect(node)?;
+            let (sx, sy) = parent.page_scroll;
+            let (cx, cy) = (r.x - sx, r.y - sy);
+            vis = (vis.0 + cx, vis.1 + cy, vis.2 + cx, vis.3 + cy);
+            org = (org.0 + cx, org.1 + cy);
+            vis = (vis.0.max(0.0), vis.1.max(0.0), vis.2.min(parent.viewport.width), vis.3.min(parent.viewport.height));
+            top_w = parent.viewport.width;
+            top_h = parent.viewport.height;
+            child = parent;
+        }
+        Some([vis.0 - org.0, vis.1 - org.1, vis.2 - org.0, vis.3 - org.1, org.0, org.1, top_w, top_h])
+    }
     fn fullscreen_allowed(&mut self) -> bool {
         if self.engine.has_remote_parent() { return false; }
         // Each frame on the way up must be allowed by its container: the

@@ -288,6 +288,15 @@ fn request_render_update(_realm: &mut Realm, _this: Value, _args: &[Value]) -> J
     Ok(Value::Undefined)
 }
 
+/// `frameVisibility()`: see `HostEnv::frame_visible_in_top`; `null` in a
+/// top-level document.
+fn frame_visibility(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    match with_env(|env| env.frame_visible_in_top()) {
+        Some(v) => Ok(realm.new_array_value(v.iter().map(|n| Value::Number(*n as f64)).collect())),
+        None => Ok(Value::Null),
+    }
+}
+
 /// `setFactory(name, fn)`: JS constructors the natives use to build
 /// objects (e.g. "rect" for DOMRect).
 /// `editingImpl(spec)`: the lazily compiled editing implementation
@@ -972,6 +981,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
+    realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
+    realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);

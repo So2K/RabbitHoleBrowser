@@ -1608,8 +1608,41 @@ fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     Ok(Value::Number(client_size(n).1.round() as f64))
 }
 
-fn e_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(0.0))
+/// `__rhNative.layoutSize(el)`: the untransformed border-box size of the
+/// element's first box in CSS pixels as `[width, height]`, or `null` when it
+/// has no box (ResizeObserver measures layout, not painted, sizes).
+pub(crate) fn layout_size_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
+    let frame = frame_id_of(n.doc);
+    match node_layout_rect(n, frame) {
+        Some(r) => Ok(realm.new_array_value(vec![Value::Number(r.w as f64), Value::Number(r.h as f64)])),
+        None => Ok(Value::Null),
+    }
+}
+
+/// `clientLeft` / `clientTop`: the width of the left / top border (zero for
+/// an element without a box, an inline box or the root scroller).
+fn client_border(n: NodeRef) -> (f32, f32) {
+    if n.doc != 0 || is_root_scroller(n) {
+        return (0.0, 0.0);
+    }
+    with_env(|env| {
+        env.ensure_layout();
+        if env.node_rect(n.node).is_none() {
+            return (0.0, 0.0);
+        }
+        env.computed_style(n.node).map(|s| (s.border_width.left, s.border_width.top)).unwrap_or((0.0, 0.0))
+    })
+}
+
+fn e_client_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "clientLeft")?;
+    Ok(Value::Number(client_border(n).0.round() as f64))
+}
+
+fn e_client_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let n = this_node(realm, &this, "clientTop")?;
+    Ok(Value::Number(client_border(n).1.round() as f64))
 }
 
 /// Scroll size of an element: the document's for `<html>` (infinite
@@ -3774,8 +3807,8 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "outerHTML", e_outer_html_get, Some(e_outer_html_set));
     acc(realm, "clientWidth", e_client_width, None);
     acc(realm, "clientHeight", e_client_height, None);
-    acc(realm, "clientTop", e_zero, None);
-    acc(realm, "clientLeft", e_zero, None);
+    acc(realm, "clientTop", e_client_top, None);
+    acc(realm, "clientLeft", e_client_left, None);
     acc(realm, "scrollWidth", e_scroll_width, None);
     acc(realm, "scrollHeight", e_scroll_height, None);
     acc(realm, "scrollTop", e_scroll_top_get, Some(e_scroll_top_set));

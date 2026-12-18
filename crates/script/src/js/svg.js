@@ -1131,9 +1131,26 @@
     hidden(SG.prototype, 'getBoundingClientRect', function getBoundingClientRect() {
       if (!isOuterSvg(this) && this.ownerSVGElement && noBox(this)) return new g.DOMRect(0, 0, 0, 0);
       const r = nativeRect.call(this);
-      if (r.width || r.height || isOuterSvg(this) || !this.isConnected || !this.ownerSVGElement) return r;
+      if (isOuterSvg(this) || !this.isConnected || !this.ownerSVGElement) return r;
+      // An element inside an <svg> has no layout box (the native rect is its
+      // outermost <svg>'s): its box is its bounding box in screen space.
       const b = mapRect(bbox(this), ctm(this, true));
-      return b ? new g.DOMRect(b.x, b.y, b.width, b.height) : r;
+      if (b) return new g.DOMRect(b.x, b.y, b.width, b.height);
+      return new g.DOMRect(0, 0, 0, 0);
+    });
+  }
+  if (SG && g.Element.prototype.scrollIntoView) {
+    const nativeScroll = g.Element.prototype.scrollIntoView;
+    // An element inside an <svg> has no box of its own: scroll to its bounding box.
+    hidden(SG.prototype, 'scrollIntoView', function scrollIntoView(arg) {
+      if (isOuterSvg(this) || !this.ownerSVGElement || !this.isConnected) return nativeScroll.call(this, arg);
+      let block = 'start', inline = 'nearest';
+      if (arg === false) block = 'end';
+      else if (arg && typeof arg === 'object') { block = arg.block || 'start'; inline = arg.inline || 'nearest'; }
+      const r = this.getBoundingClientRect();
+      const vw = g.innerWidth, vh = g.innerHeight;
+      const delta = (mode, lo, hi, size) => (mode === 'start' ? lo : mode === 'end' ? hi - size : mode === 'center' ? (lo + hi) / 2 - size / 2 : (lo >= 0 && hi <= size ? 0 : (lo < 0 ? lo : hi - size)));
+      g.scrollBy(delta(inline, r.left, r.right, vw), delta(block, r.top, r.bottom, vh));
     });
   }
   if (SE) {

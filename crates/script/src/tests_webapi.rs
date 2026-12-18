@@ -1533,6 +1533,77 @@ fn intersection_and_resize_observers_follow_layout_and_scroll() {
 }
 
 #[test]
+fn intersection_observer_margins_options_and_exceptions() {
+    let (mut env, mut host) = setup("<html><body><div id=a></div></body></html>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const margin = (m) => new IntersectionObserver(() => {}, { rootMargin: m, scrollMargin: m });
+        const o = margin('10cm 1in 6pt 0');
+        console.log(o.rootMargin, '|', o.scrollMargin);
+        console.log(margin('5% 10px').rootMargin, margin('1px 2px 3px').rootMargin, margin('').rootMargin);
+        const err = (f) => { try { f(); return 'none'; } catch (e) { return e.constructor.name + ':' + e.name; } };
+        console.log(err(() => margin('1')), err(() => margin('2em')), err(() => margin('auto')),
+          err(() => margin('calc(1px + 2px)')), err(() => margin('1px !important')), err(() => margin('1px 1px 1px 1px 1px')));
+        console.log(err(() => new IntersectionObserver(() => {}, { threshold: ['foo'] })),
+          err(() => new IntersectionObserver(() => {}, { threshold: [1.1] })),
+          err(() => new IntersectionObserver(() => {}, { threshold: NaN })),
+          err(() => new IntersectionObserver(() => {}).unobserve()));
+        const v = new IntersectionObserver(() => {}, { trackVisibility: true, delay: 10 });
+        const w = new IntersectionObserver(() => {}, { trackVisibility: true, delay: 250 });
+        const x = new IntersectionObserver(() => {}, { delay: 30 });
+        console.log(v.trackVisibility, v.delay, w.delay, x.trackVisibility, x.delay);
+        const ro = new ResizeObserver(() => {});
+        console.log(ResizeObserver.prototype.observe.length, err(() => ro.unobserve()), err(() => ro.observe(document.body, { box: 'nope' })));
+        "#,
+    );
+    assert_eq!(out[0], "377px 96px 8px 0px | 377px 96px 8px 0px");
+    assert_eq!(out[1], "5% 10px 5% 10px 1px 2px 3px 2px 0px 0px 0px 0px");
+    assert_eq!(out[2], ["DOMException:SyntaxError"; 6].join(" "));
+    assert_eq!(out[3], "TypeError:TypeError RangeError:RangeError TypeError:TypeError TypeError:TypeError");
+    assert_eq!(out[4], "true 100 250 false 30");
+    assert_eq!(out[5], "1 TypeError:TypeError TypeError:TypeError");
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn intersection_observer_thresholds_decide_is_intersecting_and_root_bounds() {
+    use rabbithole_gfx::Rect;
+    let (mut env, mut host) = setup("<html><body><div id=half></div><div id=line></div><div id=detached></div></body></html>");
+    let half = env.doc.element_by_id("half").unwrap();
+    let line = env.doc.element_by_id("line").unwrap();
+    // Half below the 800px viewport bottom; a zero-height box on its edge.
+    env.rects.insert(half, Rect::new(0.0, 700.0, 100.0, 200.0));
+    env.rects.insert(line, Rect::new(0.0, 800.0, 100.0, 0.0));
+    run(
+        &mut env,
+        &mut host,
+        r#"
+        window.log = [];
+        const entry = (e) => `${e.target.id}:${e.intersectionRatio.toFixed(2)}:${e.isIntersecting}:${e.rootBounds.width}x${e.rootBounds.height}:${e.intersectionRect.height}`;
+        new IntersectionObserver((es) => es.forEach((e) => log.push('t1 ' + entry(e))), { threshold: 1 }).observe(document.getElementById('half'));
+        const any = new IntersectionObserver((es) => es.forEach((e) => log.push('t0 ' + entry(e))));
+        any.observe(document.getElementById('half'));
+        any.observe(document.getElementById('line'));
+        // A target that was never connected is not reported.
+        any.observe(document.createElement('div'));
+        new IntersectionObserver((es) => es.forEach((e) => log.push('m ' + entry(e))), { rootMargin: '-90% 0px 0px 0px' }).observe(document.getElementById('half'));
+        "#,
+    );
+    host.run_timers(&mut env, 1100.0);
+    host.run_jobs(&mut env);
+    let out = run(&mut env, &mut host, "console.log(log.join('\\n'))");
+    // Below its only threshold: not intersecting; any overlap with threshold 0
+    // is, even an edge-adjacent empty box; a negative root margin shrinks the root.
+    assert_eq!(
+        out[0],
+        "t1 half:0.50:false:1000x800:100\nt0 half:0.50:true:1000x800:100\nt0 line:1.00:true:1000x800:0\nm half:0.40:true:1000x80:80"
+    );
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
 fn resize_observer_delivers_deeper_changes_in_the_same_rendering_update() {
     // A callback that resizes a deeper target is followed by that target's
     // notification before the update ends (browsers paint only then); a

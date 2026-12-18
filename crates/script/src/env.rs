@@ -402,6 +402,15 @@ pub trait HostEnv {
     fn frame_proxy_access_origin(&self) -> Option<String> {
         None
     }
+    /// For a frame (any origin): the part of its viewport that shows through
+    /// its ancestor frames' viewports, as `[left, top, right, bottom]` in this
+    /// frame's coordinates (possibly empty), then the frame origin in the
+    /// top-level viewport (x, y) and that viewport's size (w, h). `None` for
+    /// a top-level document. Cross-origin frames cannot see their owner, yet
+    /// an IntersectionObserver there still observes against the top viewport.
+    fn frame_visible_in_top(&mut self) -> Option<[f32; 8]> {
+        None
+    }
     /// `window.frameElement`: (parent frame id, the hosting `<iframe>` in
     /// the parent's document) when this document is a same-origin frame.
     fn frame_element(&mut self) -> Option<(u64, NodeId)> {
