@@ -906,6 +906,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
     realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
     realm.define_method(o, "dispatchIdbEvent", 4, crate::events::dispatch_idb_event);
+    realm.define_method(o, "trustEvent", 1, crate::events::trust_event);
     realm.define_method(o, "listenIdb", 1, crate::indexed_db::listen);
     realm.define_method(o, "deferIdbCleanup", 1, crate::indexed_db::defer_cleanup);
     realm.define_method(o, "idb", 5, crate::indexed_db::operation);

@@ -1736,6 +1736,20 @@ pub(crate) fn dispatch_idb_event(realm: &mut Realm, _: Value, args: &[Value]) ->
     Ok(Value::Bool(!result.default_prevented))
 }
 
+/// `__rhNative.trustEvent(event)` marks an event the platform itself fires
+/// (a MessagePort or BroadcastChannel message, a worker's error) as trusted
+/// and returns it.
+pub(crate) fn trust_event(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(event) = arg(args, 0).as_object() else {
+        return Err(realm.throw_type_error("Expected an event"));
+    };
+    let Some(data) = realm.host_data_mut::<EventData>(event) else {
+        return Err(realm.throw_type_error("Expected an event"));
+    };
+    data.is_trusted = true;
+    Ok(arg(args, 0))
+}
+
 fn stopped(realm: &Realm, eid: ObjectId) -> bool {
     realm.host_data::<EventData>(eid).map(|d| d.propagation_stopped).unwrap_or(true)
 }

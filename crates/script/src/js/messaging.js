@@ -34,14 +34,15 @@
       const packet = C.pack(message, transfer, this);
       if (!closed) enqueuePeer(this, packet);
     }
-    start() { this[S].started = true; flush(this); }
-    close() { const st = this[S]; st.closed = true; if (st.entangled) { st.entangled[S].entangled = null; st.entangled.dispatchEvent(new Event('close')); } st.entangled = null; }
+    start() { startPort(this); }
+    close() { const st = this[S]; st.closed = true; st.detached = true; if (st.entangled) st.entangled[S].entangled = null; st.entangled = null; }
   }
+  const startPort = (port) => { port[S].started = true; flush(port); };
   tag(MessagePort, 'MessagePort');
-  N.installHandlers(MessagePort.prototype, ['message', 'messageerror', 'close']);
+  N.installHandlers(MessagePort.prototype, ['message', 'messageerror']);
   // Setting onmessage implicitly starts the port.
   const onmsg = Object.getOwnPropertyDescriptor(MessagePort.prototype, 'onmessage');
-  Object.defineProperty(MessagePort.prototype, 'onmessage', { get: onmsg.get, set(v) { onmsg.set.call(this, v); this.start(); }, configurable: true, enumerable: true });
+  Object.defineProperty(MessagePort.prototype, 'onmessage', { get: onmsg.get, set(v) { onmsg.set.call(this, v); startPort(this); }, configurable: true, enumerable: true });
   function newPort() { const p = Object.create(MessagePort.prototype); knownPorts.add(p); hidden(p, S, { entangled: null, queue: [], started: false, closed: false, scheduled: false }); return p; }
   C.isPort = value => knownPorts.has(value);
   C.portDetached = port => !!port[S].detached;
@@ -85,7 +86,7 @@
         let data;
         try { data = C.deserialize(packet.d, packet.ports); }
         catch (_) { port.dispatchEvent(new g.MessageEvent('messageerror')); flush(port); return; }
-        port.dispatchEvent(new g.MessageEvent('message', { data, ports: packet.ports, origin: '' }));
+        port.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports: packet.ports, origin: '' })));
       }
       flush(port);
     });
@@ -127,11 +128,42 @@
       }
     }
     const { data, ports } = cloneWithPorts(message, list);
-    task(() => g.dispatchEvent(new g.MessageEvent('message', { data, origin: origin(), source: g, ports })));
+    task(() => g.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, origin: origin(), source: g, ports }))));
   });
 
   // ------------------------------------------------------- BroadcastChannel
   const channels = new Set();
+  // Deliver a broadcast (a serialized message) to this realm's channels of
+  // that name, in creation order, each as its own task.
+  function broadcastLocal(name, d, sender) {
+    for (const c of channels) {
+      if (c === sender || c[S].closed || c[S].name !== name) continue;
+      task(() => {
+        if (c[S].closed) return;
+        let data, failed = false;
+        try { data = C.deserialize(d, []); } catch (e) { failed = true; }
+        if (failed) { c.dispatchEvent(new g.MessageEvent('messageerror', { origin: origin() })); return; }
+        const event = N.trustEvent(new g.MessageEvent('message', { data, origin: origin() }));
+        // MessageEventInit defaults undefined to null. The broadcast
+        // algorithm initializes data with the deserialized value itself.
+        if (data === undefined) Object.defineProperty(event, 'data', { value: data, configurable: true, enumerable: true });
+        c.dispatchEvent(event);
+      });
+    }
+  }
+  // Relay a broadcast to the other realms: dedicated workers created here
+  // (except the one it came from) and, when `up`, this worker's owner.
+  function broadcastRelay(name, d, fromId, up) {
+    for (const [id, w] of workerObjects) {
+      if (id === fromId || w[S].terminated || !(w instanceof Worker)) continue;
+      send(id, { t: 'bc', name, d });
+    }
+    if (up && N.workerInfo()) N.workerPost(JSON.stringify({ t: 'bc', name, d }));
+  }
+  // From a child worker: deliver here, then on to the others.
+  C.broadcastFromChild = (id, m) => { broadcastLocal(m.name, m.d, null); broadcastRelay(m.name, m.d, id, true); };
+  // From this worker's owner: deliver here and to the children.
+  C.broadcastFromOwner = (m) => { broadcastLocal(m.name, m.d, null); broadcastRelay(m.name, m.d, null, false); };
   class BroadcastChannel extends g.EventTarget {
     constructor(name) {
       super();
@@ -143,18 +175,12 @@
     postMessage(message) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
       if (this[S].closed) throw domError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed", 'InvalidStateError');
-      const data = g.structuredClone(message);
-      for (const c of channels) {
-        if (c === this || c[S].closed || c[S].name !== this[S].name) continue;
-        task(() => {
-          if (c[S].closed) return;
-          const event = new g.MessageEvent('message', { data: g.structuredClone(data), origin: origin() });
-          // MessageEventInit defaults undefined to null. The broadcast
-          // algorithm initializes data with the deserialized value itself.
-          if (data === undefined) Object.defineProperty(event, 'data', { value: data, configurable: true, enumerable: true });
-          c.dispatchEvent(event);
-        });
-      }
+      const name = this[S].name;
+      const { d } = C.pack(message);
+      broadcastLocal(name, d, this);
+      // Other agents: this realm's dedicated workers and, from a worker,
+      // its owner (and through it the owner's other workers).
+      broadcastRelay(name, d, null, true);
     }
     close() { this[S].closed = true; channels.delete(this); }
   }
@@ -200,27 +226,47 @@
       }
       return;
     }
+    if (m.t === 'bc') { C.broadcastFromChild(id, m); return; }
     const w = workerObjects.get(id);
     if (!w || w[S].terminated) return;
     if (m.t === 'error') {
-      const ev = new g.ErrorEvent('error', { message: m.message, filename: m.filename, cancelable: true });
-      w.dispatchEvent(ev);
+      // A worker that failed to load (fetch, MIME type, parse, link) gets a
+      // plain event; an exception thrown by running it is an ErrorEvent.
+      const ev = m.plain ? new g.Event('error') : new g.ErrorEvent('error', { message: m.message, filename: m.filename, cancelable: true });
+      w.dispatchEvent(N.trustEvent(ev));
       return;
     }
     if (m.t === 'msg') {
       let data;
       const ports = incomingWorkerPorts(id, m.ports);
       try { data = C.deserialize(m.d, ports); } catch (e) { w.dispatchEvent(new g.MessageEvent('messageerror', {})); return; }
-      w.dispatchEvent(new g.MessageEvent('message', { data, ports }));
+      w.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports })));
     }
   });
+  // WorkerOptions (and SharedWorkerOptions): a dictionary, with its
+  // enumerations checked.
+  function workerOptions(options, iface, shared) {
+    if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') {
+      throw new TypeError(`Failed to construct '${iface}': The provided value is not of type '${shared ? 'SharedWorkerOptions' : 'WorkerOptions'}'.`);
+    }
+    options = options || {};
+    const name = options.name === undefined ? '' : String(options.name);
+    const type = options.type === undefined ? 'classic' : String(options.type);
+    if (type !== 'classic' && type !== 'module') throw new TypeError(`Failed to construct '${iface}': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+    const credentials = options.credentials === undefined ? 'same-origin' : String(options.credentials);
+    if (credentials !== 'omit' && credentials !== 'same-origin' && credentials !== 'include') throw new TypeError(`Failed to construct '${iface}': The provided value '${credentials}' is not a valid enum value of type RequestCredentials.`);
+    const extendedLifetime = shared ? !!options.extendedLifetime : false;
+    return { name, type, credentials, extendedLifetime };
+  }
   class Worker extends g.EventTarget {
-    constructor(url, options = {}) {
+    constructor(url, options) {
       super();
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'Worker': 1 argument required, but only 0 present.");
+      const urlString = String(url);
+      const o = workerOptions(options, 'Worker', false);
       let u;
-      try { u = new URL(String(url), baseURL()); } catch (e) { throw domError(`Failed to construct 'Worker': The URL '${url}' is invalid.`, 'SyntaxError'); }
-      options = options || {};
-      const id = N.workerStart(u.href, options.name === undefined ? '' : String(options.name), null, options.type === 'module');
+      try { u = new URL(urlString, baseURL()); } catch (e) { throw domError(`Failed to construct 'Worker': The URL '${url}' is invalid.`, 'SyntaxError'); }
+      const id = N.workerStart(u.href, o.name, null, o.type === 'module');
       hidden(this, S, { id, terminated: false });
       workerObjects.set(id, this);
     }
@@ -241,14 +287,18 @@
   N.installHandlers(Worker.prototype, ['message', 'messageerror', 'error']);
   define('Worker', Worker);
   class SharedWorker extends g.EventTarget {
-    constructor(url, options = {}) {
+    constructor(url, options) {
       super();
-      if (typeof options === 'string') options = { name: options };
-      options = options || {};
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'SharedWorker': 1 argument required, but only 0 present.");
+      const urlString = String(url);
+      // (DOMString or SharedWorkerOptions): an object is the dictionary,
+      // anything else is the name.
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') options = { name: String(options) };
+      const o = workerOptions(options, 'SharedWorker', true);
       let u;
-      try { u = new URL(String(url), baseURL()).href; } catch (e) { throw domError(`Failed to construct 'SharedWorker': The URL '${url}' is invalid.`, 'SyntaxError'); }
-      const name = options.name === undefined ? '' : String(options.name);
-      const id = N.workerStart(u, name, u + '\n' + name, options.type === 'module');
+      try { u = new URL(urlString, baseURL()).href; } catch (e) { throw domError(`Failed to construct 'SharedWorker': The URL '${url}' is invalid.`, 'SyntaxError'); }
+      const key = u + '\n' + o.name + '\u0001' + [o.type, o.credentials, o.extendedLifetime].join(',');
+      const id = N.workerStart(u, o.name, key, o.type === 'module');
       const ch = new MessageChannel();
       hidden(this, S, { port: ch.port1, id, terminated: false });
       workerObjects.set(id, this);

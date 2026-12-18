@@ -832,6 +832,27 @@ pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str, exte
     }
 }
 
+/// Run a worker's entry module. `Ok(false)` is a load failure: the module
+/// graph could not be fetched or compiled (the worker's creator gets a
+/// plain `error` event); `Ok(true)` ran it, reporting an exception thrown
+/// by evaluation as usual.
+pub(crate) fn run_worker_module(realm: &mut Realm, source: &str, url: &str) -> bool {
+    collect_import_maps(realm);
+    state().borrow_mut().modules.fetch_failed = false;
+    let r = evaluate_entry(realm, source, url, true);
+    realm.run_jobs();
+    let Err(e) = r else { return true };
+    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
+    let syntax = realm.error_to_string(&e).starts_with("SyntaxError");
+    if fetch_failed || syntax {
+        let msg = realm.error_to_string(&e);
+        host::log("error", &format!("Uncaught {msg} ({url})"));
+        return false;
+    }
+    host::report_error(realm, &e, url);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

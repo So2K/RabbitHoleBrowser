@@ -99,14 +99,30 @@
       if (blob !== null) return { t: 'blob', id, v: blob };
       const tag = Object.prototype.toString.call(v).slice(8, -1);
       switch (tag) {
-        case 'Array': return { t: 'a', id, v: Array.prototype.map.call(v, enc), l: v.length };
+        case 'Array': {
+          const elements = Array.prototype.map.call(v, enc);
+          // Own enumerable properties that are not indexes travel too.
+          let extra;
+          for (const k of Object.keys(v)) {
+            if (/^(0|[1-9][0-9]{0,9})$/.test(k) && Number(k) < 4294967295) continue;
+            (extra || (extra = [])).push([k, enc(v[k])]);
+          }
+          return extra ? { t: 'a', id, v: elements, l: v.length, p: extra } : { t: 'a', id, v: elements, l: v.length };
+        }
         case 'Date': return { t: 'd', id, v: v.getTime() };
         case 'RegExp': return { t: 'r', id, s: v.source, f: v.flags };
-        case 'Boolean': case 'Number': case 'String': return { t: 'w', id, k: tag, v: enc(v.valueOf()) };
+        case 'Boolean': case 'Number': case 'String': case 'BigInt': return { t: 'w', id, k: tag, v: enc(v.valueOf()) };
         case 'Map': { const e = []; v.forEach((val, key) => append(e, [enc(key), enc(val)])); return { t: 'm', id, v: e }; }
         case 'Set': { const e = []; v.forEach((val) => append(e, enc(val))); return { t: 's', id, v: e }; }
         case 'ArrayBuffer': return { t: 'ab', id, v: Array.from(new Uint8Array(v)) };
-        case 'Error': return { t: 'e', id, n: String(v.name), m: String(v.message) };
+        case 'Error': {
+          const record = { t: 'e', id, n: String(v.name) };
+          const own = (k) => Object.prototype.hasOwnProperty.call(v, k);
+          const desc = Object.getOwnPropertyDescriptor(v, 'message');
+          if (desc && 'value' in desc) record.m = String(desc.value);
+          if (own('cause')) { const c = Object.getOwnPropertyDescriptor(v, 'cause'); if (c && 'value' in c) record.c = enc(c.value); }
+          return record;
+        }
       }
       if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
         const buffer = v.buffer;
@@ -167,6 +183,7 @@
         case 'a':
           out = new Array(x.l || 0); objs.set(x.id, out);
           x.v.forEach((e, i) => { put(out, i, dec(e)); });
+          if (x.p) for (const [k, v] of x.p) put(out, k, dec(v));
           return out;
         case 'd': out = new Date(x.v); break;
         case 'r': out = new RegExp(x.s, x.f); break;
@@ -185,8 +202,11 @@
         }
         case 'e': {
           const C = globalThis[x.n];
-          out = typeof C === 'function' && C.prototype instanceof Error || C === Error ? new C(x.m) : new Error(x.m);
-          break;
+          const Kind = typeof C === 'function' && (C.prototype instanceof Error || C === Error) ? C : Error;
+          out = x.m === undefined ? new Kind() : new Kind(x.m);
+          objs.set(x.id, out);
+          if ('c' in x) Object.defineProperty(out, 'cause', { value: dec(x.c), writable: true, configurable: true, enumerable: false });
+          return out;
         }
         case 'o':
           out = {}; objs.set(x.id, out);

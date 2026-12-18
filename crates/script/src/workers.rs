@@ -48,6 +48,8 @@ pub(crate) struct WorkerState {
     pub to_owner: Vec<String>,
     /// `close()` was called in this worker.
     pub closing: bool,
+    /// This worker's entry script is a module script.
+    pub module: bool,
 }
 
 /// A running worker.
@@ -251,11 +253,17 @@ fn worker_close(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// `N.loadScriptSync(url)` → source text or null (importScripts).
+/// `N.loadScriptSync(url)` -> `[source, finalUrl]` or null (importScripts).
+/// A network error, an error status and a response whose MIME type is not
+/// a JavaScript MIME type (data: and blob: URLs included) are failures.
 fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
     match crate::fetch::do_fetch(&url, "GET", &[], &[]) {
-        Ok(r) if r.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()))),
+        Ok(r) if r.status < 400 && (r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type)) => {
+            let text = Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()));
+            let final_url = Value::str(&r.url.to_string());
+            Ok(realm.new_array_value(vec![text, final_url]))
+        }
         _ => Ok(Value::Null),
     }
 }
@@ -311,6 +319,21 @@ fn json_str(s: &str) -> String {
 
 fn error_message(message: &str, url: &str) -> String {
     format!("{{\"t\":\"error\",\"message\":{},\"filename\":{}}}", json_str(message), json_str(url))
+}
+
+/// A worker that could not be started (its script failed to load, parse or
+/// link): its creator gets a plain `error` event, not an `ErrorEvent`.
+fn load_failure_message(message: &str, url: &str) -> String {
+    format!("{{\"t\":\"error\",\"plain\":true,\"message\":{},\"filename\":{}}}", json_str(message), json_str(url))
+}
+
+/// The part of a shared worker's key that names it (`url\nname`); the rest,
+/// after `\u{1}`, is its options (type, credentials, extended lifetime).
+fn shared_name(key: &str) -> &str {
+    key.split('\u{1}').next().unwrap_or(key)
+}
+fn shared_options(key: &str) -> &str {
+    key.split_once('\u{1}').map_or("", |(_, o)| o)
 }
 
 /// How long the collector may work for a worker between two of its tasks.
@@ -496,21 +519,31 @@ impl ScriptHost {
     }
 
     fn start_worker(&mut self, env: &mut dyn HostEnv, id: u32, url: &str, name: &str, shared: Option<String>, module: bool) {
+        let fail = |host: &mut ScriptHost, env: &mut dyn HostEnv, msg: String| {
+            host.enter(env, |realm| call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&load_failure_message(&msg, url))]));
+        };
         if let Some(key) = &shared {
-            if let Some(w) = self.workers.iter_mut().find(|w| w.shared.as_ref() == Some(key)) {
+            let named = |other: &Option<String>| other.as_deref().is_some_and(|o| shared_name(o) == shared_name(key));
+            if let Some(w) = self.workers.iter_mut().find(|w| named(&w.shared)) {
                 // Another SharedWorker object for the same worker: it
-                // connects through its own port (sent by messaging.js).
+                // connects through its own port (sent by messaging.js),
+                // unless its options differ from the running worker's.
+                if shared_options(w.shared.as_deref().unwrap_or("")) != shared_options(key) {
+                    fail(self, env, "A shared worker with this name exists with different options".into());
+                    return;
+                }
                 w.aliases.push(id);
                 return;
             }
-            if let Some(w) = self.pending_workers.iter_mut().find(|w| w.start.shared.as_ref() == Some(key)) {
+            if let Some(w) = self.pending_workers.iter_mut().find(|w| named(&w.start.shared)) {
+                if shared_options(w.start.shared.as_deref().unwrap_or("")) != shared_options(key) {
+                    fail(self, env, "A shared worker with this name exists with different options".into());
+                    return;
+                }
                 w.start.aliases.push(id);
                 return;
             }
         }
-        let fail = |host: &mut ScriptHost, env: &mut dyn HostEnv, msg: String| {
-            host.enter(env, |realm| call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&error_message(&msg, url))]));
-        };
         if self.workers.len() + self.pending_workers.len() >= MAX_WORKERS {
             fail(self, env, "Too many workers".into());
             return;
@@ -585,9 +618,16 @@ impl ScriptHost {
         let WorkerStart { id, shared, aliases, url, name, module, inbox, creator_csp } = start;
         let source_url = url.to_string();
         let response = match response {
-            Ok(response) if response.status < 400 => response,
+            // An HTTP(S) worker script must have a JavaScript MIME type (blob:
+            // and data: URLs are exempt).
+            Ok(response)
+                if response.status < 400
+                    && (!response.url.is_http() || response.content_type.is_empty() || crate::node::is_js_mime(&response.content_type)) =>
+            {
+                response
+            }
             _ => {
-                let failure = error_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
+                let failure = load_failure_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
                 self.enter(env, |realm| {
                     for id in std::iter::once(id).chain(aliases) {
                         call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
@@ -617,6 +657,7 @@ impl ScriptHost {
         };
         let errors = Rc::new(RefCell::new(Vec::new()));
         let mut doc = Document::new();
+        let loaded;
         let host = {
             let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
@@ -628,15 +669,25 @@ impl ScriptHost {
                 host.set_worker_graph_csp(graph_csp);
             }
             if module {
-                let _ = host.run_external_module(&mut wenv, &source, &source_url);
-            } else {
-                let _ = host.run_script(&mut wenv, &source, &source_url, false);
+                host.state.borrow_mut().workers.module = true;
             }
+            loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);
             let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
             host.run_jobs(&mut wenv);
             (host, graph_violations)
         };
         let (host, graph_violations) = host;
+        if !loaded {
+            // The script did not compile or its module graph did not load:
+            // the worker never starts and its creator gets a plain event.
+            let failure = load_failure_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
+            self.enter(env, |realm| {
+                for id in std::iter::once(id).chain(aliases) {
+                    call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
+                }
+            });
+            return;
+        }
         if !graph_violations.is_empty() {
             self.enter(env, |realm| {
                 for (violation, blocked) in &graph_violations {
@@ -645,6 +696,32 @@ impl ScriptHost {
             });
         }
         self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
+    }
+
+    /// Run a worker's entry script. `false`: it failed to compile or (for a
+    /// module) to load its graph; an exception it throws is reported to the
+    /// worker's global as usual.
+    fn run_worker_entry(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, module: bool) -> bool {
+        self.own_realm().begin_task_with(crate::script_budget(source.len()));
+        self.enter(env, |realm| {
+            if module {
+                return crate::modules::run_worker_module(realm, source, url);
+            }
+            let r = realm.exec_phased(source, url);
+            crate::shadow::flush(realm);
+            match r {
+                Ok(()) => true,
+                Err((true, e)) => {
+                    let msg = realm.error_to_string(&e);
+                    crate::host::log("error", &format!("Uncaught {msg} ({url})"));
+                    false
+                }
+                Err((false, e)) => {
+                    crate::host::report_error(realm, &e, url);
+                    true
+                }
+            }
+        })
     }
 
     /// Workers waiting to start or with messages to deliver.
@@ -673,5 +750,7 @@ fn worker_info(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     realm.set_str(Value::Object(o), "name", Value::str(&name))?;
     realm.set_str(Value::Object(o), "shared", Value::Bool(shared))?;
     realm.set_str(Value::Object(o), "id", Value::Number(id as f64))?;
+    let module = state().borrow().workers.module;
+    realm.set_str(Value::Object(o), "module", Value::Bool(module))?;
     Ok(Value::Object(o))
 }
