@@ -2225,6 +2225,8 @@ pub struct ComputedStyle {
     pub overlay: bool,
     pub position_area: crate::props::anchor::PositionArea,
     pub anchor_scope: crate::props::anchor::AnchorScope,
+    /// The trigger properties (`None`: all initial).
+    pub trigger: Option<std::rc::Rc<crate::props::trigger::TriggerStyle>>,
     pub anchor_names: Option<std::rc::Rc<[String]>>,
     pub position_anchor: Option<std::rc::Rc<str>>,
     pub position_try_order: crate::props::anchor::TryOrder,
@@ -2744,6 +2746,7 @@ impl ComputedStyle {
             overlay: false,
             position_area: Default::default(),
             anchor_scope: Default::default(),
+            trigger: None,
             anchor_names: None,
             position_anchor: None,
             position_try_order: Default::default(),

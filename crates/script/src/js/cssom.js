@@ -138,7 +138,10 @@
   const checkedProperties = new Set(['offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
-    'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope']);
+    'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope',
+    'timeline-trigger', 'timeline-trigger-name', 'timeline-trigger-source', 'timeline-trigger-activation-range', 'timeline-trigger-activation-range-start',
+    'timeline-trigger-activation-range-end', 'timeline-trigger-active-range', 'timeline-trigger-active-range-start', 'timeline-trigger-active-range-end',
+    'animation-trigger', 'trigger-scope']);
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['position-try',['position-try-order','position-try-fallbacks']],

@@ -3915,7 +3915,7 @@ fn copy_rare_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) 
         }
         // (Keyword properties, then other CSS Gaps properties.)
         p => {
-            if !props::keyword_props::copy(p, from, to) {
+            if !props::keyword_props::copy(p, from, to) && !props::trigger::copy(p, from, to) {
                 props::gaps::copy(p, from, to);
             }
         }
@@ -5591,6 +5591,9 @@ fn clear_font_oblique(style: &mut ComputedStyle) {
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
+    if props::trigger::is_property(name) {
+        return Some(props::trigger::specified(name, value, &|_| String::new()).is_some());
+    }
     if has_call(value) {
         return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value));
     }

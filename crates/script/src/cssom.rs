@@ -12,6 +12,7 @@ mod alignment;
 mod effects;
 mod fonts;
 mod gaps;
+use rabbithole_style::props::trigger;
 mod grid;
 mod images;
 mod svg;
@@ -377,6 +378,11 @@ impl DeclList {
                 self.items.retain(|(n,_,_)| n != k);
                 self.items.push((k.into(),v,important));
             }
+        } else if let Some(longhands) = trigger::expand(&name,&value) {
+            for (k,v) in longhands {
+                self.items.retain(|(n,_,_)| n != k);
+                self.items.push((k.into(),v,important));
+            }
         } else if let Some(longhands) = gaps::expand(&name,&value) {
             for (k,v) in longhands {
                 self.items.retain(|(n,_,_)| n != k);
@@ -444,6 +450,14 @@ impl DeclList {
         gaps::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
     }
 
+    /// A trigger shorthand from its longhands, when they can form one.
+    fn trigger_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        let longhands = trigger::shorthand_longhands(prop)?;
+        let important = self.direct(longhands[0])?.1;
+        if longhands.iter().any(|l| self.direct(l).is_none_or(|(_,imp)| imp != important)) { return None; }
+        trigger::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -467,6 +481,9 @@ impl DeclList {
             return shorthand;
         }
         if let Some(shorthand) = self.gap_shorthand(prop) {
+            return shorthand;
+        }
+        if let Some(shorthand) = self.trigger_shorthand(prop) {
             return shorthand;
         }
         if let Some([a,b]) = paired_longhands(prop) {
@@ -574,7 +591,8 @@ impl DeclList {
         let sides = box_longhands(prop);
         let border = border_sides(prop);
         let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
-        self.items.retain(|(k,_,_)| k != prop && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
+        let trig = trigger::shorthand_longhands(prop);
+        self.items.retain(|(k,_,_)| k != prop && !trig.is_some_and(|l| l.contains(&k.as_str())) && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
@@ -746,7 +764,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    gaps::handles(name) || trigger::is_property(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -789,6 +807,9 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if trigger::is_property(name) {
+        return trigger::specified(name, tokens, &tokens_to_css);
+    }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -1975,6 +1996,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
     if let Some(value) = gaps::computed(s, prop) { return value; }
+    if let Some(value) = rabbithole_style::props::trigger::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::keyword_props::computed(s, prop) { return value; }
     match prop {
         "font-palette" => return s.rare.as_ref().and_then(|r| r.font_palette().map(|p| &**p)).unwrap_or("normal").to_string(),
