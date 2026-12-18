@@ -559,7 +559,7 @@
       if (entry.timer !== undefined) clearTimeout(entry.timer);
       N.deferredRelease(entry.pool, entry.origin, entry.size);
     };
-    N.setDeferredFlushHook(() => { for (const entry of [...pending]) send(entry); });
+    let hooked = false;
     hidden(g, 'fetchLater', function fetchLater(input, init = {}) {
       if (arguments.length === 0) throw new TypeError("Failed to execute 'fetchLater' on 'Window': 1 argument required, but only 0 present.");
       if (init === null || init === undefined) init = {};
@@ -594,6 +594,10 @@
       const result = Object.create(FetchLaterResult.prototype);
       hidden(result, S, { activated: false });
       const entry = { request, result, pool, origin: url.origin, size, timer: undefined };
+      if (!hooked) {
+        hooked = true;
+        N.setDeferredFlushHook(() => { for (const e of [...pending]) send(e); });
+      }
       pending.add(entry);
       if (activateAfter !== undefined) entry.timer = setTimeout(() => send(entry), activateAfter);
       request.signal.addEventListener('abort', () => drop(entry));
