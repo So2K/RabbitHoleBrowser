@@ -130,6 +130,27 @@ fn secondary_contextmenu_uses_the_child_target_and_cancellation() {
     "#), "0:true,15,20,2");
 }
 
+/// Scripts keep pristine copies of the natives from a hidden same-origin
+/// iframe and call them on the page's window; a frame's `EventTarget`
+/// methods accept the parent's window as their receiver.
+#[test]
+fn frame_event_target_methods_accept_the_parents_window() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<!doctype html><iframe id=child srcdoc="<p>x</p>"></iframe>"#);
+    let result = eval(&engine, &mut page, r#"
+        const proto = document.getElementById('child').contentWindow.EventTarget.prototype;
+        const seen = [];
+        const handler = (e) => seen.push(e.type);
+        proto.addEventListener.call(window, 'pristine', handler);
+        proto.dispatchEvent.call(window, new Event('pristine'));
+        window.dispatchEvent(new Event('pristine'));
+        proto.removeEventListener.call(window, 'pristine', handler);
+        window.dispatchEvent(new Event('pristine'));
+        seen.join(',')
+    "#);
+    assert_eq!(result, "pristine,pristine");
+}
+
 #[test]
 fn bridged_client_geometry_uses_the_iframe_viewport_and_scroll() {
     let mut engine = engine();

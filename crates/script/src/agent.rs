@@ -716,6 +716,17 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
 /// realm of the method. None when the running realm is the wrapper's.
 pub(crate) fn in_node_realm(realm: &mut Realm, this: &Value, args: &[Value], native: fn(&mut Realm, Value, &[Value]) -> rabbithole_js::JsResult<Value>) -> Option<rabbithole_js::JsResult<Value>> {
     let id = crate::host::host_obj(realm, this)?;
+    if multi_realm(realm) && id != realm.global() {
+        // The global of another realm: `EventTarget.prototype` methods of
+        // a frame, called on this page's window (scripts that keep a
+        // pristine copy of the natives from a hidden iframe), act on the
+        // window's own listeners.
+        let current = realm.current_realm;
+        if let Some(owner) = (0..realm.realm_count() as u16).find(|&r| r != current && realm.realm_global(r) == id) {
+            let this = this.clone();
+            return Some(realm.in_realm(owner, |r| native(r, this, args)));
+        }
+    }
     let held = realm.host_data::<HeldNode>(id)?;
     if held.serial == active().serial || !multi_realm(realm) {
         return None;
