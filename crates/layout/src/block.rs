@@ -1389,6 +1389,16 @@ impl<'a> Layouter<'a> {
                 // stretched to it): the items' own cross sizes show the
                 // contents' extent.
                 b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).fold(content_h, f32::max)
+            } else if b.formatting == Formatting::Flex
+                && !style.writing_mode.is_vertical()
+                && matches!(style.flex_direction, rabbithole_style::FlexDirection::Column | rabbithole_style::FlexDirection::ColumnReverse)
+                && style.flex_wrap == rabbithole_style::FlexWrap::NoWrap
+            {
+                // A single column of items that cannot shrink below their
+                // contents: their stacked extent is the content minimum.
+                let items: Vec<&LayoutBox> = b.children.iter().filter(|c| c.is_in_flow()).collect();
+                let stacked = items.iter().map(|c| c.rect.h + c.margin.top + c.margin.bottom).sum::<f32>() + crate::flex::px_or_zero(style.row_gap) * items.len().saturating_sub(1) as f32;
+                content_h.max(stacked)
             } else {
                 content_h
             };

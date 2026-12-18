@@ -1348,3 +1348,13 @@ fn flex_intrinsic_width_of_zero_basis_non_growing_items_keeps_their_min_content(
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "c").rect.w, 30.0);
 }
+
+#[test]
+fn flex_column_container_with_aspect_ratio_grows_to_its_items() {
+    let fx = Fx::new(
+        "<div id=f><div style='width:100%;height:100px;flex:none'></div></div>",
+        "body { margin: 0 } #f { display: flex; flex-direction: column; width: 100px; aspect-ratio: 2 / 1 }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
+}
