@@ -106,6 +106,21 @@ fn some_of(comps: &[&[Token]], groups: &[&[&str]]) -> Option<String> {
     Some(picked.into_iter().flatten().collect::<Vec<_>>().join(" "))
 }
 
+/// `touch-action`: `auto | none | manipulation | [ [ pan-x | pan-left |
+/// pan-right ] || [ pan-y | pan-up | pan-down ] || pinch-zoom ]`, in canonical
+/// order. The keywords `auto`, `none` and `manipulation` stand alone, and
+/// `pan-x pan-y pinch-zoom` is what `manipulation` means, so it takes that
+/// name.
+pub fn touch_action(comps: &[&[Token]]) -> Option<String> {
+    if let [a] = comps {
+        if values::is_ident(a, "auto") || values::is_ident(a, "none") || values::is_ident(a, "manipulation") {
+            return values::ident(a);
+        }
+    }
+    let v = some_of(comps, &[&["pan-x", "pan-left", "pan-right"], &["pan-y", "pan-up", "pan-down"], &["pinch-zoom"]])?;
+    Some(if v == "pan-x pan-y pinch-zoom" { "manipulation".into() } else { v })
+}
+
 fn single(comps: &[&[Token]], set: &[&str]) -> Option<String> {
     match comps {
         [c] => one_of(c, set),
@@ -225,10 +240,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "text-group-align" => single(comps, &["none", "start", "end", "left", "right", "center"])?,
         "text-rendering" => single(comps, &["auto", "optimizespeed", "optimizelegibility", "geometricprecision"])?,
         "text-spacing-trim" => single(comps, &["normal", "space-all", "space-first", "trim-start", "trim-both", "trim-all", "auto"])?,
-        "touch-action" => match comps {
-            [a] if values::is_ident(a, "auto") || values::is_ident(a, "none") || values::is_ident(a, "manipulation") => values::ident(a)?,
-            _ => some_of(comps, &[&["pan-x", "pan-left", "pan-right"], &["pan-y", "pan-up", "pan-down"], &["pinch-zoom"]])?,
-        },
+        "touch-action" => touch_action(comps)?,
         "view-transition-name" => match comps {
             [a] if values::is_ident(a, "none") || values::is_ident(a, "auto") || values::is_ident(a, "match-element") => values::ident(a)?,
             [a] => custom_ident(a)?,
