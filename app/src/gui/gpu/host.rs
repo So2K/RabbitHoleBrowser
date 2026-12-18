@@ -124,10 +124,86 @@ fn cgl_offscreen() -> Result<Offscreen, String> {
     Err(format!("no CGL context: {last}"))
 }
 
+/// Surfaceless EGL (Mesa: `EGL_PLATFORM_SURFACELESS_MESA`, llvmpipe when there
+/// is no GPU), loaded with `dlopen` so that nothing depends on a display or
+/// on an X server. `RH_GPU_HOST_API=es` asks for OpenGL ES 3.0 (the
+/// `#version 300 es` shaders of Android) instead of desktop GL 3.3 core.
 #[cfg(not(target_os = "macos"))]
-fn headless_display() -> winit::raw_window_handle::RawDisplayHandle {
-    use winit::raw_window_handle as rwh;
-    winit::raw_window_handle::RawDisplayHandle::Xlib(rwh::XlibDisplayHandle::new(None, 0))
+struct EglContext {
+    display: *mut std::ffi::c_void,
+    context: *mut std::ffi::c_void,
+    destroy: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void) -> u32,
+    make_current: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> u32,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for EglContext {
+    fn drop(&mut self) {
+        // SAFETY: the context was created on this display and is destroyed once.
+        unsafe {
+            (self.make_current)(self.display, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            (self.destroy)(self.display, self.context);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn egl_offscreen() -> Result<Offscreen, String> {
+    use std::ffi::{c_void, CStr};
+    type Ptr = *mut c_void;
+    // SAFETY: dlopen/dlsym of the system EGL; every function is called with the signature the EGL specification gives it.
+    unsafe {
+        let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if lib.is_null() {
+            return Err("libEGL.so.1 not found".into());
+        }
+        let sym = |name: &CStr| -> Result<*mut c_void, String> {
+            let p = libc::dlsym(lib, name.as_ptr());
+            if p.is_null() { Err(format!("{} missing", name.to_string_lossy())) } else { Ok(p) }
+        };
+        let get_platform_display: unsafe extern "C" fn(u32, Ptr, *const isize) -> Ptr = std::mem::transmute(sym(c"eglGetPlatformDisplay")?);
+        let initialize: unsafe extern "C" fn(Ptr, *mut i32, *mut i32) -> u32 = std::mem::transmute(sym(c"eglInitialize")?);
+        let bind_api: unsafe extern "C" fn(u32) -> u32 = std::mem::transmute(sym(c"eglBindAPI")?);
+        let choose_config: unsafe extern "C" fn(Ptr, *const i32, *mut Ptr, i32, *mut i32) -> u32 = std::mem::transmute(sym(c"eglChooseConfig")?);
+        let create_context: unsafe extern "C" fn(Ptr, Ptr, Ptr, *const i32) -> Ptr = std::mem::transmute(sym(c"eglCreateContext")?);
+        let make_current: unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr) -> u32 = std::mem::transmute(sym(c"eglMakeCurrent")?);
+        let destroy: unsafe extern "C" fn(Ptr, Ptr) -> u32 = std::mem::transmute(sym(c"eglDestroyContext")?);
+        let get_proc: unsafe extern "C" fn(*const std::ffi::c_char) -> *const c_void = std::mem::transmute(sym(c"eglGetProcAddress")?);
+        // EGL_PLATFORM_SURFACELESS_MESA
+        let display = get_platform_display(0x31DD, std::ptr::null_mut(), std::ptr::null());
+        if display.is_null() {
+            return Err("no surfaceless EGL display".into());
+        }
+        let (mut major, mut minor) = (0, 0);
+        if initialize(display, &mut major, &mut minor) == 0 {
+            return Err("eglInitialize failed".into());
+        }
+        let es = std::env::var("RH_GPU_HOST_API").as_deref() == Ok("es");
+        // EGL_OPENGL_ES_API / EGL_OPENGL_API; renderable bits EGL_OPENGL_ES3_BIT / EGL_OPENGL_BIT.
+        if bind_api(if es { 0x30A0 } else { 0x30A2 }) == 0 {
+            return Err("eglBindAPI failed".into());
+        }
+        let config_attrs = [0x3040, if es { 0x40 } else { 0x08 }, 0x3033, 0x0001, 0x3038]; // RENDERABLE_TYPE, SURFACE_TYPE = PBUFFER_BIT, NONE
+        let (mut config, mut n): (Ptr, i32) = (std::ptr::null_mut(), 0);
+        if choose_config(display, config_attrs.as_ptr(), &mut config, 1, &mut n) == 0 || n == 0 {
+            return Err("no EGL configuration".into());
+        }
+        let ctx_attrs: [i32; 9] = if es {
+            [0x3098, 3, 0x30FB, 0, 0x3038, 0, 0, 0, 0] // CONTEXT_MAJOR_VERSION, CONTEXT_MINOR_VERSION, NONE
+        } else {
+            [0x3098, 3, 0x30FB, 3, 0x30FD, 1, 0x3038, 0, 0] // + CONTEXT_OPENGL_PROFILE_MASK = CORE_PROFILE_BIT
+        };
+        let context = create_context(display, config, std::ptr::null_mut(), ctx_attrs.as_ptr());
+        if context.is_null() {
+            return Err("eglCreateContext failed".into());
+        }
+        let ctx = EglContext { display, context, destroy, make_current };
+        if make_current(display, std::ptr::null_mut(), std::ptr::null_mut(), context) == 0 {
+            return Err("surfaceless eglMakeCurrent failed".into());
+        }
+        let gl = glow::Context::from_loader_function_cstr(|name| get_proc(name.as_ptr()));
+        Ok(Offscreen { gl: Some(gl), _context: Box::new(ctx), _display: None })
+    }
 }
 
 /// Make a surfaceless context current on this thread. Fails (a message) where
@@ -136,16 +212,5 @@ pub fn offscreen() -> Result<Offscreen, String> {
     #[cfg(target_os = "macos")]
     return cgl_offscreen();
     #[cfg(not(target_os = "macos"))]
-    {
-        // SAFETY: the display handle is a plain marker; glutin opens the connection itself where it needs one.
-        let display = unsafe { Display::new(headless_display(), preference()) }.map_err(err)?;
-        let config = pick_config(&display, ConfigTemplateBuilder::new().build())?;
-        let not_current = create_context(&display, &config, None)?;
-        let context = match not_current {
-            NotCurrentContext::Egl(c) => c.make_current_surfaceless().map(|c| Box::new(c) as Box<dyn std::any::Any>).map_err(err)?,
-            #[allow(unreachable_patterns)]
-            _ => return Err("surfaceless contexts are not supported here".to_string()),
-        };
-        Ok(Offscreen { gl: Some(load(&display)), _context: context, _display: Some(display) })
-    }
+    return egl_offscreen();
 }

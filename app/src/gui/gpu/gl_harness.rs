@@ -262,21 +262,23 @@ fn gl_harness() {
     rep.add("cpu plan: window texture only".into(), &img, &ch.data, 0);
 
     // Damage: one tile changes generation between frames; only it goes up and it shows.
-    let page = |gen: u64| {
-        let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &|l, c, r| (if (c, r) == (1, 1) { gen } else { 1 }, Tile::Pix(seed_of(l, c, r) ^ if (c, r) == (1, 1) { gen as u32 * 977 } else { 0 })));
-        frame(Some(t), vec![], (0.0, 0.0), 1.0, (0.0, 0.0))
-    };
+    let gen_of = |gen: u64| move |c: i32, r: i32| if (c, r) == (1, 1) { gen } else { 1 };
     let mut cache = TileCache::new(CacheConfig::default());
+    let mut prev: Option<Frame> = None;
     for (i, gen) in [1u64, 2, 3, 2].into_iter().enumerate() {
-        let f = page(gen);
+        let f = match &prev {
+            None => super::page(&gen_of(gen)),
+            Some(p) => super::next_page(p, &gen_of(gen)),
+        };
         let mut cpu = chrome(TARGET.0, TARGET.1);
-        f.present(&mut cpu, whole, (0.0, 0.0), 1.0);
-        let p = plan(&input(&f, whole, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+        f.present(&mut cpu, AREA, (0.0, 0.0), 1.0);
+        let p = plan(&input(&f, AREA, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
         let (img, s, _) = gl.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), if i == 0 { UploadPlan::Full } else { UploadPlan::Skip });
         if i > 0 {
             assert_eq!(s.uploads, 1, "one damaged tile is one upload");
         }
         rep.add(format!("damage: tile (1,1) generation {gen}"), &img, &cpu.data, 0);
+        prev = Some(f);
     }
 
     // A small cache: the page walks down and slots are evicted and reused.
@@ -299,4 +301,74 @@ fn gl_harness() {
 
     eprintln!("gl_harness: {} cases, worst channel diff {}, differing pixels in total {}", rep.0.len(), rep.0.iter().map(|r| r.worst).max().unwrap(), rep.0.iter().map(|r| r.pixels).sum::<usize>());
     assert!(rep.0.iter().all(|r| r.worst <= r.tolerance));
+}
+
+/// Present cost per frame: scroll, fixed layers and damage scenes, three runs
+/// each, with the CPU `Frame::present` of the same frames beside them.
+/// `cargo test --profile ci -p rabbithole --bin rabbithole gl_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn gl_bench() {
+    let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
+    const FRAMES: usize = 120;
+    let pageh = 6000u32;
+    let base = tiled(&[base_spec((0, 0), (700, pageh))], 1.0, &plain);
+    let scroll_frame = frame(Some(base), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let specs = [base_spec((0, 0), (700, pageh)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let fixed_frame = frame(Some(tiled(&specs, 1.0, &plain)), page_layers(), (0.0, 0.0), 1.0, (0.0, 0.0));
+    let ch = chrome(TARGET.0, TARGET.1);
+    println!("gl_bench {} window {}x{} area {:?} frames per run {FRAMES}", gl.description, TARGET.0, TARGET.1, AREA);
+    println!("{:<8} {:>3} {:>10} {:>10} {:>10} {:>8} {:>7} {:>6} {:>10}", "scene", "run", "submit ms", "total ms", "cpu ms", "uploads", "draws", "binds", "upl KiB");
+    for (name, f) in [("scroll", &scroll_frame), ("fixed", &fixed_frame)] {
+        for run in 1..=3 {
+            let mut cache = TileCache::new(CacheConfig::default());
+            let (mut sub, mut tot, mut cpu_ms, mut up, mut dr, mut bi, mut kb) = (0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0usize);
+            for i in 0..FRAMES {
+                let scroll = (0.0, i as f32 * 7.0);
+                let t = Instant::now();
+                let mut c = chrome(TARGET.0, TARGET.1);
+                f.present(&mut c, AREA, scroll, 1.0);
+                cpu_ms += t.elapsed().as_secs_f64() * 1e3;
+                let p = plan(&input(f, AREA, scroll, 1.0, TARGET), &SceneConfig::default());
+                let (_, s, tm) = gl.render(&p, &mut cache, 1, &ch, if i == 0 { UploadPlan::Full } else { UploadPlan::Skip });
+                sub += tm.submit_us / 1e3;
+                tot += tm.total_us / 1e3;
+                up += s.uploads as u64;
+                dr += s.draws as u64;
+                bi += s.binds as u64;
+                kb += s.upload_bytes / 1024;
+            }
+            let n = FRAMES as f64;
+            println!("{name:<8} {run:>3} {:>10.3} {:>10.3} {:>10.3} {:>8.2} {:>7.2} {:>6.2} {:>10.1}", sub / n, tot / n, cpu_ms / n, up as f64 / n, dr as f64 / n, bi as f64 / n, kb as f64 / n);
+        }
+    }
+    for run in 1..=3 {
+        let mut cache = TileCache::new(CacheConfig::default());
+        let mut prev: Option<Frame> = None;
+        let (mut sub, mut tot, mut cpu_ms, mut up, mut dr, mut bi, mut kb) = (0.0, 0.0, 0.0, 0u64, 0u64, 0u64, 0usize);
+        for i in 0..FRAMES {
+            let gen = i as u64 + 1;
+            let g = move |c: i32, r: i32| if (c, r) == (1, 1) { gen } else { 1 };
+            let f = match &prev {
+                None => super::page(&g),
+                Some(p) => super::next_page(p, &g),
+            };
+            let t = Instant::now();
+            let mut c = chrome(TARGET.0, TARGET.1);
+            f.present(&mut c, AREA, (0.0, 0.0), 1.0);
+            cpu_ms += t.elapsed().as_secs_f64() * 1e3;
+            let p = plan(&input(&f, AREA, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+            let (_, s, tm) = gl.render(&p, &mut cache, 1, &ch, if i == 0 { UploadPlan::Full } else { UploadPlan::Skip });
+            sub += tm.submit_us / 1e3;
+            tot += tm.total_us / 1e3;
+            up += s.uploads as u64;
+            dr += s.draws as u64;
+            bi += s.binds as u64;
+            kb += s.upload_bytes / 1024;
+            prev = Some(f);
+        }
+        let n = FRAMES as f64;
+        println!("{:<8} {run:>3} {:>10.3} {:>10.3} {:>10.3} {:>8.2} {:>7.2} {:>6.2} {:>10.1}", "damage", sub / n, tot / n, cpu_ms / n, up as f64 / n, dr as f64 / n, bi as f64 / n, kb as f64 / n);
+    }
+    println!("gl_bench note: 'total' includes glFinish and, per frame, the readback is excluded; on a software renderer it measures the CPU rasterizer, not a GPU.");
 }
