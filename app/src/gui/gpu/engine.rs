@@ -52,13 +52,23 @@ impl Gpu {
     }
 }
 
-#[derive(Default)]
 pub struct Engine {
     gpu: Option<Gpu>,
     retry: Retry,
     step: InStep,
     /// Window size of the last GPU frame.
     last_full: Option<(usize, usize)>,
+    /// The window the CPU path has locked. A window the CPU has locked stays
+    /// connected to it (there is no way to disconnect from here), and EGL
+    /// cannot make a surface for it (`EGL_BAD_ALLOC`). The GPU is tried again
+    /// when the window is replaced (the app comes back from the background).
+    cpu_window: *mut c_void,
+}
+
+impl Default for Engine {
+    fn default() -> Engine {
+        Engine { gpu: None, retry: Retry::default(), step: InStep::default(), last_full: None, cpu_window: std::ptr::null_mut() }
+    }
 }
 
 impl Engine {
@@ -68,7 +78,7 @@ impl Engine {
     pub fn present(&mut self, inp: &FrameInput, want_gpu: bool, cpu: impl FnOnce(Damage) -> bool) -> bool {
         let start_cpu = thread_cpu();
         let mut posted = false;
-        if want_gpu && self.retry.allowed() {
+        if want_gpu && self.retry.allowed() && inp.window != self.cpu_window {
             match self.gpu_frame(inp) {
                 Ok(()) => {
                     self.step.gpu_shown();
@@ -81,6 +91,7 @@ impl Engine {
             self.stop();
         }
         if !posted {
+            self.cpu_window = inp.window;
             posted = cpu(self.step.cpu_damage(inp.dirty));
             if posted {
                 self.step.cpu_shown();
@@ -99,6 +110,7 @@ impl Engine {
             self.stop();
         }
         self.step.lost();
+        self.cpu_window = std::ptr::null_mut();
     }
 
     fn stop(&mut self) {

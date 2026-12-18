@@ -294,8 +294,6 @@ struct Slots {
     /// The UI asks the present thread to give back whatever it holds of the
     /// native window (the GPU surface), before the window goes away.
     release_requested: bool,
-    /// The GPU presenter may hold the window: a release is needed.
-    gpu_used: bool,
 }
 
 struct Shared {
@@ -439,7 +437,6 @@ impl Presenter {
         if let Some(old) = &slots.pending {
             job.dirty = if old.size == job.size { present_damage::union(job.dirty, old.dirty) } else { None };
         }
-        slots.gpu_used |= gpu;
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
                 scrollstats::count(Stat::UiDropped);
@@ -480,7 +477,7 @@ impl Presenter {
             }
             // The native window goes away after this: the GPU surface made
             // for it is destroyed first, by the present thread.
-            if release && slots.gpu_used {
+            if release {
                 slots.release_requested = true;
                 shared.work.notify_one();
                 while slots.release_requested {
@@ -528,7 +525,6 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
                     // Not while a frame is pending: the UI drained them first.
                     sink.release();
                     slots.release_requested = false;
-                    slots.gpu_used = false;
                     last_posted = false;
                     shared.idle.notify_all();
                 }
