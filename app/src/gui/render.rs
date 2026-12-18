@@ -58,19 +58,32 @@ impl App {
         perf::add(Counter::Redraws, 1);
         rabbithole_engine::gfx::set_video_fast(perf::fast_path());
         let compose = perf::timer(Counter::ComposeNs);
-        let picture = self.paint(w, h);
+        // Android with the GPU: the page is drawn from its tiles by the
+        // present thread, the canvas holds only the chrome.
+        #[cfg(target_os = "android")]
+        let scene = if threaded { self.gpu_scene(w, h) } else { None };
+        #[cfg(not(target_os = "android"))]
+        let scene: Option<super::gpu::ui::SceneJob> = None;
+        let on_gpu = scene.is_some();
+        let mut picture = self.paint_scene(w, h, on_gpu);
         drop(compose);
         #[cfg(target_os = "android")]
         if threaded {
             if let Some(window) = self.window.clone() {
                 let bg = self.canvas.data.first().copied().unwrap_or(0);
                 let size = (full.width as usize, full.height as usize);
+                self.presenter.set_scene(scene);
                 if self.presenter.finish(&window, &mut self.canvas, size, origin, bg, redraw_soon) {
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
                 }
+                self.presenter.set_scene(None);
             }
+        }
+        // Not queued: the page the GPU would have drawn is painted now.
+        if on_gpu {
+            picture = self.paint(w, h);
         }
         // Android: one pass from the canvas into the window buffer.
         #[cfg(target_os = "android")]
@@ -183,6 +196,13 @@ impl App {
 
     /// Paint the whole window into `self.canvas` (`w × h` device px).
     pub(crate) fn paint(&mut self, w: u32, h: u32) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
+        self.paint_scene(w, h, false)
+    }
+
+    /// Paint the window canvas. With `gpu` the page area is left out (the
+    /// present thread draws it from the tiles, and the scrollbar over it): only
+    /// valid when [`App::gpu_scene`] proved nothing else is painted over it.
+    pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: bool) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         if self.canvas.width != w || self.canvas.height != h {
             self.canvas.resize(w, h);
         }
@@ -200,11 +220,12 @@ impl App {
         let area = chrome.page_area();
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
-        clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered);
+        clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
         scrollstats::end(Stat::UiClearUs, st);
         let st = scrollstats::start();
         let scale = self.page_scale();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
+            _ if gpu => None,
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
         };
@@ -223,7 +244,7 @@ impl App {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        if let Some(tab) = self.tabs.get_mut(idx) {
+        if let Some(tab) = self.tabs.get_mut(idx).filter(|_| !gpu) {
             if let Some(frame) = &tab.frame {
                 let t = scrollstats::start();
                 tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
@@ -232,12 +253,13 @@ impl App {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        self.draw_embedded_placeholders(chrome.s);
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        self.draw_embedded_select(chrome.s);
+        if !gpu {
+            self.draw_embedded_placeholders(chrome.s);
+            self.draw_embedded_select(chrome.s);
+        }
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }

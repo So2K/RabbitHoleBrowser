@@ -3,6 +3,7 @@
 //! planner and the cache against a recording backend.
 
 use super::exec::{execute, Batch, FrameStats, PathTaken, SceneBackend, Target};
+use super::soft::{compose, SoftBackend};
 use super::scene::*;
 use super::tile_cache::{CacheConfig, CacheError, TileCache};
 use crate::gui::content::tiles::TILE_PIXELS;
@@ -15,76 +16,6 @@ use rabbithole_engine::style::{Edges, Length};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- backends
-
-/// Executes batches on the CPU with the rasterizer's own source-over.
-struct Soft {
-    slots: Vec<Vec<u32>>,
-    window: Canvas,
-    out: Canvas,
-    uploads: u32,
-    upload_px: usize,
-}
-
-impl Soft {
-    fn new(window: Canvas) -> Soft {
-        let out = Canvas::new(window.width, window.height);
-        Soft { slots: Vec::new(), window, out, uploads: 0, upload_px: 0 }
-    }
-}
-
-fn over(dst: &mut u32, src: u32) {
-    let a = src >> 24;
-    if a == 0 {
-        return;
-    }
-    if a == 255 {
-        *dst = src & 0xffffff;
-        return;
-    }
-    let channel = |shift: u32| (((src >> shift) & 255) + (((*dst >> shift) & 255) * (255 - a) + 127) / 255).min(255);
-    *dst = (channel(16) << 16) | (channel(8) << 8) | channel(0);
-}
-
-impl SceneBackend for Soft {
-    fn reserve_slots(&mut self, n: u32) {
-        while self.slots.len() < n as usize {
-            self.slots.push(vec![0xdead_beef; 256 * 256]);
-        }
-    }
-    fn upload(&mut self, slot: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
-        let s = &mut self.slots[slot as usize];
-        for y in 0..h as usize {
-            s[y * 256..y * 256 + w as usize].copy_from_slice(&pixels[y * stride..y * stride + w as usize]);
-        }
-        self.uploads += 1;
-        self.upload_px += (w * h) as usize;
-    }
-    fn begin(&mut self, _target: (u32, u32)) {
-        // Anything the plan forgets to draw stays this colour.
-        self.out.data.fill(0x00ff_00ff);
-    }
-    fn draw(&mut self, b: &Batch) {
-        let ow = self.out.width as usize;
-        for i in b.instances {
-            for dy in 0..i.dest.h {
-                for dx in 0..i.dest.w {
-                    let (x, y) = ((i.dest.x + dx) as usize, (i.dest.y + dy) as usize);
-                    let px = match b.target {
-                        Target::Window => self.window.data[y * ow + x],
-                        Target::Array if i.slot < 0 => i.color,
-                        Target::Array => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
-                    };
-                    let d = &mut self.out.data[y * ow + x];
-                    match b.blend {
-                        Blend::Opaque => *d = px & 0xff_ffff,
-                        Blend::Over => over(d, px),
-                    }
-                }
-            }
-        }
-    }
-    fn end(&mut self) {}
-}
 
 /// Remembers the draws.
 #[derive(Default)]
@@ -108,6 +39,17 @@ impl SceneBackend for Recorder {
         self.batches.push((b.target, b.blend, b.instances.len()));
     }
     fn end(&mut self) {}
+}
+
+fn soft(window: Canvas) -> SoftBackend {
+    let (w, h) = (window.width as usize, window.height as usize);
+    SoftBackend::new(window.data, w, h, Some(0x00ff_00ff))
+}
+
+fn out_canvas(be: &SoftBackend) -> Canvas {
+    let n = be.out.len();
+    let w = TARGET.0 as usize;
+    Canvas::from_pixels(w as u32, (n / w) as u32, be.out.clone())
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -245,10 +187,10 @@ fn check(f: &Frame, area: Rect, scroll: (f32, f32), scale: f32, target: (u32, u3
     f.present(&mut cpu, area, scroll, scale);
     let plan = plan(&input(f, area, scroll, scale, target), &SceneConfig::default());
     assert_eq!(plan.cpu, None, "the GPU may draw this");
-    let mut be = Soft::new(chrome(target.0, target.1));
+    let mut be = soft(chrome(target.0, target.1));
     let mut cache = TileCache::new(CacheConfig::default());
     let stats = execute(&mut cache, &plan, 1, &mut be).expect("fits");
-    if let Some((x, y, got, want)) = first_diff(&be.out, &cpu) {
+    if let Some((x, y, got, want)) = first_diff(&out_canvas(&be), &cpu) {
         panic!("pixel ({x}, {y}): gpu {got:08x}, cpu {want:08x} (scroll {scroll:?}, scale {scale})");
     }
     assert_eq!(stats.path, PathTaken::Gpu);
@@ -412,10 +354,10 @@ fn the_scrollbar_thumb_is_the_cpu_one_within_a_snapped_pixel() {
         inp.thumb = Some(ThumbSpec { rect, color });
         let plan = plan(&inp, &SceneConfig::default());
         assert!(plan.needed.sprites.len() == if snapped.h > snapped.w + 1.0 && snapped.h > 2.0 * ((snapped.w + 1.0) / 2.0).floor() { 2 } else { 1 } || plan.needed.sprites.len() >= 1);
-        let mut be = Soft::new(chrome(TARGET.0, TARGET.1));
+        let mut be = soft(chrome(TARGET.0, TARGET.1));
         let mut cache = TileCache::new(CacheConfig::default());
         execute(&mut cache, &plan, 1, &mut be).unwrap();
-        let worst = be.out.data.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
+        let worst = be.out.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
         assert!(worst <= 2, "thumb {rect:?}: channel difference {worst}");
     }
 }
@@ -460,12 +402,12 @@ fn a_cpu_plan_shows_only_the_window() {
     assert_eq!(p.quads[0].source, Source::Window);
     assert!(p.needed.tiles.is_empty());
     // Executed: no uploads, one window draw, the CPU's pixels.
-    let mut be = Soft::new(chrome(TARGET.0, TARGET.1));
+    let mut be = soft(chrome(TARGET.0, TARGET.1));
     let mut cache = TileCache::new(CacheConfig::default());
     let s = execute(&mut cache, &p, 1, &mut be).unwrap();
     assert_eq!((s.uploads, s.draws), (0, 1));
     assert_eq!(s.path, PathTaken::Cpu(CpuReason::Unproven("popups")));
-    assert!(first_diff(&be.out, &chrome(TARGET.0, TARGET.1)).is_none());
+    assert!(first_diff(&out_canvas(&be), &chrome(TARGET.0, TARGET.1)).is_none());
     // A frame without tiles, no frame at all, and a bad target.
     let canvas = frame(None, vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
     assert_eq!(plan(&input(&canvas, area, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default()).cpu, Some(CpuReason::CanvasFrame));
@@ -689,4 +631,19 @@ fn page_layer_cells_are_cached_by_layer_identity_and_swept_with_it() {
     let s = run(&mut cache, &mut be, &h, AREA, (0.0, 0.0));
     assert_eq!(s.uploads, cells);
     assert_eq!(cache.resident(), before, "the old cells' slots were reused");
+}
+
+#[test]
+fn the_cpu_fallback_composes_the_page_from_the_plan() {
+    let origin_dev = (0, 600);
+    let o = origin_for(origin_dev);
+    let t = tiled(&[base_spec(origin_dev, (700, 1300))], DPR, &plain);
+    let f = frame(Some(t), page_layers(), o, DPR, (0.0, o.1));
+    let scroll = (0.0, o.1 + 41.3);
+    let mut cpu = chrome(TARGET.0, TARGET.1);
+    f.present(&mut cpu, page_area(), scroll, DPR);
+    let p = plan(&input(&f, page_area(), scroll, DPR, TARGET), &SceneConfig::default());
+    // The window canvas as the UI leaves it: the chrome, no page.
+    let got = compose(&p, &chrome(TARGET.0, TARGET.1).data, TARGET.0 as usize, TARGET.1 as usize).unwrap();
+    assert!(got == cpu.data);
 }

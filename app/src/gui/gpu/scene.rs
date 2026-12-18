@@ -296,6 +296,13 @@ pub struct Needed {
     pub sprites: Vec<NeededSprite>,
 }
 
+impl Needed {
+    /// Textures the frame being drawn needs resident at once.
+    pub fn pinned(&self) -> usize {
+        self.tiles.iter().filter(|t| t.visible).count() + self.pieces.len() + self.sprites.len()
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PlanStats {
     pub quads: u32,

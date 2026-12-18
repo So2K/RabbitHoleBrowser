@@ -12,7 +12,11 @@ use std::ffi::c_void;
 
 use super::compositor::{Compositor, WINDOW_TEXTURE};
 use super::egl::Egl;
+use super::array_backend::ArrayBackend;
+use super::exec::execute;
 use super::gl::GlBackend;
+use super::tile_cache::TileCache;
+use super::ui::{cache_config, SceneJob};
 use super::plan::{plan_bytes, window_upload};
 use super::policy::{self, FailKind, InStep, Retry};
 use super::window::{window_frame, WindowCanvas};
@@ -32,10 +36,19 @@ pub struct FrameInput<'a> {
     pub bg: u32,
     /// What differs from the frame shown before it (`None`: everything).
     pub dirty: Damage,
+    /// The page the GPU draws itself (the canvas holds only the chrome).
+    pub scene: Option<&'a SceneJob>,
+}
+
+/// The texture array and the cache of resident tiles.
+struct SceneGl {
+    array: ArrayBackend,
+    cache: TileCache,
 }
 
 struct Gpu {
     // Declared first: dropped before the context goes.
+    scene: Option<SceneGl>,
     comp: Compositor<GlBackend>,
     egl: Egl,
 }
@@ -48,7 +61,29 @@ impl Gpu {
         let gl = unsafe { glow::Context::from_loader_function_cstr(|name| egl.proc_address(name)) };
         let backend = GlBackend::new(gl)?;
         log(&format!("presenter ready: {}", backend.description));
-        Ok(Gpu { comp: Compositor::new(backend), egl })
+        Ok(Gpu { scene: None, comp: Compositor::new(backend), egl })
+    }
+}
+
+impl Gpu {
+    /// Draw the page of `job` over the window texture just uploaded.
+    fn scene_pass(&mut self, job: &SceneJob, inp: &FrameInput) -> Result<(), String> {
+        if self.scene.is_none() {
+            let cfg = cache_config();
+            let array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
+            log(&format!("tile array ready: {} slices", cfg.capacity_slots));
+            self.scene = Some(SceneGl { array, cache: TileCache::new(cfg) });
+        }
+        let window = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
+        let sc = self.scene.as_mut().expect("created above");
+        let mut pass = sc.array.frame(&self.comp.backend, (inp.full.0 as u32, inp.full.1 as u32), (inp.origin.0 as i32, inp.origin.1 as i32), window);
+        let st = execute(&mut sc.cache, &job.plan, job.epoch, &mut pass).map_err(|e| format!("tile cache: {e:?}"))?;
+        scrollstats::add(Stat::UiGpuUploads, st.uploads as u64);
+        scrollstats::add(Stat::UiGpuUpBytes, st.upload_bytes as u64);
+        scrollstats::add(Stat::UiGpuDraws, st.draws as u64);
+        scrollstats::add(Stat::UiGpuBinds, st.binds as u64);
+        scrollstats::count(Stat::UiGpuFrames);
+        Ok(())
     }
 }
 
@@ -65,7 +100,7 @@ impl Engine {
     /// Present `inp`. `want_gpu` is the flag at the time the frame was
     /// queued. `cpu` presents with the CPU path and the damage it may use.
     /// False when nothing was posted.
-    pub fn present(&mut self, inp: &FrameInput, want_gpu: bool, cpu: impl FnOnce(Damage) -> bool) -> bool {
+    pub fn present(&mut self, inp: &FrameInput, want_gpu: bool, cpu: impl FnOnce(Damage, &[u32]) -> bool) -> bool {
         let start_cpu = thread_cpu();
         let mut posted = false;
         if want_gpu && self.retry.allowed() {
@@ -81,7 +116,14 @@ impl Engine {
             self.stop();
         }
         if !posted {
-            posted = cpu(self.step.cpu_damage(inp.dirty));
+            // The UI left the page out of the canvas for the GPU: the CPU
+            // draws it from the same plan.
+            let composed = inp.scene.and_then(|s| super::soft::compose(&s.plan, inp.canvas, inp.size.0, inp.size.1));
+            posted = match (&composed, inp.scene) {
+                (Some(c), _) => cpu(self.step.cpu_damage(None), c),
+                (None, Some(_)) => false,
+                (None, None) => cpu(self.step.cpu_damage(inp.dirty), inp.canvas),
+            };
             if posted {
                 self.step.cpu_shown();
             } else {
@@ -144,9 +186,16 @@ impl Engine {
         let have = gpu.comp.has_texture(WINDOW_TEXTURE, size) && self.step.texture;
         let plan = window_upload(self.step.gpu_damage(inp.dirty), inp.size, have);
         let canvas = WindowCanvas { pixels: inp.canvas, size: inp.size, full: inp.full, origin: inp.origin, bg: inp.bg };
-        let frame = window_frame(&canvas, plan);
+        let mut frame = window_frame(&canvas, plan);
+        if inp.scene.is_some() {
+            // The scene draws the chrome strips and the page itself.
+            frame.draws.clear();
+        }
         let st = scrollstats::start();
         let stats = gpu.comp.render(&frame)?;
+        if let Some(job) = inp.scene {
+            gpu.scene_pass(job, inp)?;
+        }
         scrollstats::end(Stat::UiCopyUs, st);
         debug_assert_eq!(stats.uploaded_bytes, plan_bytes(plan, inp.size));
         if stats.incomplete {

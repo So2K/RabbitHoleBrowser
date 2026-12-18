@@ -28,7 +28,10 @@ pub mod policy;
 pub mod window;
 
 // The scene plan, texture cache and their executor (pure, host-testable).
+pub mod array_backend;
 pub mod exec;
+pub mod soft;
+pub mod ui;
 pub mod scene;
 pub mod sprites;
 pub mod tile_cache;

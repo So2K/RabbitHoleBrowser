@@ -106,6 +106,11 @@ impl<B: Backend> Compositor<B> {
         self.textures.get(&key).is_some_and(|s| s.size == size)
     }
 
+    /// The backend texture of `key`.
+    pub fn texture_id(&self, key: TextureKey) -> Option<TextureId> {
+        self.textures.get(&key).map(|s| s.id)
+    }
+
     /// Delete the texture of `key`, if any.
     pub fn forget(&mut self, key: TextureKey) {
         if let Some(s) = self.textures.remove(&key) {

@@ -49,7 +49,6 @@ mod overlay;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
-pub(crate) mod gpu;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -2470,7 +2469,7 @@ impl App {
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
                             tab.tile_damage.add(&d);
                             // The window's copy of the page: kept for the tab on show, one copy per redraw.
-                            if active && rabbithole_engine::tiles::feature("RETAIN") {
+                            if active && rabbithole_engine::tiles::feature("RETAIN") && !(gpu::enabled() && gpu::ui::tiles_enabled()) {
                                 let timer = scrollstats::start();
                                 let prev = tab.frame.as_mut().and_then(|f| f.tiles.as_mut());
                                 if let Some(t) = frame.tiles.as_mut() {

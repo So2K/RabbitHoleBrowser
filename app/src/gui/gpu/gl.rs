@@ -121,6 +121,8 @@ pub struct GlBackend {
     error_logged: bool,
     /// `GL_VERSION` / `GL_RENDERER`, for logs.
     pub description: String,
+    /// The `#version` header the shaders were built with.
+    header: &'static str,
 }
 
 impl GlBackend {
@@ -173,8 +175,25 @@ impl GlBackend {
                 scissor: None,
                 error_logged: false,
                 description,
+                header,
             })
         }
+    }
+
+    /// The GL context (for code that draws beside this backend; it must
+    /// leave the state this backend assumes: texture unit 0 active and bound
+    /// as it was, `UNPACK_ROW_LENGTH` 0).
+    pub fn context(&self) -> &glow::Context {
+        &self.gl
+    }
+
+    pub fn shader_header(&self) -> &'static str {
+        self.header
+    }
+
+    /// The GL texture behind `id`.
+    pub fn raw_texture(&self, id: TextureId) -> glow::Texture {
+        self.tex(id).raw
     }
 
     fn tex(&self, id: TextureId) -> &Tex {

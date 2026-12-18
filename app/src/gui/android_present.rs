@@ -235,6 +235,8 @@ struct Job {
     dirty: Damage,
     /// The GPU presenter was wanted when the frame was queued.
     gpu: bool,
+    /// What the GPU draws of the page itself (the canvas holds only the chrome).
+    scene: Option<super::gpu::ui::SceneJob>,
 }
 
 /// Copies a job to the window; false when nothing was posted.
@@ -263,12 +265,12 @@ struct NativeSink(super::gpu::engine::Engine);
 impl Sink for NativeSink {
     fn present(&mut self, job: &Job) -> bool {
         let Some(window) = &job.window else { return false };
-        let input = super::gpu::engine::FrameInput { window: window.0, canvas: &job.canvas, size: job.size, full: job.full, origin: job.origin, bg: job.bg, dirty: job.dirty };
-        let cpu = |dirty: present_damage::Damage| {
+        let input = super::gpu::engine::FrameInput { window: window.0, canvas: &job.canvas, size: job.size, full: job.full, origin: job.origin, bg: job.bg, dirty: job.dirty, scene: job.scene.as_ref() };
+        let cpu = |dirty: present_damage::Damage, canvas: &[u32]| {
             // The CPU path keeps its own opt-in for presenting with damage.
             let dirty = if present_damage::enabled() { dirty } else { None };
             // SAFETY: `window` holds a reference to the native window.
-            unsafe { native::present_to(window.0, &job.canvas, job.size.0, job.size.1, job.full, job.origin, job.bg, dirty) }
+            unsafe { native::present_to(window.0, canvas, job.size.0, job.size.1, job.full, job.origin, job.bg, dirty) }
         };
         self.0.present(&input, job.gpu, cpu)
     }
@@ -325,6 +327,8 @@ pub struct Presenter {
     parked: bool,
     /// Compares frames when presenting with damage is on.
     tracker: DamageTracker,
+    /// What the GPU draws of the page in the frame being painted (taken by `queue`).
+    scene: Option<super::gpu::ui::SceneJob>,
     #[cfg(test)]
     present: Option<PresentFn>,
 }
@@ -427,13 +431,15 @@ impl Presenter {
         // The GPU presenter always works from damage (the upload is the cost it
         // saves); the CPU path keeps its opt-in.
         let gpu = super::gpu::enabled();
+        let scene = self.scene.take();
         let dirty = if present_damage::enabled() || gpu {
             let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
-            self.tracker.diff(&canvas.data, size.0, size.1, key)
+            let skip = scene.as_ref().and_then(|s| s.page_rows());
+            self.tracker.diff_skipping(&canvas.data, size.0, size.1, key, skip)
         } else {
             None
         };
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu };
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu, scene };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
@@ -454,6 +460,12 @@ impl Presenter {
             None => self.lent = true,
         }
         true
+    }
+
+    /// The page of the frame about to be queued is drawn by the GPU from
+    /// `scene` (set after painting, before `finish`).
+    pub fn set_scene(&mut self, scene: Option<super::gpu::ui::SceneJob>) {
+        self.scene = scene;
     }
 
     /// Whether a frame failed since the last call.

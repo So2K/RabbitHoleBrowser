@@ -34,6 +34,9 @@ pub struct TileStore {
     /// Frames applied, tiles changed and left alone, bytes of changed tiles
     /// over the life of the store (diagnostics).
     pub totals: Totals,
+    /// Counts the times the store was forgotten: what a generation means
+    /// (the tab's tiles restarted) changes with it.
+    pub epoch: u64,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -56,6 +59,7 @@ impl TileStore {
     pub fn forget(&mut self) {
         self.gens.clear();
         self.tree = None;
+        self.epoch += 1;
     }
 
     /// Take a frame's tiles: what is new is returned, what the frame does
