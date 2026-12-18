@@ -1337,6 +1337,22 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
+        let mask = self.mask_items(root);
+        // A 3D group is painted offscreen: its blend mode applies when it
+        // is composited (outside the group), opacity and masks inside.
+        let blend_outside = group3d.is_some() && root.style.mix_blend_mode != 0;
+        // Other blended boxes (without masks) paint into an offscreen
+        // group composited with exact alpha (antialiased edges blend).
+        let blend_group = root.style.mix_blend_mode != 0 && !blend_outside && mask.is_none() && self.list.sticky.len() == sticky_start;
+        let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
+        // The root element's group also holds the canvas background
+        // images it paints, which can extend past its own boxes.
+        let group_bounds = if std::ptr::eq(root, self.root) && self.canvas_source.is_some() { root.subtree_bounds().union(&self.bounds) } else { root.subtree_bounds() };
+        if layer {
+            self.list.push(DisplayItem::PushLayer(group_bounds));
+        }
+        // (Inside the element's opacity / mask group: they apply to the
+        // filtered backdrop too.)
         let backdrop_urls = crate::filter::resolve_urls(root, &root.style.backdrop_filters, self.ctx, &[], self.filter_resources);
         if !root.style.backdrop_filters.is_empty() && root.style.visibility != Visibility::Hidden && !matches!(backdrop_urls, Some(None)) {
             let r = root.rect;
@@ -1352,20 +1368,6 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if shaped {
                 self.list.push(DisplayItem::PopClip);
             }
-        }
-        let mask = self.mask_items(root);
-        // A 3D group is painted offscreen: its blend mode applies when it
-        // is composited (outside the group), opacity and masks inside.
-        let blend_outside = group3d.is_some() && root.style.mix_blend_mode != 0;
-        // Other blended boxes (without masks) paint into an offscreen
-        // group composited with exact alpha (antialiased edges blend).
-        let blend_group = root.style.mix_blend_mode != 0 && !blend_outside && mask.is_none() && self.list.sticky.len() == sticky_start;
-        let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
-        // The root element's group also holds the canvas background
-        // images it paints, which can extend past its own boxes.
-        let group_bounds = if std::ptr::eq(root, self.root) && self.canvas_source.is_some() { root.subtree_bounds().union(&self.bounds) } else { root.subtree_bounds() };
-        if layer {
-            self.list.push(DisplayItem::PushLayer(group_bounds));
         }
         // A filter can bring painting from outside the painted area into
         // it (a drop-shadow offset, a blur): cull against the grown area.
