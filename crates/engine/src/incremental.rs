@@ -88,7 +88,7 @@ pub struct IncrementalState {
     /// Layout is out of date.
     layout_dirty: bool,
     /// The display list is out of date.
-    dl_dirty: bool,
+    pub(crate) dl_dirty: bool,
     /// Rasterized inline `<svg>` roots: rasterized again when their
     /// content changes.
     pub(crate) inline_svgs: HashSet<NodeId>,
