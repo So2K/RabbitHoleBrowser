@@ -35,7 +35,7 @@ fn import_scripts_requires_a_script_mime_type_and_parses_every_url_first() {
     script(&mut env, "ok.js", "application/javascript", "self.ran1 = 1;");
     script(&mut env, "plain.js", "text/plain", "self.ran2 = 1;");
     script(&mut env, "csv.js", "text/csv; charset=utf-8", "self.ran2 = 1;");
-    script(&mut env, "param.js", "text/javascript;bla;bla", "self.ran4 = 1;");
+    script(&mut env, "param.js", "text/ecmascript", "self.ran4 = 1;");
     script(&mut env, "w.js", "text/javascript", r#"
       var out = [];
       for (const url of ['ok.js', 'plain.js', 'csv.js', 'param.js']) {
