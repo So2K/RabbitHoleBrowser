@@ -2293,7 +2293,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let text = realm.to_rust_string(policy)?;
             if !text.is_empty() { req.referrer_policy = rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).ok_or_else(|| realm.throw_type_error("Invalid fetch referrer policy"))?; }
         }
-        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|client| client.origin() != req.url.origin()) {
+        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.url.scheme != "data" && req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|client| client.origin() != req.url.origin()) {
             return Err(realm.throw_type_error("Cross-origin fetch is forbidden in same-origin mode"));
         }
         let no_cors = req.mode == Some(rabbithole_net::RequestMode::NoCors);
