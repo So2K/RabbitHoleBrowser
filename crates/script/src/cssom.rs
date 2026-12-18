@@ -20,9 +20,49 @@ mod shapes;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, false)
+}
+
+/// Whether two adjacent tokens would read back as different tokens when
+/// written without anything between them (CSS Syntax 3 §9.2).
+fn needs_comment(a: &Token, b: &Token) -> bool {
+    use Token::*;
+    let name_like = |t: &Token| matches!(t, Ident(_) | Function(_) | Url(_) | BadUrl);
+    let digits = |t: &Token| matches!(t, Number(_) | Percentage(_) | Dimension(..));
+    match a {
+        Ident(_) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc | OpenParen),
+        AtKeyword(_) | Hash(_) | HashUnrestricted(_) | Dimension(..) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc),
+        Number(_) => name_like(b) || digits(b) || matches!(b, Delim('%')),
+        Delim('#') => name_like(b) || digits(b) || matches!(b, Delim('-')),
+        Delim('-') => name_like(b) || digits(b) || matches!(b, Delim('-')),
+        Delim('.') | Delim('+') => digits(b),
+        Delim('@') => name_like(b) || matches!(b, Delim('-')),
+        Delim('/') => matches!(b, Delim('*')),
+        _ => false,
+    }
+}
+
+/// A custom property's tokens: adjacent tokens that would merge keep a
+/// comment between them, and a `url()` stays unquoted when it can.
+pub(crate) fn custom_tokens_to_css(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, true)
+}
+
+fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
+    if custom && !tokens.is_empty() && tokens.iter().all(|t| *t == Token::Whitespace) {
+        return " ".to_string();
+    }
     let mut out = String::new();
-    for t in tokens {
+    for (i, t) in tokens.iter().enumerate() {
+        if custom && i > 0 && needs_comment(&tokens[i - 1], t) {
+            out.push_str("/**/");
+        }
         match t {
+            Token::Url(u) if custom && !u.is_empty() && !u.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '(' | ')' | '\\')) => {
+                out.push_str("url(");
+                out.push_str(u);
+                out.push(')');
+            }
             Token::Ident(s) => out.push_str(s),
             Token::Function(f) => {
                 out.push_str(f);
@@ -749,7 +789,9 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    wrap_property(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    wrap_property(name)
+        || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
+        || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -878,6 +920,37 @@ fn wrap_property(name: &str) -> bool {
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if wrap_property(name) && !tokens.iter().any(|t| matches!(t, Token::Function(_))) {
         return wrap_specified_value(name, tokens);
+    }
+    if name.starts_with("--") {
+        return Some(custom_tokens_to_css(tokens));
+    }
+    if matches!(name, "reading-flow" | "reading-order") && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        return Some(tokens_to_css(tokens));
+    }
+    if matches!(name, "animation-timing-function" | "transition-timing-function" | "-webkit-animation-timing-function" | "-webkit-transition-timing-function")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if let Some(text) = rabbithole_style::props::misc::timing_list_specified(tokens) {
+            return Some(text);
+        }
+        // Tree-counting functions resolve per element: kept as written.
+        let counting = tokens.iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("sibling-")));
+        return counting.then(|| tokens_to_css(tokens));
+    }
+    if name == "display" && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        return rabbithole_style::cascade::display_specified(tokens);
     }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
@@ -1380,9 +1453,68 @@ pub(crate) fn cssom_namespace(realm: &mut Realm, _: Value, args: &[Value]) -> Js
     })
 }
 
+/// A `unicode-range` value (`<urange>#`, CSS Syntax 3 §8) in the canonical
+/// `U+start-end` form, or None when it is not valid. The micro-syntax is
+/// matched on the source text: comments vanish between its tokens.
+fn unicode_range_specified(value: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("/*") {
+        text.push_str(&rest[..i]);
+        rest = match rest[i + 2..].find("*/") { Some(e) => &rest[i + 2 + e + 2..], None => "" };
+    }
+    text.push_str(rest);
+    let mut out = Vec::new();
+    for item in text.split(',') {
+        let item = item.trim();
+        let body = item.strip_prefix("u+").or_else(|| item.strip_prefix("U+"))?;
+        let hex = |s: &str| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let (start, end) = if let Some((a, b)) = body.split_once('-') {
+            if !hex(a) || !hex(b) { return None; }
+            (u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?)
+        } else if body.contains('?') {
+            let digits = body.trim_end_matches('?');
+            let wild = body.len() - digits.len();
+            if body.len() > 6 || (!digits.is_empty() && !hex(digits)) { return None; }
+            let base = if digits.is_empty() { 0 } else { u32::from_str_radix(digits, 16).ok()? };
+            let span = 16u32.pow(wild as u32);
+            (base * span, base * span + span - 1)
+        } else {
+            if !hex(body) { return None; }
+            let v = u32::from_str_radix(body, 16).ok()?;
+            (v, v)
+        };
+        if start > end || end > 0x10FFFF { return None; }
+        out.push(if start == end { format!("U+{start:X}") } else { format!("U+{start:X}-{end:X}") });
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// A value made only of numbers, dimensions, percentages and plain
+/// keywords, with its numbers written canonically (`1.0` is `1`, `.1` is
+/// `0.1`); None when there is nothing to change or it is not that simple.
+fn canonical_plain_numbers(name: &str, value: &str) -> Option<String> {
+    if name.starts_with("--") || !value.contains('.') || value.contains(['\\', '"', '\'', '(', '/', '#', ',']) {
+        return None;
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(value);
+    let plain = tokens.iter().all(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_) | Token::Whitespace | Token::Comma | Token::Ident(_)));
+    if !plain || !tokens.iter().any(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_))) {
+        return None;
+    }
+    let text = tokens_to_css(&tokens);
+    (text != value.trim()).then_some(text)
+}
+
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
+    if !checked_property(&name) {
+        if let Some(text) = canonical_plain_numbers(&name, &value) { return Ok(Value::str(&text)); }
+    }
+    if name == "unicode-range" {
+        return Ok(unicode_range_specified(&value).map_or(Value::Null, |s| Value::str(&s)));
+    }
     if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) && !gradient_value(&name, &value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
@@ -1504,6 +1636,12 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
         return;
     }
     let serialized;
+    if prop == "unicode-range" && !value.is_empty() && unicode_range_specified(value).is_none() { return; }
+    let numbers;
+    let value = match checked_property(prop).then_some(None).unwrap_or_else(|| canonical_plain_numbers(prop, value)) {
+        Some(text) => { numbers = text; numbers.as_str() }
+        None => value,
+    };
     let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value) || gradient_value(prop, value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
@@ -1728,28 +1866,22 @@ fn padding_css(s: &ComputedStyle, used: Option<[f32; 4]>) -> String {
 }
 
 fn display_css(d: Display) -> &'static str {
-    match d {
-        Display::None => "none",
-        Display::Block => "block",
-        Display::Inline => "inline",
-        Display::InlineBlock => "inline-block",
-        Display::ListItem => "list-item",
-        Display::Flex => "flex",
-        Display::InlineFlex => "inline-flex",
-        Display::Grid => "grid",
-        Display::InlineGrid => "inline-grid",
-        Display::Table => "table",
-        Display::InlineTable => "inline-table",
-        Display::TableRow => "table-row",
-        Display::TableRowGroup => "table-row-group",
-        Display::TableHeaderGroup => "table-header-group",
-        Display::TableFooterGroup => "table-footer-group",
-        Display::TableCell => "table-cell",
-        Display::TableCaption => "table-caption",
-        Display::TableColumn => "table-column",
-        Display::TableColumnGroup => "table-column-group",
-        Display::FlowRoot => "flow-root",
-        Display::Contents => "contents",
+    d.keyword()
+}
+
+/// The computed `display`: the canonical keywords recorded for the box
+/// kind it still is.
+fn computed_display(s: &ComputedStyle) -> String {
+    match (s.webkit_box, s.display) {
+        (true, Display::Flex) => return "-webkit-box".to_string(),
+        (true, Display::InlineFlex) => return "-webkit-inline-box".to_string(),
+        _ => {}
+    }
+    match s.display_text {
+        Some((d, text)) if d == s.display => text.to_string(),
+        _ if s.grid_lanes && s.display == Display::Grid => "grid-lanes".to_string(),
+        _ if s.grid_lanes && s.display == Display::InlineGrid => "inline-grid-lanes".to_string(),
+        _ => display_css(s.display).to_string(),
     }
 }
 
@@ -2132,11 +2264,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let get = |l: &str| Some(computed_from_style(s, l, r, cb));
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
-        "display" => match (s.webkit_box, s.display) {
-            (true, Display::Flex) => "-webkit-box".to_string(),
-            (true, Display::InlineFlex) => "-webkit-inline-box".to_string(),
-            (_, d) => display_css(d).to_string(),
-        },
+        "display" => computed_display(s),
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
@@ -2763,7 +2891,7 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
                 None
             }
         });
-        return Ok(Value::str(&tokens.as_deref().map(tokens_to_css).unwrap_or_default()));
+        return Ok(Value::str(&tokens.as_deref().map(custom_tokens_to_css).unwrap_or_default()));
     }
     let value = match pseudo.filter(|_| node.doc == 0) {
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))

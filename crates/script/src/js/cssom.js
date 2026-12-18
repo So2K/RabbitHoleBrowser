@@ -135,7 +135,7 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set(['display', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
     'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope']);
@@ -205,6 +205,23 @@
     }
     return out.join(' ');
   }
+  // A custom property value that ends in the middle of a token: an escape
+  // at the end of the input is U+FFFD (or nothing inside a string), and an
+  // open string or url() is closed (CSS Syntax 3 §4).
+  function closeAtEof(value) {
+    let quote = '', paren = 0, i = 0;
+    const n = value.length;
+    for (; i < n; i++) {
+      const c = value[i];
+      if (c === '\\') { if (i + 1 >= n) break; i++; continue; }
+      if (quote) { if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') paren++;
+      else if (c === ')' && paren) paren--;
+    }
+    if (i < n) value = value.slice(0, i) + (quote ? '' : '\ufffd');
+    return value + quote + ')'.repeat(paren);
+  }
   function parseDecls(text, allowed, validate = false) {
     if (allowed === functionDescriptors) {
       const byName = new Map();
@@ -227,9 +244,10 @@
       const m = /!\s*important\s*$/i.exec(value);
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
+      else value = closeAtEof(value);
       if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
       if (validate && !CSS.supports(name, value)) return;
-      if (checkedProperties.has(name) || typedValue(value)) {
+      if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
         if (value === null) return;
       }
@@ -317,7 +335,7 @@
     const set = (p, v, imp) => {
       v = v === null ? '' : `${v}`.trim();
       if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
-      if (v && (checkedProperties.has(p) || typedValue(v))) {
+      if (v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
@@ -496,7 +514,8 @@
       return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
     }
     set selectorText(v) {
-      const selector = `${v}`.trim();
+      // (Input preprocessing: NUL and lone surrogates become U+FFFD.)
+      const selector = `${v}`.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]|\0/g, (m) => m.length === 2 ? m : '\ufffd').trim();
       const namespaces = selector.includes('|') ? selectorNamespaces(this) : '';
       if (!N.cssomValidSelector(selector, !!styleAncestor(this[S].parentRule, true), namespaces)) return;
       this[S].selector = selector;

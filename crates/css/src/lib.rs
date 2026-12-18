@@ -700,6 +700,26 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
 }
 
 /// Parse the contents of a `style="..."` attribute.
+/// Every bracket in `tokens` is closed by its own kind and nothing closes
+/// what was not opened.
+fn balanced(tokens: &[Token]) -> bool {
+    let mut open: Vec<Token> = Vec::new();
+    for t in tokens {
+        match t {
+            Token::Function(_) | Token::OpenParen => open.push(Token::CloseParen),
+            Token::OpenBracket => open.push(Token::CloseBracket),
+            Token::OpenBrace => open.push(Token::CloseBrace),
+            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => {
+                if open.pop().as_ref() != Some(t) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub fn parse_declaration_list(src: &str) -> Vec<Declaration> {
     let toks = Tokenizer::tokenize(src);
     let mut p = Parser { toks: &toks, pos: 0, namespaces: None };
@@ -1118,7 +1138,23 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    if value.is_empty() || !function::valid_calls(&value) {
+                    if name.starts_with("--") {
+                        // `--` alone is reserved; a value can be empty (kept as
+                        // one space) but must have balanced brackets and no bad
+                        // string or url (CSS Variables 1 §2).
+                        if name == "--" || !balanced(&value) || value.iter().any(|t| matches!(t, Token::BadString | Token::BadUrl)) {
+                            continue;
+                        }
+                        if value.is_empty() {
+                            value.push(Token::Whitespace);
+                        }
+                    } else if value.is_empty() {
+                        continue;
+                    } else if value.windows(2).any(|w| w[0] == Token::Delim('!') && matches!(&w[1], Token::Ident(i) if i.eq_ignore_ascii_case("important"))) {
+                        // A second `!important` (or one in the middle) invalidates it.
+                        continue;
+                    }
+                    if !function::valid_calls(&value) {
                         continue;
                     }
                     value.shrink_to_fit();
