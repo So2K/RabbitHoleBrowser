@@ -2828,3 +2828,12 @@ fn stretched_replaced_box_beside_a_float_keeps_its_ratio() {
     let i = fx.find(&t, "img")[0];
     assert!((i.rect.w - 100.0).abs() < 0.01 && (i.rect.h - 100.0).abs() < 0.01, "{:?}", i.rect);
 }
+
+#[test]
+fn float_around_a_max_content_width_child_is_as_wide_as_the_child() {
+    let html = "<div style='width:20px'><div id=f style='float:left'><div style='width:max-content'><span style='display:inline-block;width:60px;height:5px'></span> <span style='display:inline-block;width:60px;height:5px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let f = fx.find(&t, "div")[1];
+    assert!(f.rect.w >= 120.0 && f.rect.w < 135.0, "float width {}", f.rect.w);
+}

@@ -232,6 +232,12 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
+        } else if matches!(style.width, Length::MinContent | Length::MaxContent) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            // An intrinsic keyword width contributes that size to both
+            // contributions (CSS Sizing 3 §5.1).
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let w = if style.width == Length::MinContent { cmin } else { cmax };
+            (w, w)
         } else if let (Some(Some(a)), true) = (fit_content_fixed(style.width), b.kind != BoxKind::Image) {
             // `width: fit-content(<length>)` contributes its clamped size
             // (a percentage argument is cyclic: the width acts as auto).
