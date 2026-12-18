@@ -5,7 +5,7 @@
 
 use crate::{Engine, Page};
 use rabbithole_gfx::Canvas;
-use rabbithole_layout::paint::{compare, item_kinds_in, items_at, raster_grid, PixelDiff, TileView, TILE_SIZE};
+use rabbithole_layout::paint::{needs_whole_paint, compare, item_kinds_in, items_at, raster_grid, PixelDiff, TileView, TILE_SIZE};
 
 /// The result for one page at one scale.
 #[derive(Debug, Clone)]
@@ -20,6 +20,9 @@ pub struct GoldenResult {
     pub kinds: Vec<String>,
     /// For the first differing pixels: (x, y, whole, tiled) and the items at it.
     pub details: Vec<String>,
+    /// The app paints this page whole (a backdrop or a 3D plane): the tiled
+    /// side is the whole paint, as in the app.
+    pub whole_fallback: bool,
 }
 
 impl GoldenResult {
@@ -39,7 +42,14 @@ pub fn compare_page(engine: &Engine, page: &Page, scale: f32, max_height: f32, t
     engine.render_scaled(page, &mut whole, 0.0, 0.0, scale);
     let list = engine.display_list_to_paint(page);
     let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: page.background, layer_shift: None };
-    let tiled = raster_grid(&list.items, w, h, tile, &view, &page.fonts);
+    let whole_fallback = needs_whole_paint(&list.items);
+    let tiled = if whole_fallback {
+        let mut again = Canvas::new(w, h);
+        engine.render_scaled(page, &mut again, 0.0, 0.0, scale);
+        again
+    } else {
+        raster_grid(&list.items, w, h, tile, &view, &page.fonts)
+    };
     let diff = compare(&whole, &tiled);
     // What the first differing pixels are made of.
     let mut kinds: Vec<String> = Vec::new();
@@ -51,7 +61,7 @@ pub fn compare_page(engine: &Engine, page: &Page, scale: f32, max_height: f32, t
         }
     }
     let details = diff.samples.iter().take(4).map(|&(x, y, a, b)| format!("({x},{y}) {a:06x}/{b:06x}: {}", items_at(&list.items, x, y, &view).join(" | "))).collect();
-    GoldenResult { scale, width: w, height: h, tiles: (w.div_ceil(tile), h.div_ceil(tile)), diff, kinds, details }
+    GoldenResult { scale, width: w, height: h, tiles: (w.div_ceil(tile), h.div_ceil(tile)), diff, kinds, details, whole_fallback }
 }
 
 /// [`compare_page`] with the default tile size.

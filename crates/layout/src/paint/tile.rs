@@ -499,3 +499,15 @@ mod tests {
         }
     }
 }
+
+/// Does the page use something a tile cannot draw alone (it reads the pixels
+/// around it, or composites planes as a whole)? Such pages are painted whole.
+pub fn needs_whole_paint(items: &[DisplayItem]) -> bool {
+    use DisplayItem as D;
+    items.iter().any(|it| match it {
+        D::BackdropFilter { .. } | D::Transform3d(_) => true,
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => needs_whole_paint(items),
+        D::MaskComposite(parts) => parts.iter().any(|(items, ..)| needs_whole_paint(items)),
+        _ => false,
+    })
+}

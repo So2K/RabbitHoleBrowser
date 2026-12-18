@@ -136,3 +136,23 @@ fn page_straddling_every_tile_edge_is_a_grid_of_tiles() {
     assert_eq!(r.tiles, (3, 2));
     assert!(r.identical(), "{}", row("gradient", &r));
 }
+
+#[test]
+fn backdrop_and_3d_filter_pages_fall_back_to_whole_paint_like_the_app() {
+    // The app paints these whole (a tile cannot see its backdrop nor a 3D
+    // plane's neighbours); the golden check must make the same decision,
+    // at fractional scales too.
+    let pages = [
+        "<body style='margin:0;background:linear-gradient(90deg,#f00,#00f)'><div style='position:absolute;left:21px;top:21px;width:200px;height:300px;backdrop-filter:blur(8px) grayscale(1)'></div>",
+        "<body style='margin:0;background:#8f8'><div style='perspective:200px'><div style='transform:rotateY(30deg);filter:blur(3px);width:150px;height:150px;background:#f80;margin:40px'></div></div>",
+    ];
+    for html in pages {
+        let mut engine = engine();
+        let page = engine.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+        for scale in [1.0, 2.625] {
+            let r = compare_page_default(&engine, &page, scale, 600.0);
+            assert!(r.whole_fallback, "{html} at {scale}");
+            assert!(r.identical(), "{}", row("fallback", &r));
+        }
+    }
+}

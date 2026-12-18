@@ -733,17 +733,7 @@ fn blit(canvas: &mut Canvas, tile: &Tile, tile_at: (i32, i32), origin: (i32, i32
     }
 }
 
-/// Does the page use something a tile cannot draw alone (it reads the pixels
-/// around it, or composites planes as a whole)? Such pages are painted whole.
-pub(super) fn needs_whole_paint(items: &[DisplayItem]) -> bool {
-    use DisplayItem as D;
-    items.iter().any(|it| match it {
-        D::BackdropFilter { .. } | D::Transform3d(_) => true,
-        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => needs_whole_paint(items),
-        D::MaskComposite(parts) => parts.iter().any(|(items, ..)| needs_whole_paint(items)),
-        _ => false,
-    })
-}
+pub(super) use rabbithole_engine::layout::paint::needs_whole_paint;
 
 static NO_WIRE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
