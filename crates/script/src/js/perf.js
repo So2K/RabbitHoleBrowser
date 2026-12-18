@@ -18,13 +18,14 @@
   const domError = (msg, name) => new g.DOMException(msg, name);
   const perf = g.performance;
   const nativeNow = perf.now.bind(perf);
-  const origin = perf.timeOrigin;
+  // The epoch time of the time origin (the native one is a monotonic clock).
+  const origin = Date.now() - nativeNow();
   // Move the instance's own members onto Performance.prototype.
   for (const k of Object.getOwnPropertyNames(perf)) { try { delete perf[k]; } catch (e) {} }
   const entries = [];
   const observers = new Set();
   let nextId = 1;
-  let navigationId = 1;
+  let navigationId = g.document ? 1 : 0;
 
   class PerformanceEntry {
     constructor() { ILLEGAL(); }
@@ -34,7 +35,7 @@
     get duration() { return this[S].duration; }
     get id() { return this[S].id; }
     get navigationId() { return this[S].navigationId; }
-    toJSON() { const o = {}; for (let p = Object.getPrototypeOf(this); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) { const d = Object.getOwnPropertyDescriptor(p, k); if (d.get && !(k in o)) { const v = this[k]; if (typeof v !== 'function' && typeof v !== 'object' || v === null) o[k] = v; } } return o; }
+    toJSON() { if (!this || typeof this !== 'object' || !this[S]) throw new TypeError("Illegal invocation"); const o = {}; for (let p = Object.getPrototypeOf(this); p && p !== Object.prototype; p = Object.getPrototypeOf(p)) for (const k of Object.getOwnPropertyNames(p)) { const d = Object.getOwnPropertyDescriptor(p, k); if (d.get && !(k in o)) { const v = this[k]; if (typeof v !== 'function' && typeof v !== 'object' || v === null || k === 'detail') o[k] = v; } } return o; }
   }
   tag(PerformanceEntry, 'PerformanceEntry');
   function entry(C, data) {
@@ -57,7 +58,9 @@
     if (!list.length) return;
     const l = Object.create(PerformanceObserverEntryList.prototype);
     hidden(l, S, list);
-    try { o[S].callback.call(o, l, o, { droppedEntriesCount: 0 }); } catch (e) { console.error('Uncaught ' + (e && e.stack || e)); }
+    const opts = {};
+    if (o[S].dropped !== null) { opts.droppedEntriesCount = o[S].dropped; o[S].dropped = null; }
+    try { o[S].callback.call(o, l, o, opts); } catch (e) { console.error('Uncaught ' + (e && e.stack || e)); }
   }
 
   class PerformanceMark extends PerformanceEntry {
@@ -69,17 +72,33 @@
     get detail() { return this[S].detail; }
   }
   // Constructible PerformanceMark (super() above never runs).
-  const PM = function PerformanceMark(name, options = {}) {
+  // A WebIDL dictionary argument: undefined and null are empty, any other
+  // non-object is a TypeError.
+  const dict = (v, ctx) => {
+    if (v === undefined || v === null) return {};
+    if (typeof v !== 'object' && typeof v !== 'function') throw new TypeError(`${ctx}: The provided value is not of type 'dictionary'.`);
+    return v;
+  };
+  const PM = function PerformanceMark(name, options) {
     if (!new.target) throw new TypeError("Failed to construct 'PerformanceMark': Please use the 'new' operator.");
     if (arguments.length < 1) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
-    const start = options && options.startTime !== undefined ? +options.startTime : nativeNow();
-    if (start < 0) throw new TypeError("Failed to construct 'PerformanceMark': 'startTime' cannot be negative.");
-    const detail = options && options.detail !== undefined ? g.structuredClone(options.detail) : null;
-    const e = Object.create(new.target.prototype);
-    hidden(e, S, { id: nextId++, navigationId, name: String(name), entryType: 'mark', startTime: start, duration: 0, detail });
-    return e;
+    return createMark(new.target.prototype, name, options, "Failed to construct 'PerformanceMark'");
   };
+  function createMark(proto, name, options, ctx) {
+    name = String(name);
+    options = dict(options, ctx);
+    const startTime = options.startTime;
+    const start = startTime !== undefined ? +startTime : nativeNow();
+    if (startTime !== undefined && !Number.isFinite(start)) throw new TypeError(`${ctx}: The provided double value is non-finite.`);
+    if (start < 0) throw new TypeError(`${ctx}: 'startTime' cannot be negative.`);
+    const detail = options.detail !== undefined ? g.structuredClone(options.detail) : null;
+    const e = Object.create(proto);
+    hidden(e, S, { id: nextId++, navigationId, name, entryType: 'mark', startTime: start, duration: 0, detail });
+    return e;
+  }
+  Object.defineProperty(PM, 'length', { value: 1, configurable: true });
   PM.prototype = PerformanceMark.prototype;
+  Object.defineProperty(PM, 'prototype', { writable: false });
   Object.defineProperty(PerformanceMark.prototype, 'constructor', { value: PM, writable: true, configurable: true });
   Object.setPrototypeOf(PM, PerformanceEntry);
   tag(PerformanceMark, 'PerformanceMark');
@@ -88,21 +107,72 @@
   class PerformanceNavigationTimingBase extends PerformanceEntry {}
   void PerformanceNavigationTimingBase;
   const RT_FIELDS = ['initiatorType', 'deliveryType', 'nextHopProtocol', 'workerStart', 'redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'secureConnectionStart', 'requestStart', 'finalResponseHeadersStart', 'firstInterimResponseStart', 'responseStart', 'responseEnd', 'transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus', 'renderBlockingStatus', 'contentType', 'contentEncoding'];
+  class PerformanceServerTiming {
+    constructor() { ILLEGAL(); }
+    get name() { return this[S].name; }
+    get duration() { return this[S].duration; }
+    get description() { return this[S].description; }
+    toJSON() { if (!this || !this[S]) throw new TypeError('Illegal invocation'); return { name: this.name, duration: this.duration, description: this.description }; }
+  }
+  tag(PerformanceServerTiming, 'PerformanceServerTiming');
+  // Parse a Server-Timing header value into frozen PerformanceServerTiming
+  // objects: `name;dur=1.5;desc="text", other`.
+  function parseServerTiming(header) {
+    const out = [];
+    const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+    // Split on `sep` outside quoted strings.
+    const split = (str, sep) => {
+      const parts = []; let cur = '', inQ = false;
+      for (let i = 0; i < str.length; i++) {
+        const c = str[i];
+        if (inQ) { cur += c; if (c === '\\' && i + 1 < str.length) cur += str[++i]; else if (c === '"') inQ = false; }
+        else if (c === '"') { inQ = true; cur += c; }
+        else if (c === sep) { parts.push(cur); cur = ''; }
+        else cur += c;
+      }
+      parts.push(cur);
+      return parts;
+    };
+    if (header) {
+      for (const item of split(String(header), ',')) {
+        const fields = split(item, ';');
+        const name = fields[0].trim();
+        if (!TOKEN.test(name)) continue;
+        let duration = 0, description = '';
+        for (const f of fields.slice(1)) {
+          const eq = f.indexOf('=');
+          const key = (eq < 0 ? f : f.slice(0, eq)).trim().toLowerCase();
+          let v = eq < 0 ? '' : f.slice(eq + 1).trim();
+          if (v[0] === '"') { v = v.slice(1); const end = v.lastIndexOf('"'); v = (end >= 0 ? v.slice(0, end) : v).replace(/\\(.)/g, '$1'); }
+          if (key === 'dur') { const n = parseFloat(v); duration = /^[+-]?(\d|\.\d)/.test(v) && Number.isFinite(n) ? n : 0; }
+          else if (key === 'desc') description = v;
+        }
+        const o = Object.create(PerformanceServerTiming.prototype);
+        hidden(o, S, { name, duration, description });
+        out.push(o);
+      }
+    }
+    return Object.freeze(out);
+  }
+  const NO_SERVER_TIMING = Object.freeze([]);
   class PerformanceResourceTiming extends PerformanceEntry {
-    get serverTiming() { return Object.freeze([]); }
+    get serverTiming() { return this[S].serverTiming || NO_SERVER_TIMING; }
   }
   for (const k of RT_FIELDS) Object.defineProperty(PerformanceResourceTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (typeof this[S].fetchStart === 'number' && /Start|End|Size|Status/.test(k) ? 0 : ''); } }, k).get, configurable: true, enumerable: true });
+  Object.defineProperty(PerformanceResourceTiming.prototype, 'toJSON', { value: function toJSON() { const o = PerformanceEntry.prototype.toJSON.call(this); o.serverTiming = Object.freeze(Array.from(this.serverTiming, (t) => t.toJSON())); return o; }, writable: true, configurable: true, enumerable: true });
   tag(PerformanceResourceTiming, 'PerformanceResourceTiming');
   class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const NT_FIELDS = ['unloadEventStart', 'unloadEventEnd', 'domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd', 'type', 'redirectCount', 'criticalCHRestart', 'activationStart', 'notRestoredReasons', 'confidence'];
   for (const k of NT_FIELDS) Object.defineProperty(PerformanceNavigationTiming.prototype, k, { get: Object.getOwnPropertyDescriptor({ get [k]() { return this[S][k] ?? (k === 'type' ? 'navigate' : k === 'notRestoredReasons' || k === 'confidence' ? null : 0); } }, k).get, configurable: true, enumerable: true });
+  Object.defineProperty(PerformanceNavigationTiming.prototype, 'toJSON', { value: function toJSON() { return PerformanceResourceTiming.prototype.toJSON.call(this); }, writable: true, configurable: true, enumerable: true });
   tag(PerformanceNavigationTiming, 'PerformanceNavigationTiming');
   class PerformanceTimingConfidence { constructor() { ILLEGAL(); } get randomizedTriggerRate() { return 0; } get value() { return 'high'; } toJSON() { return { randomizedTriggerRate: 0, value: 'high' }; } }
   tag(PerformanceTimingConfidence, 'PerformanceTimingConfidence');
   class PerformancePaintTiming extends PerformanceEntry {
     get paintTime() { return this[S].startTime; }
-    get presentationTime() { return this[S].startTime; }
+    get presentationTime() { return this[S].startTime, null; }
   }
+  Object.defineProperty(PerformancePaintTiming.prototype, 'toJSON', { value: function toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }, writable: true, configurable: true, enumerable: true });
   tag(PerformancePaintTiming, 'PerformancePaintTiming');
   class VisibilityStateEntry extends PerformanceEntry {}
   tag(VisibilityStateEntry, 'VisibilityStateEntry');
@@ -151,10 +221,7 @@
       navTimes.loadEnd = nativeNow();
       navEntry[S].loadEventEnd = navTimes.loadEnd;
       navEntry[S].duration = navTimes.loadEnd;
-      // Paint timing: the first rendering after load.
-      const fp = Math.min(navTimes.interactive || navTimes.loadStart, navTimes.loadStart);
-      record(entry(PerformancePaintTiming, { name: 'first-paint', entryType: 'paint', startTime: fp }));
-      record(entry(PerformancePaintTiming, { name: 'first-contentful-paint', entryType: 'paint', startTime: fp }));
+      for (const o of observers) if (o[S].types.has('navigation')) { o[S].queue.push(navEntry); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
     }, 0);
   }, { capture: true });
   void mark;
@@ -162,58 +229,102 @@
 
   // ---------------------------------------------------------- Performance
   const P = g.Performance;
-  const pm = (name, fn) => hidden(P.prototype, name, fn);
-  pm('now', function now() { return nativeNow(); });
-  Object.defineProperty(P.prototype, 'timeOrigin', { get() { return origin; }, configurable: true, enumerable: true });
-  Object.defineProperty(P.prototype, 'timing', { get() { return timingObj; }, configurable: true, enumerable: true });
-  Object.defineProperty(P.prototype, 'navigation', { get() { return navigationObj; }, configurable: true, enumerable: true });
+  // Operations check their receiver and report their IDL length.
+  const isPerf = (o) => o !== null && typeof o === 'object' && (o === perf || P.prototype.isPrototypeOf(o));
+  const pm = (name, fn, len = fn.length) => {
+    const w = { [name]() { if (!isPerf(this)) throw new TypeError(`Failed to execute '${name}' on 'Performance': Illegal invocation`); return fn.apply(this, arguments); } }[name];
+    Object.defineProperty(w, 'length', { value: len, configurable: true });
+    hidden(P.prototype, name, w);
+    Object.defineProperty(P.prototype, name, { enumerable: true });
+  };
+  const need = (n, got, name, iface = 'Performance') => { if (got < n) throw new TypeError(`Failed to execute '${name}' on '${iface}': ${n} argument${n > 1 ? 's' : ''} required, but only ${got} present.`); };
+  const byStart = (list) => list.sort((a, b) => a.startTime - b.startTime);
+  const getter = (name, fn) => Object.defineProperty(P.prototype, name, { get: Object.getOwnPropertyDescriptor({ get [name]() { if (!isPerf(this)) throw new TypeError('Illegal invocation'); return fn.call(this); } }, name).get, configurable: true, enumerable: true });
+  pm('now', function now() { return nativeNow(); }, 0);
+  getter('timeOrigin', () => origin);
+  getter('timing', () => timingObj);
+  getter('navigation', () => navigationObj);
   Object.defineProperty(P.prototype, 'eventCounts', { get() { return eventCounts; }, configurable: true, enumerable: true });
   Object.defineProperty(P.prototype, 'interactionCount', { get() { return 0; }, configurable: true, enumerable: true });
   const eventCounts = new Map();
-  pm('toJSON', function toJSON() { return { timeOrigin: origin, timing: timingObj.toJSON(), navigation: navigationObj.toJSON(), eventCounts: {} }; });
+  pm('toJSON', function toJSON() { return { timeOrigin: origin, timing: timingObj.toJSON(), navigation: navigationObj.toJSON(), eventCounts: {} }; }, 0);
   // Resource entries live only in the (bounded) resource timing buffer;
   // `entries` holds the other types.
   const visible = () => entries.concat(resourceBuffer);
-  pm('getEntries', function getEntries() { return visible().sort((a, b) => a.startTime - b.startTime); });
-  pm('getEntriesByType', function getEntriesByType(type) { type = String(type); return type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type); });
-  pm('getEntriesByName', function getEntriesByName(name, type) { return visible().filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); });
+  pm('getEntries', function getEntries() { return byStart(visible()); }, 0);
+  pm('getEntriesByType', function getEntriesByType(type) { need(1, arguments.length, 'getEntriesByType'); type = String(type); return byStart(type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type)); }, 1);
+  pm('getEntriesByName', function getEntriesByName(name, type) { need(1, arguments.length, 'getEntriesByName'); name = String(name); return byStart(visible().filter((e) => e.name === name && (type === undefined || e.entryType === String(type)))); }, 1);
+  const isWindow = !!g.document;
   pm('mark', function mark(name, options) {
-    if (TIMING_FIELDS.includes(String(name))) throw new SyntaxError(`Failed to execute 'mark' on 'Performance': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`);
-    const e = new PM(name, options);
+    need(1, arguments.length, 'mark');
+    name = String(name);
+    if (isWindow && TIMING_FIELDS.includes(name)) throw domError(`Failed to execute 'mark' on 'Performance': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`, 'SyntaxError');
+    const e = createMark(PerformanceMark.prototype, name, options, "Failed to execute 'mark' on 'Performance'");
     record(e);
     return e;
-  });
-  const markTime = (v, what) => {
-    if (typeof v === 'number') { if (v < 0) throw new TypeError(`'${what}' cannot be negative.`); return v; }
+  }, 1);
+  // Entry timestamp for a mark name (or a PerformanceTiming attribute in
+  // a window); `what` names the argument for messages.
+  const relTiming = (s) => {
+    const hasT = (k) => (navTimes[k] ? navTimes[k] : 0);
+    switch (s) {
+      case 'navigationStart': case 'fetchStart': case 'domainLookupStart': case 'domainLookupEnd': case 'connectStart': case 'connectEnd': case 'requestStart': case 'responseStart': case 'responseEnd': case 'domLoading': return 0;
+      case 'domInteractive': return hasT('interactive');
+      case 'domContentLoadedEventStart': return hasT('dclStart');
+      case 'domContentLoadedEventEnd': return hasT('dclEnd');
+      case 'domComplete': return hasT('complete');
+      case 'loadEventStart': return hasT('loadStart');
+      case 'loadEventEnd': return hasT('loadEnd');
+      default: return NaN;
+    }
+  };
+  const markTime = (v) => {
+    if (typeof v === 'number') { if (v < 0) throw new TypeError("Failed to execute 'measure' on 'Performance': The timestamp provided cannot be negative."); return v; }
     const s = String(v);
+    if (isWindow && TIMING_FIELDS.includes(s)) {
+      const t = relTiming(s);
+      if (!t && s !== 'navigationStart' && !['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading'].includes(s)) throw domError(`Failed to execute 'measure' on 'Performance': '${s}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.`, 'InvalidAccessError');
+      return t;
+    }
     for (let i = entries.length - 1; i >= 0; i--) if (entries[i].entryType === 'mark' && entries[i].name === s) return entries[i].startTime;
-    if (TIMING_FIELDS.includes(s)) { const t = timingObj[s]; if (!t) throw domError(`Failed to execute 'measure' on 'Performance': '${s}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.`, 'InvalidAccessError'); return t - origin; }
-    throw new SyntaxError(`Failed to execute 'measure' on 'Performance': The mark '${s}' does not exist.`);
+    throw domError(`Failed to execute 'measure' on 'Performance': The mark '${s}' does not exist.`, 'SyntaxError');
   };
   pm('measure', function measure(name, startOrOptions, endMark) {
-    let start = 0, end = nativeNow(), detail = null;
-    if (startOrOptions && typeof startOrOptions === 'object') {
-      const o = startOrOptions;
-      if (o.start !== undefined) start = markTime(o.start, 'start');
-      if (o.end !== undefined) end = markTime(o.end, 'end');
-      if (o.duration !== undefined) { if (o.end !== undefined) end = end; else end = start + +o.duration; if (o.start === undefined && o.end !== undefined) start = end - +o.duration; }
+    need(1, arguments.length, 'measure');
+    name = String(name);
+    let start, end, detail = null;
+    const isDict = startOrOptions === null || startOrOptions === undefined || (typeof startOrOptions === 'object') || typeof startOrOptions === 'function';
+    const o = isDict ? (startOrOptions === null ? {} : startOrOptions) : null;
+    const bad = (m) => new TypeError(`Failed to execute 'measure' on 'Performance': ${m}`);
+    if (o && (o.start !== undefined || o.end !== undefined || o.duration !== undefined || o.detail !== undefined)) {
+      if (endMark !== undefined) throw bad("If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.");
+      if (o.start !== undefined && o.end !== undefined && o.duration !== undefined) throw bad("If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined");
+      if (o.start === undefined && o.end === undefined && o.duration !== undefined) throw bad("If a non-empty PerformanceMeasureOptions object was passed, it must have at least one of its 'start' or 'end' properties defined");
+      const dur = o.duration !== undefined ? +o.duration : undefined;
+      if (dur !== undefined && !Number.isFinite(dur)) throw bad('The provided double value is non-finite.');
+      if (o.start !== undefined) start = markTime(o.start);
+      if (o.end !== undefined) end = markTime(o.end);
+      if (dur !== undefined) { if (start !== undefined) end = start + dur; else start = end - dur; }
       if (o.detail !== undefined) detail = g.structuredClone(o.detail);
     } else {
-      if (startOrOptions !== undefined) start = markTime(startOrOptions, 'start');
-      if (endMark !== undefined) end = markTime(endMark, 'end');
+      if (o === null) start = markTime(startOrOptions);
+      if (endMark !== undefined) end = markTime(endMark);
     }
-    const e = entry(PerformanceMeasure, { name: String(name), entryType: 'measure', startTime: start, duration: end - start, detail });
+    if (start === undefined) start = 0;
+    if (end === undefined) end = nativeNow();
+    const e = entry(PerformanceMeasure, { name, entryType: 'measure', startTime: start, duration: end - start, detail });
     record(e);
     return e;
-  });
-  const clear = (type) => function (name) { for (let i = entries.length - 1; i >= 0; i--) if (entries[i].entryType === type && (name === undefined || entries[i].name === String(name))) entries.splice(i, 1); };
-  pm('clearMarks', clear('mark'));
-  pm('clearMeasures', clear('measure'));
+  }, 1);
+  const clear = (type) => function (name) { if (name !== undefined) name = String(name); for (let i = entries.length - 1; i >= 0; i--) if (entries[i].entryType === type && (name === undefined || entries[i].name === name)) entries.splice(i, 1); };
+  pm('clearMarks', clear('mark'), 0);
+  pm('clearMeasures', clear('measure'), 0);
   let resourceBuffer = [];
+  let noteDropped = () => {};
   let bufferSize = 250;
-  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; if (rtImpl) rtImpl.wake(); });
-  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { bufferSize = n >>> 0; if (rtImpl) rtImpl.wake(); });
-  pm('measureUserAgentSpecificMemory', function () { return Promise.resolve({ bytes: 0, breakdown: [] }); });
+  pm('clearResourceTimings', function clearResourceTimings() { resourceBuffer = []; if (rtImpl) rtImpl.wake(); }, 0);
+  pm('setResourceTimingBufferSize', function setResourceTimingBufferSize(n) { need(1, arguments.length, 'setResourceTimingBufferSize'); bufferSize = n >>> 0; if (rtImpl) rtImpl.wake(); }, 1);
+  pm('measureUserAgentSpecificMemory', function () { return Promise.resolve({ bytes: 0, breakdown: [] }); }, 0);
   N.installHandlers(P.prototype, ['resourcetimingbufferfull']);
   // Resource Timing entries are built by a lazy module (resource_timing.js)
   // the first time a fetch()/XHR finishes or the engine reports
@@ -223,8 +334,8 @@
   function loadResourceTiming() {
     const exports = Object.create(null);
     N.lazyInitializer('resourcetiming')({
-      g, N, S, perf, nativeNow, entry, PerformanceResourceTiming, observers, deliver, setTimeout,
-      buffer: () => resourceBuffer, size: () => bufferSize, setOn: (v) => { rtOn = v; },
+      g, N, S, perf, nativeNow, entry, PerformanceResourceTiming, parseServerTiming, observers, deliver, setTimeout,
+      dropped: (n) => noteDropped('resource', n), buffer: () => resourceBuffer, size: () => bufferSize, setOn: (v) => { rtOn = v; },
     }, exports);
     return exports;
   }
@@ -248,42 +359,376 @@
 
   // ------------------------------------------------- PerformanceObserver
   const SUPPORTED = Object.freeze(['mark', 'measure', 'navigation', 'resource', 'paint', 'visibility-state']);
+  const isEntryList = (o) => o !== null && typeof o === 'object' && Array.isArray(o[S]) && PerformanceObserverEntryList.prototype.isPrototypeOf(o);
   class PerformanceObserverEntryList {
     constructor() { ILLEGAL(); }
-    getEntries() { return this[S].slice(); }
-    getEntriesByType(t) { return this[S].filter((e) => e.entryType === String(t)); }
-    getEntriesByName(n, t) { return this[S].filter((e) => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
+    getEntries() { if (!isEntryList(this)) throw new TypeError("Failed to execute 'getEntries' on 'PerformanceObserverEntryList': Illegal invocation"); return byStart(this[S].slice()); }
+    getEntriesByType(t) { if (!isEntryList(this)) throw new TypeError("Failed to execute 'getEntriesByType' on 'PerformanceObserverEntryList': Illegal invocation"); need(1, arguments.length, 'getEntriesByType', 'PerformanceObserverEntryList'); t = String(t); return byStart(this[S].filter((e) => e.entryType === t)); }
+    getEntriesByName(n, t) { if (!isEntryList(this)) throw new TypeError("Failed to execute 'getEntriesByName' on 'PerformanceObserverEntryList': Illegal invocation"); need(1, arguments.length, 'getEntriesByName', 'PerformanceObserverEntryList'); n = String(n); return byStart(this[S].filter((e) => e.name === n && (t === undefined || e.entryType === String(t)))); }
   }
+  Object.defineProperty(PerformanceObserverEntryList.prototype.getEntriesByName, 'length', { value: 1 });
   tag(PerformanceObserverEntryList, 'PerformanceObserverEntryList');
+  // Entries dropped from a full buffer, by type.
+  let SORTED = null;
+  const SUPPORTED_EXTRA = [];
+  const allSupported = () => (SUPPORTED_EXTRA.length ? SUPPORTED.concat(SUPPORTED_EXTRA) : SUPPORTED);
+  const dropCounts = { resource: 0 };
+  const longTasks = [];
+  const droppedSum = (types) => { let n = 0; for (const t of types) n += dropCounts[t] || 0; return n; };
+  noteDropped = (type, n) => {
+    dropCounts[type] = (dropCounts[type] || 0) + n;
+    for (const o of observers) if (o[S].dropped !== null && o[S].types.has(type)) o[S].dropped += n;
+  };
+  const isObserver = (o) => o !== null && typeof o === 'object' && PerformanceObserver.prototype.isPrototypeOf(o) && !!o[S];
+  const observerIllegal = (name) => new TypeError(`Failed to execute '${name}' on 'PerformanceObserver': Illegal invocation`);
   class PerformanceObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function.");
-      hidden(this, S, { callback, types: new Set(), queue: [], scheduled: false });
+      hidden(this, S, { callback, types: new Set(), queue: [], scheduled: false, mode: null, dropped: null });
     }
-    static get supportedEntryTypes() { return SUPPORTED; }
-    observe(options = {}) {
-      const types = options.entryTypes ? Array.from(options.entryTypes) : options.type !== undefined ? [options.type] : null;
-      if (!types) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.");
-      if (options.entryTypes && options.type !== undefined) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must not include both entryTypes and type arguments.");
-      const supported = [];
-      for (const t of types) {
-        const type = String(t);
-        if (SUPPORTED.includes(type)) supported.push(type);
+    static get supportedEntryTypes() { return SORTED || (SORTED = Object.freeze([...allSupported()].sort())); }
+    observe(options = undefined) {
+      if (!isObserver(this)) throw observerIllegal('observe');
+      const ctx = "Failed to execute 'observe' on 'PerformanceObserver'";
+      options = dict(options, ctx);
+      let types;
+      if (options.entryTypes !== undefined) {
+        const et = options.entryTypes;
+        if (et === null || typeof et !== 'object' || typeof et[Symbol.iterator] !== 'function') throw new TypeError(`${ctx}: Failed to read the 'entryTypes' property from 'PerformanceObserverInit': The provided value cannot be converted to a sequence.`);
+        types = Array.from(et, String);
       }
-      if (!supported.length) return;
-      if (options.entryTypes) this[S].types.clear();
-      for (const t of supported) this[S].types.add(t);
+      const hasType = options.type !== undefined;
+      if (!types && !hasType) throw new TypeError(`${ctx}: An observe() call must include either entryTypes or type arguments.`);
+      if (types && hasType) throw new TypeError(`${ctx}: An observe() call must not include both entryTypes and type arguments.`);
+      const st = this[S];
+      if (types) {
+        if (st.mode === 'single') throw domError(`${ctx}: This PerformanceObserver has performed observe({type:...}), therefore it cannot perform observe({entryTypes:...})`, 'InvalidModificationError');
+        const supported = types.filter((t) => allSupported().includes(t));
+        if (!supported.length) return;
+        st.mode = 'multiple';
+        st.types = new Set(supported);
+      } else {
+        if (st.mode === 'multiple') throw domError(`${ctx}: This PerformanceObserver has performed observe({entryTypes:...}), therefore it cannot perform observe({type:...})`, 'InvalidModificationError');
+        const type = String(options.type);
+        if (!allSupported().includes(type)) return;
+        st.mode = 'single';
+        st.types.add(type);
+        if (options.buffered) {
+          const buffered = type === 'resource' ? resourceBuffer.slice() : type === 'longtask' ? longTasks.slice() : entries.filter((e) => e.entryType === type);
+          if (buffered.length) { st.queue.push(...buffered); if (!st.scheduled) { st.scheduled = true; setTimeout(() => deliver(this), 0); } }
+        }
+      }
+      st.dropped = droppedSum(st.types);
       observers.add(this);
-      if (rtImpl && this[S].types.has('resource')) rtImpl.wake();
-      if (options.buffered && options.type !== undefined) {
-        const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
-        if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }
-      }
+      if (rtImpl && st.types.has('resource')) rtImpl.wake();
     }
-    disconnect() { observers.delete(this); this[S].queue = []; }
-    takeRecords() { const q = this[S].queue; this[S].queue = []; return q; }
+    disconnect() { if (!isObserver(this)) throw observerIllegal('disconnect'); observers.delete(this); const st = this[S]; st.queue = []; st.types = new Set(); st.mode = null; st.dropped = null; }
+    takeRecords() { if (!isObserver(this)) throw observerIllegal('takeRecords'); const q = this[S].queue; this[S].queue = []; return q; }
   }
   tag(PerformanceObserver, 'PerformanceObserver');
+
+  // ------------------------------------------------------------ Paint Timing
+  // first-paint / first-contentful-paint: a frame is "painted" when the
+  // document first has visible, in-bounds content. Whitespace, gradients,
+  // broken images, invisible or fully transparent boxes and content that
+  // lies outside the document do not count.
+  // Paint and LCP checks run on a frame after something that may have
+  // painted changed (DOMContentLoaded, load, DOM or image changes), never
+  // on a perpetual loop; at most every 250 ms once the page is a second old.
+  const paintChecks = [];
+  let paintScheduler = () => {};
+  let frameTime = 0;
+  if (g.document && g.getComputedStyle) {
+    let scheduled = false, lastRun = 0, stopAt = 0, mo = null;
+    const run = () => {
+      scheduled = false;
+      lastRun = frameTime = nativeNow();
+      if (document.readyState === 'complete' && !stopAt) stopAt = lastRun + 30000;
+      for (let i = paintChecks.length - 1; i >= 0; i--) if (paintChecks[i]() === true) paintChecks.splice(i, 1);
+      if ((!paintChecks.length || (stopAt && lastRun > stopAt)) && mo) { mo.disconnect(); mo = null; }
+    };
+    const schedule = () => {
+      if (scheduled || !paintChecks.length) return;
+      scheduled = true;
+      const wait = nativeNow() - lastRun < 250 && lastRun > 1000 ? 250 : 0;
+      if (wait) setTimeout(() => requestAnimationFrame(run), wait); else requestAnimationFrame(run);
+    };
+    paintScheduler = schedule;
+    document.addEventListener('DOMContentLoaded', schedule, { capture: true });
+    g.addEventListener('load', schedule, { capture: true });
+    // Images, media and stylesheets finishing, and DOM or style changes.
+    document.addEventListener('load', schedule, { capture: true });
+    if (g.MutationObserver) {
+      mo = new g.MutationObserver(schedule);
+      mo.observe(document, { childList: true, attributes: true, characterData: true, subtree: true });
+    }
+    let fpDone = false, fcpDone = false;
+    const SKIP = /^(script|style|noscript|template|head|title|meta|link|base|datalist|option)$/;
+    const emitPaint = (name, t) => record(entry(PerformancePaintTiming, { name, entryType: 'paint', startTime: t }));
+    const transparentText = (cs) => /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color);
+    const scan = () => {
+      const root = document.documentElement, body = document.body;
+      if (!root || !body) return { fp: false, fcp: false };
+      const sx = g.scrollX || 0, sy = g.scrollY || 0;
+      const dw = Math.max(root.scrollWidth, g.innerWidth || 0), dh = Math.max(root.scrollHeight, g.innerHeight || 0);
+      const okChain = new Map();
+      const shown = (el) => {
+        if (!el || el === root) return true;
+        let v = okChain.get(el);
+        if (v !== undefined) return v;
+        const cs = g.getComputedStyle(el);
+        v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse' && !(parseFloat(cs.opacity) <= 0) && shown(el.parentElement);
+        okChain.set(el, v);
+        return v;
+      };
+      const inDoc = (r) => r.width > 0 && r.height > 0 && r.right + sx > 0 && r.bottom + sy > 0 && r.left + sx < dw && r.top + sy < dh;
+      const all = [root, body, ...body.querySelectorAll('*')];
+      const limit = Math.min(all.length, 3000);
+      let fp = false;
+      for (let i = 0; i < limit; i++) {
+        const el = all[i];
+        const tn = el.localName;
+        if (SKIP.test(tn) || !shown(el)) continue;
+        const cs = g.getComputedStyle(el);
+        let contentful = false;
+        if (tn === 'img') contentful = el.complete && el.naturalWidth > 0;
+        else if (tn === 'canvas') contentful = el.width > 0 && el.height > 0;
+        else if (tn === 'video') contentful = !!el.poster || el.readyState >= 2;
+        else if (tn === 'svg' && el.namespaceURI === 'http://www.w3.org/2000/svg') contentful = !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject');
+        else if (tn === 'input' || tn === 'textarea') contentful = /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '';
+        if (!contentful && (/url\(/.test(cs.content) || /url\(/.test(cs.backgroundImage) || /url\(/.test(cs.borderImageSource) || /url\(/.test(cs.maskImage || cs.webkitMaskImage || ''))) contentful = document.readyState === 'complete';
+        if (contentful && inDoc(el.getBoundingClientRect())) return { fp: true, fcp: true };
+        // Text directly inside the element.
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+          if (n.nodeType === 3 && /\S/.test(n.data.replace(/\u00a0/g, 'x')) && !transparentText(cs)) {
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            if (inDoc(range.getBoundingClientRect())) return { fp: true, fcp: true };
+          }
+        }
+        if (!fp) {
+          const bg = cs.backgroundColor;
+          if (bg && bg !== 'transparent' && !/^rgba\([^)]*,\s*0\)$/.test(bg) && (el === root || el === body || inDoc(el.getBoundingClientRect()))) fp = true;
+        }
+      }
+      return { fp, fcp: false };
+    };
+    const check = () => {
+      if (fcpDone) return true;
+      if (document.hidden) return false;
+      let r;
+      try { r = scan(); } catch (e) { return false; }
+      const t = frameTime;
+      if ((r.fp || r.fcp) && !fpDone) { fpDone = true; emitPaint('first-paint', t); }
+      if (r.fcp && !fcpDone) { fcpDone = true; emitPaint('first-contentful-paint', t); }
+      return fcpDone;
+    };
+    paintChecks.push(check);
+  }
+  // ------------------------------------------------- Largest Contentful Paint
+  // Candidates are images (and elements with a url() background) that
+  // finished loading and text blocks that are visible inside the viewport.
+  // A new entry is queued whenever a candidate larger than the current one
+  // is first seen; observation ends at the first user input or once the
+  // page has been loaded for a while.
+  class LargestContentfulPaint extends PerformanceEntry {
+    get paintTime() { return this[S].startTime; }
+    get presentationTime() { return this[S].startTime, null; }
+    get renderTime() { return this[S].renderTime; }
+    get loadTime() { return this[S].loadTime; }
+    get size() { return this[S].size; }
+    get id() { return this[S].id; }
+    get url() { return this[S].url; }
+    get element() { const el = this[S].element; return el && el.isConnected ? el : null; }
+  }
+  Object.defineProperty(LargestContentfulPaint.prototype, 'toJSON', { value: function toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }, writable: true, configurable: true, enumerable: true });
+  tag(LargestContentfulPaint, 'LargestContentfulPaint');
+  define('LargestContentfulPaint', LargestContentfulPaint);
+  SUPPORTED_EXTRA.push('largest-contentful-paint');
+  if (g.document && g.getComputedStyle) {
+    let best = 0, ended = false, stopAt = 0;
+    const seen = new WeakMap();
+    const loadSeen = new WeakMap();
+    const bgSeen = new WeakMap();
+    const finish = () => { ended = true; };
+    for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) finish(); }, { capture: true, passive: true });
+    const lcpScan = () => {
+      const root = document.documentElement, body = document.body;
+      if (!root || !body) return;
+      const vw = g.innerWidth || root.clientWidth, vh = g.innerHeight || root.clientHeight;
+      const okChain = new Map();
+      const shown = (el) => {
+        if (!el || el === root) return true;
+        let v = okChain.get(el);
+        if (v !== undefined) return v;
+        const cs = g.getComputedStyle(el);
+        v = cs.display !== 'none' && cs.visibility !== 'hidden' && !(parseFloat(cs.opacity) <= 0) && shown(el.parentElement);
+        okChain.set(el, v);
+        return v;
+      };
+      const clip = (r) => { const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0); return w > 0 && h > 0 ? w * h : 0; };
+      const now = nativeNow();
+      const els = body.querySelectorAll('*');
+      const limit = Math.min(els.length, 3000);
+      let cand = null;
+      const consider = (el, size, url, loadTime, key) => {
+        size = Math.floor(size);
+        if (size <= 0 || seen.get(el) === key) return;
+        if (!cand || size > cand.size) cand = { el, size, url, loadTime, key };
+      };
+      for (let i = 0; i < limit; i++) {
+        const el = els[i];
+        const tn = el.localName;
+        if (/^(script|style|noscript|template|head|title)$/.test(tn) || !shown(el)) continue;
+        const cs = g.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        if (tn === 'img' && el.complete && el.naturalWidth > 0) {
+          const src0 = el.currentSrc || el.src; let rec = loadSeen.get(el); if (!rec || rec.src !== src0) { rec = { src: src0, t: now }; loadSeen.set(el, rec); } const lt = rec.t;
+          const vis = clip(r), nat = el.naturalWidth * el.naturalHeight;
+          if (vis >= vw * vh) continue; // a full-viewport image is a background
+          consider(el, (r.width * r.height > 0 ? vis * Math.min(1, nat / (r.width * r.height)) : 0), el.currentSrc || el.src, lt, el.currentSrc || el.src);
+          continue;
+        }
+        if (tn === 'video' && el.poster) { consider(el, clip(r), el.poster, now, el.poster); continue; }
+        const bgm = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*))\s*\)/.exec(cs.backgroundImage);
+        if (bgm && document.readyState === 'complete' && clip(r) < vw * vh) {
+          let lt = bgSeen.get(el); if (lt === undefined) { lt = now; bgSeen.set(el, lt); }
+          const bgu = bgm[1] ?? bgm[2] ?? bgm[3]; consider(el, clip(r), bgu, lt, bgu);
+        }
+        // Text laid out directly in this element.
+        let box = null;
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+          if (n.nodeType !== 3 || !/\S/.test(n.data.replace(/\u00a0/g, 'x')) || /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color)) continue;
+          const range = document.createRange();
+          range.selectNodeContents(n);
+          const tr = range.getBoundingClientRect();
+          if (tr.width <= 0 || tr.height <= 0) continue;
+          box = box ? { left: Math.min(box.left, tr.left), top: Math.min(box.top, tr.top), right: Math.max(box.right, tr.right), bottom: Math.max(box.bottom, tr.bottom) } : { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom };
+        }
+        if (box) consider(el, clip(box), '', 0, 'text');
+      }
+      if (cand && cand.size > best) {
+        best = cand.size;
+        seen.set(cand.el, cand.key);
+        const t = frameTime;
+        record(entry(LargestContentfulPaint, { name: '', entryType: 'largest-contentful-paint', startTime: t, renderTime: t, loadTime: cand.loadTime, size: cand.size, url: cand.url, element: cand.el, id: cand.el.id }));
+      } else if (cand) seen.set(cand.el, cand.key);
+    };
+    paintChecks.push(() => {
+      if (ended || (stopAt && nativeNow() > stopAt)) return true;
+      if (document.hidden) return false;
+      if (document.readyState === 'complete' && !stopAt) stopAt = nativeNow() + 10000;
+      try { lcpScan(); } catch (e) {}
+      return false;
+    });
+  }
+
+  // ----------------------------------------------------------- Element Timing
+  // Images and text blocks carrying an `elementtiming` attribute get one
+  // 'element' entry when first rendered (again when an image's source
+  // changes).
+  class PerformanceElementTiming extends PerformanceEntry {
+    get paintTime() { return this[S].renderTime; }
+    get presentationTime() { return this[S].startTime, null; }
+    get renderTime() { return this[S].renderTime; }
+    get loadTime() { return this[S].loadTime; }
+    get intersectionRect() { return this[S].intersectionRect; }
+    get identifier() { return this[S].identifier; }
+    get naturalWidth() { return this[S].naturalWidth; }
+    get naturalHeight() { return this[S].naturalHeight; }
+    get id() { return this[S].id; }
+    get url() { return this[S].url; }
+    get element() { const el = this[S].element; return el && el.isConnected ? el : null; }
+  }
+  Object.defineProperty(PerformanceElementTiming.prototype, 'toJSON', { value: function toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }, writable: true, configurable: true, enumerable: true });
+  tag(PerformanceElementTiming, 'PerformanceElementTiming');
+  if (g.document && g.getComputedStyle && g.Element) {
+    define('PerformanceElementTiming', PerformanceElementTiming);
+    SUPPORTED_EXTRA.push('element');
+    // Element.elementTiming reflects the elementtiming attribute.
+    Object.defineProperty(g.Element.prototype, 'elementTiming', {
+      get: Object.getOwnPropertyDescriptor({ get elementTiming() { return this.getAttribute('elementtiming') || ''; } }, 'elementTiming').get,
+      set: Object.getOwnPropertyDescriptor({ set elementTiming(v) { this.setAttribute('elementtiming', v); } }, 'elementTiming').set,
+      configurable: true, enumerable: true,
+    });
+    const reported = new WeakMap();
+    paintChecks.push(() => {
+      if (document.hidden) return false;
+      const els = document.querySelectorAll('[elementtiming]');
+      if (!els.length) return false;
+      const vw = g.innerWidth || document.documentElement.clientWidth, vh = g.innerHeight || document.documentElement.clientHeight;
+      const t = frameTime;
+      for (const el of els) {
+        const cs = g.getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) <= 0) continue;
+        const r = el.getBoundingClientRect();
+        const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+        if (!(w > 0 && h > 0)) continue;
+        let key, url = '', nw = 0, nh = 0, kind;
+        if (el.localName === 'img') {
+          if (!(el.complete && el.naturalWidth > 0)) continue;
+          url = el.currentSrc || el.src; nw = el.naturalWidth; nh = el.naturalHeight; kind = 'image-paint'; key = 'img:' + url;
+        } else if (/url\(/.test(cs.backgroundImage) && document.readyState === 'complete') {
+          const m = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*))\s*\)/.exec(cs.backgroundImage);
+          url = m ? (m[1] ?? m[2] ?? m[3]) : ''; kind = 'image-paint'; key = 'bg:' + url;
+        } else if ([...el.childNodes].some((n) => n.nodeType === 3 && /\S/.test(n.data))) {
+          kind = 'text-paint'; key = 'text';
+        } else continue;
+        if (reported.get(el) === key) continue;
+        reported.set(el, key);
+        const rect = new g.DOMRectReadOnly(Math.max(r.left, 0), Math.max(r.top, 0), w, h);
+        record(entry(PerformanceElementTiming, { name: kind, entryType: 'element', startTime: t, renderTime: t, loadTime: kind === 'text-paint' ? 0 : t, intersectionRect: rect, identifier: el.getAttribute('elementtiming'), naturalWidth: nw, naturalHeight: nh, id: el.id, element: el, url }));
+      }
+      return false;
+    });
+  }
+
+  // --------------------------------------- Layout Instability and Long Tasks
+  // Layout Instability has its interfaces (feature detection and instanceof
+  // work) but this engine does not yet produce LayoutShift entries, so
+  // 'layout-shift' is not in supportedEntryTypes and observing it is a no-op,
+  // as for any unsupported type.
+  if (g.document) {
+    const getters = (C, names) => { for (const k of names) Object.defineProperty(C.prototype, k, { get() { return this[S][k]; }, configurable: true, enumerable: true }); };
+    const jsonify = (C) => Object.defineProperty(C.prototype, 'toJSON', { value: function toJSON() { return PerformanceEntry.prototype.toJSON.call(this); }, writable: true, configurable: true, enumerable: true });
+    class LayoutShiftAttribution { constructor() { ILLEGAL(); } }
+    getters(LayoutShiftAttribution, ['node', 'previousRect', 'currentRect']);
+    tag(LayoutShiftAttribution, 'LayoutShiftAttribution');
+    class LayoutShift extends PerformanceEntry {}
+    getters(LayoutShift, ['value', 'hadRecentInput', 'lastInputTime', 'sources']);
+    jsonify(LayoutShift);
+    tag(LayoutShift, 'LayoutShift');
+    class TaskAttributionTiming extends PerformanceEntry {}
+    getters(TaskAttributionTiming, ['containerType', 'containerSrc', 'containerId', 'containerName']);
+    jsonify(TaskAttributionTiming);
+    tag(TaskAttributionTiming, 'TaskAttributionTiming');
+    class PerformanceLongTaskTiming extends PerformanceEntry {}
+    getters(PerformanceLongTaskTiming, ['attribution']);
+    Object.defineProperty(PerformanceLongTaskTiming.prototype, 'toJSON', { value: function toJSON() { const o = PerformanceEntry.prototype.toJSON.call(this); o.attribution = this.attribution.map((a) => a.toJSON()); return o; }, writable: true, configurable: true, enumerable: true });
+    tag(PerformanceLongTaskTiming, 'PerformanceLongTaskTiming');
+    define('LayoutShiftAttribution', LayoutShiftAttribution);
+    define('LayoutShift', LayoutShift);
+    define('TaskAttributionTiming', TaskAttributionTiming);
+    define('PerformanceLongTaskTiming', PerformanceLongTaskTiming);
+
+    // ---------------------------------------------------------------- Long Tasks
+    // The host reports every task of 50 ms or more; they are kept apart from
+    // the performance timeline (at most 200) and only reach observers.
+    if (g.document && N.setLongTaskHook) {
+      SUPPORTED_EXTRA.push('longtask');
+      N.setLongTaskHook((start, duration) => {
+        const attribution = entry(TaskAttributionTiming, { name: 'unknown', entryType: 'taskattribution', startTime: 0, duration: 0, containerType: 'window', containerSrc: '', containerId: '', containerName: '' });
+        const e = entry(PerformanceLongTaskTiming, { name: 'self', entryType: 'longtask', startTime: Math.round(start), duration: Math.round(duration), attribution: Object.freeze([attribution]) });
+        if (longTasks.length >= 200) longTasks.shift();
+        longTasks.push(e);
+        for (const o of observers) {
+          if (!o[S].types.has('longtask')) continue;
+          o[S].queue.push(e);
+          if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); }
+        }
+      });
+    }
+  }
 
   // -------------------------------------------------- requestIdleCallback
   class IdleDeadline {
@@ -319,6 +764,7 @@
   define('PerformanceMeasure', PerformanceMeasure);
   define('PerformanceResourceTiming', PerformanceResourceTiming);
   define('PerformanceNavigationTiming', PerformanceNavigationTiming);
+  define('PerformanceServerTiming', PerformanceServerTiming);
   define('PerformanceTimingConfidence', PerformanceTimingConfidence);
   define('PerformancePaintTiming', PerformancePaintTiming);
   define('VisibilityStateEntry', VisibilityStateEntry);
