@@ -216,6 +216,8 @@ pub struct HostState {
     pub time_origin: f64,
     /// perf.js function receiving subresource Resource Timing records.
     pub resource_timing_hook: Option<Value>,
+    /// perf.js function receiving (startTime, duration) of tasks of 50 ms or more.
+    pub long_task_hook: Option<Value>,
     /// perf.js would keep new resource entries (buffer not full, or a
     /// bufferfull listener or resource observer exists).
     pub resource_timing_wanted: bool,

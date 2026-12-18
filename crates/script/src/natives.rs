@@ -266,6 +266,15 @@ fn set_resource_timing_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> 
     Ok(Value::Undefined)
 }
 
+/// `setLongTaskHook(fn)`: receives `(startTime, duration)` of every task of
+/// 50 ms or more (see `ScriptHost::report_long_task`).
+fn set_long_task_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    root_value(realm, &f);
+    state().borrow_mut().long_task_hook = Some(f);
+    Ok(Value::Undefined)
+}
+
 /// `setResourceTimingWanted(bool)`: false while perf.js would drop every
 /// new resource entry; records are then discarded before any script work.
 fn set_resource_timing_wanted(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -978,6 +987,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
+    realm.define_method(o, "setLongTaskHook", 1, set_long_task_hook);
     realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
