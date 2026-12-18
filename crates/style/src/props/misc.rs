@@ -25,7 +25,13 @@ pub fn timing_list_specified(tokens: &[Token]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(", "))
 }
 
+/// A number in its shortest exact form (a bezier point must round-trip).
 fn fmt_easing(x: f64) -> String {
+    if x == 0.0 { "0".into() } else { format!("{x}") }
+}
+
+/// A percentage position, to six decimals.
+fn fmt_position(x: f64) -> String {
     let s = format!("{x:.6}");
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" || s.is_empty() { "0".into() } else { s.to_string() }
@@ -123,7 +129,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
                     for c in &percents {
                         item.push(' ');
                         item.push_str(&match c {
-                            [Token::Percentage(p)] => format!("{}%", fmt_easing(f64::from(*p))),
+                            [Token::Percentage(p)] => format!("{}%", fmt_position(f64::from(*p))),
                             _ => crate::color_calc::parse_tree(c)?.simplify().to_css(),
                         });
                     }
@@ -166,7 +172,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
                 }
                 i = end + 1;
             }
-            let parts: Vec<String> = flat.iter().map(|(o, p)| format!("{} {}%", fmt_easing(*o), fmt_easing(p.unwrap_or(0.0)))).collect();
+            let parts: Vec<String> = flat.iter().map(|(o, p)| format!("{} {}%", fmt_easing(*o), fmt_position(p.unwrap_or(0.0)))).collect();
             Some(format!("linear({})", parts.join(", ")))
         }
         _ => None,

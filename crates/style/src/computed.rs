@@ -459,6 +459,9 @@ pub enum ReadingFlow {
     GridOrder,
     GridRows,
     GridColumns,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 impl ReadingFlow {
@@ -471,6 +474,9 @@ impl ReadingFlow {
             "flex-visual" => Self::FlexVisual,
             "grid-rows" => Self::GridRows,
             "grid-columns" => Self::GridColumns,
+            "grid-lanes-flow" => Self::GridLanesFlow,
+            "grid-lanes-track" => Self::GridLanesTrack,
+            "grid-lanes-order" => Self::GridLanesOrder,
             _ => return None,
         })
     }
@@ -484,6 +490,9 @@ impl ReadingFlow {
             Self::FlexVisual => "flex-visual",
             Self::GridRows => "grid-rows",
             Self::GridColumns => "grid-columns",
+            Self::GridLanesFlow => "grid-lanes-flow",
+            Self::GridLanesTrack => "grid-lanes-track",
+            Self::GridLanesOrder => "grid-lanes-order",
         }
     }
 
@@ -493,7 +502,7 @@ impl ReadingFlow {
             Self::SourceOrder => matches!(display, Display::Block | Display::InlineBlock | Display::FlowRoot |
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid),
             Self::FlexFlow | Self::FlexVisual => matches!(display, Display::Flex | Display::InlineFlex),
-            Self::GridOrder | Self::GridRows | Self::GridColumns => matches!(display, Display::Grid | Display::InlineGrid),
+            Self::GridOrder | Self::GridRows | Self::GridColumns | Self::GridLanesFlow | Self::GridLanesTrack | Self::GridLanesOrder => matches!(display, Display::Grid | Display::InlineGrid),
         }
     }
 }

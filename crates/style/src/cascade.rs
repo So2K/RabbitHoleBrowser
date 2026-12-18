@@ -1795,10 +1795,12 @@ fn apply_declarations(
             // time: it computes as `unset`, it does not fall back to an
             // earlier declaration (CSS Variables 1 §3.1).
             let unset = || vec![Token::Ident("unset".into())];
+            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
             let value = match substitute_vars(&m.decl.value, vars, 0) {
-                Some(v) if supports_declaration(&m.decl.name, &v) == Some(false) => unset(),
+                Some(v) if uses_var && supports_declaration(&m.decl.name, &v) == Some(false) => unset(),
                 Some(v) => v,
-                None => unset(),
+                None if uses_var => unset(),
+                None => continue,
             };
             resolved.push((m, std::borrow::Cow::Owned(value)));
         } else {
@@ -2076,7 +2078,7 @@ fn apply_declarations(
         style.display = match style.display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn
-            | Display::TableColumnGroup | Display::ListItem if !is_root => Display::Block,
+            | Display::TableColumnGroup if !is_root => Display::Block,
             Display::Inline | Display::InlineBlock => Display::Block,
             Display::InlineFlex => Display::Flex,
             Display::InlineGrid => Display::Grid,
@@ -4279,7 +4281,7 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     #[derive(PartialEq, Clone, Copy)]
     enum Outer { Block, Inline, RunIn }
     #[derive(PartialEq, Clone, Copy)]
-    enum Inner { Flow, FlowRoot, Table, Flex, Grid, Lanes, Ruby, Math }
+    enum Inner { Flow, FlowRoot, Table, Flex, Grid, Lanes, Ruby }
     let (mut outer, mut inner, mut item) = (None, None, false);
     for i in &idents {
         let o = match i.as_str() {
@@ -4302,7 +4304,6 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
             "grid" => Inner::Grid,
             "grid-lanes" => Inner::Lanes,
             "ruby" => Inner::Ruby,
-            "math" => Inner::Math,
             "list-item" => {
                 if std::mem::replace(&mut item, true) {
                     return None;
@@ -4333,10 +4334,9 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
         })
     } else {
         match (inner, outer) {
-            (Inner::Flow | Inner::Math, Outer::Block) => (Display::Block, None),
-            (Inner::Flow | Inner::Math, Outer::Inline) => (Display::Inline, None),
+            (Inner::Flow, Outer::Block) => (Display::Block, None),
+            (Inner::Flow, Outer::Inline) => (Display::Inline, None),
             (Inner::Flow, Outer::RunIn) => (Display::Block, Some("run-in")),
-            (Inner::Math, Outer::RunIn) => (Display::Block, None),
             (Inner::FlowRoot, Outer::Block) => (Display::FlowRoot, None),
             (Inner::FlowRoot, Outer::Inline) => (Display::InlineBlock, None),
             (Inner::FlowRoot, Outer::RunIn) => (Display::FlowRoot, Some("run-in flow-root")),

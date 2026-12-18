@@ -464,7 +464,8 @@
       return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
     }
     set selectorText(v) {
-      const selector = `${v}`.trim();
+      // (Input preprocessing: NUL and lone surrogates become U+FFFD.)
+      const selector = `${v}`.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]|\0/g, (m) => m.length === 2 ? m : '\ufffd').trim();
       const namespaces = selector.includes('|') ? selectorNamespaces(this) : '';
       if (!N.cssomValidSelector(selector, !!styleAncestor(this[S].parentRule, true), namespaces)) return;
       this[S].selector = selector;

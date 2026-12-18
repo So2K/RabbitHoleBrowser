@@ -830,8 +830,8 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
-    if name.starts_with("--") && !tokens.is_empty() && tokens.iter().all(|t| *t == Token::Whitespace) {
-        return Some(" ".to_string());
+    if name.starts_with("--") {
+        return Some(custom_tokens_to_css(tokens));
     }
     if matches!(name, "reading-flow" | "reading-order") && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         let parts = rabbithole_style::values::components(tokens);
@@ -847,7 +847,14 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         if let [c] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
         }
-        return rabbithole_style::props::misc::timing_list_specified(tokens);
+        if let Some(text) = rabbithole_style::props::misc::timing_list_specified(tokens) {
+            // (Calculations stay as written.)
+            let calc = tokens.iter().any(|t| matches!(t, Token::Function(f) if rabbithole_style::color_calc::is_math_function(f)));
+            return Some(if calc { tokens_to_css(tokens) } else { text });
+        }
+        // Tree-counting functions resolve per element: kept as written.
+        let counting = tokens.iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("sibling-")));
+        return counting.then(|| tokens_to_css(tokens));
     }
     if name == "display" && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         let parts = rabbithole_style::values::components(tokens);
