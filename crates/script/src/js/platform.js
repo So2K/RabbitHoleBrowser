@@ -53,7 +53,21 @@
   }
 
   // ----------------------------------------------------------- Permissions
-  const PERMS = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', camera: 'denied', microphone: 'denied', 'background-fetch': 'denied', 'background-sync': 'granted', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'storage-access': 'granted', 'clipboard-read': 'denied', 'clipboard-write': 'granted', 'local-fonts': 'denied', 'idle-detection': 'denied', 'window-management': 'denied', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'payment-handler': 'denied', 'display-capture': 'denied' };
+  const PERMS = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', camera: 'denied', microphone: 'denied', 'background-fetch': 'denied', 'background-sync': 'granted', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'storage-access': 'granted', 'clipboard-read': 'denied', 'clipboard-write': 'granted', 'local-fonts': 'denied', 'idle-detection': 'denied', 'window-management': 'denied', accelerometer: 'granted', gyroscope: 'granted', magnetometer: 'granted', 'payment-handler': 'denied', 'display-capture': 'denied', 'ambient-light-sensor': 'denied', bluetooth: 'denied', nfc: 'denied', 'speaker-selection': 'denied', 'top-level-storage-access': 'denied', 'system-wake-lock': 'denied', 'device-info': 'denied', 'accessibility-events': 'denied', 'periodic-background-sync': 'denied' };
+  // A decision stored for this profile (the embedder, or a test driver's
+  // set_permission) overrides the engine default.
+  const permState = (name) => { const o = N.permissionOverride(name); return o === undefined ? PERMS[name] : o; };
+  const permStatuses = [];
+  hidden(g, '__rhPermissionChanged', function (name) {
+    for (let i = permStatuses.length - 1; i >= 0; i--) {
+      const st = permStatuses[i].deref();
+      if (!st) { permStatuses.splice(i, 1); continue; }
+      const state = st[S];
+      if (state.name !== name) continue;
+      const next = permState(name);
+      if (next !== state.state) { state.state = next; setTimeout(() => st.dispatchEvent(new Event('change')), 0); }
+    }
+  });
   class PermissionStatus extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
     get state() { return this[S].state; }
@@ -66,7 +80,9 @@
     query(desc) {
       if (!desc || typeof desc.name !== 'string') return Promise.reject(new TypeError("Failed to execute 'query' on 'Permissions': Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined."));
       if (!(desc.name in PERMS)) return Promise.reject(new TypeError(`Failed to execute 'query' on 'Permissions': The provided value '${desc.name}' is not a valid enum value of type PermissionName.`));
-      return Promise.resolve(make(PermissionStatus, { state: PERMS[desc.name], name: desc.name }));
+      const status = make(PermissionStatus, { state: permState(desc.name), name: desc.name });
+      permStatuses.push(new WeakRef(status));
+      return Promise.resolve(status);
     }
     request(desc) { return this.query(desc); }
     revoke(desc) { return this.query(desc); }
@@ -75,26 +91,6 @@
   define('PermissionStatus', PermissionStatus);
   define('Permissions', Permissions);
   setNav('permissions', make(Permissions));
-
-  // ---------------------------------------------------------- Notification
-  class Notification extends g.EventTarget {
-    constructor(title, options = {}) {
-      super();
-      if (arguments.length < 1) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
-      if (options.silent && options.vibrate) throw new TypeError("Failed to construct 'Notification': Silent notifications must not specify vibration patterns.");
-      hidden(this, S, { title: String(title), dir: options.dir || 'auto', lang: options.lang || '', body: options.body || '', tag: options.tag || '', image: options.image || '', icon: options.icon || '', badge: options.badge || '', vibrate: Object.freeze(Array.from(options.vibrate || [])), timestamp: options.timestamp ?? Date.now(), renotify: !!options.renotify, silent: options.silent ?? null, requireInteraction: !!options.requireInteraction, data: options.data === undefined ? null : g.structuredClone(options.data), actions: Object.freeze(Array.from(options.actions || [])), navigate: options.navigate || '' });
-      // Permission is denied: the notification fails to show.
-      setTimeout(() => this.dispatchEvent(new Event('error')), 0);
-    }
-    static get permission() { return 'denied'; }
-    static requestPermission(cb) { const p = Promise.resolve('denied'); if (typeof cb === 'function') p.then(cb); return p; }
-    static get maxActions() { return 2; }
-    close() {}
-  }
-  for (const k of ['title', 'dir', 'lang', 'body', 'tag', 'image', 'icon', 'badge', 'vibrate', 'timestamp', 'renotify', 'silent', 'requireInteraction', 'data', 'actions', 'navigate']) Object.defineProperty(Notification.prototype, k, { get() { return this[S][k]; }, configurable: true, enumerable: true });
-  tag(Notification, 'Notification');
-  N.installHandlers(Notification.prototype, ['click', 'show', 'error', 'close']);
-  define('Notification', Notification);
 
   // -------------------------------------------------------- StorageManager
   class StorageManager {
@@ -209,159 +205,10 @@
   for (const k of ['isExtended']) acc(g.Screen, k, function () { return false; });
   N.installHandlers(g.Screen.prototype, ['change']);
 
-  // -------------------------------------------------------------- Clipboard
-  let clipboardItems = [];
-  class ClipboardItem {
-    constructor(items, options = {}) {
-      if (!items || typeof items !== 'object' || !Object.keys(items).length) throw new TypeError("Failed to construct 'ClipboardItem': Empty dictionary argument");
-      hidden(this, S, { items: Object.assign({}, items), style: options.presentationStyle || 'unspecified' });
-    }
-    static supports(type) { return ['text/plain', 'text/html', 'image/png', 'text/uri-list', 'image/svg+xml'].includes(String(type)) || String(type).startsWith('web '); }
-    get types() { return Object.freeze(Object.keys(this[S].items)); }
-    get presentationStyle() { return this[S].style; }
-    getType(type) {
-      if (!(type in this[S].items)) return Promise.reject(domError(`Failed to execute 'getType' on 'ClipboardItem': The type was not found`, 'NotFoundError'));
-      return Promise.resolve(this[S].items[type]).then((v) => (v instanceof g.Blob ? v : new g.Blob([String(v)], { type })));
-    }
-  }
-  tag(ClipboardItem, 'ClipboardItem');
-  class Clipboard extends g.EventTarget {
-    constructor() { super(); ILLEGAL(); }
-    read() { return Promise.resolve(clipboardItems.slice()); }
-    readText() {
-      const item = clipboardItems.find((i) => i.types.includes('text/plain'));
-      return item ? item.getType('text/plain').then((b) => b.text()) : Promise.resolve('');
-    }
-    write(items) { clipboardItems = Array.from(items); document.dispatchEvent(new Event('clipboardchange')); return Promise.resolve(); }
-    writeText(text) {
-      const value = String(text);
-      clipboardItems = [new ClipboardItem({ 'text/plain': value })];
-      N.editingStoreClipboard(value, null);
-      return Promise.resolve();
-    }
-  }
-  tag(Clipboard, 'Clipboard');
-  define('Clipboard', Clipboard);
-  define('ClipboardItem', ClipboardItem);
-  setNav('clipboard', make(Clipboard));
   if (g.ClipboardEvent) {
     // ClipboardEvent's clipboardData is a DataTransfer.
     Object.defineProperty(g.ClipboardEvent.prototype, 'clipboardData', { get() { return null; }, configurable: true, enumerable: true });
   }
-
-  // -------------------------------------------------------------- Web Locks
-  const held = [];
-  const pending = [];
-  class Lock { constructor() { ILLEGAL(); } get name() { return this[S].name; } get mode() { return this[S].mode; } }
-  tag(Lock, 'Lock');
-  const grantable = (name, mode) => !held.some((l) => l.name === name && (mode === 'exclusive' || l.mode === 'exclusive'));
-  function processLocks() {
-    for (let i = 0; i < pending.length; i++) {
-      const r = pending[i];
-      if (!grantable(r.name, r.mode) || pending.slice(0, i).some((p) => p.name === r.name)) continue;
-      pending.splice(i--, 1);
-      grant(r);
-    }
-  }
-  function grant(r) {
-    const lock = make(Lock, { name: r.name, mode: r.mode });
-    const rec = { name: r.name, mode: r.mode, clientId: 'page' };
-    held.push(rec);
-    let result;
-    try { result = Promise.resolve(r.callback(lock)); } catch (e) { result = Promise.reject(e); }
-    result.then(r.resolve, r.reject).then(() => { held.splice(held.indexOf(rec), 1); processLocks(); });
-  }
-  class LockManager {
-    constructor() { ILLEGAL(); }
-    request(name, options, callback) {
-      if (arguments.length < 3) { callback = options; options = undefined; }
-      if (typeof callback !== 'function') return Promise.reject(new TypeError("Failed to execute 'request' on 'LockManager': The callback provided as parameter 2 is not a function."));
-      let ifAvailable, mode, signal, steal;
-      try {
-        name = String(name);
-        options = options ?? {};
-        if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('LockOptions must be an object.');
-        ifAvailable = Boolean(options.ifAvailable);
-        const requestedMode = options.mode;
-        mode = requestedMode === undefined ? 'exclusive' : String(requestedMode);
-        if (mode !== 'exclusive' && mode !== 'shared') throw new TypeError('Lock mode must be exclusive or shared.');
-        signal = options.signal;
-        if (signal !== undefined && !(signal instanceof g.AbortSignal)) throw new TypeError('LockOptions.signal must be an AbortSignal.');
-        steal = Boolean(options.steal);
-      } catch (error) { return Promise.reject(error); }
-      if (name.startsWith('-')) return Promise.reject(domError("Failed to execute 'request' on 'LockManager': Names cannot start with '-'.", 'NotSupportedError'));
-      if (steal && (ifAvailable || mode !== 'exclusive')) return Promise.reject(domError('Stealing requires exclusive mode and cannot be combined with ifAvailable.', 'NotSupportedError'));
-      if (signal && (steal || ifAvailable)) return Promise.reject(domError('An abort signal cannot be combined with steal or ifAvailable.', 'NotSupportedError'));
-      return new Promise((resolve, reject) => {
-        const r = { name, mode, callback, resolve, reject };
-        if (signal && signal.aborted) { reject(signal.reason); return; }
-        if (steal) { held.splice(0, held.length, ...held.filter((l) => l.name !== name)); grant(r); return; }
-        if (!grantable(name, mode) || pending.some((p) => p.name === name)) {
-          if (ifAvailable) { Promise.resolve(callback(null)).then(resolve, reject); return; }
-          pending.push(r);
-          if (signal) signal.addEventListener('abort', () => { const i = pending.indexOf(r); if (i >= 0) { pending.splice(i, 1); reject(signal.reason); } });
-          return;
-        }
-        grant(r);
-      });
-    }
-    query() { return Promise.resolve({ held: held.map((l) => ({ name: l.name, mode: l.mode, clientId: l.clientId })), pending: pending.map((p) => ({ name: p.name, mode: p.mode, clientId: 'page' })) }); }
-  }
-  tag(LockManager, 'LockManager');
-  define('Lock', Lock);
-  define('LockManager', LockManager);
-  setNav('locks', make(LockManager));
-
-  // ------------------------------------------------------------- Scheduling
-  const PRIORITIES = ['user-blocking', 'user-visible', 'background'];
-  class TaskSignal extends g.AbortSignal {
-    constructor() { super(); ILLEGAL(); }
-    get priority() { return this[S] ? this[S].priority : 'user-visible'; }
-    static any(signals, init = {}) { const s = g.AbortSignal.any(signals); Object.setPrototypeOf(s, TaskSignal.prototype); hidden(s, S, { priority: init.priority instanceof TaskSignal ? init.priority.priority : init.priority || 'user-visible' }); return s; }
-  }
-  tag(TaskSignal, 'TaskSignal');
-  N.installHandlers(TaskSignal.prototype, ['prioritychange']);
-  class TaskController extends g.AbortController {
-    constructor(init = {}) {
-      super();
-      const p = init.priority || 'user-visible';
-      if (!PRIORITIES.includes(p)) throw new TypeError(`Failed to construct 'TaskController': The provided value '${p}' is not a valid enum value of type TaskPriority.`);
-      Object.setPrototypeOf(this.signal, TaskSignal.prototype);
-      hidden(this.signal, S, { priority: p });
-    }
-    setPriority(p) {
-      if (!PRIORITIES.includes(p)) throw new TypeError(`Failed to execute 'setPriority' on 'TaskController': The provided value '${p}' is not a valid enum value of type TaskPriority.`);
-      const sig = this.signal;
-      const prev = sig[S].priority;
-      if (prev === p) return;
-      sig[S].priority = p;
-      sig.dispatchEvent(new g.TaskPriorityChangeEvent('prioritychange', { previousPriority: prev }));
-    }
-  }
-  tag(TaskController, 'TaskController');
-  class Scheduler {
-    constructor() { ILLEGAL(); }
-    postTask(cb, options = {}) {
-      if (typeof cb !== 'function') return Promise.reject(new TypeError("Failed to execute 'postTask' on 'Scheduler': The callback provided as parameter 1 is not a function."));
-      const signal = options.signal;
-      if (signal && signal.aborted) return Promise.reject(signal.reason);
-      const delay = Math.max(0, +options.delay || 0);
-      const prio = options.priority || (signal && signal[S] ? signal[S].priority : 'user-visible');
-      return new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-          if (signal && signal.aborted) { reject(signal.reason); return; }
-          try { resolve(cb()); } catch (e) { reject(e); }
-        }, delay + (prio === 'background' ? 1 : 0));
-        if (signal) signal.addEventListener('abort', () => { clearTimeout(t); reject(signal.reason); });
-      });
-    }
-    yield() { return new Promise((r) => setTimeout(r, 0)); }
-  }
-  tag(Scheduler, 'Scheduler');
-  define('TaskSignal', TaskSignal);
-  define('TaskController', TaskController);
-  define('Scheduler', Scheduler);
-  hidden(g, 'scheduler', make(Scheduler));
 
   // ----------------------------------------------------------- Trusted Types
   // The interfaces and the enforcement algorithms live in the lazy
@@ -705,7 +552,10 @@
   // For APIs gated on transient activation (showPicker(), ...).
   N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
   N.consumeUserActivation = () => { ua[S].expiresAt = 0; };
-  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (e.isTrusted) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
+  // Activation-triggering input events: keydown (not Escape), mousedown,
+  // pointerdown of a mouse, pointerup of a pen or touch, touchend.
+  const triggersActivation = (e) => e.isTrusted && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
+  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
 
   // ------------------------------------------------------------------ Origin
   class Origin {
@@ -1001,8 +851,6 @@
       return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache }, true);
     }
     unregister() { if (!swBrand(this, ServiceWorkerRegistration)) return illegal(); return Promise.resolve(N.swUnregister(this[S].id)); }
-    showNotification() { return Promise.reject(new TypeError('No notification permission has been granted for this origin.')); }
-    getNotifications() { return Promise.resolve([]); }
   }
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
   N.installHandlers(ServiceWorkerRegistration.prototype, ['updatefound']);

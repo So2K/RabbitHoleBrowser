@@ -70,6 +70,8 @@ mod serialization;
 mod shadow;
 mod templates;
 mod window;
+mod navapi;
+pub use navapi::set_permission_override;
 mod csp;
 mod reporting;
 mod windows;
@@ -87,6 +89,8 @@ pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorke
 mod tests;
 #[cfg(test)]
 mod tests_webapi;
+#[cfg(test)]
+mod tests_navapi;
 #[cfg(test)]
 mod tests_worker_nested_ports;
 #[cfg(test)]
@@ -165,6 +169,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:html.js", include_str!("js/html.js")),
     ("rabbithole:observers.js", include_str!("js/observers.js")),
     ("rabbithole:platform.js", include_str!("js/platform.js")),
+    ("rabbithole:navapi.js", include_str!("js/navapi.js")),
     ("rabbithole:editing.js", include_str!("js/editing.js")),
     ("rabbithole:crypto.js", include_str!("js/crypto.js")),
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
