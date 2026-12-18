@@ -302,6 +302,7 @@
     addPath(path, m) {
       const mat = m ? g.DOMMatrix.fromMatrix(m) : null;
       const t = mat ? [mat.a, mat.b, mat.c, mat.d, mat.e, mat.f] : IDENT;
+      if (!t.every(Number.isFinite)) return;
       this[S].ops.push(...transformOps(path[S].ops, t));
     }
   }
@@ -607,7 +608,13 @@
     transform(a, b, c, d, e, f) { transformBy(this, a, b, c, d, e, f); }
     getTransform() { const m = this[S].state.m; return new g.DOMMatrix([m[0], m[1], m[2], m[3], m[4], m[5]]); }
     setTransform(a, b, c, d, e, f) {
-      if (typeof a === 'object' || a === undefined) { const mm = g.DOMMatrix.fromMatrix(a || {}); this[S].state.m = [mm.a, mm.b, mm.c, mm.d, mm.e, mm.f]; return; }
+      if (typeof a === 'object' || a === undefined) {
+        const mm = g.DOMMatrix.fromMatrix(a || {});
+        const v = [mm.a, mm.b, mm.c, mm.d, mm.e, mm.f];
+        // (A non-finite entry leaves the transform as it was.)
+        if (v.every(Number.isFinite)) this[S].state.m = v;
+        return;
+      }
       if (!ok6(a, b, c, d, e, f)) return;
       this[S].state.m = [a, b, c, d, e, f];
     }

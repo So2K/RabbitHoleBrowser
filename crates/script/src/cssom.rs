@@ -1078,6 +1078,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         match name {
             "offset-path" => return Some(shapes::specified(tokens,"border-box")),
             "offset-anchor" | "offset-position" => return Some(shapes::specified_position(&parts)),
+            "offset-distance" if matches!(parts.as_slice(), [[Token::Number(n)]] if *n == 0.0) => return Some("0px".into()),
             "offset-rotate" if parts.len() == 2 && matches!(parts[1],[Token::Ident(_)]) => {
                 return Some(format!("{} {}", tokens_to_css(parts[1]),tokens_to_css(parts[0])));
             }

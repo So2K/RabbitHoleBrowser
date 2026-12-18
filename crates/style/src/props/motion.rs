@@ -108,6 +108,8 @@ impl OffsetPosition {
         match parts {
             [p] if values::is_ident(p,"auto") => Some(Self::Auto),
             [p] if normal && values::is_ident(p,"normal") => Some(Self::Normal),
+            // (The three-value `<position>` form is gone from the grammar.)
+            _ if parts.len() == 3 => None,
             _ => clip_path::parse_position(parts,ctx).map(|(x,y)| Self::Coordinates(x,y)),
         }
     }

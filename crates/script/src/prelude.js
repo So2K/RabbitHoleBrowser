@@ -357,6 +357,7 @@
     static fromPoint(other = {}) { const p = pointInit(other); return makePoint(DOMPointReadOnly, p[0], p[1], p[2], p[3]); }
     get x() { return ps(this)[0]; } get y() { return ps(this)[1]; } get z() { return ps(this)[2]; } get w() { return ps(this)[3]; }
     matrixTransform(matrix = {}) {
+      ps(this);
       const { m, is2D } = fixupInit(matrix);
       return make(DOMMatrixReadOnly, m, is2D).transformPoint(this);
     }
@@ -498,6 +499,15 @@
         const st = fromSequence(m);
         return make(r.w ? DOMMatrix : DOMMatrixReadOnly, st.m, st.d);
       },
+    });
+    // (A DOMRectList is a platform object that is not serializable.)
+    codec.platform.push({
+      kind: 'DOMRectList',
+      encode(v) {
+        if (v instanceof DOMRectList) throw new DOMException('DOMRectList could not be cloned.', 'DataCloneError');
+        return null;
+      },
+      decode() { return undefined; },
     });
     codec.platform.push({
       kind: 'DOMQuad',

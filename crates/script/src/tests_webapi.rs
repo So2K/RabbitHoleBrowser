@@ -5668,11 +5668,15 @@ fn geometry_objects_survive_structured_clone() {
         mo.foo = 'bar';
         const m = structuredClone(mo);
         const q = structuredClone(new DOMQuad({ x: 1 }, { y: 2 }, {}, {}));
+        let listError = '';
+        try { structuredClone(document.body.getClientRects()); } catch (e) { listError = e.name; }
+        let brand = '';
+        try { DOMPoint.prototype.matrixTransform.call(null); } catch (e) { brand = e.name; }
         window.result = [Object.prototype.toString.call(p), p.x, Object.is(p.y, -0), p.z, p.w, Object.prototype.toString.call(r), r.right,
-          Object.prototype.toString.call(m), m.e, m.is2D, 'foo' in m, Object.prototype.toString.call(q), q.p1.x, q.p2.y].join('|');
+          Object.prototype.toString.call(m), m.e, m.is2D, 'foo' in m, Object.prototype.toString.call(q), q.p1.x, q.p2.y, listError, brand].join('|');
         "#,
     );
-    assert_eq!(out, "'[object DOMPoint]|1|true|Infinity|NaN|[object DOMRectReadOnly]|4|[object DOMMatrix]|5|true|false|[object DOMQuad]|1|2'");
+    assert_eq!(out, "'[object DOMPoint]|1|true|Infinity|NaN|[object DOMRectReadOnly]|4|[object DOMMatrix]|5|true|false|[object DOMQuad]|1|2|DataCloneError|TypeError'");
 }
 
 #[test]
