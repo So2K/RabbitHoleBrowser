@@ -3420,6 +3420,7 @@ fn needs_bg(style: &ComputedStyle) -> bool {
     // containing block. Preserve its fragments so absolute descendants can
     // use its edges.
     style.position != rabbithole_style::Position::Static
+        || style.will_change_abs_cb
         || !style.filters.is_empty()
         || !style.backdrop_filters.is_empty()
         || !style.background_color.is_transparent()

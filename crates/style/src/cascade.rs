@@ -2084,6 +2084,19 @@ fn apply_declarations(
     if in_flex_or_grid && style.z_index.is_some() && !matches!(style.position, Position::Absolute | Position::Fixed) {
         style.creates_stacking_context = true;
     }
+    // `will-change` naming a property that would create a stacking context
+    // or a containing block does so already (CSS Will Change 1 §2).
+    if let Some(list) = style.rare.as_ref().and_then(|r| r.will_change().cloned()) {
+        let (stacking, cb, abs_cb) = ComputedStyle::will_change_effects(&list);
+        let z_index = list.split(',').any(|n| n.trim().eq_ignore_ascii_case("z-index"));
+        let z_applies = style.position != Position::Static || in_flex_or_grid;
+        if stacking || (z_index && z_applies) {
+            style.creates_stacking_context = true;
+        }
+        // (The root's filter and the like belong to the viewport.)
+        style.will_change_cb = cb && !is_root;
+        style.will_change_abs_cb = abs_cb && !is_root;
+    }
     // A box with a hidden back face in a 3D rendering context is a plane of
     // its own (as in browsers: it paints as a stacking context).
     if style.transform3d.as_ref().is_some_and(|t| t.backface_hidden) && parent.preserves_3d() {
@@ -3847,6 +3860,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "empty-cells" => to.empty_cells_hide = from.empty_cells_hide,
         "isolation" | "will-change" => {
             to.creates_stacking_context = from.creates_stacking_context;
+            to.will_change_cb = from.will_change_cb;
+            to.will_change_abs_cb = from.will_change_abs_cb;
             to.isolate = from.isolate;
             if prop == "will-change" && (from.rare.is_some() || to.rare.is_some()) {
                 let w = from.rare.as_ref().and_then(|r| r.will_change().cloned());

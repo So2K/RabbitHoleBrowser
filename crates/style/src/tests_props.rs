@@ -567,6 +567,32 @@ fn stacking_context_detection() {
 }
 
 #[test]
+fn will_change_creates_contexts_and_containing_blocks() {
+    for name in ["translate", "rotate", "scale", "perspective", "transform-style", "view-transition-name", "position", "clip-path", "mask", "mix-blend-mode", "opacity", "contain"] {
+        assert!(one(&format!("will-change: {name}")).is_stacking_context(), "{name}");
+    }
+    assert!(!one("will-change: height").is_stacking_context());
+    assert!(!one("will-change: scroll-position, contents").is_stacking_context());
+    for name in ["filter", "backdrop-filter", "transform", "perspective", "contain", "translate"] {
+        assert!(one(&format!("will-change: {name}")).establishes_fixed_containing_block(), "{name}");
+    }
+    assert!(!one("will-change: opacity").establishes_fixed_containing_block());
+    // `position` contains absolute boxes only.
+    let s = one("will-change: position");
+    assert!(!s.establishes_fixed_containing_block() && s.establishes_abs_containing_block());
+    assert!(one("will-change: opacity, filter").establishes_fixed_containing_block());
+    // z-index needs a positioned box or a flex or grid item.
+    assert!(!one("will-change: z-index").is_stacking_context());
+    assert!(one("position: relative; will-change: z-index").is_stacking_context());
+    let (doc, t) = styled("<div><p>x</p></div>", "div { display: flex } p { will-change: z-index }");
+    assert!(style_of(&doc, &t, "p").is_stacking_context());
+    // The root's filter belongs to the viewport.
+    let (doc, t) = styled("<p>x</p>", "html { will-change: filter }");
+    let root = doc.find_element("html").unwrap();
+    assert!(!t.get(root).unwrap().establishes_fixed_containing_block());
+}
+
+#[test]
 fn wikipedia_grid_template_shorthand_and_areas() {
     let html = r#"<div class="inner"><div class="notice">n</div><div class="content">c</div></div>"#;
     let css = ".inner{display:grid;column-gap:24px;grid-template:min-content 1fr min-content / 12.25rem minmax(0,1fr);grid-template-areas:'siteNotice siteNotice' 'columnStart pageContent' 'footer footer'} .content{grid-area:pageContent} .notice{grid-area:siteNotice}";

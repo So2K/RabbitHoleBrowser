@@ -2713,6 +2713,12 @@ pub struct ComputedStyle {
     pub scroll_margin_top: f32,
     /// `contain`/`isolation`/`will-change` imply a stacking context.
     pub creates_stacking_context: bool,
+    /// `will-change` names a property that would make the box a containing
+    /// block for fixed and absolutely positioned descendants.
+    pub will_change_cb: bool,
+    /// `will-change: position` (a containing block for absolutely
+    /// positioned descendants only).
+    pub will_change_abs_cb: bool,
     /// `border-collapse: collapse` (inherited; tables).
     pub border_collapse: bool,
     /// `border-spacing` (horizontal, vertical) in px (inherited; tables).
@@ -2997,6 +3003,8 @@ impl ComputedStyle {
             animation_composition: None,
             scroll_margin_top: 0.0,
             creates_stacking_context: false,
+            will_change_cb: false,
+            will_change_abs_cb: false,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             table_layout_fixed: false,
@@ -3254,9 +3262,15 @@ impl ComputedStyle {
         !self.transform.is_empty() || self.has_motion_path() || self.transform3d.as_ref().is_some_and(|t| t.translate.is_some() || t.rotate.is_some() || t.scale.is_some())
     }
 
+    /// Is the box a containing block for absolutely positioned descendants
+    /// (positioned, or one of the fixed containing block cases)?
+    pub fn establishes_abs_containing_block(&self) -> bool {
+        self.position != Position::Static || self.will_change_abs_cb || self.establishes_fixed_containing_block()
+    }
+
     /// A transformed or filtered ancestor contains even fixed descendants.
     pub fn establishes_fixed_containing_block(&self) -> bool {
-        self.has_transform() || !self.filters.is_empty() || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
+        self.will_change_cb || self.has_transform() || !self.filters.is_empty() || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
             // Layout and paint containment (CSS Contain 2 §3.2, §3.3), which
             // do not apply to inline boxes and internal table boxes but cells.
             || ((self.contain_layout || self.contain_paint)
@@ -3264,6 +3278,33 @@ impl ComputedStyle {
                     self.display,
                     Display::Inline | Display::Contents | Display::None | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup
                 ))
+    }
+
+    /// The effect of a `will-change` property list on the box (CSS Will
+    /// Change 1 §2): `(stacking context, containing block for fixed and
+    /// absolutely positioned descendants)`, as if every named property had a
+    /// non-initial value. `z-index` is handled by the caller, which knows
+    /// whether the box is a flex or grid item.
+    pub fn will_change_effects(list: &str) -> (bool, bool, bool) {
+        let (mut stacking, mut cb, mut abs_cb) = (false, false, false);
+        for name in list.split(',') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "transform" | "translate" | "rotate" | "scale" | "perspective" | "-webkit-perspective" | "transform-style"
+                | "offset-path" | "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" | "contain" => {
+                    stacking = true;
+                    cb = true;
+                }
+                "position" => {
+                    stacking = true;
+                    abs_cb = true;
+                }
+                "opacity" | "clip-path" | "-webkit-clip-path" | "mask" | "mask-image" | "mask-border" | "mask-border-source"
+                | "-webkit-mask" | "-webkit-mask-image" | "-webkit-mask-box-image" | "isolation" | "mix-blend-mode"
+                | "view-transition-name" | "container-type" => stacking = true,
+                _ => {}
+            }
+        }
+        (stacking, cb, abs_cb)
     }
 
     /// The 3D properties, for writing.

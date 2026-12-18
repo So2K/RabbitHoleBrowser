@@ -67,7 +67,7 @@ fn containing_node(ctx: &LayoutContext, node: NodeId, style: &ComputedStyle) -> 
         if let Some(s) = ctx.styles.get(id) {
             use rabbithole_style::Display;
             let establishes = match style.position {
-                Position::Absolute => s.position != Position::Static || s.establishes_fixed_containing_block(),
+                Position::Absolute => s.establishes_abs_containing_block(),
                 Position::Fixed => s.establishes_fixed_containing_block(),
                 _ => s.display.is_block_level() || s.display.is_atomic_inline() || s.display == Display::TableCell,
             };

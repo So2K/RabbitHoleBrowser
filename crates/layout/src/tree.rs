@@ -763,7 +763,7 @@ impl LayoutBox {
 
     /// Is the box positioned (any value other than `static`)?
     pub fn is_positioned(&self) -> bool {
-        self.style.position != Position::Static
+        self.style.position != Position::Static || self.style.will_change_abs_cb
     }
 
     fn used_transform_ops(&self) -> std::borrow::Cow<'_, [rabbithole_style::TransformOp]> {
@@ -1073,7 +1073,7 @@ impl LayoutBox {
         for c in &self.children {
             if c.flow == Flow::Absolute {
                 f(c);
-            } else if c.style.position == Position::Static {
+            } else if c.style.position == Position::Static && !c.style.will_change_abs_cb {
                 c.for_each_abs_child(f);
             }
         }

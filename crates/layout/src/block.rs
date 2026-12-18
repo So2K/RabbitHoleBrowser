@@ -2734,7 +2734,7 @@ impl<'a> Layouter<'a> {
                         // Transform-like properties do not apply to non-atomic inlines, so
                         // only positioning or a filter makes one a containing block.
                         let inline = this.ctx.styles.get(a).is_some_and(|s| s.display == rabbithole_style::Display::Inline
-                            && (s.position != Position::Static || !s.filters.is_empty() || !s.backdrop_filters.is_empty()));
+                            && (s.position != Position::Static || s.will_change_abs_cb || !s.filters.is_empty() || !s.backdrop_filters.is_empty()));
                         (inline && !this.abs_cb.contains_key(&n)).then(|| Rect::new(static_pos.0, static_pos.1, 0.0, 0.0))
                     };
                     if inline_cbs.is_empty() {
@@ -2771,13 +2771,13 @@ impl<'a> Layouter<'a> {
             }
             let child = &mut b.children[i];
             if child.style.establishes_fixed_containing_block() { continue; }
-            if mode != PositionedDescendants::FixedOnly && child.style.position == Position::Static &&
+            if mode != PositionedDescendants::FixedOnly && child.style.position == Position::Static && !child.style.will_change_abs_cb &&
                 (!child.no_abs_below || mode == PositionedDescendants::AbsoluteAndFixed) {
                 let f = self.layout_abs_descendants_with(child, cb, inline_cbs, ancestors, mode);
                 child.no_abs_below = !f;
                 found |= f;
             } else if mode == PositionedDescendants::FixedOnly ||
-                (mode == PositionedDescendants::AbsoluteAndFixed && child.style.position != Position::Static) {
+                (mode == PositionedDescendants::AbsoluteAndFixed && (child.style.position != Position::Static || child.style.will_change_abs_cb)) {
                 // Its absolute descendants have already been positioned by
                 // their own containing block. Only fixed boxes escape it.
                 found |= self.layout_abs_descendants_with(child, cb, inline_cbs, ancestors, PositionedDescendants::FixedOnly);
@@ -3250,15 +3250,14 @@ fn marker_line_x(b: &LayoutBox, bfc: &Bfc, size: f32) -> f32 {
 /// filtered ones (Filter Effects §5: `filter` / `backdrop-filter` other than
 /// `none` establish a containing block for absolute descendants).
 pub(crate) fn contains_absolutes(style: &rabbithole_style::ComputedStyle) -> bool {
-    style.position != Position::Static
-        || style.establishes_fixed_containing_block()
+    style.establishes_abs_containing_block()
         || (style.display == rabbithole_style::Display::Inline && (!style.filters.is_empty() || !style.backdrop_filters.is_empty()))
 }
 
 /// Is the box the containing block of its absolutely positioned
 /// descendants (positioned or transformed)?
 pub(crate) fn contains_positioned(style: &rabbithole_style::ComputedStyle) -> bool {
-    style.position != Position::Static || style.establishes_fixed_containing_block()
+    style.establishes_abs_containing_block()
 }
 
 fn has_contained_fixed(b: &LayoutBox) -> bool {
@@ -3271,7 +3270,7 @@ fn has_contained_fixed(b: &LayoutBox) -> bool {
 fn has_abs_descendants(b: &LayoutBox) -> bool {
     b.children.iter().any(|child| {
         child.flow == Flow::Absolute
-            || (child.style.position == Position::Static && !child.no_abs_below && !child.style.establishes_fixed_containing_block() && has_abs_descendants(child))
+            || (child.style.position == Position::Static && !child.style.will_change_abs_cb && !child.no_abs_below && !child.style.establishes_fixed_containing_block() && has_abs_descendants(child))
     })
 }
 
@@ -3312,7 +3311,7 @@ fn inline_containing_blocks(b: &LayoutBox) -> HashMap<rabbithole_dom::NodeId, Re
         }
         let transform = b.wm_transform.map(|m| rabbithole_style::multiply_matrix(transform, m)).unwrap_or(transform);
         for child in &b.children {
-            if child.flow != Flow::Absolute && child.style.position == Position::Static {
+            if child.flow != Flow::Absolute && child.style.position == Position::Static && !child.style.will_change_abs_cb {
                 collect(child, transform, out);
             }
         }
