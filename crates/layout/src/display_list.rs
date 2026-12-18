@@ -2115,7 +2115,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let mut deferred: Vec<Deferred<'t>> = Vec::new();
         let mut order = 0usize;
         self.collect_deferred(b, b.content_rect, &mut deferred, &mut order, &[], &[]);
-        for d in &deferred {
+        for d in deferred.iter().filter(|d| !(d.b.fixed && d.b.flow == Flow::Absolute)) {
             self.paint_deferred(d);
         }
         self.listed = listed;
