@@ -798,11 +798,11 @@ fn this_screen(realm: &mut Realm, this: &Value) -> JsResult<()> {
 }
 
 fn viewport_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().0) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().0) as f64))
 }
 
 fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().1) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
 fn screen_width(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {

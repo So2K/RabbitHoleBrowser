@@ -138,6 +138,12 @@ pub trait HostEnv {
         None
     }
     fn viewport(&self) -> (f32, f32);
+    /// The viewport, after bringing a frame's size up to date with its
+    /// owner's layout (a script reading it must see a resize its owner just
+    /// made).
+    fn fresh_viewport(&mut self) -> (f32, f32) {
+        self.viewport()
+    }
     fn scroll(&self) -> (f32, f32);
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).

@@ -343,12 +343,12 @@
   class MediaList {
     constructor() { ILLEGAL(); }
     get mediaText() { return this[S].list.join(', '); }
-    set mediaText(v) { this[S].list = String(v).split(',').map((s) => s.trim()).filter(Boolean); this[S].changed(); }
+    set mediaText(v) { this[S].list = N.mediaList(String(v)); this[S].changed(); }
     get length() { return this[S].list.length; }
     item(i) { return this[S].list[i] ?? null; }
-    appendMedium(m) { m = String(m).trim(); if (!this[S].list.includes(m)) { this[S].list.push(m); this[S].changed(); } }
+    appendMedium(m) { m = N.mediaSerialize(String(m)); if (!this[S].list.includes(m)) { this[S].list.push(m); this[S].changed(); } }
     deleteMedium(m) {
-      const i = this[S].list.indexOf(String(m).trim());
+      const i = this[S].list.indexOf(N.mediaSerialize(String(m)));
       if (i < 0) throw domError("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '" + m + "'.", 'NotFoundError');
       this[S].list.splice(i, 1); this[S].changed();
     }
@@ -358,7 +358,7 @@
   tag(MediaList, 'MediaList');
   function makeMediaList(text, changed) {
     const m = Object.create(MediaList.prototype);
-    hidden(m, S, { list: String(text || '').split(',').map((s) => s.trim()).filter(Boolean), changed: changed || (() => {}) });
+    hidden(m, S, { list: N.mediaList(String(text || '')), changed: changed || (() => {}) });
     return new Proxy(m, { get(t, k) { return isDigits(k) ? t.item(+k) : Reflect.get(t, k, t); } });
   }
 
@@ -679,7 +679,7 @@
       if (insideStyle && (block === null || !nestedGroups.has(name))) return null;
       if (inFunction && (block === null || !functionGroups.has(name))) return null;
       const group = (C, type, kw) => {
-        const rr = newRule(C, type, { ...context, condition: rest });
+        const rr = newRule(C, type, { ...context, condition: kw === 'media' ? N.mediaSerialize(rest) : rest });
         rr[S].children = insideStyle || inFunction || inScopedBlock(rr) ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
         rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;

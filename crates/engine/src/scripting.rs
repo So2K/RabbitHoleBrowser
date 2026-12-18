@@ -2,7 +2,7 @@
 //! drives the [`ScriptHost`] (script execution at load, timers, events).
 
 use crate::frames::FrameNavigation;
-use crate::{Engine, Loader, Page, ScriptSource};
+use crate::{Engine, Loader, Page, ScriptSource, Viewport};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
 use rabbithole_net::{FetchError, Request, Response, Url};
@@ -915,6 +915,34 @@ impl HostEnv for EngineEnv<'_> {
         Some((self.page.content_width().max(vp.width), self.page.content_height().max(vp.height)))
     }
     fn viewport(&self) -> (f32, f32) {
+        (self.page.viewport.width, self.page.viewport.height)
+    }
+    fn fresh_viewport(&mut self) -> (f32, f32) {
+        // A frame is as large as its owner's layout makes it: bring that up
+        // to date, then take the frame's content box as the viewport.
+        if let Some(&owner) = crate::frames::ancestors().first() {
+            // SAFETY: the ancestors are live while this child runs; the
+            // borrow does not outlive this call.
+            let owner = unsafe { &mut *owner };
+            let id = self.page.frame_id;
+            if let Some(i) = owner.frames.children.iter().position(|c| c.id == id) {
+                if owner.script.dom_dirty {
+                    owner.script.dom_dirty = false;
+                    self.engine.flush_layout(owner);
+                }
+                let node = owner.frames.children[i].node;
+                if let Some(r) = owner.frame_content_rect(node) {
+                    let vp = Viewport { width: r.w.max(1.0), height: r.h.max(1.0) };
+                    if self.page.viewport != vp {
+                        self.page.viewport = vp;
+                        self.page.script.dom_dirty = true;
+                        let c = &mut owner.frames.children[i];
+                        c.size = (r.w.max(0.0), r.h.max(0.0));
+                        c.dirty = true;
+                    }
+                }
+            }
+        }
         (self.page.viewport.width, self.page.viewport.height)
     }
     fn scroll(&self) -> (f32, f32) {
