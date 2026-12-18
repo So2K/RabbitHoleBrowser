@@ -31,6 +31,7 @@ mod scroll_events;
 mod scroll_reuse;
 mod spa;
 mod throttle;
+mod touch;
 mod tiled_base;
 mod tiled_transport;
 mod layer_tiles;
