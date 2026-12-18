@@ -63,6 +63,18 @@ pub fn take_paths() -> String {
 }
 
 impl App {
+    /// Tell every tab's content thread whether a compositor presents its frames
+    /// (it then sends layer properties for compositor animations): while the
+    /// GPU tile path is in use, and not otherwise.
+    pub(in crate::gui) fn sync_compositor(&mut self, on: bool) {
+        for tab in &mut self.tabs {
+            if tab.compositor_sent != on {
+                tab.compositor_sent = on;
+                tab.send(crate::gui::content::ToContent::Compositor(on));
+            }
+        }
+    }
+
     /// What is proven not to be painted over the page area right now.
     pub(in crate::gui) fn gpu_clearances(&self) -> Clearances {
         let tab = self.tabs.get(self.active);
@@ -89,7 +101,9 @@ impl App {
     /// The scene for this redraw when the GPU draws the page from tiles;
     /// `None` when the CPU paints the page (the reason is counted).
     pub(in crate::gui) fn gpu_scene(&mut self, w: u32, h: u32) -> Option<SceneJob> {
-        if !super::enabled() || !tiles_enabled() {
+        let on = super::enabled() && tiles_enabled();
+        self.sync_compositor(on);
+        if !on {
             return None;
         }
         let chrome = self.chrome();

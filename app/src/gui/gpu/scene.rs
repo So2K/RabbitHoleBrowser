@@ -199,6 +199,9 @@ pub struct Facts {
     pub has_frame: bool,
     pub tiled: bool,
     pub tree_ok: bool,
+    /// The tree has a layer a compositor animates (transform / opacity):
+    /// not drawn on the GPU yet.
+    pub animated: bool,
     /// `frame.video` is non-empty and `Frame::present` would composite it
     /// (the scroll and the zoom are the ones the frame was painted for).
     pub video_now: bool,
@@ -214,6 +217,9 @@ pub fn cpu_reason(f: &Facts, clear: &Clearances) -> Option<CpuReason> {
     }
     if !f.tree_ok {
         return Some(CpuReason::InvalidTree);
+    }
+    if f.animated {
+        return Some(CpuReason::Unproven("animated-layers"));
     }
     if !clear.no_embeds {
         return Some(CpuReason::Embeds);
@@ -562,6 +568,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         has_frame: frame.is_some(),
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
+        animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated)),
         video_now: frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {

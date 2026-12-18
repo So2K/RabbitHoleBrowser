@@ -110,7 +110,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: None })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
@@ -366,12 +366,13 @@ fn the_scrollbar_thumb_is_the_cpu_one_within_a_snapped_pixel() {
 
 #[test]
 fn the_cpu_composes_unless_everything_is_proven() {
-    let facts = Facts { has_frame: true, tiled: true, tree_ok: true, video_now: false };
+    let facts = Facts { has_frame: true, tiled: true, tree_ok: true, animated: false, video_now: false };
     assert_eq!(cpu_reason(&facts, &Clearances::all()), None);
     assert_eq!(cpu_reason(&facts, &Clearances::default()), Some(CpuReason::Embeds));
     assert_eq!(cpu_reason(&Facts { has_frame: false, ..facts }, &Clearances::all()), Some(CpuReason::NoFrame));
     assert_eq!(cpu_reason(&Facts { tiled: false, ..facts }, &Clearances::all()), Some(CpuReason::CanvasFrame));
     assert_eq!(cpu_reason(&Facts { tree_ok: false, ..facts }, &Clearances::all()), Some(CpuReason::InvalidTree));
+    assert_eq!(cpu_reason(&Facts { animated: true, ..facts }, &Clearances::all()), Some(CpuReason::Unproven("animated-layers")));
     assert_eq!(cpu_reason(&Facts { video_now: true, ..facts }, &Clearances::all()), Some(CpuReason::Video));
     assert_eq!(cpu_reason(&facts, &Clearances { no_embeds: false, ..Clearances::all() }), Some(CpuReason::Embeds));
     // Every overlay on its own sends the frame to the CPU.

@@ -3564,6 +3564,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.forget_android_window();
         self.cancel_touch();
+        self.sync_compositor(false);
         // The native window goes away when this returns: let the present
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).
