@@ -588,6 +588,16 @@ fn view_transition_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     })
 }
 
+/// `viewTransitionTypes(types | null)`: set the types of the active view
+/// transition (null: none is active) for `:active-view-transition`.
+fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let arg0 = arg(args, 0);
+    let types = if arg0.is_object() { Some(string_list(realm, &arg0)?) } else { None };
+    with_doc(0, |doc| doc.set_view_transition_types(types));
+    mark_dirty();
+    Ok(Value::Undefined)
+}
+
 /// `fontLoadsPending()`: whether the engine still loads web fonts or
 /// stylesheets in the background.
 fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -936,6 +946,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
     realm.define_method(o, "viewTransition", 1, view_transition_op);
+    realm.define_method(o, "viewTransitionTypes", 1, view_transition_types);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);

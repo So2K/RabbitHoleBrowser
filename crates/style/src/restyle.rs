@@ -536,6 +536,9 @@ impl InvalidationMap {
                     }
                 }
                 Pseudo::PopoverOpen => add_attr_dep(&mut self.attrs, "popover", rel, subject),
+                Pseudo::ActiveViewTransition | Pseudo::ActiveViewTransitionType(_) => {
+                    add_attr_dep(&mut self.attrs, rabbithole_dom::VIEW_TRANSITION_ATTR, rel, subject)
+                }
                 Pseudo::Checked => {
                     add_attr_dep(&mut self.attrs, "checked", rel, subject);
                     add_attr_dep(&mut self.attrs, "selected", rel, subject);

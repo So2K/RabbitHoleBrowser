@@ -88,6 +88,8 @@ mod tests;
 #[cfg(test)]
 mod tests_webapi;
 #[cfg(test)]
+mod tests_view_transitions;
+#[cfg(test)]
 mod tests_worker_nested_ports;
 #[cfg(test)]
 mod tests_url_lifetime;
@@ -170,6 +172,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
     ("rabbithole:navigation.js", include_str!("js/navigation.js")),
     ("rabbithole:animations.js", include_str!("js/animations.js")),
+    ("rabbithole:view_transitions.js", include_str!("js/view_transitions.js")),
     ("rabbithole:fonts.js", include_str!("js/fonts.js")),
     ("rabbithole:extras.js", include_str!("js/extras.js")),
     ("rabbithole:svg.js", include_str!("js/svg.js")),

@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "view-transition-group", false, "normal";
 }
 
 /// The property a name stands for (aliases included).
@@ -231,6 +232,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         },
         "view-transition-name" => match comps {
             [a] if values::is_ident(a, "none") || values::is_ident(a, "auto") || values::is_ident(a, "match-element") => values::ident(a)?,
+            [a] => custom_ident(a)?,
+            _ => return None,
+        },
+        "view-transition-group" => match comps {
+            [a] if values::is_ident(a, "normal") || values::is_ident(a, "contain") || values::is_ident(a, "nearest") => values::ident(a)?,
             [a] => custom_ident(a)?,
             _ => return None,
         },
