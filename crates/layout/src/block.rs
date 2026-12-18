@@ -3400,6 +3400,10 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     // margins, turned, must not extend the overflow).
     let transformed = b.style.has_transform();
     let mut r = margin.of(b, transformed);
+    // The bottom margin collapsed through the box (its last child's) ends the scrolling area too.
+    if !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
+        r.h = b.rect.bottom() + b.collapsed_bottom_margin - r.y;
+    }
     if b.flow == Flow::Absolute && b.fixed {
         return r;
     }
@@ -3416,7 +3420,8 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     let abs_in = abs_in || contains_absolutes(&b.style);
     let fixed_in = fixed_in || b.style.establishes_fixed_containing_block();
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
-        let area = if nested { MarginArea::Exact } else { MarginArea::of_items(&b.style, MarginArea::None) };
+        // (A box that starts a new block formatting context keeps its descendants' margins inside.)
+        let area = if nested { MarginArea::Exact } else { MarginArea::of_items(&b.style, if b.bfc_root { MarginArea::None } else { MarginArea::Union }) };
         let cr = content_bounds_scoped(c, abs_in, fixed_in, nested, area);
         // A transformed empty box (nothing to draw) adds no overflow.
         if cr.w <= 0.0 && cr.h <= 0.0 || c.style.has_transform() && (cr.w <= 0.0 || cr.h <= 0.0) {

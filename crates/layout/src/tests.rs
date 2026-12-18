@@ -426,6 +426,23 @@ fn scrollable_overflow_counts_child_margins_but_not_nested_ones() {
 }
 
 #[test]
+fn scrollable_overflow_ends_at_the_margin_of_a_descendant_in_the_same_formatting_context() {
+    let mut fx = Fixture::new(
+        "<div id=s><div id=r><div id=f></div><p></div></div>",
+        "html,body{margin:0} #s{font-size:100px;overflow:hidden;height:200px} div{height:200px} #r>p{height:1px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!(scroller.scroll_height, 401.0, "{}", tree.dump());
+    // (Also once scrolled: the measure is repeated with the contents moved.)
+    let node = scroller.node.unwrap();
+    fx.scrolls.insert(node, (0.0, 200.0));
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_height, scroller.scroll_offset.1), (401.0, 200.0), "{}", tree.dump());
+}
+
+#[test]
 fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
     let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
     let tree = fx.layout();
