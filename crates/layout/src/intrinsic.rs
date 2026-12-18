@@ -397,7 +397,7 @@ impl<'a> Layouter<'a> {
         if let Some(mt) = &b.marker_text {
             if cstyle.list_style_position == rabbithole_style::ListStylePosition::Inside {
                 let font = self.font_for(&cstyle);
-                let w = self.measurer.width(font, cstyle.font_size, &format!("{mt} "));
+                let w = self.measurer.width(font, cstyle.font_size, &if b.marker_raw { mt.to_string() } else { format!("{mt} ") });
                 line += w;
                 run += w;
             }

@@ -1,11 +1,11 @@
 //! Box tree construction from the styled DOM.
 
-use crate::counters::{format_counter, Counters, Quotes};
+use crate::counters::{Counters, Quotes};
 use crate::tree::{BoxKind, Flow, Formatting, InlineItem, LayoutBox};
 use crate::{pseudo_style, LayoutContext};
 use rabbithole_css::PseudoElement;
 use rabbithole_dom::{Document, NodeData, NodeId};
-use rabbithole_style::{Color, ComputedStyle, Content, ContentItem, Display, Float, ListStyleType, Position};
+use rabbithole_style::{Color, ComputedStyle, Content, ContentItem, CounterStyleRef, Display, Float, ListStyleType, Position};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -76,19 +76,186 @@ impl<'a> Builder<'a> {
         self.used_counters.get()
     }
 
-    /// Apply `counter-reset` / `counter-increment` of a style.
-    fn apply_counters(&self, style: &ComputedStyle) {
-        if !style.counter_reset.is_empty() || !style.counter_increment.is_empty() {
-            self.used_counters.set(true);
-            self.ops.set(self.ops.get() + 1);
+    /// Apply `counter-reset`, `counter-increment` and `counter-set` of an
+    /// element (or of a pseudo-element of `node`) to the counters set it has
+    /// just entered, in that order (CSS Lists 3 §4.4), with the implicit
+    /// `list-item` counter of list items and the HTML `start` / `value`
+    /// attributes.
+    fn apply_counters(&self, node: Option<NodeId>, pseudo: Option<PseudoElement>, style: &ComputedStyle) {
+        let doc = self.doc();
+        let html = node.filter(|_| pseudo.is_none()).and_then(|n| doc.element(n).filter(|e| e.ns == rabbithole_dom::Namespace::Html).map(|e| (n, e.tag.as_str())));
+        let list_item = style.display == Display::ListItem;
+        let value_attr = match html {
+            Some((n, "li")) => doc.attr(n, "value").and_then(|v| parse_html_int(v)),
+            _ => None,
+        };
+        let sets_value = value_attr.is_some() && !style.counter_set.iter().any(|(n, _)| n == "list-item");
+        let implicit_inc = list_item && !style.counter_increment.iter().any(|(n, _)| n == "list-item");
+        if style.counter_reset.is_empty() && style.counter_increment.is_empty() && style.counter_set.is_empty() && !implicit_inc && !sets_value {
+            self.counters.borrow_mut().seal();
+            return;
+        }
+        self.used_counters.set(true);
+        self.ops.set(self.ops.get() + 1);
+        for op in &style.counter_reset {
+            let mut value = op.value;
+            if let (Some((n, tag)), "list-item", None) = (html, op.name.as_str(), op.value) {
+                if matches!(tag, "ol" | "ul" | "menu") {
+                    if let Some(start) = doc.attr(n, "start").and_then(parse_html_int) {
+                        value = Some(if op.reversed { start.saturating_add(1) } else { start.saturating_sub(1) });
+                    }
+                }
+            }
+            let value = match value {
+                Some(v) => v,
+                None if op.reversed => self.reversed_start(node, pseudo, &op.name, style),
+                None => 0,
+            };
+            self.counters.borrow_mut().reset(&op.name, value, op.reversed);
         }
         let mut c = self.counters.borrow_mut();
-        for (name, v) in &style.counter_reset {
-            c.reset(name, *v);
+        if implicit_inc {
+            let by = if c.is_reversed("list-item") { -1 } else { 1 };
+            c.increment("list-item", by);
         }
         for (name, v) in &style.counter_increment {
             c.increment(name, *v);
         }
+        for (name, v) in &style.counter_set {
+            c.set(name, *v);
+        }
+        if let (true, Some(v)) = (sets_value, value_attr) {
+            c.set("list-item", v);
+        }
+        c.seal();
+    }
+
+    /// The initial value of a `reversed()` counter without one (CSS Lists 3
+    /// §4.4.2): derived from the elements and pseudo-elements of its scope
+    /// that increment or set it.
+    fn reversed_start(&self, node: Option<NodeId>, pseudo: Option<PseudoElement>, name: &str, own: &ComputedStyle) -> i32 {
+        self.used_counters.set(true);
+        let mut events: Vec<(i32, Option<i32>)> = Vec::new();
+        let Some(node) = node else { return 0 };
+        let doc = self.doc();
+        // Events of one element (its own style) for `name`.
+        let own_event = |style: &ComputedStyle, value_attr: Option<i32>| -> Option<(i32, Option<i32>)> {
+            let inc: Vec<i32> = style.counter_increment.iter().filter(|(n, _)| n == name).map(|(_, v)| *v).collect();
+            let mut set = style.counter_set.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v);
+            if set.is_none() && name == "list-item" {
+                set = value_attr;
+            }
+            let implicit = name == "list-item" && style.display == Display::ListItem && inc.is_empty();
+            if inc.is_empty() && set.is_none() && !implicit {
+                return None;
+            }
+            let total = if implicit { -1 } else { inc.iter().fold(0i32, |a, v| a.saturating_add(*v)) };
+            Some((total, set))
+        };
+        let resets = |style: &ComputedStyle| style.counter_reset.iter().any(|r| r.name == name);
+        // Scan: returns false to stop the whole scan.
+        struct Scan<'s, 'b> {
+            b: &'s Builder<'b>,
+            events: &'s mut Vec<(i32, Option<i32>)>,
+        }
+        let mut scan = Scan { b: self, events: &mut events };
+        fn element(scan: &mut Scan, node: NodeId, creator: Option<NodeId>, name: &str, own_event: &dyn Fn(&ComputedStyle, Option<i32>) -> Option<(i32, Option<i32>)>, resets: &dyn Fn(&ComputedStyle) -> bool, sibling_level: bool) -> bool {
+            let doc = scan.b.doc();
+            let Some(style) = scan.b.ctx.styles.get(node).cloned() else { return true };
+            if style.display == Display::None {
+                return true;
+            }
+            let is_creator = creator == Some(node);
+            let boxed = style.display != Display::Contents;
+            if !is_creator && boxed && resets(&style) {
+                // A later sibling's reset ends the scope; a descendant's
+                // hides the counter inside it.
+                return !sibling_level;
+            }
+            if boxed {
+                let va = if doc.is_element(node, "li") { doc.attr(node, "value").and_then(parse_html_int) } else { None };
+                if let Some(ev) = own_event(&style, va) {
+                    scan.events.push(ev);
+                }
+            }
+            for which in [PseudoElement::Before] {
+                if let Some(ps) = pseudo_style(scan.b.ctx.styles, node, which) {
+                    if ps.display != Display::None && matches!(ps.content, Content::Items(_)) {
+                        if !resets(&ps) {
+                            if let Some(ev) = own_event(&ps, None) {
+                                scan.events.push(ev);
+                            }
+                        }
+                    }
+                }
+            }
+            for child in doc.child_elements(node) {
+                if !element(scan, child, creator, name, own_event, resets, false) {
+                    return false;
+                }
+            }
+            if let Some(ps) = pseudo_style(scan.b.ctx.styles, node, PseudoElement::After) {
+                if ps.display != Display::None && matches!(ps.content, Content::Items(_)) && !resets(&ps) {
+                    if let Some(ev) = own_event(&ps, None) {
+                        scan.events.push(ev);
+                    }
+                }
+            }
+            true
+        }
+        match pseudo {
+            Some(PseudoElement::After) => {
+                if let Some(ev) = own_event(own, None) {
+                    scan.events.push(ev);
+                }
+            }
+            Some(_) => {
+                if let Some(ev) = own_event(own, None) {
+                    scan.events.push(ev);
+                }
+                // The siblings of a `::before` are the element's children
+                // and its `::after`.
+                for child in doc.child_elements(node) {
+                    if !element(&mut scan, child, None, name, &own_event, &resets, true) {
+                        break;
+                    }
+                }
+                if let Some(ps) = pseudo_style(self.ctx.styles, node, PseudoElement::After) {
+                    if ps.display != Display::None && matches!(ps.content, Content::Items(_)) && !resets(&ps) {
+                        if let Some(ev) = own_event(&ps, None) {
+                            scan.events.push(ev);
+                        }
+                    }
+                }
+            }
+            None => {
+                let mut cur = Some(node);
+                let mut first = true;
+                while let Some(n) = cur {
+                    if !element(&mut scan, n, if first { Some(node) } else { None }, name, &own_event, &resets, !first) {
+                        break;
+                    }
+                    first = false;
+                    cur = std::iter::successors(doc.next_sibling(n), |&m| doc.next_sibling(m)).find(|&m| doc.element(m).is_some());
+                }
+            }
+        }
+        let events = std::mem::take(scan.events);
+        let (mut num, mut last) = (0i32, 0i32);
+        for (inc, set) in events {
+            let neg = inc.saturating_neg();
+            if neg != 0 {
+                last = neg;
+            }
+            match set {
+                Some(v) => {
+                    num = num.saturating_add(v);
+                    break;
+                }
+                None => num = num.saturating_add(neg),
+            }
+        }
+        num.saturating_add(last)
     }
 
     /// Build the `::before` / `::after` box of `node`, if it generates one.
@@ -105,7 +272,14 @@ impl<'a> Builder<'a> {
             self.used_counters.set(true);
             self.ops.set(self.ops.get() + 1);
         }
-        self.apply_counters(&style);
+        self.counters.borrow_mut().enter();
+        self.apply_counters(Some(node), Some(which), &style);
+        let built = self.build_pseudo_box(node, which, in_table_row, style, items);
+        self.counters.borrow_mut().leave();
+        built
+    }
+
+    fn build_pseudo_box(&self, node: NodeId, which: PseudoElement, in_table_row: bool, style: Rc<ComputedStyle>, items: Vec<ContentItem>) -> Option<LayoutBox> {
         let doc = self.doc();
         let mut children: Vec<LayoutBox> = Vec::new();
         let mut text = String::new();
@@ -127,11 +301,11 @@ impl<'a> Builder<'a> {
                 }
                 ContentItem::Counter(name, ls) => {
                     let v = self.counters.borrow().value(name);
-                    text.push_str(&format_counter(v, *ls));
+                    text.push_str(&self.counter_text(ls, v));
                 }
                 ContentItem::Counters(name, sep, ls) => {
                     let vals = self.counters.borrow().values(name);
-                    let parts: Vec<String> = vals.iter().map(|v| format_counter(*v, *ls)).collect();
+                    let parts: Vec<String> = vals.iter().map(|v| self.counter_text(ls, *v)).collect();
                     text.push_str(&parts.join(sep));
                 }
                 ContentItem::OpenQuote => text.push_str(&self.quotes.borrow_mut().open(&style.quotes)),
@@ -179,7 +353,10 @@ impl<'a> Builder<'a> {
         let mut b = LayoutBox::new(kind, Some(node), style.clone());
         b.pseudo = Some(which);
         if style.display == Display::ListItem && which != PseudoElement::Marker {
-            b.marker_text = list_marker_text(doc, node, &style);
+            if let Some((t, raw)) = self.list_marker_text(node, &style) {
+                b.marker_text = Some(t);
+                b.marker_raw = raw;
+            }
         }
         b.flow = if out_of_flow {
             Flow::Absolute
@@ -429,14 +606,17 @@ impl<'a> Builder<'a> {
         // Columns only matter inside tables (widths, backgrounds); the
         // fix-up drops them elsewhere. They have no borders or padding.
         // (Their counter properties still apply.)
-        self.apply_counters(style);
+        self.counters.borrow_mut().enter();
+        self.apply_counters(Some(node), None, style);
         let mut b = LayoutBox::new(BoxKind::Block, Some(node), Rc::new(without_box_edges(style)));
         b.formatting = Formatting::None;
         if style.display == Display::TableColumnGroup {
             for c in doc.child_elements(node) {
                 if let Some(cs) = self.ctx.styles.get(c) {
                     if cs.display == Display::TableColumn {
-                        self.apply_counters(cs);
+                        self.counters.borrow_mut().enter();
+                        self.apply_counters(Some(c), None, cs);
+                        self.counters.borrow_mut().leave();
                         let mut col = LayoutBox::new(BoxKind::Block, Some(c), Rc::new(without_box_edges(cs)));
                         col.formatting = Formatting::None;
                         b.children.push(col);
@@ -444,6 +624,7 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        self.counters.borrow_mut().leave();
         out.push(b);
     }
 
@@ -491,10 +672,26 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn prepare_element(&self, node: NodeId, style: &Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) -> Option<PreparedElement<'a>> {
         let doc = self.doc();
-        let tag = doc.tag(node).unwrap_or("");
         let style = crate::frameset::style(doc,node,style,(self.ctx.viewport_width,self.ctx.viewport_height))
             .map(Rc::new).unwrap_or_else(||style.clone());
-        self.apply_counters(&style);
+        // The element's counters set; its descendants' counters live in it.
+        if style.contain_style || style.container_size || style.container_inline {
+            self.counters.borrow_mut().enter_contained();
+        } else {
+            self.counters.borrow_mut().enter();
+        }
+        self.apply_counters(Some(node), None, &style);
+        let prepared = self.prepare_element_inner(node, style, out);
+        if prepared.is_none() {
+            self.counters.borrow_mut().leave();
+        }
+        prepared
+    }
+
+    #[inline(never)]
+    fn prepare_element_inner(&self, node: NodeId, style: Rc<ComputedStyle>, out: &mut Vec<LayoutBox>) -> Option<PreparedElement<'a>> {
+        let doc = self.doc();
+        let tag = doc.tag(node).unwrap_or("");
 
         // Replaced elements. An `<object>` whose resource cannot be shown
         // (unknown type, failed load, plugin content) renders its fallback
@@ -633,18 +830,18 @@ impl<'a> Builder<'a> {
             match self.list_marker_image(&style) {
                 Some(img) if style.list_style_position == rabbithole_style::ListStylePosition::Inside => inside_marker_image = Some(img),
                 Some(img) => b.marker_image = Some(img),
-                None => b.marker_text = list_marker_text(doc, node, &style),
+                None => {
+                    if let Some((t, raw)) = self.list_marker_text(node, &style) {
+                        b.marker_text = Some(t);
+                        b.marker_raw = raw;
+                    }
+                }
             }
         }
 
         // Form controls get synthesized text content. Generated content
         // (`::before` / `::after`) wraps the element's children; counters
         // created by the children live in this element's scope.
-        if style.contain_style || style.container_size || style.container_inline {
-            self.counters.borrow_mut().enter_contained();
-        } else {
-            self.counters.borrow_mut().enter();
-        }
         // Text fields, text areas and menus show no generated content (like
         // Blink: only buttons, checkboxes and radios render it).
         let no_generated = match tag {
@@ -1673,50 +1870,76 @@ fn parse_dimension_attr(v: &str) -> Option<f32> {
 }
 
 /// Marker text for a list item: bullet or counter (with trailing ". ").
-rabbithole_tls::thread_local! {
-    /// (document, epoch) and the item numbers of the lists seen in it.
-    static LIST_NUMBERS: std::cell::RefCell<(usize, u64, HashMap<NodeId, Rc<HashMap<NodeId, i64>>>)> = std::cell::RefCell::new((0, 0, HashMap::new()));
-}
-
-/// Forget the list numbers (a new layout pass: another document may now
-/// live at the address of a dropped one, with the same epoch).
-pub(crate) fn reset_list_numbers() {
-    LIST_NUMBERS.with(|c| *c.borrow_mut() = (0, 0, HashMap::new()));
-}
-
-/// The numbers of the `li` children of `parent` (`start`, `reversed` and
-/// `value` attributes applied).
-fn list_numbers(doc: &Document, parent: NodeId) -> Rc<HashMap<NodeId, i64>> {
-    let doc_key = doc as *const Document as usize;
-    LIST_NUMBERS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.0 != doc_key || cache.1 != doc.epoch() {
-            *cache = (doc_key, doc.epoch(), HashMap::new());
-        }
-        if let Some(n) = cache.2.get(&parent) {
-            return n.clone();
-        }
-        let (start, reversed) = doc
-            .element(parent)
-            .map(|e| (e.attr("start").and_then(|s| s.trim().parse::<i64>().ok()), e.attr("reversed").is_some()))
-            .unwrap_or((None, false));
-        let items: Vec<NodeId> = doc.child_elements(parent).filter(|&c| doc.is_element(c, "li")).collect();
-        let mut current = start.unwrap_or(if reversed { items.len() as i64 } else { 1 });
-        let mut numbers = HashMap::with_capacity(items.len());
-        for li in items {
-            if let Some(v) = doc.attr(li, "value").and_then(|v| v.trim().parse::<i64>().ok()) {
-                current = v;
-            }
-            numbers.insert(li, current);
-            current += if reversed { -1 } else { 1 };
-        }
-        let numbers = Rc::new(numbers);
-        cache.2.insert(parent, numbers.clone());
-        numbers
-    })
-}
-
 impl Builder<'_> {
+    /// Marker text for a list item: a bullet, or the `list-item` counter in
+    /// the item's list style (with its suffix); `::marker { content }`
+    /// replaces it.
+    fn list_marker_text(&self, node: NodeId, style: &ComputedStyle) -> Option<(Rc<str>, bool)> {
+        let counters = self.counters.borrow();
+        if let Some(ms) = self.ctx.styles.pseudo(node, PseudoElement::Marker) {
+            if matches!(ms.content, Content::None) {
+                return None;
+            }
+            if let Content::Items(items) = &ms.content {
+                let mut text = String::new();
+                for item in items {
+                    match item {
+                        ContentItem::String(s) => text.push_str(s),
+                        ContentItem::Attr(name) => text.push_str(self.doc().attr(node, name).unwrap_or("")),
+                        ContentItem::OpenQuote => text.push_str(&self.quotes.borrow_mut().open(&ms.quotes)),
+                        ContentItem::CloseQuote => text.push_str(&self.quotes.borrow_mut().close(&ms.quotes)),
+                        ContentItem::NoOpenQuote => self.quotes.borrow_mut().no_open(),
+                        ContentItem::NoCloseQuote => self.quotes.borrow_mut().no_close(),
+                        ContentItem::Counter(name, ls) => text.push_str(&self.counter_text(ls, counters.value(name))),
+                        ContentItem::Counters(name, sep, ls) => {
+                            let parts: Vec<String> = counters.values(name).iter().map(|v| self.counter_text(ls, *v)).collect();
+                            text.push_str(&parts.join(sep));
+                        }
+                        _ => {}
+                    }
+                }
+                self.used_counters.set(true);
+                return Some((Rc::from(text.as_str()), true));
+            }
+        }
+        let authored = &self.ctx.styles.counter_styles;
+        let number = i64::from(counters.value("list-item"));
+        let text = match style.list_style_type {
+            ListStyleType::None => return None,
+            ListStyleType::Disc => return Some((Rc::from("•"), false)),
+            ListStyleType::Circle => return Some((Rc::from("◦"), false)),
+            ListStyleType::Square => return Some((Rc::from("▪"), false)),
+            ListStyleType::Str => return Some((Rc::from(style.list_style_name().map_or("", |n| &**n)), true)),
+            ListStyleType::Named if style.list_style_name().is_some_and(|n| n.starts_with('\0')) => {
+                let name = style.list_style_name().expect("name");
+                let mut parts = name[1..].split('\u{1}');
+                let system = parts.next().unwrap_or("symbolic");
+                let symbols: Vec<String> = parts.map(str::to_string).collect();
+                let body = rabbithole_style::counter_style::symbols_text(system, &symbols, number).unwrap_or_default();
+                (format!("{body}."), false)
+            }
+            ListStyleType::Named => rabbithole_style::counter_style::marker_text(style.list_style_name().map_or("decimal", |n| &**n), number, authored),
+            other => rabbithole_style::counter_style::marker_text(other.css_name(), number, authored),
+        };
+        self.used_counters.set(true);
+        Some((Rc::from(text.0.as_str()), text.1))
+    }
+
+    /// The text of a counter value in a counter style.
+    fn counter_text(&self, style: &CounterStyleRef, value: i32) -> String {
+        let authored = &self.ctx.styles.counter_styles;
+        let value = i64::from(value);
+        match style {
+            CounterStyleRef::Type(ListStyleType::None) => String::new(),
+            CounterStyleRef::Type(ListStyleType::Disc) => "•".into(),
+            CounterStyleRef::Type(ListStyleType::Circle) => "◦".into(),
+            CounterStyleRef::Type(ListStyleType::Square) => "▪".into(),
+            CounterStyleRef::Type(t) => rabbithole_style::counter_style::counter_text(t.css_name(), value, authored),
+            CounterStyleRef::Named(n) => rabbithole_style::counter_style::counter_text(n, value, authored),
+            CounterStyleRef::Symbols(system, symbols) => rabbithole_style::counter_style::symbols_text(system, symbols, value).unwrap_or_default(),
+        }
+    }
+
     /// The loaded image of a list item's `list-style-image` (URL images; at
     /// their `image-set()` resolution).
     fn list_marker_image(&self, style: &ComputedStyle) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {
@@ -1730,29 +1953,21 @@ impl Builder<'_> {
     }
 }
 
-fn list_marker_text(doc: &Document, node: NodeId, style: &ComputedStyle) -> Option<Rc<str>> {
-    let t = match style.list_style_type {
-        ListStyleType::None => return None,
-        ListStyleType::Disc => return Some(Rc::from("•")),
-        ListStyleType::Circle => return Some(Rc::from("◦")),
-        ListStyleType::Square => return Some(Rc::from("▪")),
-        other => other,
+/// An integer attribute value (HTML "rules for parsing integers"): leading
+/// whitespace, an optional sign and the digits that follow.
+fn parse_html_int(v: &str) -> Option<i32> {
+    let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (neg, rest) = match v.as_bytes().first()? {
+        b'-' => (true, &v[1..]),
+        b'+' => (false, &v[1..]),
+        _ => (false, v),
     };
-    // The ordinal of the item among its list-item siblings (computed once
-    // per list while the document is unchanged: counting the previous
-    // siblings for every item is quadratic on long lists).
-    let number = doc.parent(node).and_then(|p| list_numbers(doc, p).get(&node).copied()).unwrap_or(1);
-    let s = match t {
-        ListStyleType::Decimal => number.to_string(),
-        ListStyleType::DecimalLeadingZero => format!("{number:02}"),
-        ListStyleType::LowerAlpha => crate::counters::alpha(number, false),
-        ListStyleType::UpperAlpha => crate::counters::alpha(number, true),
-        ListStyleType::LowerRoman => crate::counters::roman(number).to_lowercase(),
-        ListStyleType::UpperRoman => crate::counters::roman(number),
-        ListStyleType::LowerGreek | ListStyleType::Armenian | ListStyleType::LowerArmenian | ListStyleType::Georgian => crate::counters::format_counter(number as i32, t),
-        _ => number.to_string(),
-    };
-    Some(Rc::from(format!("{s}.").as_str()))
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let n: i64 = digits.parse().unwrap_or(i64::MAX);
+    Some(if neg { (-n).max(i32::MIN as i64) as i32 } else { n.min(i32::MAX as i64) as i32 })
 }
 
 /// An image at a resolution (dppx): its natural size divided by it (None

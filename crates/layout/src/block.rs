@@ -3200,7 +3200,7 @@ impl<'a> Layouter<'a> {
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
-        let gap = size * 0.45;
+        let gap = if b.marker_raw { 0.0 } else { size * 0.45 };
         // Next to the first line (which may have been pushed by a float).
         // (An indented first line carries its marker along.)
         let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };

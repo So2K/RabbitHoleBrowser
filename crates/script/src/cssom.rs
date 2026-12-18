@@ -1266,6 +1266,24 @@ pub(crate) fn cssom_try_name(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
     Ok(rabbithole_css::position_try::name(&tokens).map_or(Value::Null,Value::str))
 }
 
+/// A `@counter-style` descriptor value (a setter's argument): its canonical
+/// text, or null when invalid.
+pub(crate) fn cssom_counter_descriptor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    let value = arg_str(realm, args, 1)?;
+    Ok(rabbithole_style::counter_style::validate_descriptor(&name, &value).map_or(Value::Null, |t| Value::str(&t)))
+}
+
+/// Is `name` a valid `@counter-style` name? (Null when not, else the name.)
+pub(crate) fn cssom_counter_name(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let name = arg_str(realm, args, 0)?;
+    let tokens = rabbithole_css::Tokenizer::tokenize(&name);
+    Ok(match tokens.as_slice() {
+        [rabbithole_css::Token::Ident(n)] if rabbithole_style::counter_style::name_allowed(n) => Value::str(n),
+        _ => Value::Null,
+    })
+}
+
 pub(crate) fn cssom_try_descriptors(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     Ok(realm.new_array_value(rabbithole_css::position_try::DESCRIPTORS.iter().map(|name| Value::str(name)).collect()))
 }
@@ -2189,6 +2207,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha",
                 LowerRoman => "lower-roman", UpperRoman => "upper-roman",
                 LowerGreek => "lower-greek", Armenian => "armenian", LowerArmenian => "lower-armenian", Georgian => "georgian",
+                Named => return s.list_style_name().map_or("decimal".to_string(), |n| n.to_string()),
+                Str => return format!("\"{}\"", s.list_style_name().map_or("", |n| &**n).replace('\\', "\\\\").replace('"', "\\\"")),
             }.into()
         }
         "text-align" => match s.text_align {

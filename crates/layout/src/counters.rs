@@ -1,211 +1,177 @@
 //! CSS counters (CSS 2.1 §12.4) and quote nesting state, tracked in tree
 //! order while the box tree is built.
 
-use rabbithole_style::ListStyleType;
+/// One counter instance (CSS Lists 3 §4.4): shared by every counters set
+/// that contains it, so a change made anywhere in tree order is seen by
+/// everything after it.
+#[derive(Debug, Clone)]
+struct Inst {
+    name: String,
+    value: i32,
+    reversed: bool,
+    /// Frame index of the parent of the creating element: the creator is
+    /// the current element or one of its previous siblings when this
+    /// equals the parent's frame index.
+    parent: usize,
+}
 
-/// Counter instances organised per element nesting level. An instance
-/// created by `counter-reset` on an element lives in its parent's frame so
-/// it is visible to the element, its descendants and its following
-/// siblings; it disappears when the parent is left.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+struct Frame {
+    /// The counters set of the element.
+    set: Vec<usize>,
+    /// The counters set of the last finished child (its previous sibling's
+    /// set, for the next child).
+    sibling: Option<Vec<usize>>,
+    /// For a style-contained element: the inherited set before cloning,
+    /// which is what its next sibling inherits.
+    outer: Option<Vec<usize>>,
+    /// Arena length before the element, and after its own operations.
+    pre_len: usize,
+    mark: usize,
+}
+
+/// The CSS counters in effect, tracked in tree order while the box tree is
+/// built: each element has a counters set made of its parent's set plus
+/// those of its previous sibling that the parent's lacks by name.
+#[derive(Debug, Clone)]
 pub(crate) struct Counters {
-    frames: Vec<Vec<(String, i32)>>,
-    /// Frames of style-contained elements (CSS Contain 2 §3.3): counter
-    /// changes inside do not reach counters outside.
-    contained: Vec<usize>,
+    insts: Vec<Inst>,
+    frames: Vec<Frame>,
+}
+
+impl PartialEq for Counters {
+    fn eq(&self, other: &Self) -> bool {
+        let resolve = |c: &Counters, ids: &[usize]| -> Vec<(String, i32, bool, usize)> {
+            ids.iter().map(|&i| (c.insts[i].name.clone(), c.insts[i].value, c.insts[i].reversed, c.insts[i].parent)).collect()
+        };
+        self.frames.len() == other.frames.len()
+            && self.frames.iter().zip(&other.frames).all(|(a, b)| {
+                resolve(self, &a.set) == resolve(other, &b.set)
+                    && a.sibling.as_deref().map(|s| resolve(self, s)) == b.sibling.as_deref().map(|s| resolve(other, s))
+            })
+    }
 }
 
 impl Counters {
     pub fn new() -> Self {
-        Counters { frames: vec![Vec::new()], contained: Vec::new() }
+        Counters { insts: Vec::new(), frames: vec![Frame { set: Vec::new(), sibling: None, outer: None, pre_len: 0, mark: 0 }] }
     }
 
-    /// Enter an element (its children's resets go into the new frame).
+    /// Enter an element: its set is inherited from its parent and previous
+    /// sibling.
     pub fn enter(&mut self) {
-        self.frames.push(Vec::new());
+        let parent = self.frames.last().expect("root frame");
+        let mut set = parent.set.clone();
+        if let Some(sib) = &parent.sibling {
+            for &id in sib {
+                if !set.iter().any(|&s| self.insts[s].name == self.insts[id].name) {
+                    set.push(id);
+                }
+            }
+        }
+        let len = self.insts.len();
+        self.frames.push(Frame { set, sibling: None, outer: None, pre_len: len, mark: len });
     }
 
-    /// Enter a style-contained element.
+    /// Enter a style-contained element (CSS Contain 2 §3.3): the counters
+    /// it changes are copies, so nothing reaches the counters outside.
     pub fn enter_contained(&mut self) {
-        self.frames.push(Vec::new());
-        self.contained.push(self.frames.len() - 1);
+        self.enter();
+        let frame = self.frames.last_mut().expect("frame");
+        let outer = frame.set.clone();
+        let mut set = Vec::with_capacity(outer.len());
+        for &id in &outer {
+            let copy = self.insts[id].clone();
+            self.insts.push(copy);
+            set.push(self.insts.len() - 1);
+        }
+        let frame = self.frames.last_mut().expect("frame");
+        frame.set = set;
+        frame.outer = Some(outer);
+        frame.mark = self.insts.len();
+    }
+
+    /// The element's own counter operations are done: what follows belongs
+    /// to its descendants.
+    pub fn seal(&mut self) {
+        let len = self.insts.len();
+        if let Some(f) = self.frames.last_mut() {
+            f.mark = len;
+        }
     }
 
     pub fn leave(&mut self) {
         if self.frames.len() > 1 {
-            if self.contained.last() == Some(&(self.frames.len() - 1)) {
-                self.contained.pop();
+            let f = self.frames.pop().expect("frame");
+            self.insts.truncate(if f.outer.is_some() { f.pre_len } else { f.mark });
+            let passed = f.outer.unwrap_or(f.set);
+            if let Some(p) = self.frames.last_mut() {
+                p.sibling = Some(passed);
             }
-            self.frames.pop();
         }
     }
 
-    /// `counter-reset: name value` on the current element.
-    pub fn reset(&mut self, name: &str, value: i32) {
-        if let Some(top) = self.frames.last_mut() {
-            // A sibling's reset of the same name replaces the earlier
-            // instance (its scope ends there).
-            match top.iter_mut().find(|(n, _)| n == name) {
-                Some(e) => e.1 = value,
-                None => top.push((name.to_string(), value)),
+    fn top(&self) -> &Frame {
+        self.frames.last().expect("frame")
+    }
+
+    fn innermost(&self, name: &str) -> Option<usize> {
+        self.top().set.iter().rposition(|&i| self.insts[i].name == name)
+    }
+
+    /// Instantiate a counter on the current element (CSS Lists 3 §4.4.2).
+    pub fn reset(&mut self, name: &str, value: i32, reversed: bool) {
+        let parent = self.frames.len().saturating_sub(2);
+        if let Some(pos) = self.innermost(name) {
+            let id = self.top().set[pos];
+            if self.insts[id].parent == parent {
+                self.frames.last_mut().expect("frame").set.remove(pos);
             }
         }
+        self.insts.push(Inst { name: name.to_string(), value, reversed, parent });
+        let id = self.insts.len() - 1;
+        self.frames.last_mut().expect("frame").set.push(id);
+    }
+
+    fn ensure(&mut self, name: &str) -> usize {
+        if self.innermost(name).is_none() {
+            self.reset(name, 0, false);
+        }
+        let pos = self.innermost(name).expect("instantiated");
+        self.top().set[pos]
     }
 
     /// `counter-increment: name by`.
     pub fn increment(&mut self, name: &str, by: i32) {
-        let floor = self.contained.last().copied().unwrap_or(0);
-        for frame in self.frames[floor..].iter_mut().rev() {
-            if let Some(entry) = frame.iter_mut().rev().find(|(n, _)| n == name) {
-                entry.1 = entry.1.saturating_add(by);
-                return;
-            }
-        }
-        // Inside style containment, a new counter is created there.
-        if floor > 0 {
-            self.frames[floor].push((name.to_string(), by));
-            return;
-        }
-        // No instance in scope: implicitly reset to 0 on the current frame.
-        if let Some(top) = self.frames.last_mut() {
-            top.push((name.to_string(), by));
-        }
+        let id = self.ensure(name);
+        self.insts[id].value = self.insts[id].value.saturating_add(by);
+    }
+
+    /// `counter-set: name value`.
+    pub fn set(&mut self, name: &str, value: i32) {
+        let id = self.ensure(name);
+        self.insts[id].value = value;
+    }
+
+    /// Is the innermost counter `name` reversed?
+    pub fn is_reversed(&self, name: &str) -> bool {
+        self.innermost(name).is_some_and(|p| self.insts[self.top().set[p]].reversed)
     }
 
     /// Innermost value of `name` (0 when none).
     pub fn value(&self, name: &str) -> i32 {
-        self.frames
-            .iter()
-            .rev()
-            .find_map(|f| f.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v))
-            .unwrap_or(0)
+        self.innermost(name).map_or(0, |p| self.insts[self.top().set[p]].value)
     }
 
     /// All instances of `name` in scope, outermost first (for `counters()`).
     pub fn values(&self, name: &str) -> Vec<i32> {
-        let mut out = Vec::new();
-        for frame in &self.frames {
-            for (n, v) in frame {
-                if n == name {
-                    out.push(*v);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Format a counter value in a list style.
-pub(crate) fn format_counter(value: i32, style: ListStyleType) -> String {
-    let n = value as i64;
-    match style {
-        ListStyleType::None => String::new(),
-        ListStyleType::Disc => "•".into(),
-        ListStyleType::Circle => "◦".into(),
-        ListStyleType::Square => "▪".into(),
-        ListStyleType::Decimal => n.to_string(),
-        ListStyleType::DecimalLeadingZero => {
-            if n < 0 {
-                format!("-{:02}", -n)
-            } else {
-                format!("{n:02}")
-            }
-        }
-        ListStyleType::LowerAlpha => alpha(n, false),
-        ListStyleType::UpperAlpha => alpha(n, true),
-        ListStyleType::LowerRoman => roman(n).to_lowercase(),
-        ListStyleType::UpperRoman => roman(n),
-        ListStyleType::LowerGreek => {
-            const G: [char; 24] = [
-                'α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ', 'ν', 'ξ', 'ο', 'π', 'ρ', 'σ', 'τ', 'υ', 'φ', 'χ', 'ψ', 'ω',
-            ];
-            if n <= 0 {
-                return n.to_string();
-            }
-            let mut s = Vec::new();
-            let mut k = n;
-            while k > 0 {
-                s.push(G[((k - 1) % 24) as usize]);
-                k = (k - 1) / 24;
-            }
-            s.iter().rev().collect()
-        }
-        ListStyleType::Armenian => armenian(n, 0),
-        ListStyleType::LowerArmenian => armenian(n, 0x30),
-        ListStyleType::Georgian => georgian(n),
-    }
-}
-
-/// Armenian numerals (additive, 1..=9999); `lower` is the code point offset
-/// from the capital letters. Out of range falls back to decimal.
-fn armenian(mut n: i64, lower: u32) -> String {
-    if !(1..=9999).contains(&n) {
-        return n.to_string();
-    }
-    let mut s = String::new();
-    // Values 1-9, 10-90, 100-900 and 1000-9000 map to consecutive letters from U+0531.
-    for (scale, base) in [(1000, 0x54Cu32 - 1), (100, 0x543 - 1), (10, 0x53A - 1), (1, 0x531 - 1)] {
-        let d = (n / scale) as u32;
-        n %= scale;
-        if d > 0 {
-            s.push(char::from_u32(base + d + lower).unwrap_or('?'));
+        let v: Vec<i32> = self.top().set.iter().filter(|&&i| self.insts[i].name == name).map(|&i| self.insts[i].value).collect();
+        if v.is_empty() {
+            vec![0]
+        } else {
+            v
         }
     }
-    s
-}
-
-/// Georgian numerals (additive, 1..=19999). Out of range falls back to decimal.
-fn georgian(mut n: i64) -> String {
-    if !(1..=19999).contains(&n) {
-        return n.to_string();
-    }
-    const T: [(i64, u32); 37] = [
-        (10000, 0x10F5), (9000, 0x10F0), (8000, 0x10EF), (7000, 0x10F4), (6000, 0x10EE), (5000, 0x10ED), (4000, 0x10EC), (3000, 0x10EB),
-        (2000, 0x10EA), (1000, 0x10E9), (900, 0x10E8), (800, 0x10E7), (700, 0x10E6), (600, 0x10E5), (500, 0x10E4), (400, 0x10F3),
-        (300, 0x10E2), (200, 0x10E1), (100, 0x10E0), (90, 0x10DF), (80, 0x10DE), (70, 0x10DD), (60, 0x10F2), (50, 0x10DC),
-        (40, 0x10DB), (30, 0x10DA), (20, 0x10D9), (10, 0x10D8), (9, 0x10D7), (8, 0x10F1), (7, 0x10D6), (6, 0x10D5),
-        (5, 0x10D4), (4, 0x10D3), (3, 0x10D2), (2, 0x10D1), (1, 0x10D0),
-    ];
-    let mut s = String::new();
-    for (v, c) in T {
-        while n >= v {
-            s.push(char::from_u32(c).unwrap_or('?'));
-            n -= v;
-        }
-    }
-    s
-}
-
-pub(crate) fn alpha(mut n: i64, upper: bool) -> String {
-    if n <= 0 {
-        return n.to_string();
-    }
-    let mut s = Vec::new();
-    while n > 0 {
-        let r = ((n - 1) % 26) as u8;
-        s.push(if upper { b'A' + r } else { b'a' + r });
-        n = (n - 1) / 26;
-    }
-    s.reverse();
-    String::from_utf8(s).unwrap_or_default()
-}
-
-pub(crate) fn roman(mut n: i64) -> String {
-    if n <= 0 || n >= 4000 {
-        return n.to_string();
-    }
-    const TABLE: [(i64, &str); 13] = [
-        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
-        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
-    ];
-    let mut s = String::new();
-    for (v, r) in TABLE {
-        while n >= v {
-            s.push_str(r);
-            n -= v;
-        }
-    }
-    s
 }
 
 /// Quote nesting depth for `open-quote` / `close-quote`.
@@ -254,33 +220,49 @@ mod tests {
     #[test]
     fn counter_scopes() {
         let mut c = Counters::new();
-        c.reset("s", 0); // <body counter-reset>
+        c.enter(); // body
+        c.reset("s", 0, false);
+        c.seal();
         c.enter();
         c.increment("s", 1);
+        c.seal();
         assert_eq!(c.value("s"), 1);
+        c.leave();
         c.enter(); // nested element with its own reset
-        c.reset("s", 10);
+        c.reset("s", 10, false);
         c.increment("s", 1);
+        c.seal();
         assert_eq!(c.value("s"), 11);
         assert_eq!(c.values("s"), vec![1, 11]);
         c.leave();
+        c.enter();
         c.increment("s", 1);
+        c.seal();
         assert_eq!(c.value("s"), 2);
         c.leave();
     }
 
     #[test]
-    fn formats() {
-        assert_eq!(alpha(1, false), "a");
-        assert_eq!(alpha(27, true), "AA");
-        assert_eq!(roman(1994), "MCMXCIV");
-        assert_eq!(format_counter(1, ListStyleType::LowerGreek), "α");
-        assert_eq!(format_counter(25, ListStyleType::LowerGreek), "αα");
-        assert_eq!(format_counter(11, ListStyleType::Armenian), "\u{53A}\u{531}");
-        assert_eq!(format_counter(1, ListStyleType::LowerArmenian), "\u{561}");
-        assert_eq!(format_counter(12, ListStyleType::Georgian), "\u{10D8}\u{10D1}");
-        assert_eq!(format_counter(0, ListStyleType::Georgian), "0");
-        assert_eq!(format_counter(7, ListStyleType::DecimalLeadingZero), "07");
+    fn nested_reset_is_not_passed_to_siblings() {
+        let mut c = Counters::new();
+        c.enter();
+        c.reset("c", 0, false);
+        c.seal();
+        c.enter();
+        c.increment("c", 1);
+        c.seal();
+        c.leave();
+        c.enter();
+        c.reset("c", 98, false);
+        c.increment("c", 1);
+        c.seal();
+        assert_eq!(c.value("c"), 99);
+        c.leave();
+        c.enter();
+        c.increment("c", 1);
+        c.seal();
+        assert_eq!(c.value("c"), 2);
+        c.leave();
     }
 
     #[test]

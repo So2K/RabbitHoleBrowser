@@ -5,10 +5,24 @@ use crate::computed::*;
 use crate::values;
 use rabbithole_css::Token;
 
-fn list_style(kw: Option<&[Token]>) -> ListStyleType {
-    kw.and_then(values::ident)
-        .and_then(|k| crate::cascade::list_style_type(&k))
-        .unwrap_or(ListStyleType::Decimal)
+/// The counter style argument of `counter()` / `counters()`: a name or
+/// `symbols()`.
+fn counter_style_arg(arg: Option<&Vec<&[Token]>>) -> Option<CounterStyleRef> {
+    let Some(arg) = arg else { return Some(CounterStyleRef::Type(ListStyleType::Decimal)) };
+    let [c] = arg.as_slice() else { return None };
+    match c {
+        [Token::Ident(k)] => {
+            if ["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w)) {
+                return None;
+            }
+            Some(match crate::cascade::list_style_type(k) {
+                Some(t) => CounterStyleRef::Type(t),
+                None => CounterStyleRef::Named(k.clone()),
+            })
+        }
+        _ => parse_symbols(c).map(|(system, syms)| CounterStyleRef::Symbols(system, syms)),
+        _ => None,
+    }
 }
 
 fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
@@ -57,11 +71,7 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                             [[Token::Ident(name)]] => name.clone(),
                             _ => return None,
                         };
-                        let style = match args.get(1).map(|a| a.as_slice()) {
-                            None => ListStyleType::Decimal,
-                            Some([kw]) if matches!(kw, [Token::Ident(_)]) => list_style(Some(kw)),
-                            _ => return None,
-                        };
+                        let style = counter_style_arg(args.get(1))?;
                         items.push(ContentItem::Counter(n, style));
                     }
                     "counters" => {
@@ -76,11 +86,7 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                             [[Token::String(s)]] => s.clone(),
                             _ => return None,
                         };
-                        let style = match args.get(2).map(|a| a.as_slice()) {
-                            None => ListStyleType::Decimal,
-                            Some([kw]) if matches!(kw, [Token::Ident(_)]) => list_style(Some(kw)),
-                            _ => return None,
-                        };
+                        let style = counter_style_arg(args.get(2))?;
                         items.push(ContentItem::Counters(n, sep, style));
                     }
                     "image-set" | "-webkit-image-set" => match super::background::parse_image(c, rabbithole_gfx::Color::BLACK, ctx) {
@@ -103,20 +109,70 @@ pub fn is_single_image(c: &Content) -> bool {
     matches!(c, Content::Items(items) if matches!(items.as_slice(), [ContentItem::Url(_) | ContentItem::ScaledUrl(..)]))
 }
 
+/// A valid counter name: any identifier except `none` and the CSS-wide
+/// keywords (CSS Lists 3 §4.2).
+fn counter_name(name: &str) -> bool {
+    !["none", "inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|k| name.eq_ignore_ascii_case(k))
+}
+
+fn counter_integer(c: &[Token]) -> Option<i32> {
+    match c {
+        [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
+        _ => None,
+    }
+}
+
+/// `counter-reset`: `[<name> <integer>? | reversed(<name>) <integer>?]+ | none`.
+fn parse_resets(comps: &[&[Token]]) -> Option<Vec<CounterReset>> {
+    if comps.len() == 1 && values::is_ident(comps[0], "none") {
+        return Some(Vec::new());
+    }
+    let mut out: Vec<CounterReset> = Vec::new();
+    for c in comps {
+        if let Some(n) = counter_integer(c) {
+            out.last_mut().filter(|l| l.value.is_none())?.value = Some(n);
+        } else if let [Token::Ident(name)] = c {
+            if !counter_name(name) {
+                return None;
+            }
+            out.push(CounterReset { name: name.clone(), value: None, reversed: false });
+        } else if super::fn_name(c).as_deref() == Some("reversed") {
+            let args = super::fn_args(c);
+            let name = match args.as_slice() {
+                [a] => match a.as_slice() {
+                    [[Token::Ident(name)]] if counter_name(name) => name.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            out.push(CounterReset { name, value: None, reversed: true });
+        } else {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `counter-increment` / `counter-set`: `[<name> <integer>?]+ | none`.
 fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Some(Vec::new());
     }
     let mut out: Vec<(String, i32)> = Vec::new();
+    let mut open = false;
     for c in comps {
-        if let Some(n) = values::number(c) {
-            if let Some(last) = out.last_mut() {
-                last.1 = n as i32;
-            } else {
+        if let Some(n) = counter_integer(c) {
+            if !open {
                 return None;
             }
+            out.last_mut()?.1 = n;
+            open = false;
         } else if let [Token::Ident(name)] = c {
+            if !counter_name(name) {
+                return None;
+            }
             out.push((name.clone(), default));
+            open = true;
         } else {
             return None;
         }
@@ -136,9 +192,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 _ => {}
             }
         }
-        "counter-reset" | "counter-set" => {
-            if let Some(v) = parse_counters(comps, 0) {
+        "counter-reset" => {
+            if let Some(v) = parse_resets(comps) {
                 style.counter_reset = v;
+            }
+        }
+        "counter-set" => {
+            if let Some(v) = parse_counters(comps, 0) {
+                style.counter_set = v;
             }
         }
         "counter-increment" => {
@@ -180,4 +241,23 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         _ => return false,
     }
     true
+}
+
+/// `symbols(<system>? <symbol>+)`: the system and its symbols.
+pub(crate) fn parse_symbols(c: &[Token]) -> Option<(String, Vec<String>)> {
+    if super::fn_name(c).as_deref() != Some("symbols") {
+        return None;
+    }
+    let comps = values::components(&c[1..c.len().saturating_sub(1)]);
+    let (system, rest) = match comps.first().and_then(|f| values::ident(f)) {
+        Some(k) if ["cyclic", "numeric", "alphabetic", "symbolic", "fixed"].contains(&k.as_str()) => (k, &comps[1..]),
+        _ => ("symbolic".to_string(), &comps[..]),
+    };
+    let syms: Option<Vec<String>> = rest.iter().map(|c| match c {
+        [Token::String(s)] => Some(s.clone()),
+        _ => None,
+    }).collect();
+    let syms = syms?;
+    let min = if matches!(system.as_str(), "alphabetic" | "numeric") { 2 } else { 1 };
+    (syms.len() >= min).then_some((system, syms))
 }
