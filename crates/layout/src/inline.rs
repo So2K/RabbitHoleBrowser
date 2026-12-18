@@ -1874,6 +1874,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     fn place_float(&mut self, c: usize) {
         let y = self.cur.y;
+        // A float behind one that waits for the next line waits too: floats
+        // keep their source order (CSS 2.1 §9.5.1 rule 5).
+        if !self.pending_floats.is_empty() {
+            self.pending_floats.push(c);
+            return;
+        }
         if self.cur.has_content {
             // A float met in the middle of a line goes at the top of that
             // line when it fits beside the line's content (CSS 2.1 §9.5.1);

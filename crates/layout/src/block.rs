@@ -1457,9 +1457,10 @@ impl<'a> Layouter<'a> {
                 self.align_block_contents(b, &style, h, content_h);
             }
         }
-        if explicit_h.is_some() || (h - content_h).abs() > 0.01 {
-            // A definite or clamped height separates the last child's
-            // bottom margin from ours.
+        if explicit_h.is_some() || h - content_h > 0.01 {
+            // A definite height, or one grown by `min-height`, separates the
+            // last child's bottom margin from ours (a `max-height` that cuts
+            // the contents short does not).
             b.collapsed_bottom_margin = mb;
             b.bottom_margins = Margins::of(mb).pair();
         }
