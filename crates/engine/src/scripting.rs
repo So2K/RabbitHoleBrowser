@@ -2844,6 +2844,36 @@ impl Engine {
         self.set_page_scroll(page, x, y);
     }
 
+    /// The tab is hidden or shown (`document.hidden`, `visibilityState`);
+    /// `visibilitychange` fires on the document and on its frames' documents
+    /// once they have loaded. A hidden document is also made `offscreen` by the
+    /// embedder (no animation frames, batched timers).
+    pub fn set_page_visibility(&self, page: &mut Page, hidden: bool) -> ScriptOutcome {
+        let now = self.start.elapsed().as_secs_f64() * 1000.0;
+        let mut out = ScriptOutcome::default();
+        let changed = page.script.host.as_ref().is_some_and(|h| h.set_hidden(hidden, now));
+        if changed && page.script.load_complete {
+            if let Some(mut host) = page.script.host.take() {
+                {
+                    let mut env = EngineEnv { engine: self, page };
+                    host.realm().begin_task();
+                    host.dispatch_document_event(&mut env, "visibilitychange", true);
+                    host.run_jobs(&mut env);
+                    host.realm().set_deadline(None);
+                }
+                page.script.host = Some(host);
+                out.merge(self.settle(page, false));
+            }
+        }
+        for i in 0..page.frames.children.len() {
+            if let Some(mut child) = page.frames.children[i].page.take() {
+                out.merge(self.set_page_visibility(&mut *child, hidden));
+                page.frames.children[i].page = Some(child);
+            }
+        }
+        out
+    }
+
     /// Dispatch a window-level event (`resize`, `scroll`, `hashchange`, ...).
     pub fn dispatch_window_event(&self, page: &mut Page, event_type: &str) -> ScriptOutcome {
         let Some(mut host) = page.script.host.take() else {

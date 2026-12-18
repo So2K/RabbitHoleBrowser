@@ -983,7 +983,8 @@ pub(crate) fn add_timer(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Valu
     let mut st = st.borrow_mut();
     let id = st.next_timer_id;
     st.next_timer_id += 1;
-    st.timers.push(Timer { id, due: now + delay, callback: cb, args, interval: if repeat { Some(delay.max(4.0)) } else { None } });
+    let chain = st.cur_chain;
+    st.timers.push(Timer { id, due: now + delay, callback: cb, args, interval: if repeat { Some(delay.max(4.0)) } else { None }, chain });
     id
 }
 

@@ -394,6 +394,8 @@ struct Worker {
     /// Offscreen embedded document (see `ToContent::Throttle`).
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)), allow(dead_code))]
     throttled: bool,
+    /// The document has been told it is hidden (`document.hidden`).
+    page_hidden: bool,
     scroll: (f32, f32),
     edit: Option<ControlEdit>,
     /// Inside `end_edit`: don't let script focus sync restart the edit.
@@ -543,6 +545,7 @@ impl Worker {
             view,
             active: false,
             throttled: false,
+            page_hidden: false,
             scroll: (0.0, 0.0),
             edit: None,
             ending_edit: false,
@@ -904,9 +907,18 @@ impl Worker {
     fn apply_offscreen(&mut self) {
         // A hidden embedded document is throttled even before the browser's own
         // throttle message arrives (it follows SetActive on the same route).
-        let offscreen = self.config.embedding.is_some() && (self.throttled || !self.active);
-        if let Some(page) = self.page.as_mut() {
-            page.set_offscreen(offscreen);
+        // A hidden top-level tab is throttled the same way (unless RH_BG_THROTTLE=0).
+        let hidden_tab = !self.active && bg_throttle_on();
+        let offscreen = (self.config.embedding.is_some() && (self.throttled || !self.active)) || hidden_tab;
+        let Some(page) = self.page.as_mut() else { return };
+        page.set_offscreen(offscreen);
+        if hidden_tab != self.page_hidden {
+            self.page_hidden = hidden_tab;
+            let out = self.engine.set_page_visibility(page, hidden_tab);
+            self.apply_outcome(out);
+        } else if hidden_tab {
+            // A page loaded while hidden starts out hidden (no event).
+            let _ = self.engine.set_page_visibility(page, true);
         }
     }
 
@@ -5028,6 +5040,18 @@ const ANIM_QUIET_MS: f64 = 100.0;
 fn fake_compositor() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RH_GPU_FAKE_COMPOSITOR").is_some_and(|v| v == "1") || rabbithole_engine::tiles::opt_in("FAKECOMP"))
+}
+
+/// Background tabs are throttled like in other browsers (`RH_BG_THROTTLE=0`
+/// or `debug.rabbithole.bgthrottle=0` turns it off).
+fn bg_throttle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("RH_BG_THROTTLE").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.bgthrottle")).filter(|p| !p.is_empty()));
+        v.as_deref() != Some("0")
+    })
 }
 
 fn anim_throttle_off() -> bool {

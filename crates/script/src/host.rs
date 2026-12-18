@@ -57,6 +57,9 @@ pub struct Timer {
     pub callback: Value,
     pub args: Vec<Value>,
     pub interval: Option<f64>,
+    /// Nesting of timers set from timer callbacks (`setInterval` counts each
+    /// run); intensive throttling applies to long chains.
+    pub chain: u32,
 }
 
 pub struct RafCallback {
@@ -142,6 +145,15 @@ pub struct HostState {
     pub throttled: bool,
     /// Earliest time (ms) the next batch of timers may run while throttled.
     pub timer_gate: f64,
+    /// The document's top-level tab is in the background (`document.hidden`).
+    pub hidden: bool,
+    /// When (ms) the document became hidden; intensive throttling starts
+    /// [`crate::INTENSIVE_AFTER_MS`] later.
+    pub hidden_since: f64,
+    /// Earliest time (ms) the next long-chained timer may run under intensive throttling.
+    pub intensive_gate: f64,
+    /// Chain count the timers created by the running timer callback get.
+    pub cur_chain: u32,
     /// Until this time (ms) an incoming message keeps the document unthrottled.
     pub grace_until: f64,
     /// Time (ms) of the last `run_timers` call.

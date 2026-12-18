@@ -24,6 +24,15 @@ pub struct MediaState {
     voices: HashMap<u32, rabbithole_media::AudioSink>,
     /// Last video frame serial painted per player.
     frame_serials: HashMap<u32, u64>,
+    /// What the page asked of each player (audibility).
+    flags: HashMap<u32, PlayFlags>,
+}
+
+/// Whether a player is heard: set by play/pause and volume calls.
+struct PlayFlags {
+    playing: bool,
+    muted: bool,
+    volume: f64,
 }
 
 fn is_media_tag(t: &str) -> bool {
@@ -336,6 +345,7 @@ fn media_destroy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let id = id_arg(realm, args, 0)?;
     let p = with_media(|m| {
         m.frame_serials.remove(&id);
+        m.flags.remove(&id);
         m.players.remove(&id)
     });
     drop(p);
@@ -399,16 +409,27 @@ fn with_player(realm: &mut Realm, args: &[Value], f: impl FnOnce(&Player, &[f64]
 }
 
 fn media_play(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    set_flags(realm, args, |f, _| f.playing = true);
     with_player(realm, args, |p, _| p.play())
 }
 fn media_pause(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    set_flags(realm, args, |f, _| f.playing = false);
     with_player(realm, args, |p, _| p.pause())
+}
+fn set_flags(realm: &mut Realm, args: &[Value], f: impl FnOnce(&mut PlayFlags, &[f64])) {
+    let Ok(id) = id_arg(realm, args, 0) else { return };
+    let nums: Vec<f64> = args.iter().skip(1).map(|a| realm.to_number(a.clone()).unwrap_or(0.0)).collect();
+    with_media(|m| f(m.flags.entry(id).or_insert(PlayFlags { playing: false, muted: false, volume: 1.0 }), &nums));
 }
 fn media_seek(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     with_player(realm, args, |p, n| p.seek(n.first().copied().unwrap_or(0.0)))
 }
 /// `mediaVolume(id, volume, muted)`
 fn media_volume(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    set_flags(realm, args, |f, n| {
+        f.volume = n.first().copied().unwrap_or(1.0);
+        f.muted = n.get(1).copied().unwrap_or(0.0) != 0.0;
+    });
     with_player(realm, args, |p, n| {
         p.set_volume(n.first().copied().unwrap_or(1.0));
         p.set_muted(n.get(1).copied().unwrap_or(0.0) != 0.0);
@@ -840,9 +861,25 @@ impl HostState {
     /// Throttling applies to a loaded document that is not playing media and
     /// waits for no fetch, XHR or socket.
     pub(crate) fn throttling(&self) -> bool {
-        self.throttled && self.ready_state == "complete" && !self.media_active()
-            && self.pending_fetches.is_empty() && self.pending_fetch_reads.is_empty()
-            && self.pending_script_fetches.is_empty() && self.sockets_idle()
+        // A hidden tab keeps its timers batched while a request is out (the
+        // network is polled separately); an embedded frame waits for it.
+        let net_idle = self.hidden || (self.pending_fetches.is_empty() && self.pending_fetch_reads.is_empty()
+            && self.pending_script_fetches.is_empty());
+        self.throttled && self.ready_state == "complete" && !self.media_audible() && net_idle && self.sockets_idle()
+    }
+
+    /// Intensive throttling: hidden for long enough (never for an embedded frame that is only far away).
+    pub(crate) fn intensive_at(&self, now_ms: f64) -> bool {
+        self.hidden && now_ms - self.hidden_since >= crate::INTENSIVE_AFTER_MS
+    }
+
+    /// Sound may be coming out: a Web Audio voice, or a playing, unmuted
+    /// player with an audio track. Muted and video-only players are not
+    /// heard, so they do not keep a document from being throttled.
+    pub fn media_audible(&self) -> bool {
+        !self.media.voices.is_empty() || self.media.players.iter().any(|(id, p)| {
+            self.media.flags.get(id).is_some_and(|f| f.playing && !f.muted && f.volume > 0.0) && p.status().has_audio
+        })
     }
 
     /// [`Self::throttling`], except for a short while after a message arrived.
