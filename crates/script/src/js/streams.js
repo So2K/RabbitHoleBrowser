@@ -494,7 +494,7 @@
     };
     const isOrBecomesClosed = (stream, promise, action) => {
       if (stream[S].state === 'closed') action();
-      else uponPromise(promise, action);
+      else uponPromise(promise, action, noop);
     };
     isOrBecomesErrored(source, reader[S].closed.promise, (storedError) => {
       if (!preventAbort) shutdownWithAction(() => wsAbort(dest, storedError), true, storedError);
