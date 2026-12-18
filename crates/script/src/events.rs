@@ -1976,6 +1976,12 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
+    if crate::csp::blocks_inline_handler(realm, n, &body) {
+        // Blocked handlers stay uncompiled (and unreported again) until
+        // the attribute changes.
+        state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
+        return None;
+    }
     let src = if window_error {
         format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
     } else {

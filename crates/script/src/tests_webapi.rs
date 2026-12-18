@@ -5069,6 +5069,26 @@ fn csp_unsafe_eval_governs_string_compilation() {
     assert_eq!(result_of(html, "window.result = eval('1 + 1') + new Function('return 3')();"), "'5'");
 }
 
+/// WebAssembly compilation needs 'unsafe-eval' or 'wasm-unsafe-eval' under
+/// a policy with script-src (CompileError and a `wasm-eval` violation).
+#[test]
+fn csp_wasm_unsafe_eval_governs_webassembly_compilation() {
+    let script = r#"
+        const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.blockedURI));
+        let sync;
+        try { new WebAssembly.Module(bytes); sync = 'ok'; } catch (e) { sync = e instanceof WebAssembly.CompileError ? 'CompileError' : e.name; }
+        WebAssembly.compile(bytes).then(() => log.push('async ok'), e => log.push('async ' + (e instanceof WebAssembly.CompileError)));
+        window.result = log;
+        Promise.resolve().then(() => Promise.resolve()).then(() => { log.unshift(sync); });
+    "#;
+    let blocked = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'\"></head>";
+    assert_eq!(result_of(blocked, script), "'CompileError,wasm-eval,wasm-eval,async true'");
+    let allowed = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'\"></head>";
+    assert_eq!(result_of(allowed, script), "'ok,async ok'");
+}
+
 /// Content Security Policy from <meta>: script-src blocks a cross-origin
 /// script element and connect-src a fetch, each with a
 /// securitypolicyviolation event; same-origin requests are not reported.
@@ -5106,6 +5126,58 @@ fn csp_style_attribute_set_by_script_is_refused_and_reported() {
         window.result = log;
     "#);
     assert_eq!(out, "'style-src-attr style-src-attr inline,color: red,0,1,blue'");
+}
+
+/// Inline event handler attributes are governed by `script-src-attr`: an
+/// inline handler is not compiled under `script-src 'self'` (reported once,
+/// with a sample under `'report-sample'`), a nonce never allows one and
+/// `'unsafe-inline'` does.
+#[test]
+fn csp_inline_event_handlers_follow_script_src_attr() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline' 'nonce-abc'; script-src-attr 'self' 'report-sample'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.violatedDirective, e.blockedURI, e.sample, e.target.id].join(' ')));
+        window.ran = 0;
+        const a = document.createElement('a');
+        a.id = 'a';
+        a.setAttribute('onclick', 'window.ran++');
+        document.body.appendChild(a);
+        a.click();
+        a.click();
+        window.result = log.join(',') + '|' + window.ran;
+    "#);
+    assert_eq!(out, "'script-src-attr inline window.ran++ a|0'");
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'unsafe-inline'\"></head>";
+    let out = result_of(html, r#"
+        window.ran = 0;
+        const a = document.createElement('a');
+        a.setAttribute('onclick', 'window.ran++');
+        document.body.appendChild(a);
+        a.click();
+        window.result = window.ran;
+    "#);
+    assert_eq!(out, "'1'");
+}
+
+/// A script element with an attribute containing "<script" is not
+/// nonceable: its nonce does not allow it.
+#[test]
+fn csp_nonce_is_ignored_on_elements_with_injected_markup_attributes() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-abc'\"></head>";
+    let out = result_of(html, r#"
+        window.ran = [];
+        const mk = (extra) => {
+            const s = document.createElement('script');
+            s.setAttribute('nonce', 'abc');
+            if (extra) s.setAttribute('data-x', extra);
+            s.textContent = 'window.ran.push(' + JSON.stringify(extra || 'plain') + ')';
+            document.head.appendChild(s);
+        };
+        mk(''); mk('<script'); mk('a<STYLE b'); mk('x<link');
+        window.result = window.ran.join();
+    "#);
+    assert_eq!(out, "'plain'");
 }
 
 /// CSP violations reach ReportingObservers as `csp-violation` reports; the

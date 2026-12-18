@@ -653,6 +653,11 @@ mod stats {
 }
 
 fn compile_bytes(realm: &mut Realm, bytes: &[u8]) -> JsResult<Rc<CompiledModule>> {
+    // HostEnsureCanCompileWasmBytes: a Content Security Policy without
+    // 'unsafe-eval' or 'wasm-unsafe-eval' refuses with a CompileError.
+    if realm.ensure_can_compile_strings("wasm", "").is_err() {
+        return Err(wasm_error(realm, 0, "WebAssembly.Module(): Refused to compile or instantiate WebAssembly module because 'unsafe-eval' or 'wasm-unsafe-eval' is not an allowed source of script in the Content Security Policy."));
+    }
     let t0 = std::time::Instant::now();
     let r = CompiledModule::new(bytes);
     if stats::enabled() {

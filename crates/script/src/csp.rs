@@ -25,7 +25,7 @@ fn policies_before(before: Option<rabbithole_dom::NodeId>) -> Vec<Policy> {
     let (url, headers) = with_env(|env| (env.document_url(), env.csp_headers()));
     // An about:srcdoc document's 'self' is its creator's (its fallback
     // base URL).
-    let url = if url.scheme == "about" && url.path == "srcdoc" { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
+    let url = if url.scheme == "about" && matches!(url.path.as_str(), "srcdoc" | "blank") { Some(with_env(|env| env.base_url())).filter(|b| b.is_http()).unwrap_or(url) } else { url };
     let mut out: Vec<Policy> = headers.iter().flat_map(|(value, report_only)| csp::parse_header(value, &url, *report_only)).collect();
     // <meta http-equiv> policies count only as children of <head>.
     let metas: Vec<String> = with_doc(0, |doc| {
@@ -192,6 +192,26 @@ pub(crate) fn report_violation(realm: &mut Realm, violation: &Violation, blocked
     report(realm, violation, blocked, None);
 }
 
+/// The element's nonce unless the element is not nonceable (CSP3 §6.7.3.2
+/// "Is element nonceable?"): a script or style element with an attribute
+/// whose name or value contains "<script", "<style" or "<link" could have
+/// been produced by markup injection swallowing a nonced element.
+fn nonceable_nonce(n: NodeRef) -> Option<String> {
+    let nonce = crate::reflect::element_nonce(n)?;
+    let tainted = with_doc(n.doc, |doc| {
+        doc.element(n.node).is_some_and(|el| {
+            el.attrs.iter().any(|(name, value)| {
+                let hit = |t: &str| {
+                    let t = t.to_ascii_lowercase();
+                    t.contains("<script") || t.contains("<style") || t.contains("<link")
+                };
+                hit(name) || hit(value)
+            })
+        })
+    });
+    (!tainted).then_some(nonce)
+}
+
 /// Check an external `<script>` element's request for `url` (its nonce
 /// and integrity attributes count, see `csp::check_script_element`).
 pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, parser_inserted: bool, redirected: bool) -> bool {
@@ -199,7 +219,7 @@ pub(crate) fn blocks_script_element(realm: &mut Realm, n: NodeRef, url: &Url, pa
     if policies.is_empty() {
         return false;
     }
-    let nonce = crate::reflect::element_nonce(n);
+    let nonce = nonceable_nonce(n);
     let integrity = with_doc(n.doc, |doc| doc.attr(n.node, "integrity").map(str::to_owned));
     let violations = csp::check_script_element(&policies, url, nonce.as_deref(), integrity.as_deref(), parser_inserted, redirected);
     let blocked = violations.iter().any(|v| !v.report_only);
@@ -217,7 +237,7 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     if policies.is_empty() {
         return false;
     }
-    let nonce = crate::reflect::element_nonce(n);
+    let nonce = nonceable_nonce(n);
     let hash = |alg: &str| digest_base64(alg, source.as_bytes());
     // 'strict-dynamic' trusts scripts that trusted scripts insert, inline
     // ones included (WebAppSec CSP §8.2): such a policy allows a script
@@ -230,7 +250,25 @@ pub(crate) fn blocks_inline_script(realm: &mut Realm, n: NodeRef, source: &str, 
     let violations = csp::check_inline(&policies, "script-src-elem", nonce.as_deref(), &hash);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report_inline(realm, v, n);
+        report_inline(realm, v, n, source);
+    }
+    blocked
+}
+
+/// Check an inline event handler attribute (`onclick="..."`, `script-src-attr`)
+/// before it is compiled: its nonce never counts, hashes count only with
+/// `'unsafe-hashes'`. Reports violations at `n`; returns whether it must
+/// not be compiled.
+pub(crate) fn blocks_inline_handler(realm: &mut Realm, n: NodeRef, source: &str) -> bool {
+    let policies = policies();
+    if policies.is_empty() {
+        return false;
+    }
+    let hash = |alg: &str| digest_base64(alg, source.as_bytes());
+    let violations = csp::check_inline(&policies, "script-src-attr", None, &hash);
+    let blocked = violations.iter().any(|v| !v.report_only);
+    for v in &violations {
+        report_inline(realm, v, n, source);
     }
     blocked
 }
@@ -255,12 +293,12 @@ pub(crate) fn blocks_inline_style(realm: &mut Realm, n: NodeRef, effective: &str
     if policies.is_empty() {
         return false;
     }
-    let nonce = if effective == "style-src-elem" { crate::reflect::element_nonce(n) } else { None };
+    let nonce = if effective == "style-src-elem" { nonceable_nonce(n) } else { None };
     let hash = |alg: &str| digest_base64(alg, source.as_bytes());
     let violations = csp::check_inline(&policies, effective, nonce.as_deref(), &hash);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
-        report_inline(realm, v, n);
+        report_inline(realm, v, n, source);
     }
     blocked
 }
@@ -272,7 +310,7 @@ pub(crate) fn blocks_style_link(realm: &mut Realm, n: NodeRef, url: &Url) -> boo
     if policies.is_empty() {
         return false;
     }
-    let nonce = crate::reflect::element_nonce(n);
+    let nonce = nonceable_nonce(n);
     let violations = csp::check_style_element(&policies, url, nonce.as_deref(), false);
     let blocked = violations.iter().any(|v| !v.report_only);
     for v in &violations {
@@ -281,10 +319,26 @@ pub(crate) fn blocks_style_link(realm: &mut Realm, n: NodeRef, url: &Url) -> boo
     blocked
 }
 
-fn report_inline(realm: &mut Realm, violation: &Violation, n: NodeRef) {
+fn report_inline(realm: &mut Realm, violation: &Violation, n: NodeRef, source: &str) {
     let inline = Url::parse_absolute("about:inline");
     if let Some(u) = inline {
-        report_with_uri(realm, violation, &u, "inline", "", Some(n));
+        let sample = violation_sample(violation, source);
+        report_with_uri(realm, violation, &u, "inline", &sample, Some(n));
+    }
+}
+
+/// The report's sample: the first 40 characters of the blocked `source`
+/// when the violated directive lists `'report-sample'` (CSP3 §2.4.2).
+fn violation_sample(violation: &Violation, source: &str) -> String {
+    let wanted = policies()
+        .iter()
+        .find(|p| p.serialized == violation.original_policy && p.report_only == violation.report_only)
+        .and_then(|p| p.directive(&violation.violated_directive).map(|l| l.iter().any(|e| e.eq_ignore_ascii_case("'report-sample'"))))
+        .unwrap_or(false);
+    if wanted {
+        source.chars().take(40).collect()
+    } else {
+        String::new()
     }
 }
 
@@ -582,23 +636,31 @@ fn allows_eval(list: &[String], source: &str, trusted_types: bool) -> bool {
 /// whose script-src lacks `'unsafe-eval'`, report a violation (blocked
 /// URI "eval", a sample with `'report-sample'`) and refuse enforced ones
 /// with an EvalError. Without such a policy, one cached flag test.
-pub(crate) fn ensure_can_compile_strings(realm: &mut Realm, _kind: &str, source: &str) -> rabbithole_js::JsResult<()> {
+pub(crate) fn ensure_can_compile_strings(realm: &mut Realm, kind: &str, source: &str) -> rabbithole_js::JsResult<()> {
     if !csp_flags().eval {
         return Ok(());
     }
+    let wasm = kind == "wasm";
     let mut blocked = false;
     let trusted_types = trusted_types_required();
     for p in policies() {
         let Some(list) = eval_list(&p) else { continue };
-        if allows_eval(list, source, trusted_types) {
+        // WebAssembly compilation: 'wasm-unsafe-eval' suffices.
+        if wasm && (allows_all_eval(list, false) || list.iter().any(|e| e.eq_ignore_ascii_case("'wasm-unsafe-eval'"))) {
+            continue;
+        }
+        if !wasm && allows_eval(list, source, trusted_types) {
             continue;
         }
         let name = if p.directive("script-src").is_some() { "script-src" } else { "default-src" };
         let violation = Violation { effective_directive: "script-src".into(), violated_directive: name.into(), original_policy: p.serialized.clone(), report_only: p.report_only };
         let sample: String = if list.iter().any(|e| e.eq_ignore_ascii_case("'report-sample'")) { source.chars().take(40).collect() } else { String::new() };
         let url = with_env(|env| env.document_url());
-        report_with_uri(realm, &violation, &url, "eval", &sample, None);
+        report_with_uri(realm, &violation, &url, if wasm { "wasm-eval" } else { "eval" }, &sample, None);
         blocked |= !p.report_only;
+    }
+    if blocked && wasm {
+        return Err(realm.new_error("EvalError", "Refused to compile WebAssembly: 'wasm-unsafe-eval' is not an allowed source of script in the Content Security Policy."));
     }
     if blocked {
         return Err(realm.new_error("EvalError", "Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source of script in the Content Security Policy."));
