@@ -4,7 +4,7 @@
 use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
-use crate::{DefaultAction, DispatchResult, EventDetail, EventInit};
+use crate::{DefaultAction, DispatchResult, EventDetail, EventInit, NO_BUTTON};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, SymbolId, Value, ALL, CONFIGURABLE, ENUMERABLE, HIDDEN};
 use std::rc::Rc;
@@ -95,7 +95,7 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
     }
     // Detail fields as own data properties.
     let wheel = match &init.detail {
-        Some(EventDetail::Wheel { x, y, dx, dy, ctrl, shift, alt, meta }) => Some((EventDetail::Mouse { x: *x, y: *y, button: 0, ctrl: *ctrl, shift: *shift, alt: *alt, meta: *meta }, *dx, *dy)),
+        Some(EventDetail::Wheel { x, y, dx, dy, ctrl, shift, alt, meta }) => Some((EventDetail::Mouse { x: *x, y: *y, button: 0, buttons: 0, ctrl: *ctrl, shift: *shift, alt: *alt, meta: *meta }, *dx, *dy)),
         _ => None,
     };
     if let Some((_, dx, dy)) = &wheel {
@@ -113,8 +113,8 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
         None => init.detail.as_ref(),
     };
     match detail {
-        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta })
-        | Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, .. }) => {
+        Some(EventDetail::Mouse { x, y, button, buttons, ctrl, shift, alt, meta })
+        | Some(EventDetail::MouseClick { x, y, button, buttons, ctrl, shift, alt, meta, .. }) => {
             let count = match detail { Some(EventDetail::MouseClick { count, .. }) => *count as f64, _ => 1.0 };
             let (sx, sy) = with_env(|env| env.scroll());
             for (k, v) in [
@@ -130,8 +130,8 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
                 ("offsetY", Value::Number(0.0)),
                 ("movementX", Value::Number(0.0)),
                 ("movementY", Value::Number(0.0)),
-                ("button", Value::Number(*button as f64)),
-                ("buttons", Value::Number(if wheel.is_some() { 0.0 } else if *button == 0 { 1.0 } else if *button == 1 { 4.0 } else { 2.0 })),
+                ("button", Value::Number(if *button == NO_BUTTON { -1.0 } else { *button as f64 })),
+                ("buttons", Value::Number(*buttons as f64)),
                 ("ctrlKey", Value::Bool(*ctrl)),
                 ("shiftKey", Value::Bool(*shift)),
                 ("altKey", Value::Bool(*alt)),
@@ -146,6 +146,9 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
                 ("pressure", Value::Number(0.5)),
             ] {
                 realm.define_property(id, k, v, ACC);
+            }
+            if matches!(detail, Some(EventDetail::MouseClick { count: 0, .. })) && matches!(ty, "click" | "auxclick") {
+                mark_not_from_pointer(realm, id);
             }
         }
         Some(EventDetail::Key { key, code, ctrl, shift, alt, meta, repeat }) => {
@@ -1426,7 +1429,7 @@ fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, event_type
 fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
     match &init.detail {
         Some(EventDetail::Mouse { .. }) | Some(EventDetail::MouseClick { .. }) => {
-            if ty.starts_with("pointer") || matches!(ty, "contextmenu" | "gotpointercapture" | "lostpointercapture") {
+            if ty.starts_with("pointer") || matches!(ty, "click" | "auxclick" | "contextmenu" | "gotpointercapture" | "lostpointercapture") {
                 "PointerEvent"
             } else if ty == "wheel" {
                 "WheelEvent"
@@ -2705,18 +2708,35 @@ pub(crate) fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
 /// `element.click()` (HTML §6.3.3): fire a synthetic click (activation
 /// runs in the dispatch) unless the element is a disabled form control or
 /// its click is already in progress.
+/// A click no pointing device made: reserved pointerId, empty pointerType,
+/// no click count.
+fn mark_not_from_pointer(realm: &mut Realm, eid: ObjectId) {
+    for (k, v) in [
+        ("pointerId", Value::Number(-1.0)),
+        ("pointerType", Value::str("")),
+        ("isPrimary", Value::Bool(false)),
+        ("detail", Value::Number(0.0)),
+        ("width", Value::Number(0.0)),
+        ("height", Value::Number(0.0)),
+        ("pressure", Value::Number(0.0)),
+    ] {
+        realm.define_property(eid, k, v, ACC);
+    }
+}
+
 pub(crate) fn synthetic_click(realm: &mut Realm, n: NodeRef) {
     let disabled = with_doc(n.doc, |doc| doc.element(n.node).map(|e| matches!(e.tag.as_str(), "input" | "button" | "select" | "textarea" | "fieldset" | "optgroup" | "option") && e.attr("disabled").is_some()).unwrap_or(false));
     if disabled || CLICK_IN_PROGRESS.with(|c| c.borrow().contains(&n)) {
         return;
     }
     CLICK_IN_PROGRESS.with(|c| c.borrow_mut().push(n));
-    let init = EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 0.0, y: 0.0, button: 0, ctrl: false, shift: false, alt: false, meta: false }) };
+    let init = EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 0.0, y: 0.0, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false }) };
     let class = event_class_for("click", &init);
     let eid = create_event(realm, class, "click", &init, false);
     if let Some(d) = realm.host_data_mut::<EventData>(eid) {
         d.composed = true;
     }
+    mark_not_from_pointer(realm, eid);
     dispatch_object(realm, TargetKey::Node(n), eid, None);
     CLICK_IN_PROGRESS.with(|c| c.borrow_mut().retain(|x| *x != n));
 }

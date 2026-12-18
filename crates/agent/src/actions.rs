@@ -478,7 +478,7 @@ pub fn double_click_at(engine: &Engine, page: &mut Page, requested: NodeId, x: f
                 result.stopped = Some("the target became disabled after click"); break;
             }
             let init = EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::MouseClick {
-                x, y, button: 0, ctrl: false, shift: false, alt: false, meta: false, count: 2,
+                x, y, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false, count: 2,
             }) };
             merge(&mut result.outcome, engine.dispatch_event(page, clicked.unwrap(), "dblclick", init));
             result.request = click_request(engine, page, ClickAction::None, &mut result.outcome);

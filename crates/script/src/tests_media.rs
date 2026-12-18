@@ -550,7 +550,7 @@ fn hidden_tab_parks_a_muted_video_and_resumes_it_with_the_page_still_playing() {
 
 fn click_at(env: &mut MockEnv, host: &mut ScriptHost, node: rabbithole_dom::NodeId, x: f32, y: f32) -> crate::DispatchResult {
     use crate::{EventDetail, EventInit};
-    host.dispatch_event(env, node, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x, y, button: 0, ctrl: false, shift: false, alt: false, meta: false }) })
+    host.dispatch_event(env, node, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x, y, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false }) })
 }
 
 /// A blocked autoplay video inside a link, the click-through structure of a

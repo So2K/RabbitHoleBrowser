@@ -683,7 +683,7 @@ fn events_bubbling_capture_and_default() {
     );
     assert_eq!(out, vec!["ready"]);
     let btn = find(&env, "button");
-    let r = host.dispatch_event(&mut env, btn, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 1.0, y: 2.0, button: 0, ctrl: false, shift: false, alt: false, meta: false }) });
+    let r = host.dispatch_event(&mut env, btn, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 1.0, y: 2.0, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false }) });
     assert!(r.default_prevented);
     assert!(r.handled);
     let order = run(&mut env, &mut host, "console.log(order.join(','), window.inlineRan)");
