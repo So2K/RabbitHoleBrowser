@@ -191,8 +191,7 @@ impl crate::Engine {
         let rtl = style.direction == Direction::Rtl;
         let shift = (offset.0 - origin.0, offset.1 - origin.1);
 
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
+        let mut areas: Vec<(AreaAxis, AreaAxis)> = Vec::new();
         for d in page.doc.descendants(scan_root) {
             if d == html {
                 continue;
@@ -211,8 +210,7 @@ impl crate::Engine {
             let Some(r) = page.layout_rect_of(d) else { continue };
             let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
             let (x, y) = (r.x + shift.0, r.y + shift.1);
-            xs.push(AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax });
-            ys.push(AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay });
+            areas.push((AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax }, AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay }));
         }
         let dx = to.0.clamp(0.0, max.0);
         let dy = to.1.clamp(0.0, max.1);
@@ -220,14 +218,36 @@ impl crate::Engine {
         for v in [port_w, port_h, pl, pt, max.0, max.1] {
             v.to_bits().hash(&mut hasher);
         }
-        for list in [&xs, &ys] {
-            for a in list.iter() {
+        for (ax, ay) in &areas {
+            for a in [ax, ay] {
                 (a.lo.to_bits(), a.hi.to_bits(), a.align as u8).hash(&mut hasher);
             }
         }
         let sig = hasher.finish();
-        let nx = if snap_x { snap_axis(dx, max.0, port_w, pl, &xs, mandatory) } else { dx };
-        let ny = if snap_y { snap_axis(dy, max.1, port_h, pt, &ys, mandatory) } else { dy };
+        // The areas of one axis; with a position on the other axis, only the
+        // areas visible in the snapport there.
+        let overlaps = |a: &AreaAxis, pos: f32, pad: f32, port: f32| a.hi > pos + pad && a.lo < pos + pad + port;
+        let axis_list = |on_x: bool, cross: Option<f32>| -> Vec<AreaAxis> {
+            let all = || areas.iter().map(|(ax, ay)| if on_x { *ax } else { *ay }).collect::<Vec<_>>();
+            let Some(p) = cross else { return all() };
+            let seen: Vec<AreaAxis> = areas
+                .iter()
+                .filter(|(ax, ay)| if on_x { overlaps(ay, p, pt, port_h) } else { overlaps(ax, p, pl, port_w) })
+                .map(|(ax, ay)| if on_x { *ax } else { *ay })
+                .collect();
+            if seen.iter().any(|a| a.align != Align::None) { seen } else { all() }
+        };
+        let (nx, ny) = if snap_x && snap_y {
+            let x1 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory);
+            let y1 = snap_axis(dy, max.1, port_h, pt, &axis_list(false, Some(x1)), mandatory);
+            let x2 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, Some(y1)), mandatory);
+            (x2, y1)
+        } else {
+            (
+                if snap_x { snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory) } else { dx },
+                if snap_y { snap_axis(dy, max.1, port_h, pt, &axis_list(false, None), mandatory) } else { dy },
+            )
+        };
         Some((sig, (nx, ny)))
     }
 }

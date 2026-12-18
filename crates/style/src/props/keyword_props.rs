@@ -318,6 +318,12 @@ pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32
     Some(parse(name, comps, px).is_some())
 }
 
+/// The canonical text of a declared value of `name` (without lengths:
+/// the properties that need them are not served), `None` when invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
+    parse(canonical(name), comps, &|_| None)
+}
+
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
 /// Returns false for other properties.
 pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
