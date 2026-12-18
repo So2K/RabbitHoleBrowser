@@ -649,6 +649,10 @@ pub struct TextDecoration {
     pub underline: bool,
     pub overline: bool,
     pub line_through: bool,
+    /// `blink` (computed value only: nothing blinks).
+    pub blink: bool,
+    /// `spelling-error` (1) or `grammar-error` (2): computed value only.
+    pub error: u8,
 }
 
 impl TextDecoration {
@@ -2481,6 +2485,11 @@ pub struct ComputedStyle {
     /// `right` (else left).
     pub text_emphasis_over: bool,
     pub text_emphasis_right: bool,
+    /// `text-emphasis-position: auto` (inherited, initial): the position
+    /// fields above then hold what `auto` resolves to (over, right).
+    pub text_emphasis_auto: bool,
+    /// `text-decoration-inset: auto`: the inset above is the UA's choice.
+    pub text_decoration_inset_auto: bool,
     /// `ruby-position: under` (inherited).
     pub ruby_under: bool,
     /// A multi-column container (`column-count` or `column-width` not
@@ -2908,6 +2917,8 @@ impl ComputedStyle {
             text_emphasis_color: None,
             text_emphasis_over: true,
             text_emphasis_right: true,
+            text_emphasis_auto: true,
+            text_decoration_inset_auto: false,
             ruby_under: false,
             mix_blend_mode: 0,
             isolate: false,
@@ -3071,6 +3082,8 @@ impl ComputedStyle {
             text_emphasis_color: parent.text_emphasis_color,
             text_emphasis_over: parent.text_emphasis_over,
             text_emphasis_right: parent.text_emphasis_right,
+            text_emphasis_auto: parent.text_emphasis_auto,
+            text_decoration_inset_auto: false,
             ruby_under: parent.ruby_under,
             text_wrap_balance: parent.text_wrap_balance,
             text_autospace: parent.text_autospace,

@@ -389,7 +389,7 @@ discrete_props![
     "transform-style",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
-    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "hanging-punctuation", "ime-mode",
+    "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",

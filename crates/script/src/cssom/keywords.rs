@@ -35,6 +35,32 @@ fn text_align(a: TextAlign) -> &'static str {
     }
 }
 
+fn decoration_lines(s: &ComputedStyle) -> String {
+    let d = s.text_decoration;
+    match d.error {
+        1 => return "spelling-error".into(),
+        2 => return "grammar-error".into(),
+        _ => {}
+    }
+    let parts: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through"), (d.blink, "blink")]
+        .into_iter().filter(|p| p.0).map(|p| p.1).collect();
+    if parts.is_empty() { "none".into() } else { parts.join(" ") }
+}
+
+fn emphasis_style(s: &ComputedStyle) -> String {
+    use rabbithole_style::EmphasisStyle;
+    match &s.text_emphasis_style {
+        EmphasisStyle::None => "none".into(),
+        EmphasisStyle::Custom(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
+        EmphasisStyle::Shape { open, shape } => {
+            let vertical = matches!(s.writing_mode, rabbithole_style::WritingMode::VerticalRl | rabbithole_style::WritingMode::VerticalLr);
+            let shape = if *shape == 0 { if vertical { 5 } else { 2 } } else { *shape };
+            let name = ["", "dot", "circle", "double-circle", "triangle", "sesame"][usize::from(shape.min(5))];
+            if *open { format!("open {name}") } else { name.into() }
+        }
+    }
+}
+
 /// The computed value of `prop` when it is one of these properties.
 pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::{FlexWrap, ListStylePosition, Overscroll, TextOverflow, WritingMode};
@@ -123,7 +149,46 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 .into_iter().filter(|p| p.0).map(|p| p.1).collect();
             if parts.is_empty() { "auto".into() } else { parts.join(" ") }
         }
+        "text-emphasis-position" if s.text_emphasis_auto => "auto".into(),
         "text-emphasis-position" => format!("{}{}", if s.text_emphasis_over { "over" } else { "under" }, if s.text_emphasis_right { "" } else { " left" }),
+        "text-emphasis-style" => emphasis_style(s),
+        "text-emphasis" => format!("{} {}", emphasis_style(s), color_css(s.text_emphasis_color.unwrap_or(s.color))),
+        "text-decoration-line" => decoration_lines(s),
+        "text-decoration" => {
+            let mut parts = Vec::new();
+            let lines = decoration_lines(s);
+            if lines != "none" {
+                parts.push(lines);
+            }
+            let style = kebab(s.text_decoration_style);
+            if style != "solid" {
+                parts.push(style);
+            }
+            if s.text_decoration_thickness_from_font {
+                parts.push("from-font".into());
+            } else if let Some(t) = s.text_decoration_thickness {
+                parts.push(super::px(t));
+            }
+            if let Some(c) = s.text_decoration_color {
+                parts.push(color_css(c));
+            }
+            if parts.is_empty() { "none".into() } else { parts.join(" ") }
+        }
+        "text-decoration-thickness" => if s.text_decoration_thickness_from_font {
+            "from-font".into()
+        } else {
+            s.text_decoration_thickness.map_or_else(|| "auto".into(), super::px)
+        },
+        "text-underline-offset" => match s.text_underline_offset {
+            rabbithole_style::UnderlineOffset::Auto => "auto".into(),
+            rabbithole_style::UnderlineOffset::Px(v) => super::px(v),
+            rabbithole_style::UnderlineOffset::Percent(p) => format!("{p}%"),
+        },
+        "text-decoration-inset" if s.text_decoration_inset_auto => "auto".into(),
+        "text-decoration-inset" => {
+            let (a, b) = (super::position_css(&s.text_decoration_inset.0), super::position_css(&s.text_decoration_inset.1));
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
         "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),

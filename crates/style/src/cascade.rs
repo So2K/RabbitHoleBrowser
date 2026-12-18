@@ -3432,6 +3432,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-emphasis-position" => {
             to.text_emphasis_over = from.text_emphasis_over;
             to.text_emphasis_right = from.text_emphasis_right;
+            to.text_emphasis_auto = from.text_emphasis_auto;
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
         "text-wrap-style" => to.text_wrap_balance = from.text_wrap_balance,
@@ -3485,7 +3486,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "interpolate-size" => to.interpolate_size_keywords = from.interpolate_size_keywords,
         "widows" => to.widows = from.widows,
         "text-underline-position" => to.text_underline_position = from.text_underline_position,
-        "text-decoration-inset" => to.text_decoration_inset = from.text_decoration_inset,
+        "text-decoration-inset" => {
+            to.text_decoration_inset = from.text_decoration_inset;
+            to.text_decoration_inset_auto = from.text_decoration_inset_auto;
+        }
         "text-decoration-line" => to.text_decoration = from.text_decoration,
         "text-transform" => {
             to.text_transform = from.text_transform;
@@ -5658,6 +5662,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
+    }
+    if props::keyword_props::handles(name) {
+        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx)));
     }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));

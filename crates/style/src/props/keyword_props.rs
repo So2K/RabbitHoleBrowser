@@ -63,6 +63,8 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "text-decoration-skip-spaces", false, "start end";
+    33 "interactivity", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -149,6 +151,15 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
+        "text-decoration-skip-spaces" => match comps {
+            [c] => one_of(c, &["none", "all", "start", "end"])?,
+            [a, b] => match (values::ident(a)?.as_str(), values::ident(b)?.as_str()) {
+                ("start", "end") | ("end", "start") => "start end".into(),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        "interactivity" => single(comps, &["auto", "inert"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
         "hanging-punctuation" => match comps {
             [c] if values::is_ident(c, "none") => "none".into(),
@@ -282,6 +293,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
         store(style, i, Some(Rc::from(v)));
     }
     true
+}
+
+/// Whether the declared components are a valid value of `name`.
+pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
+    parse(canonical(name), comps, px).is_some()
 }
 
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).

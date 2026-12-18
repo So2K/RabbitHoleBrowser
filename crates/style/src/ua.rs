@@ -182,6 +182,8 @@ html|*[popover]:not(:popover-open):not(html|dialog[open]) { display: none; }
 html|*:popover-open { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
 html|dialog:popover-open { display: block; }
 ::backdrop { position: fixed; inset: 0; }
+:fullscreen, dialog:modal { interactivity: auto; }
+[inert] { interactivity: inert; }
 :popover-open::backdrop { pointer-events: none !important; background: transparent; }
 dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 :fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }

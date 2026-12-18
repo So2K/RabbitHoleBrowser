@@ -2407,6 +2407,43 @@ impl StyleEngine {
         self.highlight_styles(doc, opts, tree, elements, rabbithole_css::PseudoElement::Selection)
     }
 
+    /// The computed style of `node`'s highlight pseudo-element `which`
+    /// (`getComputedStyle(node, "::selection")`), inheriting through the
+    /// highlight styles of its ancestors. `None` when no rule of the chain
+    /// styles it.
+    pub fn highlight_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
+        if !self.has_pseudo_rules(which) {
+            return None;
+        }
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let empty_vars: Rc<Vars> = Vars::empty();
+        let initial = Rc::new(ComputedStyle::initial());
+        let mut chain = Vec::new();
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if doc.element(n).is_some() {
+                chain.push(n);
+            }
+            cur = doc.flat_parent(n);
+        }
+        let mut raw: Option<Rc<(ComputedStyle, Vec<String>)>> = None;
+        let mut parent: Option<NodeId> = None;
+        for &n in chain.iter().rev() {
+            let base = match &raw {
+                Some(r) => &r.0,
+                None => parent.and_then(|p| tree.get(p)).map(|s| &**s).unwrap_or(&*initial),
+            };
+            let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
+            let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which).map(Rc::new);
+            raw = own.or(raw);
+            parent = Some(n);
+        }
+        raw.map(|r| Rc::new(r.0.clone()))
+    }
+
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)
     /// styles of `elements` (originating elements of highlighted text) and
     /// their ancestors, from the styles this engine computed (`tree`).
