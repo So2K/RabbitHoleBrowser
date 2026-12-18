@@ -536,24 +536,70 @@
     });
   });
 
-  // fetchLater (deferred fetching): sent immediately on pagehide is not
-  // possible here; requests are queued and sent when the page unloads.
-  class FetchLaterResult { constructor() { ILLEGAL(); } get activated() { return this[S].activated; } }
-  tag(FetchLaterResult, 'FetchLaterResult');
-  define('FetchLaterResult', FetchLaterResult);
-  const later = [];
-  hidden(g, 'fetchLater', function fetchLater(input, init = {}) {
-    const req = new g.Request(input, init);
-    if (init.activateAfter !== undefined && init.activateAfter < 0) throw new RangeError("Failed to execute 'fetchLater' on 'Window': activateAfter must be non-negative.");
-    const r = Object.create(FetchLaterResult.prototype);
-    hidden(r, S, { activated: false });
-    const fire = () => { if (r[S].activated) return; r[S].activated = true; g.fetch(req).catch(() => {}); };
-    later.push(fire);
-    if (init.activateAfter !== undefined) setTimeout(fire, init.activateAfter);
-    if (init.signal) init.signal.addEventListener('abort', () => { r[S].activated = true; });
-    return r;
-  });
-  g.addEventListener('pagehide', () => { for (const f of later) f(); });
+  // fetchLater (deferred fetching): the request is held until its
+  // activateAfter timeout, until its signal aborts it, or until the
+  // document is discarded (the engine calls the flush hook after `unload`).
+  // Only secure-context windows have it.
+  if (g.document && g.isSecureContext && N.workerInfo() === null) {
+    class FetchLaterResult { constructor() { ILLEGAL(); } get activated() { return this[S].activated; } }
+    tag(FetchLaterResult, 'FetchLaterResult');
+    define('FetchLaterResult', FetchLaterResult);
+    const pending = new Set();
+    const trustworthy = (u) => u.protocol === 'https:' || (u.protocol === 'http:' && (
+      u.hostname === 'localhost' || u.hostname.endsWith('.localhost') || u.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(u.hostname)));
+    const send = (entry) => {
+      if (!pending.delete(entry)) return;
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      N.deferredRelease(entry.pool, entry.origin, entry.size);
+      entry.result[S].activated = true;
+      g.fetch(entry.request).catch(() => {});
+    };
+    const drop = (entry) => {
+      if (!pending.delete(entry)) return;
+      if (entry.timer !== undefined) clearTimeout(entry.timer);
+      N.deferredRelease(entry.pool, entry.origin, entry.size);
+    };
+    N.setDeferredFlushHook(() => { for (const entry of [...pending]) send(entry); });
+    hidden(g, 'fetchLater', function fetchLater(input, init = {}) {
+      if (arguments.length === 0) throw new TypeError("Failed to execute 'fetchLater' on 'Window': 1 argument required, but only 0 present.");
+      if (init === null || init === undefined) init = {};
+      if (typeof init !== 'object' && typeof init !== 'function') throw new TypeError("Failed to execute 'fetchLater' on 'Window': The provided value is not of type 'DeferredRequestInit'.");
+      let activateAfter;
+      if (init.activateAfter !== undefined) {
+        activateAfter = Number(init.activateAfter);
+        if (Number.isNaN(activateAfter)) throw new TypeError("Failed to execute 'fetchLater' on 'Window': activateAfter is not a number.");
+        if (activateAfter < 0) throw new RangeError("Failed to execute 'fetchLater' on 'Window': activateAfter must be non-negative.");
+      }
+      if (init.body && typeof init.body === 'object' && g.ReadableStream && init.body instanceof g.ReadableStream) {
+        throw new TypeError("Failed to execute 'fetchLater' on 'Window': keepalive requests cannot have a ReadableStream body.");
+      }
+      const request = new g.Request(input, { ...init, keepalive: true });
+      if (request.signal.aborted) throw request.signal.reason;
+      const url = new g.URL(request.url);
+      if (!trustworthy(url)) throw new TypeError(`Failed to execute 'fetchLater' on 'Window': ${url.protocol === 'http:' ? 'http URLs must be potentially trustworthy' : `the ${url.protocol} scheme is not supported`}.`);
+      // The size a deferred request takes from the quota: URL, headers, body and referrer.
+      let size = request.url.length;
+      let hasType = false;
+      for (const [name, value] of request.headers) { size += name.length + value.length; if (name.toLowerCase() === 'content-type') hasType = true; }
+      if (init.body !== undefined && init.body !== null) {
+        const [length, type] = N.deferredBodyInfo(init.body);
+        size += length;
+        if (!hasType && type) size += 'content-type'.length + type.length;
+      }
+      if (request.referrer && request.referrer !== 'about:client') size += request.referrer.length;
+      const [pool, left] = N.deferredReserve(url.origin, size);
+      if (left !== null) {
+        throw new g.QuotaExceededError(`Failed to execute 'fetchLater' on 'Window': the deferred request takes ${size} bytes, over the ${left} bytes of quota left.`, { requested: size, quota: left });
+      }
+      const result = Object.create(FetchLaterResult.prototype);
+      hidden(result, S, { activated: false });
+      const entry = { request, result, pool, origin: url.origin, size, timer: undefined };
+      pending.add(entry);
+      if (activateAfter !== undefined) entry.timer = setTimeout(() => send(entry), activateAfter);
+      request.signal.addEventListener('abort', () => drop(entry));
+      return result;
+    });
+  }
 
   // ------------------------------------------------------------------ XHR
   class XMLHttpRequestEventTarget extends g.EventTarget { constructor() { super(); ILLEGAL(); } }

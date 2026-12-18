@@ -11,6 +11,9 @@ pub use agent::Agent;
 mod aria;
 mod compression;
 mod cssom;
+mod deferred;
+pub const DEFERRED_TOP_LEVEL_QUOTA: usize = deferred::TOP_LEVEL_QUOTA;
+pub const DEFERRED_MINIMAL_QUOTA: usize = deferred::MINIMAL_QUOTA;
 /// The computed value of `prop` in `style`, as `getComputedStyle` would
 /// serialize it without a layout box.
 pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str) -> String {
@@ -602,6 +605,7 @@ impl ScriptHost {
             time_origin: now,
             resource_timing_hook: None,
             resource_timing_wanted: true,
+            deferred_flush_hook: None,
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
             pending_script_events: Vec::new(),
@@ -1070,11 +1074,28 @@ impl ScriptHost {
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
         let result = self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true));
+        if event_type == "unload" {
+            // The document is discarded: its deferred fetches (fetchLater)
+            // go out now, whatever the page did with its listeners.
+            self.flush_deferred_fetches(env);
+        }
         if event_type == "pagehide" && !media::page_hidden() && !std::mem::replace(&mut self.state.borrow_mut().unload_hidden, true) {
             // Unloading a visible document hides it (after pagehide, before unload).
             self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true));
         }
         result
+    }
+
+    fn flush_deferred_fetches(&mut self, env: &mut dyn HostEnv) {
+        let Some(hook) = self.state.borrow_mut().deferred_flush_hook.take() else { return };
+        self.enter(env, |realm| {
+            realm.begin_task();
+            if let Err(error) = realm.call(hook, Value::Undefined, &[]) {
+                let text = realm.error_to_string(&error);
+                host::log("error", &format!("Uncaught {text} (deferred fetches)"));
+            }
+            realm.run_jobs();
+        });
     }
 
     /// Activate a details disclosure through the normal attribute mutation path.

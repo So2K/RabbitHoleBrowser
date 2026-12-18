@@ -68,7 +68,7 @@ const POLICY_FEATURES: &[(&str, bool)] = &[
     ("fullscreen", true), ("gamepad", true), ("geolocation", true), ("gyroscope", true), ("hid", true), ("idle-detection", true),
     ("local-fonts", true), ("magnetometer", true), ("microphone", true), ("midi", true), ("payment", true),
     ("picture-in-picture", false), ("publickey-credentials-get", true), ("screen-wake-lock", true), ("serial", true),
-    ("speaker-selection", true), ("storage-access", false), ("sync-xhr", false), ("usb", true), ("web-share", true),
+    ("speaker-selection", true), ("storage-access", false), ("sync-xhr", false), ("usb", true), ("web-share", true), ("deferred-fetch", true), ("deferred-fetch-minimal", false),
     ("window-management", true), ("xr-spatial-tracking", true),
 ];
 

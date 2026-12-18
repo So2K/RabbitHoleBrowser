@@ -1448,6 +1448,23 @@ impl HostEnv for EngineEnv<'_> {
         let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
         Some((parent.frame_id, node))
     }
+    fn deferred_fetch_pool(&self) -> (u64, usize) {
+        use rabbithole_script::{DEFERRED_MINIMAL_QUOTA, DEFERRED_TOP_LEVEL_QUOTA};
+        let own = crate::frames::page_origin(self.page);
+        // Documents same-origin with the top-level one share its quota.
+        match crate::frames::ancestors().last() {
+            None => (self.page.frame_id, DEFERRED_TOP_LEVEL_QUOTA),
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            Some(&top) => {
+                let top = unsafe { &*top };
+                if !self.engine.has_remote_parent() && !self.page.frame_origin_sandboxed && crate::frames::page_origin(top) == own && own != "null" {
+                    (top.frame_id, DEFERRED_TOP_LEVEL_QUOTA)
+                } else {
+                    (self.page.frame_id, DEFERRED_MINIMAL_QUOTA)
+                }
+            }
+        }
+    }
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
         use crate::permissions_policy::{container_allows, header_allows};
         if self.engine.has_remote_parent() { return true; }
@@ -2204,7 +2221,7 @@ impl Engine {
                 rabbithole_net::Destination::Audio => "audio",
                 rabbithole_net::Destination::Video => "video",
                 _ => "other",
-            },
+            } },
             start_ms: ms(e.started),
             response_ms: ms(e.response_at),
             status: e.status,
@@ -2782,6 +2799,9 @@ impl Engine {
     /// side effects.
     pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {
         let mut out = ScriptOutcome { default_prevented, ..Default::default() };
+        if !page.script.leaving.is_empty() && page.script.host.is_some() {
+            self.unload_leaving_documents(page);
+        }
         if page.frame_depth != 0 || !page.frames.children.is_empty() {
             self.sync_page_focus(page);
         }
@@ -2799,9 +2819,6 @@ impl Engine {
                 eprintln!("[settle-engine] restyle done in {:?}", t.elapsed());
             }
             out.relayout = true;
-        if !page.script.leaving.is_empty() && page.script.host.is_some() {
-            self.unload_leaving_documents(page);
-        }
         } else if page.incr.dirty() {
             // Layout was flushed for a script query; finish the display list.
             self.relayout_only(page);
