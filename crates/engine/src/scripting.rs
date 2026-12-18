@@ -54,7 +54,7 @@ pub struct ScriptState {
     /// Documents that left this page's frames (iframe removed or replaced)
     /// and still owe their `pagehide` and `unload`: run once no script of
     /// this page is on the stack.
-    pub(crate) leaving: Vec<(Box<Page>, Vec<u64>)>,
+    pub(crate) leaving: Vec<crate::frames::LeavingDocument>,
     frame_task_scope: OnceCell<Rc<()>>,
     /// The agent of `host`'s realm, also while the host runs (taken out of
     /// `host`): same-origin frames created meanwhile join it.

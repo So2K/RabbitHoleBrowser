@@ -1086,6 +1086,14 @@ impl ScriptHost {
         result
     }
 
+    /// Does this document have anything to run when it unloads: a
+    /// `pagehide`/`unload` listener or handler, or fetchLater() requests?
+    pub fn has_unload_work(&self) -> bool {
+        let st = self.state.borrow();
+        st.deferred_flush_hook.is_some()
+            || st.listeners.get(&host::TargetKey::Window).is_some_and(|list| list.iter().any(|l| matches!(l.ty.as_str(), "pagehide" | "unload")))
+    }
+
     fn flush_deferred_fetches(&mut self, env: &mut dyn HostEnv) {
         let Some(hook) = self.state.borrow_mut().deferred_flush_hook.take() else { return };
         self.enter(env, |realm| {

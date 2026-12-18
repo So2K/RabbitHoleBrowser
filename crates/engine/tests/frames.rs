@@ -2623,3 +2623,4 @@ fn keepalive_request_from_unload_outlives_its_frame() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(recorder.paths(), ["/beacon-target"]);
 }
+

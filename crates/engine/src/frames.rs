@@ -472,7 +472,7 @@ pub(crate) struct StorageNotice {
 }
 
 #[derive(Debug, Default, Clone)]
-struct FrameEntry {
+pub(crate) struct FrameEntry {
     parent: Option<u64>,
     owner: Option<NodeId>,
     local_focus: Option<NodeId>,
@@ -482,6 +482,13 @@ struct FrameEntry {
     name: Option<String>,
     /// Only live JavaScript WindowProxies own this binding.
     proxy_documents: HashMap<Option<String>, Weak<rabbithole_script::FrameProxyDocument>>,
+}
+
+/// A document that left its frame and still has to unload.
+pub(crate) struct LeavingDocument {
+    page: Box<Page>,
+    entries: Vec<(u64, FrameEntry)>,
+    roots: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -685,6 +692,19 @@ impl FrameRegistry {
     pub fn named_child(&self, id: u64, name: &str) -> Option<u64> {
         self.entries.get(&id)?.children.iter().copied().find(|c| self.entries.get(c).and_then(|e| e.name.as_deref()) == Some(name))
     }
+    /// Copies of the registry entries of frame `id` and the frames below it.
+    fn snapshot_tree(&self, id: u64) -> Vec<(u64, FrameEntry)> {
+        let mut out = Vec::new();
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if let Some(entry) = self.entries.get(&id) {
+                pending.extend(entry.children.iter().copied());
+                out.push((id, entry.clone()));
+            }
+        }
+        out
+    }
+
     fn remove_tree(&mut self, id: u64) {
         if !self.focused.is_empty() {
             let root = self.focus_root(id);
@@ -1183,13 +1203,36 @@ impl Engine {
         self.unload_tree(child);
     }
 
+    /// Queue a document that left `page`'s frames for its `pagehide` and
+    /// `unload` (a document without scripts has nothing to run). `roots` are
+    /// the frames it took out of the registry: they are put back while the
+    /// handlers run, so these still see their frame tree.
+    fn queue_leaving(&self, page: &mut Page, child: Box<Page>, entries: Vec<(u64, FrameEntry)>, roots: Vec<u64>) {
+        // Only a document with something to run waits for its unload; the
+        // others are dropped (retired) at once.
+        fn has_unload_work(page: &Page) -> bool {
+            page.script.host.as_ref().is_some_and(|host| host.has_unload_work())
+                || !page.script.leaving.is_empty()
+                || page.frames.children.iter().any(|c| c.page.as_deref().is_some_and(has_unload_work))
+        }
+        if has_unload_work(&child) {
+            page.script.leaving.push(LeavingDocument { page: child, entries, roots });
+        }
+    }
+
     /// `pagehide` and `unload` of the documents that left `page`'s frames,
     /// queued while one of its scripts was still running.
     pub(crate) fn unload_leaving_documents(&self, page: &mut Page) {
-        for (mut child, frames) in std::mem::take(&mut page.script.leaving) {
-            self.unload_document(page, &mut child);
+        for mut leaving in std::mem::take(&mut page.script.leaving) {
+            {
+                let mut registry = self.frames.borrow_mut();
+                for (id, entry) in leaving.entries {
+                    registry.entries.insert(id, entry);
+                }
+            }
+            self.unload_document(page, &mut leaving.page);
             let mut registry = self.frames.borrow_mut();
-            for id in frames {
+            for id in leaving.roots {
                 registry.remove_tree(id);
             }
         }
@@ -1230,16 +1273,15 @@ impl Engine {
         for node in page.doc.take_detached_frame_owners() {
             let Some(index) = Self::child_index(page, node) else { continue };
             let mut frame = page.frames.children.remove(index);
-            // A document that unloads stays in the registry until then.
-            let unloads = frame.page.is_some();
-            if let Some(child) = frame.page.take() {
-                page.script.leaving.push((child, vec![frame.id]));
-            }
             {
                 let mut registry = self.frames.borrow_mut();
-                if !unloads {
-                    registry.remove_tree(frame.id);
+                let entries = registry.snapshot_tree(frame.id);
+                registry.remove_tree(frame.id);
+                drop(registry);
+                if let Some(child) = frame.page.take() {
+                    self.queue_leaving(page, child, entries, vec![frame.id]);
                 }
+                let mut registry = self.frames.borrow_mut();
                 if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
                     owner.children.retain(|&id| id != frame.id);
                 }
@@ -1326,10 +1368,10 @@ impl Engine {
         for mut c in gone {
             page.doc.untrack_frame_owner(c.node);
             if c.remote.is_some() && c.image.is_some() { page.images.remove(&c.node); }
-            match c.page.take() {
-                // Gone from the registry only after its `unload`.
-                Some(child) => page.script.leaving.push((child, vec![c.id])),
-                None => self.frames.borrow_mut().remove_tree(c.id),
+            let entries = self.frames.borrow().snapshot_tree(c.id);
+            self.frames.borrow_mut().remove_tree(c.id);
+            if let Some(child) = c.page.take() {
+                self.queue_leaving(page, child, entries, vec![c.id]);
             }
         }
         let mut reg = self.frames.borrow_mut();
@@ -2264,18 +2306,20 @@ impl Engine {
         // reach this Page through DETACHED instead of the previous Page.
         let was_initial = page.frames.children[i].initial_document;
         if let Some(old) = page.frames.children[i].page.take() {
-            let descendants: Vec<u64> = old.frames.children.iter().map(|d| d.id).collect();
+            let roots: Vec<u64> = old.frames.children.iter().map(|d| d.id).collect();
+            let mut entries = Vec::new();
+            let mut reg = self.frames.borrow_mut();
+            for &descendant in &roots {
+                entries.extend(reg.snapshot_tree(descendant));
+                reg.remove_tree(descendant);
+            }
+            drop(reg);
             if let Some(host) = page.script.host.as_mut() {
                 host.forget_frame_document(id);
             }
-            if was_initial {
-                let mut reg = self.frames.borrow_mut();
-                for descendant in descendants {
-                    reg.remove_tree(descendant);
-                }
-            } else {
+            if !was_initial {
                 // The old document unloads once no script of this page runs.
-                page.script.leaving.push((old, descendants));
+                self.queue_leaving(page, old, entries, roots);
             }
         }
         {
