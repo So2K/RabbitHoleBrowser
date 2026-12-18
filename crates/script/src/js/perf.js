@@ -429,104 +429,10 @@
   }
   tag(PerformanceObserver, 'PerformanceObserver');
 
-  // ------------------------------------------------------------ Paint Timing
-  // first-paint / first-contentful-paint: a frame is "painted" when the
-  // document first has visible, in-bounds content. Whitespace, gradients,
-  // broken images, invisible or fully transparent boxes and content that
-  // lies outside the document do not count.
-  // Paint and LCP checks run on a frame after something that may have
-  // painted changed (DOMContentLoaded, load, DOM or image changes), never
-  // on a perpetual loop; at most every 250 ms once the page is a second old.
-  const paintChecks = [];
-  let paintScheduler = () => {};
-  let frameTime = 0;
-  if (g.document && g.getComputedStyle) {
-    let scheduled = false, lastRun = 0, stopAt = 0, mo = null;
-    const run = () => {
-      scheduled = false;
-      lastRun = frameTime = nativeNow();
-      if (document.readyState === 'complete' && !stopAt) stopAt = lastRun + 30000;
-      for (let i = paintChecks.length - 1; i >= 0; i--) if (paintChecks[i]() === true) paintChecks.splice(i, 1);
-      if ((!paintChecks.length || (stopAt && lastRun > stopAt)) && mo) { mo.disconnect(); mo = null; }
-    };
-    const schedule = () => {
-      if (scheduled || !paintChecks.length) return;
-      scheduled = true;
-      const wait = nativeNow() - lastRun < 250 && lastRun > 1000 ? 250 : 0;
-      setTimeout(run, wait || 16);
-    };
-    paintScheduler = schedule;
-    document.addEventListener('DOMContentLoaded', schedule, { capture: true });
-    g.addEventListener('load', schedule, { capture: true });
-    // Images, media and stylesheets finishing, and DOM or style changes.
-    document.addEventListener('load', schedule, { capture: true });
-    if (g.MutationObserver) {
-      mo = new g.MutationObserver(schedule);
-      mo.observe(document, { childList: true, attributes: true, characterData: true, subtree: true });
-    }
-    let fpDone = false, fcpDone = false;
-    const SKIP = /^(script|style|noscript|template|head|title|meta|link|base|datalist|option)$/;
-    const emitPaint = (name, t) => record(entry(PerformancePaintTiming, { name, entryType: 'paint', startTime: t }));
-    const transparentText = (cs) => /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color);
-    const scan = () => {
-      const root = document.documentElement, body = document.body;
-      if (!root || !body) return { fp: false, fcp: false };
-      const sx = g.scrollX || 0, sy = g.scrollY || 0;
-      const dw = Math.max(root.scrollWidth, g.innerWidth || 0), dh = Math.max(root.scrollHeight, g.innerHeight || 0);
-      const okChain = new Map();
-      const shown = (el) => {
-        if (!el || el === root) return true;
-        let v = okChain.get(el);
-        if (v !== undefined) return v;
-        const cs = g.getComputedStyle(el);
-        v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse' && !(parseFloat(cs.opacity) <= 0) && shown(el.parentElement);
-        okChain.set(el, v);
-        return v;
-      };
-      const inDoc = (r) => r.width > 0 && r.height > 0 && r.right + sx > 0 && r.bottom + sy > 0 && r.left + sx < dw && r.top + sy < dh;
-      const all = [root, body, ...body.querySelectorAll('*')];
-      const limit = Math.min(all.length, 3000);
-      let fp = false;
-      for (let i = 0; i < limit; i++) {
-        const el = all[i];
-        const tn = el.localName;
-        if (SKIP.test(tn) || !shown(el)) continue;
-        const cs = g.getComputedStyle(el);
-        let contentful = false;
-        if (tn === 'img') contentful = el.complete && el.naturalWidth > 0;
-        else if (tn === 'canvas') contentful = el.width > 0 && el.height > 0;
-        else if (tn === 'video') contentful = !!el.poster || el.readyState >= 2;
-        else if (tn === 'svg' && el.namespaceURI === 'http://www.w3.org/2000/svg') contentful = !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject');
-        else if (tn === 'input' || tn === 'textarea') contentful = /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '';
-        if (!contentful && (/url\(/.test(cs.content) || /url\(/.test(cs.backgroundImage) || /url\(/.test(cs.borderImageSource) || /url\(/.test(cs.maskImage || cs.webkitMaskImage || ''))) contentful = document.readyState === 'complete';
-        if (contentful && inDoc(el === root || el === body ? { left: 0, top: 0, right: dw, bottom: dh, width: dw, height: dh } : el.getBoundingClientRect())) return { fp: true, fcp: true };
-        // Text directly inside the element.
-        for (let n = el.firstChild; n; n = n.nextSibling) {
-          if (n.nodeType === 3 && /\S/.test(n.data.replace(/\u00a0/g, 'x')) && !transparentText(cs)) {
-            const range = document.createRange();
-            range.selectNodeContents(n);
-            if (inDoc(range.getBoundingClientRect())) return { fp: true, fcp: true };
-          }
-        }
-        if (!fp) {
-          const bg = cs.backgroundColor;
-          if (bg && bg !== 'transparent' && !/^rgba\([^)]*,\s*0\)$/.test(bg) && (el === root || el === body || inDoc(el.getBoundingClientRect()))) fp = true;
-        }
-      }
-      return { fp, fcp: false };
-    };
-    const check = () => {
-      if (fcpDone) return true;
-      if (document.hidden) return false;
-      let r;
-      try { r = scan(); } catch (e) { return false; }
-      const t = frameTime;
-      if ((r.fp || r.fcp) && !fpDone) { fpDone = true; emitPaint('first-paint', t); }
-      if (r.fcp && !fcpDone) { fcpDone = true; emitPaint('first-contentful-paint', t); }
-      return fcpDone;
-    };
-    paintChecks.push(check);
-  }
+  // ------------------------------------------------ Paint, LCP and Element Timing
+  // first-paint / first-contentful-paint: the document first has visible,
+  // in-bounds content. Whitespace, gradients, broken images, invisible or
+  // transparent boxes and content outside the document do not count.
   // ------------------------------------------------- Largest Contentful Paint
   // Candidates are images (and elements with a url() background) that
   // finished loading and text blocks that are visible inside the viewport.
@@ -547,84 +453,6 @@
   tag(LargestContentfulPaint, 'LargestContentfulPaint');
   define('LargestContentfulPaint', LargestContentfulPaint);
   SUPPORTED_EXTRA.push('largest-contentful-paint');
-  if (g.document && g.getComputedStyle) {
-    let best = 0, ended = false, stopAt = 0;
-    const seen = new WeakMap();
-    const loadSeen = new WeakMap();
-    const bgSeen = new WeakMap();
-    const finish = () => { ended = true; };
-    for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) finish(); }, { capture: true, passive: true });
-    const lcpScan = () => {
-      const root = document.documentElement, body = document.body;
-      if (!root || !body) return;
-      const vw = g.innerWidth || root.clientWidth, vh = g.innerHeight || root.clientHeight;
-      const okChain = new Map();
-      const shown = (el) => {
-        if (!el || el === root) return true;
-        let v = okChain.get(el);
-        if (v !== undefined) return v;
-        const cs = g.getComputedStyle(el);
-        v = cs.display !== 'none' && cs.visibility !== 'hidden' && !(parseFloat(cs.opacity) <= 0) && shown(el.parentElement);
-        okChain.set(el, v);
-        return v;
-      };
-      const clip = (r) => { const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0); return w > 0 && h > 0 ? w * h : 0; };
-      const now = frameTime;
-      const els = body.querySelectorAll('*');
-      const limit = Math.min(els.length, 3000);
-      let cand = null;
-      const consider = (el, size, url, loadTime, key) => {
-        size = Math.floor(size);
-        if (size <= 0 || seen.get(el) === key) return;
-        if (!cand || size > cand.size) cand = { el, size, url, loadTime, key };
-      };
-      for (let i = 0; i < limit; i++) {
-        const el = els[i];
-        const tn = el.localName;
-        if (/^(script|style|noscript|template|head|title)$/.test(tn) || !shown(el)) continue;
-        const cs = g.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        if (tn === 'img' && el.complete && el.naturalWidth > 0) {
-          const src0 = el.currentSrc || el.src; let rec = loadSeen.get(el); if (!rec || rec.src !== src0) { rec = { src: src0, t: now }; loadSeen.set(el, rec); } const lt = rec.t;
-          const vis = clip(r), nat = el.naturalWidth * el.naturalHeight;
-          if (vis >= vw * vh) continue; // a full-viewport image is a background
-          consider(el, (r.width * r.height > 0 ? vis * Math.min(1, nat / (r.width * r.height)) : 0), el.currentSrc || el.src, lt, el.currentSrc || el.src);
-          continue;
-        }
-        if (tn === 'video' && el.poster) { consider(el, clip(r), el.poster, now, el.poster); continue; }
-        const bgm = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*))\s*\)/.exec(cs.backgroundImage);
-        if (bgm && document.readyState === 'complete' && clip(r) < vw * vh) {
-          let lt = bgSeen.get(el); if (lt === undefined) { lt = now; bgSeen.set(el, lt); }
-          const bgu = bgm[1] ?? bgm[2] ?? bgm[3]; consider(el, clip(r), bgu, lt, bgu);
-        }
-        // Text laid out directly in this element.
-        let box = null;
-        for (let n = el.firstChild; n; n = n.nextSibling) {
-          if (n.nodeType !== 3 || !/\S/.test(n.data.replace(/\u00a0/g, 'x')) || /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color)) continue;
-          const range = document.createRange();
-          range.selectNodeContents(n);
-          const tr = range.getBoundingClientRect();
-          if (tr.width <= 0 || tr.height <= 0) continue;
-          box = box ? { left: Math.min(box.left, tr.left), top: Math.min(box.top, tr.top), right: Math.max(box.right, tr.right), bottom: Math.max(box.bottom, tr.bottom) } : { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom };
-        }
-        if (box) consider(el, clip(box), '', 0, 'text');
-      }
-      if (cand && cand.size > best) {
-        best = cand.size;
-        seen.set(cand.el, cand.key);
-        const t = frameTime;
-        record(entry(LargestContentfulPaint, { name: '', entryType: 'largest-contentful-paint', startTime: t, renderTime: t, loadTime: cand.loadTime, size: cand.size, url: cand.url, element: cand.el, id: cand.el.id }));
-      } else if (cand) seen.set(cand.el, cand.key);
-    };
-    paintChecks.push(() => {
-      if (ended || (stopAt && nativeNow() > stopAt)) return true;
-      if (document.hidden) return false;
-      if (document.readyState === 'complete' && !stopAt) stopAt = nativeNow() + 10000;
-      try { lcpScan(); } catch (e) {}
-      return false;
-    });
-  }
-
   // ----------------------------------------------------------- Element Timing
   // Images and text blocks carrying an `elementtiming` attribute get one
   // 'element' entry when first rendered (again when an image's source
@@ -653,38 +481,177 @@
       set: Object.getOwnPropertyDescriptor({ set elementTiming(v) { this.setAttribute('elementtiming', v); } }, 'elementTiming').set,
       configurable: true, enumerable: true,
     });
-    const reported = new WeakMap();
-    paintChecks.push(() => {
-      if (document.hidden) return false;
-      const els = document.querySelectorAll('[elementtiming]');
-      if (!els.length) return false;
-      const vw = g.innerWidth || document.documentElement.clientWidth, vh = g.innerHeight || document.documentElement.clientHeight;
-      const t = frameTime;
-      for (const el of els) {
+  }
+
+  // Paint tracking is incremental: a MutationObserver (plus load events of
+  // images) queues the elements that were added or changed, and each pass
+  // examines a bounded number of them, so the cost follows the changes and
+  // not the size of the page. The tracker ends 30 s after load (FCP stops
+  // when it fires, LCP at the first input or 10 s after load) and when the
+  // page is hidden for good (pagehide).
+  let frameTime = 0;
+  if (g.document && g.getComputedStyle) {
+    const SKIP = /^(script|style|noscript|template|head|title|meta|link|base|datalist|option)$/;
+    const TAGGED = /^(img|video|canvas|svg|input|textarea)$/;
+    const PASS_ELEMENTS = 300, PASS_MS = 8;
+    const queue = [], queued = new Set();
+    let scheduled = false, lastRun = 0, stopAt = 0, mo = null, started = false, finished = false;
+    let fpDone = false, fcpDone = false, lcpEnded = false, best = 0, loadRescan = true;
+    const lcpSeen = new WeakMap(), loadSeen = new WeakMap(), etReported = new WeakMap();
+    const tc = (cs) => /^(transparent|rgba\([^)]*,\s*0\))$/.test(cs.color);
+    const hasUrl = (v) => !!v && v !== 'none' && /url\(/.test(v);
+    const urlOf = (v) => { const m = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*))\s*\)/.exec(v); return m ? (m[1] ?? m[2] ?? m[3]) : ''; };
+    const push = (el) => { if (el.nodeType === 1 && !queued.has(el) && queue.length < 20000) { queued.add(el); queue.push(el); } };
+    const addTree = (n, cap = 1000) => {
+      if (n.nodeType !== 1) { if (n.parentElement) push(n.parentElement); return; }
+      push(n);
+      if (n.firstElementChild) { let c = 0; for (const d of n.querySelectorAll('*')) { push(d); if (++c >= cap) break; } }
+    };
+    const stop = () => { finished = true; queue.length = 0; queued.clear(); if (mo) { mo.disconnect(); mo = null; } };
+    const emitPaint = (name) => record(entry(PerformancePaintTiming, { name, entryType: 'paint', startTime: frameTime }));
+    const run = () => {
+      scheduled = false;
+      if (finished) return;
+      const now = lastRun = frameTime = nativeNow();
+      if (document.readyState === 'complete' && !stopAt) { stopAt = now + 30000; if (loadRescan) { loadRescan = false; if (document.body) addTree(document.body, 3000); } }
+      if (stopAt && now > stopAt) { stop(); return; }
+      if (stopAt && now > stopAt - 20000) lcpEnded = true;
+      if (document.hidden) { return; }
+      const root = document.documentElement, body = document.body;
+      if (!root || !body) return;
+      const vw = g.innerWidth || root.clientWidth, vh = g.innerHeight || root.clientHeight;
+      const sx = g.scrollX || 0, sy = g.scrollY || 0;
+      const dw = Math.max(root.scrollWidth, vw), dh = Math.max(root.scrollHeight, vh);
+      const chain = new Map();
+      const shown = (el) => {
+        if (!el || el === root) return true;
+        let v = chain.get(el);
+        if (v !== undefined) return v;
         const cs = g.getComputedStyle(el);
-        let hiddenUp = cs.visibility === 'hidden';
-        for (let a = el; a && !hiddenUp; a = a.parentElement) { const c = g.getComputedStyle(a); hiddenUp = c.display === 'none' || parseFloat(c.opacity) <= 0; }
-        if (hiddenUp) continue;
-        const r = el.getBoundingClientRect();
-        const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
-        if (!(w > 0 && h > 0)) continue;
-        let key, url = '', nw = 0, nh = 0, kind;
-        if (el.localName === 'img') {
-          if (!(el.complete && el.naturalWidth > 0)) continue;
-          url = el.currentSrc || el.src; nw = el.naturalWidth; nh = el.naturalHeight; kind = 'image-paint'; key = 'img:' + url;
-        } else if ([...el.childNodes].some((n) => n.nodeType === 3 && /\S/.test(n.data))) {
-          kind = 'text-paint'; key = 'text';
-        } else continue;
-        if (reported.get(el) === key) continue;
-        reported.set(el, key);
-        const rect = new g.DOMRectReadOnly(Math.max(r.left, 0), Math.max(r.top, 0), w, h);
-        const ee = entry(PerformanceElementTiming, { name: kind, entryType: 'element', startTime: t, renderTime: t, loadTime: kind === 'text-paint' ? 0 : t, intersectionRect: rect, identifier: el.getAttribute('elementtiming'), naturalWidth: nw, naturalHeight: nh, id: el.id, element: el, url });
-        if (elementEntries.length >= 150) elementEntries.shift();
-        elementEntries.push(ee);
-        for (const o of observers) if (o[S].types.has('element')) { o[S].queue.push(ee); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
+        v = cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse' && !(parseFloat(cs.opacity) <= 0) && shown(el.parentElement);
+        chain.set(el, v);
+        return v;
+      };
+      const inDoc = (r) => r.width > 0 && r.height > 0 && r.right + sx > 0 && r.bottom + sy > 0 && r.left + sx < dw && r.top + sy < dh;
+      const clip = (r) => { const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0); return w > 0 && h > 0 ? w * h : 0; };
+      const rectOf = (el) => (el === root || el === body ? { left: 0, top: 0, right: dw, bottom: dh, width: dw, height: dh } : el.getBoundingClientRect());
+      let cand = null, fp = false, fcp = false, examined = 0;
+      for (let i = 0; i < queue.length && examined < PASS_ELEMENTS; i++, examined++) {
+        if ((examined & 15) === 15 && nativeNow() - now > PASS_MS) break;
+        const el = queue[i];
+        queued.delete(el);
+        queue[i] = null;
+        if (!el.isConnected) continue;
+        const et = el.hasAttribute('elementtiming');
+        const needFcp = !fcpDone, needLcp = !lcpEnded;
+        if (!needFcp && !needLcp && !et) continue;
+        const tn = el.localName;
+        if (SKIP.test(tn)) continue;
+        let hasText = false;
+        for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && /\S/.test(n.data.replace(/\u00a0/g, 'x'))) { hasText = true; break; }
+        const styled = el === root || el === body || el.hasAttribute('class') || el.hasAttribute('style');
+        if (!(hasText || TAGGED.test(tn) || styled || et)) continue;
+        if (!shown(el)) continue;
+        const cs = g.getComputedStyle(el);
+        const bgUrl = (styled || et) && hasUrl(cs.backgroundImage) ? urlOf(cs.backgroundImage) : null;
+        const loaded = document.readyState === 'complete';
+        let imgOk = false;
+        if (tn === 'img') imgOk = el.complete && el.naturalWidth > 0;
+        const contentfulBox = imgOk || (tn === 'canvas' && el.width > 0 && el.height > 0) || (tn === 'video' && (!!el.poster || el.readyState >= 2))
+          || (tn === 'svg' && !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject'))
+          || ((tn === 'input' || tn === 'textarea') && /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '')
+          || (loaded && styled && (hasUrl(cs.content) || bgUrl !== null || hasUrl(cs.borderImageSource) || hasUrl(cs.maskImage || cs.webkitMaskImage || '')));
+        const r = rectOf(el);
+        let textBox = null;
+        if (hasText && !tc(cs)) {
+          for (let n = el.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType !== 3 || !/\S/.test(n.data.replace(/\u00a0/g, 'x'))) continue;
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            const tr = range.getBoundingClientRect();
+            if (tr.width <= 0 || tr.height <= 0) continue;
+            textBox = textBox ? { left: Math.min(textBox.left, tr.left), top: Math.min(textBox.top, tr.top), right: Math.max(textBox.right, tr.right), bottom: Math.max(textBox.bottom, tr.bottom) } : { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom };
+          }
+          if (textBox) { textBox.width = textBox.right - textBox.left; textBox.height = textBox.bottom - textBox.top; }
+        }
+        if (needFcp) {
+          if ((contentfulBox && inDoc(r)) || (textBox && inDoc(textBox))) fcp = true;
+          const bg = cs.backgroundColor;
+          if (bg && bg !== 'transparent' && !/^rgba\([^)]*,\s*0\)$/.test(bg) && inDoc(r)) fp = true;
+        }
+        if (needLcp) {
+          const consider = (size, url, loadTime, key) => {
+            size = Math.floor(size);
+            if (size > 0 && lcpSeen.get(el) !== key && (!cand || size > cand.size)) cand = { el, size, url, loadTime, key };
+          };
+          if (imgOk) {
+            const src = el.currentSrc || el.src;
+            let rec = loadSeen.get(el); if (!rec || rec.src !== src) { rec = { src, t: frameTime }; loadSeen.set(el, rec); }
+            const vis = clip(r), nat = el.naturalWidth * el.naturalHeight, disp = r.width * r.height;
+            if (vis < vw * vh) consider(disp > 0 ? vis * Math.min(1, nat / disp) : 0, src, rec.t, src);
+          } else if (tn === 'video' && el.poster) consider(clip(r), el.poster, frameTime, el.poster);
+          else if (bgUrl !== null && loaded && clip(r) < vw * vh) {
+            let rec = loadSeen.get(el); if (!rec || rec.src !== bgUrl) { rec = { src: bgUrl, t: frameTime }; loadSeen.set(el, rec); }
+            consider(clip(r), bgUrl, rec.t, bgUrl);
+          }
+          if (textBox) consider(clip(textBox), '', 0, 'text');
+        }
+        if (et) {
+          let kind = '', key = '', url = '', nw = 0, nh = 0;
+          if (tn === 'img') { if (imgOk) { url = el.currentSrc || el.src; nw = el.naturalWidth; nh = el.naturalHeight; kind = 'image-paint'; key = 'img:' + url; } }
+          else if (hasText) { kind = 'text-paint'; key = 'text'; }
+          const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+          if (kind && w > 0 && h > 0 && etReported.get(el) !== key) {
+            etReported.set(el, key);
+            const rect = new g.DOMRectReadOnly(Math.max(r.left, 0), Math.max(r.top, 0), w, h);
+            const ee = entry(PerformanceElementTiming, { name: kind, entryType: 'element', startTime: frameTime, renderTime: frameTime, loadTime: kind === 'text-paint' ? 0 : frameTime, intersectionRect: rect, identifier: el.getAttribute('elementtiming'), naturalWidth: nw, naturalHeight: nh, id: el.id, element: el, url });
+            if (elementEntries.length >= 150) elementEntries.shift();
+            elementEntries.push(ee);
+            for (const o of observers) if (o[S].types.has('element')) { o[S].queue.push(ee); if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); } }
+          }
+        }
       }
-      return false;
-    });
+      // Drop the examined prefix.
+      let k = 0; while (k < queue.length && queue[k] === null) k++;
+      if (k) queue.splice(0, k);
+      if (!fpDone && (fp || fcp)) { fpDone = true; emitPaint('first-paint'); }
+      if (!fcpDone && fcp) { fcpDone = true; emitPaint('first-contentful-paint'); }
+      if (cand) {
+        lcpSeen.set(cand.el, cand.key);
+        if (cand.size > best) {
+          best = cand.size;
+          record(entry(LargestContentfulPaint, { name: '', entryType: 'largest-contentful-paint', startTime: frameTime, renderTime: frameTime, loadTime: cand.loadTime, size: cand.size, url: cand.url, element: cand.el, id: cand.el.id }));
+        }
+      }
+      if (queue.length) schedule();
+    };
+    const schedule = () => {
+      if (scheduled || finished) return;
+      scheduled = true;
+      setTimeout(run, nativeNow() - lastRun < 100 && lastRun > 1000 ? 100 : 16);
+    };
+    const start = () => {
+      if (started || finished) return;
+      started = true;
+      if (document.documentElement) addTree(document.documentElement, 3000);
+      if (g.MutationObserver) {
+        mo = new g.MutationObserver((records) => {
+          for (const m of records) {
+            if (m.type === 'childList') { for (const n of m.addedNodes) addTree(n); }
+            else if (m.type === 'attributes') addTree(m.target, 500);
+            else if (m.target.parentElement) push(m.target.parentElement);
+          }
+          schedule();
+        });
+        mo.observe(document, { childList: true, attributes: true, characterData: true, subtree: true });
+      }
+      schedule();
+    };
+    document.addEventListener('DOMContentLoaded', () => { start(); schedule(); }, { capture: true });
+    g.addEventListener('load', () => { start(); schedule(); }, { capture: true });
+    document.addEventListener('load', (e) => { if (e.target && e.target.nodeType === 1) { push(e.target); schedule(); } }, { capture: true });
+    g.addEventListener('pagehide', stop, { capture: true });
+    for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) lcpEnded = true; }, { capture: true, passive: true });
   }
 
   // --------------------------------------- Layout Instability and Long Tasks
