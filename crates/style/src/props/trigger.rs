@@ -115,7 +115,11 @@ fn lp(c: &[Token], mode: Mode) -> Option<String> {
         [Token::Function(f), ..] if crate::color_calc::is_math_function(f) => {
             let text = specified_math::serialize(c, Expect::LengthPercentage)?;
             match mode {
-                Mode::Specified => Some(text),
+                // (`calc(0%)` is a plain percentage, which a range drops.)
+                Mode::Specified => Some(match text.strip_prefix("calc(").and_then(|t| t.strip_suffix(')')) {
+                    Some(inner) if !inner.contains([' ', '(']) => inner.to_string(),
+                    _ => text,
+                }),
                 Mode::Computed(ctx) => Some(computed_lp(&values::parse_length(c)?.resolve(ctx))),
             }
         }
@@ -652,6 +656,7 @@ mod tests {
         assert_eq!(long("timeline-trigger-active-range", "normal", "timeline-trigger-active-range-end").as_deref(), Some("auto"));
         assert_eq!(long("timeline-trigger-activation-range", "cover", "timeline-trigger-activation-range-end").as_deref(), Some("cover"));
         assert_eq!(spec("timeline-trigger-activation-range", "1s"), None);
+        assert_eq!(spec("timeline-trigger-activation-range", "entry calc(10% - 10%) entry calc(50% + 50%)").as_deref(), Some("entry"));
     }
 
     #[test]
