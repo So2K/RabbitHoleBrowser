@@ -770,7 +770,8 @@ impl<'a> Layouter<'a> {
         self.layout_block(&mut root, &cb, top, &mut bfc, WidthMode::Fill);
         let t_layout = t0.elapsed();
         let mut doc_h = (root.rect.bottom() + root.collapsed_bottom_margin.max(0.0)).max(vp_h);
-        let icb = Rect::new(0.0, 0.0, vp_w, doc_h);
+        // The initial containing block has the size of the viewport, not of the document.
+        let icb = Rect::new(0.0, 0.0, vp_w, vp_h);
         if root.style.position == Position::Static {
             self.doc_extent = (root.rect.right().max(vp_w), doc_h);
             self.layout_abs_descendants(&mut root, icb);
