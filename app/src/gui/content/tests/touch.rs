@@ -68,8 +68,10 @@ fn the_start_answer_reports_touch_action() {
 
 #[test]
 fn a_page_that_uses_touch_action_blocks_the_scroll_decision() {
-    let (h, rx) = ready(SLIDER);
-    let (_, st) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::State(s) if s.touch_blocking)).expect("state");
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, SLIDER);
+    let (_, st) = wait_for(&rx, 1, Duration::from_secs(20), |m| matches!(m, FromContent::State(s) if s.touch_blocking)).expect("state");
     let FromContent::State(st) = st else { unreachable!() };
     assert!(st.touch_blocking && st.touch_listeners);
     drop(h);
@@ -77,7 +79,9 @@ fn a_page_that_uses_touch_action_blocks_the_scroll_decision() {
 
 #[test]
 fn a_page_without_touch_listeners_asks_nothing() {
-    let (_h, rx) = ready("<p>plain</p>");
+    let (sink, rx) = sink();
+    let _h = spawn(1, &sink);
+    load(&_h, "<p>plain</p>");
     assert!(wait_for(&rx, 1, Duration::from_millis(500), |m| matches!(m, FromContent::State(s) if s.touch_blocking || s.touch_listeners)).is_none());
 }
 

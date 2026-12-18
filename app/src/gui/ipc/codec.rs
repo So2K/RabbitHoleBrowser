@@ -1679,9 +1679,6 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::Throttle(true),
             T::Touch { seq: 7, phase: TouchPhase::Start, id: 2, x: 1.5, y: 2.5, mods: mods(), cancelable: true },
-            T::Touch { seq: 8, phase: TouchPhase::Move, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: false },
-            T::Touch { seq: 9, phase: TouchPhase::End, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: false },
-            T::Touch { seq: 10, phase: TouchPhase::Cancel, id: 2, x: 0.0, y: 0.0, mods: Modifiers::default(), cancelable: false },
             T::TouchPointerCancel { id: 2, mods: mods() },
         ]
     }
@@ -1826,6 +1823,15 @@ mod tests {
         assert_eq!(to, (0..TO_COUNT).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_touch_phase_round_trips() {
+        for (seq, phase) in [(8, TouchPhase::Move), (9, TouchPhase::End), (10, TouchPhase::Cancel)] {
+            let m = ToContent::Touch { seq, phase, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: seq == 8 };
+            let back: ToContent = from_bytes(&to_bytes(&m)).unwrap();
+            assert_eq!(format!("{m:?}"), format!("{back:?}"));
+        }
     }
 
     #[test]
