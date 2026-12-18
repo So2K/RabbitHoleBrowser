@@ -1269,3 +1269,15 @@ fn flex_min_content_width_scales_fractions_by_small_grow_factors() {
     assert_near!(fx.by_id(&t, "a").rect.w, 203.0);
     assert_near!(fx.by_id(&t, "b").rect.w, 103.0);
 }
+
+#[test]
+fn flex_wrap_reverse_puts_the_baseline_group_against_the_far_edge() {
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-wrap: wrap-reverse; align-items: baseline; width: 100px; height: 60px }
+         #a { width: 10px; height: 10px } #b { width: 10px; height: 30px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "b").rect.y, 30.0);
+    assert_near!(fx.by_id(&t, "a").rect.y, 50.0);
+}

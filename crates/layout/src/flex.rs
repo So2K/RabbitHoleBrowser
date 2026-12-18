@@ -554,6 +554,15 @@ impl<'a> Layouter<'a> {
             if gap_rules {
                 line_cross.push((line_start, lc));
             }
+            // (Wrap-reverse: the largest descent of the first-baseline group.)
+            let first_below = if wrap_reverse {
+                line.iter()
+                    .filter(|&&k| participates_in_baseline(&items[k], axis) && !items[k].last_baseline)
+                    .map(|&k| items[k].outer_cross(axis) - items[k].ascent)
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
             for &i in line {
                 let it = &mut items[i];
                 let cross_axis = other(axis);
@@ -590,6 +599,11 @@ impl<'a> Layouter<'a> {
                             if participates_in_baseline(it, axis) {
                                 if it.last_baseline {
                                     lc - line_metrics[li][2] - (outer - it.below)
+                                } else if wrap_reverse && !it.last_baseline {
+                                    // Wrap-reverse puts the cross start at the
+                                    // bottom: the baseline group sits flush
+                                    // against it.
+                                    line_metrics[li][1] - it.ascent + (lc - line_metrics[li][1] - first_below).max(0.0)
                                 } else {
                                     line_metrics[li][1] - it.ascent
                                 }
