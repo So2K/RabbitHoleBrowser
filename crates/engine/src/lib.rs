@@ -37,6 +37,7 @@ pub mod scripting;
 pub mod select;
 mod sizes;
 mod text;
+mod view_transition;
 
 pub use select::{SelectStart, TextRun};
 

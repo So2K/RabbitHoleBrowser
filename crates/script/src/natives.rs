@@ -578,6 +578,16 @@ fn flush_styles(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
+/// `viewTransition(op)`: forward a view transition operation to the host.
+/// Returns a boolean (the `running` answer), or the error message string.
+fn view_transition_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let op = arg_str(realm, args, 0)?;
+    Ok(match with_env(|env| env.view_transition(&op)) {
+        Ok(running) => Value::Bool(running),
+        Err(message) => Value::str(&message),
+    })
+}
+
 /// `fontLoadsPending()`: whether the engine still loads web fonts or
 /// stylesheets in the background.
 fn font_loads_pending(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
@@ -925,6 +935,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setScriptFontFaces", 1, set_script_font_faces);
     realm.define_method(o, "cssFontFaces", 0, css_font_faces);
     realm.define_method(o, "flushStyles", 0, flush_styles);
+    realm.define_method(o, "viewTransition", 1, view_transition_op);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);

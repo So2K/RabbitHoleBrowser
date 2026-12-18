@@ -47,6 +47,12 @@ pub trait HostEnv {
     fn retire_detached_frames(&mut self, _owner_frame: Option<u64>) {}
     /// Force restyle + layout now (before geometry queries).
     fn ensure_layout(&mut self);
+    /// View transition hook (see `crates/engine/src/view_transition.rs`).
+    /// `op` is one of `capture-old`, `capture-new`, `running`, `end` or
+    /// `skip`. `Ok(running)` answers `running` (true while the pseudo-element
+    /// animations still run) and is false for the other operations;
+    /// `Err("InvalidStateError: ...")` makes the transition fail.
+    fn view_transition(&mut self, _op: &str) -> Result<bool, String> { Ok(false) }
     /// Record the last remembered sizes of `contain-intrinsic-size: auto`
     /// elements (at each rendering opportunity).
     fn record_remembered_sizes(&mut self) {}
