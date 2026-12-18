@@ -27,6 +27,7 @@
   const abSlice = ArrayBuffer.prototype.slice;
   const detachedGetter = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached')?.get;
   const U8 = Uint8Array;
+  const DataViewC = DataView;
   const isView = ArrayBuffer.isView;
   const taProto = Object.getPrototypeOf(Uint8Array.prototype);
   const taNameGetter = Object.getOwnPropertyDescriptor(taProto, Symbol.toStringTag).get;
@@ -118,8 +119,8 @@
   const resetQueue = (c) => { c.queue = []; c.queueTotalSize = 0; };
 
   // ------------------------------------------------------- queuing strategies
-  const countSize = function size() { return 1; };
-  const byteLengthSize = function size(chunk) { return chunk.byteLength; };
+  const countSize = ({ size() { return 1; } }).size;
+  const byteLengthSize = ({ size(chunk) { return chunk.byteLength; } }).size;
   const strategyInit = (init, what) => {
     const o = dictObject(init, `${what} init`);
     if (o === undefined || o.highWaterMark === undefined) throw new TypeError(`Failed to construct '${what}': required member highWaterMark is undefined.`);
@@ -310,8 +311,9 @@
 
   class ReadableStream {
     constructor(underlyingSource = undefined, strategy = {}) {
-      if (underlyingSource === null) underlyingSource = undefined;
+      if (underlyingSource === null) throw new TypeError("Failed to construct 'ReadableStream': The underlying source is null.");
       const raw = underlyingSource;
+      const strat = queuingStrategyDict(strategy, 'ReadableStream');
       const src = dictObject(underlyingSource, "Failed to construct 'ReadableStream': The underlying source");
       const dict = {
         autoAllocateChunkSize: undefined, cancel: undefined, pull: undefined, start: undefined, type: undefined,
@@ -329,7 +331,6 @@
           dict.type = t;
         }
       }
-      const strat = queuingStrategyDict(strategy, 'ReadableStream');
       hidden(this, S, newRSSlot());
       if (dict.type === 'bytes') {
         if (strat.size !== undefined) throw new RangeError("Failed to construct 'ReadableStream': Cannot specify a size function for a byte stream");
@@ -413,9 +414,10 @@
   }
   const isAbortSignal = (v) => {
     if (!isObject(v)) return false;
-    const AS = g.AbortSignal;
-    if (AS && v instanceof AS) return true;
-    try { return apply(objToString, v, []) === '[object AbortSignal]' && typeof v.aborted === 'boolean'; } catch (e) { return false; }
+    const proto = g.AbortSignal && g.AbortSignal.prototype;
+    const getter = proto && Object.getOwnPropertyDescriptor(proto, 'aborted')?.get;
+    if (!getter) return false;
+    try { apply(getter, v, []); return true; } catch (e) { return false; }
   };
 
   // ------------------------------------------------------- pipeTo
@@ -468,24 +470,28 @@
       signal.addEventListener('abort', abortListener);
     }
 
-    // Errors must be propagated forward and backward, and closing too.
-    const watchSource = () => {
-      uponPromise(reader[S].closed.promise, () => {
-        if (!preventClose) shutdownWithAction(() => writerCloseWithErrorPropagation(writer));
-        else shutdown(false, undefined);
-      }, (storedError) => {
-        if (!preventAbort) shutdownWithAction(() => wsAbort(dest, storedError), true, storedError);
-        else shutdown(true, storedError);
-      });
+    // Errors must be propagated forward and backward, and closing too. The
+    // current state is checked first, then the promise is watched.
+    const isOrBecomesErrored = (stream, promise, action) => {
+      if (stream[S].state === 'errored') action(stream[S].storedError);
+      else uponPromise(promise, undefined, action);
     };
-    const watchDest = () => {
-      uponPromise(writer[S].closed.promise, undefined, (storedError) => {
-        if (!preventCancel) shutdownWithAction(() => rsCancel(source, storedError), true, storedError);
-        else shutdown(true, storedError);
-      });
+    const isOrBecomesClosed = (stream, promise, action) => {
+      if (stream[S].state === 'closed') action();
+      else uponPromise(promise, action);
     };
-    watchSource();
-    watchDest();
+    isOrBecomesErrored(source, reader[S].closed.promise, (storedError) => {
+      if (!preventAbort) shutdownWithAction(() => wsAbort(dest, storedError), true, storedError);
+      else shutdown(true, storedError);
+    });
+    isOrBecomesErrored(dest, writer[S].closed.promise, (storedError) => {
+      if (!preventCancel) shutdownWithAction(() => rsCancel(source, storedError), true, storedError);
+      else shutdown(true, storedError);
+    });
+    isOrBecomesClosed(source, reader[S].closed.promise, () => {
+      if (!preventClose) shutdownWithAction(() => writerCloseWithErrorPropagation(writer));
+      else shutdown();
+    });
     if (wsCloseQueuedOrInFlight(dest) || dest[S].state === 'closed') {
       const destClosed = new TypeError('the destination writable stream closed before all data could be piped to it');
       if (!preventCancel) shutdownWithAction(() => rsCancel(source, destClosed), true, destClosed);
@@ -497,11 +503,13 @@
       return uponPromise(writer[S].ready.promise, () => new Promise((resolveRead, rejectRead) => {
         defaultReaderRead(reader, {
           chunkSteps: (chunk) => {
-            currentWrite = uponPromise(writerWrite(writer, chunk), undefined, noop);
-            resolveRead(false);
+            queueMicro(() => {
+              currentWrite = uponPromise(writerWrite(writer, chunk), undefined, noop);
+              resolveRead(false);
+            });
           },
           closeSteps: () => resolveRead(true),
-          errorSteps: rejectRead,
+          errorSteps: () => resolveRead(true),
         });
       }));
     };
@@ -709,6 +717,7 @@
   // ------------------------------------------------------- ReadableStream.from
   function readableStreamFromIterable(asyncIterable) {
     let iterator, nextMethod;
+    if (!isObject(asyncIterable)) throw new TypeError('ReadableStream.from requires an object');
     const asyncMethod = getMethod(asyncIterable, Symbol.asyncIterator);
     if (asyncMethod !== undefined) {
       iterator = apply(asyncMethod, asyncIterable, []);
@@ -785,7 +794,14 @@
   }
 
   // ------------------------------------------------------- async iteration
-  const AsyncIteratorProto = Object.create(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())), {
+  // The ongoing promise only matters while it is pending: a settled one lets
+  // return() run its steps (and release the lock) synchronously.
+  function trackOngoing(st, p) {
+    st.ongoing = p;
+    const settle = () => { if (st.ongoing === p) st.ongoing = null; };
+    uponPromise(p, settle, settle);
+  }
+  const AsyncIteratorProto = Object.create(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {}).prototype)), {
     next: {
       value: function next() {
         const st = slotOf(this, 'RSAI');
@@ -801,10 +817,11 @@
           });
           return cap.promise;
         };
-        st.ongoing = st.ongoing !== null ? uponPromise(st.ongoing, nextSteps, nextSteps) : nextSteps();
-        return st.ongoing;
+        const p = uponPromise(st.ongoing !== null ? uponPromise(st.ongoing, nextSteps, nextSteps) : nextSteps(), (r) => r);
+        trackOngoing(st, p);
+        return p;
       },
-      writable: true, configurable: true,
+      writable: true, enumerable: true, configurable: true,
     },
     return: {
       value: function (arg = undefined) {
@@ -823,10 +840,10 @@
           return promiseResolve(undefined);
         };
         const promise = st.ongoing !== null ? uponPromise(st.ongoing, returnSteps, returnSteps) : returnSteps();
-        st.ongoing = promise;
+        trackOngoing(st, promise);
         return uponPromise(promise, () => ({ value: arg, done: true }));
       },
-      writable: true, configurable: true,
+      writable: true, enumerable: true, configurable: true,
     },
   });
   Object.defineProperty(AsyncIteratorProto, Symbol.toStringTag, { value: 'ReadableStream AsyncIterator', configurable: true });
@@ -1079,7 +1096,7 @@
       }
     } else if (rsHasBYOBReader(stream)) {
       bcEnqueueChunkToQueue(c, transferred, byteOffset, byteLength);
-      bcProcessPullIntoDescriptorsUsingQueue(controller);
+      bcCommitAll(c, bcProcessPullIntoDescriptorsUsingQueue(controller));
     } else {
       bcEnqueueChunkToQueue(c, transferred, byteOffset, byteLength);
     }
@@ -1130,22 +1147,29 @@
     }
     return ready;
   }
+  // Returns the filled descriptors; the caller commits them once the queue
+  // and the BYOB request are consistent (a patched then() can observe them).
   function bcProcessPullIntoDescriptorsUsingQueue(controller) {
     const c = controller[S];
+    const filled = [];
     while (c.pendingPullIntos.length > 0) {
-      if (c.queueTotalSize === 0) return;
+      if (c.queueTotalSize === 0) return filled;
       const desc = c.pendingPullIntos[0];
       if (bcFillPullIntoDescriptorFromQueue(c, desc)) {
         bcShiftPendingPullInto(c);
-        bcCommitPullIntoDescriptor(c.stream, desc);
+        filled.push(desc);
       }
     }
+    return filled;
+  }
+  function bcCommitAll(c, filled) {
+    for (const desc of filled) bcCommitPullIntoDescriptor(c.stream, desc);
   }
   function byteControllerPullInto(controller, view, min, readIntoRequest) {
     const c = controller[S];
     const stream = c.stream;
     let elementSize = 1;
-    let ctor = U8;
+    let ctor = DataViewC;
     const name = viewTypeName(view);
     if (name !== undefined) { ctor = taByName[name]; elementSize = ctor.BYTES_PER_ELEMENT; }
     const minimumFill = min * elementSize;
@@ -1185,10 +1209,10 @@
     if (first.readerType === 'none') bcShiftPendingPullInto(c);
     const stream = c.stream;
     if (rsHasBYOBReader(stream)) {
-      while (rsNumReadIntoRequests(stream) > 0) {
-        const desc = bcShiftPendingPullInto(c);
-        bcCommitPullIntoDescriptor(stream, desc);
-      }
+      const filled = [];
+      const total = rsNumReadIntoRequests(stream);
+      while (filled.length < total) filled.push(bcShiftPendingPullInto(c));
+      bcCommitAll(c, filled);
     }
   }
   function bcRespondInReadableState(controller, bytesWritten, desc) {
@@ -1196,7 +1220,7 @@
     desc.bytesFilled += bytesWritten;
     if (desc.readerType === 'none') {
       bcEnqueueDetachedPullIntoToQueue(controller, desc);
-      bcProcessPullIntoDescriptorsUsingQueue(controller);
+      bcCommitAll(c, bcProcessPullIntoDescriptorsUsingQueue(controller));
       return;
     }
     if (desc.bytesFilled < desc.minimumFill) return;
@@ -1208,12 +1232,12 @@
     }
     desc.bytesFilled -= remainderSize;
     bcCommitPullIntoDescriptor(c.stream, desc);
-    bcProcessPullIntoDescriptorsUsingQueue(controller);
+    bcCommitAll(c, bcProcessPullIntoDescriptorsUsingQueue(controller));
   }
   function bcRespondInternal(controller, bytesWritten) {
     const c = controller[S];
     const first = c.pendingPullIntos[0];
-    if (isDetached(first.buffer)) throw new TypeError('The BYOB request\'s buffer has been detached and so cannot be used as a response');
+    bcInvalidateBYOBRequest(c);
     if (c.stream[S].state === 'closed') bcRespondInClosedState(c, first);
     else bcRespondInReadableState(controller, bytesWritten, first);
     byteControllerCallPullIfNeeded(controller);
@@ -1437,8 +1461,9 @@
 
   class WritableStream {
     constructor(underlyingSink = undefined, strategy = {}) {
-      if (underlyingSink === null) underlyingSink = undefined;
+      if (underlyingSink === null) throw new TypeError("Failed to construct 'WritableStream': The underlying sink is null.");
       const raw = underlyingSink;
+      const strat = queuingStrategyDict(strategy, 'WritableStream');
       const sink = dictObject(underlyingSink, "Failed to construct 'WritableStream': The underlying sink");
       const dict = { abort: undefined, close: undefined, start: undefined, type: undefined, write: undefined };
       if (sink !== undefined) {
@@ -1448,7 +1473,6 @@
         dict.type = sink.type;
         dict.write = callbackMember(sink, 'write', 'underlyingSink');
       }
-      const strat = queuingStrategyDict(strategy, 'WritableStream');
       if (dict.type !== undefined) throw new RangeError("Failed to construct 'WritableStream': Invalid type is specified");
       hidden(this, S, {
         k: 'WS', state: 'writable', storedError: undefined, writer: undefined, controller: undefined, inFlightWriteRequest: undefined, closeRequest: undefined,
@@ -1866,8 +1890,10 @@
   // ----------------------------------------------------------- TransformStream
   class TransformStream {
     constructor(transformer = undefined, writableStrategy = {}, readableStrategy = {}) {
-      if (transformer === null) transformer = undefined;
+      if (transformer === null) throw new TypeError("Failed to construct 'TransformStream': The transformer is null.");
       const raw = transformer;
+      const wStrat = queuingStrategyDict(writableStrategy, 'TransformStream writable');
+      const rStrat = queuingStrategyDict(readableStrategy, 'TransformStream readable');
       const t = dictObject(transformer, "Failed to construct 'TransformStream': The transformer");
       const dict = { cancel: undefined, flush: undefined, readableType: undefined, start: undefined, transform: undefined, writableType: undefined };
       if (t !== undefined) {
@@ -1878,8 +1904,6 @@
         dict.transform = callbackMember(t, 'transform', 'transformer');
         dict.writableType = t.writableType;
       }
-      const wStrat = queuingStrategyDict(writableStrategy, 'TransformStream writable');
-      const rStrat = queuingStrategyDict(readableStrategy, 'TransformStream readable');
       if (dict.readableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid readableType is specified");
       if (dict.writableType !== undefined) throw new RangeError("Failed to construct 'TransformStream': Invalid writableType is specified");
       const readableHWM = extractHighWaterMark(rStrat, 0);
@@ -1902,7 +1926,8 @@
   function initializeTransformStream(stream, startPromise, writableHWM, writableSize, readableHWM, readableSize) {
     const ts = stream[S];
     const startAlgorithm = () => startPromise.promise;
-    ts.writable = createWritableStream(startAlgorithm, (chunk) => tsSinkWrite(stream, chunk), () => tsSinkClose(stream), (reason) => tsSinkAbort(stream, reason), writableHWM, writableSize);
+    const writableStart = () => uponPromise(startPromise.promise, () => undefined);
+    ts.writable = createWritableStream(writableStart, (chunk) => tsSinkWrite(stream, chunk), () => tsSinkClose(stream), (reason) => tsSinkAbort(stream, reason), writableHWM, writableSize);
     ts.readable = createReadableStream(startAlgorithm, () => tsSourcePull(stream), (reason) => tsSourceCancel(stream, reason), readableHWM, readableSize);
     ts.backpressure = undefined;
     ts.backpressureChangePromise = undefined;
@@ -2144,6 +2169,127 @@
   }
   tag(DecompressionStream, 'DecompressionStream');
 
+  // ------------------------------------------------- transferable streams
+  // A transferred stream keeps running in the sending realm: it is piped
+  // through a MessageChannel whose other end becomes the received stream
+  // (cross-realm transform streams of the Streams specification). The
+  // transfer record travels through the structured clone codec as a small
+  // id into a per-realm table.
+  const dataCloneError = (m) => new g.DOMException(m, 'DataCloneError');
+  let portPost, portClose;
+  const portApi = () => {
+    if (!portPost) { portPost = g.MessagePort.prototype.postMessage; portClose = g.MessagePort.prototype.close; }
+  };
+  const packAndPost = (port, type, value) => { portApi(); apply(portPost, port, [{ __proto__: null, type, value }]); };
+  const sendError = (port, error) => { try { packAndPost(port, 'error', error); } catch (e) { /* the port is gone */ } };
+  const packAndPostHandlingError = (port, type, value) => {
+    try { packAndPost(port, type, value); } catch (e) { sendError(port, e); throw e; }
+  };
+  const disentangle = (port) => { portApi(); apply(portClose, port, []); };
+  function setUpCrossRealmReadable(stream, port) {
+    const controller = Object.create(ReadableStreamDefaultController.prototype);
+    port.addEventListener('message', (event) => {
+      const data = event.data;
+      if (!isObject(data)) return;
+      if (data.type === 'chunk') { try { defaultControllerEnqueue(controller, data.value); } catch (e) { /* closed meanwhile */ } }
+      else if (data.type === 'close') { defaultControllerClose(controller); disentangle(port); }
+      else if (data.type === 'error') { defaultControllerError(controller, data.value); disentangle(port); }
+    });
+    port.addEventListener('messageerror', () => {
+      const error = dataCloneError('A message of the transferred stream could not be deserialized');
+      sendError(port, error);
+      defaultControllerError(controller, error);
+      disentangle(port);
+    });
+    port.start();
+    const pull = () => { packAndPost(port, 'pull', undefined); return promiseResolve(undefined); };
+    const cancel = (reason) => {
+      try { packAndPostHandlingError(port, 'error', reason); } catch (e) { disentangle(port); return promiseReject(e); }
+      disentangle(port);
+      return promiseResolve(undefined);
+    };
+    setUpDefaultController(stream, controller, noop, pull, cancel, 0, () => 1);
+  }
+  function setUpCrossRealmWritable(stream, port) {
+    const controller = Object.create(WritableStreamDefaultController.prototype);
+    let backpressurePromise = newCap();
+    const release = () => { if (backpressurePromise !== undefined) { backpressurePromise.resolve(undefined); backpressurePromise = undefined; } };
+    port.addEventListener('message', (event) => {
+      const data = event.data;
+      if (!isObject(data)) return;
+      if (data.type === 'pull') release();
+      else if (data.type === 'error') {
+        writableControllerErrorIfNeeded(controller, data.value);
+        release();
+        disentangle(port);
+      }
+    });
+    port.addEventListener('messageerror', () => {
+      const error = dataCloneError('A message of the transferred stream could not be deserialized');
+      sendError(port, error);
+      writableControllerErrorIfNeeded(controller, error);
+      disentangle(port);
+    });
+    port.start();
+    const afterBackpressure = (f) => {
+      if (backpressurePromise === undefined) backpressurePromise = (() => { const c = newCap(); c.resolve(undefined); return c; })();
+      return uponPromise(backpressurePromise.promise, () => { backpressurePromise = newCap(); return f(); });
+    };
+    const write = (chunk) => afterBackpressure(() => {
+      try { packAndPostHandlingError(port, 'chunk', chunk); } catch (e) { disentangle(port); throw e; }
+    });
+    const close = () => afterBackpressure(() => { packAndPost(port, 'close', undefined); disentangle(port); });
+    const abort = (reason) => afterBackpressure(() => {
+      try { packAndPostHandlingError(port, 'error', reason); } catch (e) { disentangle(port); throw e; }
+      disentangle(port);
+    });
+    setUpWritableController(stream, controller, noop, write, close, abort, 1, () => 1);
+  }
+  const newBareReadable = () => { const rs = Object.create(ReadableStream.prototype); hidden(rs, S, newRSSlot()); return rs; };
+  const newBareWritable = () => {
+    const ws = Object.create(WritableStream.prototype);
+    hidden(ws, S, {
+      k: 'WS', state: 'writable', storedError: undefined, writer: undefined, controller: undefined, inFlightWriteRequest: undefined, closeRequest: undefined,
+      inFlightCloseRequest: undefined, pendingAbortRequest: undefined, backpressure: false, writeRequests: [],
+    });
+    return ws;
+  };
+  const transferTable = new Map();
+  let transferNext = 1;
+  const stash = (entry) => { const id = transferNext++; transferTable.set(id, entry); return id; };
+  function takeTransferable(item) {
+    if (rsOf(item)) {
+      if (isRSLocked(item)) throw dataCloneError('A ReadableStream that is locked cannot be transferred');
+      const channel = new g.MessageChannel();
+      const writable = newBareWritable();
+      setUpCrossRealmWritable(writable, channel.port1);
+      setHandled(pipeTo(item, writable, false, false, false, undefined));
+      return stash({ k: 'RS', port: channel.port2 });
+    }
+    if (wsOf(item)) {
+      if (isWSLocked(item)) throw dataCloneError('A WritableStream that is locked cannot be transferred');
+      const channel = new g.MessageChannel();
+      const readable = newBareReadable();
+      setUpCrossRealmReadable(readable, channel.port1);
+      setHandled(pipeTo(readable, item, false, false, false, undefined));
+      return stash({ k: 'WS', port: channel.port2 });
+    }
+    const ts = item[S];
+    if (isRSLocked(ts.readable) || isWSLocked(ts.writable)) throw dataCloneError('A TransformStream whose sides are locked cannot be transferred');
+    return stash({ k: 'TS', readable: takeTransferable(ts.readable), writable: takeTransferable(ts.writable) });
+  }
+  function receiveTransferable(id) {
+    const entry = transferTable.get(id);
+    if (!entry) return undefined;
+    transferTable.delete(id);
+    if (entry.k === 'RS') { const rs = newBareReadable(); setUpCrossRealmReadable(rs, entry.port); return rs; }
+    if (entry.k === 'WS') { const ws = newBareWritable(); setUpCrossRealmWritable(ws, entry.port); return ws; }
+    const ts = Object.create(TransformStream.prototype);
+    hidden(ts, S, { k: 'TS', readable: receiveTransferable(entry.readable), writable: receiveTransferable(entry.writable), backpressure: undefined, backpressureChangePromise: undefined, controller: undefined });
+    return ts;
+  }
+  const isTransferableStream = (v) => !!(rsOf(v) || wsOf(v) || slotOf(v, 'TS'));
+
   // ---------------------------------------------------------------- exports
   define('ReadableStream', ReadableStream);
   define('ReadableStreamDefaultReader', ReadableStreamDefaultReader);
@@ -2168,5 +2314,11 @@
     readBodyChunk: (reader) => readInternal(reader),
     isDisturbed: (s) => !!(s && s[S] && s[S].disturbed),
     isByteStream: (s) => s?.[S]?.controller?.[S]?.k === 'RBSC',
+    // Registers the stream transfer steps with the structured clone codec.
+    installTransfer: (codec) => {
+      if (!codec.transferables) return;
+      codec.transferables.push({ is: isTransferableStream, take: takeTransferable });
+      codec.platform.push({ kind: 'xfer', encode: () => null, decode: receiveTransferable });
+    },
   });
 })();
