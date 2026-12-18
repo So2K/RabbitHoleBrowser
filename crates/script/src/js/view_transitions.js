@@ -58,6 +58,13 @@
     if (!isDocumentRoot(st.root)) return false;
     return N.viewTransition(op);
   };
+  // Rendering is suppressed from the capture of the old state until the update
+  // callback settles (no animation frames in the meantime).
+  const suppress = (st, on) => {
+    if (!isDocumentRoot(st.root) || st.suppressed === on) return;
+    st.suppressed = on;
+    N.viewTransitionSuppress(on);
+  };
   const clearActive = (st) => {
     if (active.get(st.root) === st.object) {
       active.delete(st.root);
@@ -100,8 +107,8 @@
     entries() { return typeSetState(this).items.entries(); },
     keys() { return typeSetState(this).items.values(); },
     values() { return typeSetState(this).items.values(); },
-    forEach(callback, thisArg) {
-      const s = typeSetState(this);
+    forEach(callback) {
+      const s = typeSetState(this), thisArg = arguments[1];
       if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'ViewTransitionTypeSet': The callback provided as parameter 1 is not a function.");
       for (const v of Array.from(s.items)) callback.call(thisArg, v, v, this);
     },
@@ -135,7 +142,7 @@
     const st = {
       object: t, root, callback, phase: 'pending-capture', types: typeSet[S].items, typeSet,
       updateDone: deferred(), ready: deferred(), finished: deferred(),
-      callbackScheduled: false, captured: false, update: null, updateWaiters: [], timer: 0, waits: [],
+      callbackScheduled: false, captured: false, suppressed: false, update: null, updateWaiters: [], timer: 0, waits: [],
       finishedResolved: false, viewport: null,
     };
     typeSet[S].owner = st;
@@ -156,9 +163,10 @@
     },
   });
   attributes(ViewTransition, {
-    get updateCallbackDone() { return state(this).updateDone.promise; },
-    get ready() { return state(this).ready.promise; },
-    get finished() { return state(this).finished.promise; },
+    // (Promise attributes of a wrong `this` give a rejected promise, Web IDL.)
+    get updateCallbackDone() { try { return state(this).updateDone.promise; } catch (e) { return Promise.reject(e); } },
+    get ready() { try { return state(this).ready.promise; } catch (e) { return Promise.reject(e); } },
+    get finished() { try { return state(this).finished.promise; } catch (e) { return Promise.reject(e); } },
     get types() { return state(this).typeSet; },
     get transitionRoot() { const r = state(this).root; return isDocumentRoot(r) ? r.documentElement : r; },
   });
@@ -213,6 +221,7 @@
     if (st.phase === 'done') return;
     if (st.phase === 'pending-capture') scheduleUpdateCallback(st);
     if (st.captured) engine(st, 'skip');
+    suppress(st, false);
     clearActive(st);
     clearTimeout(st.timer);
     st.phase = 'done';
@@ -224,6 +233,7 @@
   function activate(st) {
     if (st.phase === 'done') return;
     clearTimeout(st.timer);
+    suppress(st, false);
     const r = engine(st, 'capture-new');
     if (typeof r === 'string') { skip(st, fromEngine(r)); return; }
     st.viewport = [g.innerWidth, g.innerHeight];
@@ -244,6 +254,7 @@
     if (typeof r === 'string') { skip(st, fromEngine(r)); return; }
     st.viewport = [g.innerWidth, g.innerHeight];
     pending.delete(st);
+    suppress(st, true);
     scheduleUpdateCallback(st);
     st.timer = setTimeout(() => {
       if (st.phase === 'done' || st.phase === 'animating') return;

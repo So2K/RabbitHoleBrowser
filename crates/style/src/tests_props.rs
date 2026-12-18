@@ -1179,7 +1179,14 @@ fn view_transition_properties_parse_and_serialize() {
     assert_eq!(get("view-transition-group: abc", "view-transition-group"), "abc");
     assert_eq!(get("view-transition-group: foo 12px", "view-transition-group"), "normal");
     assert_eq!(get("", "view-transition-group"), "normal");
-    assert!(crate::cascade::supports_declaration("view-transition-name", &rabbithole_css::Tokenizer::tokenize("foo")) != Some(false));
+    let ok = |n: &str, v: &str| crate::cascade::supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(ok("view-transition-name", "foo"), Some(true));
+    assert_eq!(ok("view-transition-name", "default"), Some(false));
+    assert_eq!(ok("view-transition-name", "none none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo 12px"), Some(false));
+    assert_eq!(ok("view-transition-group", "#fff"), Some(false));
+    assert_eq!(ok("view-transition-group", "contain"), Some(true));
 }
 
 #[test]

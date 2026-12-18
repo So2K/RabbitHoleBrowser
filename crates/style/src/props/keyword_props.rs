@@ -300,6 +300,12 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
     true
 }
 
+/// Is `comps` a valid value of the view transition property `name`
+/// (these properties' grammars are strict)? `None` for other properties.
+pub fn valid_view_transition_value(name: &str, comps: &[&[Token]]) -> Option<bool> {
+    matches!(name, "view-transition-name" | "view-transition-class" | "view-transition-group").then(|| parse(name, comps, &|_| None).is_some())
+}
+
 /// The computed value of `name`, or `None` for other properties.
 pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
     let i = index(canonical(name))?;

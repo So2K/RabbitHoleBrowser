@@ -547,6 +547,7 @@ impl ScriptHost {
             rafs: Vec::new(),
             next_timer_id: 1,
             last_frame: now,
+            render_suppressed: false,
             throttled: false,
             timer_gate: 0.0,
             grace_until: 0.0,
@@ -1294,7 +1295,7 @@ impl ScriptHost {
             let frame_due = {
                 let st = state();
                 let st = st.borrow();
-                !st.throttling_at(now_ms) && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
+                !st.throttling_at(now_ms) && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
             };
             if frame_due {
                 let rafs = {
@@ -1374,7 +1375,7 @@ impl ScriptHost {
         let throttling = st.throttling_at(st.last_tick);
         let gate = if throttling { st.timer_gate } else { 0.0 };
         let mut due = st.timers.iter().map(|t| t.due.max(gate)).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
-        if !throttling && (!st.rafs.is_empty() || st.webanim.active) {
+        if !throttling && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active) {
             let frame = st.last_frame + 16.0;
             due = Some(due.map(|d| d.min(frame)).unwrap_or(frame));
         }

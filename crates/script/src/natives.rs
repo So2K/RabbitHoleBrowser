@@ -588,6 +588,14 @@ fn view_transition_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     })
 }
 
+/// `viewTransitionSuppress(on)`: suppress rendering (no animation frames)
+/// while a view transition waits for its update callback.
+fn view_transition_suppress(_realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let on = matches!(arg(args, 0).v(), V::Bool(true));
+    state().borrow_mut().render_suppressed = on;
+    Ok(Value::Undefined)
+}
+
 /// `viewTransitionTypes(types | null)`: set the types of the active view
 /// transition (null: none is active) for `:active-view-transition`.
 fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -947,6 +955,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "flushStyles", 0, flush_styles);
     realm.define_method(o, "viewTransition", 1, view_transition_op);
     realm.define_method(o, "viewTransitionTypes", 1, view_transition_types);
+    realm.define_method(o, "viewTransitionSuppress", 1, view_transition_suppress);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
