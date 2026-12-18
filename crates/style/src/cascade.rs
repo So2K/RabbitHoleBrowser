@@ -2147,7 +2147,9 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
         || style.float != Float::None
         || matches!(style.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid);
     style.applied_decorations = if blocks { Vec::new() } else { parent.applied_decorations.clone() };
-    if style.text_decoration.any() {
+    // (A `display: contents` element has no box to decorate: its decoration
+    // does not reach its children.)
+    if style.text_decoration.any() && style.display != Display::Contents {
         let fs = style.font_size;
         let underline_offset = match style.text_underline_offset {
             UnderlineOffset::Auto => None,
