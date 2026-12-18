@@ -598,6 +598,23 @@ impl HitList {
     }
 }
 
+/// The opaque glyphs (and the clips and transforms around them) of a painted
+/// item, flattening the groups (filter, blend, isolation) they sit in.
+fn mask_glyphs(it: DisplayItem, out: &mut Vec<DisplayItem>) {
+    match it {
+        DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, oblique, .. } => {
+            out.push(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Vec::new(), small_caps, oblique });
+        }
+        it @ (DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PopClip | DisplayItem::PushTransform(_) | DisplayItem::PopTransform) => out.push(it),
+        DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => {
+            for it in items {
+                mask_glyphs(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn clip_key(r: &Rect) -> [u32; 4] {
     [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()]
 }
@@ -2090,9 +2107,17 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let passive = self.hits.passive_frames.len();
         // (Painting the contents again must not leave their nested
         // stacking contexts marked as painted.)
-        let listed = self.listed.clone();
+        let listed = std::mem::take(&mut self.listed);
         self.paint_phase(b, Phase::Floats);
         self.paint_phase(b, Phase::Content);
+        // Descendants that form stacking contexts or are positioned paint
+        // later in their own order, but their glyphs belong to the mask too.
+        let mut deferred: Vec<Deferred<'t>> = Vec::new();
+        let mut order = 0usize;
+        self.collect_deferred(b, b.content_rect, &mut deferred, &mut order, &[], &[]);
+        for d in &deferred {
+            self.paint_deferred(d);
+        }
         self.listed = listed;
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
@@ -2101,17 +2126,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.forget_scrollers(start);
-        self.list
-            .items
-            .drain(start..)
-            .filter_map(|it| match it {
-                DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, oblique, .. } => {
-                    Some(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Vec::new(), small_caps, oblique })
-                }
-                it @ (DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PopClip | DisplayItem::PushTransform(_) | DisplayItem::PopTransform) => Some(it),
-                _ => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for it in self.list.items.drain(start..) {
+            mask_glyphs(it, &mut out);
+        }
+        out
     }
 
     /// The glyphs (opaque) of a line's text fragments inside the inline
