@@ -3028,8 +3028,10 @@ impl Engine {
     /// Child frames changed since [`Engine::present`] are painted from
     /// their current content (slower than presenting first).
     pub fn render_scaled(&self, page: &Page, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32) {
+        // (A translucent background is painted by the display list over the
+        // white backdrop; filling it here too would apply it twice.)
         canvas.clear(Color::WHITE);
-        if page.background.a > 0 {
+        if page.background.a == 255 {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);
         }

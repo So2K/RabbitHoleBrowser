@@ -3635,10 +3635,37 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "grid-row-end" => to.grid_row_end = from.grid_row_end.clone(),
         "grid-column-start" => to.grid_column_start = from.grid_column_start.clone(),
         "grid-column-end" => to.grid_column_end = from.grid_column_end.clone(),
-        "background-image" | "background-size" | "background-position" | "background-repeat" | "background-attachment"
-        | "background-origin" | "background-clip" => {
+        "background-image" => {
             to.background_layers = from.background_layers.clone();
             to.background_image = from.background_image.clone();
+        }
+        // `inherit` on one background longhand takes that property only:
+        // the layers of this element keep the other properties (an image
+        // set on the same element stays), values repeating over them.
+        "background-size" | "background-position" | "background-repeat" | "background-attachment" | "background-origin" | "background-clip" => {
+            let initial = [BackgroundLayer::default()];
+            let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
+            if to.background_layers.is_empty() {
+                to.background_layers.push(BackgroundLayer::default());
+            }
+            for (i, layer) in to.background_layers.iter_mut().enumerate() {
+                let f = &src[i % src.len()];
+                match prop {
+                    "background-size" => layer.size = f.size,
+                    "background-position" => layer.position = f.position,
+                    "background-repeat" => layer.repeat = f.repeat,
+                    "background-attachment" => {
+                        layer.fixed = f.fixed;
+                        layer.local = f.local;
+                    }
+                    "background-origin" => layer.origin = f.origin,
+                    _ => {
+                        layer.clip = f.clip;
+                        layer.clip_text = f.clip_text;
+                        layer.clip_border_area = f.clip_border_area;
+                    }
+                }
+            }
         }
         "background-position-x" | "background-position-y" => {
             let x = prop.ends_with('x');

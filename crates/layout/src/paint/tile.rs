@@ -67,7 +67,7 @@ fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas 
     let mut canvas = Canvas::new(w, h);
     canvas.origin = origin;
     canvas.clear(Color::WHITE);
-    if background.a > 0 {
+    if background.a == 255 {
         canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
     }
     canvas

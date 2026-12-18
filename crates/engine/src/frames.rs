@@ -1896,7 +1896,7 @@ impl Engine {
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let mut canvas = Canvas::new(pw, ph);
-        if child.background.a > 0 {
+        if child.background.a == 255 {
             canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background);
         }
         let (sx, sy) = child.page_scroll;

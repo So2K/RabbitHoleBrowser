@@ -1346,7 +1346,7 @@ impl Engine {
             let r = Rect::new(r.x.floor(), r.y.floor(), (r.right().ceil() - r.x.floor()).max(0.0), (r.bottom().ceil() - r.y.floor()).max(0.0));
             canvas.push_clip(r);
             canvas.fill_rect(r, rabbithole_gfx::Color::WHITE);
-            if page.background.a > 0 {
+            if page.background.a == 255 {
                 canvas.fill_rect(r, page.background);
             }
             canvas.pop_clip();

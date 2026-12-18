@@ -545,7 +545,8 @@ fn parse_size(comps: &[&[Token]], ctx: &LengthContext) -> Option<BackgroundSize>
         if values::is_ident(c, "auto") {
             Some(Length::Auto)
         } else {
-            super::len_no_auto(c, ctx)
+            // (Negative sizes are invalid.)
+            super::len_no_auto(c, ctx).filter(|l| !matches!(l, Length::Px(v) | Length::Percent(v) if *v < 0.0))
         }
     };
     match comps.len() {

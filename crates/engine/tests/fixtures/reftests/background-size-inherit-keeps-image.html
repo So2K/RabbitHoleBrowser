@@ -1,0 +1,5 @@
+<!DOCTYPE html><title>background-size: inherit takes only the size; negative sizes are invalid</title>
+<link rel="match" href="background-size-inherit-keeps-image-ref.html">
+<style>body { margin: 0 } .p { background-size: 20px 20px } .c { width: 60px; height: 60px; background-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAD0lEQVR4nGNgaGAAIQgFAA4OAgFhGn2EAAAAAElFTkSuQmCC); background-repeat: no-repeat; background-size: inherit }
+.n { width: 60px; height: 60px; background-image: url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAD0lEQVR4nGNgaGAAIQgFAA4OAgFhGn2EAAAAAElFTkSuQmCC); background-repeat: no-repeat; background-size: -5px -5px }</style>
+<div class="p"><div class="c"></div></div><div class="n"></div>
