@@ -1262,10 +1262,25 @@
         if (g.getComputedStyle(n).display === 'none') rendered = false;
       }
       if (!rendered) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
-      const props = Array.from(coveredProps(e)).filter((p) => !p.startsWith('--'));
+      // Logical properties commit as their physical counterparts; a
+      // shorthand the style system cannot serialize commits as longhands.
+      const props = Array.from(new Set(Array.from(effectProps(e)).filter((p) => !p.startsWith('--')).map((p) => physicalProp(p, target))));
       if (!props.length) return;
       syncEffect(this, true);
-      const values = N.animCommit(target, st.seq, props);
+      const first = N.animCommit(target, st.seq, props);
+      let values = null;
+      if (first) {
+        values = [];
+        const longhands = [];
+        for (let i = 0; i + 1 < first.length; i += 2) {
+          if (first[i + 1] === '' && SHORT[first[i]]) longhands.push(...SHORT[first[i]]);
+          else values.push(first[i], first[i + 1]);
+        }
+        if (longhands.length) {
+          const more = N.animCommit(target, st.seq, longhands);
+          if (more) values.push(...more);
+        }
+      }
       syncEffect(this, false);
       if (!values) return;
       for (let i = 0; i + 1 < values.length; i += 2) target.style.setProperty(values[i], values[i + 1]);

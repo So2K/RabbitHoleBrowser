@@ -165,6 +165,8 @@ enum Prop {
     FlexBasis,
     BackgroundPosition,
     AccentColor,
+    TextDecorationColor,
+    TextEmphasisColor,
     CaretColor,
     RowRuleWidth,
     RowRuleColor,
@@ -608,6 +610,8 @@ const ALL: &[Prop] = &[
     Prop::BackgroundPosition,
     Prop::AccentColor,
     Prop::CaretColor,
+    Prop::TextDecorationColor,
+    Prop::TextEmphasisColor,
 ];
 
 impl Prop {
@@ -746,6 +750,8 @@ impl Prop {
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
+            Prop::TextDecorationColor => "text-decoration-color",
+            Prop::TextEmphasisColor => "text-emphasis-color",
             Prop::CaretColor => "caret-color",
             Prop::RowRuleWidth => "row-rule-width",
             Prop::BackgroundSize => "background-size",
@@ -803,6 +809,8 @@ impl Prop {
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
+            "text-decoration" => self == TextDecorationColor,
+            "text-emphasis" => self == TextEmphasisColor,
             "-moz-tab-size" => self == TabSize,
             "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
             "-webkit-flex-basis" => self == FlexBasis,
@@ -1297,6 +1305,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ContainIntrinsicHeight => Val::Cis(s.contain_intrinsic_height, s.contain_intrinsic_height_auto),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
+        TextDecorationColor => Val::OptColor(s.text_decoration_color),
+        TextEmphasisColor => Val::OptColor(s.text_emphasis_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
@@ -1422,6 +1432,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (ContainIntrinsicWidth, Val::Cis(l, auto)) => (s.contain_intrinsic_width, s.contain_intrinsic_width_auto) = (*l, *auto),
         (ContainIntrinsicHeight, Val::Cis(l, auto)) => (s.contain_intrinsic_height, s.contain_intrinsic_height_auto) = (*l, *auto),
         (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
+        (TextDecorationColor, Val::OptColor(c)) => s.text_decoration_color = *c,
+        (TextEmphasisColor, Val::OptColor(c)) => s.text_emphasis_color = *c,
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
                 s.rare_mut().caret_color = *c;
@@ -4871,7 +4883,7 @@ mod tests {
     #[test]
     fn matrices_accumulate_by_decomposition() {
         // rotate(90deg) onto translateX(100px): translations add, angles add.
-        let rot = [TransformOp::Rotate(90.0)];
+        let rot = [TransformOp::Rotate(std::f32::consts::FRAC_PI_2)];
         let tr = [TransformOp::Translate(Length::Px(100.0), Length::Px(0.0))];
         let Val::T(out) = accumulate_values(&Val::T(rot.to_vec()), &Val::T(tr.to_vec())) else { panic!() };
         let m = matrix_of(&out).unwrap();
