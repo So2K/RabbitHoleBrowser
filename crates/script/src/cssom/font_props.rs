@@ -199,6 +199,7 @@ fn settings(parts: &[&[Token]], variation: bool) -> Option<String> {
             [] if !variation => String::new(),
             [[Token::Number(n)]] if variation => format!(" {}", num(*n)),
             [c] if variation && math(c) => format!(" {}", math_value("font-variation-settings", c)?),
+            [c] if variation && matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) => format!(" {}", tokens_to_css(c)),
             [[Token::Number(n)]] if !variation => {
                 if n.fract() != 0.0 || *n < 0.0 {
                     return None;
@@ -268,7 +269,7 @@ fn stretch(parts: &[&[Token]]) -> Option<String> {
     }
     match c {
         [Token::Percentage(p)] => (*p >= 0.0).then(|| tokens_to_css(c)),
-        _ => math(c).then(|| tokens_to_css(c)),
+        _ => math(c).then(|| math_value("font-stretch", c)).flatten(),
     }
 }
 

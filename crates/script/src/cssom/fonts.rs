@@ -290,12 +290,40 @@ pub(super) fn shorthand_families(parts: &[&[rabbithole_css::Token]]) -> Option<V
 
 /// The part of a `font` value before the family, and where the family starts.
 fn specified_font_head(parts: &[&[rabbithole_css::Token]]) -> Option<(String, usize)> {
+    let (mut pre, _, size, i) = font_head_split(parts)?;
+    if i == usize::MAX {
+        return Some((size, i));
+    }
+    pre.push(size);
+    Some((pre.join(" "), i))
+}
+
+/// A `font` value with its width replaced by `keyword` (None: `normal`).
+pub(super) fn font_with_stretch(font: &str, keyword: Option<&str>) -> Option<String> {
+    let tokens = rabbithole_css::Tokenizer::tokenize(font);
+    let parts = rabbithole_style::values::components(&tokens);
+    let (pre, stretch, size, i) = font_head_split(&parts)?;
+    if i == usize::MAX {
+        return None;
+    }
+    let mut words: Vec<String> = pre.into_iter().filter(|w| Some(w) != stretch.as_ref()).collect();
+    words.extend(keyword.map(String::from));
+    words.push(size);
+    let family = specified_family(&parts[i..])?;
+    words.push(family);
+    Some(words.join(" "))
+}
+
+/// The pieces of a `font` value before the family: the keywords before the
+/// size, the width among them, the size with its line height, and where the
+/// family starts.
+fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, Option<String>, String, usize)> {
     use rabbithole_css::Token;
     use rabbithole_style::values::{ident, number};
     let css = |c: &[Token]| super::tokens_to_css(c);
     if let [c] = parts {
         if ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
-            return Some((css(c), usize::MAX));
+            return Some((Vec::new(), None, css(c), usize::MAX));
         }
     }
     let math = |c: &[Token]| matches!(c.first(), Some(Token::Function(f)) if rabbithole_style::color_calc::is_math_function(f));
@@ -347,7 +375,8 @@ fn specified_font_head(parts: &[&[rabbithole_css::Token]]) -> Option<(String, us
     if !size_ok {
         return None;
     }
-    let mut head: Vec<String> = [style, variant, weight, stretch].into_iter().flatten().collect();
+    let stretch_kw = stretch.clone();
+    let head: Vec<String> = [style, variant, weight, stretch].into_iter().flatten().collect();
     let mut size_text = css(size);
     i += 1;
     if matches!(parts.get(i), Some([Token::Delim('/')])) {
@@ -368,8 +397,7 @@ fn specified_font_head(parts: &[&[rabbithole_css::Token]]) -> Option<(String, us
         }
         i += 2;
     }
-    head.push(size_text);
-    Some((head.join(" "), i))
+    Some((head, stretch_kw, size_text, i))
 }
 
 const GENERIC: [&str; 13] = ["serif", "sans-serif", "cursive", "fantasy", "monospace", "system-ui", "math", "emoji", "fangsong",
@@ -438,8 +466,17 @@ pub(super) fn blocks_shorthand(name: &str, value: &str) -> bool {
     }
     match reset {
         "" => false,
-        "*stretch" => !matches!(v.as_str(), "normal" | "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded"),
+        "*stretch" => {
+            let percent = v.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok());
+            !(matches!(v.as_str(), "normal" | "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded")
+                || percent.is_some_and(|p| stretch_keyword(p).is_some()))
+        }
         "*caps" => !matches!(v.as_str(), "normal" | "small-caps"),
         r => v != r,
     }
+}
+
+/// The `font-stretch` keyword of a width in percent, if it has one.
+pub(super) fn stretch_keyword_of(percent: f32) -> Option<&'static str> {
+    stretch_keyword(percent)
 }

@@ -131,7 +131,7 @@
       if (typeof source === 'string') {
         st.source = source;
         const canonical = N.cssomFontFaceDescriptor('src', source);
-        const entries = canonical === null ? [] : srcEntries(canonical);
+        const entries = canonical === null ? [] : srcEntries(canonical).filter((e) => e.url === undefined || usable(e));
         if (canonical === null || !entries.length) failFace(st, `Failed to construct 'FontFace': The source provided ('${source}') could not be parsed as a value list.`);
         else {
           const use = entries.find((e) => e.url !== undefined && usable(e));

@@ -463,6 +463,25 @@ impl DeclList {
                 }
             }
         }
+        // A `font-stretch` declared after `font` shows up in it (keywords only).
+        if prop == "font" {
+            if let (Some((font, imp)), Some(at)) = (self.direct("font"), self.items.iter().rposition(|(n, _, _)| n == "font")) {
+                if let Some((_, w, _)) = self.items[at + 1..].iter().rev().find(|(n, _, _)| n == "font-stretch") {
+                    let w = w.trim().to_ascii_lowercase();
+                    let percent = w.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok());
+                    let keyword = match (w.as_str(), percent) {
+                        ("normal", _) => Some(None),
+                        (k, None) if rabbithole_style::values::font_stretch_keyword(k).is_some() => Some(Some(k.to_string())),
+                        (_, Some(p)) => fonts::stretch_keyword_of(p).map(|k| if k == "normal" { None } else { Some(k.to_string()) }),
+                        _ => None,
+                    };
+                    return match keyword.and_then(|k| fonts::font_with_stretch(font, k.as_deref())) {
+                        Some(text) => (text, imp),
+                        None => (String::new(), false),
+                    };
+                }
+            }
+        }
         if let Some((v,imp)) = self.direct(prop) {
             if keeps_source_text(prop, v) {
                 if let Some(serialized) = specified_color(prop, &rabbithole_css::Tokenizer::tokenize(v)) { return (serialized,imp); }
@@ -1166,6 +1185,10 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
                 }
             }
         }
+    }
+    // The font longhands have their own grammar.
+    if font_props::handles(&name) && font_props::specified(&name, &tokens).is_none() {
+        return Ok(Value::Bool(false));
     }
     Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) != Some(false)
         && rabbithole_style::cascade::supports_declaration(&name, &tokens).is_some()))

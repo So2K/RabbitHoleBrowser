@@ -887,7 +887,7 @@
     let made = null;
     Object.defineProperty(st, 'style', { get() { return made || (made = makeDecl(r, raw)); }, set(v) { made = v; }, configurable: true, enumerable: true });
     st.declText = () => {
-      if (made) return made.cssText;
+      if (made || /(^|[;{\s])font(-family)?\s*:/i.test(raw)) return (made || (made = makeDecl(r, raw))).cssText;
       const t = raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
