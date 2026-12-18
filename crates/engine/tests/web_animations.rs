@@ -466,3 +466,96 @@ fn transitions_start_when_a_stylesheet_change_restyles_everything() {
     );
     assert_eq!(logs(&mut p), vec!["150px 1"]);
 }
+
+const SCROLLER: &str = "<!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: hidden } #c { width: 500px; height: 500px } #t { width: 20px; height: 20px; background: green }</style><div id=s><div id=c><div id=t style='margin-top:200px'></div></div></div>";
+
+fn run_until(e: &mut Engine, p: &mut Page, lines: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline && out.len() < lines {
+        e.tick(p);
+        out.extend(logs(p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    out
+}
+
+#[test]
+fn a_scroll_timeline_drives_a_script_animation_in_percentages() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ScrollTimeline({{ source: s }});
+            console.log(tl.duration.toString(), tl.currentTime.toString(), tl.axis, tl.source === s);
+            const a = new Animation(new KeyframeEffect(t, {{ opacity: [1, 0] }}, 1000), tl);
+            a.play();
+            console.log(a.playState, a.pending, a.currentTime, a.startTime);
+            a.ready.then(() => {{
+              console.log('ready', a.startTime.toString(), a.currentTime.toString());
+              s.scrollTop = 200;
+              requestAnimationFrame(() => requestAnimationFrame(() => {{
+                console.log('scrolled', a.currentTime.toString(), a.effect.getComputedTiming().progress, getComputedStyle(t).opacity,
+                  a.effect.getComputedTiming().duration.toString());
+                let msg = '';
+                try {{ a.currentTime = 10; }} catch (err) {{ msg = err.name; }}
+                console.log('plain', msg);
+              }}));
+            }});
+            </script>"
+        ),
+    );
+    let out = run_until(&mut e, &mut p, 5);
+    assert_eq!(
+        out,
+        vec![
+            "100% 0% block true",
+            "running true null null",
+            "ready 0% 0%",
+            "scrolled 50% 0.5 0.5 100%",
+            "plain TypeError"
+        ]
+    );
+}
+
+#[test]
+fn a_view_timeline_resolves_range_names_offsets_and_timeline_keyframe_offsets() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ViewTimeline({{ subject: t }});
+            // cover = [100, 220], contain = [120, 200] (scroll offsets)
+            console.log(tl.source === s, tl.startOffset.toString(), tl.endOffset.toString());
+            s.scrollTop = 160;
+            console.log(tl.currentTime.toString(), tl.getCurrentTime('contain').toString(), tl.getCurrentTime('nonsense'));
+            const a = t.animate([{{ offset: 'cover 0%', opacity: 0 }}, {{ offset: 'cover 100%', opacity: 1 }}],
+              {{ timeline: tl, rangeStart: 'contain 0%', rangeEnd: {{ rangeName: 'contain', offset: CSS.percent(100) }}, fill: 'both' }});
+            console.log(a.rangeStart.rangeName, a.rangeEnd.offset.toString(),
+              a.effect.getKeyframes().map(k => k.computedOffset.toFixed(3)).join(','));
+            const bad = [() => t.animate({{ opacity: 1 }}, {{ rangeEnd: 'contain 10em' }}),
+                         () => t.animate({{ opacity: 1 }}, {{ rangeStart: 'none 10px' }}),
+                         () => t.animate([{{ offset: {{ rangeName: 'entry', offset: CSS.px(0) }} }}], {{ timeline: tl }}),
+                         () => new ViewTimeline({{ subject: t, inset: [] }})];
+            console.log(bad.map(f => {{ try {{ f(); return 'ok'; }} catch (err) {{ return err.name; }} }}).join(','));
+            a.ready.then(() => requestAnimationFrame(() => requestAnimationFrame(() =>
+              console.log('progress', a.effect.getComputedTiming().progress.toFixed(3), Number(getComputedStyle(t).opacity).toFixed(3)))));
+            </script>"
+        ),
+    );
+    let out = run_until(&mut e, &mut p, 5);
+    assert_eq!(
+        out,
+        vec![
+            "true 100px 220px",
+            "50% 50% null",
+            "contain 100% -0.250,1.250",
+            "TypeError,TypeError,TypeError,TypeError",
+            "progress 0.500 0.500"
+        ]
+    );
+}
