@@ -84,7 +84,7 @@ pub(crate) struct Layouter<'a> {
     pub forced_content_height: Option<f32>,
     /// The boxes being laid out are in-flow children of a block container
     /// (a `stretch` height then ignores their block-axis margins).
-    pub stretch_ignores_margins: bool,
+    pub stretch_ignores_margins: (bool, bool),
     /// Flex hook: the content-box (min, max) heights of the flex container
     /// whose contents are about to be laid out with an indefinite height
     /// (single-line cross-size clamping, column main size).
@@ -263,8 +263,8 @@ fn quirk_percent_inside(b: &LayoutBox) -> bool {
 /// The content height of a `stretch` box in a containing block of
 /// content height `cb_h`: its margin box fills it, except in block flow,
 /// where the block-axis margins are ignored for the sizing (CSS Sizing 4).
-fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: bool) -> f32 {
-    let m = if ignore_margins { 0.0 } else { style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0) };
+fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: (bool, bool)) -> f32 {
+    let m = if ignore_margins.0 { 0.0 } else { style.margin.top.resolve_or_zero(0.0) } + if ignore_margins.1 { 0.0 } else { style.margin.bottom.resolve_or_zero(0.0) };
     (cb_h - m - pb_v).max(0.0)
 }
 
@@ -580,7 +580,7 @@ impl<'a> Layouter<'a> {
             ctx,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
-            stretch_ignores_margins: false,
+            stretch_ignores_margins: (false, false),
             flex_limits: None,
             forced_height_indefinite: false,
             ortho_scroller: None,
@@ -1721,7 +1721,13 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_contents_inner(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
-        let saved = std::mem::replace(&mut self.stretch_ignores_margins, b.formatting == Formatting::Block);
+        // (Only the margins that would collapse through the container: it is
+        // neither a formatting context root nor padded or bordered on that
+        // side, CSSWG issue 11044.)
+        let ignore = b.formatting == Formatting::Block && !b.bfc_root;
+        let edge = |border: f32, padding: rabbithole_style::Length| border + padding.resolve_or_zero(cb.width) == 0.0;
+        let ignores = (ignore && edge(b.style.border_width.top, b.style.padding.top), ignore && edge(b.style.border_width.bottom, b.style.padding.bottom));
+        let saved = std::mem::replace(&mut self.stretch_ignores_margins, ignores);
         let h = self.layout_contents_dispatch(b, cb, bfc, top_collapsible, bottom_collapsible);
         self.stretch_ignores_margins = saved;
         h
@@ -3038,7 +3044,7 @@ impl<'a> Layouter<'a> {
         }
         let mut bfc = Bfc::new();
         // (An absolutely positioned box's `stretch` height keeps its margins.)
-        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, false);
+        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, (false, false));
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
