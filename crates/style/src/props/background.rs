@@ -745,7 +745,10 @@ fn set_each<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(&mut B
     if vals.is_empty() {
         return;
     }
-    ensure_layers(style, 1);
+    // Before any image is set, a longer list keeps all its values (the
+    // image list later cuts the layers down or repeats them).
+    let imageless = style.background_layers.iter().all(|l| matches!(l.image, BackgroundImage::None));
+    ensure_layers(style, if imageless { vals.len() } else { 1 });
     let n = style.background_layers.len();
     for i in 0..n {
         f(&mut style.background_layers[i], vals[i % vals.len()].clone());
@@ -905,7 +908,7 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
         style.background_color_components = saved_components;
         style.background_image = saved_image;
     }
-    if matches!(bg_name, "background" | "background-image") {
+    if bg_name != "background-origin" {
         // New layers are positioned against the border box, unless the
         // shorthand named a box.
         let named_box = bg_name == "background" && kept.iter().any(|c| parse_box(c).is_some());
@@ -1246,7 +1249,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
             // The image list defines the number of layers.
             let n = images.len();
+            let old = style.background_layers.len();
             style.background_layers.truncate(n);
+            if old > 0 && n > old {
+                // New layers take the other properties the lists already
+                // set, repeated over the layers (order-independent lists).
+                for i in old..n {
+                    let mut layer = style.background_layers[i % old].clone();
+                    layer.image = BackgroundImage::None;
+                    style.background_layers.push(layer);
+                }
+            }
             ensure_layers(style, n);
             for (layer, img) in style.background_layers.iter_mut().zip(images) {
                 layer.image = img;
