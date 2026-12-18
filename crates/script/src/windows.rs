@@ -189,6 +189,12 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         return crate::frames::window_for(realm, Some(target));
     }
     let Some(context) = context else {
+        // An embedder that keeps popups in this agent hands back the new
+        // browsing context; otherwise the URL goes to `open_window`.
+        let request = crate::env::AuxWindowOpen { url: url.clone(), name: name.clone(), noopener, noreferrer };
+        if let Some(id) = with_env(|env| env.open_aux_window(request)) {
+            return if noopener { Ok(Value::Null) } else { crate::frames::window_for(realm, Some(id)) };
+        }
         if let Some(url) = url { with_env(|env| env.open_window(url)); }
         return Ok(Value::Null);
     };

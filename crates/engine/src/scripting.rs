@@ -5,7 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_net::{FetchError, Request, Response, Url};
+use rabbithole_net::{FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
 use std::cell::{OnceCell, RefCell};
@@ -527,6 +527,18 @@ impl EngineEnv<'_> {
                 if self.ensure_frame(node).is_some() {
                     self.engine.load_frame_request(self.page, node, request);
                 }
+                return;
+            }
+            let aux = self.engine.frames.borrow().named_aux(name);
+            if let Some(id) = aux {
+                self.load_aux_request(id, request);
+                return;
+            }
+        }
+        let blank = target.is_some_and(|name| name.eq_ignore_ascii_case("_blank"));
+        if blank && self.engine.aux_windows && !self.engine.has_remote_parent() {
+            if let Some(id) = self.engine.create_aux_frame(self.page, "", Some(self.page.frame_id)) {
+                self.load_aux_request(id, request);
                 return;
             }
         }
@@ -1215,16 +1227,19 @@ impl HostEnv for EngineEnv<'_> {
         // SAFETY: see `frames::ancestor_page`; only read here.
         let parent = unsafe { &*parent };
         match parent.frames.children.iter().find(|c| c.id == self.page.frame_id) {
-            Some(c) => parent.doc.is_connected(c.node),
+            Some(c) => c.attached(&parent.doc),
             None => true,
         }
     }
     fn frame_parent(&self, id: u64) -> Option<u64> {
-        self.engine.frames.borrow().parent(id).or_else(|| self.engine.remote_parent_id(id))
+        let registry = self.engine.frames.borrow();
+        // An auxiliary context is top-level for scripts.
+        if registry.is_aux(id) { return None; }
+        registry.parent(id).or_else(|| self.engine.remote_parent_id(id))
     }
     fn frame_children(&self, id: u64) -> Vec<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().map(|c| c.id).collect();
+            return self.page.frames.children.iter().filter(|c| !c.popup).map(|c| c.id).collect();
         }
         self.engine.frames.borrow().children(id)
     }
@@ -1237,7 +1252,7 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_fully_active(&self, id: u64) -> bool {
         fn active_in(page: &Page, id: u64) -> Option<bool> {
             for c in &page.frames.children {
-                let connected = page.doc.is_connected(c.node);
+                let connected = c.attached(&page.doc);
                 if c.id == id {
                     return Some(connected);
                 }
@@ -1258,7 +1273,7 @@ impl HostEnv for EngineEnv<'_> {
                 return Some(page);
             }
             page.frames.children.iter()
-                .filter(|c| page.doc.is_connected(c.node))
+                .filter(|c| c.attached(&page.doc))
                 .filter_map(|c| c.page.as_deref())
                 .find_map(|p| active_frame(p, id))
         }
@@ -1271,7 +1286,7 @@ impl HostEnv for EngineEnv<'_> {
         for ancestor in crate::frames::ancestors() {
             // SAFETY: live until the running child is restored to its slot.
             let ancestor = unsafe { &*ancestor };
-            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && ancestor.doc.is_connected(c.node)) {
+            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && c.attached(&ancestor.doc)) {
                 owner = None;
             }
             owner = owner.or_else(|| active_frame(ancestor, id));
@@ -1292,6 +1307,10 @@ impl HostEnv for EngineEnv<'_> {
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);
+            } else if self.engine.frames.borrow().is_aux(id) {
+                let policy = self.page.referrer_policy;
+                let referrer = Some(self.page.location_url());
+                self.navigate_aux(id, u, referrer, policy);
             } else {
                 self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
             }
@@ -1425,9 +1444,38 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn frame_named_child(&self, id: u64, name: &str) -> Option<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().find(|c| self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
+            return self.page.frames.children.iter().find(|c| !c.popup && self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
         }
         self.engine.frames.borrow().named_child(id, name)
+    }
+    fn frame_named_target(&self, name: &str) -> Option<u64> {
+        let own = self.page.frame_id;
+        self.frame_named_child(own, name).or_else(|| self.engine.frames.borrow().named_aux(name))
+    }
+    fn open_aux_window(&mut self, request: rabbithole_script::AuxWindowOpen) -> Option<u64> {
+        if !self.engine.aux_windows || self.engine.has_remote_parent() { return None; }
+        let name = if request.name.eq_ignore_ascii_case("_blank") { String::new() } else { request.name.clone() };
+        let opener = (!request.noopener).then_some(self.page.frame_id);
+        let id = self.engine.create_aux_frame(self.page, &name, opener)?;
+        if let Some(url) = request.url {
+            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.location_url()), self.page.referrer_policy) };
+            self.navigate_aux(id, url, referrer, policy);
+        }
+        Some(id)
+    }
+    fn frame_is_aux(&self, id: u64) -> bool {
+        self.engine.frames.borrow().is_aux(id)
+    }
+    fn frame_opener(&self, id: u64) -> Option<u64> {
+        self.engine.frames.borrow().opener(id)
+    }
+    fn close_aux_window(&mut self, id: u64) {
+        if self.engine.frames.borrow_mut().close_aux(id) {
+            crate::frames::set_mail_pending();
+        }
+    }
+    fn disown_aux_window(&mut self, id: u64) {
+        self.engine.frames.borrow_mut().disown_aux(id);
     }
     fn frame_element(&mut self) -> Option<(u64, NodeId)> {
         // The parent is the nearest page on the ancestor stack.
@@ -1662,7 +1710,7 @@ impl HostEnv for EngineEnv<'_> {
         while let Some(parent) = registry.parent(frame) {
             let Some(owner) = registry.frame_owner(frame) else { return false };
             let Some(page) = crate::frames::ancestor_page(parent) else { return false };
-            if !page.doc.is_connected(owner) || !page.frames.children.iter().any(|child| child.id == frame && child.node == owner) {
+            if !page.frames.children.iter().any(|child| child.id == frame && child.node == owner && child.attached(&page.doc)) {
                 return false;
             }
             frame = parent;

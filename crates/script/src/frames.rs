@@ -487,7 +487,7 @@ pub(crate) fn named_child_target(name: &str) -> Option<u64> {
     if name.is_empty() || name.starts_with('_') {
         return None;
     }
-    with_env(|env| env.frame_named_child(env.frame_id(), name))
+    with_env(|env| env.frame_named_target(name))
 }
 
 /// `postMessage` from the running realm to frame `args[0]` (message,
@@ -677,6 +677,16 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             }
             Some(cur)
         })),
+        "isAux" => Value::Bool(with_env(|env| env.frame_is_aux(id))),
+        "opener" => id_value(with_env(|env| env.frame_opener(id))),
+        "close" => {
+            with_env(|env| env.close_aux_window(id));
+            Value::Undefined
+        }
+        "disown" => {
+            with_env(|env| env.disown_aux_window(id));
+            Value::Undefined
+        }
         "length" => Value::Number(with_env(|env| env.frame_children(id)).len() as f64),
         "child" => {
             let i = realm.to_number(arg(args, 2))?;

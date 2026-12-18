@@ -2005,6 +2005,10 @@ pub struct Engine {
     pub auto_lazy_frames: bool,
     /// Share JavaScript agents for accessible frames in the same page.
     pub shared_frame_agents: bool,
+    /// Keep `window.open()` popups in this engine as auxiliary browsing
+    /// contexts of the opening page (same-origin scripting, `opener`,
+    /// named targets) instead of handing the URL to the embedder.
+    pub aux_windows: bool,
     /// Echo `console.*` output and script errors to stderr.
     pub console_to_stderr: bool,
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
@@ -2216,6 +2220,7 @@ impl Engine {
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
+            aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -2242,6 +2247,7 @@ impl Engine {
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
+            aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
