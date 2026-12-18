@@ -333,6 +333,7 @@
     const directed = forwards ? simple : 1 - simple;
     const before = (r.phase === 'before' && forwards) || (r.phase === 'after' && !forwards);
     r.progress = t.easing.fn(directed, before);
+    r.before = before;
     r.iteration = iteration;
     return r;
   }
@@ -394,7 +395,8 @@
         if (kf !== undefined && kf !== null && typeof kf !== 'object' && typeof kf !== 'function') throw new TypeError('Keyframes must be objects');
         const o = kf || {};
         const composite = readComposite(o.composite);
-        const easing = o.easing === undefined ? 'linear' : String(o.easing);
+        const easingIn = o.easing;
+        const easing = easingIn === undefined ? 'linear' : String(easingIn);
         const offset = readOffset(o.offset);
         const props = new Map(readProps(o, false).filter(([css, v]) => validValue(css, v)));
         frames.push({ offset, easing, composite, props });
@@ -461,20 +463,34 @@
   // While animation frames run, the timeline only moves at frames: its
   // time is cached until the next one.
   let tlCache = null;
+  let tlClearQueued = false;
   const docTime = () => {
     if (tlCache !== null) return tlCache;
     const t = N.animTimeline();
-    if (activeFlag) tlCache = t;
+    // Within one task the time does not change (the timeline updates once
+    // per frame): hold it until the microtask checkpoint when idle.
+    tlCache = t;
+    if (!activeFlag && !tlClearQueued) {
+      tlClearQueued = true;
+      queueMicrotask(() => { tlClearQueued = false; if (!activeFlag) tlCache = null; });
+    }
     return t;
   };
   class AnimationTimeline {
     constructor() { ILLEGAL(); }
     get currentTime() { return docTime() - this[S].origin; }
-    get duration() { return null; }
+    get duration() { if (!this[S]) throw new TypeError('Illegal invocation'); return null; }
+    play(effect = null) {
+      if (!this[S]) throw new TypeError('Illegal invocation');
+      if (effect !== null && !(effect instanceof AnimationEffect)) throw new TypeError("Failed to execute 'play' on 'AnimationTimeline': parameter 1 is not of type 'AnimationEffect'.");
+      const a = new Animation(effect, this);
+      a.play();
+      return a;
+    }
   }
   tag(AnimationTimeline, 'AnimationTimeline');
   class DocumentTimeline extends AnimationTimeline {
-    constructor(options) {
+    constructor(options = undefined) {
       const t = Object.create(new.target ? new.target.prototype : DocumentTimeline.prototype);
       let origin = 0;
       if (options !== undefined && options !== null) origin = finiteDouble(options.originTime === undefined ? 0 : options.originTime, 'originTime');
@@ -508,7 +524,7 @@
       out.fill = t.fill === 'auto' ? 'none' : t.fill;
       return Object.assign(out, { activeDuration: r.active, currentIteration: r.iteration, endTime: r.end, localTime: local, progress: r.progress, startTime: 0 });
     }
-    updateTiming(timing) {
+    updateTiming(timing = undefined) {
       const st = this[S];
       st.timing = applyTiming(st.timing, timing);
       const a = st.animation;
@@ -516,6 +532,112 @@
     }
   }
   tag(AnimationEffect, 'AnimationEffect');
+
+
+  // ----------------------------------------------- effect tree (Web Animations 2)
+  // Group and sequence effects keep their children as a tree (parent,
+  // siblings, insertion); their children are not scheduled by the group's
+  // timing yet.
+  const effectParent = new WeakMap();
+  class AnimationNodeList {
+    constructor() { ILLEGAL(); }
+    get length() { return this[S].length; }
+    item(index) { index = Number(index) >>> 0; return this[S][index] || null; }
+  }
+  tag(AnimationNodeList, 'AnimationNodeList');
+  const syncNodeList = (group) => {
+    const st = group[S];
+    const list = st.list;
+    for (let i = 0; i < list[S].length; i++) delete list[i];
+    list[S] = st.children.slice();
+    for (let i = 0; i < list[S].length; i++) Object.defineProperty(list, i, { value: list[S][i], configurable: true, enumerable: true });
+  };
+  const needEffects = (list, name) => {
+    for (const e of list) if (!(e instanceof AnimationEffect)) throw new TypeError(`Failed to execute '${name}': parameter is not of type 'AnimationEffect'.`);
+  };
+  const detach = (e) => {
+    const p = effectParent.get(e);
+    if (!p) return;
+    const kids = p[S].children;
+    kids.splice(kids.indexOf(e), 1);
+    effectParent.delete(e);
+    syncNodeList(p);
+  };
+  // Insert `effects` into `group` at the position of `anchor` (or the end).
+  const insertEffects = (group, effects, where) => {
+    needEffects(effects, 'insert');
+    const unique = Array.from(new Set(effects));
+    for (const e of unique) for (let n = group; n; n = effectParent.get(n)) if (n === e) throw domError('The new child is an ancestor of the parent.', 'HierarchyRequestError');
+    for (const e of unique) detach(e);
+    const kids = group[S].children;
+    let at = where === 'start' ? 0 : where === 'end' ? kids.length : kids.indexOf(where);
+    if (at < 0) at = kids.length;
+    kids.splice(at, 0, ...unique);
+    for (const e of unique) effectParent.set(e, group);
+    syncNodeList(group);
+  };
+  Object.defineProperties(AnimationEffect.prototype, {
+    parent: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); return effectParent.get(this) || null; }, configurable: true, enumerable: true },
+    previousSibling: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) - 1] || null; }, configurable: true, enumerable: true },
+    nextSibling: { get() { if (!this[S]) throw new TypeError('Illegal invocation'); const p = effectParent.get(this); if (!p) return null; const k = p[S].children; return k[k.indexOf(this) + 1] || null; }, configurable: true, enumerable: true },
+  });
+  const brand = (e) => { if (!(e instanceof AnimationEffect) || !e[S]) throw new TypeError('Illegal invocation'); return e; };
+  hidden(AnimationEffect.prototype, 'before', function before(...effects) {
+    brand(this); const p = effectParent.get(this); needEffects(effects, 'before');
+    if (!p) return;
+    const rest = effects.filter((e) => e !== this);
+    insertEffects(p, rest, this);
+  });
+  hidden(AnimationEffect.prototype, 'after', function after(...effects) {
+    brand(this); const p = effectParent.get(this); needEffects(effects, 'after');
+    if (!p) return;
+    const rest = effects.filter((e) => e !== this);
+    const next = p[S].children[p[S].children.indexOf(this) + 1];
+    const anchor = next && !rest.includes(next) ? next : p[S].children.slice(p[S].children.indexOf(this) + 1).find((c) => !rest.includes(c));
+    insertEffects(p, rest, anchor || 'end');
+  });
+  hidden(AnimationEffect.prototype, 'replace', function replace(...effects) {
+    brand(this); const p = effectParent.get(this); needEffects(effects, 'replace');
+    if (!p) return;
+    const rest = effects.filter((e) => e !== this);
+    const kids = p[S].children;
+    const after = kids.slice(kids.indexOf(this) + 1).find((c) => !rest.includes(c));
+    detach(this);
+    insertEffects(p, rest, after || 'end');
+  });
+  hidden(AnimationEffect.prototype, 'remove', function remove() { brand(this); detach(this); });
+
+  class GroupEffect extends AnimationEffect {
+    constructor(children, timing = undefined) {
+      const e = Object.create(new.target ? new.target.prototype : GroupEffect.prototype);
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'GroupEffect': 1 argument required, but only 0 present.");
+      const list = Object.create(AnimationNodeList.prototype);
+      hidden(list, S, []);
+      hidden(e, S, { id: ++effectSeq, timing: timingFromOptions(timing), animation: null, version: 1, pushed: false, children: [], list, target: null, pseudo: null, frames: [] });
+      if (children !== null && children !== undefined) insertEffects(e, Array.from(children), 'end');
+      return e;
+    }
+    get children() { return groupState(this).list; }
+    get firstChild() { return groupState(this).children[0] || null; }
+    get lastChild() { const c = groupState(this).children; return c[c.length - 1] || null; }
+    clone() {
+      const st = groupState(this);
+      const copy = Reflect.construct(this instanceof SequenceEffect ? SequenceEffect : GroupEffect, [st.children.map((c) => (c instanceof KeyframeEffect ? new KeyframeEffect(c) : c.clone())), null]);
+      copy[S].timing = Object.assign({}, st.timing);
+      return copy;
+    }
+    prepend(...effects) { groupState(this); insertEffects(this, effects, 'start'); }
+    append(...effects) { groupState(this); insertEffects(this, effects, 'end'); }
+  }
+  tag(GroupEffect, 'GroupEffect');
+  function groupState(e) { const s = e && e[S]; if (!s || !s.children) throw new TypeError('Illegal invocation'); return s; }
+  class SequenceEffect extends GroupEffect {
+    constructor(children, timing = undefined) {
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'SequenceEffect': 1 argument required, but only 0 present.");
+      return Reflect.construct(GroupEffect, [children, timing], new.target || SequenceEffect);
+    }
+  }
+  tag(SequenceEffect, 'SequenceEffect');
 
   const PSEUDOS = ['::before', '::after', '::marker', '::first-line', '::first-letter', '::placeholder', '::selection', '::backdrop', '::file-selector-button', '::view-transition'];
   function checkPseudo(v) {
@@ -538,7 +660,7 @@
     return v;
   }
   class KeyframeEffect extends AnimationEffect {
-    constructor(target, keyframes, options) {
+    constructor(target, keyframes = undefined, options = undefined) {
       const e = Object.create(new.target ? new.target.prototype : KeyframeEffect.prototype);
       if (arguments.length === 1 && target instanceof KeyframeEffect) {
         const s = target[S];
@@ -578,11 +700,12 @@
       const offs = computedOffsets(f);
       return f.map((k, i) => {
         const o = { offset: k.offset, computedOffset: offs[i], easing: k.easing, composite: k.composite };
-        for (const [css, v] of k.props) o[idlName(css)] = v;
+        for (const [css, v] of k.props) o[idlName(css)] = serializeValue(css, v);
         return o;
       });
     }
     setKeyframes(kf) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'setKeyframes' on 'KeyframeEffect': 1 argument required, but only 0 present.");
       const st = this[S];
       st.frames = processKeyframes(kf);
       st.version++;
@@ -590,8 +713,73 @@
     }
   }
   tag(KeyframeEffect, 'KeyframeEffect');
+  // A keyframe value as the style system serializes it (specified value),
+  // falling back to the text as written.
+  let scratchStyle = null;
+  function serializeValue(css, v) {
+    if (css.startsWith('--') || /var\(|env\(|attr\(/i.test(v)) return v;
+    try {
+      if (!scratchStyle) scratchStyle = g.document.createElement('div').style;
+      scratchStyle.cssText = '';
+      scratchStyle.setProperty(css, v);
+      const out = scratchStyle.getPropertyValue(css);
+      return out === '' ? v : out;
+    } catch (e) { return v; }
+  }
   // CSS names this effect animates.
   const effectProps = (e) => { const out = new Set(); for (const f of e[S].frames) for (const k of f.props.keys()) out.add(k); return out; };
+
+  // Properties an effect overrides, for replacing animations: shorthands
+  // expand to longhands and logical properties map to physical ones in the
+  // target's writing mode.
+  const SIDES = ['top', 'right', 'bottom', 'left'];
+  const SHORT = {
+    margin: SIDES.map((s) => 'margin-' + s), padding: SIDES.map((s) => 'padding-' + s), inset: SIDES,
+    'border-width': SIDES.map((s) => `border-${s}-width`), 'border-style': SIDES.map((s) => `border-${s}-style`), 'border-color': SIDES.map((s) => `border-${s}-color`),
+    'border-radius': ['top-left', 'top-right', 'bottom-right', 'bottom-left'].map((c) => `border-${c}-radius`),
+    'margin-block': ['margin-block-start', 'margin-block-end'], 'margin-inline': ['margin-inline-start', 'margin-inline-end'],
+    'padding-block': ['padding-block-start', 'padding-block-end'], 'padding-inline': ['padding-inline-start', 'padding-inline-end'],
+    'inset-block': ['inset-block-start', 'inset-block-end'], 'inset-inline': ['inset-inline-start', 'inset-inline-end'],
+    gap: ['row-gap', 'column-gap'], overflow: ['overflow-x', 'overflow-y'], 'border-spacing': ['border-spacing'],
+  };
+  for (const s of SIDES) SHORT['border-' + s] = [`border-${s}-width`, `border-${s}-style`, `border-${s}-color`];
+  SHORT.border = [].concat(SHORT['border-width'], SHORT['border-style'], SHORT['border-color']);
+  function physicalSide(axis, edge, cs) {
+    const vertical = /^(vertical|sideways)/.test(cs.writingMode || '');
+    const rtl = cs.direction === 'rtl';
+    if (axis === 'block') {
+      if (!vertical) return edge === 'start' ? 'top' : 'bottom';
+      const rl = cs.writingMode === 'vertical-rl' || cs.writingMode === 'sideways-rl';
+      return (edge === 'start') === rl ? 'right' : 'left';
+    }
+    if (!vertical) return (edge === 'start') !== rtl ? 'left' : 'right';
+    return (edge === 'start') !== rtl ? 'top' : 'bottom';
+  }
+  function physicalProp(css, target) {
+    let m = /^(margin|padding)-(block|inline)-(start|end)$/.exec(css);
+    let cs = null;
+    const style = () => cs || (cs = g.getComputedStyle(target));
+    if (m) return `${m[1]}-${physicalSide(m[2], m[3], style())}`;
+    m = /^border-(block|inline)-(start|end)(-(?:width|style|color))?$/.exec(css);
+    if (m) return `border-${physicalSide(m[1], m[2], style())}${m[3] || ''}`;
+    m = /^inset-(block|inline)-(start|end)$/.exec(css);
+    if (m) return physicalSide(m[1], m[2], style());
+    m = /^((?:min-|max-)?)(inline|block)-size$/.exec(css);
+    if (m) {
+      const vertical = /^(vertical|sideways)/.test(style().writingMode || '');
+      const horizontalAxis = (m[2] === 'inline') !== vertical;
+      return m[1] + (horizontalAxis ? 'width' : 'height');
+    }
+    return css;
+  }
+  function coveredProps(e) {
+    const target = e[S].target;
+    const out = new Set();
+    for (const p of effectProps(e)) {
+      for (const q of SHORT[p] || [p]) out.add(target ? physicalProp(q, target) : q);
+    }
+    return out;
+  }
 
   // --------------------------------------------------------- animations
   let animSeq = 0;
@@ -620,7 +808,7 @@
   function playStateOf(a) {
     const st = a[S];
     const ct = currentTimeOf(a);
-    if (ct === null && !st.pendingTask) return 'idle';
+    if (ct === null && st.startTime === null && !st.pendingTask) return 'idle';
     if (st.cssPending) return 'running';
     if (st.pendingTask === 'pause' || (st.startTime === null && st.pendingTask !== 'play')) return 'paused';
     const rate = st.pendingRate !== null ? st.pendingRate : st.rate;
@@ -863,7 +1051,7 @@
       N.animFrames(es.id, target, framesForEngine(e));
       es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target;
     }
-    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.iterationComposite === 'accumulate' ? es.composite + ' accumulate' : es.composite);
+    N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.composite + (es.iterationComposite === 'accumulate' ? ' accumulate' : '') + (r.before ? ' before' : ''));
   }
 
   // Effect is current or in effect (getAnimations).
@@ -896,13 +1084,13 @@
       const a = list[i];
       if (a[S].replaceState !== 'active') continue;
       const e = a[S].effect[S];
-      const props = effectProps(a[S].effect);
+      const props = coveredProps(a[S].effect);
       if (!props.size) continue;
       const covered = new Set();
       for (let j = i + 1; j < list.length; j++) {
         const b = list[j][S].effect[S];
         if (b.target !== e.target || b.pseudo !== e.pseudo) continue;
-        for (const p of effectProps(list[j][S].effect)) covered.add(p);
+        for (const p of coveredProps(list[j][S].effect)) covered.add(p);
       }
       let all = true;
       for (const p of props) if (!covered.has(p)) { all = false; break; }
@@ -999,8 +1187,8 @@
     get playState() { return playStateOf(this); }
     get replaceState() { return this[S].replaceState; }
     get pending() { return this[S].pendingTask !== null || !!this[S].cssPending; }
-    get ready() { return this[S].ready; }
-    get finished() { return this[S].finished; }
+    get ready() { const st = this[S]; return st ? st.ready : Promise.reject(new TypeError('Illegal invocation')); }
+    get finished() { const st = this[S]; return st ? st.finished : Promise.reject(new TypeError('Illegal invocation')); }
     get overallProgress() {
       const e = effectEnd(this); const t = currentTimeOf(this);
       if (t === null || !this[S].effect) return null;
@@ -1042,7 +1230,7 @@
       const tt = timelineTime(st.timeline);
       if (tt === null) throw domError("Failed to execute 'reverse' on 'Animation': Cannot reverse an animation with no active timeline", 'InvalidStateError');
       const original = st.pendingRate;
-      st.pendingRate = -(st.pendingRate !== null ? st.pendingRate : st.rate);
+      st.pendingRate = 0 - (st.pendingRate !== null ? st.pendingRate : st.rate);
       try { play(this, true); } catch (e) { st.pendingRate = original; throw e; }
     }
     updatePlaybackRate(r) {
@@ -1103,7 +1291,7 @@
   }
 
   class AnimationPlaybackEvent extends g.Event {
-    constructor(type, init) {
+    constructor(type, init = undefined) {
       if (arguments.length < 1) throw new TypeError("Failed to construct 'AnimationPlaybackEvent': 1 argument required, but only 0 present.");
       init = init || {};
       super(type, init);
@@ -1237,7 +1425,7 @@
 
   // ------------------------------------------------------ Element.animate
   const E = g.Element;
-  hidden(E.prototype, 'animate', function animate(keyframes, options) {
+  hidden(E.prototype, 'animate', function animate(keyframes, options = undefined) {
     const effect = new KeyframeEffect(this, keyframes, options);
     let timeline = docTimeline;
     if (options !== null && typeof options === 'object' && options.timeline !== undefined) timeline = options.timeline;
@@ -1273,7 +1461,7 @@
     }).sort((x, y) => x[S].seq - y[S].seq);
     return css.concat(script);
   }
-  hidden(E.prototype, 'getAnimations', function getAnimations(options) {
+  hidden(E.prototype, 'getAnimations', function getAnimations(options = undefined) {
     const subtree = !!(options && options.subtree);
     let pseudo = null;
     if (options && options.pseudoElement !== undefined && options.pseudoElement !== null) {
@@ -1288,15 +1476,19 @@
     return collect((t, p) => (t === this && p === null) || (subtree && (t === this || this.contains(t))));
   });
   hidden(g.Document.prototype, 'getAnimations', function getAnimations() {
+    if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation');
     return collect((t) => t.isConnected && t.ownerDocument === this && t.getRootNode() === this);
   });
-  if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { return collect((t) => t.getRootNode() === this); });
-  Object.defineProperty(g.Document.prototype, 'timeline', { get() { return docTimeline; }, configurable: true, enumerable: true });
+  if (g.ShadowRoot) hidden(g.ShadowRoot.prototype, 'getAnimations', function getAnimations() { if (!(this instanceof g.ShadowRoot)) throw new TypeError('Illegal invocation'); return collect((t) => t.getRootNode() === this); });
+  Object.defineProperty(g.Document.prototype, 'timeline', { get() { if (!(this instanceof g.Document)) throw new TypeError('Illegal invocation'); return docTimeline; }, configurable: true, enumerable: true });
 
   define('AnimationTimeline', AnimationTimeline);
   define('DocumentTimeline', DocumentTimeline);
   define('AnimationEffect', AnimationEffect);
   define('KeyframeEffect', KeyframeEffect);
+  define('GroupEffect', GroupEffect);
+  define('SequenceEffect', SequenceEffect);
+  define('AnimationNodeList', AnimationNodeList);
   define('Animation', Animation);
   define('CSSAnimation', CSSAnimation);
   define('CSSTransition', CSSTransition);
