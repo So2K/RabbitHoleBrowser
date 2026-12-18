@@ -2713,13 +2713,10 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 let variable = match evaluation {
                     Some(evaluate) => evaluate.variable(&name, vars, depth),
                     None => match vars.get(&name) {
-                        Some(value) => match substitute_value(value, vars, depth + 1, None) {
-                            Some(v) => Some(v),
-                            // A property that depends on itself is invalid
-                            // (guaranteed-invalid), so `var()` takes its fallback.
-                            None if fallback.is_some() && custom_property_cycles(&name, vars) => None,
-                            None => return None,
-                        },
+                        // A property that depends on itself is invalid
+                        // (guaranteed-invalid), so `var()` takes its fallback.
+                        Some(value) if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) && custom_property_cycles(&name, vars) => None,
+                        Some(value) => Some(substitute_value(value, vars, depth + 1, None)?),
                         None => None,
                     },
                 };
