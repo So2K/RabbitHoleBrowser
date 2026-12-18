@@ -136,6 +136,13 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
     }
     if n.doc == 0 {
         mark_dirty();
+        // A detached img still fetches its image: the engine only sees the
+        // elements of the document tree unless it is told.
+        if matches!(name.as_ref(), "src" | "srcset" | "sizes")
+            && with_doc(n.doc, |doc| doc.element(n.node).is_some_and(|e| e.tag == "img" && e.ns == rabbithole_dom::Namespace::Html) && !doc.is_connected(n.node))
+        {
+            with_env(|env| env.image_src_changed(n.node));
+        }
         if name == "inert" && value.is_some() {
             let focused = current_script_focus();
             if focused.is_some_and(|node| with_doc(n.doc, |doc| doc.is_inert(node))) {
@@ -4913,6 +4920,19 @@ pub(crate) fn orientation_lock_native(realm: &mut Realm, _: Value, args: &[Value
     let value = arg_str_opt(realm, args, 0)?;
     ORIENTATION_LOCK.with(|l| *l.borrow_mut() = value);
     Ok(Value::Bool(true))
+}
+
+/// `N.barsVisible()`: `locationbar.visible` and the other bars (false in a popup window).
+pub(crate) fn bars_visible(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(with_env(|env| env.window_bars_visible())))
+}
+
+/// `N.setUserActivation(ms)`: the document's transient user activation
+/// lasts `ms` more milliseconds (0 consumes it).
+pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let ms = realm.to_number(arg(args, 0))?;
+    with_env(|env| env.set_user_activation(if ms.is_finite() { ms.max(0.0) } else { 0.0 }));
+    Ok(Value::Undefined)
 }
 
 /// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature

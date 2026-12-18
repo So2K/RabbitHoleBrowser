@@ -867,6 +867,14 @@ fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Val
     viewport_height(realm, this, a)
 }
 
+fn win_screen_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(with_env(|env| env.window_screen_position().0) as f64))
+}
+
+fn win_screen_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(with_env(|env| env.window_screen_position().1) as f64))
+}
+
 fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(with_env(|env| env.scroll().0) as f64))
 }
@@ -1676,10 +1684,10 @@ pub(crate) fn install(realm: &mut Realm) {
     replaceable_value(realm, "length", Value::Number(0.0));
     replaceable_value(realm, "opener", Value::Null);
     realm.define_accessor(g, "frameElement", Some(win_frame_element), None, ACC);
-    replaceable_value(realm, "screenX", Value::Number(0.0));
-    replaceable_value(realm, "screenY", Value::Number(0.0));
-    replaceable_value(realm, "screenLeft", Value::Number(0.0));
-    replaceable_value(realm, "screenTop", Value::Number(0.0));
+    replaceable_native(realm, "screenX", win_screen_x);
+    replaceable_native(realm, "screenY", win_screen_y);
+    replaceable_native(realm, "screenLeft", win_screen_x);
+    replaceable_native(realm, "screenTop", win_screen_y);
     realm.define_property(g, "speechSynthesis", Value::Undefined, ALL);
     realm.define_method(g, "scrollTo", 2, win_scroll_to);
     realm.define_method(g, "scroll", 2, win_scroll_to);

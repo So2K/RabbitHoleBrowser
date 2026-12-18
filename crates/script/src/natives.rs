@@ -1061,6 +1061,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "permissionsPolicy", 1, crate::navapi::permissions_policy);
     realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
     realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
+    realm.define_method(o, "setUserActivation", 1, crate::element::set_user_activation);
+    realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "orientationLock", 1, crate::element::orientation_lock_native);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);

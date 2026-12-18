@@ -14,6 +14,19 @@ pub enum FormSubmissionValue {
     File { filename: String, mime: String, bytes: Vec<u8> },
 }
 
+/// A `window.open() call served by an auxiliary browsing context.
+#[derive(Debug, Clone)]
+pub struct AuxWindowOpen {
+    /// The resolved URL, or None to leave the initial about:blank document.
+    pub url: Option<Url>,
+    /// The browsing context name (never empty; `_blank` creates a new one).
+    pub name: String,
+    pub noopener: bool,
+    pub noreferrer: bool,
+    /// Size, position and toolbar visibility from the window features.
+    pub geometry: crate::windows::PopupGeometry,
+}
+
 /// Services the embedding engine offers to the bindings. One instance is
 /// passed into every `ScriptHost` entry point.
 pub trait HostEnv {
@@ -174,6 +187,10 @@ pub trait HostEnv {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         None
     }
+    /// The document has (or, with 0, no longer has) transient user
+    /// activation for `remaining_ms` more milliseconds. Navigations it
+    /// starts meanwhile follow a user gesture (`Sec-Fetch-User`).
+    fn set_user_activation(&mut self, _remaining_ms: f64) {}
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
@@ -460,6 +477,42 @@ pub trait HostEnv {
     fn frame_name_of(&self, _id: u64) -> Option<String> {
         None
     }
+    /// The frame a navigation or `window.open()` target `name` selects: a
+    /// named child frame of this document, else an open auxiliary context.
+    fn frame_named_target(&self, name: &str) -> Option<u64> {
+        self.frame_named_child(self.frame_id(), name)
+    }
+    /// Create an auxiliary browsing context (a popup) for `window.open()`
+    /// when the embedder keeps it in this agent (see [`AuxWindowOpen`]).
+    /// None leaves the window to [`HostEnv::open_window`].
+    fn open_aux_window(&mut self, _request: AuxWindowOpen) -> Option<u64> {
+        None
+    }
+    /// Whether frame `id` is an auxiliary browsing context (its own
+    /// top-level context, however the embedder stores it).
+    fn frame_is_aux(&self, _id: u64) -> bool {
+        false
+    }
+    /// The opener of auxiliary context `id`, while it is open and not disowned.
+    fn frame_opener(&self, _id: u64) -> Option<u64> {
+        None
+    }
+    /// `window.name = name` in auxiliary context `id` (the name outlives
+    /// the document and selects the context as a navigation target).
+    fn set_aux_window_name(&mut self, _id: u64, _name: &str) {}
+    /// Whether the window's toolbars are shown (`locationbar.visible`, ...):
+    /// false for a popup.
+    fn window_bars_visible(&self) -> bool {
+        true
+    }
+    /// The window's position on the screen (`screenX`, `screenY`).
+    fn window_screen_position(&self) -> (i32, i32) {
+        (0, 0)
+    }
+    /// `window.close()` on auxiliary context `id` (a no-op for any other frame).
+    fn close_aux_window(&mut self, _id: u64) {}
+    /// `window.opener = null` in auxiliary context `id`.
+    fn disown_aux_window(&mut self, _id: u64) {}
     /// Queue a `postMessage` to frame `target` (`data` is the serialized
     /// structured clone, `target_origin` as given to `postMessage`).
     fn post_message(&mut self, _target: u64, _data: String, _target_origin: String) {}

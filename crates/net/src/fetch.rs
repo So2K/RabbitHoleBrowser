@@ -423,6 +423,16 @@ pub struct Request {
     pub redirect_handoff: Option<RedirectHandoff>,
     /// Abandons the request while it waits for its response head.
     pub cancel: Option<crate::client::CancelToken>,
+    /// Fetch Metadata names for a request whose destination `dest` cannot
+    /// say (`track`, `embed`, `object`, `json`, `text`, `report`,
+    /// `serviceworker`, ...): the `Sec-Fetch-Dest` value, and a
+    /// `Sec-Fetch-Mode` value replacing the default for `dest`.
+    pub metadata_dest: Option<&'static str>,
+    pub metadata_mode: Option<&'static str>,
+    /// A navigation started by a user gesture (`Sec-Fetch-User: ?1`). The
+    /// default is a navigation the browser itself started; a document's
+    /// own navigations carry whether it had transient user activation.
+    pub user_activation: bool,
 }
 
 impl Request {
@@ -447,7 +457,21 @@ impl Request {
             redirect_check: None,
             redirect_handoff: None,
             cancel: None,
+            metadata_dest: None,
+            metadata_mode: None,
+            user_activation: true,
         }
+    }
+    /// Fetch Metadata names for destinations without a [`Destination`].
+    pub fn with_metadata(mut self, dest: &'static str, mode: Option<&'static str>) -> Request {
+        self.metadata_dest = Some(dest);
+        self.metadata_mode = mode;
+        self
+    }
+    /// Whether this navigation follows a user gesture (`Sec-Fetch-User`).
+    pub fn with_user_activation(mut self, active: bool) -> Request {
+        self.user_activation = active;
+        self
     }
     /// Continue a manually followed GET navigation with the same privacy,
     /// Fetch Metadata and SameSite state as a normal network redirect chain.
@@ -1542,9 +1566,9 @@ impl Fetcher {
     /// Build the request headers in Chrome's order. `origin_header` is the
     /// `Origin` value to send, if any.
     #[allow(clippy::too_many_arguments)]
-    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: Option<&'static str>, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>) -> Vec<(String, RequestHeaderValue)> {
+    fn build_headers(&self, req: &Request, redirect: &RedirectHeaders, site: Option<&'static str>, origin_header: Option<String>, referer: Option<String>, body: Option<&Body>, cookie: Option<String>, credentialed: bool) -> Vec<(String, RequestHeaderValue)> {
         let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
-        let mode = req.mode.map(|m| m.as_str()).unwrap_or(default_mode(req.dest));
+        let mode = req.metadata_mode.or_else(|| req.mode.map(|m| m.as_str())).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
             let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
             h.push(("sec-ch-ua".into(), brand.into()));
@@ -1572,10 +1596,16 @@ impl Fetcher {
         if let Some(site) = site {
             h.push(("Sec-Fetch-Site".into(), site.into()));
             h.push(("Sec-Fetch-Mode".into(), mode.into()));
-            if req.dest == Destination::Document && mode == "navigate" {
+            if req.dest.is_navigation() && mode == "navigate" && req.user_activation {
                 h.push(("Sec-Fetch-User".into(), "?1".into()));
             }
-            h.push(("Sec-Fetch-Dest".into(), dest_name(req.dest).into()));
+            h.push(("Sec-Fetch-Dest".into(), req.metadata_dest.unwrap_or_else(|| dest_name(req.dest)).into()));
+            // Storage Access headers: a cross-site subresource or frame that
+            // carries credentials says it has no storage access grant (the
+            // Storage Access API is not implemented, so it never has one).
+            if site == "cross-site" && credentialed && req.dest != Destination::Document {
+                h.push(("Sec-Fetch-Storage-Access".into(), "none".into()));
+            }
         }
         if let Some(r) = referer {
             h.push(("Referer".into(), r.into()));
@@ -1926,7 +1956,11 @@ impl Fetcher {
                 }
             }
             let include_creds = match (api, req.credentials) {
-                (false, _) => true,
+                // Loads that are not fetch() calls send credentials unless
+                // the request says `omit`, or `same-origin` and this hop is not.
+                (false, CredentialsMode::SameOrigin) => same_origin,
+                (false, CredentialsMode::Omit) => false,
+                (false, CredentialsMode::Include) => true,
                 (true, CredentialsMode::Include) => true,
                 (true, CredentialsMode::SameOrigin) => tainting == ResponseType::Basic,
                 (true, CredentialsMode::Omit) => false,
@@ -1961,7 +1995,7 @@ impl Fetcher {
                 None
             };
             let metadata_site = sends_fetch_metadata(&url).then_some(site);
-            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie);
+            let headers = self.build_headers(req, &redirect_headers, metadata_site, origin_header, referer, body.as_ref(), cookie, include_creds);
             let mut hop = self.hop(&method, &url, &headers, body.as_ref(), priority, incremental, req.cache, true, cancellable, req.mode.is_some(), req.mode.is_some_and(|m| m != RequestMode::Navigate), req.cancel.as_ref())?;
             if include_creds {
                 if self.cookie_broker.is_some() || self.cookies.is_some() {
@@ -2779,12 +2813,41 @@ mod tests {
         let hinted = script.clone().with_script_encoding(Some(" utf-16 "));
         assert_eq!(hinted.script_encoding, Some("UTF-16LE"));
         let fetcher = Fetcher::default();
-        let headers = |req: &Request| fetcher.build_headers(req, &RedirectHeaders::default(), None, None, None, None, None);
+        let headers = |req: &Request| fetcher.build_headers(req, &RedirectHeaders::default(), None, None, None, None, None, true);
         assert_eq!(headers(&hinted), headers(&script));
         assert!(script.with_script_encoding(Some("bogus")).script_encoding.is_none());
         let image = hinted.with_dest(Destination::Image);
         assert_eq!(image.script_encoding, None);
         assert_eq!(image.with_script_encoding(Some("utf-16")).script_encoding, None);
+    }
+
+    #[test]
+    fn fetch_metadata_follows_user_activation_destination_names_and_credentials() {
+        let url = Url::parse_absolute("https://example.test/page").unwrap();
+        let fetcher = Fetcher::default();
+        let value = |req: &Request, site: &'static str, credentialed: bool, name: &str| {
+            fetcher.build_headers(req, &RedirectHeaders::default(), Some(site), None, None, None, None, credentialed)
+                .into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        };
+        // A browser-started navigation carries the user flag; a script's does not unless it had activation.
+        let navigation = Request::get(url.clone());
+        assert_eq!(value(&navigation, "none", true, "Sec-Fetch-User").as_deref(), Some("?1"));
+        let scripted = navigation.clone().with_user_activation(false);
+        assert_eq!(value(&scripted, "same-origin", true, "Sec-Fetch-User"), None);
+        assert_eq!(value(&scripted.clone().with_dest(Destination::IFrame).with_user_activation(true), "same-origin", true, "Sec-Fetch-User").as_deref(), Some("?1"));
+        assert_eq!(value(&scripted.clone().with_dest(Destination::Image).with_user_activation(true), "same-origin", true, "Sec-Fetch-User"), None);
+        // Destination and mode names for requests the enum cannot name.
+        let embed = scripted.clone().with_metadata("embed", Some("navigate"));
+        assert_eq!(value(&embed, "same-origin", true, "Sec-Fetch-Dest").as_deref(), Some("embed"));
+        assert_eq!(value(&embed, "same-origin", true, "Sec-Fetch-Mode").as_deref(), Some("navigate"));
+        let image = Request::get(url).with_dest(Destination::Image);
+        assert_eq!(value(&image, "same-origin", true, "Sec-Fetch-Dest").as_deref(), Some("image"));
+        // Storage access: only cross-site requests with credentials, never top-level navigations.
+        assert_eq!(value(&image, "cross-site", true, "Sec-Fetch-Storage-Access").as_deref(), Some("none"));
+        assert_eq!(value(&image, "cross-site", false, "Sec-Fetch-Storage-Access"), None);
+        assert_eq!(value(&image, "same-site", true, "Sec-Fetch-Storage-Access"), None);
+        assert_eq!(value(&scripted, "cross-site", true, "Sec-Fetch-Storage-Access"), None);
+        assert_eq!(value(&scripted.with_dest(Destination::IFrame), "cross-site", true, "Sec-Fetch-Storage-Access").as_deref(), Some("none"));
     }
 
     #[test]

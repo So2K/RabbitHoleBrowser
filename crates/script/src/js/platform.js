@@ -481,7 +481,7 @@
   }
 
   // ------------------------------------------------------------ BarProp etc.
-  class BarProp { constructor() { ILLEGAL(); } get visible() { return true; } }
+  class BarProp { constructor() { ILLEGAL(); } get visible() { return N.barsVisible(); } }
   tag(BarProp, 'BarProp');
   define('BarProp', BarProp);
   for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) replaceableWindowValue(k, make(BarProp));
@@ -551,11 +551,11 @@
   setNav('userActivation', ua);
   // For APIs gated on transient activation (showPicker(), ...).
   N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
-  N.consumeUserActivation = () => { ua[S].expiresAt = 0; };
+  N.consumeUserActivation = () => { ua[S].expiresAt = 0; N.setUserActivation(0); };
   // Activation-triggering input events: keydown (not Escape), mousedown,
   // pointerdown of a mouse, pointerup of a pen or touch, touchend.
   const triggersActivation = (e) => e.isTrusted && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
-  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
+  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; N.setUserActivation(5000); } }, true);
 
   // ------------------------------------------------------------------ Origin
   class Origin {
