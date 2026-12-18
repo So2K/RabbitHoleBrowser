@@ -926,7 +926,7 @@ pub(crate) struct StyledSoFar<'a> {
 
 impl StyledSoFar<'_> {
     fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
-        vars.get(name).map(|v| substitute_vars(v, vars, 0).unwrap_or_else(|| v.to_vec()))
+        vars.get(name).map(|v| resolve_custom_property(name, vars).unwrap_or_else(|| v.to_vec()))
     }
 
     fn same_query_value(a: &[Token], b: &[Token]) -> bool {
@@ -1790,10 +1790,17 @@ fn apply_declarations(
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
             resolved.push((m, std::borrow::Cow::Owned(value)));
         } else if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
-            match substitute_vars(&m.decl.value, vars, 0) {
-                Some(v) => resolved.push((m, std::borrow::Cow::Owned(v))),
-                None => continue,
-            }
+            // A declaration whose substitution fails, or whose substituted
+            // value is not valid for the property, is invalid at computed-value
+            // time: it computes as `unset`, it does not fall back to an
+            // earlier declaration (CSS Variables 1 §3.1).
+            let unset = || vec![Token::Ident("unset".into())];
+            let value = match substitute_vars(&m.decl.value, vars, 0) {
+                Some(v) if supports_declaration(&m.decl.name, &v) == Some(false) => unset(),
+                Some(v) => v,
+                None => unset(),
+            };
+            resolved.push((m, std::borrow::Cow::Owned(value)));
         } else {
             resolved.push((m, std::borrow::Cow::Borrowed(&m.decl.value)));
         }
@@ -1927,6 +1934,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
+    crate::values::set_vertical_writing_mode(style.writing_mode.is_vertical());
     for (i, (matched, value)) in resolved.iter().enumerate() {
         let name = match matched.decl.name.as_str() {
             "-webkit-animation" => "animation",
@@ -1980,6 +1988,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::values::set_vertical_writing_mode(false);
     crate::values::set_scheme_dark(previous_scheme);
     // `text-align: match-parent` on the root computes to `start`.
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(matched, v)| matched.decl.name == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
@@ -2569,6 +2578,61 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
     }
 }
 
+rabbithole_tls::thread_local! {
+    /// Custom properties being resolved (innermost last), and the cycle
+    /// being unwound: its first member.
+    static RESOLVING: std::cell::RefCell<(Vec<String>, Option<String>)> = std::cell::RefCell::new((Vec::new(), None));
+}
+
+enum Resolved {
+    Value(Vec<Token>),
+    /// Invalid (undefined parts, nesting too deep): the fallback applies.
+    Invalid,
+    /// In a cycle: invalid for every member, fallbacks included.
+    Cycle,
+}
+
+fn resolve_variable(name: &str, value: &[Token], vars: &Vars, depth: u32) -> Resolved {
+    let looping = RESOLVING.with(|r| {
+        let mut r = r.borrow_mut();
+        if r.0.iter().any(|n| n == name) {
+            r.1 = Some(name.to_string());
+            true
+        } else {
+            r.0.push(name.to_string());
+            false
+        }
+    });
+    if looping {
+        return Resolved::Cycle;
+    }
+    let result = substitute_value(value, vars, depth + 1, None);
+    RESOLVING.with(|r| {
+        let mut r = r.borrow_mut();
+        r.0.pop();
+        match result {
+            Some(v) => Resolved::Value(v),
+            None => match r.1.clone() {
+                Some(start) if start == name => {
+                    r.1 = None;
+                    Resolved::Invalid
+                }
+                Some(_) => Resolved::Cycle,
+                None => Resolved::Invalid,
+            },
+        }
+    })
+}
+
+/// The computed value of custom property `name`: its tokens with `var()`
+/// substituted, None when invalid (a cycle among them).
+pub(crate) fn resolve_custom_property(name: &str, vars: &Vars) -> Option<Vec<Token>> {
+    match resolve_variable(name, vars.get(name)?, vars, 0) {
+        Resolved::Value(v) => Some(v),
+        _ => None,
+    }
+}
+
 pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Option<Vec<Token>> {
     substitute_value(value, vars, depth, None)
 }
@@ -2684,7 +2748,14 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 let variable = match evaluation {
                     Some(evaluate) => evaluate.variable(&name, vars, depth),
                     None => match vars.get(&name) {
-                        Some(value) => Some(substitute_value(value, vars, depth + 1, None)?),
+                        // A variable that does not resolve is invalid: its
+                        // fallback applies; but the members of a cycle are
+                        // invalid for everything in it, fallbacks included.
+                        Some(value) => match resolve_variable(&name, value, vars, depth) {
+                            Resolved::Value(v) => Some(v),
+                            Resolved::Invalid => None,
+                            Resolved::Cycle => return None,
+                        },
                         None => None,
                     },
                 };
@@ -3231,6 +3302,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "display" => {
             to.display = from.display;
             to.run_in = from.run_in;
+            to.display_text = from.display_text;
             to.display_before_blockification = from.display;
             to.webkit_box = from.webkit_box;
             to.grid_lanes = from.grid_lanes;
@@ -4131,81 +4203,161 @@ fn border_style(c: &[Token]) -> Option<BorderStyle> {
     })
 }
 
-fn display_of(comps: &[&[Token]]) -> Option<Display> {
+/// A parsed `display` value: the box kind it computes to, the canonical
+/// keywords when `display_css` of that kind would say less, and the flags
+/// the box kinds do not carry.
+pub(crate) struct DisplaySpec {
+    pub display: Display,
+    pub text: Option<&'static str>,
+    pub lanes: bool,
+    pub run_in: bool,
+}
+
+/// The canonical serialization of a specified `display` (CSS Display 3
+/// §2.1), `None` when the value is invalid. Single keywords stay as written
+/// (legacy aliases included).
+pub fn display_specified(tokens: &[Token]) -> Option<String> {
+    let comps = values::components(tokens);
+    let spec = display_spec(&comps)?;
+    if let [c] = comps.as_slice() {
+        let k = values::ident(c)?;
+        if k != "flow" {
+            return Some(k);
+        }
+    }
+    Some(spec.text.unwrap_or_else(|| spec.display.keyword()).to_string())
+}
+
+/// `display`: the single-keyword legacy forms plus the two- and
+/// three-keyword `<display-outside> || <display-inside>` syntax with
+/// `list-item`, serialized canonically (CSS Display 3 §2).
+pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     let idents: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
     if idents.is_empty() || idents.len() != comps.len() {
         return None;
     }
+    let plain = |display, text| Some(DisplaySpec { display, text, lanes: false, run_in: false });
     if idents.len() == 1 {
-        return Some(match idents[0].as_str() {
-            "none" => Display::None,
-            "block" | "flow-root" | "-webkit-flow-root" => {
-                if idents[0] == "block" {
-                    Display::Block
-                } else {
-                    Display::FlowRoot
-                }
-            }
-            "inline" => Display::Inline,
-            "inline-block" => Display::InlineBlock,
-            "list-item" => Display::ListItem,
-            "flex" | "-webkit-box" | "-webkit-flex" | "-ms-flexbox" => Display::Flex,
-            "inline-flex" | "-webkit-inline-box" | "-webkit-inline-flex" => Display::InlineFlex,
-            "grid" | "-ms-grid" => Display::Grid,
-            "inline-grid" => Display::InlineGrid,
-            "grid-lanes" => Display::Grid,
-            "inline-grid-lanes" => Display::InlineGrid,
-            "table" => Display::Table,
-            "inline-table" => Display::InlineTable,
-            "table-row" => Display::TableRow,
-            "table-row-group" => Display::TableRowGroup,
-            "table-header-group" => Display::TableHeaderGroup,
-            "table-footer-group" => Display::TableFooterGroup,
-            "table-cell" => Display::TableCell,
-            "table-caption" => Display::TableCaption,
-            "table-column" => Display::TableColumn,
-            "table-column-group" => Display::TableColumnGroup,
-            "contents" => Display::Contents,
-            "ruby" | "ruby-base" | "ruby-text" => Display::Inline,
+        return match idents[0].as_str() {
+            "none" => plain(Display::None, None),
+            "block" => plain(Display::Block, None),
+            "flow-root" | "-webkit-flow-root" => plain(Display::FlowRoot, None),
+            "inline" | "math" => plain(Display::Inline, None),
+            "inline-block" => plain(Display::InlineBlock, None),
+            "list-item" => plain(Display::ListItem, None),
+            "flex" | "-webkit-box" | "-webkit-flex" | "-ms-flexbox" => plain(Display::Flex, None),
+            "inline-flex" | "-webkit-inline-box" | "-webkit-inline-flex" => plain(Display::InlineFlex, None),
+            "grid" | "-ms-grid" => plain(Display::Grid, None),
+            "inline-grid" => plain(Display::InlineGrid, None),
+            "grid-lanes" => Some(DisplaySpec { display: Display::Grid, text: Some("grid-lanes"), lanes: true, run_in: false }),
+            "inline-grid-lanes" => Some(DisplaySpec { display: Display::InlineGrid, text: Some("inline-grid-lanes"), lanes: true, run_in: false }),
+            "table" => plain(Display::Table, None),
+            "inline-table" => plain(Display::InlineTable, None),
+            "table-row" => plain(Display::TableRow, None),
+            "table-row-group" => plain(Display::TableRowGroup, None),
+            "table-header-group" => plain(Display::TableHeaderGroup, None),
+            "table-footer-group" => plain(Display::TableFooterGroup, None),
+            "table-cell" => plain(Display::TableCell, None),
+            "table-caption" => plain(Display::TableCaption, None),
+            "table-column" => plain(Display::TableColumn, None),
+            "table-column-group" => plain(Display::TableColumnGroup, None),
+            "contents" => plain(Display::Contents, None),
+            "ruby" => plain(Display::Inline, Some("ruby")),
+            "ruby-base" => plain(Display::Inline, Some("ruby-base")),
+            "ruby-text" => plain(Display::Inline, Some("ruby-text")),
             // A run-in is block-level unless it runs into the next block
             // (see `ComputedStyle::run_in`).
-            "run-in" => Display::Block,
-            _ => return None,
-        });
+            "run-in" => Some(DisplaySpec { display: Display::Block, text: Some("run-in"), lanes: false, run_in: true }),
+            "flow" => plain(Display::Block, None),
+            _ => None,
+        };
     }
-    if idents.len() == 2 && idents.iter().any(|i| i == "run-in") && idents.iter().any(|i| i == "flow") {
-        return Some(Display::Block);
-    }
-    // Multi-keyword syntax: <display-outside> || <display-inside>, with
-    // `list-item` beside an outer and a flow inner; each kind at most once.
-    let (mut outers, mut inners, mut items) = (0, 0, 0);
-    for i in &idents {
-        match i.as_str() {
-            "block" | "inline" | "run-in" => outers += 1,
-            "flow" | "flow-root" | "table" | "flex" | "grid" | "grid-lanes" | "ruby" | "math" => inners += 1,
-            "list-item" => items += 1,
-            _ => return None,
-        }
-    }
-    if idents.len() > 3 || outers > 1 || inners > 1 || items > 1 || (items == 1 && idents.iter().any(|i| !matches!(i.as_str(), "block" | "inline" | "run-in" | "flow" | "flow-root" | "list-item"))) {
+    if idents.len() > 3 {
         return None;
     }
-    let outer_inline = idents.iter().any(|i| i == "inline");
-    let inner = idents.iter().find(|i| matches!(i.as_str(), "flow" | "flow-root" | "flex" | "grid" | "grid-lanes" | "table" | "list-item"));
-    Some(match (outer_inline, inner.map(|s| if s == "grid-lanes" { "grid" } else { s.as_str() })) {
-        (true, Some("flow")) => Display::Inline,
-        (true, Some("flow-root")) => Display::InlineBlock,
-        (false, Some("flow-root")) => Display::FlowRoot,
-        (true, Some("flex")) => Display::InlineFlex,
-        (true, Some("grid")) => Display::InlineGrid,
-        (true, Some("table")) => Display::InlineTable,
-        (false, Some("flex")) => Display::Flex,
-        (false, Some("grid")) => Display::Grid,
-        (false, Some("table")) => Display::Table,
-        (_, Some("list-item")) => Display::ListItem,
-        (false, _) => Display::Block,
-        (true, _) => Display::Inline,
-    })
+    // Each kind at most once; `list-item` goes with a flow inner only.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Outer { Block, Inline, RunIn }
+    #[derive(PartialEq, Clone, Copy)]
+    enum Inner { Flow, FlowRoot, Table, Flex, Grid, Lanes, Ruby, Math }
+    let (mut outer, mut inner, mut item) = (None, None, false);
+    for i in &idents {
+        let o = match i.as_str() {
+            "block" => Some(Outer::Block),
+            "inline" => Some(Outer::Inline),
+            "run-in" => Some(Outer::RunIn),
+            _ => None,
+        };
+        if let Some(o) = o {
+            if outer.replace(o).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let n = match i.as_str() {
+            "flow" => Inner::Flow,
+            "flow-root" => Inner::FlowRoot,
+            "table" => Inner::Table,
+            "flex" => Inner::Flex,
+            "grid" => Inner::Grid,
+            "grid-lanes" => Inner::Lanes,
+            "ruby" => Inner::Ruby,
+            "math" => Inner::Math,
+            "list-item" => {
+                if std::mem::replace(&mut item, true) {
+                    return None;
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        if inner.replace(n).is_some() {
+            return None;
+        }
+    }
+    if item && !matches!(inner, None | Some(Inner::Flow | Inner::FlowRoot)) {
+        return None;
+    }
+    let default_outer = if inner == Some(Inner::Ruby) { Outer::Inline } else { Outer::Block };
+    let outer = outer.unwrap_or(default_outer);
+    let inner = inner.unwrap_or(Inner::Flow);
+    let (display, text): (Display, Option<&'static str>) = if item {
+        let root = inner == Inner::FlowRoot;
+        (Display::ListItem, match (outer, root) {
+            (Outer::Block, false) => None,
+            (Outer::Block, true) => Some("flow-root list-item"),
+            (Outer::Inline, false) => Some("inline list-item"),
+            (Outer::Inline, true) => Some("inline flow-root list-item"),
+            (Outer::RunIn, false) => Some("run-in list-item"),
+            (Outer::RunIn, true) => Some("run-in flow-root list-item"),
+        })
+    } else {
+        match (inner, outer) {
+            (Inner::Flow | Inner::Math, Outer::Block) => (Display::Block, None),
+            (Inner::Flow | Inner::Math, Outer::Inline) => (Display::Inline, None),
+            (Inner::Flow, Outer::RunIn) => (Display::Block, Some("run-in")),
+            (Inner::Math, Outer::RunIn) => (Display::Block, None),
+            (Inner::FlowRoot, Outer::Block) => (Display::FlowRoot, None),
+            (Inner::FlowRoot, Outer::Inline) => (Display::InlineBlock, None),
+            (Inner::FlowRoot, Outer::RunIn) => (Display::FlowRoot, Some("run-in flow-root")),
+            (Inner::Table, Outer::Block) => (Display::Table, None),
+            (Inner::Table, Outer::Inline) => (Display::InlineTable, None),
+            (Inner::Table, Outer::RunIn) => (Display::Table, Some("run-in table")),
+            (Inner::Flex, Outer::Block) => (Display::Flex, None),
+            (Inner::Flex, Outer::Inline) => (Display::InlineFlex, None),
+            (Inner::Flex, Outer::RunIn) => (Display::Flex, Some("run-in flex")),
+            (Inner::Grid, Outer::Block) => (Display::Grid, None),
+            (Inner::Grid, Outer::Inline) => (Display::InlineGrid, None),
+            (Inner::Grid, Outer::RunIn) => (Display::Grid, Some("run-in grid")),
+            (Inner::Lanes, Outer::Block) => (Display::Grid, Some("grid-lanes")),
+            (Inner::Lanes, Outer::Inline) => (Display::InlineGrid, Some("inline grid-lanes")),
+            (Inner::Lanes, Outer::RunIn) => (Display::Grid, Some("run-in grid-lanes")),
+            (Inner::Ruby, Outer::Block) => (Display::Block, Some("block ruby")),
+            (Inner::Ruby, Outer::Inline) => (Display::Inline, Some("ruby")),
+            (Inner::Ruby, Outer::RunIn) => (Display::Block, Some("run-in ruby")),
+        }
+    };
+    Some(DisplaySpec { display, text, lanes: inner == Inner::Lanes, run_in: outer == Outer::RunIn && display == Display::Block && !item })
 }
 
 pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
@@ -4778,12 +4930,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
 
     match name {
         "display" => {
-            if let Some(d) = display_of(&comps) {
-                style.display = d;
-                style.display_before_blockification = d;
+            if let Some(d) = display_spec(&comps) {
+                style.display = d.display;
+                style.display_before_blockification = d.display;
+                style.display_text = d.text.map(|t| (d.display, t));
                 style.webkit_box = comps.len() == 1 && values::ident(comps[0]).is_some_and(|k| k == "-webkit-box" || k == "-webkit-inline-box");
-                style.grid_lanes = comps.iter().any(|c| values::ident(c).is_some_and(|k| k == "grid-lanes" || k == "inline-grid-lanes"));
-                style.run_in = comps.iter().any(|c| values::is_ident(c, "run-in"));
+                style.grid_lanes = d.lanes;
+                style.run_in = d.run_in;
             }
         }
         "anchor-scope" => {
@@ -5610,6 +5763,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
+    }
+    if name == "display" {
+        return Some(display_specified(value).is_some());
     }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));

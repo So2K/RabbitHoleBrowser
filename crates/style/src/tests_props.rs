@@ -1611,3 +1611,52 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn display_multi_keyword_values_compute_canonically() {
+    let t = |v: &str| one(&format!("display: {v}"));
+    assert_eq!(t("block flow").display, Display::Block);
+    assert_eq!(t("inline flow-root").display, Display::InlineBlock);
+    assert_eq!(t("flex inline").display, Display::InlineFlex);
+    assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
+    assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
+    assert_eq!(t("run-in flex").display, Display::Flex);
+    // Invalid combinations leave the UA value (block).
+    assert_eq!(t("grid inline-grid").display, Display::Block);
+    assert_eq!(t("flex list-item").display, Display::Block);
+    assert_eq!(t("block block").display, Display::Block);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+}
+
+#[test]
+fn easing_functions_have_canonical_text() {
+    let spec = |v: &str| crate::props::misc::timing_list_specified(&rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(spec("steps(2, end)").as_deref(), Some("steps(2)"));
+    assert_eq!(spec("step-start").as_deref(), Some("steps(1, start)"));
+    assert_eq!(spec("steps(0, end)"), None);
+    assert_eq!(spec("steps(1, jump-none)"), None);
+    assert_eq!(spec("cubic-bezier(0.5, 0.1, 1.1, 0.9)"), None);
+    assert_eq!(spec("linear(0% 0, 100% 1)").as_deref(), Some("linear(0 0%, 1 100%)"));
+    assert_eq!(spec("linear(0)"), None);
+    assert_eq!(spec("linear(0%, 100%)"), None);
+    let s = one("animation-timing-function: linear(-10 -10%, -5 -5%, 0, 5, 10)");
+    assert_eq!(s.animations[0].timing, "linear(-10 -10%, -5 -5%, 0 30%, 5 65%, 10 100%)");
+}
+
+#[test]
+fn custom_property_cycles_spare_the_variables_that_only_reach_them() {
+    let (doc, t) = styled(
+        "<div>x</div>",
+        "div { --x: var(--y, valid); --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--c, cycle); --c: var(--a, cycle); \
+         width: 30px; width: var(--q) }",
+    );
+    let s = style_of(&doc, &t, "div");
+    // `--a` is in a cycle, so `--y` takes its fallback.
+    let (doc, t) = styled("<div>x</div>", "div { --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--a, cycle); width: var(--y) }");
+    assert_eq!(style_of(&doc, &t, "div").width, Length::Px(7.0));
+    // A declaration invalid at computed-value time computes as unset, not as the earlier one.
+    assert_eq!(s.width, Length::Auto);
+}

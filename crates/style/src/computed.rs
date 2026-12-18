@@ -404,6 +404,32 @@ pub enum Display {
 }
 
 impl Display {
+    /// The keyword the box kind serializes to.
+    pub fn keyword(&self) -> &'static str {
+        match self {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
+            Display::Table => "table",
+            Display::InlineTable => "inline-table",
+            Display::TableRow => "table-row",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableHeaderGroup => "table-header-group",
+            Display::TableFooterGroup => "table-footer-group",
+            Display::TableCell => "table-cell",
+            Display::TableCaption => "table-caption",
+            Display::TableColumn => "table-column",
+            Display::TableColumnGroup => "table-column-group",
+            Display::FlowRoot => "flow-root",
+            Display::Contents => "contents",
+        }
+    }
     pub fn is_none(&self) -> bool {
         matches!(self, Display::None)
     }
@@ -429,7 +455,10 @@ pub enum ReadingFlow {
     Normal,
     SourceOrder,
     FlexFlow,
+    FlexVisual,
     GridOrder,
+    GridRows,
+    GridColumns,
 }
 
 impl ReadingFlow {
@@ -439,6 +468,9 @@ impl ReadingFlow {
             "source-order" => Self::SourceOrder,
             "flex-flow" => Self::FlexFlow,
             "grid-order" => Self::GridOrder,
+            "flex-visual" => Self::FlexVisual,
+            "grid-rows" => Self::GridRows,
+            "grid-columns" => Self::GridColumns,
             _ => return None,
         })
     }
@@ -449,6 +481,9 @@ impl ReadingFlow {
             Self::SourceOrder => "source-order",
             Self::FlexFlow => "flex-flow",
             Self::GridOrder => "grid-order",
+            Self::FlexVisual => "flex-visual",
+            Self::GridRows => "grid-rows",
+            Self::GridColumns => "grid-columns",
         }
     }
 
@@ -457,8 +492,8 @@ impl ReadingFlow {
             Self::Normal => false,
             Self::SourceOrder => matches!(display, Display::Block | Display::InlineBlock | Display::FlowRoot |
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid),
-            Self::FlexFlow => matches!(display, Display::Flex | Display::InlineFlex),
-            Self::GridOrder => matches!(display, Display::Grid | Display::InlineGrid),
+            Self::FlexFlow | Self::FlexVisual => matches!(display, Display::Flex | Display::InlineFlex),
+            Self::GridOrder | Self::GridRows | Self::GridColumns => matches!(display, Display::Grid | Display::InlineGrid),
         }
     }
 }
@@ -2600,6 +2635,10 @@ pub struct ComputedStyle {
     /// `display: run-in` (computed as `block`): the box becomes the first
     /// inline box of the block that follows it, when there is one.
     pub run_in: bool,
+    /// The canonical `display` keywords when they say more than `display`
+    /// does (`flow-root list-item`, `ruby-base`, `run-in flex`), with the
+    /// `display` they were computed for: used only while it still matches.
+    pub display_text: Option<(Display, &'static str)>,
     /// `container-type: size`: a size container, which is size-contained.
     pub container_size: bool,
     /// `container-type: inline-size` or `size`: a query container (and
@@ -2947,6 +2986,7 @@ impl ComputedStyle {
             current_color_deps: None,
             contain_style: false,
             run_in: false,
+            display_text: None,
             container_size: false,
             container_inline: false,
             container_names: None,

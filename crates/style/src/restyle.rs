@@ -1326,12 +1326,12 @@ impl StyleEngine {
     /// it is not set or is invalid at computed-value time.
     pub fn custom_property(&self, node: rabbithole_dom::NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         let vars = self.vars.get(node)?.as_ref()?;
-        crate::cascade::substitute_vars(vars.get(name)?, vars, 0)
+        crate::cascade::resolve_custom_property(name, vars)
     }
 
     pub fn pseudo_custom_property(&self, node: NodeId, pseudo: rabbithole_css::PseudoElement, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         if let Some((_, vars)) = self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == pseudo)) {
-            return crate::cascade::substitute_vars(vars.get(name)?, vars, 0);
+            return crate::cascade::resolve_custom_property(name, vars);
         }
         self.custom_property(node, name)
     }
