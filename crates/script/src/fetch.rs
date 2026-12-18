@@ -2014,6 +2014,8 @@ pub(crate) struct PendingFetch {
     pub promise: Option<ObjectId>,
     pub cancellation: Option<std::rc::Rc<crate::service_worker::FetchCancellation>>,
     keepalive: Option<KeepaliveReservation>,
+    /// The request's integrity metadata (empty when there is none).
+    integrity: String,
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     _abort: Option<AbortOnDrop>,
@@ -2129,14 +2131,15 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
             };
             let request = st.pending_fetches.remove(i);
-            return Some((request.sink, result, timed_out, request.keepalive));
+            return Some((request.sink, result, timed_out, request.keepalive, request.integrity));
         }
         None
     };
     let started = std::time::Instant::now();
     let mut any = false;
-    while let Some((sink, r, timed_out, keepalive)) = next_ready(realm) {
+    while let Some((sink, r, timed_out, keepalive, integrity)) = next_ready(realm) {
         any = true;
+        let r = r.and_then(|reply| check_integrity(reply, &integrity));
         match sink {
             FetchSink::Promise(resolve, reject, url) => {
                 if debug_fetch() {
@@ -2178,6 +2181,35 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     run_fetch_read_jobs(realm, started) || any
 }
 
+/// Fetch's integrity check: with integrity metadata the whole body is read
+/// and compared first; an opaque response, or a mismatch, is a network error.
+fn check_integrity(mut reply: FetchReply, integrity: &str) -> Result<FetchReply, String> {
+    if integrity.trim().is_empty() {
+        return Ok(reply);
+    }
+    if reply.response_type == "opaque" || reply.response.status == 0 {
+        if let FetchReplyBody::Opaque(transport) | FetchReplyBody::Network(Some(transport)) = reply.body {
+            transport.cancel();
+        }
+        return Err("integrity check on an opaque response".into());
+    }
+    if let FetchReplyBody::Network(reader) = &mut reply.body {
+        let mut bytes = Vec::new();
+        if let Some(reader) = reader.take() {
+            loop {
+                match reader.read().recv() {
+                    Ok(Ok(chunk)) if chunk.is_empty() => break,
+                    Ok(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+                    _ => return Err("the body could not be read".into()),
+                }
+            }
+        }
+        reply.response.body = bytes;
+        reply.body = FetchReplyBody::Buffered;
+    }
+    if crate::webcrypto::integrity_matches(integrity, &reply.response.body) { Ok(reply) } else { Err("integrity check failed".into()) }
+}
+
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
@@ -2216,7 +2248,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let (p, resolve, reject) = realm.new_promise();
     for id in [p, resolve, reject] { realm.native_root(Value::Object(id)); }
-    let request = (|| -> JsResult<(Request, bool)> {
+    let request = (|| -> JsResult<(Request, bool, String)> {
         let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, Vec::new(), body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
         // Dangling markup mitigation: a network error.
         if let V::String(s) = input.v() {
@@ -2288,9 +2320,11 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             }
         }
         let keepalive = request_init_member(realm, &init, &input, "keepalive")?;
-        Ok((req, realm.to_boolean(&keepalive)))
+        let integrity = request_init_member(realm, &init, &input, "integrity")?;
+        let integrity = if integrity.is_undefined() { String::new() } else { realm.to_rust_string(integrity)? };
+        Ok((req, realm.to_boolean(&keepalive), integrity))
     })();
-    let (request, keepalive) = match request {
+    let (request, keepalive, integrity) = match request {
         Ok(req) => req,
         Err(e) => { realm.call(Value::Object(reject), Value::Undefined, &[e])?; return Ok(Value::Object(p)); }
     };
@@ -2342,7 +2376,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if debug_fetch() {
                 eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
             }
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, _abort: abort });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, _abort: abort });
             return Ok(Value::Object(p));
         }
     }
@@ -3663,7 +3697,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, _abort: Some(AbortOnDrop(token)) });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), _abort: Some(AbortOnDrop(token)) });
                 return Ok(Value::Undefined);
             }
         }
