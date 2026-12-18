@@ -1874,10 +1874,14 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     if is_root_scroller(n) {
         with_env(|env| {
             let (cx, cy) = env.scroll();
+            env.set_scroll_relative(true);
             env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
+            env.set_scroll_relative(false);
         });
     } else if let Some((cx, cy)) = element_scroll_offset(n) {
+        with_env(|env| env.set_scroll_relative(true));
         set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0)), Some(cy as f64 + y.unwrap_or(0.0)));
+        with_env(|env| env.set_scroll_relative(false));
     }
     Ok(Value::Undefined)
 }

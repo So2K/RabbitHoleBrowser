@@ -958,6 +958,9 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll(&self) -> (f32, f32) {
         self.page.page_scroll
     }
+    fn set_scroll_relative(&mut self, by: bool) {
+        self.page.scroll_by = by;
+    }
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.ensure_layout();
         self.engine.settle_scroll_anchoring(self.page);
@@ -972,7 +975,8 @@ impl HostEnv for EngineEnv<'_> {
         let max_y = (self.page.content_height() - vp.height).max(0.0);
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
-        let (x, y) = self.engine.snap_position(self.page, None, (x, y));
+        let from = self.page.scroll_by.then_some(self.page.page_scroll);
+        let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
         self.engine.set_instant_page_scroll(self.page, x, y);
         self.page.requested_scroll = Some((x, y));
     }

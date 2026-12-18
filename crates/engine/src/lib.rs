@@ -2131,6 +2131,8 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    /// A `scrollBy` is in progress (snapping keeps its direction).
+    pub(crate) scroll_by: bool,
     pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
@@ -2581,6 +2583,7 @@ impl Engine {
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            scroll_by: false,
             snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
@@ -2971,7 +2974,8 @@ impl Engine {
         let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
         let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
         let current = b.scroll_offset;
-        let to = self.snap_position(page, Some(node), to);
+        let from = page.scroll_by.then_some(current);
+        let to = self.snap_position(page, Some(node), to, from);
         if to == current {
             return false;
         }

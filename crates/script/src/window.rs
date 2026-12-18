@@ -900,7 +900,9 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let (x, y) = scroll_args(realm, args)?;
     with_env(|env| {
         let (cx, cy) = env.scroll();
+        env.set_scroll_relative(true);
         env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
+        env.set_scroll_relative(false);
     });
     Ok(Value::Undefined)
 }

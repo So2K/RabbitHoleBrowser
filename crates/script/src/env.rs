@@ -148,6 +148,9 @@ pub trait HostEnv {
     /// The scroll position after bringing layout up to date, with the
     /// scroll anchoring adjustment it makes (what `scrollTop` and
     /// `scrollY` report).
+    /// A relative scroll (`scrollBy`) is starting / ending: snapping keeps
+    /// its direction.
+    fn set_scroll_relative(&mut self, _by: bool) {}
     fn scroll_settled(&mut self) -> (f32, f32) {
         self.scroll()
     }

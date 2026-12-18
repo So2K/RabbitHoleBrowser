@@ -28,6 +28,8 @@ pub(crate) struct AreaAxis {
     pub lo: f32,
     pub hi: f32,
     pub align: Align,
+    /// `scroll-snap-stop: always`.
+    pub stop: bool,
 }
 
 /// `scroll-snap-type` of a style: (snaps x, snaps y, mandatory).
@@ -77,9 +79,12 @@ fn snap_align(style: &ComputedStyle, container_vertical: bool, rtl: bool) -> (Al
 
 /// The snap position on one axis closest to `desired`, or `desired` when
 /// nothing applies. `port` is the snapport's size on the axis, `pad` its
-/// start inset, `max` the largest scroll offset.
-pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas: &[AreaAxis], mandatory: bool) -> f32 {
-    let mut best: Option<(f32, f32)> = None;
+/// start inset, `max` the largest scroll offset. `from` is the offset a
+/// relative scroll (`scrollBy`) starts at: it has an intended direction,
+/// and does not pass an area with `scroll-snap-stop: always`.
+pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas: &[AreaAxis], mandatory: bool, from: Option<f32>) -> f32 {
+    // (position, distance to `desired`, stops a scroll passing it)
+    let mut cands: Vec<(f32, f32, bool)> = Vec::new();
     for a in areas {
         let start = a.lo - pad_start;
         let end = a.hi - pad_start - port;
@@ -98,8 +103,27 @@ pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas
             let p = pos.clamp(0.0, max);
             (p, (p - desired).abs())
         };
+        cands.push((pos, dist, a.stop));
+    }
+    let dir = from.map_or(0.0, |f| if (desired - f).abs() > 0.01 { (desired - f).signum() } else { 0.0 });
+    let ahead = |c: &(f32, f32, bool)| (c.0 - from.unwrap_or(0.0)) * dir >= -0.01;
+    let pool: Vec<(f32, f32, bool)> = if dir != 0.0 && cands.iter().any(ahead) { cands.iter().copied().filter(ahead).collect() } else { cands.clone() };
+    let mut best: Option<(f32, f32)> = None;
+    for &(pos, dist, _) in &pool {
         if best.is_none_or(|(_, d)| dist < d - 0.001) {
             best = Some((pos, dist));
+        }
+    }
+    if let (Some((pos, dist)), Some(f)) = (best, from) {
+        if dir != 0.0 {
+            // The closest `always` area between the start and the target.
+            let stop = cands
+                .iter()
+                .filter(|c| c.2 && (c.0 - f) * dir > 0.01 && (pos - c.0) * dir > 0.01)
+                .min_by(|p, q| (p.0 - f).abs().total_cmp(&(q.0 - f).abs()));
+            if let Some(c) = stop {
+                best = Some((c.0, dist));
+            }
         }
     }
     match best {
@@ -111,8 +135,9 @@ pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas
 impl crate::Engine {
     /// Where a script scroll of `node` (`None`: the viewport) to `to`
     /// lands once snapped.
-    pub(crate) fn snap_position(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> (f32, f32) {
-        self.snap_compute(page, node, to).map_or(to, |(_, pos)| pos)
+    /// `from` is the offset of a relative scroll (`scrollBy`).
+    pub(crate) fn snap_position(&self, page: &Page, node: Option<NodeId>, to: (f32, f32), from: Option<(f32, f32)>) -> (f32, f32) {
+        self.snap_compute(page, node, to, from).map_or(to, |(_, pos)| pos)
     }
 
     /// Re-snap the mandatory snap containers whose snap positions changed
@@ -139,7 +164,7 @@ impl crate::Engine {
                     None => continue,
                 },
             };
-            let Some((sig, pos)) = self.snap_compute(page, c, cur) else { continue };
+            let Some((sig, pos)) = self.snap_compute(page, c, cur, None) else { continue };
             let known = page.snap_sigs.iter().find(|(k, _)| *k == c).map(|(_, v)| *v);
             seen.push((c, sig));
             if known == Some(sig) || pos == cur {
@@ -160,7 +185,7 @@ impl crate::Engine {
     }
 
     /// The signature of a container's snap positions and where `to` lands.
-    fn snap_compute(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> Option<(u64, (f32, f32))> {
+    fn snap_compute(&self, page: &Page, node: Option<NodeId>, to: (f32, f32), from: Option<(f32, f32)>) -> Option<(u64, (f32, f32))> {
         let html = page.doc.html_element()?;
         let (style, port, origin, offset, max, scan_root) = match node {
             None => {
@@ -200,6 +225,7 @@ impl crate::Engine {
             if st.position == Position::Fixed {
                 continue;
             }
+            let stop = keyword_props::computed(st, "scroll-snap-stop").is_some_and(|v| v == "always");
             let (ax, ay) = snap_align(st, vertical, rtl);
             if ax == Align::None && ay == Align::None {
                 continue;
@@ -210,7 +236,7 @@ impl crate::Engine {
             let Some(r) = page.layout_rect_of(d) else { continue };
             let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
             let (x, y) = (r.x + shift.0, r.y + shift.1);
-            areas.push((AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax }, AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay }));
+            areas.push((AreaAxis { lo: x - m[3], hi: x + r.w + m[1], align: ax, stop }, AreaAxis { lo: y - m[0], hi: y + r.h + m[2], align: ay, stop }));
         }
         let dx = to.0.clamp(0.0, max.0);
         let dy = to.1.clamp(0.0, max.1);
@@ -238,14 +264,14 @@ impl crate::Engine {
             if seen.iter().any(|a| a.align != Align::None) { seen } else { all() }
         };
         let (nx, ny) = if snap_x && snap_y {
-            let x1 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory);
-            let y1 = snap_axis(dy, max.1, port_h, pt, &axis_list(false, Some(x1)), mandatory);
-            let x2 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, Some(y1)), mandatory);
+            let x1 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory, from.map(|f| f.0));
+            let y1 = snap_axis(dy, max.1, port_h, pt, &axis_list(false, Some(x1)), mandatory, from.map(|f| f.1));
+            let x2 = snap_axis(dx, max.0, port_w, pl, &axis_list(true, Some(y1)), mandatory, from.map(|f| f.0));
             (x2, y1)
         } else {
             (
-                if snap_x { snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory) } else { dx },
-                if snap_y { snap_axis(dy, max.1, port_h, pt, &axis_list(false, None), mandatory) } else { dy },
+                if snap_x { snap_axis(dx, max.0, port_w, pl, &axis_list(true, None), mandatory, from.map(|f| f.0)) } else { dx },
+                if snap_y { snap_axis(dy, max.1, port_h, pt, &axis_list(false, None), mandatory, from.map(|f| f.1)) } else { dy },
             )
         };
         Some((sig, (nx, ny)))
@@ -290,37 +316,47 @@ mod tests {
     use super::*;
 
     fn area(lo: f32, hi: f32, align: Align) -> AreaAxis {
-        AreaAxis { lo, hi, align }
+        AreaAxis { lo, hi, align, stop: false }
     }
 
     #[test]
     fn mandatory_snaps_to_the_closest_start() {
         let areas = [area(0.0, 600.0, Align::Start), area(1000.0, 1600.0, Align::Start)];
-        assert_eq!(snap_axis(800.0, 3200.0, 800.0, 0.0, &areas, true), 1000.0);
-        assert_eq!(snap_axis(300.0, 3200.0, 800.0, 0.0, &areas, true), 0.0);
+        assert_eq!(snap_axis(800.0, 3200.0, 800.0, 0.0, &areas, true, None), 1000.0);
+        assert_eq!(snap_axis(300.0, 3200.0, 800.0, 0.0, &areas, true, None), 0.0);
     }
 
     #[test]
     fn proximity_only_snaps_when_close() {
         let areas = [area(1000.0, 1200.0, Align::Start)];
-        assert_eq!(snap_axis(100.0, 3000.0, 600.0, 0.0, &areas, false), 100.0);
-        assert_eq!(snap_axis(900.0, 3000.0, 600.0, 0.0, &areas, false), 1000.0);
+        assert_eq!(snap_axis(100.0, 3000.0, 600.0, 0.0, &areas, false, None), 100.0);
+        assert_eq!(snap_axis(900.0, 3000.0, 600.0, 0.0, &areas, false, None), 1000.0);
     }
 
     #[test]
     fn padding_and_alignment_move_the_position() {
         let areas = [area(500.0, 700.0, Align::End), area(1000.0, 1200.0, Align::Center)];
         // End: 700 - pad(50) - port(400) = 250.
-        assert_eq!(snap_axis(240.0, 2000.0, 400.0, 50.0, &areas[..1], true), 250.0);
+        assert_eq!(snap_axis(240.0, 2000.0, 400.0, 50.0, &areas[..1], true, None), 250.0);
         // Center: 1100 - 50 - 200 = 850.
-        assert_eq!(snap_axis(900.0, 2000.0, 400.0, 50.0, &areas[1..], true), 850.0);
+        assert_eq!(snap_axis(900.0, 2000.0, 400.0, 50.0, &areas[1..], true, None), 850.0);
     }
 
     #[test]
     fn positions_clamp_to_the_scroll_range_and_covering_areas_do_not_pull() {
         let areas = [area(3000.0, 3200.0, Align::Start)];
-        assert_eq!(snap_axis(0.0, 500.0, 400.0, 0.0, &areas, true), 500.0);
+        assert_eq!(snap_axis(0.0, 500.0, 400.0, 0.0, &areas, true, None), 500.0);
         let big = [area(0.0, 2000.0, Align::Start)];
-        assert_eq!(snap_axis(700.0, 2000.0, 400.0, 0.0, &big, true), 700.0);
+        assert_eq!(snap_axis(700.0, 2000.0, 400.0, 0.0, &big, true, None), 700.0);
+    }
+
+    #[test]
+    fn a_relative_scroll_does_not_pass_an_always_area() {
+        let mut stop = area(100.0, 150.0, Align::Start);
+        stop.stop = true;
+        let areas = [area(0.0, 50.0, Align::Start), stop, area(200.0, 250.0, Align::Start)];
+        assert_eq!(snap_axis(300.0, 2000.0, 400.0, 0.0, &areas, true, Some(0.0)), 100.0);
+        // An absolute scroll takes the closest position whatever it passes.
+        assert_eq!(snap_axis(300.0, 2000.0, 400.0, 0.0, &areas, true, None), 200.0);
     }
 }
