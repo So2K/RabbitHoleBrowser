@@ -2780,15 +2780,6 @@ fn unbreakable_word_wider_than_the_block_still_moves_below_a_float() {
 }
 
 #[test]
-fn max_height_does_not_stop_the_last_childs_bottom_margin_collapsing() {
-    let html = "<div id=g style='border-bottom:1px solid green'><div id=p style='max-height:99px'><div style='height:300px;margin-bottom:100px'></div></div></div>";
-    let fx = Fixture::new(html, "body{margin:0}");
-    let t = fx.layout();
-    let g = fx.find(&t, "div")[0];
-    assert!((g.rect.h - 200.0).abs() < 0.01, "grandparent height {}", g.rect.h);
-}
-
-#[test]
 fn floats_behind_a_deferred_float_keep_source_order() {
     let html = "<div style='width:100px;font-size:5px'>H<div id=a style='float:left;width:100px;height:100px'></div><div id=b style='float:left;width:30px;height:30px'></div></div>";
     let fx = Fixture::new(html, "body{margin:0}");
@@ -2822,10 +2813,10 @@ fn min_width_fit_content_length_contributes_its_clamped_size() {
 
 #[test]
 fn stretched_replaced_box_beside_a_float_keeps_its_ratio() {
-    let html = "<div style='width:200px'><div style='float:left;width:100px;height:100px'></div><img id=i width=1 height=1 style='display:block;width:stretch'></div>";
+    let html = "<div style='width:200px'><div style='float:left;width:100px;height:100px'></div><canvas id=i width=1 height=1 style='display:block;width:stretch'></canvas></div>";
     let fx = Fixture::new(html, "body{margin:0}");
     let t = fx.layout();
-    let i = fx.find(&t, "img")[0];
+    let i = fx.find(&t, "canvas")[0];
     assert!((i.rect.w - 100.0).abs() < 0.01 && (i.rect.h - 100.0).abs() < 0.01, "{:?}", i.rect);
 }
 

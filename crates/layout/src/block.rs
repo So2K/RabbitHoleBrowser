@@ -385,9 +385,9 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
         // The used margins of a sized box absorb the rest of the
         // containing block; next to floats only its own margins count.
         let (sml, smr) = (style.margin.left.resolve(cbw).unwrap_or(0.0), style.margin.right.resolve(cbw).unwrap_or(0.0));
-        // (Only the margins on the sides next to a float count; the far
-        // margin of a box that fits otherwise does not push it down.)
-        let outer = content_w + pb_h + if l > cb.x { sml } else { 0.0 } + if r < cb.x + cb.width { smr } else { 0.0 };
+        // (The margin at the inline end of a box that fits otherwise does not
+        // push it down: its margin box may overlap the float's.)
+        let outer = content_w + pb_h + if style.direction == rabbithole_style::Direction::Rtl { smr } else { sml };
         // Negative inline margins cannot pull the border box over a float:
         // they count as zero, and set a lower bound on the border box
         // (it cannot be narrower than they are negative) that must fit.
@@ -1465,10 +1465,9 @@ impl<'a> Layouter<'a> {
                 self.align_block_contents(b, &style, h, content_h);
             }
         }
-        if explicit_h.is_some() || h - content_h > 0.01 {
-            // A definite height, or one grown by `min-height`, separates the
-            // last child's bottom margin from ours (a `max-height` that cuts
-            // the contents short does not).
+        if explicit_h.is_some() || (h - content_h).abs() > 0.01 {
+            // A definite or clamped height separates the last child's
+            // bottom margin from ours.
             b.collapsed_bottom_margin = mb;
             b.bottom_margins = Margins::of(mb).pair();
         }

@@ -654,15 +654,16 @@ impl LayoutBox {
             // A scroll container's scrollable overflow is part of the area
             // its sticky children can reach (contents are already shifted by
             // the scroll offset here).
-            let pr = self.padding_rect();
-            let bottom = pr.y + self.scroll_height - self.scroll_offset.1;
-            if bottom > cb.bottom() {
-                cb.h = bottom - cb.y;
+            // (Only the in-flow contents: positioned boxes elsewhere do not
+            // stretch the area a sticky box may move in.)
+            let (mut bottom, mut right) = (cb.bottom(), cb.right());
+            for c in self.children.iter().filter(|c| c.is_in_flow()) {
+                let m = c.margin_rect();
+                bottom = bottom.max(m.bottom());
+                right = right.max(m.right());
             }
-            let right = pr.x + self.scroll_width - self.scroll_offset.0;
-            if right > cb.right() {
-                cb.w = right - cb.x;
-            }
+            cb.h = bottom - cb.y;
+            cb.w = right - cb.x;
         }
         cb
     }

@@ -236,7 +236,7 @@ impl<'a> Layouter<'a> {
             // An intrinsic keyword width contributes that size to both
             // contributions (CSS Sizing 3 §5.1).
             let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
-            let w = if style.width == Length::MinContent { cmin } else { cmax };
+            let w = if style.width == Length::MinContent { cmin } else { cmax.max(cmin) };
             (w, w)
         } else if let (Some(Some(a)), true) = (fit_content_fixed(style.width), b.kind != BoxKind::Image) {
             // `width: fit-content(<length>)` contributes its clamped size
