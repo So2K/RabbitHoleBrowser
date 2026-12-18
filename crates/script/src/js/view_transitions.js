@@ -10,7 +10,7 @@
   'use strict';
   const g = globalThis;
   if (typeof g.ViewTransition === 'function') return;
-  const { setTimeout, clearTimeout, requestAnimationFrame } = g;
+  const { setTimeout, clearTimeout } = g;
   const N = g.__rhNative;
   const S = Symbol('rhViewTransition');
   const CALLBACK_TIMEOUT_MS = 4000;
@@ -46,7 +46,6 @@
   // Document-level (the engine's) and element-scoped transitions.
   const active = new Map();      // root (document or Element) -> ViewTransition
   const pending = new Set();     // transitions in a phase the frame step handles
-  let frameQueued = false;
 
   const isDocumentRoot = (root) => root === g.document;
   const syncTypes = (root) => {
@@ -280,22 +279,18 @@
   }
 
   // "Perform pending transition operations": once per frame, after the
-  // animation frame callbacks (a microtask of the last callback's task).
-  function ensureFrame() {
-    if (frameQueued || !pending.size) return;
-    frameQueued = true;
-    requestAnimationFrame(() => {
-      frameQueued = false;
-      Promise.resolve().then(() => {
-        for (const st of Array.from(pending)) {
-          if (st.phase === 'pending-capture') setup(st);
-          else if (st.phase === 'animating') handleFrame(st);
-          else pending.delete(st);
-        }
-        ensureFrame();
-      });
-    });
-  }
+  // animation frame callbacks (the host calls this hook while a transition
+  // waits for a rendering opportunity).
+  const frameStep = () => {
+    for (const st of Array.from(pending)) {
+      if (st.phase === 'pending-capture') setup(st);
+      else if (st.phase === 'animating') handleFrame(st);
+      else pending.delete(st);
+    }
+    N.viewTransitionPending(pending.size > 0);
+  };
+  N.setViewTransitionHook(frameStep);
+  function ensureFrame() { if (pending.size) N.viewTransitionPending(true); }
 
   // ------------------------------------------------------------ the entry points
   const START = "Failed to execute 'startViewTransition'";

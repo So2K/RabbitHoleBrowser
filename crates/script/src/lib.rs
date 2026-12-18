@@ -548,6 +548,8 @@ impl ScriptHost {
             next_timer_id: 1,
             last_frame: now,
             render_suppressed: false,
+            vt_pending: false,
+            vt_hook: None,
             throttled: false,
             timer_gate: 0.0,
             grace_until: 0.0,
@@ -1295,7 +1297,7 @@ impl ScriptHost {
             let frame_due = {
                 let st = state();
                 let st = st.borrow();
-                !st.throttling_at(now_ms) && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active) && now_ms - st.last_frame >= 16.0
+                !st.throttling_at(now_ms) && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active || st.vt_pending) && now_ms - st.last_frame >= 16.0
             };
             if frame_due {
                 let rafs = {
@@ -1319,6 +1321,19 @@ impl ScriptHost {
                     host::call_logged(realm, &r.callback, Value::Undefined, &[Value::Number(now_ms - origin)], "requestAnimationFrame");
                     realm.begin_task();
                     host::unroot_value(realm, &r.callback);
+                    shadow::flush(realm);
+                }
+                // HTML "update the rendering": perform pending view transition
+                // operations, after the animation frame callbacks.
+                let hook = {
+                    let st = state();
+                    let st = st.borrow();
+                    st.vt_pending.then(|| st.vt_hook.clone()).flatten()
+                };
+                if let Some(hook) = hook {
+                    ran = true;
+                    realm.begin_task();
+                    host::call_logged(realm, &hook, Value::Undefined, &[], "view transition frame");
                     shadow::flush(realm);
                 }
                 realm.begin_task();
@@ -1375,7 +1390,7 @@ impl ScriptHost {
         let throttling = st.throttling_at(st.last_tick);
         let gate = if throttling { st.timer_gate } else { 0.0 };
         let mut due = st.timers.iter().map(|t| t.due.max(gate)).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
-        if !throttling && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active) {
+        if !throttling && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.active || st.vt_pending) {
             let frame = st.last_frame + 16.0;
             due = Some(due.map(|d| d.min(frame)).unwrap_or(frame));
         }

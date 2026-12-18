@@ -5611,8 +5611,8 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
     }
-    if let Some(valid) = props::keyword_props::valid_view_transition_value(name, &values::components(value)) {
-        return Some(valid);
+    if let Some(value) = props::keyword_props::view_transition_value(name, &values::components(value)) {
+        return Some(value.is_some());
     }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));

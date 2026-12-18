@@ -596,6 +596,21 @@ fn view_transition_suppress(_realm: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::Undefined)
 }
 
+/// `setViewTransitionHook(fn)`: the frame step of view transitions, called
+/// after the animation frame callbacks of a frame while `viewTransitionPending(true)`.
+fn set_view_transition_hook(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let f = arg(args, 0);
+    root_value(realm, &f);
+    state().borrow_mut().vt_hook = Some(f);
+    Ok(Value::Undefined)
+}
+
+/// `viewTransitionPending(on)`: a view transition wants the frame step.
+fn view_transition_pending(_realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    state().borrow_mut().vt_pending = matches!(arg(args, 0).v(), V::Bool(true));
+    Ok(Value::Undefined)
+}
+
 /// `viewTransitionTypes(types | null)`: set the types of the active view
 /// transition (null: none is active) for `:active-view-transition`.
 fn view_transition_types(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -956,6 +971,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "viewTransition", 1, view_transition_op);
     realm.define_method(o, "viewTransitionTypes", 1, view_transition_types);
     realm.define_method(o, "viewTransitionSuppress", 1, view_transition_suppress);
+    realm.define_method(o, "setViewTransitionHook", 1, set_view_transition_hook);
+    realm.define_method(o, "viewTransitionPending", 1, view_transition_pending);
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
