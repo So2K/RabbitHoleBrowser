@@ -1224,7 +1224,8 @@ impl<'a> Builder<'a> {
         }
         let run = std::mem::take(run);
         let only_ws = run.iter().all(|c| match c.kind {
-            BoxKind::Text => c.text.as_deref().map(|t| t.trim().is_empty()).unwrap_or(true),
+            // (Only collapsible white space: a no-break space is content.)
+            BoxKind::Text => c.text.as_deref().map(|t| t.chars().all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))).unwrap_or(true),
             _ => !c.flow.is_in_flow(),
         });
         if only_ws {

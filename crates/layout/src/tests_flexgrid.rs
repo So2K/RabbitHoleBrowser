@@ -1358,3 +1358,16 @@ fn flex_column_container_with_aspect_ratio_grows_to_its_items() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
 }
+
+#[test]
+fn flex_container_keeps_no_break_spaces_as_anonymous_items() {
+    let fx = Fx::new(
+        "<div id=c><div id=a style='width:50px'></div>&nbsp;<div id=b style='width:50px'></div></div>",
+        "body { margin: 0 } #c { display: flex; width: 300px; justify-content: flex-end }",
+    );
+    let t = fx.layout();
+    let (a, b) = (fx.by_id(&t, "a"), fx.by_id(&t, "b"));
+    // The space between the two boxes is an item of its own.
+    assert!(b.rect.x - (a.rect.x + a.rect.w) > 1.0, "gap {}", b.rect.x - (a.rect.x + a.rect.w));
+    assert_near!(b.rect.x + b.rect.w, 300.0);
+}
