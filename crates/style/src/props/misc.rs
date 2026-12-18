@@ -27,7 +27,16 @@ pub fn timing_list_specified(tokens: &[Token]) -> Option<String> {
 
 /// A number in its shortest exact form (a bezier point must round-trip).
 fn fmt_easing(x: f64) -> String {
-    if x == 0.0 { "0".into() } else { format!("{x}") }
+    if x == 0.0 { "0".into() } else { format!("{}", x as f32) }
+}
+
+/// A numeric component as written: a literal number, or a simplified
+/// calculation.
+fn easing_component_text(c: &[Token], value: f64) -> String {
+    match c {
+        [Token::Function(_), ..] => crate::color_calc::parse_tree(c).map(|n| n.simplify().to_css()).unwrap_or_else(|| fmt_easing(value)),
+        _ => fmt_easing(value),
+    }
 }
 
 /// A percentage position, to six decimals.
@@ -80,8 +89,15 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
             let [a, b, c2, d] = args.as_slice() else { return None };
             let one = |x: &Vec<&[Token]>| match x.as_slice() { [c] => easing_number(c), _ => None };
             let (x1, y1, x2, y2) = (one(a)?, one(b)?, one(c2)?, one(d)?);
-            if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+            // (A literal x outside 0..1 is invalid; a calculated one clamps.)
+            let literal = |x: &Vec<&[Token]>| matches!(x.as_slice(), [[Token::Number(_)]]);
+            if (literal(a) && !(0.0..=1.0).contains(&x1)) || (literal(c2) && !(0.0..=1.0).contains(&x2)) {
                 return None;
+            }
+            let (x1, x2) = (x1.clamp(0.0, 1.0), x2.clamp(0.0, 1.0));
+            if !computed {
+                let t = |x: &Vec<&[Token]>, v: f64| easing_component_text(x[0], v);
+                return Some(format!("cubic-bezier({}, {}, {}, {})", t(a, x1), t(b, y1), t(c2, x2), t(d, y2)));
             }
             Some(format!("cubic-bezier({}, {}, {}, {})", fmt_easing(x1), fmt_easing(y1), fmt_easing(x2), fmt_easing(y2)))
         }
@@ -105,6 +121,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
                 [Token::Function(_), ..] => ((easing_number(n)? + 0.5).floor() as i64).max(min),
                 _ => return None,
             };
+            let steps = if computed { steps.to_string() } else { match n { [Token::Function(_), ..] => easing_component_text(n, steps as f64), _ => steps.to_string() } };
             Some(if pos == "end" || pos == "jump-end" { format!("steps({steps})") } else { format!("steps({steps}, {pos})") })
         }
         "linear" => {
@@ -125,7 +142,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
                 let out = easing_number(output)?;
                 let positions: Vec<f64> = percents.iter().map(|c| easing_percentage(c)).collect::<Option<_>>()?;
                 if !computed {
-                    let mut item = fmt_easing(out);
+                    let mut item = easing_component_text(output, out);
                     for c in &percents {
                         item.push(' ');
                         item.push_str(&match c {

@@ -4281,7 +4281,7 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     #[derive(PartialEq, Clone, Copy)]
     enum Outer { Block, Inline, RunIn }
     #[derive(PartialEq, Clone, Copy)]
-    enum Inner { Flow, FlowRoot, Table, Flex, Grid, Lanes, Ruby }
+    enum Inner { Flow, FlowRoot, Table, Flex, Grid, Lanes, Ruby, Math }
     let (mut outer, mut inner, mut item) = (None, None, false);
     for i in &idents {
         let o = match i.as_str() {
@@ -4304,6 +4304,7 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
             "grid" => Inner::Grid,
             "grid-lanes" => Inner::Lanes,
             "ruby" => Inner::Ruby,
+            "math" => Inner::Math,
             "list-item" => {
                 if std::mem::replace(&mut item, true) {
                     return None;
@@ -4334,9 +4335,10 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
         })
     } else {
         match (inner, outer) {
-            (Inner::Flow, Outer::Block) => (Display::Block, None),
-            (Inner::Flow, Outer::Inline) => (Display::Inline, None),
+            (Inner::Flow | Inner::Math, Outer::Block) => (Display::Block, None),
+            (Inner::Flow | Inner::Math, Outer::Inline) => (Display::Inline, None),
             (Inner::Flow, Outer::RunIn) => (Display::Block, Some("run-in")),
+            (Inner::Math, Outer::RunIn) => (Display::Block, None),
             (Inner::FlowRoot, Outer::Block) => (Display::FlowRoot, None),
             (Inner::FlowRoot, Outer::Inline) => (Display::InlineBlock, None),
             (Inner::FlowRoot, Outer::RunIn) => (Display::FlowRoot, Some("run-in flow-root")),

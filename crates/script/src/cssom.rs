@@ -848,9 +848,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
         }
         if let Some(text) = rabbithole_style::props::misc::timing_list_specified(tokens) {
-            // (Calculations stay as written.)
-            let calc = tokens.iter().any(|t| matches!(t, Token::Function(f) if rabbithole_style::color_calc::is_math_function(f)));
-            return Some(if calc { tokens_to_css(tokens) } else { text });
+            return Some(text);
         }
         // Tree-counting functions resolve per element: kept as written.
         let counting = tokens.iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("sibling-")));
