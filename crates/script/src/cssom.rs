@@ -844,9 +844,17 @@ fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 return None;
             }
             let trimmed: Vec<&str> = ["discard-before", "discard-after", "discard-inner"].iter().zip(trim).filter(|(_, on)| *on).map(|(t, _)| *t).collect();
-            // (Only trimming named: the collapse and wrap parts are initial.)
-            if !trimmed.is_empty() && collapse.is_none() && nowrap.is_none() {
-                return Some(trimmed.join(" "));
+            if !trimmed.is_empty() {
+                // With trimming the longhand keywords are used, initial parts omitted.
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(c) = collapse.filter(|c| *c != "collapse") {
+                    parts.push(c);
+                }
+                if nowrap == Some(true) {
+                    parts.push("nowrap");
+                }
+                parts.extend(trimmed);
+                return Some(parts.join(" "));
             }
             let base = match (collapse.unwrap_or("collapse"), nowrap.unwrap_or(false)) {
                 ("collapse", false) => "normal",
@@ -858,7 +866,7 @@ fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 ("preserve-breaks", true) => "preserve-breaks nowrap",
                 _ => "break-spaces nowrap",
             };
-            if trimmed.is_empty() { base.to_string() } else { format!("{base} {}", trimmed.join(" ")) }
+            base.to_string()
         }
     })
 }
