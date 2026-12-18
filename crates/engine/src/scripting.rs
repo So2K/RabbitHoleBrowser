@@ -2388,9 +2388,30 @@ impl Engine {
         let mut roots = vec![Document::ROOT];
         roots.extend(page.doc.connected_shadow_roots());
         let mut found: Vec<(NodeId, String, bool)> = Vec::new();
+        let mut style_events: Vec<NodeId> = Vec::new();
         for root in roots {
             for n in page.doc.descendants(root) {
                 let Some(el) = page.doc.element(n) else { continue };
+                if el.tag == "style" {
+                    // A `<style>` fires `load` once its sheet (and its
+                    // `@import`s, resolved while collecting) is in place;
+                    // new text fires again.
+                    let ty = el.attr("type").map(str::trim).unwrap_or("");
+                    if el.attr("disabled").is_some() || !(ty.is_empty() || ty.eq_ignore_ascii_case("text/css")) || page.doc.blocked_sheets.contains(&n) {
+                        continue;
+                    }
+                    let key = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        page.doc.text_content(n).hash(&mut h);
+                        format!("\u{0}style{:x}", h.finish())
+                    };
+                    if page.script.link_loads.get(&n) != Some(&key) {
+                        page.script.link_loads.insert(n, key);
+                        style_events.push(n);
+                    }
+                    continue;
+                }
                 if el.tag != "link" {
                     continue;
                 }
@@ -2421,6 +2442,9 @@ impl Engine {
                 page.script.link_loads.insert(n, REFUSED_STYLE.to_string());
                 page.script.link_events.push((n, "error"));
             }
+        }
+        for n in style_events {
+            page.script.link_events.push((n, "load"));
         }
         if found.is_empty() {
             return;
@@ -2467,6 +2491,18 @@ impl Engine {
         for (n, ev) in events {
             if !page.doc.is_connected(n) {
                 continue;
+            }
+            if page.doc.is_element(n, "style") {
+                // Most `<style>` elements have nobody listening.
+                let Some(mut host) = page.script.host.take() else { continue };
+                let wanted = page.doc.attr(n, "onload").is_some() || host.element_has_any_listener(n) || {
+                    let mut env = EngineEnv { engine: self, page };
+                    host.has_event_handler(&mut env, n, ev)
+                };
+                page.script.host = Some(host);
+                if !wanted {
+                    continue;
+                }
             }
             let o = self.dispatch_event(page, n, ev, EventInit { bubbles: false, cancelable: false, detail: None });
             out.merge(o);

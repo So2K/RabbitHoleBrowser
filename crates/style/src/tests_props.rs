@@ -1204,6 +1204,29 @@ fn gradients_of_css4_colors_default_to_oklab() {
 }
 
 #[test]
+fn nested_layers_rank_below_the_rules_of_their_parent() {
+    let green = rabbithole_gfx::Color::rgb(0, 128, 0);
+    let bg = |css: &str| {
+        let (doc, t) = styled("<p>x</p>", css);
+        style_of(&doc, &t, "p").background_color
+    };
+    // The outer layer's own rules beat a later nested layer.
+    assert_eq!(bg("@layer { p { background-color: green } @layer { p { background-color: red } } }"), green);
+    assert_eq!(bg("@layer { @layer { p { background-color: red } } p { background-color: green } }"), green);
+    // An earlier-declared layer loses to a later one, whatever the nesting.
+    assert_eq!(bg("@layer a.b { p { background-color: red } } @layer a { p { background-color: green } }"), green);
+    assert_eq!(bg("@layer a { p { background-color: red } } @layer b.c { p { background-color: green } }"), green);
+    // Invalid layer names drop the rule.
+    assert_eq!(bg("@layer 123 { p { background-color: red } } p { background-color: green }"), green);
+}
+
+#[test]
+fn registered_properties_follow_layer_precedence() {
+    let (doc, t) = styled("<p>x</p>", "@property --x { syntax: '<color>'; inherits: false; initial-value: green } @layer a { @property --x { syntax: '<color>'; inherits: false; initial-value: red } } p { background-color: var(--x) }");
+    assert_eq!(style_of(&doc, &t, "p").background_color, rabbithole_gfx::Color::rgb(0, 128, 0));
+}
+
+#[test]
 fn revert_and_revert_layer_roll_back_the_cascade() {
     let green = rabbithole_gfx::Color::rgb(0, 128, 0);
     let bg = |css: &str, html: &str| {

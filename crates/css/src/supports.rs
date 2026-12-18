@@ -162,7 +162,7 @@ impl<'a> Cond<'a> {
                 Some(match f.as_str() {
                     "selector" => selector_supported(inner),
                     "font-format" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "woff" | "woff2" | "truetype" | "opentype" | "collection")),
-                    "font-tech" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "features-opentype" | "color-colrv0" | "color-cbdt" | "color-sbix")),
+                    "font-tech" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "features-opentype" | "color-colrv0" | "color-colrv1" | "color-cbdt" | "color-sbix" | "variations" | "palettes")),
                     "at-rule" => at_rule_supported(inner),
                     _ => false,
                 })
