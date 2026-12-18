@@ -2931,6 +2931,10 @@ impl Engine {
         } else {
             self.relayout_only(page);
         }
+        // `scroll-state()` queries look at the scroll position.
+        if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
+            self.flush_layout(page);
+        }
         self.resume_visible_lazy_frames(page);
     }
 

@@ -534,8 +534,9 @@
   }
   tag(CSSSupportsRule, 'CSSSupportsRule');
   class CSSContainerRule extends CSSConditionRule {
-    get containerName() { const m = /^([a-zA-Z_-][\w-]*)\s+(?=\()/.exec(this[S].condition); return m ? m[1] : ''; }
-    get containerQuery() { return this[S].condition.replace(/^([a-zA-Z_-][\w-]*)\s+(?=\()/, ''); }
+    get conditions() { return Object.freeze((this[S].conditions || []).map((c) => Object.freeze({ name: c[0], query: c[1] }))); }
+    get containerName() { const c = this[S].conditions || []; return c.length === 1 ? c[0][0] : ''; }
+    get containerQuery() { const c = this[S].conditions || []; return c.length === 1 ? c[0][1] : ''; }
   }
   tag(CSSContainerRule, 'CSSContainerRule');
   class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this[S].condition; } }
@@ -786,7 +787,16 @@
       switch (block === null ? name + ';' : name) {
         case 'media': r = group(CSSMediaRule, TYPES.MEDIA_RULE, 'media'); break;
         case 'supports': r = group(CSSSupportsRule, TYPES.SUPPORTS_RULE, 'supports'); break;
-        case 'container': r = group(CSSContainerRule, 0, 'container'); break;
+        case 'container': {
+          const conditions = N.containerParse(rest);
+          if (!conditions) return null;
+          r = group(CSSContainerRule, 0, 'container');
+          r[S].conditions = conditions;
+          // (Syntax kept as written, a `<general-enclosed>`, serializes as written.)
+          r[S].condition = conditions.length === 1 && conditions[0][2] ? rest
+            : conditions.map((c) => (c[0] && c[1] ? c[0] + ' ' + c[1] : c[0] || c[1])).join(', ');
+          break;
+        }
         case 'layer': {
           const name = rest === '' ? '' : parseLayerName(rest);
           if (name === null) return null;

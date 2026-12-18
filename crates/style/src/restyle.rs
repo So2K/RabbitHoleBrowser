@@ -2108,6 +2108,11 @@ impl StyleEngine {
                     root_fs = out.style.font_size;
                     tree.root_font_size = root_fs;
                 }
+                // Container queries by name (and style queries) of the whole
+                // subtree select among the ancestors' names.
+                if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
+                }
                 let style = match &old {
                     Some(o) if Rc::ptr_eq(o, &out.style) || **o == *out.style => o.clone(),
                     _ => {
