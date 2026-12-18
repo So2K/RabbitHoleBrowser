@@ -303,6 +303,9 @@ pub struct App {
     /// What the window showed last, to present only what changed (`RH_TILES`).
     #[cfg(not(target_os = "android"))]
     pub(crate) present_damage: present_damage::DamageTracker,
+    /// The desktop GPU presenter (`RH_GPU=1`; macOS and Linux).
+    #[cfg(all(unix, not(target_os = "android")))]
+    pub(crate) gpu_desktop: gpu::desktop::Desktop,
     /// Android: window buffer size last set on `surface`.
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
@@ -492,6 +495,8 @@ impl App {
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
             present_damage: Default::default(),
+            #[cfg(all(unix, not(target_os = "android")))]
+            gpu_desktop: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,
             toolbar_cache: Default::default(),
