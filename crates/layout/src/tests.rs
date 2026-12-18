@@ -2719,3 +2719,43 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
     }
 }
+
+#[test]
+fn intrinsic_width_keyword_takes_a_definite_height_through_aspect_ratio() {
+    let html = "<div id=a style='height:50px;width:min-content;aspect-ratio:2/1'></div><div id=b style='height:50px;width:max-content;aspect-ratio:2/1'></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!((divs[0].rect.w - 100.0).abs() < 0.01, "min-content width {}", divs[0].rect.w);
+    assert!((divs[1].rect.w - 100.0).abs() < 0.01, "max-content width {}", divs[1].rect.w);
+}
+
+#[test]
+fn float_shrinks_to_a_max_width_min_content_child() {
+    let html = "<div style='width:100px'><div id=f style='float:right'><div id=c style='max-width:min-content;width:600px'><span style='display:inline-block;width:100px;height:10px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let f = divs[1];
+    assert!((f.rect.w - 100.0).abs() < 0.01, "float width {}", f.rect.w);
+}
+
+#[test]
+fn bfc_with_negative_margin_too_wide_for_the_space_beside_a_float_goes_below() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:-17px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let n = divs[2];
+    assert!(n.rect.y >= 8.0 - 0.01, "pushed below the float: y {}", n.rect.y);
+    assert!((n.rect.w - 47.0).abs() < 0.01, "full width {}", n.rect.w);
+}
+
+#[test]
+fn bfc_with_positive_margin_still_shrinks_beside_a_float() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:5px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    assert!(n.rect.y < 0.01 && (n.rect.x - 19.0).abs() < 0.01 && (n.rect.w - 11.0).abs() < 0.01, "{:?}", n.rect);
+}

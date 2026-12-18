@@ -386,10 +386,17 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
         // containing block; next to floats only its own margins count.
         let (sml, smr) = (style.margin.left.resolve(cbw).unwrap_or(0.0), style.margin.right.resolve(cbw).unwrap_or(0.0));
         let outer = content_w + pb_h + sml + smr;
-        if (style.width.is_auto() || rabbithole_style::is_stretch(style.width)) && (r - l - ml - mr > 0.0 || bfc.next_y(y).is_none()) {
+        // Negative inline margins cannot pull the border box over a float:
+        // they count as zero, and set a lower bound on the border box
+        // (it cannot be narrower than they are negative) that must fit.
+        let neg = ml + mr < 0.0;
+        let (eml, emr) = if neg { (ml.max(0.0), mr.max(0.0)) } else { (ml, mr) };
+        let room = r - l - eml - emr;
+        let fits = room > 0.0 && (!neg || room + 0.01 >= -(ml + mr));
+        if (style.width.is_auto() || rabbithole_style::is_stretch(style.width)) && (fits || bfc.next_y(y).is_none()) {
             // (No room at all beside the floats: further down.)
-            content_w = (r - l - ml - mr - pb_h).max(0.0);
-            x = l + ml;
+            content_w = (room - pb_h).max(0.0);
+            x = l + eml;
             break;
         } else if outer <= r - l + 0.01 {
             // Auto margins share the space left beside the floats.
@@ -2054,6 +2061,24 @@ impl<'a> Layouter<'a> {
                 Length::MinContent => min,
                 Length::MaxContent => max,
                 _ => shrink_to_fit(min, max, avail),
+            };
+            // A definite height transfers through `aspect-ratio` to an
+            // intrinsic width keyword too (Sizing 4 §4.1).
+            let w = match style.aspect_ratio.filter(|r| *r > 0.0) {
+                Some(ratio) if b.kind != BoxKind::Image && !style.height.is_intrinsic() => {
+                    let pad = resolve_edges(&style.padding, cbw);
+                    let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
+                    let to_w = |h: f32| if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((h + pb_v) * ratio - pb_h).max(0.0) } else { h * ratio };
+                    let (h_min, h_max) = self.height_limits(&style, cb_h, pb_v);
+                    match self.resolve_height(&style, cb_h, pb_v) {
+                        Some(h) => {
+                            let t = to_w(h.clamp(h_min, h_max));
+                            if style.min_width.is_auto() && !crate::flex::is_scroll_container(&style) { t.max(min) } else { t }
+                        }
+                        None => w,
+                    }
+                }
+                _ => w,
             };
             specified = Some(self.clamp_width(&style, w, cbw, pb_h));
         } else if style.width.is_auto() && b.kind != BoxKind::Image {
