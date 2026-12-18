@@ -661,7 +661,8 @@ fn raster(items: &[DisplayItem], index: &ItemIndex, fonts: &FontContext, view: &
     let pool = RasterPool::global();
     let here = |j: &TileJob| Arc::new(raster_tile_indexed(items, index, j.rect, view, fonts).data);
     if pool.threads() > 0 && jobs.len() > 1 && rabbithole_engine::tiles::feature("POOL") {
-        let src = TileSource { items, index: Some(index), view: *view };
+        let fast = rabbithole_engine::layout::paint::fast_images();
+        let src = TileSource { items, index: Some(index), view: *view, fast: fast.as_ref() };
         let (done, _) = raster_tiles(pool, &src, fonts, jobs);
         return done.into_iter().zip(jobs).map(|(d, j)| d.pixels.unwrap_or_else(|_| here(j))).collect();
     }

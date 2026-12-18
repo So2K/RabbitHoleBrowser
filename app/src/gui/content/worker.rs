@@ -2128,13 +2128,14 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
-            // Tiles drawn with the quicker scaling must not outlive it either.
+            // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
+            // must not outlive it either: they are rastered exact again.
             self.tiles.reset();
             self.layer_tiles.reset();
         }
         self.fast_images_active = fast_now;
         self.scale_anim_until = until;
-        rabbithole_engine::layout::paint::set_fast_images(fast_now.then(|| std::rc::Rc::new(fast_set)));
+        rabbithole_engine::layout::paint::set_fast_images(fast_now.then(|| std::sync::Arc::new(fast_set)));
         struct FastImages;
         impl Drop for FastImages { fn drop(&mut self) { rabbithole_engine::layout::paint::set_fast_images(None); } }
         let _fast_images = FastImages;

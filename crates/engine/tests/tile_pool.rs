@@ -88,7 +88,7 @@ fn check(files: &[PathBuf], viewport: Viewport, max_height: f32, scales: &[f32],
             // Tiles against the whole paint: the known bounded differences are
             // the golden test's business; the pool must not change them.
             let seq_vs_whole = compare(&whole, &seq);
-            let src = TileSource { items, index: Some(&index), view };
+            let src = TileSource { items, index: Some(&index), view, fast: None };
             for pool in pools {
                 for run in 0..runs {
                     let (done, report) = raster_tiles(pool, &src, &page.fonts, &jobs);
@@ -172,7 +172,7 @@ fn animated_pictures_do_not_tear_between_the_tiles_of_one_paint() {
     let view = TileView::new(1.0);
     let (w, h) = (600, 600);
     let jobs = grid(w, h);
-    let src = TileSource { items, index: Some(&index), view };
+    let src = TileSource { items, index: Some(&index), view, fast: None };
     let pool = RasterPool::new(4);
     let snap = engine.paint_snapshot(&page).expect("snapshot on");
     let paint = |pool: &RasterPool| {
@@ -222,7 +222,7 @@ fn a_layer_painted_with_a_shift_prepares_the_fonts_of_the_shifted_region() {
             .into_iter()
             .map(|j| TileJob { rect: TileRect::new(j.rect.x, j.rect.y + 1040, j.rect.w, j.rect.h), priority: j.priority })
             .collect();
-        let src = TileSource { items, index: Some(&index), view };
+        let src = TileSource { items, index: Some(&index), view, fast: None };
         let (done, report) = raster_tiles(&pool, &src, &page.fonts, &jobs);
         assert_eq!((report.misses, report.failed, report.redone_with_context), (0, 0, false), "scale {scale}: {report:?}");
         let inked = done.iter().filter(|d| d.pixels.as_ref().is_ok_and(|p| p.iter().any(|&px| px != 0))).count();
