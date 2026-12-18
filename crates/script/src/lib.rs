@@ -117,6 +117,7 @@ mod tests_webgl_facing;
 mod tests_webgl_color_types;
 
 pub use env::{AuxWindowOpen, FormSubmissionValue, HostEnv};
+pub use windows::PopupGeometry;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 pub use rabbithole_js as js;

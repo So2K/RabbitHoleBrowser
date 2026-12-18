@@ -683,6 +683,11 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             with_env(|env| env.close_aux_window(id));
             Value::Undefined
         }
+        "setName" => {
+            let name = realm.to_rust_string(arg(args, 2))?;
+            with_env(|env| env.set_aux_window_name(id, &name));
+            Value::Undefined
+        }
         "disown" => {
             with_env(|env| env.disown_aux_window(id));
             Value::Undefined

@@ -23,6 +23,8 @@ pub struct AuxWindowOpen {
     pub name: String,
     pub noopener: bool,
     pub noreferrer: bool,
+    /// Size, position and toolbar visibility from the window features.
+    pub geometry: crate::windows::PopupGeometry,
 }
 
 /// Services the embedding engine offers to the bindings. One instance is
@@ -183,6 +185,10 @@ pub trait HostEnv {
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         None
     }
+    /// The document has (or, with 0, no longer has) transient user
+    /// activation for `remaining_ms` more milliseconds. Navigations it
+    /// starts meanwhile follow a user gesture (`Sec-Fetch-User`).
+    fn set_user_activation(&mut self, _remaining_ms: f64) {}
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}
@@ -481,6 +487,18 @@ pub trait HostEnv {
     /// The opener of auxiliary context `id`, while it is open and not disowned.
     fn frame_opener(&self, _id: u64) -> Option<u64> {
         None
+    }
+    /// `window.name = name` in auxiliary context `id` (the name outlives
+    /// the document and selects the context as a navigation target).
+    fn set_aux_window_name(&mut self, _id: u64, _name: &str) {}
+    /// Whether the window's toolbars are shown (`locationbar.visible`, ...):
+    /// false for a popup.
+    fn window_bars_visible(&self) -> bool {
+        true
+    }
+    /// The window's position on the screen (`screenX`, `screenY`).
+    fn window_screen_position(&self) -> (i32, i32) {
+        (0, 0)
     }
     /// `window.close()` on auxiliary context `id` (a no-op for any other frame).
     fn close_aux_window(&mut self, _id: u64) {}

@@ -634,7 +634,7 @@
   }
 
   // ------------------------------------------------------------ BarProp etc.
-  class BarProp { constructor() { ILLEGAL(); } get visible() { return true; } }
+  class BarProp { constructor() { ILLEGAL(); } get visible() { return N.barsVisible(); } }
   tag(BarProp, 'BarProp');
   define('BarProp', BarProp);
   for (const k of ['locationbar', 'menubar', 'personalbar', 'scrollbars', 'statusbar', 'toolbar']) replaceableWindowValue(k, make(BarProp));
@@ -704,8 +704,8 @@
   setNav('userActivation', ua);
   // For APIs gated on transient activation (showPicker(), ...).
   N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
-  N.consumeUserActivation = () => { ua[S].expiresAt = 0; };
-  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (e.isTrusted) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; } }, true);
+  N.consumeUserActivation = () => { ua[S].expiresAt = 0; N.setUserActivation(0); };
+  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (e.isTrusted) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; N.setUserActivation(5000); } }, true);
 
   // ------------------------------------------------------------------ Origin
   class Origin {

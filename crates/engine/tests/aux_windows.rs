@@ -96,3 +96,57 @@ fn without_the_option_open_stays_with_the_embedder() {
     let (engine, mut page) = load_with(false, "<!doctype html><body></body>");
     assert_js(&engine, &mut page, "window.open('about:blank') === null");
 }
+
+#[test]
+fn link_targets_open_named_popups_and_blank_links_have_no_opener() {
+    let (engine, mut page) = load(r#"<!doctype html><script>
+        window.name = 'top';
+        window.got = [];
+        addEventListener('message', function (e) { got.push(JSON.stringify(e.data)); });
+        var info = 'data:text/html,<script>(opener||parent).postMessage({name:window.name,opener:window.opener?window.opener.name:null,top:window.top===window},"*")<\/script>';
+        function click(target, rel) {
+            var a = document.createElement('a');
+            a.href = info;
+            if (target) a.target = target;
+            if (rel) a.rel = rel;
+            document.body.appendChild(a);
+            a.click();
+        }
+        click('linked');
+        click('_blank');
+    </script><body></body>"#);
+    settle(&engine, &mut page);
+    // The `_blank` popup has no opener: its message goes to itself, not here.
+    assert_js(&engine, &mut page, r#"got.length === 1 && got[0] === '{"name":"linked","opener":"top","top":true}'"#);
+    // Naming the same target again reuses the popup.
+    assert_js(&engine, &mut page, "click('linked'); true");
+    settle(&engine, &mut page);
+    assert_js(&engine, &mut page, "got.length === 2 && got[1] === got[0]");
+}
+
+#[test]
+fn form_targets_a_named_popup_and_window_name_outlives_navigation() {
+    let (engine, mut page) = load(r#"<!doctype html><script>
+        window.got = [];
+        addEventListener('message', function (e) { got.push(e.data); });
+        window.popup = window.open('about:blank', 'target');
+        popup.name = 'renamed';
+    </script><form id="f" method="get" action="data:text/html,<script>opener.postMessage(window.name,'*')<\/script>" target="renamed"></form>"#);
+    settle(&engine, &mut page);
+    assert_js(&engine, &mut page, "document.getElementById('f').submit(); true");
+    settle(&engine, &mut page);
+    assert_js(&engine, &mut page, "got.length === 1 && got[0] === 'renamed' && popup.name === 'renamed'");
+}
+
+#[test]
+fn opener_is_replaceable_and_null_disowns() {
+    let (engine, mut page) = load("<!doctype html><body></body>");
+    assert_js(&engine, &mut page, r#"(function () {
+        var w = window.open();
+        w.opener = 'immaterial';
+        if (w.opener !== 'immaterial') return false;
+        var w2 = window.open();
+        w2.opener = null;
+        return w2.opener === null && w2.name === '';
+    })()"#);
+}

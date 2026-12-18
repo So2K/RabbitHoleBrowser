@@ -497,6 +497,10 @@ struct FrameEntry {
     /// to the page that holds it (for same-agent scripting), but scripts see
     /// a top-level context with an opener.
     aux: bool,
+    /// An auxiliary context opened with popup window features (no toolbars).
+    popup_window: bool,
+    /// Screen position of an auxiliary context's window.
+    screen: (i32, i32),
     opener: Option<u64>,
     /// `window.close()` ran; the context is removed at the next mail run.
     closed: bool,
@@ -510,7 +514,7 @@ pub(crate) enum FrameNavigation {
     /// source's URL is the referrer and its origin the initiator.
     /// A prepared request (a form submission) into an auxiliary context.
     Load(Box<Request>),
-    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Option<Url> },
+    NavigateFrom { url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy, initiator: Option<Url>, user_activation: bool },
 }
 
 impl From<PendingNavigation> for FrameNavigation {
@@ -713,6 +717,17 @@ impl FrameRegistry {
         entry.closed = true;
         self.closing.push(id);
         true
+    }
+    pub(crate) fn window_bars_visible(&self, id: u64) -> bool {
+        !self.entries.get(&id).is_some_and(|e| e.aux && e.popup_window)
+    }
+    pub(crate) fn window_screen_position(&self, id: u64) -> (i32, i32) {
+        self.entries.get(&id).filter(|e| e.aux).map_or((0, 0), |e| e.screen)
+    }
+    pub(crate) fn set_aux_name(&mut self, id: u64, name: &str) {
+        if let Some(entry) = self.entries.get_mut(&id).filter(|e| e.aux) {
+            entry.name = Some(name.to_owned());
+        }
     }
     pub(crate) fn disown_aux(&mut self, id: u64) {
         if let Some(entry) = self.entries.get_mut(&id).filter(|e| e.aux) {
@@ -1367,7 +1382,10 @@ impl Engine {
             let e = reg.entries.entry(c.id).or_default();
             e.parent = Some(id);
             e.owner = Some(c.node);
-            e.name = page.doc.attr(c.node, "name").map(|s| s.to_string());
+            // A popup's name is the context's own (`window.name`), not an attribute.
+            if !c.popup {
+                e.name = page.doc.attr(c.node, "name").map(|s| s.to_string());
+            }
             e.aux = c.popup;
             if let Some(p) = &c.page {
                 e.url = p.script.host.as_ref().and_then(|host| host.location_override()).unwrap_or_else(|| p.url.to_string());
@@ -1404,6 +1422,7 @@ impl Engine {
                 });
             let defer = lazy && (waits_for_parser || !page.lazy_frame_near_viewport(node));
             let referrer_source = page.location_url();
+            let activation = page.user_activation_active();
             let sandbox = self.frame_sandbox(page, node);
             let frame = &page.frames.children[i];
             let preflight = if frame.needs_load() && !defer {
@@ -1528,7 +1547,7 @@ impl Engine {
                     }
                     FrameSource::Url(url) => {
                         let policy = c.lazy_navigation.as_ref().map_or(referrer_policy, |nav| nav.referrer_policy);
-                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy);
+                        let req = Request::get(url).with_dest(dest).with_referer(referrer_source.clone()).with_referrer_policy(policy).with_user_activation(activation);
                         c.start_load(self, move |engine| engine.fetch_frame_request(req, loader, vp, worker_allowed));
                     }
                 }
@@ -1680,22 +1699,26 @@ impl Engine {
     /// `contentWindow` right after inserting it). A `src` still loads on
     /// the next sync.
     pub(crate) fn create_blank_frame(&self, page: &mut Page, node: NodeId) -> Option<u64> {
-        self.create_blank_frame_as(page, node, false)
+        self.create_blank_frame_as(page, node, None)
     }
 
     /// Open an auxiliary browsing context (a popup) held by `page`: a blank
     /// frame whose owner is a detached iframe element named `name`.
-    pub(crate) fn create_aux_frame(&self, page: &mut Page, name: &str, opener: Option<u64>) -> Option<u64> {
+    pub(crate) fn create_aux_frame(&self, page: &mut Page, name: &str, opener: Option<u64>, geometry: &rabbithole_script::PopupGeometry) -> Option<u64> {
         let node = page.doc.create_element("iframe", vec![("name".to_string(), name.to_string())]);
-        let id = self.create_blank_frame_as(page, node, true)?;
+        let size = (geometry.width.map_or(page.viewport.width, |w| w as f32), geometry.height.map_or(page.viewport.height, |h| h as f32));
+        let id = self.create_blank_frame_as(page, node, Some(size))?;
         let mut reg = self.frames.borrow_mut();
         let entry = reg.entries.entry(id).or_default();
         entry.aux = true;
         entry.opener = opener;
+        entry.popup_window = geometry.popup;
+        entry.screen = (geometry.left.unwrap_or(0), geometry.top.unwrap_or(0));
         Some(id)
     }
 
-    fn create_blank_frame_as(&self, page: &mut Page, node: NodeId, popup: bool) -> Option<u64> {
+    fn create_blank_frame_as(&self, page: &mut Page, node: NodeId, popup_size: Option<(f32, f32)>) -> Option<u64> {
+        let popup = popup_size.is_some();
         if !self.frame_page_is_active(page) {
             return None;
         }
@@ -1709,7 +1732,7 @@ impl Engine {
         }
         let id = existing.map(|i| page.frames.children[i].id).unwrap_or_else(new_frame_id);
         let rect = page.frame_content_rect(node);
-        let size = if popup { (page.viewport.width, page.viewport.height) } else { rect.map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node)) };
+        let size = if let Some(size) = popup_size { size } else { rect.map(|r| (r.w, r.h)).unwrap_or_else(|| attr_size(&page.doc, node)) };
         let vp = Viewport { width: size.0.max(1.0), height: size.1.max(1.0) };
         let fallback_base = frame_document_base(page);
         let blank = Url::parse("about:blank").expect("about:blank");
@@ -2257,7 +2280,7 @@ impl Engine {
             _ => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
         };
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
-        let name = page.doc.attr(node, "name").map(|s| s.to_string());
+        let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
         let origin_sandboxed = sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
@@ -2368,8 +2391,8 @@ impl Engine {
             FrameNavigation::Navigate(url) => self.navigate_frame_node(page, node, url),
             FrameNavigation::ReloadSrcdoc(url) => self.reload_frame_srcdoc(page, node, url),
             FrameNavigation::Load(request) => self.navigate_frame_request(page, node, *request),
-            FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator } => {
-                let mut request = Request::get(url).with_referrer_policy(referrer_policy);
+            FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation } => {
+                let mut request = Request::get(url).with_referrer_policy(referrer_policy).with_user_activation(user_activation);
                 if let Some(referrer) = referrer { request = request.with_referer(referrer); }
                 request.initiator = initiator;
                 self.navigate_frame_request(page, node, request);
@@ -2442,7 +2465,7 @@ impl Engine {
 
     /// Load `url` in the frame hosted by `node`.
     pub(crate) fn navigate_frame_node(&self, page: &mut Page, node: NodeId, url: Url) {
-        let mut request = Request::get(url);
+        let mut request = Request::get(url).with_user_activation(false);
         if let Some(child) = page.frames.get(node).and_then(|frame| frame.page.as_ref()) {
             request = request.with_referer(child.url.clone());
         }
@@ -3133,7 +3156,8 @@ impl EngineEnv<'_> {
     pub(crate) fn navigate_aux(&mut self, id: u64, url: Url, referrer: Option<Url>, referrer_policy: ReferrerPolicy) {
         let origin = origin_of(self.page);
         let initiator = (origin != "null").then(|| Url::parse_absolute(&format!("{origin}/"))).flatten().filter(Url::is_http);
-        self.queue_frame_navigation(id, FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator });
+        let user_activation = self.page.user_activation_active();
+        self.queue_frame_navigation(id, FrameNavigation::NavigateFrom { url, referrer, referrer_policy, initiator, user_activation });
     }
 
     pub(crate) fn queue_message(&mut self, target: u64, data: String, target_origin: String) {

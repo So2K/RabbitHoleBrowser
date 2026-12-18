@@ -201,6 +201,14 @@
   }
 
   // ---- WindowProxy for another frame
+  // The properties of a cross-origin Window (HTML §7.2.3.3); any other
+  // access throws a SecurityError.
+  const CROSS_ORIGIN_WINDOW_KEYS = new Set(['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage']);
+  function crossOriginError(key) {
+    const name = typeof key === 'symbol' ? key.toString() : String(key);
+    const msg = "Blocked a frame from accessing a cross-origin frame (property '" + name + "').";
+    return typeof DOMException === 'function' ? new DOMException(msg, 'SecurityError') : new TypeError(msg);
+  }
   function targetOriginOf(arg) {
     if (arg && typeof arg === 'object') return arg.targetOrigin === undefined ? '/' : String(arg.targetOrigin);
     return arg === undefined ? '/' : String(arg);
@@ -303,7 +311,15 @@
       get frames() { return p; },
       get parent() { return windowFor(info(id, 'parent', 0)); },
       get top() { return windowFor(info(id, 'top', 0)); },
-      get opener() { const o = info(id, 'opener', 0); return o < 0 ? null : windowFor(o); },
+      get opener() {
+        const live = sharedWindow();
+        if (live) {
+          const value = live.opener;
+          return value !== null && typeof value === 'object' ? info(id, 'observeWindow', value) : value;
+        }
+        const o = info(id, 'opener', 0);
+        return o < 0 ? null : windowFor(o);
+      },
       get length() { return info(id, 'length', 0); },
       get closed() { return info(id, 'closed', 0); },
       get location() { return sharedWindow()?.location ?? location; },
@@ -321,6 +337,15 @@
     let abortSignal;
     p = new Proxy(target, {
       get(t, key) {
+        // (A discarded context keeps answering as the last document did.)
+        if (!CROSS_ORIGIN_WINDOW_KEYS.has(key) && !sameOrigin(id) && !info(id, 'closed', 0)) {
+          if (key === 'then' || key === Symbol.toStringTag || key === Symbol.hasInstance || key === Symbol.isConcatSpreadable) return undefined;
+          if (!(typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key)) {
+            // Named frames (`parent.frames['name']`) are not cross-origin properties
+            // either, but an existing named child stays reachable below.
+            if (typeof key === 'symbol' || info(id, 'named', key) < 0) throw crossOriginError(key);
+          }
+        }
         if (typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key) {
           const child = info(id, 'child', Number(key));
           return child < 0 ? undefined : windowFor(child);
@@ -521,6 +546,11 @@
     const closeSelf = { close() { info(SELF, 'close', 0); } }.close;
     defineData(g, 'close', { __proto__: null, value: closeSelf, writable: true, enumerable: true, configurable: true });
     defineData(g, 'closed', { get() { return info(SELF, 'closed', 0); }, set: undefined, configurable: true, enumerable: true });
+    defineData(g, 'name', {
+      get() { return info(SELF, 'name', 0) ?? ''; },
+      set(value) { info(SELF, 'setName', String(value)); },
+      configurable: true, enumerable: true,
+    });
     defineData(g, 'opener', {
       get() { const o = info(SELF, 'opener', 0); return o < 0 ? null : windowFor(o); },
       set(value) {

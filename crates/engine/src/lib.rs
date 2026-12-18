@@ -3707,7 +3707,7 @@ impl Page {
         self.script.declarative_refresh_document = Some(self.doc.weak_identity());
         Some(PendingNavigation {
             reload_srcdoc: false,
-            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy),
+            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
             replace: true,
         })
     }

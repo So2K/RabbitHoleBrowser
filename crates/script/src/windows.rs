@@ -153,6 +153,102 @@ fn feature(features: &str, name: &str) -> bool {
     enabled
 }
 
+/// The window features that shape a popup (HTML "window features").
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PopupGeometry {
+    /// The "is popup" condition: the toolbars are hidden.
+    pub popup: bool,
+    /// Inner size in CSS pixels, at least [`MIN_POPUP_SIZE`].
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Screen position, never negative.
+    pub left: Option<i32>,
+    pub top: Option<i32>,
+}
+
+/// The smallest popup the user agent opens.
+pub const MIN_POPUP_SIZE: u32 = 100;
+
+/// Tokenize a `window.open()` features string into normalized
+/// `(name, value)` pairs (HTML "tokenize the features argument").
+fn tokenize_features(features: &str) -> Vec<(String, String)> {
+    let separator = |c: char| c == '=' || c == ',' || c.is_ascii_whitespace();
+    let chars: Vec<char> = features.chars().collect();
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && separator(chars[i]) { i += 1; }
+        let start = i;
+        while i < chars.len() && !separator(chars[i]) { i += 1; }
+        let mut name: String = chars[start..i].iter().collect::<String>().to_ascii_lowercase();
+        name = match name.as_str() {
+            "screenx" => "left".into(),
+            "screeny" => "top".into(),
+            "innerwidth" => "width".into(),
+            "innerheight" => "height".into(),
+            _ => name,
+        };
+        while i < chars.len() && chars[i] != '=' && chars[i] != ',' { i += 1; }
+        let mut value = String::new();
+        if i < chars.len() && chars[i] == '=' {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_whitespace() { i += 1; }
+            let start = i;
+            while i < chars.len() && !separator(chars[i]) { i += 1; }
+            value = chars[start..i].iter().collect();
+        }
+        if !name.is_empty() {
+            match out.iter_mut().find(|(n, _)| *n == name) {
+                Some(entry) => entry.1 = value,
+                None => out.push((name, value)),
+            }
+        }
+    }
+    out
+}
+
+/// Parse a feature value with the rules for parsing integers: leading
+/// white space, an optional sign, then digits (the rest is ignored).
+fn feature_integer(value: &str) -> Option<i64> {
+    let value = value.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() { return None; }
+    let n: i64 = digits.parse().unwrap_or(i64::MAX);
+    Some(if negative { -n } else { n })
+}
+
+fn feature_flag(tokens: &[(String, String)], name: &str, default: bool) -> bool {
+    match tokens.iter().find(|(n, _)| n == name) {
+        None => default,
+        Some((_, value)) => value.is_empty() || value.eq_ignore_ascii_case("yes") || value.eq_ignore_ascii_case("true") || feature_integer(value).unwrap_or(0) != 0,
+    }
+}
+
+/// Size, position and the "is popup" condition of a `window.open()` call.
+pub fn popup_geometry(features: &str) -> PopupGeometry {
+    let tokens = tokenize_features(features);
+    let popup = if tokens.is_empty() {
+        false
+    } else if tokens.iter().any(|(n, _)| n == "popup") {
+        feature_flag(&tokens, "popup", false)
+    } else {
+        !(feature_flag(&tokens, "location", false) || feature_flag(&tokens, "toolbar", false))
+            || !feature_flag(&tokens, "menubar", false)
+            || !feature_flag(&tokens, "resizable", true)
+            || !feature_flag(&tokens, "scrollbars", false)
+            || !feature_flag(&tokens, "status", false)
+    };
+    let numeric = |name: &str| tokens.iter().find(|(n, _)| n == name).and_then(|(_, v)| feature_integer(v));
+    let size = |name: &str| numeric(name).filter(|&n| n != 0).map(|n| n.clamp(MIN_POPUP_SIZE as i64, 1 << 20) as u32);
+    let position = |name: &str| numeric(name).map(|n| n.clamp(0, 1 << 20) as i32);
+    PopupGeometry { popup, width: size("width"), height: size("height"), left: position("left"), top: position("top") }
+}
+
 pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let raw = optional_string(realm, args, 0, "")?;
     let mut name = optional_string(realm, args, 1, "_blank")?;
@@ -191,7 +287,7 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
     let Some(context) = context else {
         // An embedder that keeps popups in this agent hands back the new
         // browsing context; otherwise the URL goes to `open_window`.
-        let request = crate::env::AuxWindowOpen { url: url.clone(), name: name.clone(), noopener, noreferrer };
+        let request = crate::env::AuxWindowOpen { url: url.clone(), name: name.clone(), noopener, noreferrer, geometry: popup_geometry(&features) };
         if let Some(id) = with_env(|env| env.open_aux_window(request)) {
             return if noopener { Ok(Value::Null) } else { crate::frames::window_for(realm, Some(id)) };
         }
@@ -323,7 +419,22 @@ pub(crate) fn deliver(realm: &mut Realm, message: &WindowMessage) -> JsResult<()
 
 #[cfg(test)]
 mod tests {
-    use super::feature;
+    use super::{feature, popup_geometry, PopupGeometry};
+
+    #[test]
+    fn window_features_give_popup_size_position_and_flag() {
+        assert_eq!(popup_geometry(""), PopupGeometry::default());
+        assert!(popup_geometry("popup").popup && popup_geometry("popup=yes").popup && !popup_geometry("popup=0").popup);
+        // Any other feature alone makes a popup (location/toolbar both off).
+        assert!(popup_geometry("width=300").popup && popup_geometry("location=no").popup);
+        assert!(!popup_geometry("location,menubar,scrollbars,status").popup);
+        let g = popup_geometry(" HEIGHT = 402 ,,innerwidth=401.5, SCREENX=141, top=-20");
+        assert_eq!((g.width, g.height, g.left, g.top), (Some(401), Some(402), Some(141), Some(0)));
+        // Tiny or negative sizes become the minimum, zero means unspecified.
+        let g = popup_geometry("width=1,height=-404,left=junk");
+        assert_eq!((g.width, g.height, g.left), (Some(100), Some(100), None));
+        assert_eq!(popup_geometry("width=0").width, None);
+    }
 
     #[test]
     fn popup_features_preserve_boolean_values_and_separators() {
