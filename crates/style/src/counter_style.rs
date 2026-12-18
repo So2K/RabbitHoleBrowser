@@ -52,6 +52,7 @@ pub fn name_allowed(name: &str) -> bool {
 
 fn symbol(c: &[Token]) -> Option<String> {
     match c {
+        [Token::Ident(s)] if !name_extendable(s) => None,
         [Token::String(s)] | [Token::Ident(s)] => Some(s.clone()),
         _ => None,
     }
@@ -119,7 +120,13 @@ fn apply_descriptor(r: &mut CounterStyleRule, name: &str, comps: &[&[Token]]) ->
                         }
                     };
                     match g.as_slice() {
-                        [lo, hi] => ranges.push((bound(lo, true)?, bound(hi, false)?)),
+                        [lo, hi] => {
+                                let (lo, hi) = (bound(lo, true)?, bound(hi, false)?);
+                                if lo > hi {
+                                    return None;
+                                }
+                                ranges.push((lo, hi));
+                            }
                         _ => return None,
                     }
                 }
@@ -317,11 +324,29 @@ fn find(name: &str, author: &CounterStyles) -> Option<Rc<CounterStyleRule>> {
     BUILTIN.with(|b| b.get(&lower).cloned())
 }
 
+/// Does the `extends` chain of `name` lead back to it?
+fn in_extends_cycle(name: &str, author: &CounterStyles) -> bool {
+    let mut cur = name.to_string();
+    for _ in 0..64 {
+        let Some(rule) = find(&cur, author) else { return false };
+        match &rule.system {
+            Some(System::Extends(base)) => {
+                if base == name {
+                    return true;
+                }
+                cur = base.clone();
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn resolve(name: &str, author: &CounterStyles, depth: u32) -> Option<Resolved> {
     let rule = find(name, author)?;
     let mut res = match &rule.system {
         Some(System::Extends(base)) => {
-            let base_res = if depth < 16 { resolve(base, author, depth + 1) } else { None };
+            let base_res = if depth < 16 && !in_extends_cycle(name, author) { resolve(base, author, depth + 1) } else { None };
             match base_res.or_else(|| resolve("decimal", &HashMap::new(), 100)) {
                 Some(r) => r,
                 None => return None,

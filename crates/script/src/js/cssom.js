@@ -227,7 +227,7 @@
       const m = /!\s*important\s*$/i.exec(value);
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
-      if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
+      if (allowed && (important || !allowed.has(name) || (allowed !== counterDescriptors && !CSS.supports(name, value)) || (allowed === counterDescriptors && N.cssomCounterDescriptor(name, value) === null))) return;
       if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || typedValue(value)) {
         value = N.cssomSpecifiedValue(name, value);

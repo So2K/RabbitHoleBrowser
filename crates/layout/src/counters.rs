@@ -144,7 +144,10 @@ impl Counters {
     /// `counter-increment: name by`.
     pub fn increment(&mut self, name: &str, by: i32) {
         let id = self.ensure(name);
-        self.insts[id].value = self.insts[id].value.saturating_add(by);
+        // An increment that would overflow is not applied.
+        if let Some(v) = self.insts[id].value.checked_add(by) {
+            self.insts[id].value = v;
+        }
     }
 
     /// `counter-set: name value`.

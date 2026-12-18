@@ -68,7 +68,7 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                             return None;
                         }
                         let n = match args[0].as_slice() {
-                            [[Token::Ident(name)]] => name.clone(),
+                            [[Token::Ident(name)]] if counter_name(name) => name.clone(),
                             _ => return None,
                         };
                         let style = counter_style_arg(args.get(1))?;
@@ -79,7 +79,7 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                             return None;
                         }
                         let n = match args[0].as_slice() {
-                            [[Token::Ident(name)]] => name.clone(),
+                            [[Token::Ident(name)]] if counter_name(name) => name.clone(),
                             _ => return None,
                         };
                         let sep = match args[1].as_slice() {
