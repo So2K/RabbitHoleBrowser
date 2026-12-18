@@ -453,7 +453,7 @@
       if (scheduled || !paintChecks.length) return;
       scheduled = true;
       const wait = nativeNow() - lastRun < 250 && lastRun > 1000 ? 250 : 0;
-      if (wait) setTimeout(() => requestAnimationFrame(run), wait); else requestAnimationFrame(run);
+      setTimeout(run, wait || 16);
     };
     paintScheduler = schedule;
     document.addEventListener('DOMContentLoaded', schedule, { capture: true });
