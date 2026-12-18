@@ -405,6 +405,34 @@ fn overflow_clip_propagates_visible_axis_scrollable_overflow() {
 }
 
 #[test]
+fn scrollable_overflow_counts_child_margins_but_not_nested_ones() {
+    // A flex item's margin counts once: the margin of the box inside it
+    // does not add to the scroll container's overflow again.
+    let fx = Fixture::new(
+        "<div id=s><div id=a><div id=b></div></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:200px} #a{height:20px;margin:20px 10px;min-width:20px} #b{height:20px;margin:20px 10px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.rect.h, scroller.scroll_height), (60.0, 60.0));
+    // A negative margin never shrinks the border box's contribution.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{overflow:hidden;width:80px;height:80px;display:flow-root} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_width, scroller.scroll_height), (200.0, 200.0));
+}
+
+#[test]
+fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
+    let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
+    let tree = fx.layout();
+    assert!(tree.width >= 9000.0, "width={}", tree.width);
+}
+
+#[test]
 fn table_columns_align() {
     let html = "<table><tr><td>a</td><td>bbbbbbbbbb</td></tr><tr><td>cccccc</td><td>d</td></tr></table>";
     let fx = Fixture::new(html, "td{padding:2px}");
