@@ -1127,6 +1127,12 @@ pub(crate) fn has_network_fetch_body(realm: &mut Realm, _: Value, args: &[Value]
     fetch_body_flag(realm, args, |body| body.present && body.network.is_some())
 }
 
+/// `fetchClass(value)`: "Request" or "Response" for a fetch object of any realm of the agent, else "".
+pub(crate) fn fetch_class(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let class = arg(args, 0).as_object().filter(|id| realm.host_data::<BodyData>(*id).is_some()).and_then(|id| realm.obj(id).class_name().map(str::to_string));
+    Ok(Value::str(class.as_deref().filter(|c| matches!(*c, "Request" | "Response")).unwrap_or("")))
+}
+
 pub(crate) fn is_intercepted_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     fetch_body_flag(realm, args, |body| body.intercepted)
 }
@@ -2265,13 +2271,19 @@ fn check_integrity(mut reply: FetchReply, integrity: &str) -> Result<FetchReply,
 
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
+    do_fetch_cached(url, method, headers, body, None)
+}
+
+/// `do_fetch` with an explicit HTTP cache mode (service worker imports under `updateViaCache: 'none'`).
+pub(crate) fn do_fetch_cached(url: &str, method: &str, headers: &[(String, String)], body: &[u8], cache: Option<rabbithole_net::cache::CacheMode>) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
         return blob_url_request(url, method, headers);
     }
     // Fetch-standard semantics (CORS, credentials, opaque responses) are
     // applied by the network layer for requests with a mode.
     let headers = headers.iter().map(|(name, value)| (name.clone(), value.clone().into())).collect();
-    let req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
+    let mut req = build_request(url, method, headers, (!body.is_empty()).then_some(body))?;
+    if let Some(cache) = cache { req.cache = cache; }
     with_env(|env| env.fetch(req))
 }
 

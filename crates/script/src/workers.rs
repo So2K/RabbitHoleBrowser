@@ -254,7 +254,7 @@ fn worker_close(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
 /// `N.loadScriptSync(url)` → source text or null (importScripts).
 fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
-    match crate::fetch::do_fetch(&url, "GET", &[], &[]) {
+    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode()) {
         Ok(r) if r.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()))),
         _ => Ok(Value::Null),
     }

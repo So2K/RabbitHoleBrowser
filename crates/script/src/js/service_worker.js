@@ -31,7 +31,8 @@
       const s = lifetime.get(this);
       if (!s || s.closed || (!s.dispatching && !s.pending)) throw new DOMException('The event lifetime cannot be extended.', 'InvalidStateError');
       s.pending++;
-      Promise.resolve(value).then(() => { s.pending--; finish(this); }, () => { s.failed = true; s.pending--; finish(this); });
+      N.swPending(1);
+      Promise.resolve(value).then(() => { s.pending--; N.swPending(-1); finish(this); }, () => { s.failed = true; s.pending--; N.swPending(-1); finish(this); });
     }
   }
   Object.defineProperty(ExtendableEvent.prototype, Symbol.toStringTag, { value: 'ExtendableEvent', configurable: true });

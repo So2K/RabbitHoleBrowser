@@ -418,10 +418,11 @@ fn service_worker_old_fetch_and_wait_until_survive_replacement_and_unregister() 
     env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), "skipWaiting(); onfetch = e => e.respondWith(new Response('new'));".into()));
     run(&mut env, &mut host, "registration.update();");
     drive_fetch(&mut env, &mut host, 12);
-    assert_eq!(run(&mut env, &mut host, "console.log(old.state, typeof result); registration.unregister();"), ["redundant undefined"]);
-    drive_fetch(&mut env, &mut host, 40);
-    assert_eq!(run(&mut env, &mut host, "console.log(result); caches.match('finished').then(r => r.text()).then(console.log);"), ["old", "old-event-complete"]);
-    run(&mut env, &mut host, "fetch('next').then(r => r.text()).then(console.log);");
+    // The replacement waits for the old worker's pending events, even with skipWaiting().
+    assert_eq!(run(&mut env, &mut host, "console.log(old.state, typeof result, registration.waiting.state);"), ["activated undefined installed"]);
+    drive_fetch(&mut env, &mut host, 60);
+    assert_eq!(run(&mut env, &mut host, "console.log(result, old.state); caches.match('finished').then(r => r.text()).then(console.log);"), ["old redundant", "old-event-complete"]);
+    run(&mut env, &mut host, "registration.unregister(); fetch('next').then(r => r.text()).then(console.log);");
     drive_fetch(&mut env, &mut host, 3);
     assert!(logs(&env).iter().any(|s| s == "new"));
 }
@@ -481,7 +482,7 @@ fn aborted_fetch_wait_until_survives_skip_waiting_and_unregister() {
     drive_fetch(&mut env,&mut host,2);
     env.fetches.insert("https://example.test/dir/sw.js".into(),(200,"text/javascript".into(),"skipWaiting();onfetch=e=>e.respondWith(new Response('new'));".into()));
     run(&mut env,&mut host,"registration.update();");drive_fetch(&mut env,&mut host,15);
-    assert_eq!(run(&mut env,&mut host,"console.log(old.state, navigator.serviceWorker.controller===old);registration.unregister();caches.open('lifetime').then(cache=>cache.put('release-gate',new Response('release')));"),["redundant false"]);
+    assert_eq!(run(&mut env,&mut host,"console.log(old.state, navigator.serviceWorker.controller===old);registration.unregister();caches.open('lifetime').then(cache=>cache.put('release-gate',new Response('release')));"),["activated true"]);
     drive_fetch(&mut env,&mut host,25);
     assert_eq!(run(&mut env,&mut host,"caches.match('after-abort').then(response=>response ? response.text() : 'missing').then(console.log);"),["completed old event"]);
 }
@@ -740,4 +741,61 @@ fn service_worker_fetch_resolves_resource_urls_without_a_document() {
     let output = logs(&env);
     let line = output.iter().find(|s| s.contains("fetched") || s.contains("failed")).unwrap_or_else(|| panic!("{output:?} {:?}", env.errors()));
     assert!(line.ends_with("fetched data https://example.test/dir/data.txt"), "{line}");
+}
+
+#[test]
+fn service_worker_register_of_the_same_script_is_a_no_op_but_a_new_update_mode_updates() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), "onactivate = e => e.waitUntil(clients.claim());".into()));
+    run(&mut env, &mut host, "var reg; navigator.serviceWorker.register('sw.js').then(r => reg = r);");
+    tick(&mut env, &mut host, 15);
+    // Changed bytes: register() of the same script and mode must not fetch them.
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), "console.log('new bytes');".into()));
+    run(&mut env, &mut host, "navigator.serviceWorker.register('sw.js').then(r => console.log('same', r === reg, reg.installing, reg.waiting));");
+    tick(&mut env, &mut host, 15);
+    assert!(logs(&env).iter().any(|s| s == "same true null null"), "{:?}", logs(&env));
+    run(&mut env, &mut host, "navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => console.log('mode', r === reg, reg.updateViaCache, !!reg.installing));");
+    tick(&mut env, &mut host, 15);
+    assert!(logs(&env).iter().any(|s| s == "mode true none true"), "{:?}", logs(&env));
+}
+
+#[test]
+fn service_worker_waits_for_pending_extended_events_of_the_old_worker_before_activating() {
+    let (mut env, mut host) = setup("<body></body>");
+    let old = "var release; onactivate = e => e.waitUntil(clients.claim()); onmessage = e => { if (e.data === 'hold') e.waitUntil(new Promise(r => release = r)); else if (e.data === 'go') release(); };";
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), old.into()));
+    run(&mut env, &mut host, "var reg; navigator.serviceWorker.register('sw.js').then(r => reg = r);");
+    tick(&mut env, &mut host, 15);
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), format!("/* v2 */ oninstall = () => skipWaiting(); {old}")));
+    run(&mut env, &mut host, "reg.active.postMessage('hold'); reg.update();");
+    advance(&mut env, &mut host, 20);
+    assert_eq!(run(&mut env, &mut host, "console.log(reg.waiting && reg.waiting.state, reg.active.state);"), ["installed activated"]);
+    run(&mut env, &mut host, "reg.active.postMessage('go');");
+    advance(&mut env, &mut host, 20);
+    assert_eq!(run(&mut env, &mut host, "console.log(reg.waiting, reg.active.state);"), ["null activated"]);
+}
+
+#[test]
+fn service_worker_posts_ports_to_itself_through_its_registration() {
+    let (mut env, mut host) = setup("<body></body>");
+    let worker = r#"
+        onactivate = e => e.waitUntil(clients.claim());
+        onmessage = e => {
+            if (e.data.start) {
+                const ch = new MessageChannel();
+                ch.port1.onmessage = m => e.data.start.postMessage(m.data);
+                self.registration.active.postMessage({ ping: ch.port2 }, [ch.port2]);
+            } else if (e.data.ping) e.data.ping.postMessage('pong-from-self');
+        };
+    "#;
+    env.fetches.insert("https://example.test/dir/sw.js".into(), (200, "text/javascript".into(), worker.into()));
+    run(&mut env, &mut host, r#"
+        navigator.serviceWorker.register('sw.js').then(r => navigator.serviceWorker.ready).then(r => {
+            const ch = new MessageChannel();
+            ch.port1.onmessage = e => console.log('got', e.data);
+            r.active.postMessage({ start: ch.port2 }, [ch.port2]);
+        });
+    "#);
+    advance(&mut env, &mut host, 40);
+    assert!(logs(&env).iter().any(|s| s == "got pong-from-self"), "{:?}", logs(&env));
 }
