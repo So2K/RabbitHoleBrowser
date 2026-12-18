@@ -5717,3 +5717,24 @@ fn style_declarations_are_iterable_and_page_rules_serialize() {
     );
     assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
 }
+
+#[test]
+fn typed_om_color_values() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const c = new CSSRGB(0.5, CSS.number(73), CSS.percent(91));
+        console.log(c.r.value, c.r.unit, c.g.unit, c.alpha.value, c.alpha.unit, c instanceof CSSColorValue, c.constructor.name);
+        let err = [];
+        for (const f of [() => new CSSRGB(CSS.deg(1), 0, 0), () => new CSSHSL(CSS.deg(0), CSS.number(1), 0), () => new CSSLab(CSS.px(1), 0, 0)]) {
+          try { f(); err.push('none'); } catch (e) { err.push(e.name); }
+        }
+        console.log(err.join(','));
+        const h = new CSSHSL(180, 0.5, 0.5);
+        console.log(h.h.value, h.h.unit, h.s.value);
+        const p = CSSColorValue.parse('hsl(195, 100%, 50%)');
+        console.log(p.constructor.name, p.h.value, p.h.unit, p.s.value);
+        "#,
+    );
+    assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
+}
