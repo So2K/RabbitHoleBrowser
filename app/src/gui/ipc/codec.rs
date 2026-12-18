@@ -1676,13 +1676,14 @@ mod tests {
             T::InspectNode(Some(5)),
             T::InspectAt { x: 10.0, y: 20.0 },
             T::SaveUrl(url("https://example.test/file.bin")),
-            T::Shutdown, T::Crash, T::ExitFullscreen, T::Compositor(true),
+            T::Shutdown, T::Crash, T::ExitFullscreen,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteLoaded { id: 8, navigation: 12, document: 2 },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::Throttle(true),
+            T::Compositor(true),
         ]
     }
 
