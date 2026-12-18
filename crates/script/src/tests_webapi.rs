@@ -2772,6 +2772,25 @@ fn web_crypto_digest_hmac_aes_pbkdf2() {
     );
 }
 
+/// Presenting a dirty canvas happens in a microtask. A canvas that is no
+/// longer a node of a live document (its frame went away) must be treated
+/// as disconnected there, never turn the job into an uncaught error.
+#[test]
+fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=4 height=4></canvas></body></html>",
+        r#"
+        const dead = document.createElement('canvas');
+        Object.defineProperty(dead, 'isConnected', { get() { throw new TypeError('Illegal invocation: isConnected called on a non-Node'); } });
+        dead.getContext('2d').fillRect(0, 0, 1, 1);
+        const live = document.getElementById('c');
+        live.getContext('2d').fillRect(0, 0, 1, 1);
+        Promise.resolve().then(() => 0).then(() => 0).then(() => console.log('done', live.getContext('2d').getImageData(0, 0, 1, 1).data[3]));
+        "#,
+    );
+    assert_eq!(out, ["done 255"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(

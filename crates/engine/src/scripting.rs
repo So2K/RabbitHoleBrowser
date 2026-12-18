@@ -1214,6 +1214,9 @@ impl HostEnv for EngineEnv<'_> {
     fn user_agent(&self) -> String {
         self.engine.loader.fetcher.user_agent.clone()
     }
+    fn accept_language(&self) -> String {
+        self.engine.loader.fetcher.accept_language.clone()
+    }
     fn title_changed(&mut self, title: &str) {
         self.page.title = title.to_string();
     }
