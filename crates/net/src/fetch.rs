@@ -1892,7 +1892,8 @@ impl Fetcher {
         }).cloned().collect();
         let mut redirect_headers = RedirectHeaders::default();
         let secure_client = req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|c| matches!(c.scheme.as_str(), "https" | "wss"));
-        for _hop in 0..20 {
+        // At most 20 redirects are followed: the 21st response is returned or fails.
+        for _hop in 0..=20 {
             if url.port.is_some_and(crate::url::is_bad_port) {
                 return Err(FetchError::Other("Restricted network port".into()));
             }
@@ -1975,6 +1976,10 @@ impl Fetcher {
             }
             let is_redirect = matches!(hop.status, 301 | 302 | 303 | 307 | 308);
             let location = hop.headers.iter().find(|(k, _)| k == "location").map(|(_, v)| native_response_value(v).trim().to_string());
+            // A redirect status without a Location is still an opaque redirect in manual mode.
+            if is_redirect && location.is_none() && api && (!req.follow_redirects || req.redirect == RedirectMode::Manual) {
+                return Ok(Outcome { url, status: 0, reason: Some(String::new()), headers: Vec::new(), body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind: ResponseType::OpaqueRedirect, url_list, body_abort: hop.body_abort, raw_head: None });
+            }
             if let (true, Some(loc)) = (is_redirect, location) {
                 let redirect_mode = if !req.follow_redirects { RedirectMode::Manual } else { req.redirect };
                 match redirect_mode {
