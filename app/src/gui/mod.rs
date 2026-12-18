@@ -48,6 +48,7 @@ mod overlay;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
+pub(crate) mod gpu;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;

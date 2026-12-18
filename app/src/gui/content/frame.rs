@@ -365,7 +365,7 @@ impl Frame {
 
     /// Scale the frame is shown at and where its canvas' top-left corner
     /// lands in the window (device px).
-    fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+    pub(crate) fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
         #[cfg(target_os = "android")]
         let scroll = if self.hold_scroll { self.scroll } else { scroll };
         // A zoom change is shown at the old scale until the repaint.
@@ -373,6 +373,37 @@ impl Frame {
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
         let y = area.y + ((self.origin.1 - scroll.1) * s).round();
         (s, x, y)
+    }
+
+    /// Where the frame's canvas went in the window at the scroll it was
+    /// painted for, whole device px (the anchor of sticky layers).
+    pub(crate) fn painted_origin(&self, area: Rect, s: f32) -> (i32, i32) {
+        let x = area.x + ((self.origin.0 - self.scroll.0) * s).round();
+        let y = area.y + ((self.origin.1 - self.scroll.1) * s).round();
+        (x as i32, y as i32)
+    }
+
+    /// Where the window of tile layer `info` (not the base) lands in the
+    /// window (device px) at `scroll`: a fixed one at the area's corner, a
+    /// scrolling one with the page (`base` is where the page window's corner
+    /// is), a sticky one where its box lies at `scroll` against the scroll
+    /// the frame was painted at (`painted`, see [`Frame::painted_origin`]).
+    pub(crate) fn tile_layer_origin(&self, info: &super::tiles::LayerInfo, area: Rect, base: (i32, i32), painted: (i32, i32), scroll: (f32, f32), s: f32) -> (i32, i32) {
+        use super::tiles::TileLayerKind;
+        let (ox, oy) = info.offset_dev;
+        match (info.kind, &info.sticky) {
+            (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
+            (TileLayerKind::Sticky, Some(a)) => {
+                // Its viewport position, rounded like the canvas.
+                let place = |p: (f32, f32)| {
+                    let (dx, dy) = a.offset(p);
+                    (((dx - p.0) * s).round() as i32, ((dy - p.1) * s).round() as i32)
+                };
+                let (now, then) = (place(scroll), place(self.scroll));
+                (painted.0 + ox + now.0 - then.0, painted.1 + oy + now.1 - then.1)
+            }
+            _ => (base.0 + ox, base.1 + oy),
+        }
     }
 
     /// Will `present` overwrite every pixel of `area` with frame pixels in a
@@ -418,8 +449,8 @@ impl Frame {
         }
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-            let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
+            let painted = self.painted_origin(area, s);
+            let painted = (painted.0 as f32, painted.1 as f32);
             for layer in &self.layers {
                 layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
             }
@@ -444,25 +475,10 @@ impl Frame {
     /// painted at). `base` is where the page window's corner is.
     #[allow(clippy::too_many_arguments)]
     fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, scroll: (f32, f32), s: f32) {
-        use super::tiles::TileLayerKind;
         let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
-        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-        let painted = ((painted.0 as i32), (painted.1 as i32));
+        let painted = self.painted_origin(area, s);
         for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
-            let (ox, oy) = info.offset_dev;
-            let (x, y) = match (info.kind, &info.sticky) {
-                (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
-                (TileLayerKind::Sticky, Some(a)) => {
-                    // Its viewport position, rounded like the canvas.
-                    let place = |p: (f32, f32)| {
-                        let (dx, dy) = a.offset(p);
-                        (((dx - p.0) * s).round() as i32, ((dy - p.1) * s).round() as i32)
-                    };
-                    let (now, then) = (place(scroll), place(self.scroll));
-                    (painted.0 + ox + now.0 - then.0, painted.1 + oy + now.1 - then.1)
-                }
-                _ => (base.0 + ox, base.1 + oy),
-            };
+            let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
             t.blend(i, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
         }
     }
@@ -542,7 +558,7 @@ fn covers(dw: u32, dh: u32, src: &Pixels, x: i32, y: i32, clip: Rect) -> bool {
 
 /// The pixels `clip` reaches in a `dw` x `dh` canvas (left, top, right,
 /// bottom), `None` when it is empty.
-fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
     if clip.is_empty() {
         return None;
     }

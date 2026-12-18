@@ -34,6 +34,7 @@ pub(crate) fn disable_tile_transport() {
 
 pub use tile_store::{Delta as TileDelta, TileDamage, TileStore};
 pub use tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+pub(crate) use frame::clip_ints;
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 #[cfg(any(test, target_os = "android"))]
