@@ -4374,13 +4374,16 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         if ks.is_empty() {
             continue;
         }
-        if ks[0].0 != 0.0 {
+        // (A first keyframe before 0 or a last one after 1 comes from a
+        // timeline range offset: nothing is added outside the keyframes.)
+        if ks[0].0 > 0.0 {
             ks.insert(0, (0.0, &Easing::Linear, underlying.clone()));
         }
-        if ks[ks.len() - 1].0 != 1.0 {
+        if ks[ks.len() - 1].0 < 1.0 {
             ks.push((1.0, &Easing::Linear, underlying.clone()));
         }
         let n = ks.len();
+        let (lo, hi) = (ks[0].0, ks[n - 1].0);
         let value = if p < 0.0 && ks.iter().filter(|k| k.0 == 0.0).count() > 1 {
             ks[0].2.clone()
         } else if p >= 1.0 && ks.iter().filter(|k| k.0 == 1.0).count() > 1 {
@@ -4388,12 +4391,12 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         } else if n == 1 {
             ks[0].2.clone()
         } else {
-            let i = if p < 0.0 {
+            let i = if p < 0.0 && lo >= 0.0 {
                 0
-            } else if p >= 1.0 {
+            } else if p >= 1.0 && hi <= 1.0 {
                 n - 2
             } else {
-                ks.iter().rposition(|k| k.0 <= p && k.0 < 1.0).unwrap_or(0).min(n - 2)
+                ks.iter().rposition(|k| k.0 <= p && k.0 < hi.max(1.0)).unwrap_or(0).min(n - 2)
             };
             let (o0, e0, v0) = &ks[i];
             let (o1, _, v1) = &ks[i + 1];
