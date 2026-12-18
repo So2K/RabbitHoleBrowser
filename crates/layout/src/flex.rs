@@ -1550,8 +1550,6 @@ impl<'a> Layouter<'a> {
     }
 }
 
-/// Whether a flex container is multi-line (`-webkit-box` does not
-/// balance lines).
 /// One row item's data for the intrinsic flex fraction (inner sizes).
 struct FlexFraction {
     min: f32,
@@ -1612,6 +1610,8 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
         .sum()
 }
 
+/// Whether a flex container is multi-line (`-webkit-box` does not
+/// balance lines).
 fn is_multi_line(style: &ComputedStyle) -> bool {
     style.flex_wrap != FlexWrap::NoWrap && !(style.webkit_box && style.flex_wrap_balance)
 }
