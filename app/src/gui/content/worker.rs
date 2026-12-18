@@ -2422,7 +2422,7 @@ impl Worker {
         if pp_items { rabbithole_engine::layout::paint::start_item_profile(); }
         pp.items = page.display_list.items.len() as u32;
         if pp_items {
-            pp.head = page.display_list.items.iter().take(8).map(|i| format!("{i:?}").chars().take_while(|c| c.is_alphanumeric()).collect::<String>()).collect::<Vec<_>>().join(",");
+            pp.head = page.display_list.items.iter().take(8).map(rabbithole_engine::layout::paint::item_kind_name).collect::<Vec<_>>().join(",");
             pp.fixed_pushes = page.display_list.items.iter().filter(|i| matches!(i, DisplayItem::PushFixed)).count() as u32;
             pp.head += &format!(" first_rect={:?}", page.display_list.items.get(1).map(|i| match i { DisplayItem::Rect { rect, color, .. } => format!("{}x{}@{},{} a={}", rect.w, rect.h, rect.x, rect.y, color.a), _ => "-".into() }));
         }

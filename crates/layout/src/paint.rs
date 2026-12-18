@@ -1678,7 +1678,7 @@ fn item_profile_on() -> bool {
 /// writer fails once the name ends, so the item's fields are never
 /// formatted: a page with thousands of items and large images costs
 /// seconds to format in full.
-fn item_kind_name(item: &DisplayItem) -> String {
+pub fn item_kind_name(item: &DisplayItem) -> String {
     use std::fmt::Write;
     struct Name(String);
     impl Write for Name {
