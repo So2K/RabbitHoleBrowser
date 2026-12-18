@@ -6252,6 +6252,23 @@ mod tests {
     }
 
     #[test]
+    fn self_referencing_custom_property_takes_the_fallback() {
+        let (doc, t) = styled(
+            "<p>x</p><div>y</div><span>z</span>",
+            "p { --size: var(--size, 3px); width: var(--size, 7px); height: calc(var(--size, 1px) + 4px) } \
+             div { --a: var(--b); --b: var(--a); width: var(--a, 9px) } \
+             span { --a: var(--b); --b: var(--a); --c: var(--a, 5px); width: var(--c); height: var(--a) }",
+        );
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.width, Length::Px(7.0));
+        assert_eq!(p.height, Length::Px(5.0));
+        assert_eq!(style_of(&doc, &t, "div").width, Length::Px(9.0));
+        let span = style_of(&doc, &t, "span");
+        assert_eq!(span.width, Length::Px(5.0));
+        assert_eq!(span.height, Length::Auto);
+    }
+
+    #[test]
     fn custom_properties() {
         let (doc, t) = styled(
             "<div><p>x</p></div>",

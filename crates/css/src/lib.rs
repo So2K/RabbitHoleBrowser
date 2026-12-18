@@ -1614,6 +1614,15 @@ mod tests {
     }
 
     #[test]
+    fn reduced_motion_preference_defaults_to_no_preference() {
+        let env = MediaEnv { width: 700.0, height: 800.0, screen: true, scripting: true };
+        assert!(parse_media_query("(prefers-reduced-motion: no-preference)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion: reduce)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion)").evaluate(&env));
+        assert!(parse_media_query("not (prefers-reduced-motion)").evaluate(&env));
+    }
+
+    #[test]
     fn media_queries() {
         let q = parse_media_query("screen and (min-width: 600px) and (max-width: 900px), print");
         let env = MediaEnv { width: 700.0, height: 800.0, screen: true, scripting: true };
