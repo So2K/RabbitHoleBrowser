@@ -2796,3 +2796,17 @@ fn floats_behind_a_deferred_float_keep_source_order() {
     let divs = fx.find(&t, "div");
     assert!(divs[2].rect.y >= divs[1].rect.bottom() - 0.01, "b at {} a bottom {}", divs[2].rect.y, divs[1].rect.bottom());
 }
+
+#[test]
+fn sticky_in_a_scroller_may_use_the_scrollable_overflow_below_its_container() {
+    let fx = Fixture::new(
+        "<section><header></header><article></article></section>",
+        "body{margin:0} section{overflow:auto;width:200px;height:200px}
+         article{height:200px} header{position:sticky;top:200px;width:50px;height:50px}",
+    );
+    let list = fx.display_list();
+    let patch = list.sticky[0];
+    let port = patch.port.expect("a scroller port");
+    let (_, dy) = patch.offset(port);
+    assert!((dy - 200.0).abs() < 0.01, "sticky displacement {dy}");
+}
