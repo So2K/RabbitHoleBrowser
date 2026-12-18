@@ -601,12 +601,18 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
     // The request's destination follows the module type: JSON and text
     // modules are not scripts (their responses are not refused for an
     // image, audio or video MIME type), CSS modules are style requests.
-    let dest = match kind {
-        ModuleKind::JavaScript => rabbithole_net::Destination::Script,
-        ModuleKind::Css => rabbithole_net::Destination::Style,
-        ModuleKind::Json | ModuleKind::Text => rabbithole_net::Destination::Empty,
+    let (dest, name) = match kind {
+        ModuleKind::JavaScript => (rabbithole_net::Destination::Script, None),
+        ModuleKind::Css => (rabbithole_net::Destination::Style, None),
+        ModuleKind::Json => (rabbithole_net::Destination::Empty, Some("json")),
+        ModuleKind::Text => (rabbithole_net::Destination::Empty, Some("text")),
     };
-    rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy)
+    // Module scripts are fetched in `cors` mode with `same-origin` credentials.
+    let mut request = rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy);
+    request.metadata_dest = name;
+    request.metadata_mode = Some("cors");
+    request.credentials = rabbithole_net::CredentialsMode::SameOrigin;
+    request
 }
 
 /// Both import paths use the importing script's referrer policy and
