@@ -27,7 +27,7 @@
 //! raster would be a second implementation of all of them.
 
 use super::tiled_scrollers::{scroll_diff, split_run, Piece, ScrollerPiece};
-use super::tiles::{LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate};
+use super::tiles::{LayerInfo, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TILE_BYTES};
 use rabbithole_engine::gfx::{FontContext, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
 use rabbithole_engine::layout::paint::parallel::{raster_tiles, TileJob, TileSource};
@@ -48,6 +48,16 @@ const DAMAGE_MARGIN: i64 = 2;
 /// Tiles of all layers past which the page is not tiled this way. (A count of
 /// the tiles that could hold ink, not of the ones that do: most are empty.)
 const MAX_TILES: usize = 1024;
+/// Pixel bytes of the tiles of all layers one tab keeps (tiles of one colour and empty tiles
+/// are free). Past it the layers are painted the old way for a while. On Android a frame lists
+/// the base's tiles (32 MiB budget) and these: together they must fit the 192 slots of a
+/// tab's tile grants, and the tiles the UI process copies count against its snapshot budget.
+#[cfg(target_os = "android")]
+const MAX_PIXEL_BYTES: usize = 16 << 20;
+#[cfg(not(target_os = "android"))]
+const MAX_PIXEL_BYTES: usize = usize::MAX;
+/// Paints a page that went over the budget is declined before the layers try again.
+const DECLINE_PAINTS: u32 = 120;
 /// Layers (plan runs and scrollers cut out of them) of one page.
 pub(super) const MAX_PIECES: usize = 48;
 /// Largest distance, in device px, of a scroller's contents from the position
@@ -161,6 +171,12 @@ pub(super) struct TiledLayers {
     /// Are the scrollers layers of their own? Read once, as the worker starts: a plan whose
     /// pieces change under the tiles starts them over.
     scrollers: bool,
+    /// Most pixel bytes the tiles of all runs may hold.
+    limit: usize,
+    /// The last update left more than `limit` bytes (until the next reset).
+    over: bool,
+    /// Paints left in which `check` declines (after going over the budget).
+    declined: std::cell::Cell<u32>,
 }
 
 /// The inputs of one paint.
@@ -205,15 +221,37 @@ pub(super) enum Decline {
     Whole,
     Anchor,
     Size,
+    /// The last paint held more pixels than the budget allows.
+    Budget,
 }
 
 impl TiledLayers {
     pub fn new() -> TiledLayers {
-        TiledLayers { runs: Vec::new(), gen: 1 << 40, totals: LayerWork::default(), scrollers: scrollers_on() }
+        TiledLayers { runs: Vec::new(), gen: 1 << 40, totals: LayerWork::default(), scrollers: scrollers_on(), limit: pixel_limit(), over: false, declined: Default::default() }
     }
 
     pub fn reset(&mut self) {
         self.runs.clear();
+        self.over = false;
+    }
+
+    /// Bytes of the pixels the tiles of all runs hold now.
+    pub fn pixel_bytes(&self) -> usize {
+        self.runs.iter().flat_map(|r| r.tiles.values()).filter(|t| matches!(t.content, Content::Pixels(_))).count() * TILE_BYTES
+    }
+
+    /// Did the last update leave more pixels than the budget allows? The tiles
+    /// are dropped and the layers declined for a while (`check` says `Budget`),
+    /// so the page is painted the old way.
+    pub fn over_budget(&mut self) -> bool {
+        if !self.over && self.pixel_bytes() > self.limit {
+            self.over = true;
+            self.declined.set(DECLINE_PAINTS);
+        }
+        if self.over {
+            self.runs.clear();
+        }
+        self.over
     }
 
     /// Counts the tiles rastered: it differs between two calls when a tile
@@ -225,6 +263,20 @@ impl TiledLayers {
     /// Can the plan's runs be tiled? (Backdrop runs, 3D planes and anchors
     /// that cannot be described are painted the old way.)
     pub fn check(&self, input: &LayerInput) -> Result<(), Decline> {
+        if let Some(left) = self.declined.get().checked_sub(1) {
+            self.declined.set(left);
+            return Err(Decline::Budget);
+        }
+        self.fits(input)
+    }
+
+    /// Like [`TiledLayers::check`], without counting a paint of a declined page.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn would_take(&self, input: &LayerInput) -> bool {
+        self.declined.get() == 0 && self.fits(input).is_ok()
+    }
+
+    fn fits(&self, input: &LayerInput) -> Result<(), Decline> {
         let mut tiles = 0usize;
         for (kind, range) in input.runs {
             match kind {
@@ -684,6 +736,21 @@ pub(super) fn layers_on() -> bool {
         _ => {}
     }
     super::tiled::base_on() && rabbithole_engine::tiles::feature("LAYERS")
+}
+
+static LIMIT_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Tests: the pixel budget of layers started from now on (`None`: the platform's).
+#[cfg(test)]
+pub(super) fn set_pixel_limit_test_override(bytes: Option<usize>) {
+    LIMIT_TEST.store(bytes.map_or(0, |b| b.max(1)), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pixel_limit() -> usize {
+    match LIMIT_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => MAX_PIXEL_BYTES,
+        n => n,
+    }
 }
 
 static SCROLLERS_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
