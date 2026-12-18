@@ -51,7 +51,12 @@ pub fn register(realm: &mut Realm) {
         ("anchor", 1, anchor),
     ];
     for (name, arity, f) in methods {
-        realm.define_method(sp, name, arity, f);
+        let id = realm.define_method(sp, name, arity, f);
+        // GC-safe (see `NativeFunction::gc_safe`): the replacer runs script while only strings (reference counted) and
+        // the rooted receiver and arguments are held here.
+        if name == "replace" || name == "replaceAll" {
+            realm.set_gc_safe(id);
+        }
     }
     // Annex B HTML methods.
     let html: [(&str, u32, NativeFn); 12] = [
@@ -523,7 +528,10 @@ fn replace(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     };
     let replacement = if functional {
         let r = realm.call(rep, Value::Undefined, &[Value::String(search.clone()), Value::Number(pos as f64), Value::String(s.clone())])?;
-        realm.to_string(r)?
+        let r = realm.to_string(r)?;
+        #[cfg(test)]
+        realm.test_collect_here(8);
+        r
     } else {
         get_substitution(realm, &search, &s, pos, &[], &Value::Undefined, &rep_str)?
     };
@@ -568,7 +576,10 @@ fn replace_all(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     for pos in positions {
         let replacement = if functional {
             let r = realm.call(rep.clone(), Value::Undefined, &[Value::String(search.clone()), Value::Number(pos as f64), Value::String(s.clone())])?;
-            realm.to_string(r)?
+            let r = realm.to_string(r)?;
+            #[cfg(test)]
+            realm.test_collect_here(9);
+            r
         } else {
             get_substitution(realm, &search, &s, pos, &[], &Value::Undefined, &rep_str)?
         };

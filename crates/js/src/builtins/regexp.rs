@@ -30,7 +30,9 @@ pub fn register(realm: &mut Realm) {
     realm.define_accessor(rp, "hasIndices", Some(flag_has_indices), None, CONFIGURABLE);
     realm.define_symbol_method(rp, SYM_MATCH, "[Symbol.match]", 1, symbol_match);
     realm.define_symbol_method(rp, SYM_MATCH_ALL, "[Symbol.matchAll]", 1, symbol_match_all);
-    realm.define_symbol_method(rp, SYM_REPLACE, "[Symbol.replace]", 2, symbol_replace);
+    // GC-safe (see `NativeFunction::gc_safe` and `symbol_replace`).
+    let replace_fn = realm.define_symbol_method(rp, SYM_REPLACE, "[Symbol.replace]", 2, symbol_replace);
+    realm.set_gc_safe(replace_fn);
     realm.define_symbol_method(rp, SYM_SEARCH, "[Symbol.search]", 1, symbol_search);
     realm.define_symbol_method(rp, SYM_SPLIT, "[Symbol.split]", 2, symbol_split);
     let ip = realm.intrinsics.iterator_proto;
@@ -193,7 +195,10 @@ fn fast_replace(realm: &mut Realm, rx: ObjectId, s: &JsStr, rep: &Value, functio
                 fargs.push(named.clone());
             }
             let rv = realm.call(rep.clone(), Value::Undefined, &fargs)?;
-            realm.to_string(rv)?
+            let r = realm.to_string(rv)?;
+            #[cfg(test)]
+            realm.test_collect_here(10);
+            r
         } else {
             string::get_substitution(realm, &matched, s, a, &captures, &named, rep_str)?
         };
@@ -840,6 +845,8 @@ fn symbol_replace(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
         if r.is_null() {
             break;
         }
+        // Held here across later `exec` calls and the replacer: rooted until the native returns.
+        realm.native_root(r.clone());
         results.push(r.clone());
         if !global {
             break;
@@ -874,10 +881,18 @@ fn symbol_replace(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
                 fargs.push(named.clone());
             }
             let rv = realm.call(rep.clone(), Value::Undefined, &fargs)?;
-            realm.to_string(rv)?
+            let r = realm.to_string(rv)?;
+            #[cfg(test)]
+            realm.test_collect_here(11);
+            r
         } else {
             let named = if named.is_undefined() { Value::Undefined } else { Value::Object(realm.to_object(named)?) };
-            string::get_substitution(realm, &matched, &s, position, &captures, &named, &rep_str)?
+            // A wrapper made here (`groups` was a primitive) is held across the script `get_substitution` runs.
+            let mark = realm.native_roots.len();
+            realm.native_root(named.clone());
+            let r = string::get_substitution(realm, &matched, &s, position, &captures, &named, &rep_str);
+            realm.native_roots.truncate(mark);
+            r?
         };
         if position >= next_pos {
             out.extend_from_slice(&s.as_units()[next_pos..position]);
