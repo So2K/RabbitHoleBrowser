@@ -1998,9 +1998,10 @@ fn transform_stream_cancel_and_terminate_follow_the_current_specification() {
                 flush() { events.push('flush'); },
             });
             const writer = ts.writable.getWriter();
-            await writer.write(1);
+            const written = writer.write(1);
             const reader = ts.readable.getReader();
             log.push((await reader.read()).value);
+            await written;
             await reader.cancel('why');
             log.push(events.join());
             await writer.closed.catch((e) => log.push('closed ' + e));
