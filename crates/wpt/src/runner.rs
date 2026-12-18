@@ -279,7 +279,14 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
 /// Resolve a WebDriver frame index path against the live frame tree.
 fn context_id(engine: &Engine, root: u64, path: &Value) -> Option<u64> {
     let frames = engine.frames.borrow();
-    path.as_array()?.iter().try_fold(root, |id, index| {
+    let steps = path.as_array()?;
+    // A popup (auxiliary context) is the root of its own tree: the path
+    // starts with `{"aux": frame id}`.
+    let (root, steps) = match steps.first().and_then(|first| first.get("aux")) {
+        Some(aux) => (aux.as_u64().filter(|&id| frames.exists(id))?, &steps[1..]),
+        None => (root, &steps[..]),
+    };
+    steps.iter().try_fold(root, |id, index| {
         frames.children(id).get(usize::try_from(index.as_u64()?).ok()?).copied()
     })
 }
@@ -300,6 +307,9 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
     let mut engine = Engine::new_bundled_fonts_only();
     // Pages load their @font-face fonts, as in a browser.
     engine.loader.load_fonts = true;
+    // `window.open()` creates popups as browsing contexts of the test page
+    // (the runner has no tabs), so tests can script and close them.
+    engine.aux_windows = true;
     // A cookie store for this test only (each test runs in its own child).
     engine.loader.fetcher.cookies = Some(Arc::new(Mutex::new(rabbithole_engine::net::CookieJar::new())));
     // Like the reference browsers' WPT setups (and the reftest runner),

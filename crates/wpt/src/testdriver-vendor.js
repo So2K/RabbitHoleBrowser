@@ -13,12 +13,15 @@
   self.__rhTestDriverRealm = realm;
   function contextPath(win) {
     const path = [];
+    // A popup is its own top-level context; its frame id roots the path.
+    const aux = typeof self.__rhAuxRoot === "function" ? self.__rhAuxRoot(win) : -1;
+    if (aux >= 0) path.push({ aux });
     while (win !== win.top) {
       const parent = win.parent;
       let i = 0;
       while (i < parent.length && parent.frames[i] !== win) ++i;
       if (i === parent.length) throw new Error("Browsing context was removed");
-      path.unshift(i);
+      path.splice(aux >= 0 ? 1 : 0, 0, i);
       win = parent;
     }
     return path;
