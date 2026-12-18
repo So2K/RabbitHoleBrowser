@@ -479,7 +479,8 @@
       init = snapshotRequestInit(init);
       const fromInit = init ? init.signal : undefined;
       signal = fromInit !== undefined ? fromInit : (input instanceof g.Request ? Reflect.apply(requestSignal, input, []) : undefined);
-      if (signal !== undefined && signal !== null && !(signal instanceof g.AbortSignal)) throw new TypeError('Invalid fetch signal.');
+      // (An AbortSignal of another window, e.g. the parent's, is as good as our own.)
+      if (signal !== undefined && signal !== null && !(signal instanceof g.AbortSignal) && !(typeof signal === 'object' && Object.prototype.toString.call(signal) === '[object AbortSignal]')) throw new TypeError('Invalid fetch signal.');
       const inheritsBody = input instanceof g.Request && init?.body == null;
       if (inheritsBody && bodyUnusable(input)) throw new TypeError('Request body is already used or locked');
       const inputStream = inheritsBody && streamBodies.get(input);
