@@ -1686,6 +1686,12 @@
     }
     st.startTime = tl && tl.kind ? st.startTime : info.startTime;
     st.holdTime = tl && tl.kind ? st.holdTime : info.holdTime;
+    if (tl && tl.kind && !info.ended) {
+      // The animation plays from the start of its range as soon as the timeline is active.
+      st.autoAlign = true;
+      if (st.startTime === null && st.holdTime === null && timelineTime(st.timeline) !== null) st.startTime = autoStart(a);
+      else realign(a);
+    }
     st.rate = info.rate;
     st.cssPending = !!info.pending;
     if (!st.effect) return;
