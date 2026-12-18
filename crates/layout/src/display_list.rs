@@ -659,22 +659,13 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         bg = Color::rgb(mix(bg.r), mix(bg.g), mix(bg.b));
         root_bg_painted = true;
     }
+    let canvas_start = list.items.len();
     if !bg.is_transparent() {
-        let canvas = DisplayItem::Rect {
+        list.push(DisplayItem::Rect {
             rect: bounds,
             color: bg,
             radius: 0.0,
-        };
-        // The root element's filter applies to the canvas background it
-        // propagated (CSS Filter Effects 1 §3). Colour filters of a solid
-        // colour need no neighbours, so the page-sized rect is filtered
-        // alone (blurs and shadows would smear its edges: left out).
-        let colour_only = |f: &rabbithole_style::FilterOp| !matches!(f, rabbithole_style::FilterOp::Blur(_) | rabbithole_style::FilterOp::DropShadow { .. } | rabbithole_style::FilterOp::Url(_));
-        if !root.style.filters.is_empty() && root.style.filters.iter().all(colour_only) {
-            list.push(DisplayItem::Filtered { bounds, filters: root.style.filters.clone(), items: vec![canvas], svg: None });
-        } else {
-            list.push(canvas);
-        }
+        });
     }
     // Its images go with it, under (and not transformed with) the root,
     // unless the root's opacity fades them (then the root paints them).
@@ -683,6 +674,15 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         let vp = Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height);
         background::paint_canvas_layers(&mut list, &g, &src.style, ctx.background_images, vp, bounds);
         canvas_source = None;
+    }
+    // The root element's filter applies to the canvas background it
+    // propagated (CSS Filter Effects 1 §3). Colour filters need no
+    // neighbours, so the page-sized canvas is filtered alone (blurs and
+    // shadows would smear its edges: left out).
+    let colour_only = |f: &rabbithole_style::FilterOp| !matches!(f, rabbithole_style::FilterOp::Blur(_) | rabbithole_style::FilterOp::DropShadow { .. } | rabbithole_style::FilterOp::Url(_));
+    if list.items.len() > canvas_start && !root.style.filters.is_empty() && root.style.filters.iter().all(colour_only) {
+        let items: Vec<DisplayItem> = list.items.drain(canvas_start..).collect();
+        list.push(DisplayItem::Filtered { bounds, filters: root.style.filters.clone(), items, svg: None });
     }
     // The top layer (modal dialogs): painted after everything else, in
     // viewport coordinates, each over its `::backdrop`.
