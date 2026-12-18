@@ -467,7 +467,7 @@ fn transitions_start_when_a_stylesheet_change_restyles_everything() {
     assert_eq!(logs(&mut p), vec!["150px 1"]);
 }
 
-const SCROLLER: &str = "<!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: hidden } #c { width: 500px; height: 500px } #t { width: 20px; height: 20px; background: green }</style><div id=s><div id=c><div id=t style='margin-top:200px'></div></div></div>";
+const SCROLLER: &str = "<!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: hidden } #c { width: 500px; height: 500px } #t { width: 20px; height: 20px; background: green }</style><div id=s><div id=c><div style='height:200px'></div><div id=t></div></div></div>";
 
 fn run_until(e: &mut Engine, p: &mut Page, lines: usize) -> Vec<String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
