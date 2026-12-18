@@ -166,6 +166,136 @@
   const battery = make(BatteryManager);
   hidden(g.Navigator.prototype, 'getBattery', function getBattery() { return Promise.resolve(battery); });
   try { delete nav.getBattery; } catch (e) {}
+
+  // ---------------------------------------------------------- Media Session
+  // MediaSession, MediaMetadata and ChapterInformation (store-only: the
+  // state is kept for the embedder, nothing is delivered to the page).
+  if (g.document) {
+    const SESSION_ACTIONS = ['play', 'pause', 'seekbackward', 'seekforward', 'previoustrack', 'nexttrack', 'skipad', 'stop', 'seekto', 'togglemicrophone', 'togglecamera', 'togglescreenshare', 'hangup', 'previousslide', 'nextslide', 'enterpictureinpicture', 'voiceactivity'];
+    const dictOrEmpty = (v, what, ctx) => {
+      if (v === undefined || v === null) return {};
+      if (typeof v !== 'object' && typeof v !== 'function') throw new TypeError(`Failed to ${ctx}: ${what} is not an object.`);
+      return v;
+    };
+    const parseImages = (list, ctx) => {
+      if (list === undefined) return Object.freeze([]);
+      if (list === null || typeof list !== 'object' || typeof list[Symbol.iterator] !== 'function') throw new TypeError(`Failed to ${ctx}: The provided value cannot be converted to a sequence.`);
+      const out = [];
+      for (const item of list) {
+        if (item === null || (typeof item !== 'object' && typeof item !== 'function')) throw new TypeError(`Failed to ${ctx}: The provided value is not of type 'MediaImage'.`);
+        if (item.src === undefined) throw new TypeError(`Failed to ${ctx}: required member src is undefined.`);
+        const raw = String(item.src);
+        let href;
+        try { href = new g.URL(raw, g.document.baseURI).href; } catch (e) { throw new TypeError(`Failed to ${ctx}: Invalid URL '${raw}'.`); }
+        const sizes = item.sizes === undefined ? '' : String(item.sizes);
+        const type = item.type === undefined ? '' : String(item.type);
+        out.push(Object.freeze({ src: href, sizes, type }));
+      }
+      return Object.freeze(out);
+    };
+    class ChapterInformation {
+      constructor() { ILLEGAL(); }
+      get title() { return this[S].title; }
+      get startTime() { return this[S].startTime; }
+      get artwork() { return this[S].artwork; }
+    }
+    tag(ChapterInformation, 'ChapterInformation');
+    class MediaMetadata {
+      constructor(init = {}) {
+        if (!new.target) throw new TypeError("Failed to construct 'MediaMetadata': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+        const ctx = "construct 'MediaMetadata'";
+        init = dictOrEmpty(init, 'The provided value', ctx);
+        const state = { title: init.title === undefined ? '' : String(init.title), artist: init.artist === undefined ? '' : String(init.artist), album: init.album === undefined ? '' : String(init.album), artwork: Object.freeze([]), chapterInfo: Object.freeze([]) };
+        state.artwork = parseImages(init.artwork, ctx);
+        if (init.chapterInfo !== undefined) {
+          const list = init.chapterInfo;
+          if (list === null || typeof list !== 'object' || typeof list[Symbol.iterator] !== 'function') throw new TypeError(`Failed to ${ctx}: The provided value cannot be converted to a sequence.`);
+          const chapters = [];
+          for (const c of list) {
+            const ci = dictOrEmpty(c, 'The provided value', ctx);
+            const startTime = ci.startTime === undefined ? 0 : Number(ci.startTime);
+            if (!Number.isFinite(startTime)) throw new TypeError(`Failed to ${ctx}: The provided double value is non-finite.`);
+            const chapter = make(ChapterInformation, { title: ci.title === undefined ? '' : String(ci.title), startTime, artwork: parseImages(ci.artwork, ctx) });
+            chapters.push(Object.freeze(chapter));
+          }
+          state.chapterInfo = Object.freeze(chapters);
+        }
+        hidden(this, S, state);
+      }
+      get title() { return this[S].title; }
+      set title(v) { this[S].title = String(v); }
+      get artist() { return this[S].artist; }
+      set artist(v) { this[S].artist = String(v); }
+      get album() { return this[S].album; }
+      set album(v) { this[S].album = String(v); }
+      get artwork() { return this[S].artwork; }
+      set artwork(v) { this[S].artwork = parseImages(v, "set 'artwork' on 'MediaMetadata'"); }
+      get chapterInfo() { return this[S].chapterInfo; }
+    }
+    tag(MediaMetadata, 'MediaMetadata');
+    const sessionState = (o) => { const st = o !== null && typeof o === 'object' ? o[S] : undefined; if (!st || !st.handlers) throw new TypeError('Illegal invocation'); return st; };
+    class MediaSession {
+      constructor() { ILLEGAL(); }
+      get metadata() { return sessionState(this).metadata; }
+      set metadata(v) {
+        sessionState(this);
+        if (v !== null && !(v instanceof MediaMetadata)) throw new TypeError("Failed to set the 'metadata' property on 'MediaSession': The provided value is not of type 'MediaMetadata'.");
+        this[S].metadata = v;
+      }
+      get playbackState() { return sessionState(this).playbackState; }
+      set playbackState(v) { sessionState(this); v = String(v); if (v === 'none' || v === 'paused' || v === 'playing') this[S].playbackState = v; }
+      setActionHandler(action, handler) {
+        sessionState(this);
+        if (arguments.length < 2) throw new TypeError(`Failed to execute 'setActionHandler' on 'MediaSession': 2 arguments required, but only ${arguments.length} present.`);
+        action = String(action);
+        if (!SESSION_ACTIONS.includes(action)) throw new TypeError(`Failed to execute 'setActionHandler' on 'MediaSession': The provided value '${action}' is not a valid enum value of type MediaSessionAction.`);
+        if (handler !== null && typeof handler !== 'function') throw new TypeError("Failed to execute 'setActionHandler' on 'MediaSession': The callback provided as parameter 2 is not a function.");
+        if (handler === null || handler === undefined) this[S].handlers.delete(action); else this[S].handlers.set(action, handler);
+      }
+      setPositionState(state = {}) {
+        sessionState(this);
+        const ctx = "execute 'setPositionState' on 'MediaSession'";
+        state = dictOrEmpty(state, 'The provided value', ctx);
+        const dbl = (v, name) => { const n = Number(v); if (!Number.isFinite(n)) throw new TypeError(`Failed to ${ctx}: The provided double value for '${name}' is non-finite.`); return n; };
+        const duration = state.duration === undefined ? undefined : Number(state.duration);
+        const rate = state.playbackRate === undefined ? undefined : dbl(state.playbackRate, 'playbackRate');
+        const position = state.position === undefined ? undefined : dbl(state.position, 'position');
+        if (duration === undefined && rate === undefined && position === undefined) { this[S].position = null; return; }
+        if (duration === undefined) throw new TypeError(`Failed to ${ctx}: The duration must be provided.`);
+        if (duration !== duration || duration < 0) throw new TypeError(`Failed to ${ctx}: The provided duration cannot be negative.`);
+        if (position !== undefined && (position < 0 || position > duration)) throw new TypeError(`Failed to ${ctx}: The provided position cannot be greater than the duration or negative.`);
+        if (rate === 0) throw new TypeError(`Failed to ${ctx}: The provided playbackRate cannot be equal to zero.`);
+        this[S].position = { duration, playbackRate: rate === undefined ? 1 : rate, position: position === undefined ? 0 : position };
+      }
+      setMicrophoneActive(active) {
+        let st;
+        try { st = sessionState(this); } catch (e) { return Promise.reject(e); }
+        if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'setMicrophoneActive' on 'MediaSession': 1 argument required, but only 0 present."));
+        st.microphone = !!active;
+        return Promise.resolve();
+      }
+      setCameraActive(active) {
+        let st;
+        try { st = sessionState(this); } catch (e) { return Promise.reject(e); }
+        if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'setCameraActive' on 'MediaSession': 1 argument required, but only 0 present."));
+        st.camera = !!active;
+        return Promise.resolve();
+      }
+      setScreenshareActive(active) {
+        let st;
+        try { st = sessionState(this); } catch (e) { return Promise.reject(e); }
+        if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'setScreenshareActive' on 'MediaSession': 1 argument required, but only 0 present."));
+        st.screenshare = !!active;
+        return Promise.resolve();
+      }
+    }
+    tag(MediaSession, 'MediaSession');
+    define('ChapterInformation', ChapterInformation);
+    define('MediaMetadata', MediaMetadata);
+    define('MediaSession', MediaSession);
+    setNav('mediaSession', make(MediaSession, { metadata: null, playbackState: 'none', handlers: new Map(), position: null }));
+  }
+
   const oldDevices = nav.mediaDevices;
   class MediaDevices extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }

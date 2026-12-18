@@ -46,6 +46,7 @@
     entries.push(e);
     for (const o of observers) {
       if (!o[S].types.has(e.entryType)) continue;
+      if (e.entryType === 'event' && e.duration < o[S].threshold) continue;
       o[S].queue.push(e);
       if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); }
     }
@@ -107,6 +108,47 @@
   class VisibilityStateEntry extends PerformanceEntry {}
   tag(VisibilityStateEntry, 'VisibilityStateEntry');
 
+
+  // ------------------------------------------------------------ Event Timing
+  // PerformanceEventTiming entries ('event', 'first-input'), performance
+  // .eventCounts and performance.interactionCount for trusted input events.
+  const EVENT_TYPES = ['auxclick', 'click', 'contextmenu', 'dblclick', 'mousedown', 'mouseenter', 'mouseleave', 'mouseout', 'mouseover', 'mouseup', 'pointerover', 'pointerenter', 'pointerdown', 'pointerup', 'pointercancel', 'pointerout', 'pointerleave', 'gotpointercapture', 'lostpointercapture', 'touchstart', 'touchend', 'touchcancel', 'keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'compositionstart', 'compositionupdate', 'compositionend', 'dragstart', 'dragend', 'dragenter', 'dragleave', 'dragover', 'drop'];
+  class PerformanceEventTiming extends PerformanceEntry {
+    get processingStart() { return this[S].processingStart; }
+    get processingEnd() { return this[S].processingEnd; }
+    get cancelable() { return this[S].cancelable; }
+    get target() { const t = this[S].target; return t && t.isConnected && t.getRootNode() === g.document ? t : null; }
+    get targetSelector() { return this[S].targetSelector || ''; }
+    get interactionId() { return this[S].interactionId; }
+    toJSON() { return super.toJSON(); }
+  }
+  tag(PerformanceEventTiming, 'PerformanceEventTiming');
+  class EventCounts {
+    constructor() { ILLEGAL(); }
+    get size() { return this[S].size; }
+    entries() { return this[S].entries(); }
+    keys() { return this[S].keys(); }
+    values() { return this[S].values(); }
+    forEach(callback, thisArg = undefined) {
+      if (typeof callback !== 'function') throw new TypeError("Failed to execute 'forEach' on 'EventCounts': The callback provided as parameter 1 is not a function.");
+      for (const [k, v] of this[S]) callback.call(thisArg, v, k, this);
+    }
+    get(key) { if (arguments.length < 1) throw new TypeError("Failed to execute 'get' on 'EventCounts': 1 argument required, but only 0 present."); return this[S].get(String(key)); }
+    has(key) { if (arguments.length < 1) throw new TypeError("Failed to execute 'has' on 'EventCounts': 1 argument required, but only 0 present."); return this[S].has(String(key)); }
+  }
+  Object.defineProperty(EventCounts.prototype, Symbol.iterator, { value: EventCounts.prototype.entries, writable: true, configurable: true });
+  tag(EventCounts, 'EventCounts');
+  const eventCountMap = new Map(EVENT_TYPES.map((t) => [t, 0]));
+  const eventCounts = Object.create(EventCounts.prototype);
+  hidden(eventCounts, S, eventCountMap);
+  const eventBuffer = [];
+  let firstInputEntry = null;
+  // Resolves the Event Timing entries still waiting for their frame (set by
+  // the tracker below); called before the timeline or an observer reads them.
+  let settleEvents = () => {};
+  let nextInteractionId = 0;
+  const round8 = (ms) => Math.round(ms / 8) * 8;
+
   // Legacy Navigation Timing (performance.timing / performance.navigation).
   const navTimes = { start: 0, interactive: 0, dclStart: 0, dclEnd: 0, complete: 0, loadStart: 0, loadEnd: 0 };
   class PerformanceTiming { constructor() { ILLEGAL(); } toJSON() { const o = {}; for (const k of TIMING_FIELDS) o[k] = this[k]; return o; } }
@@ -167,16 +209,16 @@
   Object.defineProperty(P.prototype, 'timeOrigin', { get() { return origin; }, configurable: true, enumerable: true });
   Object.defineProperty(P.prototype, 'timing', { get() { return timingObj; }, configurable: true, enumerable: true });
   Object.defineProperty(P.prototype, 'navigation', { get() { return navigationObj; }, configurable: true, enumerable: true });
-  Object.defineProperty(P.prototype, 'eventCounts', { get() { return eventCounts; }, configurable: true, enumerable: true });
-  Object.defineProperty(P.prototype, 'interactionCount', { get() { return 0; }, configurable: true, enumerable: true });
-  const eventCounts = new Map();
+  Object.defineProperty(P.prototype, 'eventCounts', { get: N.branded(P, function () { return eventCounts; }, 'get', 'eventCounts'), configurable: true, enumerable: true });
+  Object.defineProperty(P.prototype, 'interactionCount', { get: N.branded(P, function () { return interactionCount; }, 'get', 'interactionCount'), configurable: true, enumerable: true });
+  let interactionCount = 0;
   pm('toJSON', function toJSON() { return { timeOrigin: origin, timing: timingObj.toJSON(), navigation: navigationObj.toJSON(), eventCounts: {} }; });
   // Resource entries live only in the (bounded) resource timing buffer;
   // `entries` holds the other types.
   const visible = () => entries.concat(resourceBuffer);
-  pm('getEntries', function getEntries() { return visible().sort((a, b) => a.startTime - b.startTime); });
-  pm('getEntriesByType', function getEntriesByType(type) { type = String(type); return type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type); });
-  pm('getEntriesByName', function getEntriesByName(name, type) { return visible().filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); });
+  pm('getEntries', function getEntries() { settleEvents(); return visible().sort((a, b) => a.startTime - b.startTime); });
+  pm('getEntriesByType', function getEntriesByType(type) { settleEvents(); type = String(type); return type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type); });
+  pm('getEntriesByName', function getEntriesByName(name, type) { settleEvents(); return visible().filter((e) => e.name === String(name) && (type === undefined || e.entryType === String(type))); });
   pm('mark', function mark(name, options) {
     if (TIMING_FIELDS.includes(String(name))) throw new SyntaxError(`Failed to execute 'mark' on 'Performance': '${name}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`);
     const e = new PM(name, options);
@@ -247,7 +289,9 @@
   }
 
   // ------------------------------------------------- PerformanceObserver
-  const SUPPORTED = Object.freeze(['mark', 'measure', 'navigation', 'resource', 'paint', 'visibility-state']);
+  const SUPPORTED = Object.freeze(['event', 'first-input', 'mark', 'measure', 'navigation', 'resource', 'paint', 'visibility-state']);
+  const SUPPORTED_NO_WINDOW = Object.freeze(SUPPORTED.filter((t) => t !== 'event' && t !== 'first-input'));
+  const supportedTypes = () => (g.document ? SUPPORTED : SUPPORTED_NO_WINDOW);
   class PerformanceObserverEntryList {
     constructor() { ILLEGAL(); }
     getEntries() { return this[S].slice(); }
@@ -258,9 +302,9 @@
   class PerformanceObserver {
     constructor(callback) {
       if (typeof callback !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': The callback provided as parameter 1 is not a function.");
-      hidden(this, S, { callback, types: new Set(), queue: [], scheduled: false });
+      hidden(this, S, { callback, types: new Set(), queue: [], scheduled: false, threshold: 104 });
     }
-    static get supportedEntryTypes() { return SUPPORTED; }
+    static get supportedEntryTypes() { return supportedTypes(); }
     observe(options = {}) {
       const types = options.entryTypes ? Array.from(options.entryTypes) : options.type !== undefined ? [options.type] : null;
       if (!types) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must include either entryTypes or type arguments.");
@@ -268,15 +312,22 @@
       const supported = [];
       for (const t of types) {
         const type = String(t);
-        if (SUPPORTED.includes(type)) supported.push(type);
+        if (supportedTypes().includes(type)) supported.push(type);
       }
       if (!supported.length) return;
-      if (options.entryTypes) this[S].types.clear();
+      if (supported.includes('event') || supported.includes('first-input')) settleEvents();
+      if (options.entryTypes) { this[S].types.clear(); this[S].threshold = 104; }
       for (const t of supported) this[S].types.add(t);
+      if (options.durationThreshold !== undefined && !options.entryTypes) {
+        const d = Number(options.durationThreshold);
+        if (d !== d) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': Failed to read the 'durationThreshold' property from 'PerformanceObserverInit': The provided double value is non-finite.");
+        this[S].threshold = Math.max(16, Math.min(d, 1e15));
+      }
       observers.add(this);
       if (rtImpl && this[S].types.has('resource')) rtImpl.wake();
       if (options.buffered && options.type !== undefined) {
-        const buffered = String(options.type) === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === String(options.type));
+        const bt = String(options.type);
+        const buffered = bt === 'resource' ? resourceBuffer.slice() : bt === 'event' ? eventBuffer.filter((e) => e.duration >= this[S].threshold) : entries.filter((e) => e.entryType === bt);
         if (buffered.length) { this[S].queue.push(...buffered); if (!this[S].scheduled) { this[S].scheduled = true; setTimeout(() => deliver(this), 0); } }
       }
     }
@@ -284,6 +335,160 @@
     takeRecords() { const q = this[S].queue; this[S].queue = []; return q; }
   }
   tag(PerformanceObserver, 'PerformanceObserver');
+
+
+  // Event Timing tracker: window listeners on the timed event types. A
+  // trusted event's timing entry is finished on the next frame (or a short
+  // timeout without frames); pointerdown entries wait for the matching
+  // pointerup or pointercancel, which decides their interactionId.
+  if (g.document) {
+    const pending = [];          // entries awaiting a frame
+    const downs = new Map();     // pointerId -> pointerdown state
+    const keyIds = new Map();    // key code -> interactionId
+    let lastKeyId = 0, lastPointerId = 0, flushScheduled = false, firstTaken = false;
+    const finalize = (st) => {
+      st.entry[S].processingEnd = Math.max(nativeNow(), st.entry[S].processingStart);
+    };
+    const wantsEvents = () => { for (const o of observers) if (o[S].types.has('event') || o[S].types.has('first-input')) return true; return false; };
+    const emit = (st) => {
+      const e = st.entry;
+      const d = e[S];
+      d.duration = Math.max(0, round8(st.end - d.startTime));
+      // 'event' entries are buffered (at most 150, default threshold) and
+      // offered to observers whose durationThreshold they meet.
+      if (d.duration >= 104) { if (eventBuffer.length >= 150) eventBuffer.shift(); eventBuffer.push(e); }
+      for (const o of observers) {
+        if (!o[S].types.has('event') || d.duration < o[S].threshold) continue;
+        o[S].queue.push(e);
+        if (!o[S].scheduled) { o[S].scheduled = true; setTimeout(() => deliver(o), 0); }
+      }
+      if (st.first && !firstInputEntry) {
+        const f = entry(PerformanceEventTiming, { name: d.name, entryType: 'first-input', startTime: d.startTime, duration: d.duration, processingStart: d.processingStart, processingEnd: d.processingEnd, cancelable: d.cancelable, target: d.target, interactionId: d.interactionId });
+        firstInputEntry = f;
+        record(f);
+      }
+    };
+    const flush = () => {
+      flushScheduled = false;
+      const end = nativeNow();
+      const keep = [];
+      for (const st of pending) {
+        if (st.end === undefined) st.end = end;
+        if (st.waiting) keep.push(st); else emit(st);
+      }
+      pending.length = 0;
+      pending.push(...keep);
+      if (keep.length) schedule();
+    };
+    // Without an observer nothing is scheduled: the entries wait in `pending`
+    // and are settled when the timeline, an observer or the buffer is read.
+    const settle = () => {
+      if (!pending.length) return;
+      const now = nativeNow();
+      const keep = [];
+      for (const st of pending) {
+        const d = st.entry[S];
+        if (!d.processingEnd) d.processingEnd = d.processingStart;
+        if (st.waiting && now - d.startTime > 3000) { downs.forEach((v, k) => { if (v === st) downs.delete(k); }); st.entry[S].interactionId = 0; st.waiting = false; if (st.first) { st.first = false; firstTaken = false; } }
+        if (st.end === undefined) st.end = d.processingEnd;
+        if (st.waiting) keep.push(st); else emit(st);
+      }
+      pending.length = 0;
+      pending.push(...keep);
+    };
+    settleEvents = settle;
+    const schedule = () => {
+      if (flushScheduled || !wantsEvents()) return;
+      flushScheduled = true;
+      let done = false;
+      const run = () => { if (!done) { done = true; flush(); } };
+      requestAnimationFrame(run);
+      setTimeout(run, 250);
+    };
+    const resolvePointer = (pst, id) => {
+      pst.entry[S].interactionId = id;
+      pst.waiting = false;
+      if (pst.first && id === 0) { pst.first = false; firstTaken = false; }
+      schedule();
+    };
+    // A selector path to an element: "BODY > DIV:nth-child(2)", or "TAG#id".
+    const selectorOf = (el) => {
+      if (!el || el.nodeType !== 1 || !el.isConnected || el.getRootNode() !== g.document) return '';
+      const parts = [];
+      for (let n = el; n && n.nodeType === 1; n = n.parentElement) {
+        const tag = n.localName.toUpperCase();
+        if (n.id) { parts.unshift(tag + '#' + g.CSS.escape(n.id)); break; }
+        if (n === g.document.documentElement) { parts.unshift(tag); break; }
+        const idx = Array.prototype.indexOf.call(n.parentElement ? n.parentElement.children : [n], n) + 1;
+        parts.unshift(tag + ':nth-child(' + idx + ')');
+        if (tag === 'BODY') break;
+      }
+      return parts.join(' > ');
+    };
+    const timeStampOf = (e) => (typeof e.timeStamp === 'number' ? e.timeStamp : nativeNow());
+    const onEvent = (e) => {
+      if (!e.isTrusted) return;
+      const type = e.type;
+      eventCountMap.set(type, (eventCountMap.get(type) || 0) + 1);
+      const path = e.composedPath();
+      const target = path.length && path[0] && path[0].nodeType === 1 ? path[0] : e.target;
+      const start = Math.min(timeStampOf(e), nativeNow());
+      const d0 = { name: type, entryType: 'event', startTime: start, processingStart: nativeNow(), processingEnd: 0, cancelable: e.cancelable, target, targetSelector: selectorOf(target), interactionId: 0 };
+      const ent = entry(PerformanceEventTiming, d0);
+      const d = ent[S];
+      const st = { entry: ent, end: undefined, waiting: false, first: false };
+      // interaction ids
+      switch (type) {
+        case 'keydown': {
+          if (e.isComposing || e.keyCode === 229) break;
+          if (!e.repeat || !keyIds.has(e.code)) { keyIds.set(e.code, ++nextInteractionId); interactionCount++; }
+          lastKeyId = keyIds.get(e.code);
+          d.interactionId = lastKeyId;
+          break;
+        }
+        case 'keypress': d.interactionId = lastKeyId; break;
+        case 'keyup': { d.interactionId = keyIds.get(e.code) || 0; keyIds.delete(e.code); break; }
+        case 'pointerdown': {
+          const prev = downs.get(e.pointerId);
+          if (prev) resolvePointer(prev, 0);
+          st.waiting = true;
+          downs.set(e.pointerId, st);
+          // A pointerdown never followed by pointerup/pointercancel is released.
+          if (wantsEvents()) setTimeout(() => { if (downs.get(e.pointerId) === st) { downs.delete(e.pointerId); resolvePointer(st, 0); } }, 3000);
+          break;
+        }
+        case 'pointerup': {
+          const dn = downs.get(e.pointerId);
+          downs.delete(e.pointerId);
+          if (dn) { const id = ++nextInteractionId; interactionCount++; lastPointerId = id; d.interactionId = id; resolvePointer(dn, id); }
+          else lastPointerId = 0;
+          break;
+        }
+        case 'pointercancel': { const dn = downs.get(e.pointerId); downs.delete(e.pointerId); if (dn) { resolvePointer(dn, 0); } lastPointerId = 0; break; }
+        case 'click': case 'auxclick': case 'contextmenu': d.interactionId = lastPointerId; break;
+        default: break;
+      }
+      // first-input candidates
+      if (!firstTaken && !firstInputEntry && (type === 'keydown' || type === 'pointerdown' || type === 'mousedown' || type === 'click')) { st.first = true; firstTaken = true; }
+      pending.push(st);
+      // processingEnd: after the last listener (bubble-phase listener on
+      // window), or the next task if propagation is stopped.
+      const stopFinalize = () => { if (!d.processingEnd) finalize(st); };
+      st.finish = stopFinalize;
+      endHandlers.set(e, st);
+      if (wantsEvents()) {
+        setTimeout(() => { endHandlers.delete(e); stopFinalize(); }, 0);
+        schedule();
+      } else if (pending.length > 64) settle();
+    };
+    const endHandlers = new WeakMap();
+    const onEventEnd = (e) => { const st = endHandlers.get(e); if (st) { endHandlers.delete(e); st.finish(); } };
+    for (const t of EVENT_TYPES) {
+      if (t.startsWith('touch')) continue;
+      g.addEventListener(t, onEvent, { capture: true, passive: true });
+      g.addEventListener(t, onEventEnd, { capture: false, passive: true });
+    }
+  }
 
   // -------------------------------------------------- requestIdleCallback
   class IdleDeadline {
@@ -325,6 +530,7 @@
   define('PerformanceTiming', PerformanceTiming);
   define('PerformanceNavigation', PerformanceNavigation);
   define('PerformanceObserver', PerformanceObserver);
+  if (g.document) { define('PerformanceEventTiming', PerformanceEventTiming); define('EventCounts', EventCounts); }
   define('PerformanceObserverEntryList', PerformanceObserverEntryList);
   define('IdleDeadline', IdleDeadline);
 })();

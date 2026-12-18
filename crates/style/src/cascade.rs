@@ -2272,6 +2272,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                     let mut url = None;
                     let mut format = None;
                     let mut local = false;
+                    let mut tech_unsupported = false;
                     let mut credentials = false;
                     let mut integrity = None;
                     for c in &item {
@@ -2286,6 +2287,14 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                             match f.as_str() {
                                 "local" => local = true,
                                 "format" | "tech" => {
+                                    if f == "tech" {
+                                        for arg in props::fn_args(c) {
+                                            let ok = matches!(arg.first(), Some([Token::Ident(k)]) if rabbithole_css::supports::font_tech_supported(k));
+                                            if !ok {
+                                                tech_unsupported = true;
+                                            }
+                                        }
+                                    }
                                     if f == "format" {
                                         format = props::fn_args(c).first().and_then(|a| a.first()).and_then(|t| match t {
                                             [Token::String(s)] | [Token::Ident(s)] => Some(s.to_ascii_lowercase()),
@@ -2297,7 +2306,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                             }
                         }
                     }
-                    if local {
+                    if local || tech_unsupported {
                         continue;
                     }
                     if let Some(u) = url {
