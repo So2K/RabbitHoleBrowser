@@ -2780,17 +2780,17 @@ fn promoted_elements_inside_clips_groups_and_fixed_boxes_are_not_layers() {
     // Only an element outside every clip, group, transform and fixed box can be a layer
     // of its own: the others are painted with their ancestors, values and all.
     for (name, html, css) in [
-        ("clip", "<div id=w><div id=a></div></div>", "body{margin:0} #w{overflow:hidden;width:200px;height:100px} #a{width:50px;height:50px;background:red}"),
-        ("group", "<div id=w><div id=a></div></div>", "body{margin:0} #w{opacity:.5;width:200px;height:100px} #a{width:50px;height:50px;background:red}"),
-        ("transform", "<div id=w><div id=a></div></div>", "body{margin:0} #w{transform:translateX(5px);width:200px;height:100px} #a{width:50px;height:50px;background:red}"),
-        ("fixed", "<div id=w><div id=a></div></div>", "body{margin:0} #w{position:fixed;top:0;width:200px;height:100px} #a{width:50px;height:50px;background:red}"),
+        ("clip", "<div id=w><div id=a></div></div>", "body{margin:0} #w{overflow:hidden;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("group", "<div id=w><div id=a></div></div>", "body{margin:0} #w{opacity:.5;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("transform", "<div id=w><div id=a></div></div>", "body{margin:0} #w{transform:translateX(5px);width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("fixed", "<div id=w><div id=a></div></div>", "body{margin:0} #w{position:fixed;top:0;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
     ] {
         let fx = Fixture::new(html, css);
         let list = fx.display_list_promoting(&["a"]);
         assert!(list.animated.is_empty(), "{name}: {:?}", list.animated);
     }
     // The same element in the page's own flow is one.
-    let fx = Fixture::new("<div id=w><div id=a></div></div>", "body{margin:0} #w{width:200px;height:100px} #a{width:50px;height:50px;background:red}");
+    let fx = Fixture::new("<div id=w><div id=a></div></div>", "body{margin:0} #w{width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}");
     assert_eq!(fx.display_list_promoting(&["a"]).animated.len(), 1);
 }
 
