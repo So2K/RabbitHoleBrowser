@@ -408,6 +408,9 @@ impl HostEnv for DetachedEnv<'_> {
     fn user_agent(&self) -> String {
         self.outer.user_agent()
     }
+    fn accept_language(&self) -> String {
+        self.outer.accept_language()
+    }
     fn title_changed(&mut self, _title: &str) {}
     fn now_ms(&self) -> f64 {
         self.outer.now_ms()

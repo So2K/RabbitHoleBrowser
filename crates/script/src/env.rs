@@ -259,6 +259,13 @@ pub trait HostEnv {
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;
     fn user_agent(&self) -> String;
+    /// The `Accept-Language` value the page's requests carry; the source of
+    /// `navigator.language` and `navigator.languages`, which must agree
+    /// with what the server was told (pages hydrate server markup chosen
+    /// by that header against what these report).
+    fn accept_language(&self) -> String {
+        "en-US,en;q=0.9".to_string()
+    }
     fn title_changed(&mut self, title: &str);
     /// Monotonic milliseconds (for `performance.now()` and timers).
     fn now_ms(&self) -> f64;

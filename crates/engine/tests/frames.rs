@@ -2599,3 +2599,13 @@ fn host_exit_leaves_fullscreen_in_the_frame_and_its_parent() {
     assert_eq!(eval(&e, child(&mut page, 0), "String(window.changes)"), "2", "fullscreenchange fires on exit");
     assert!(!page.exit_fullscreen_all());
 }
+
+/// `navigator.language(s)` report the `Accept-Language` the requests carry,
+/// so markup a server picked by that header agrees with what scripts see.
+#[test]
+fn navigator_languages_follow_the_accept_language_setting() {
+    let mut engine = engine();
+    engine.loader.fetcher.accept_language = "es-ES,es;q=0.9,en;q=0.8".into();
+    let mut page = load(&mut engine, "<!doctype html><p>x</p>");
+    assert_eq!(eval(&engine, &mut page, "navigator.language + '|' + navigator.languages.join(',')"), "es-ES|es-ES,es,en");
+}
