@@ -131,6 +131,24 @@ fn fetcher() -> Fetcher {
 // ---------------------------------------------------------------- tests
 
 #[test]
+fn a_basic_challenge_is_answered_with_the_credentials_of_the_url() {
+    let server = serve(Arc::new(|request| match request.header("authorization") {
+        Some(value) => (200, hv(&[("cache-control", "no-store")]), value.as_bytes().to_vec()),
+        None => (401, hv(&[("www-authenticate", "Basic realm=\"test\""), ("cache-control", "no-store")]), b"no".to_vec()),
+    }));
+    let fetcher = fetcher();
+    let url = Url::parse_absolute(&format!("http://user:p%40ss@127.0.0.1:{}/x", server.port)).unwrap();
+    let response = fetcher.fetch(&url).unwrap();
+    assert_eq!(response.status, 200);
+    // base64("user:p@ss")
+    assert_eq!(String::from_utf8_lossy(&response.body), "Basic dXNlcjpwQHNz");
+    assert_eq!(server.requests().len(), 2);
+    // Without credentials in the URL the 401 stays.
+    let plain = fetcher.fetch(&server.url("/y")).unwrap();
+    assert_eq!(plain.status, 401);
+}
+
+#[test]
 fn small_unread_fetch_bodies_release_http1_slots() {
     let server = serve(Arc::new(|request| {
         (200, hv(&[("cache-control", "no-store")]), request.path.as_bytes().to_vec())

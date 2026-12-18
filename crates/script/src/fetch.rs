@@ -3344,9 +3344,9 @@ pub(crate) struct XhrData {
     pub response_url: String,
     pub ready_state: u8,
     pub sent: bool,
-    /// A body-bearing send is in its initial loadstart dispatch, before
-    /// the request or any upload progress has been handed to the network.
-    upload_before_dispatch: bool,
+    /// Size of the request body of an asynchronous send whose upload has not
+    /// completed yet (the upload events still owed).
+    upload_total: Option<u64>,
     window_realm: Option<u16>,
     generation: u64,
     sent_at: std::time::Instant,
@@ -3384,7 +3384,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_url: String::new(),
             ready_state: 0,
             sent: false,
-            upload_before_dispatch: false,
+            upload_total: None,
             window_realm,
             generation: 0,
             sent_at: std::time::Instant::now(),
@@ -3435,11 +3435,21 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         return Err(crate::misc::dom_exception(realm, "SecurityError", "Forbidden HTTP method"));
     }
     let method = normalize_http_method(&method);
-    let url = match resolve_url(&url) {
-        Some(u) => u.to_string(),
+    let mut parsed = match resolve_url(&url) {
+        Some(u) => u,
         None => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url}'"))),
     };
     let is_async = args.get(2).map(|v| realm.to_boolean(v)).unwrap_or(true);
+    // The user and password arguments replace those of the URL.
+    for (index, is_user) in [(3, true), (4, false)] {
+        if let Some(value) = args.get(index).filter(|v| !v.is_nullish()) {
+            let text = realm.to_rust_string(value.clone())?;
+            if parsed.is_http() {
+                if is_user { parsed.set_username(&text) } else { parsed.set_password(&text) }
+            }
+        }
+    }
+    let url = parsed.to_string();
     let window = state().borrow().worker_info.is_none();
     let changed = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
@@ -3453,7 +3463,7 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         d.is_async = is_async;
         d.headers.clear();
         d.sent = false;
-        d.upload_before_dispatch = false;
+        d.upload_total = None;
         d.ready_state = 1;
         changed
     };
@@ -3534,15 +3544,18 @@ fn xhr_end(realm: &mut Realm, o: ObjectId, generation: u64, event: &str, loaded:
     let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
     xhr.ready_state = 4;
     xhr.sent = false;
-    let early_upload_abort = std::mem::take(&mut xhr.upload_before_dispatch) && event == "abort";
+    // An upload that never completed ends with the request's own outcome.
+    let unfinished_upload = xhr.upload_total.take().filter(|_| event != "load");
     fire_xhr_event(realm, o, "readystatechange");
-    if early_upload_abort && xhr_generation(realm, o, generation) {
-        let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
-        if let Some(upload) = upload {
-            realm.native_root(Value::Object(upload));
-            fire_xhr_progress(realm, upload, "abort", 0, None);
-            if xhr_generation(realm, o, generation) {
-                fire_xhr_progress(realm, upload, "loadend", 0, None);
+    if unfinished_upload.is_some() {
+        if xhr_generation(realm, o, generation) {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                fire_xhr_progress(realm, upload, event, 0, None);
+                if xhr_generation(realm, o, generation) {
+                    fire_xhr_progress(realm, upload, "loadend", 0, None);
+                }
             }
         }
     }
@@ -3576,6 +3589,19 @@ fn xhr_complete(realm: &mut Realm, o: ObjectId, generation: u64, result: Result<
         response.body.clear();
     }
     if is_async {
+        if let Some(upload_total) = xhr.upload_total.take() {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                for event in ["progress", "load", "loadend"] {
+                    fire_xhr_progress(realm, upload, event, upload_total as usize, Some(upload_total));
+                    if !xhr_generation(realm, o, generation) {
+                        return;
+                    }
+                }
+            }
+        }
+        let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
         xhr.ready_state = 2;
         fire_xhr_event(realm, o, "readystatechange");
         if !xhr_generation(realm, o, generation) {
@@ -3649,6 +3675,8 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     };
     let utf8_body = document.is_some() || value.is_string();
     let started = std::time::Instant::now();
+    // Upload events fire only when the upload object has listeners at send().
+    let upload_listened = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object()).is_some_and(crate::events::has_any_listener);
     let (is_async, generation) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
         if d.ready_state != 1 || d.sent {
@@ -3669,7 +3697,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             }
         }
         d.sent = true;
-        d.upload_before_dispatch = d.is_async && body.is_some();
+        d.upload_total = body.as_ref().filter(|_| d.is_async && upload_listened).map(|b| b.len() as u64);
         d.sent_at = started;
         (d.is_async, d.generation)
     };
@@ -3685,7 +3713,16 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         if !xhr_generation(realm, o, generation) {
             return Ok(Value::Undefined);
         }
-        realm.host_data_mut::<XhrData>(o).unwrap().upload_before_dispatch = false;
+        if let Some(total) = realm.host_data::<XhrData>(o).and_then(|d| d.upload_total) {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                fire_xhr_progress(realm, upload, "loadstart", 0, Some(total));
+                if !xhr_generation(realm, o, generation) {
+                    return Ok(Value::Undefined);
+                }
+            }
+        }
         if let Ok(request) = &request {
             let token = rabbithole_net::CancelToken::new();
             let mut request = request.clone();

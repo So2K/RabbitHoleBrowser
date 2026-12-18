@@ -880,6 +880,11 @@ pub(crate) fn has_event_listener(realm: &mut Realm, _this: Value, args: &[Value]
     Ok(Value::Bool(st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty))))
 }
 
+/// Whether `target` has any listener or event handler at all.
+pub(crate) fn has_any_listener(target: ObjectId) -> bool {
+    state().borrow().listeners.get(&TargetKey::Object(target)).is_some_and(|list| !list.is_empty())
+}
+
 /// Resolve `this` of an EventTarget method to a key.
 pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     match this.v() {

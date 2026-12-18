@@ -1808,6 +1808,22 @@ impl Fetcher {
     /// the actual opaque body until ORB can inspect it, here or in the broker.
     fn run_for_orb(&self, req: &Request, cancellable: bool) -> Result<Outcome, FetchError> {
         let mut out = self.run_hops(req, cancellable)?;
+        // A Basic challenge for the credentials of the request's own URL is
+        // answered once with them.
+        if out.status == 401
+            && !req.url.username.is_empty()
+            && req.url.is_http()
+            && out.url.origin() == req.url.origin()
+            && !req.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            && out.headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("www-authenticate") && value.trim_start().len() >= 5 && value.trim_start()[..5].eq_ignore_ascii_case("basic"))
+        {
+            let user = crate::url::percent_decode(&req.url.username);
+            let pass = crate::url::percent_decode(&req.url.password);
+            let credentials = crate::transport::base64_encode(format!("{user}:{pass}").as_bytes());
+            let retry = req.clone().with_header("Authorization", &format!("Basic {credentials}"));
+            drop(out);
+            out = self.run_hops(&retry, cancellable)?;
+        }
         if matches!(out.kind, ResponseType::Opaque | ResponseType::OpaqueRedirect) {
             out.content_length = None;
         }
