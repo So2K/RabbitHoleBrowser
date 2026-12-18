@@ -234,7 +234,12 @@ fn feature_name(s: &str) -> Option<(Feature, Option<Op>)> {
 }
 
 /// A value: `<number>`, `<dimension>`, `<ratio>` or an identifier.
-fn value(toks: &[&Token]) -> Option<Value> {
+fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
+    if f == Feature::AspectRatio {
+        // Ratios share the media query grammar: `calc()` parts, a negative
+        // literal is invalid and a negative `calc()` clamps to 0.
+        return crate::media::ratio_value(toks).map(Value::Ratio);
+    }
     match toks {
         [Token::Dimension(v, u)] => Some(Value::Dim(*v, u.to_ascii_lowercase())),
         [Token::Number(v)] => Some(Value::Dim(*v, String::new())),
@@ -284,7 +289,7 @@ fn feature(inner: &[&Token]) -> Option<Condition> {
     }
     if let [Token::Ident(n), Token::Colon, rest @ ..] = inner {
         let (f, prefix) = feature_name(&n.to_ascii_lowercase())?;
-        return Some(Condition::Size(f, vec![(prefix.unwrap_or(Op::Eq), value(rest)?)]));
+        return Some(Condition::Size(f, vec![(prefix.unwrap_or(Op::Eq), value(f, rest)?)]));
     }
     // Range: `name op value`, `value op name` or `v1 op name op v2`.
     let ops: Vec<(usize, Op, usize)> = (0..inner.len()).filter_map(|i| op_at(inner, i).map(|(o, n)| (i, o, n))).collect();
@@ -295,11 +300,11 @@ fn feature(inner: &[&Token]) -> Option<Condition> {
             let (left, right) = (&inner[..*i], &inner[i + n..]);
             if let [Token::Ident(name)] = left {
                 let (f, None) = feature_name(&name.to_ascii_lowercase())? else { return None };
-                return Some(Condition::Size(f, vec![(*op, value(right)?)]));
+                return Some(Condition::Size(f, vec![(*op, value(f, right)?)]));
             }
             if let [Token::Ident(name)] = right {
                 let (f, None) = feature_name(&name.to_ascii_lowercase())? else { return None };
-                return Some(Condition::Size(f, vec![(flip(*op), value(left)?)]));
+                return Some(Condition::Size(f, vec![(flip(*op), value(f, left)?)]));
             }
             None
         }
@@ -311,7 +316,7 @@ fn feature(inner: &[&Token]) -> Option<Condition> {
             if !same_direction {
                 return None;
             }
-            Some(Condition::Size(f, vec![(flip(*a), value(left)?), (*b, value(right)?)]))
+            Some(Condition::Size(f, vec![(flip(*a), value(f, left)?), (*b, value(f, right)?)]))
         }
         _ => None,
     }

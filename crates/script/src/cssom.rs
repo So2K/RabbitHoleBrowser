@@ -3203,11 +3203,26 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 
 // ---------------------------------------------------------------- matchMedia
 
+/// `mediaList(text)`: the serialized queries of a media query list (an
+/// empty array for an empty list).
+pub(crate) fn media_list_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    let q = rabbithole_css::parse_media_query(&text);
+    let items: Vec<Value> = q.serialize_each().iter().map(|s| Value::str(s)).collect();
+    Ok(realm.new_array_value(items))
+}
+
+/// `mediaSerialize(text)`: the serialization of a media query list.
+pub(crate) fn media_serialize_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    Ok(Value::str(&rabbithole_css::parse_media_query(&text).serialize()))
+}
+
 fn mql_matches(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let media = realm.get_str(this, "media")?;
     let media = realm.to_rust_string(media)?;
     let q = rabbithole_css::parse_media_query(&media);
-    let (w, h) = with_env(|env| env.viewport());
+    let (w, h) = with_env(|env| env.fresh_viewport());
     Ok(Value::Bool(q.evaluate(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true })))
 }
 
@@ -3219,7 +3234,8 @@ fn match_media(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let media = arg_str(realm, args, 0)?;
     let p = proto("MediaQueryList");
     let o = realm.new_object_with_proto(Some(p));
-    realm.define_property(o, "media", Value::str(media.trim()), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    let media = rabbithole_css::parse_media_query(&media).serialize();
+    realm.define_property(o, "media", Value::str(&media), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     realm.define_accessor(o, "matches", Some(mql_matches), None, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     realm.define_property(o, "onchange", Value::Null, rabbithole_js::ALL);
     Ok(Value::Object(o))

@@ -3275,6 +3275,25 @@ fn media_env(viewport: Viewport, scripting: bool) -> MediaEnv {
     MediaEnv { width: viewport.width, height: viewport.height, screen: true, scripting }
 }
 
+/// The media environment of a page. The top-level page's viewport is the
+/// screen that `device-width` and friends measure, for it and its frames.
+fn page_media_env(page: &Page, scripting: bool) -> MediaEnv {
+    if page.frame_depth == 0 {
+        rabbithole_css::media::set_device_size(Some((page.viewport.width, page.viewport.height)));
+    }
+    let mut env = media_env(page.viewport, scripting);
+    if page.frame_depth > 0 {
+        // A frame's viewport is clamped to 1px; a collapsed frame is 0.
+        if env.width <= 1.0 {
+            env.width = 0.0;
+        }
+        if env.height <= 1.0 {
+            env.height = 0.0;
+        }
+    }
+    env
+}
+
 /// The highlight pseudo-element styles needed to paint the selection and
 /// the custom highlights (`None` when nothing is highlighted).
 fn highlight_styles(doc: &Document, styles: &rabbithole_style::StyledTree, incr: &incremental::IncrementalState, state: &rabbithole_style::MatchState, base: &Url) -> Option<rabbithole_style::highlight::PaintHighlights> {
