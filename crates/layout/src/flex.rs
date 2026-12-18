@@ -579,7 +579,9 @@ impl<'a> Layouter<'a> {
                                 let inner = (lc - it.edges.pb(cross_axis) - it.margin_sum_axis(cross_axis)).max(0.0);
                                 stretch_to = Some(inner);
                             }
-                            0.0
+                            // A non-stretched item sits at the cross start,
+                            // which wrap-reverse puts at the far edge.
+                            if wrap_reverse && stretch_to.is_none() { free_cross } else { 0.0 }
                         }
                         ItemAlign::FlexStart => 0.0,
                         ItemAlign::FlexEnd => free_cross,
@@ -986,6 +988,7 @@ impl<'a> Layouter<'a> {
     /// (min-content, max-content) sizes of an item along the main axis.
     #[allow(clippy::too_many_arguments)]
     fn flex_content_sizes(&mut self, b: &mut LayoutBox, idx: usize, axis: Axis, cbw: f32, cbh: Option<f32>, stretched_cross: Option<f32>, stretch_like: bool) -> (f32, f32) {
+        let multi_line = is_multi_line(&b.style);
         let _probe = self.grid_publication.probe();
         let child = &mut b.children[idx];
         // Content suggestions and content flex bases measure the item's
@@ -1056,7 +1059,9 @@ impl<'a> Layouter<'a> {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
                 let mode = match resolve_size(child.style.width, Some(cbw), bb, edges.pb_h) {
                     Some(w) => WidthMode::Fixed(w),
-                    None if stretch_like => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
+                    // In a multi-line container the line's cross size is not
+                    // known yet: the hypothetical cross size is fit-content.
+                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
                     None => WidthMode::ShrinkToFit,
                 };
                 let cb = Cb {
@@ -1092,6 +1097,7 @@ impl<'a> Layouter<'a> {
     /// Lay out an item with its used main size; `forced_cross` stretches
     /// the cross size. Records the hypothetical cross size and baseline.
     fn layout_flex_item(&mut self, b: &mut LayoutBox, it: &mut FlexItem, axis: Axis, cbw: f32, cbh: Option<f32>, forced_cross: Option<f32>) {
+        let multi_line = is_multi_line(&b.style);
         let child = &mut b.children[it.idx];
         let cb = Cb {
             x: 0.0,
@@ -1128,7 +1134,8 @@ impl<'a> Layouter<'a> {
                     None => match resolve_size(child.style.width, Some(cbw), bb, it.edges.pb_h) {
                         Some(w) => WidthMode::Fixed(w),
                         None => {
-                            if it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
+                            // (Multi-line: the line's size decides; fit-content here.)
+                            if !multi_line && it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
                                 WidthMode::Fixed((cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0))
                             } else {
                                 WidthMode::ShrinkToFit

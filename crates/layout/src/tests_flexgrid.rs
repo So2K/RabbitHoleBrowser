@@ -1178,3 +1178,29 @@ fn flex_container_with_aspect_ratio_grows_to_its_items() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
 }
+
+#[test]
+fn flex_column_wrap_items_are_fit_content_wide_and_stretch_to_their_line() {
+    // Two lines in a short column container: the auto-width item measures
+    // fit-content (30px) for line sizing, then takes the line's stretched size.
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b><div style='width:30px;height:5px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-direction: column; flex-wrap: wrap; width: 200px; height: 10px }
+         #a { width: 10px; height: 10px; flex: none } #b { height: 10px; flex: none }",
+    );
+    let t = fx.layout();
+    // Free space 160 is shared between the two lines (10 + 30 content).
+    assert_near!(fx.by_id(&t, "b").rect.x, 90.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 110.0);
+}
+
+#[test]
+fn flex_wrap_reverse_places_fixed_size_items_at_the_far_edge_of_a_stretched_line() {
+    let fx = Fx::new(
+        "<div id=c><div id=a></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-wrap: wrap-reverse; width: 200px; height: 100px }
+         #a { width: 20px; height: 10px; flex: none }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.y, 90.0);
+}
