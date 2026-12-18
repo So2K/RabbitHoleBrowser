@@ -799,6 +799,16 @@ impl Tree {
             }
             FromContent::VideoReady => {}
             FromContent::State(state) => doc.state = state,
+            FromContent::TouchAck { seq, prevented, touch_action } => {
+                // Only the document that took the finger can answer for it.
+                #[cfg(target_os = "android")]
+                if active && self.accepts_touch_ack(Some(sender)) {
+                    app.touch_ack(seq, prevented, touch_action);
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = (seq, prevented, touch_action);
+                return;
+            }
             FromContent::SelectDropdown { node, options, rect } if active => {
                 self.open_select(app, sender, node, options, rect);
             }
