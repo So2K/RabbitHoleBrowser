@@ -54,6 +54,9 @@ fn symbol(c: &[Token]) -> Option<String> {
     match c {
         [Token::Ident(s)] if !name_extendable(s) => None,
         [Token::String(s)] | [Token::Ident(s)] => Some(s.clone()),
+        // Image symbols are valid but not drawn: they stand for nothing.
+        [Token::Url(_)] => Some(String::new()),
+        [Token::Function(f), ..] if ["url", "image", "image-set", "linear-gradient", "radial-gradient", "conic-gradient", "repeating-linear-gradient", "repeating-radial-gradient", "repeating-conic-gradient"].contains(&f.to_ascii_lowercase().as_str()) => Some(String::new()),
         _ => None,
     }
 }
