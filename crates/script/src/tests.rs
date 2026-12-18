@@ -646,6 +646,23 @@ fn class_list_style_and_attributes() {
 }
 
 #[test]
+fn box_decoration_break_is_supported_and_serialized() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        d.style.boxDecorationBreak = 'clone';
+        console.log(CSS.supports('box-decoration-break', 'clone'), CSS.supports('-webkit-box-decoration-break', 'slice'));
+        console.log(d.style.getPropertyValue('box-decoration-break'), d.style.cssText);
+    "#,
+    );
+    assert_eq!(out[0], "true true");
+    assert!(out[1].starts_with("clone box-decoration-break: clone"), "{}", out[1]);
+}
+
+#[test]
 fn events_bubbling_capture_and_default() {
     let (mut env, mut host) = setup(r#"<div id="outer"><div id="inner"><button id="btn" onclick="window.inlineRan = (window.inlineRan||0)+1">x</button></div></div>"#);
     let out = run(
