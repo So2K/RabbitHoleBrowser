@@ -1673,3 +1673,60 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
 }
+
+#[test]
+fn legacy_webkit_aliases_cascade_as_the_standard_property() {
+    let s = one("-webkit-padding-before: 3px; -webkit-padding-end: 4px; -webkit-margin-start: 5px; -webkit-margin-after: 6px");
+    assert_eq!(s.padding.top, Length::Px(3.0));
+    assert_eq!(s.padding.right, Length::Px(4.0));
+    assert_eq!(s.margin.left, Length::Px(5.0));
+    assert_eq!(s.margin.bottom, Length::Px(6.0));
+    let s = one("-webkit-border-before: 2px solid red; -webkit-border-start-width: 7px; -webkit-border-start-style: dashed");
+    assert_eq!(s.border_width.top, 2.0);
+    assert_eq!(s.border_width.left, 7.0);
+    assert_eq!(s.border_style.left, BorderStyle::Dashed);
+    let s = one("display: flex; -webkit-flex-direction: column; -webkit-column-gap: 9px; -webkit-logical-width: 30px; -webkit-max-logical-height: 40px");
+    assert_eq!(s.flex_direction, FlexDirection::Column);
+    assert_eq!(s.column_gap, Length::Px(9.0));
+    assert_eq!(s.width, Length::Px(30.0));
+    assert_eq!(s.max_height, Length::Px(40.0));
+}
+
+#[test]
+fn text_wrap_longhands_and_white_space_pairs() {
+    let s = one("text-wrap: pretty");
+    assert_eq!(s.text_wrap_style, 3);
+    assert!(!s.ws_nowrap);
+    let s = one("text-wrap: nowrap balance");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap, s.white_space), (1, true, WhiteSpace::Nowrap));
+    // The shorthand resets what it does not name.
+    let s = one("text-wrap-style: stable; text-wrap-mode: nowrap; text-wrap: wrap");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap), (0, false));
+    let s = one("text-wrap: bogus");
+    assert_eq!(s.text_wrap_style, 0);
+    // The collapse and wrap axes are independent, whatever the order.
+    let s = one("text-wrap-mode: nowrap; white-space-collapse: preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: pre; text-wrap-mode: wrap");
+    assert_eq!(s.white_space, WhiteSpace::PreWrap);
+    let s = one("white-space: wrap");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    let s = one("white-space: preserve nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: nowrap preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: break-spaces");
+    assert_eq!((s.ws_collapse, s.ws_nowrap), (3, false));
+    let s = one("white-space: collapse");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    // Invalid pairs are ignored.
+    let s = one("white-space: pre; white-space: preserve preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: pre; white-space: normal nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let (doc, t) = styled("<div style='white-space: pre-line'><span>x</span></div>", "span { white-space-collapse: inherit } div { text-wrap-mode: nowrap }");
+    let span = doc.find_element("span").unwrap();
+    assert_eq!(t.get(span).unwrap().ws_collapse, 2);
+}

@@ -90,7 +90,10 @@ fn canonical_property_name(name: String) -> String {
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
         "grid-column-gap" => "column-gap".into(),
-        _ => name,
+        _ => match rabbithole_css::legacy_alias(&name) {
+            Some(standard) => standard.into(),
+            None => name,
+        },
     }
 }
 
@@ -746,7 +749,7 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    wrap_property(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -788,7 +791,94 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
     specified_value("row-gap", c)
 }
 
+/// The `white-space` / `text-wrap` families (CSS Text 4): validated and
+/// serialized canonically (the shorthands drop initial parts).
+fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    let parts = rabbithole_style::values::components(tokens);
+    let mut words = Vec::new();
+    for part in &parts {
+        words.push(rabbithole_style::values::ident(part)?.to_ascii_lowercase());
+    }
+    if let [word] = words.as_slice() {
+        if css_wide(word) {
+            return Some(word.clone());
+        }
+    }
+    if name == "white-space" && matches!(words.as_slice(), [w] if matches!(w.as_str(), "normal" | "pre" | "pre-wrap" | "pre-line")) {
+        return Some(words[0].clone());
+    }
+    let (mut collapse, mut nowrap, mut style) = (None, None, None);
+    let mut trim = [false; 3];
+    for word in &words {
+        match word.as_str() {
+            "discard-before" | "discard-after" | "discard-inner" if name == "white-space" => {
+                let i = ["discard-before", "discard-after", "discard-inner"].iter().position(|t| t == word)?;
+                if std::mem::replace(&mut trim[i], true) {
+                    return None;
+                }
+            }
+            "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if collapse.is_none() && matches!(name, "white-space" | "white-space-collapse") => {
+                collapse = Some(word.as_str())
+            }
+            "wrap" | "nowrap" if nowrap.is_none() && matches!(name, "white-space" | "text-wrap-mode" | "text-wrap") => nowrap = Some(word == "nowrap"),
+            "auto" | "balance" | "stable" | "pretty" if style.is_none() && matches!(name, "text-wrap" | "text-wrap-style") => style = Some(word.as_str()),
+            _ => return None,
+        }
+    }
+    let single = words.len() == 1;
+    Some(match name {
+        "white-space-collapse" | "text-wrap-mode" | "text-wrap-style" => {
+            if !single {
+                return None;
+            }
+            words[0].clone()
+        }
+        "text-wrap" => match (nowrap.unwrap_or(false), style.unwrap_or("auto")) {
+            (false, "auto") => "wrap".to_string(),
+            (true, "auto") => "nowrap".to_string(),
+            (false, style) => style.to_string(),
+            (true, style) => format!("nowrap {style}"),
+        },
+        _ => {
+            if words.is_empty() {
+                return None;
+            }
+            let trimmed: Vec<&str> = ["discard-before", "discard-after", "discard-inner"].iter().zip(trim).filter(|(_, on)| *on).map(|(t, _)| *t).collect();
+            if !trimmed.is_empty() {
+                // With trimming the longhand keywords are used, initial parts omitted.
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(c) = collapse.filter(|c| *c != "collapse") {
+                    parts.push(c);
+                }
+                if nowrap == Some(true) {
+                    parts.push("nowrap");
+                }
+                parts.extend(trimmed);
+                return Some(parts.join(" "));
+            }
+            let base = match (collapse.unwrap_or("collapse"), nowrap.unwrap_or(false)) {
+                ("collapse", false) => "normal",
+                ("collapse", true) => "nowrap",
+                ("preserve", true) => "pre",
+                ("preserve", false) => "pre-wrap",
+                ("preserve-breaks", false) => "pre-line",
+                ("break-spaces", false) => "break-spaces",
+                ("preserve-breaks", true) => "preserve-breaks nowrap",
+                _ => "break-spaces nowrap",
+            };
+            base.to_string()
+        }
+    })
+}
+
+fn wrap_property(name: &str) -> bool {
+    matches!(name, "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" | "text-wrap-style")
+}
+
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if wrap_property(name) && !tokens.iter().any(|t| matches!(t, Token::Function(_))) {
+        return wrap_specified_value(name, tokens);
+    }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -2042,7 +2132,11 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let get = |l: &str| Some(computed_from_style(s, l, r, cb));
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
-        "display" => display_css(s.display).to_string(),
+        "display" => match (s.webkit_box, s.display) {
+            (true, Display::Flex) => "-webkit-box".to_string(),
+            (true, Display::InlineFlex) => "-webkit-inline-box".to_string(),
+            (_, d) => display_css(d).to_string(),
+        },
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
@@ -2219,13 +2313,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::TextAlign::Justify => "justify",
         }
         .to_string(),
-        "white-space" => match s.white_space {
-            rabbithole_style::WhiteSpace::Normal => "normal",
-            rabbithole_style::WhiteSpace::Nowrap => "nowrap",
-            rabbithole_style::WhiteSpace::Pre => "pre",
-            rabbithole_style::WhiteSpace::PreWrap => "pre-wrap",
-            rabbithole_style::WhiteSpace::BreakSpaces => "break-spaces",
-            rabbithole_style::WhiteSpace::PreLine => "pre-line",
+        "white-space" => match (s.ws_collapse, s.ws_nowrap) {
+            (0, false) => "normal",
+            (0, true) => "nowrap",
+            (1, true) => "pre",
+            (1, false) => "pre-wrap",
+            (2, false) => "pre-line",
+            (3, false) => "break-spaces",
+            (2, true) => "preserve-breaks nowrap",
+            _ => "break-spaces nowrap",
         }
         .to_string(),
         "box-sizing" => if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },

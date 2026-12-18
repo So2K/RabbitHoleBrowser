@@ -22,6 +22,50 @@ pub struct Declaration {
     pub important: bool,
 }
 
+/// The standard property a legacy `-webkit-` alias stands for (Compatibility
+/// Standard §3, as Chromium ships them): the alias parses, cascades and
+/// serializes as the standard property.
+pub fn legacy_alias(name: &str) -> Option<&'static str> {
+    if !name.starts_with("-webkit-") {
+        return None;
+    }
+    Some(match name {
+        "-webkit-flex-direction" => "flex-direction",
+        "-webkit-column-gap" => "column-gap",
+        "-webkit-margin-before" => "margin-block-start",
+        "-webkit-margin-after" => "margin-block-end",
+        "-webkit-margin-start" => "margin-inline-start",
+        "-webkit-margin-end" => "margin-inline-end",
+        "-webkit-padding-before" => "padding-block-start",
+        "-webkit-padding-after" => "padding-block-end",
+        "-webkit-padding-start" => "padding-inline-start",
+        "-webkit-padding-end" => "padding-inline-end",
+        "-webkit-border-before" => "border-block-start",
+        "-webkit-border-after" => "border-block-end",
+        "-webkit-border-start" => "border-inline-start",
+        "-webkit-border-end" => "border-inline-end",
+        "-webkit-border-before-color" => "border-block-start-color",
+        "-webkit-border-before-style" => "border-block-start-style",
+        "-webkit-border-before-width" => "border-block-start-width",
+        "-webkit-border-after-color" => "border-block-end-color",
+        "-webkit-border-after-style" => "border-block-end-style",
+        "-webkit-border-after-width" => "border-block-end-width",
+        "-webkit-border-start-color" => "border-inline-start-color",
+        "-webkit-border-start-style" => "border-inline-start-style",
+        "-webkit-border-start-width" => "border-inline-start-width",
+        "-webkit-border-end-color" => "border-inline-end-color",
+        "-webkit-border-end-style" => "border-inline-end-style",
+        "-webkit-border-end-width" => "border-inline-end-width",
+        "-webkit-logical-width" => "inline-size",
+        "-webkit-logical-height" => "block-size",
+        "-webkit-min-logical-width" => "min-inline-size",
+        "-webkit-min-logical-height" => "min-block-size",
+        "-webkit-max-logical-width" => "max-inline-size",
+        "-webkit-max-logical-height" => "max-block-size",
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct StyleRule {
     /// Shared with the nesting context and with the style engine's rule index.
@@ -1033,6 +1077,10 @@ impl<'a> Parser<'a> {
                     // Custom property names are case-sensitive
                     // (`--xhUGwc` and `--xhugwc` are different).
                     let name = if name.starts_with("--") { name.clone() } else { name.to_ascii_lowercase() };
+                    let name = match legacy_alias(&name) {
+                        Some(standard) => standard.to_string(),
+                        None => name,
+                    };
                     self.pos += 1;
                     self.skip_ws();
                     if self.peek() != Some(&Token::Colon) {

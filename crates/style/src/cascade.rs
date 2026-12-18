@@ -3232,12 +3232,33 @@ fn wide_keyword(value: &[Token]) -> Option<Wide> {
     }
 }
 
+/// `white-space: <'white-space-collapse'> || <'text-wrap-mode'>` (each at
+/// most once): the collapse keyword (0 collapse, 1 preserve, 2
+/// preserve-breaks, 3 break-spaces) and whether the mode is `nowrap`.
+fn white_space_pair(comps: &[&[Token]]) -> Option<(Option<u8>, Option<bool>)> {
+    let (mut collapse, mut nowrap) = (None, None);
+    for c in comps {
+        match values::ident(c)?.as_str() {
+            "collapse" if collapse.is_none() => collapse = Some(0),
+            "preserve" if collapse.is_none() => collapse = Some(1),
+            "preserve-breaks" if collapse.is_none() => collapse = Some(2),
+            "break-spaces" if collapse.is_none() => collapse = Some(3),
+            "wrap" if nowrap.is_none() => nowrap = Some(false),
+            "nowrap" if nowrap.is_none() => nowrap = Some(true),
+            // `white-space-trim` keywords: valid, not implemented.
+            "discard-before" | "discard-after" | "discard-inner" => {}
+            _ => return None,
+        }
+    }
+    Some((collapse, nowrap))
+}
+
 fn is_inherited(name: &str) -> bool {
     matches!(
         name,
         "color" | "font" | "font-family" | "font-size" | "font-weight" | "font-stretch" | "font-width" | "font-style" | "line-height" | "letter-spacing"
             | "word-spacing" | "text-align" | "text-underline-offset" | "text-underline-position" | "text-transform" | "text-indent"
-            | "white-space" | "list-style" | "list-style-type" | "list-style-position" | "visibility" | "cursor"
+            | "white-space" | "white-space-collapse" | "text-wrap-mode" | "text-wrap" | "list-style" | "list-style-type" | "list-style-position" | "visibility" | "cursor"
             | "border-collapse" | "border-spacing" | "direction" | "tab-size" | "word-break" | "overflow-wrap" | "word-wrap"
             | "text-shadow" | "quotes" | "pointer-events" | "user-select" | "font-variant" | "font-variant-caps" | "font-kerning"
             | "caption-side" | "empty-cells" | "list-style-image" | "text-align-last" | "hyphens" | "font-family-x"
@@ -3434,12 +3455,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.text_emphasis_right = from.text_emphasis_right;
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
-        "text-wrap-style" => to.text_wrap_balance = from.text_wrap_balance,
+        "text-wrap-style" => to.text_wrap_style = from.text_wrap_style,
         "text-autospace" => to.text_autospace = from.text_autospace,
         "wrap-inside" => to.wrap_inside_avoid = from.wrap_inside_avoid,
         "text-wrap" => {
-            to.text_wrap_balance = from.text_wrap_balance;
-            to.white_space = from.white_space;
+            to.text_wrap_style = from.text_wrap_style;
+            to.set_white_space_parts(None, Some(from.ws_nowrap));
         }
         "font-synthesis" => {
             to.font_synthesis_style = from.font_synthesis_style;
@@ -3495,7 +3516,13 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.text_indent = from.text_indent;
             to.text_indent_flags = from.text_indent_flags;
         }
-        "white-space" => to.white_space = from.white_space,
+        "white-space" => {
+            to.white_space = from.white_space;
+            to.ws_collapse = from.ws_collapse;
+            to.ws_nowrap = from.ws_nowrap;
+        }
+        "white-space-collapse" => to.set_white_space_parts(Some(from.ws_collapse), None),
+        "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
         "vertical-align" => to.vertical_align = from.vertical_align,
         "list-style" => {
             to.list_style_type = from.list_style_type;
@@ -4568,7 +4595,7 @@ const SINGLE_VALUE: &[&str] = &[
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-top-color",
     "border-right-color", "border-bottom-color", "border-left-color", "box-sizing", "top", "right", "bottom", "left",
     "color", "background-color", "opacity", "font-weight", "line-height", "letter-spacing", "word-spacing",
-    "text-align", "white-space", "vertical-align", "list-style-type",
+    "text-align", "vertical-align", "list-style-type",
     "list-style-position", "overflow-x", "overflow-y", "visibility", "z-index", "font-size",
     "border-collapse", "table-layout", "caption-side", "empty-cells",
 ];
@@ -5328,37 +5355,54 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "white-space" => {
-            if let Some(kw) = values::ident(c0) {
-                style.white_space = match kw.as_str() {
+            if comps.len() > 1 {
+                // `<'white-space-collapse'> || <'text-wrap-mode'>`
+                let Some((collapse, nowrap)) = white_space_pair(&comps) else { return };
+                style.set_white_space_parts(Some(collapse.unwrap_or(0)), Some(nowrap.unwrap_or(false)));
+            } else if let Some(kw) = values::ident(c0) {
+                let ws = match kw.as_str() {
                     "normal" => WhiteSpace::Normal,
                     "nowrap" => WhiteSpace::Nowrap,
                     "pre" => WhiteSpace::Pre,
                     "pre-wrap" => WhiteSpace::PreWrap,
                     "break-spaces" => WhiteSpace::BreakSpaces,
                     "pre-line" => WhiteSpace::PreLine,
-                    _ => return,
+                    _ => {
+                        // `<'white-space-collapse'> || <'text-wrap-mode'>`
+                        let Some((collapse, nowrap)) = white_space_pair(&comps) else { return };
+                        style.set_white_space_parts(Some(collapse.unwrap_or(0)), Some(nowrap.unwrap_or(false)));
+                        return;
+                    }
                 };
+                let (collapse, nowrap) = ws.parts();
+                style.set_white_space_parts(Some(collapse), Some(nowrap));
             }
         }
         "text-wrap" | "text-wrap-mode" => {
-            if name == "text-wrap" {
-                // The shorthand resets text-wrap-style.
-                style.text_wrap_balance = comps.iter().any(|c| values::is_ident(c, "balance"));
-            }
-            for kw in comps.iter().filter_map(|c| values::ident(c)) {
+            // text-wrap: <'text-wrap-mode'> || <'text-wrap-style'>
+            let (mut mode, mut wrap_style) = (None, None);
+            let longhand = name == "text-wrap-mode";
+            for c in &comps {
+                let Some(kw) = values::ident(c) else { return };
                 match kw.as_str() {
-                    "nowrap" => {
-                        if style.white_space == WhiteSpace::Normal {
-                            style.white_space = WhiteSpace::Nowrap;
-                        }
-                    }
-                    "wrap" => {
-                        if style.white_space == WhiteSpace::Nowrap {
-                            style.white_space = WhiteSpace::Normal;
-                        }
-                    }
-                    _ => {}
+                    "wrap" if mode.is_none() => mode = Some(false),
+                    "nowrap" if mode.is_none() => mode = Some(true),
+                    "auto" if !longhand && wrap_style.is_none() => wrap_style = Some(0),
+                    "balance" if !longhand && wrap_style.is_none() => wrap_style = Some(1),
+                    "stable" if !longhand && wrap_style.is_none() => wrap_style = Some(2),
+                    "pretty" if !longhand && wrap_style.is_none() => wrap_style = Some(3),
+                    _ => return,
                 }
+            }
+            if longhand && comps.len() != 1 {
+                return;
+            }
+            if !longhand {
+                // The shorthand resets the longhands it does not name.
+                style.text_wrap_style = wrap_style.unwrap_or(0);
+                style.set_white_space_parts(None, Some(mode.unwrap_or(false)));
+            } else if let Some(nowrap) = mode {
+                style.set_white_space_parts(None, Some(nowrap));
             }
         }
         "vertical-align" => {
@@ -5635,6 +5679,7 @@ fn clear_font_oblique(style: &mut ComputedStyle) {
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
+    let name = rabbithole_css::legacy_alias(name).unwrap_or(name);
     if has_call(value) {
         return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value));
     }
