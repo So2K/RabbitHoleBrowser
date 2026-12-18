@@ -1137,6 +1137,7 @@ impl Engine {
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);
         self.scroll_anchoring(page);
+        self.resnap_after_layout(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }

@@ -2129,6 +2129,9 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// Layout count and snap signatures at the last re-snap check.
+    pub(crate) snap_layouts: u64,
+    pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
@@ -2577,6 +2580,8 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            snap_layouts: 0,
+            snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,

@@ -5,6 +5,7 @@
 
 use crate::{scrolling_area, Page};
 use rabbithole_dom::NodeId;
+use std::hash::{Hash, Hasher};
 use rabbithole_style::props::keyword_props;
 use rabbithole_style::{ComputedStyle, Direction, Position};
 
@@ -111,10 +112,55 @@ impl crate::Engine {
     /// Where a script scroll of `node` (`None`: the viewport) to `to`
     /// lands once snapped.
     pub(crate) fn snap_position(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> (f32, f32) {
-        self.snap_position_inner(page, node, to).unwrap_or(to)
+        self.snap_compute(page, node, to).map_or(to, |(_, pos)| pos)
     }
 
-    fn snap_position_inner(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> Option<(f32, f32)> {
+    /// Re-snap the mandatory snap containers whose snap positions changed
+    /// since the last layout checked (a resize, content added): their
+    /// offset moves to the closest new snap position. Scrolling alone does
+    /// not change snap positions, so a user scroll is never pulled back.
+    pub(crate) fn resnap_after_layout(&self, page: &mut Page) {
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if page.snap_layouts == layouts {
+            return;
+        }
+        page.snap_layouts = layouts;
+        let mut containers: Vec<Option<NodeId>> = Vec::new();
+        if page.doc.html_element().and_then(|h| page.styles.get(h)).and_then(|s| snap_type(s)).is_some_and(|t| t.2) {
+            containers.push(None);
+        }
+        collect_containers(&page.layout.root, &mut containers);
+        let mut seen: Vec<(Option<NodeId>, u64)> = Vec::new();
+        for c in containers {
+            let cur = match c {
+                None => page.page_scroll,
+                Some(n) => match self.element_scroll(page, n) {
+                    Some((o, _)) => o,
+                    None => continue,
+                },
+            };
+            let Some((sig, pos)) = self.snap_compute(page, c, cur) else { continue };
+            let known = page.snap_sigs.iter().find(|(k, _)| *k == c).map(|(_, v)| *v);
+            seen.push((c, sig));
+            if known == Some(sig) || pos == cur {
+                continue;
+            }
+            match c {
+                None => {
+                    page.page_scroll = pos;
+                    page.requested_scroll = Some(pos);
+                    page.scroll_anchored = true;
+                    page.script.scroll_event_pending = true;
+                    page.incr.dl_dirty = true;
+                }
+                Some(n) => self.apply_scroll_offset(page, n, pos),
+            }
+        }
+        page.snap_sigs = seen;
+    }
+
+    /// The signature of a container's snap positions and where `to` lands.
+    fn snap_compute(&self, page: &Page, node: Option<NodeId>, to: (f32, f32)) -> Option<(u64, (f32, f32))> {
         let html = page.doc.html_element()?;
         let (style, port, origin, offset, max, scan_root) = match node {
             None => {
@@ -170,9 +216,29 @@ impl crate::Engine {
         }
         let dx = to.0.clamp(0.0, max.0);
         let dy = to.1.clamp(0.0, max.1);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for v in [port_w, port_h, pl, pt, max.0, max.1] {
+            v.to_bits().hash(&mut hasher);
+        }
+        for list in [&xs, &ys] {
+            for a in list.iter() {
+                (a.lo.to_bits(), a.hi.to_bits(), a.align as u8).hash(&mut hasher);
+            }
+        }
+        let sig = hasher.finish();
         let nx = if snap_x { snap_axis(dx, max.0, port_w, pl, &xs, mandatory) } else { dx };
         let ny = if snap_y { snap_axis(dy, max.1, port_h, pt, &ys, mandatory) } else { dy };
-        Some((nx, ny))
+        Some((sig, (nx, ny)))
+    }
+}
+
+/// The scroll containers under `b` with a mandatory `scroll-snap-type`.
+fn collect_containers(b: &rabbithole_layout::LayoutBox, out: &mut Vec<Option<NodeId>>) {
+    if b.scroll_container && b.node.is_some() && snap_type(&b.style).is_some_and(|t| t.2) {
+        out.push(b.node);
+    }
+    for c in &b.children {
+        collect_containers(c, out);
     }
 }
 
