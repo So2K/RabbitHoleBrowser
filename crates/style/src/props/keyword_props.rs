@@ -301,6 +301,13 @@ pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
     Some(list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map_or_else(|| p.initial.to_string(), |(_, v)| v.to_string()))
 }
 
+/// The computed value of `name` when the element declares a value other
+/// than the initial one (no allocation), `None` otherwise.
+pub fn declared<'a>(style: &'a ComputedStyle, name: &str) -> Option<&'a str> {
+    let i = index(canonical(name))?;
+    list(style, PROPS[i as usize].inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| &**v)
+}
+
 /// The names of these properties.
 pub fn names() -> impl Iterator<Item = &'static str> {
     PROPS.iter().map(|p| p.name)
