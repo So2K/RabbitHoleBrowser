@@ -304,7 +304,7 @@ pub struct App {
     #[cfg(not(target_os = "android"))]
     pub(crate) present_damage: present_damage::DamageTracker,
     /// The desktop GPU presenter (`RH_GPU=1`; macOS and Linux).
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(not(target_os = "android"))]
     pub(crate) gpu_desktop: gpu::desktop::Desktop,
     /// Android: window buffer size last set on `surface`.
     #[cfg(target_os = "android")]
@@ -495,7 +495,7 @@ impl App {
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
             present_damage: Default::default(),
-            #[cfg(all(unix, not(target_os = "android")))]
+            #[cfg(not(target_os = "android"))]
             gpu_desktop: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,

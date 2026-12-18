@@ -38,9 +38,9 @@ pub mod tile_cache;
 #[cfg(test)]
 mod oracle;
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 pub mod host;
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(not(target_os = "android"))]
 pub mod desktop;
 #[cfg(target_os = "android")]
 mod egl;
