@@ -1797,7 +1797,7 @@ fn apply_declarations(
             let unset = || vec![Token::Ident("unset".into())];
             let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
             let value = match substitute_vars(&m.decl.value, vars, 0) {
-                Some(v) if uses_var && supports_declaration(&m.decl.name, &v) == Some(false) => unset(),
+                Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
                 None if uses_var => unset(),
                 None => continue,
