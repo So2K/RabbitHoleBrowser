@@ -2752,12 +2752,13 @@ fn bfc_with_negative_margin_too_wide_for_the_space_beside_a_float_goes_below() {
 }
 
 #[test]
-fn bfc_with_positive_margin_still_shrinks_beside_a_float() {
+fn bfc_with_a_small_margin_next_to_a_float_starts_at_the_float() {
     let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:5px;height:15px'></div></div>";
     let fx = Fixture::new(html, "body{margin:0}");
     let t = fx.layout();
     let n = fx.find(&t, "div")[2];
-    assert!(n.rect.y < 0.01 && (n.rect.x - 19.0).abs() < 0.01 && (n.rect.w - 11.0).abs() < 0.01, "{:?}", n.rect);
+    // The margin falls within the float's space, which absorbs it.
+    assert!(n.rect.y < 0.01 && (n.rect.x - 14.0).abs() < 0.01 && (n.rect.w - 16.0).abs() < 0.01, "{:?}", n.rect);
 }
 
 #[test]

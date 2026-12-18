@@ -385,24 +385,42 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
         // The used margins of a sized box absorb the rest of the
         // containing block; next to floats only its own margins count.
         let (sml, smr) = (style.margin.left.resolve(cbw).unwrap_or(0.0), style.margin.right.resolve(cbw).unwrap_or(0.0));
-        // (The margin at the inline end of a box that fits otherwise does not
-        // push it down: its margin box may overlap the float's.)
-        let outer = content_w + pb_h + if style.direction == rabbithole_style::Direction::Rtl { smr } else { sml };
-        // Negative inline margins cannot pull the border box over a float:
-        // they count as zero, and set a lower bound on the border box
-        // (it cannot be narrower than they are negative) that must fit.
-        let neg = ml + mr < 0.0;
-        let (eml, emr) = if neg { (ml.max(0.0), mr.max(0.0)) } else { (ml, mr) };
-        let room = r - l - eml - emr;
-        let fits = room > 0.0 && (!neg || room + 0.01 >= -(ml + mr));
+        // A negative margin on the side of a float cannot pull the border
+        // box over it: it counts as zero, and sets a lower bound on the
+        // border box (it cannot be narrower than the margin is negative)
+        // that must fit beside the float.
+        let (left_float, right_float) = (l > cb.x, r < cb.x + cb.width);
+        let eml = if left_float { sml.max(0.0) } else { sml };
+        let emr = if right_float { smr.max(0.0) } else { smr };
+        let bound = -((if left_float { sml.min(0.0) } else { 0.0 }) + (if right_float { smr.min(0.0) } else { 0.0 }));
+        // The border box sits at its margin from the containing block's
+        // edge, but not over a float: a margin that falls within the float's
+        // space is absorbed by it (the margin boxes may overlap).
+        let left_edge = if left_float { l.max(cb.x + eml) } else { cb.x + eml };
+        let right_edge = if right_float { r.min(cb.x + cb.width - emr) } else { cb.x + cb.width - emr };
+        let room = right_edge - left_edge;
+        let fits = room > 0.0 && room + 0.01 >= bound;
         if (style.width.is_auto() || rabbithole_style::is_stretch(style.width)) && (fits || bfc.next_y(y).is_none()) {
             // (No room at all beside the floats: further down.)
             content_w = (room - pb_h).max(0.0);
-            x = l + eml;
+            x = left_edge;
             break;
-        } else if outer <= r - l + 0.01 {
+        }
+        let rtl = style.direction == rabbithole_style::Direction::Rtl;
+        let outer = content_w + pb_h;
+        let no_auto = !style.margin.left.is_auto() && !style.margin.right.is_auto();
+        if no_auto {
+            // (The margin at the inline end of a box that fits otherwise does
+            // not push it down.)
+            let start = if rtl { right_edge - outer } else { left_edge };
+            let end = start + outer;
+            if start >= l - 0.01 && end <= r + 0.01 {
+                x = start;
+                break;
+            }
+        } else if outer + if rtl { smr } else { sml } <= r - l + 0.01 {
             // Auto margins share the space left beside the floats.
-            let free = r - l - outer;
+            let free = r - l - outer - sml - smr;
             x = match (style.margin.left.is_auto(), style.margin.right.is_auto()) {
                 (true, true) => l + free / 2.0,
                 (true, false) => l + free,
