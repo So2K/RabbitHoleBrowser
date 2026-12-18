@@ -1328,3 +1328,13 @@ fn grid_safe_center_keeps_an_overflowing_item_at_the_start() {
     assert_near!(fx.by_id(&t, "b").rect.x, -15.0);
     assert_near!(fx.by_id(&t, "b").rect.y - fx.by_id(&t, "h").rect.y, -15.0);
 }
+
+#[test]
+fn flex_percent_height_in_a_nested_auto_height_column_container_is_auto() {
+    let fx = Fx::new(
+        "<div class=c><div class=c><div id=a></div><div id=b></div></div></div>",
+        "body { margin: 0 } .c { display: flex; flex-direction: column } #a { height: 100px; width: 100px } #b { height: 50% }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "b").rect.h, 0.0);
+}

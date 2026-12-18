@@ -984,7 +984,10 @@ impl<'a> Layouter<'a> {
             cross_hyp: 0.0,
             stretches: stretch_like,
             must_relayout: false,
-            main_definite: basis.is_some() || transferred.is_some() || !matches!(b.children[idx].formatting, crate::tree::Formatting::Block | crate::tree::Formatting::Inline),
+            // (Flex and grid containers as items of a column container of
+            // indefinite height are no more definite than blocks: their
+            // percentage children resolve as auto.)
+            main_definite: basis.is_some() || transferred.is_some() || (!matches!(b.children[idx].formatting, crate::tree::Formatting::Block | crate::tree::Formatting::Inline) && (axis == Axis::Row || cbh.is_some())),
             cross_auto,
             auto_free: 0.0,
             align,
