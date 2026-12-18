@@ -3074,7 +3074,7 @@ fn websocket_over_network_client() {
           if (++n === 2) ws.close(1000, 'bye');
         }};
         ws.onerror = () => console.log('error');
-        ws.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, ws.readyState, e instanceof CloseEvent);
+        ws.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, ws.readyState, e instanceof CloseEvent, e.isTrusted);
         "#
     );
     let mut out = run(&mut env, &mut host, &src);
@@ -3095,7 +3095,7 @@ fn websocket_over_network_client() {
             "open 1 chat".to_string(),
             "message hello ws://127.0.0.1:".to_string() + &port.to_string(),
             "message 1,2,3 ws://127.0.0.1:".to_string() + &port.to_string(),
-            "close 1000 bye true 3 true".to_string(),
+            "close 1000 bye true 3 true true".to_string(),
         ]
     );
 }
