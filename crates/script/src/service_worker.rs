@@ -617,7 +617,7 @@ pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Rec
 pub(crate) fn intercept_blocking(request: &Request) -> Option<Result<crate::fetch::FetchReply, String>> {
     let (rx, token) = intercept_fetch(request)?;
     let registry = ServiceWorkerRegistry(context().registry.upgrade()?);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match rx.try_recv() {
             Ok(result) => return Some(result),
