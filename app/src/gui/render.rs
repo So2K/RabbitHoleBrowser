@@ -50,7 +50,7 @@ impl App {
         // Android: the present thread copies the canvas into the window
         // buffer. Otherwise (or after it failed) the UI does it below.
         #[cfg(target_os = "android")]
-        let threaded = perf::fast_path() && super::android_present::threaded() && self.presenter.available() && !self.presenter.take_failed();
+        let threaded = (perf::fast_path() || super::gpu::enabled()) && super::android_present::threaded() && self.presenter.available() && !self.presenter.take_failed();
         #[cfg(target_os = "android")]
         if !self.presenter.begin(&mut self.canvas, threaded, redraw_soon) {
             return;
@@ -167,7 +167,7 @@ impl App {
         #[cfg(target_os = "android")]
         {
             use rabbithole_engine::script::perf;
-            if perf::fast_path() && super::android_present::threaded() && self.presenter.available() {
+            if (perf::fast_path() || super::gpu::enabled()) && super::android_present::threaded() && self.presenter.available() {
                 return self.presenter.begin(&mut self.canvas, true, redraw_soon);
             }
         }
