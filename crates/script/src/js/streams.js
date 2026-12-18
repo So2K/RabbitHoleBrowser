@@ -42,6 +42,12 @@
   const promiseReject = (e) => apply(PReject, Promise, [e]);
   const noop = () => {};
   const newCap = () => {
+    const cap = { promise: undefined, resolve: undefined, reject: undefined };
+    cap.promise = new Promise((res, rej) => { cap.resolve = res; cap.reject = rej; });
+    return cap;
+  };
+  // Writer promises need to know whether they were already settled.
+  const newTrackedCap = () => {
     const cap = { promise: undefined, resolve: undefined, reject: undefined, settled: false };
     cap.promise = new Promise((res, rej) => {
       cap.resolve = (v) => { cap.settled = true; res(v); };
@@ -281,6 +287,16 @@
     readerGenericInitialize(reader, stream);
   }
 
+  // The public read() request: one object with prototype methods instead of
+  // three closures and a capability per call.
+  class PromiseReadRequest {
+    constructor() {
+      this.promise = new Promise((res, rej) => { this.res = res; this.rej = rej; });
+    }
+    chunkSteps(chunk) { this.res({ value: chunk, done: false }); }
+    closeSteps(chunk) { this.res({ value: chunk, done: true }); }
+    errorSteps(e) { this.rej(e); }
+  }
   // Internal reads (used by pipeTo, tee, async iteration and the body hooks)
   // never resolve a promise with a result object that page code could patch.
   function readInternal(reader) {
@@ -872,10 +888,14 @@
     if (c.pulling) { c.pullAgain = true; return; }
     c.pulling = true;
     const pullPromise = c.pullAlgorithm();
-    uponPromise(pullPromise, () => {
-      c.pulling = false;
-      if (c.pullAgain) { c.pullAgain = false; dcCallPullIfNeeded(controller); }
-    }, (e) => defaultControllerError(controller, e));
+    if (c.onPulled === undefined) {
+      c.onPulled = () => {
+        c.pulling = false;
+        if (c.pullAgain) { c.pullAgain = false; dcCallPullIfNeeded(controller); }
+      };
+      c.onPullFailed = (e) => defaultControllerError(controller, e);
+    }
+    uponPromise(pullPromise, c.onPulled, c.onPullFailed);
   }
   function dcClearAlgorithms(c) {
     c.pullAlgorithm = undefined;
@@ -990,10 +1010,14 @@
     if (c.pulling) { c.pullAgain = true; return; }
     c.pulling = true;
     const pullPromise = c.pullAlgorithm();
-    uponPromise(pullPromise, () => {
-      c.pulling = false;
-      if (c.pullAgain) { c.pullAgain = false; byteControllerCallPullIfNeeded(controller); }
-    }, (e) => byteControllerError(controller, e));
+    if (c.onPulled === undefined) {
+      c.onPulled = () => {
+        c.pulling = false;
+        if (c.pullAgain) { c.pullAgain = false; byteControllerCallPullIfNeeded(controller); }
+      };
+      c.onPullFailed = (e) => byteControllerError(controller, e);
+    }
+    uponPromise(pullPromise, c.onPulled, c.onPullFailed);
   }
   function bcClearAlgorithms(c) {
     c.pullAlgorithm = undefined;
@@ -1385,13 +1409,9 @@
       const s = slotOf(this, 'DR');
       if (!s) return promiseReject(notBranded('read'));
       if (s.stream === undefined) return promiseReject(new TypeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
-      const cap = newCap();
-      defaultReaderRead(this, {
-        chunkSteps: (chunk) => cap.resolve({ value: chunk, done: false }),
-        closeSteps: () => cap.resolve({ value: undefined, done: true }),
-        errorSteps: (e) => cap.reject(e),
-      });
-      return cap.promise;
+      const request = new PromiseReadRequest();
+      defaultReaderRead(this, request);
+      return request.promise;
     }
     releaseLock() {
       const s = slotOf(this, 'DR');
@@ -1435,13 +1455,9 @@
         return promiseReject(new RangeError("Failed to execute 'read' on 'ReadableStreamBYOBReader': options.min must be less than or equal to view's byteLength."));
       }
       if (s.stream === undefined) return promiseReject(new TypeError('This readable stream reader has been released and cannot be used to read from its previous owner stream'));
-      const cap = newCap();
-      byobReaderRead(this, view, min, {
-        chunkSteps: (chunk) => cap.resolve({ value: chunk, done: false }),
-        closeSteps: (chunk) => cap.resolve({ value: chunk, done: true }),
-        errorSteps: (e) => cap.reject(e),
-      });
-      return cap.promise;
+      const request = new PromiseReadRequest();
+      byobReaderRead(this, view, min, request);
+      return request.promise;
     }
     releaseLock() {
       const s = slotOf(this, 'BYOBR');
@@ -1639,7 +1655,7 @@
     const st = stream[S];
     const writer = st.writer;
     if (writer !== undefined && backpressure !== st.backpressure) {
-      if (backpressure) writer[S].ready = newCap();
+      if (backpressure) writer[S].ready = newTrackedCap();
       else writer[S].ready.resolve(undefined);
     }
     st.backpressure = backpressure;
@@ -1653,25 +1669,25 @@
     stream[S].writer = writer;
     const state = stream[S].state;
     if (state === 'writable') {
-      w.ready = newCap();
+      w.ready = newTrackedCap();
       if (!wsCloseQueuedOrInFlight(stream) && stream[S].backpressure) { /* pending */ } else w.ready.resolve(undefined);
-      w.closed = newCap();
+      w.closed = newTrackedCap();
     } else if (state === 'erroring') {
-      w.ready = newCap();
+      w.ready = newTrackedCap();
       w.ready.reject(stream[S].storedError);
       setHandled(w.ready.promise);
-      w.closed = newCap();
+      w.closed = newTrackedCap();
     } else if (state === 'closed') {
-      w.ready = newCap();
+      w.ready = newTrackedCap();
       w.ready.resolve(undefined);
-      w.closed = newCap();
+      w.closed = newTrackedCap();
       w.closed.resolve(undefined);
     } else {
       const storedError = stream[S].storedError;
-      w.ready = newCap();
+      w.ready = newTrackedCap();
       w.ready.reject(storedError);
       setHandled(w.ready.promise);
-      w.closed = newCap();
+      w.closed = newTrackedCap();
       w.closed.reject(storedError);
       setHandled(w.closed.promise);
     }
@@ -1985,10 +2001,8 @@
   function tdcPerformTransform(controller, chunk) {
     const c = controller[S];
     const transformPromise = c.transformAlgorithm(chunk);
-    return uponPromise(transformPromise, undefined, (r) => {
-      tsError(c.stream, r);
-      throw r;
-    });
+    if (c.onTransformFailed === undefined) c.onTransformFailed = (r) => { tsError(c.stream, r); throw r; };
+    return uponPromise(transformPromise, undefined, c.onTransformFailed);
   }
   function tdcTerminate(controller) {
     const stream = controller[S].stream;
