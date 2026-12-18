@@ -741,6 +741,11 @@ impl rabbithole_script::focus::FocusContext for FocusInput<'_> {
 
 impl Engine {
     pub(crate) fn dispatch_into(&self, page: &mut Page, out: &mut ScriptOutcome, target: NodeId, ty: &str, init: EventInit) -> bool {
+        let init = if page.pointer.touch_compat && matches!(ty, "click" | "auxclick" | "contextmenu") {
+            crate::touch::touch_click_init(init, page.pointer.touch.last_pointer_id.max(2))
+        } else {
+            init
+        };
         if !page.doc.is_connected(target) {
             return false;
         }
@@ -1090,7 +1095,12 @@ impl Engine {
         if page.pointer.touch_compat {
             let hover = Some(target);
             self.silent_hover(page, &mut out, hover);
-            self.compat_mouse_move(page, &mut out, target, x, y, m);
+            if page.pointer.touch.pointerdown_prevented {
+                page.pointer.suppress_mouse = true;
+                prevented = true;
+            } else {
+                self.compat_mouse_move(page, &mut out, target, x, y, m);
+            }
         } else if self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
             prevented = true;
