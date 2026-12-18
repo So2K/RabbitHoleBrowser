@@ -51,6 +51,18 @@ pub fn tiles_enabled() -> bool {
     })
 }
 
+/// Are children and video composed in patches over the GPU page? On by
+/// default; `RH_GPU_PATCH=0` or `debug.rabbithole.gpu_patch=0` sends frames
+/// with either to the CPU compose path (a measurement arm).
+pub fn patches_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("RH_GPU_PATCH").ok();
+        let prop = super::policy::android_property("debug.rabbithole.gpu_patch");
+        super::policy::parse_explicit(env.as_deref()).or_else(|| super::policy::parse_explicit(prop.as_deref())).unwrap_or(true)
+    })
+}
+
 /// The texture budget (`RH_GPU_TILE_MB` / `debug.rabbithole.gpu_tile_mb`).
 pub fn cache_config() -> CacheConfig {
     static CFG: OnceLock<CacheConfig> = OnceLock::new();
@@ -179,11 +191,36 @@ impl App {
         let all = patch::merge(embeds.into_iter().chain(video).map(|r| patch::pixels_of(r, area_px)).collect());
         // A child frame without a pixel in view needs no patch (and a child
         // that has none yet leaves its marker, as on the CPU).
-        let ok = patch::within_budget(&all, area_px);
+        let ok = patches_enabled() && patch::within_budget(&all, area_px);
         if ok {
             (all, true, true, en, vn)
         } else {
             (Vec::new(), en == 0, vn == 0, 0, 0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(patches: Vec<IRect>) -> SceneJob {
+        SceneJob { plan: cpu_plan((700, 900), IRect::new(0, 40, 700, 800), CpuReason::NoFrame), epoch: 0, patches }
+    }
+
+    #[test]
+    fn the_damage_of_the_patches_is_their_bounds() {
+        assert!(job(Vec::new()).patch_damage().is_none());
+        let d = job(vec![IRect::new(300, 400, 200, 150), IRect::new(10, 100, 20, 20)]).patch_damage().unwrap();
+        assert_eq!((d.x, d.y, d.w, d.h), (10, 100, 490, 450));
+    }
+
+    #[test]
+    fn paths_count_the_patches_next_to_the_gpu_frames() {
+        let _ = take_paths();
+        count_path(None);
+        count_patch("patch-video");
+        count_path(Some(CpuReason::Embeds));
+        assert_eq!(take_paths(), "embeds=1,gpu-tiles=1,patch-video=1");
     }
 }
