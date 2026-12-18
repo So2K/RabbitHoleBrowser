@@ -1233,3 +1233,31 @@ fn flex_border_box_image_with_only_a_height_keeps_that_border_box_height() {
     assert_near!(fx.by_id(&t, "a").rect.w, 32.0);
     assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
 }
+
+#[test]
+fn flex_intrinsic_width_uses_the_flex_fraction_of_zero_basis_items() {
+    // Both items have a zero flex basis and equal grow factors: the
+    // container is as wide as twice the largest contribution.
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "body { margin: 0 } #c { display: inline-flex }
+         #a { width: 100px; flex: 1 1 0px; height: 10px } #b { width: 40px; flex: 1 1 0px; height: 10px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 200.0);
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 100.0);
+}
+
+#[test]
+fn flex_min_content_width_scales_fractions_by_small_grow_factors() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:100px'></div></div><div id=b><div style='width:100px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; width: min-content; height: 20px }
+         #a { flex: 0.1 1 200px; width: 500px } #b { flex: 0.1 0 100px; width: 200px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 330.0);
+    assert_near!(fx.by_id(&t, "a").rect.w, 203.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 103.0);
+}

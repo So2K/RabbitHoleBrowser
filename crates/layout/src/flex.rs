@@ -1344,6 +1344,7 @@ impl<'a> Layouter<'a> {
         // length that fits the items in that many lines.
         let balanced_count = style.flex_line_count.filter(|_| row && wraps && style.flex_wrap_balance);
         let mut contributions: Vec<f32> = Vec::new();
+        let mut fractions: Vec<FlexFraction> = Vec::new();
         for c in &mut b.children {
             // (Collapsed items take no main size, nor gaps.)
             if !c.is_in_flow() || (row && c.style.visibility_collapse) {
@@ -1369,18 +1370,24 @@ impl<'a> Layouter<'a> {
             }
             let (mut cmin, mut cmax) = self.intrinsic(c);
             self.intrinsic_forced_h = None;
+            let mut lo_hi = (0.0f32, f32::INFINITY);
             if row {
-                if let Length::Px(basis) = c.style.flex_basis {
-                    let pb = crate::block::horizontal_extras(&c.style, 0.0);
-                    let border_box = c.style.box_sizing == BoxSizing::BorderBox;
-                    let min = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
-                    let max = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(min);
-                    let inner = if border_box { (basis - pb).max(0.0) } else { basis };
-                    let inner = inner.clamp(min, max);
-                    cmax = cmax.max(inner);
-                    // An item that cannot shrink keeps its flex basis.
-                    cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
-                }
+                let pb = crate::block::horizontal_extras(&c.style, 0.0);
+                let border_box = c.style.box_sizing == BoxSizing::BorderBox;
+                let lo = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
+                let hi = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(lo);
+                let base = match c.style.flex_basis {
+                    Length::Px(basis) => Some(if border_box { (basis - pb).max(0.0) } else { basis }),
+                    _ => None,
+                };
+                lo_hi = (lo, hi);
+                fractions.push(FlexFraction { min: cmin, max: cmax, extras: ex, base, grow: c.style.flex_grow, shrink: c.style.flex_shrink, lo, hi });
+            }
+            if let Some(inner) = fractions.last().filter(|_| row).and_then(|f| f.base) {
+                let inner = inner.clamp(lo_hi.0, lo_hi.1);
+                cmax = cmax.max(inner);
+                // An item that cannot shrink keeps its flex basis.
+                cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
             }
             if balanced_count.is_some() {
                 contributions.push(cmax + ex);
@@ -1407,6 +1414,15 @@ impl<'a> Layouter<'a> {
         }
         if balanced_count.is_some() && contributions.len() > 1 {
             max = balanced_width(&contributions, gap, f32::INFINITY, balanced_count).max(min);
+        }
+        // Items with a definite flex basis size the container through the
+        // flex fraction (Flex §9.9.1); the other bases are their contents'.
+        if row && balanced_count.is_none() && fractions.iter().any(|f| f.base.is_some()) {
+            let g = gap * count.saturating_sub(1) as f32;
+            max = flex_fraction_size(&fractions, true) + g;
+            if !wraps {
+                min = flex_fraction_size(&fractions, false) + g;
+            }
         }
         (min, max)
     }
@@ -1496,6 +1512,66 @@ impl<'a> Layouter<'a> {
 
 /// Whether a flex container is multi-line (`-webkit-box` does not
 /// balance lines).
+/// One row item's data for the intrinsic flex fraction (inner sizes).
+struct FlexFraction {
+    min: f32,
+    max: f32,
+    extras: f32,
+    base: Option<f32>,
+    grow: f32,
+    shrink: f32,
+    lo: f32,
+    hi: f32,
+}
+
+/// Flex §9.9.1: the intrinsic main size of a row container from its items'
+/// min- or max-content contributions, flexed with the chosen flex fraction.
+fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
+    struct Row {
+        base: f32,
+        grow: f32,
+        scaled_shrink: f32,
+        fraction: f32,
+    }
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|f| {
+            let base = f.base.unwrap_or(f.max);
+            let mut contribution = if use_max { f.max } else { f.min };
+            if f.grow == 0.0 {
+                contribution = contribution.min(base);
+            }
+            if f.shrink == 0.0 {
+                contribution = contribution.max(base);
+            }
+            let contribution = contribution.clamp(f.lo, f.hi);
+            let diff = contribution - base;
+            let scaled_shrink = f.shrink * base;
+            let scale = |d: f32, factor: f32| if factor > 1.0 { d / factor } else { d * factor };
+            let fraction = if diff > 0.0 { scale(diff, f.grow) } else if diff < 0.0 { scale(diff, scaled_shrink) } else { 0.0 };
+            Row { base, grow: f.grow, scaled_shrink, fraction }
+        })
+        .collect();
+    let mut chosen = rows.iter().map(|r| r.fraction).fold(f32::NEG_INFINITY, f32::max);
+    if !chosen.is_finite() {
+        chosen = 0.0;
+    }
+    let sum_grow: f32 = rows.iter().map(|r| r.grow).sum();
+    let sum_shrink: f32 = rows.iter().map(|r| r.scaled_shrink).sum();
+    if chosen > 0.0 && sum_grow < 1.0 && sum_grow > 0.0 {
+        chosen /= sum_grow;
+    } else if chosen < 0.0 && sum_shrink < 1.0 {
+        chosen *= sum_shrink;
+    }
+    rows.iter()
+        .zip(items)
+        .map(|(r, f)| {
+            let flex = if chosen > 0.0 { r.grow * chosen } else if chosen < 0.0 { r.scaled_shrink * chosen } else { 0.0 };
+            (r.base + flex).clamp(f.lo, f.hi).max(0.0) + f.extras
+        })
+        .sum()
+}
+
 fn is_multi_line(style: &ComputedStyle) -> bool {
     style.flex_wrap != FlexWrap::NoWrap && !(style.webkit_box && style.flex_wrap_balance)
 }
