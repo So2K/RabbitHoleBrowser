@@ -2727,6 +2727,25 @@ fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
 }
 
 #[test]
+fn structured_clone_keeps_holes_extra_array_properties_and_geometry_objects() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const a = ['x', , 'z']; a.extra = 1;
+        const c = structuredClone(a);
+        console.log(1 in c, c.length, Object.keys(c).join());
+        const b = structuredClone(Object(5n));
+        console.log(typeof b, b.valueOf() === 5n);
+        try { structuredClone(new Event('x')); } catch (e) { console.log(e.name); }
+        const p = structuredClone(new DOMPoint(1, 2, 3, 4));
+        const m = structuredClone(new DOMMatrix([1, 0, 0, 1, 5, 6]));
+        console.log(p instanceof DOMPoint, p.z, m instanceof DOMMatrix, m.e, m.is2D);
+        "#,
+    );
+    assert_eq!(out, ["false 3 0,2,extra", "object true", "DataCloneError", "true 3 true 5 true"]);
+}
+
+#[test]
 fn web_crypto_digest_hmac_aes_pbkdf2() {
     let out = logs_of(
         "<html><body></body></html>",
