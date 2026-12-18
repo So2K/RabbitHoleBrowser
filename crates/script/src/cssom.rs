@@ -1949,7 +1949,8 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         "width" | "height" | "inline-size" | "block-size" => true,
         "transform" => !s.transform.is_empty(),
         "transform-origin" => pct(&s.transform_origin.0) || pct(&s.transform_origin.1),
-        "perspective-origin" => s.transform3d.as_ref().is_some_and(|t| pct(&t.perspective_origin.0) || pct(&t.perspective_origin.1)),
+        // (Without 3D properties the origin is the initial `50% 50%`.)
+        "perspective-origin" => s.transform3d.as_ref().is_none_or(|t| pct(&t.perspective_origin.0) || pct(&t.perspective_origin.1)),
         "margin-top" => pct(&s.margin.top) || s.margin.top.is_auto(),
         "margin-right" => pct(&s.margin.right) || s.margin.right.is_auto(),
         "margin-bottom" => pct(&s.margin.bottom) || s.margin.bottom.is_auto(),
