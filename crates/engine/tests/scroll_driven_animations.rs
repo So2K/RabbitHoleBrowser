@@ -174,3 +174,31 @@ fn pixels_follow_the_scroll_with_and_without_tiles() {
     pixels_follow_the_scroll(true);
     pixels_follow_the_scroll(false);
 }
+
+const RANGE_UPDATE: &str = "<!doctype html><style>\
+    @keyframes anim{from{transform:translateX(100px)}to{transform:translateX(0px)}}\
+    #scroller{border:1px solid black;overflow:hidden;width:300px;height:200px}\
+    #target{margin:800px 10px;width:100px;height:100px;background:green;animation:anim auto linear;animation-timeline:--timeline;view-timeline:--timeline}\
+    #target.exit-range{animation-range-start:exit 0%;animation-range-end:exit 100%}\
+    </style><div id=scroller><div id=target></div></div>";
+
+fn transform_of(page: &Page, id: &str) -> String {
+    format!("{:?}", page.styles.get(page.doc.element_by_id(id).unwrap()).unwrap().transform)
+}
+
+#[test]
+fn a_range_change_while_scrolled_is_picked_up() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = load(&mut engine, RANGE_UPDATE);
+    settle(&mut engine, &mut page);
+    let scroller = page.doc.element_by_id("scroller").unwrap();
+    // Cover range 800-200+..: exit 60% at 860 once the exit range applies.
+    engine.set_element_scroll(&mut page, scroller, 0.0, 860.0);
+    settle(&mut engine, &mut page);
+    let cover = transform_of(&page, "target");
+    engine.eval_in_page(&mut page, "document.getElementById('target').classList.add('exit-range')");
+    settle(&mut engine, &mut page);
+    let exit = transform_of(&page, "target");
+    assert_ne!(cover, exit, "the new range changes the progress: {cover} vs {exit}");
+    assert!(exit.contains("40"), "{exit}");
+}
