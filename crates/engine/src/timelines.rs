@@ -245,6 +245,112 @@ pub fn view_state(page: &Page, subject: NodeId, scroller: Scroller, axis: Axis, 
     Some(ViewState { scroll, ranges: view_ranges(start, size, scroll.port, inset) })
 }
 
+/// Which scroller `scroll()` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollerRef {
+    Nearest,
+    Root,
+    SelfElement,
+}
+
+/// An `animation-timeline` item.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TimelineSpec {
+    /// The document timeline.
+    Auto,
+    /// No timeline: the animation has no effect.
+    None,
+    /// A named timeline (`--name`).
+    Named(String),
+    Scroll { scroller: ScrollerRef, axis: Axis },
+    View { axis: Axis, inset: (Option<f32>, Option<f32>) },
+}
+
+impl TimelineSpec {
+    /// From the computed `animation-timeline` text.
+    pub fn from_computed(s: &str) -> TimelineSpec {
+        match s {
+            "" | "auto" => TimelineSpec::Auto,
+            "none" => TimelineSpec::None,
+            "scroll()" => TimelineSpec::Scroll { scroller: ScrollerRef::Nearest, axis: Axis::Block },
+            "view()" => TimelineSpec::View { axis: Axis::Block, inset: (None, None) },
+            n if n.starts_with("--") => TimelineSpec::Named(n.to_string()),
+            _ => TimelineSpec::Auto,
+        }
+    }
+
+    /// Is it driven by something other than the document timeline?
+    pub fn is_scroll_driven(&self) -> bool {
+        !matches!(self, TimelineSpec::Auto)
+    }
+}
+
+/// A length or percentage offset into a range.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Offset {
+    Px(f32),
+    Pct(f32),
+}
+
+/// `animation-range-start` / `-end`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RangeBound {
+    pub name: Option<RangeName>,
+    pub offset: Option<Offset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RangeSpec {
+    pub start: RangeBound,
+    pub end: RangeBound,
+}
+
+fn bound_offset(b: RangeBound, is_end: bool, scroll: &ScrollState, ranges: Option<&ViewRanges>) -> f32 {
+    let (s, e) = match ranges {
+        Some(r) => r.get(b.name.unwrap_or(RangeName::Cover)),
+        None => (0.0, scroll.max),
+    };
+    match b.offset {
+        Some(Offset::Px(px)) => s + px,
+        Some(Offset::Pct(p)) => s + (e - s) * p / 100.0,
+        None if is_end => e,
+        None => s,
+    }
+}
+
+/// Progress of a scroll-driven animation of `node`: 0 at the start of its
+/// range, 1 at the end, outside [0, 1] before / after it. `None` when the
+/// timeline is inactive (no scroller, nothing to scroll, no box).
+pub fn progress(page: &Page, node: NodeId, timeline: &TimelineSpec, range: &RangeSpec) -> Option<f64> {
+    let (scroll, ranges) = match timeline {
+        TimelineSpec::Scroll { scroller, axis } => {
+            let src = match scroller {
+                ScrollerRef::Nearest => nearest_scroller(page, node),
+                ScrollerRef::Root => Scroller::Root,
+                ScrollerRef::SelfElement => Scroller::Node(node),
+            };
+            (scroll_state(page, src, *axis)?, None)
+        }
+        TimelineSpec::View { axis, inset } => {
+            let src = nearest_scroller(page, node);
+            let v = view_state(page, node, src, *axis, (inset.0.unwrap_or(0.0), inset.1.unwrap_or(0.0)))?;
+            (v.scroll, Some(v.ranges))
+        }
+        TimelineSpec::Auto | TimelineSpec::None | TimelineSpec::Named(_) => return None,
+    };
+    if scroll.max <= 0.0 {
+        return None;
+    }
+    let start = bound_offset(range.start, false, &scroll, ranges.as_ref());
+    let end = bound_offset(range.end, true, &scroll, ranges.as_ref());
+    let cur = scroll.offset;
+    Some(if (end - start).abs() < 1e-4 {
+        if cur < start { -1.0 } else { 1.0 }
+    } else {
+        ((cur - start) / (end - start)) as f64
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

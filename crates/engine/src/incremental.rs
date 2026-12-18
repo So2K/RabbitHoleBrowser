@@ -935,6 +935,18 @@ impl Engine {
     /// most, as container queries cannot change their containers' sizes in
     /// ways that loop for long).
     pub fn flush_layout(&self, page: &mut Page) {
+        self.flush_layout_containers(page);
+        // Scroll-driven animations follow the geometry just laid out (a
+        // patched style needs one more layout; a few rounds at most).
+        for _ in 0..3 {
+            if !page.anim.has_timelines() || !self.sample_timelines_now(page) {
+                break;
+            }
+            self.flush_layout_containers(page);
+        }
+    }
+
+    fn flush_layout_containers(&self, page: &mut Page) {
         for _ in 0..4 {
             self.flush_layout_once(page);
             if !page.incr.has_containers {

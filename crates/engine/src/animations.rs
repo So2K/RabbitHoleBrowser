@@ -26,6 +26,7 @@ use rabbithole_script::{EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
+use crate::timelines::{self, RangeSpec, TimelineSpec};
 use crate::{Engine, Page};
 
 /// Animatable properties.
@@ -3099,6 +3100,38 @@ struct Animation {
     started: bool,
     iteration: i64,
     finished: bool,
+    /// Driven by a scroll or view timeline (None: the document timeline).
+    tl: Option<TlBinding>,
+}
+
+/// Where a scroll-driven animation is on its timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TlPhase {
+    Inactive,
+    Before,
+    Active,
+    After,
+}
+
+/// The timeline of a scroll-driven animation (CSS Scroll-driven
+/// Animations 1). Progress over the range plays the animation as time:
+/// 0% .. 100% maps onto its whole active interval (delays are ignored).
+#[derive(Debug, Clone, PartialEq)]
+struct TlBinding {
+    spec: TimelineSpec,
+    range: RangeSpec,
+    /// `animation-play-state: paused`: keep the last sampled progress.
+    paused: bool,
+    phase: TlPhase,
+    /// Progress at the last sample.
+    last: Option<f64>,
+}
+
+impl TlBinding {
+    fn for_spec(spec: &rabbithole_style::Animation) -> Option<TlBinding> {
+        let t = TimelineSpec::from_computed(&spec.timeline);
+        t.is_scroll_driven().then(|| TlBinding { spec: t, range: RangeSpec::default(), paused: spec.paused, phase: TlPhase::Inactive, last: None })
+    }
 }
 
 impl Animation {
@@ -3119,6 +3152,9 @@ impl Animation {
 
     /// Follow `animation-play-state` (unless a script took control).
     fn set_paused(&mut self, paused: bool, now: f64) {
+        if self.tl.is_some() {
+            return;
+        }
         let c = &mut self.clock;
         if c.api {
             return;
@@ -3189,6 +3225,13 @@ pub struct AnimationState {
     /// for registry generation `script_index_gen`.
     script_index: HashMap<NodeId, Vec<usize>>,
     script_index_gen: u64,
+    /// Some animation is driven by a scroll or view timeline.
+    has_tl: bool,
+    /// Scroll-driven animations must be sampled again: a scroller moved
+    /// or the layout changed.
+    pub(crate) tl_pending: bool,
+    /// Layouts done (layout flush count) when they were last sampled.
+    tl_layouts: u64,
     /// Last id given to a transition or animation.
     next_id: u64,
     /// Style changes seen (transition generations).
@@ -3230,7 +3273,12 @@ impl AnimationState {
 
     /// Anything running (or events to deliver)?
     pub fn active(&self) -> bool {
-        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished) || !self.events.is_empty()
+        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
+    }
+
+    /// Does a scroll-driven animation need to follow scrolling?
+    pub(crate) fn has_timelines(&self) -> bool {
+        self.has_tl
     }
 
     /// No effects and no element with a transition or animation seen.
@@ -3505,6 +3553,21 @@ impl Engine {
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
+                let fresh = TlBinding::for_spec(spec);
+                if a.tl.as_ref().map(|t| (&t.spec, &t.range)) != fresh.as_ref().map(|t| (&t.spec, &t.range)) {
+                    // (A change of timeline restarts the sampling.)
+                    a.tl = fresh;
+                    if a.tl.is_some() {
+                        a.delay = 0.0;
+                        a.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
+                    } else {
+                        a.clock = Clock::pending();
+                        a.started = false;
+                        a.finished = false;
+                    }
+                } else if let Some(t) = a.tl.as_mut() {
+                    t.paused = spec.paused;
+                }
                 continue;
             }
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
@@ -3550,6 +3613,7 @@ impl Engine {
                 }
                 (page.anim.next_id, clock, false, 0, false)
             };
+            let tl = TlBinding::for_spec(spec);
             let animation = Animation {
                 id,
                 node,
@@ -3569,12 +3633,31 @@ impl Engine {
                 started,
                 iteration,
                 finished,
+                tl,
             };
+            let mut animation = animation;
+            if animation.tl.is_some() {
+                // Scroll-driven: the timeline sets the time; `auto` and
+                // zero durations fill the range, and infinite iterations
+                // count as one.
+                animation.delay = 0.0;
+                if animation.duration <= 0.0 {
+                    animation.duration = 1000.0;
+                }
+                animation.iterations = Some(animation.iterations.unwrap_or(1.0));
+                animation.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
+                animation.started = false;
+                animation.finished = false;
+            }
             if let Some(i) = existing {
                 page.anim.animations[i] = animation;
             } else {
                 page.anim.animations.push(animation);
             }
+        }
+        page.anim.has_tl = page.anim.animations.iter().any(|a| a.tl.is_some());
+        if page.anim.has_tl {
+            page.anim.tl_pending = true;
         }
     }
 
@@ -3602,6 +3685,7 @@ impl Engine {
             }
         });
         a.base.remove(&node);
+        a.has_tl = a.animations.iter().any(|x| x.tl.is_some());
         if events {
             a.events.extend(ev);
         }
@@ -3933,10 +4017,18 @@ impl Engine {
             return false;
         }
         let now = now_ms(self);
+        let mut tl_changed = false;
+        if page.anim.tl_pending {
+            // (Sampling happens in the layout flush, which has the geometry.)
+            let before = page.incr.generation();
+            self.flush_layout(page);
+            self.sample_timelines_now(page);
+            tl_changed = page.incr.generation() != before;
+        }
         let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
         if min_interval > 0.0 && now - page.anim.last_advance < min_interval && page.anim.events.is_empty() {
             page.anim.next_due = Some(page.anim.last_advance + min_interval);
-            return false;
+            return tl_changed;
         }
         page.anim.last_advance = now;
         let mut nodes: Vec<NodeId> = Vec::new();
@@ -3974,7 +4066,7 @@ impl Engine {
         // Animations: start / iteration / end.
         for a in page.anim.animations.iter_mut() {
             nodes.push(a.node);
-            if a.finished {
+            if a.finished || a.tl.is_some() {
                 continue;
             }
             let Some(local) = a.clock.local(now) else { continue };
@@ -4027,10 +4119,99 @@ impl Engine {
             }
         }
         page.anim.next_due = Some(now + 16.0);
-        page.incr.generation() != before
+        page.incr.generation() != before || tl_changed
     }
 
-    /// Deliver queued transition/animation events.
+    /// Sample the scroll-driven animations now if they are due (a scroller
+    /// moved or the layout changed). Called with a current layout.
+    /// Returns whether a style was patched (another layout is due).
+    pub(crate) fn sample_timelines_now(&self, page: &mut Page) -> bool {
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if !page.anim.has_tl {
+            page.anim.tl_pending = false;
+            return false;
+        }
+        if !page.anim.tl_pending && page.anim.tl_layouts == layouts {
+            return false;
+        }
+        page.anim.tl_pending = false;
+        page.anim.tl_layouts = layouts;
+        let now = now_ms(self);
+        let samples: Vec<(usize, Option<f64>)> = page
+            .anim
+            .animations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let t = a.tl.as_ref().filter(|t| !t.paused)?;
+                let p = if rendered(page, a.node) { timelines::progress(page, a.node, &t.spec, &t.range) } else { None };
+                Some((i, p))
+            })
+            .collect();
+        let mut touched: Vec<NodeId> = Vec::new();
+        for (i, p) in samples {
+            let a = &mut page.anim.animations[i];
+            let Some(t) = a.tl.as_mut() else { continue };
+            if t.last == p && (p.is_some() || t.phase == TlPhase::Inactive) {
+                continue;
+            }
+            t.last = p;
+            let phase = match p {
+                None => TlPhase::Inactive,
+                Some(p) if p < 0.0 => TlPhase::Before,
+                Some(p) if p < 1.0 => TlPhase::Active,
+                Some(_) => TlPhase::After,
+            };
+            let old = std::mem::replace(&mut t.phase, phase);
+            let total = a.duration * a.iterations.unwrap_or(1.0);
+            a.clock = match p {
+                Some(p) => Clock { start: None, hold: Some(p * total), rate: 1.0, api: false, pending: false },
+                None => Clock { start: None, hold: None, rate: 1.0, api: false, pending: false },
+            };
+            // Events as the progress crosses the range (CSS Animations 2).
+            let (node, name) = (a.node, a.name.clone());
+            let elapsed = (total / 1000.0) as f32;
+            let mut ev = |ty: &'static str, elapsed: f32| page.anim.events.push(QueuedEvent { node, ty, name: name.clone(), elapsed, transition: false });
+            use TlPhase::*;
+            match (old, phase) {
+                (Inactive | Before, Active) | (After, Active) => ev("animationstart", 0.0),
+                (Inactive | Before, After) => {
+                    ev("animationstart", 0.0);
+                    ev("animationend", elapsed);
+                }
+                (Active, After) | (Active, Before) => ev("animationend", elapsed),
+                (After, Before) => {
+                    ev("animationstart", elapsed);
+                    ev("animationend", 0.0);
+                }
+                _ => {}
+            }
+            let a = &mut page.anim.animations[i];
+            if phase == Active {
+                let it = (p.unwrap_or(0.0) * a.iterations.unwrap_or(1.0)).floor() as i64;
+                if it > a.iteration && old == Active {
+                    a.iteration = it;
+                    let name = a.name.clone();
+                    page.anim.events.push(QueuedEvent { node, ty: "animationiteration", name, elapsed: (it as f64 * page.anim.animations[i].duration / 1000.0) as f32, transition: false });
+                } else {
+                    page.anim.animations[i].iteration = it;
+                }
+            }
+            touched.push(node);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let mut patched = false;
+        for n in touched {
+            if page.anim.base.contains_key(&n) {
+                let gen = page.incr.generation();
+                self.apply_overlay(page, n, now);
+                patched |= page.incr.generation() != gen;
+            }
+        }
+        patched
+    }
+ transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
         let events = std::mem::take(&mut page.anim.events);
         let mut out = ScriptOutcome::default();
