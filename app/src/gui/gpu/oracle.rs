@@ -670,9 +670,8 @@ fn rotation(deg: f32, k: f32, about: (f32, f32), by: (f32, f32)) -> [f32; 6] {
     [a, b, cc, d, about.0 - (a * about.0 + cc * about.1) + by.0, about.1 - (b * about.0 + d * about.1) + by.1]
 }
 
-#[test]
-fn animated_layers_match_the_cpu_compose() {
-    let cases: [(&str, LayerProps, (i32, i32)); 7] = [
+fn animated_cases() -> Vec<(&'static str, LayerProps, (i32, i32))> {
+    vec![
         ("identity", LayerProps::IDENTITY, (0, 0)),
         ("whole translate, faded", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 7.0, -3.0], opacity: 0.5 }, (0, 0)),
         ("whole translate, opaque, layer offset", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, -40.0, 90.0], opacity: 1.0 }, (5, -2)),
@@ -680,8 +679,12 @@ fn animated_layers_match_the_cpu_compose() {
         ("rotate and scale, faded", LayerProps { transform: rotation(20.0, 1.3, (300.0, 1500.0), (10.0, 5.0)), opacity: 0.8 }, (0, 0)),
         ("scale down", LayerProps { transform: rotation(0.0, 0.6, (300.0, 1500.0), (0.0, 0.0)), opacity: 1.0 }, (0, 0)),
         ("quarter turn", LayerProps { transform: rotation(90.0, 1.0, (400.0, 1500.0), (0.0, 0.0)), opacity: 0.35 }, (0, 0)),
-    ];
-    for (name, props, offset) in cases {
+    ]
+}
+
+#[test]
+fn animated_layers_match_the_cpu_compose() {
+    for (name, props, offset) in animated_cases() {
         let f = animated_frame(props, offset);
         let o = origin_for((0, 600));
         for dy in [0.0, 37.3, 120.0] {

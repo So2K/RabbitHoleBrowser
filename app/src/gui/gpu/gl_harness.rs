@@ -194,9 +194,9 @@ fn gl_harness() {
     // Tile layers: fixed, sticky, scroller; then a zoom the page has not repainted for.
     let specs = [
         base_spec(origin_dev, (700, 1300)),
-        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None },
-        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()) },
-        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None },
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None, props: None },
+        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()), props: None },
+        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None, props: None },
     ];
     let f = frame(Some(tiled(&specs, DPR, &plain)), vec![], o, DPR, (0.0, o.1 + 10.0));
     let scrolls: Vec<_> = [0.0, 0.4, 37.3, 120.0, 151.0].iter().map(|dy| (0.0, o.1 + 10.0 + dy)).collect();
@@ -204,7 +204,7 @@ fn gl_harness() {
     series(&mut gl, &mut rep, "tile layers, zoom mismatch", &f, area, 3.0, &[(0.0, o.1 + 20.0)], 1);
 
     // A missing layer tile and solid layer tiles.
-    let specs = [base_spec((0, 0), (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None }];
+    let specs = [base_spec((0, 0), (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, 1.0, &|l, c, r| match (l, c, r) {
         (1, 1, 0) => (1, Tile::Absent),
         (1, 2, 1) => (1, Tile::Solid(0x80_40_20_10)),
@@ -222,9 +222,17 @@ fn gl_harness() {
     series(&mut gl, &mut rep, "page layers, whole-pixel area, zoom mismatch", &f, whole, 2.0, &[(0.0, o.1 + 33.0)], 1);
 
     // Tile layers and page layers together.
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let f = frame(Some(tiled(&specs, DPR, &plain)), page_layers(), o, DPR, (0.0, o.1));
     series(&mut gl, &mut rep, "tile layers + page layers", &f, area, DPR, &[(0.0, o.1 + 63.3)], 1);
+
+    // Animated layers: whole moves copy, the others resample; opacity fades.
+    for (name, props, offset) in animated_cases() {
+        let f = animated_frame(props, offset);
+        let scrolls: Vec<_> = [0.0, 37.3, 120.0].iter().map(|dy| (0.0, o.1 + dy)).collect();
+        let tol = if name.contains("whole") || name == "identity" { 1 } else { 3 };
+        series(&mut gl, &mut rep, &format!("animated: {name}"), &f, area, DPR, &scrolls, tol);
+    }
 
     // The scrollbar sprite: the CPU draws it at the snapped position; the GPU within the oracle's two levels,
     // and exactly what the software executor draws.
@@ -314,7 +322,7 @@ fn gl_bench() {
     let pageh = 6000u32;
     let base = tiled(&[base_spec((0, 0), (700, pageh))], 1.0, &plain);
     let scroll_frame = frame(Some(base), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
-    let specs = [base_spec((0, 0), (700, pageh)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec((0, 0), (700, pageh)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let fixed_frame = frame(Some(tiled(&specs, 1.0, &plain)), page_layers(), (0.0, 0.0), 1.0, (0.0, 0.0));
     let ch = chrome(TARGET.0, TARGET.1);
     println!("gl_bench {} window {}x{} area {:?} frames per run {FRAMES}", gl.description, TARGET.0, TARGET.1, AREA);

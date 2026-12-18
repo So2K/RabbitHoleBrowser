@@ -2253,6 +2253,7 @@ name = "rabbithole"
 version = "0.2.76"
 dependencies = [
  "arboard",
+ "cgl",
  "dirs",
  "glow",
  "glutin",
