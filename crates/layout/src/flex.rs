@@ -1460,9 +1460,9 @@ impl<'a> Layouter<'a> {
         if row && balanced_count.is_none() && fractions.iter().any(|f| f.base.is_some()) {
             let g = gap * count.saturating_sub(1) as f32;
             max = flex_fraction_size(&fractions, true) + g;
-            // (The min-content size stays the sum of the min-content
-            // contributions: a negative fraction would let one item's
-            // shrink room pad the others.)
+            if !wraps {
+                min = flex_fraction_size(&fractions, false) + g;
+            }
         }
         (min, max)
     }
@@ -1570,6 +1570,7 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
         grow: f32,
         scaled_shrink: f32,
         fraction: f32,
+        contribution: f32,
     }
     let rows: Vec<Row> = items
         .iter()
@@ -1587,12 +1588,17 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
             let scaled_shrink = f.shrink * base;
             let scale = |d: f32, factor: f32| if factor > 1.0 { d / factor } else { d * factor };
             let fraction = if diff > 0.0 { scale(diff, f.grow) } else if diff < 0.0 { scale(diff, scaled_shrink) } else { 0.0 };
-            Row { base, grow: f.grow, scaled_shrink, fraction }
+            Row { base, grow: f.grow, scaled_shrink, fraction, contribution }
         })
         .collect();
     let mut chosen = rows.iter().map(|r| r.fraction).fold(f32::NEG_INFINITY, f32::max);
     if !chosen.is_finite() {
         chosen = 0.0;
+    }
+    if chosen <= 0.0 {
+        // (A fraction of zero or less: each item keeps its own, floored and
+        // clamped contribution, as an item that cannot shrink keeps its basis.)
+        return rows.iter().zip(items).map(|(r, f)| r.contribution + f.extras).sum();
     }
     let sum_grow: f32 = rows.iter().map(|r| r.grow).sum();
     let sum_shrink: f32 = rows.iter().map(|r| r.scaled_shrink).sum();

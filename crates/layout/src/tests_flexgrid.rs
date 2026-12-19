@@ -1392,3 +1392,14 @@ fn grid_lanes_safe_center_keeps_an_overflowing_item_at_the_start() {
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "a").rect.x, 0.0);
 }
+
+#[test]
+fn flex_min_content_width_of_shrinking_items_is_the_sum_of_their_contributions() {
+    let fx = Fx::new(
+        "<div id=p><div id=c><div id=a></div><div id=b></div></div></div>",
+        "body { margin: 0 } #p { width: 0 } #c { display: flex; float: left; height: 10px }
+         #a { flex: 0 10 300px; width: 200px } #b { flex: 0 1 1000px; width: 500px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 700.0);
+}
