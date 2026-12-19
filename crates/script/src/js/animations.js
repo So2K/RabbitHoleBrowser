@@ -1797,17 +1797,50 @@
     const es = st.effect[S];
     es.target = info.target;
     es.timing = { delay: info.delay, direction: info.direction, duration: info.duration, easing: safeEasing(info.easing), endDelay: 0, fill: info.fill, iterationStart: 0, iterations: info.iterations };
-    es.frames = info.keyframes.map((k) => {
-      const props = new Map();
-      let composite = 'auto';
-      for (let i = 2; i + 1 < k.length; i += 2) {
-        // (`animation-composition` in a keyframe is that frame's composite
-        // operation, not an animated property.)
-        if (k[i] === 'animation-composition') { const c = String(k[i + 1]).toLowerCase(); if (c === 'replace' || c === 'add' || c === 'accumulate') composite = c; }
-        else props.set(k[i], k[i + 1]);
+    es.frames = cssFrames(info);
+  }
+  // The effect's keyframes of a CSS animation (css-animations-2 §keyframes):
+  // blocks at one offset merge per (easing, composite) in order of first
+  // appearance, the last declaration of a property at an offset wins, and
+  // properties a 0% / 100% frame lacks get an implicit frame holding the
+  // element's own value.
+  function cssFrames(info) {
+    const elemEasing = safeEasing(info.keyframeEasing || info.easing).css;
+    const byOffset = new Map();
+    const animated = new Set();
+    for (const k of info.keyframes) {
+      const off = k[0];
+      const easing = k[1] ? safeEasing(k[1]).css : elemEasing;
+      const composite = k[2] || 'auto';
+      let groups = byOffset.get(off);
+      if (!groups) byOffset.set(off, groups = []);
+      let grp = groups.find((x) => x.easing === easing && x.composite === composite);
+      if (!grp) groups.push(grp = { offset: off, easing, composite, props: new Map(), had: false });
+      for (let i = 3; i + 1 < k.length; i += 2) {
+        for (const o of groups) if (o !== grp) o.props.delete(k[i]);
+        grp.props.set(k[i], k[i + 1]);
+        grp.had = true;
+        animated.add(k[i]);
       }
-      return { offset: k[0], easing: safeEasing(k[1]).css, composite, props };
-    }).filter((f) => f.props.size > 0);
+    }
+    if (!animated.size) return [];
+    const base = new Map();
+    const bv = info.baseValues || [];
+    for (let i = 0; i + 1 < bv.length; i += 2) base.set(bv[i], bv[i + 1]);
+    for (const off of [0, 1]) {
+      let groups = byOffset.get(off);
+      if (!groups) byOffset.set(off, groups = []);
+      const missing = [...animated].filter((p) => !groups.some((x) => x.props.has(p)));
+      if (!missing.length) continue;
+      let grp = groups.find((x) => x.easing === elemEasing && x.composite === 'auto');
+      if (!grp) groups.push(grp = { offset: off, easing: elemEasing, composite: 'replace', props: new Map(), had: false });
+      for (const p of missing) grp.props.set(p, base.has(p) ? base.get(p) : '');
+    }
+    const out = [];
+    for (const off of [...byOffset.keys()].sort((x, y) => x - y)) {
+      for (const g of byOffset.get(off)) if (g.props.size || !g.had) out.push(g);
+    }
+    return out;
   }
   // Refresh `a` from the engine; resolve its finished promise / queue its
   // finish event when it reached its end.
@@ -1869,6 +1902,19 @@
       if (d.set) desc.set = function (v) { cssRefresh(this); cssAdopt(this); d.set.call(this, v); };
       Object.defineProperty(P, k, desc);
     }
+    // Detaching the timeline makes the engine's animation idle.
+    const td = Object.getOwnPropertyDescriptor(Animation.prototype, 'timeline');
+    Object.defineProperty(P, 'timeline', {
+      configurable: true, enumerable: true,
+      get() { return td.get.call(this); },
+      set(v) {
+        cssRefresh(this); cssAdopt(this);
+        td.set.call(this, v);
+        const st = this[S];
+        if (!cssAnims.has(st.cssId)) return;
+        if (st.timeline === null) { N.cssAnimationSet(st.cssId, null, null, st.rate); refreshActive(); } else cssPush(this);
+      },
+    });
     for (const k of ['play', 'pause', 'finish', 'cancel', 'reverse', 'updatePlaybackRate']) {
       const f = Animation.prototype[k];
       hidden(P, k, { [k](...args) { cssRefresh(this); cssAdopt(this); return f.apply(this, args); } }[k]);

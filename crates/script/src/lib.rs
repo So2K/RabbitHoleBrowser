@@ -16,6 +16,10 @@ mod cssom;
 pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str) -> String {
     cssom::computed_value_of_style(style, prop)
 }
+/// A declaration value's tokens as CSS text.
+pub fn tokens_text(tokens: &[rabbithole_css::Token]) -> String {
+    cssom::tokens_to_css(tokens)
+}
 mod docparser;
 mod document;
 mod element;

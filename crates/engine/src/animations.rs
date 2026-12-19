@@ -3118,7 +3118,11 @@ struct Transition {
     duration: f64,
     easing: Easing,
     timing: String,
-    started: bool,
+    phase: Phase,
+    /// Ran to its end and a script still holds it (`exposed`): it stays so
+    /// the script can seek it again.
+    finished: bool,
+    exposed: std::cell::Cell<bool>,
     /// The longhand a `background-position-x` / `-y` transition was declared
     /// for (the position animates as one value; events name the longhand).
     longhand: Option<&'static str>,
@@ -3129,6 +3133,24 @@ struct Transition {
 }
 
 impl Transition {
+    fn phase_at(&self, now: f64) -> Phase {
+        let Some(t) = self.clock.local(now) else { return Phase::Idle };
+        let end = (self.delay + self.duration).max(0.0);
+        let before = self.delay.min(end).max(0.0);
+        let backwards = self.clock.rate < 0.0;
+        if t < before || (backwards && t == before) {
+            Phase::Before
+        } else if t > end || (!backwards && t == end) {
+            Phase::After
+        } else {
+            Phase::Active
+        }
+    }
+
+    fn active_time(&self, now: f64) -> f64 {
+        self.clock.local(now).map_or(0.0, |t| (t - self.delay).clamp(0.0, self.duration.max(0.0)))
+    }
+
     fn event_name(&self) -> &'static str {
         self.longhand.unwrap_or_else(|| self.prop.name())
     }
@@ -3170,12 +3192,27 @@ struct Animation {
     direction: String,
     fill: String,
     easing: Easing,
-    started: bool,
+    /// Phase at the last frame (events fire on phase changes).
+    phase: Phase,
+    /// Current iteration at the last frame (while active).
     iteration: i64,
     finished: bool,
     /// Driven by a scroll or view timeline (None: the document timeline).
     tl: Option<TlBinding>,
+    /// A script asked for it (`getAnimations()`): it outlives its end so
+    /// the script can still seek it.
+    exposed: std::cell::Cell<bool>,
 }
+
+/// Where an animation's current time lies relative to its active interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Before,
+    Active,
+    After,
+}
+
 
 /// Where a scroll-driven animation is on its timeline.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3209,6 +3246,39 @@ impl TlBinding {
 }
 
 impl Animation {
+    /// The phase at `now` (Web Animations §4.5).
+    fn phase_at(&self, now: f64) -> Phase {
+        let Some(t) = self.clock.local(now) else { return Phase::Idle };
+        let end = (self.delay + self.active_duration()).max(0.0);
+        let before = self.delay.min(end).max(0.0);
+        let backwards = self.clock.rate < 0.0;
+        if t < before || (backwards && t == before) {
+            Phase::Before
+        } else if t > end || (!backwards && t == end) {
+            Phase::After
+        } else {
+            Phase::Active
+        }
+    }
+
+    /// The current iteration while active.
+    fn current_iteration(&self, now: f64) -> i64 {
+        let Some(t) = self.clock.local(now) else { return 0 };
+        if self.duration <= 0.0 {
+            return 0;
+        }
+        let mut i = ((t - self.delay) / self.duration).floor().max(0.0);
+        if let Some(n) = self.iterations {
+            i = i.min((n.ceil() - 1.0).max(0.0));
+        }
+        i as i64
+    }
+
+    /// Active time of the animation (ms, clamped to its active interval).
+    fn active_time(&self, now: f64) -> f64 {
+        self.clock.local(now).map_or(0.0, |t| (t - self.delay).clamp(0.0, self.active_duration()))
+    }
+
     fn active_duration(&self) -> f64 {
         self.iterations.map_or(f64::INFINITY, |n| self.duration * n)
     }
@@ -3590,6 +3660,9 @@ impl Engine {
             if scripted.contains(&p) {
                 continue;
             }
+            // A finished transition a script still holds ends silently when the
+            // property changes again.
+            page.anim.transitions.retain(|t| !(t.finished && t.node == node && t.prop == p));
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
             let spec = match pi {
                 Some(pi) => transition_for(after, pi),
@@ -3667,7 +3740,9 @@ impl Engine {
                 duration: spec.duration as f64 * 1000.0,
                 easing: parse_easing(&spec.timing),
                 timing: spec.timing.clone(),
-                started: false,
+                phase: Phase::Idle,
+                finished: false,
+                exposed: std::cell::Cell::new(false),
                 longhand,
                 hidden: follows,
             });
@@ -3686,8 +3761,9 @@ impl Engine {
             });
             if !present {
                 let a = page.anim.animations.remove(i);
-                if !a.finished {
-                    page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed: 0.0, transition: false });
+                if !a.finished && a.phase != Phase::Idle {
+                    let elapsed = (a.active_time(now) / 1000.0) as f32;
+                    page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed, transition: false });
                 }
             } else {
                 i += 1;
@@ -3702,6 +3778,24 @@ impl Engine {
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
+                if a.finished && a.tl.is_none() && !a.clock.api {
+                    // A finished animation a script still holds picks up
+                    // the new timing and plays on if it is no longer over.
+                    a.delay = spec.delay as f64 * 1000.0;
+                    a.duration = spec.duration as f64 * 1000.0;
+                    a.iterations = spec.iterations.map(|n| n as f64);
+                    a.direction = spec.direction.clone();
+                    a.fill = spec.fill_mode.clone();
+                    a.timing = spec.timing.clone();
+                    a.easing = parse_easing(&spec.timing);
+                    if a.phase_at(now) != Phase::After {
+                        if let Some(h) = a.clock.hold.take() {
+                            a.clock.start = Some(now - h / a.clock.rate);
+                        }
+                        a.finished = false;
+                        a.phase = Phase::Active;
+                    }
+                }
                 let fresh = TlBinding::for_spec(spec);
                 if a.tl.as_ref().map(|t| (&t.spec, t.start, t.end)) != fresh.as_ref().map(|t| (&t.spec, t.start, t.end)) {
                     // (A change of timeline restarts the sampling.)
@@ -3711,7 +3805,7 @@ impl Engine {
                         a.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
                     } else {
                         a.clock = Clock::pending();
-                        a.started = false;
+                        a.phase = Phase::Idle;
                         a.finished = false;
                     }
                 } else if let Some(t) = a.tl.as_mut() {
@@ -3750,17 +3844,17 @@ impl Engine {
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
             // A move into a shadow tree can change the matching keyframes
             // while the same animation name keeps its identity and time.
-            let (id, clock, started, iteration, finished) = if let Some(i) = existing {
+            let (id, clock, phase, iteration, finished) = if let Some(i) = existing {
                 let a = &mut page.anim.animations[i];
                 a.set_paused(spec.paused, now);
-                (a.id, a.clock.clone(), a.started, a.iteration, a.finished)
+                (a.id, a.clock.clone(), a.phase, a.iteration, a.finished)
             } else {
                 page.anim.next_id += 1;
                 let mut clock = Clock::pending();
                 if spec.paused {
                     clock.pending = false;
                 }
-                (page.anim.next_id, clock, false, 0, false)
+                (page.anim.next_id, clock, Phase::Idle, 0, false)
             };
             let tl = TlBinding::for_spec(spec);
             let animation = Animation {
@@ -3779,10 +3873,11 @@ impl Engine {
                 direction: spec.direction.clone(),
                 fill: spec.fill_mode.clone(),
                 easing: parse_easing(&spec.timing),
-                started,
+                phase,
                 iteration,
                 finished,
                 tl,
+                exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -3795,7 +3890,7 @@ impl Engine {
                 }
                 animation.iterations = Some(animation.iterations.unwrap_or(1.0));
                 animation.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
-                animation.started = false;
+                animation.phase = Phase::Idle;
                 animation.finished = false;
             }
             if let Some(i) = existing {
@@ -3817,7 +3912,7 @@ impl Engine {
         a.transitions.retain(|t| {
             if t.node == node {
                 let elapsed = ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32;
-                if !t.hidden {
+                if !t.hidden && !t.finished {
                     ev.push(QueuedEvent { node, ty: "transitioncancel", name: t.event_name().into(), elapsed, transition: true });
                 }
                 false
@@ -3827,8 +3922,8 @@ impl Engine {
         });
         a.animations.retain(|x| {
             if x.node == node {
-                if !x.finished {
-                    ev.push(QueuedEvent { node, ty: "animationcancel", name: x.name.clone(), elapsed: 0.0, transition: false });
+                if !x.finished && x.phase != Phase::Idle {
+                    ev.push(QueuedEvent { node, ty: "animationcancel", name: x.name.clone(), elapsed: (x.active_time(now) / 1000.0) as f32, transition: false });
                 }
                 false
             } else {
@@ -4078,10 +4173,69 @@ impl Engine {
         out
     }
 
+    /// The `@keyframes` rule of animation `a` as script rows: one per
+    /// (keyframe block, offset) in source order with the specified easing
+    /// and composite (empty when absent) and the computed value of every
+    /// animated longhand the block declares, plus the element's current
+    /// value of every property animated anywhere (the implicit keyframes).
+    #[allow(clippy::type_complexity)]
+    fn css_keyframe_rows(&self, page: &Page, a: &Animation) -> (Vec<(f64, String, String, Vec<(String, String)>)>, Vec<(String, String)>) {
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        let Some((scope, raw)) = page.styles.keyframes_for(&page.doc, a.name_scope, &a.name) else { return (Vec::new(), Vec::new()) };
+        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| page.styles.get(a.node).cloned()) else { return (Vec::new(), Vec::new()) };
+        let parent = page.doc.parent(a.node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let viewport = (page.viewport.width, page.viewport.height);
+        let root_fs = page.styles.root_font_size;
+        let mut rows = Vec::new();
+        let mut animated: Vec<Prop> = Vec::new();
+        for (offsets, decls) in raw {
+            let decls = page.incr.style_engine().map_or_else(
+                || std::borrow::Cow::Borrowed(decls.as_slice()),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
+            );
+            let mut easing = String::new();
+            let mut composite = String::new();
+            let mut kept: Vec<rabbithole_css::Declaration> = Vec::new();
+            for d in decls.iter() {
+                let value = rabbithole_script::tokens_text(&d.value);
+                match d.name.as_str() {
+                    // A `var()` that did not resolve falls back to the
+                    // animation's own timing function.
+                    "animation-timing-function" => {
+                        if !value.contains("var(") {
+                            easing = value.trim().to_string();
+                        }
+                    }
+                    "animation-composition" => composite = value.trim().to_ascii_lowercase(),
+                    // `!important` declarations in a keyframe are ignored.
+                    n if d.important || n.starts_with("--") || n.starts_with("animation-") => {}
+                    _ => kept.push(d.clone()),
+                }
+            }
+            let styled = rabbithole_style::cascade::apply_over(&base, &parent, &kept, root_fs, viewport);
+            let mut block: Vec<Prop> = Vec::new();
+            for d in &kept {
+                props_declared(&d.name, &mut block);
+            }
+            let values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
+            for p in &block {
+                if !animated.contains(p) {
+                    animated.push(*p);
+                }
+            }
+            for o in offsets {
+                rows.push((o.clamp(0.0, 1.0) as f64, easing.clone(), composite.clone(), values.clone()));
+            }
+        }
+        let base_values = animated.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&base, p.name()))).collect();
+        (rows, base_values)
+    }
+
     /// Script view of a CSS transition / animation.
     fn css_info_of(&self, page: &Page, id: u64) -> Option<rabbithole_script::CssAnimationInfo> {
         use rabbithole_script::CssAnimationInfo;
         if let Some(t) = page.anim.transitions.iter().find(|t| t.id == id) {
+            t.exposed.set(true);
             return Some(CssAnimationInfo {
                 timeline: None,
                 id,
@@ -4102,27 +4256,12 @@ impl Engine {
                 order: t.generation,
                 ended: false,
                 keyframes: Vec::new(),
+                base_values: Vec::new(),
             });
         }
         if let Some(a) = page.anim.animations.iter().find(|a| a.id == id) {
-            let keyframes = page
-                .styles
-                .keyframes_for(&page.doc, a.name_scope, &a.name)
-                .map(|(scope, raw)| {
-                    let mut out: Vec<(f64, Vec<rabbithole_css::Declaration>)> = Vec::new();
-                    for (offsets, decls) in raw {
-                        let decls = page.incr.style_engine().map_or_else(
-                            || std::borrow::Cow::Borrowed(decls.as_slice()),
-                            |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
-                        );
-                        for o in offsets {
-                            out.push((o.clamp(0.0, 1.0) as f64, decls.to_vec()));
-                        }
-                    }
-                    out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-                    out
-                })
-                .unwrap_or_default();
+            a.exposed.set(true);
+            let (keyframes, base_values) = self.css_keyframe_rows(page, a);
             let timeline = a.tl.as_ref().map(|t| {
                 let mut info = rabbithole_script::CssTimelineInfo { range_start: t.start.css(true), range_end: t.end.css(false), ..Default::default() };
                 if let Some(d) = timelines::describe(page, a.node, &t.spec) {
@@ -4157,6 +4296,7 @@ impl Engine {
                 order: a.index as u64,
                 ended: false,
                 keyframes,
+                base_values,
             });
         }
         page.anim.ended.contains(&id).then(|| CssAnimationInfo { id, ended: true, ..Default::default() })
@@ -4168,9 +4308,9 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| !t.hidden && rendered(page, t.node))
+            .filter(|t| !t.hidden && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
             .map(|t| t.id)
-            .chain(page.anim.animations.iter().filter(|a| rendered(page, a.node)).map(|a| a.id))
+            .chain(page.anim.animations.iter().filter(|a| !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
             .collect();
         ids.into_iter().filter_map(|id| self.css_info_of(page, id)).collect()
     }
@@ -4186,23 +4326,23 @@ impl Engine {
         let clock = Clock { start, hold, rate, api: true, pending: false };
         let mut node = None;
         if let Some(t) = page.anim.transitions.iter_mut().find(|t| t.id == id) {
-            if !t.clock.idle() && clock.idle() {
-                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.event_name().into(), elapsed: 0.0, transition: true });
+            if clock.idle() && !matches!(t.phase, Phase::Idle | Phase::After) {
+                let elapsed = (t.active_time(now) / 1000.0) as f32;
+                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.event_name().into(), elapsed, transition: true });
+                t.phase = Phase::Idle;
             }
             t.clock = clock;
+            t.finished = false;
             node = Some(t.node);
         } else if let Some(a) = page.anim.animations.iter_mut().find(|a| a.id == id) {
-            if !a.clock.idle() && clock.idle() && !a.finished {
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationcancel", name: a.name.clone(), elapsed: 0.0, transition: false });
+            if clock.idle() && !matches!(a.phase, Phase::Idle | Phase::After) {
+                let elapsed = (a.active_time(now) / 1000.0) as f32;
+                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationcancel", name: a.name.clone(), elapsed, transition: false });
+                a.phase = Phase::Idle;
             }
             a.clock = clock;
-            // Seeking back before the end runs it again.
-            let active = a.active_duration();
-            if let Some(local) = a.clock.local(now) {
-                if local - a.delay < active && (a.clock.rate >= 0.0 || local > 0.0) {
-                    a.finished = false;
-                }
-            }
+            // Any change of its playback runs the phase check again.
+            a.finished = false;
             node = Some(a.node);
         }
         let Some(node) = node else { return false };
@@ -4212,6 +4352,11 @@ impl Engine {
         }
         let before = page.incr.generation();
         self.apply_overlay(page, node, now);
+        // Elements that inherit a transitioning value follow its clock.
+        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && page.doc.parent(t.node) == Some(node)).map(|t| t.node).collect();
+        for f in followers {
+            self.apply_overlay(page, f, now);
+        }
         page.anim.next_due = Some(now);
         page.incr.generation() != before
     }
@@ -4252,7 +4397,7 @@ impl Engine {
             if t.hidden {
                 // A follower ends with the parent transition it mirrors.
                 let (node, prop) = (t.node, t.prop);
-                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop));
+                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
                 if !alive {
                     page.anim.transitions.remove(i);
                     nodes.push(node);
@@ -4260,60 +4405,125 @@ impl Engine {
                 }
             }
             let t = &mut page.anim.transitions[i];
-            nodes.push(t.node);
-            let Some(local) = t.clock.local(now) else {
+            if t.finished {
                 i += 1;
                 continue;
-            };
-            if !t.started && local >= t.delay {
-                t.started = true;
-                let (node, name) = (t.node, t.event_name().to_string());
-                if !t.hidden {
-                    page.anim.events.push(QueuedEvent { node, ty: "transitionstart", name, elapsed: 0.0, transition: true });
-                }
             }
-            let t = &page.anim.transitions[i];
-            if local >= t.delay + t.duration && t.clock.rate > 0.0 {
-                let t = page.anim.transitions.remove(i);
-                page.anim.ended.insert(t.id);
-                if !t.hidden {
-                    page.anim.events.push(QueuedEvent { node: t.node, ty: "transitionend", name: t.event_name().into(), elapsed: (t.duration / 1000.0) as f32, transition: true });
+            nodes.push(t.node);
+            if t.hidden {
+                let Some(local) = t.clock.local(now) else {
+                    i += 1;
+                    continue;
+                };
+                if local >= t.delay + t.duration && t.clock.rate > 0.0 {
+                    let t = page.anim.transitions.remove(i);
+                    page.anim.ended.insert(t.id);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let new = t.phase_at(now);
+            let old = t.phase;
+            let duration = t.duration.max(0.0);
+            let interval_start = (-t.delay).min(duration).max(0.0);
+            let (node, name) = (t.node, t.event_name());
+            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.into(), elapsed: (elapsed / 1000.0) as f32, transition: true });
+            match (old, new) {
+                (Phase::Idle | Phase::Before, Phase::Active) => ev("transitionstart", interval_start),
+                (Phase::Idle | Phase::Before, Phase::After) => {
+                    ev("transitionstart", interval_start);
+                    ev("transitionend", duration);
+                }
+                (Phase::Active, Phase::Before) => ev("transitionend", interval_start),
+                (Phase::Active, Phase::After) => ev("transitionend", duration),
+                (Phase::After, Phase::Active) => ev("transitionstart", duration),
+                (Phase::After, Phase::Before) => {
+                    ev("transitionstart", duration);
+                    ev("transitionend", interval_start);
+                }
+                _ => {}
+            }
+            let t = &mut page.anim.transitions[i];
+            t.phase = new;
+            if new == Phase::After && t.clock.rate >= 0.0 {
+                if t.exposed.get() {
+                    t.finished = true;
+                    t.clock.hold = Some((t.delay + t.duration).max(0.0));
+                    i += 1;
+                } else {
+                    let t = page.anim.transitions.remove(i);
+                    page.anim.ended.insert(t.id);
                 }
             } else {
                 i += 1;
             }
         }
-        // Animations: start / iteration / end.
+        // Followers whose parent transition ended in this very pass end with
+        // it (the value they inherit changes in the same frame).
+        let mut j = 0;
+        while j < page.anim.transitions.len() {
+            let t = &page.anim.transitions[j];
+            let (node, prop) = (t.node, t.prop);
+            let orphan = t.hidden && !page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+            if orphan {
+                page.anim.transitions.remove(j);
+                nodes.push(node);
+            } else {
+                j += 1;
+            }
+        }
+        // Animations: events on phase changes (Web Animations §4.5, CSS
+        // Animations 2 §4.2).
         for a in page.anim.animations.iter_mut() {
             nodes.push(a.node);
             if a.finished || a.tl.is_some() {
                 continue;
             }
-            let Some(local) = a.clock.local(now) else { continue };
-            let local = local - a.delay;
-            if !a.started && local >= 0.0 {
-                a.started = true;
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationstart", name: a.name.clone(), elapsed: 0.0, transition: false });
-            }
-            if local < 0.0 {
-                continue;
-            }
+            nodes.push(a.node);
+            let new = a.phase_at(now);
+            let old = a.phase;
             let active = a.active_duration();
-            if local >= active || (a.clock.rate < 0.0 && local + a.delay <= 0.0 && a.started) {
+            let interval_start = (-a.delay).min(active).max(0.0);
+            let name = a.name.clone();
+            let node = a.node;
+            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.clone(), elapsed: (elapsed / 1000.0) as f32, transition: false });
+            match (old, new) {
+                (Phase::Idle | Phase::Before, Phase::Active) => ev("animationstart", interval_start),
+                (Phase::Idle | Phase::Before, Phase::After) => {
+                    ev("animationstart", interval_start);
+                    ev("animationend", active);
+                }
+                (Phase::Active, Phase::Before) => ev("animationend", interval_start),
+                (Phase::Active, Phase::After) => ev("animationend", active),
+                (Phase::After, Phase::Active) => ev("animationstart", active),
+                (Phase::After, Phase::Before) => {
+                    ev("animationstart", active);
+                    ev("animationend", interval_start);
+                }
+                _ => {}
+            }
+            if new == Phase::Active {
+                let it = a.current_iteration(now);
+                if old == Phase::Active && it != a.iteration {
+                    ev("animationiteration", it.max(a.iteration) as f64 * a.duration);
+                }
+                a.iteration = it;
+            }
+            a.phase = new;
+            if (new == Phase::After && a.clock.rate >= 0.0) || (new == Phase::Before && a.clock.rate < 0.0) {
                 a.finished = true;
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationend", name: a.name.clone(), elapsed: (active / 1000.0) as f32, transition: false });
-            } else if a.duration > 0.0 {
-                let it = (local / a.duration).floor() as i64;
-                if it > a.iteration {
-                    a.iteration = it;
-                    page.anim.events.push(QueuedEvent { node: a.node, ty: "animationiteration", name: a.name.clone(), elapsed: (it as f64 * a.duration / 1000.0) as f32, transition: false });
+                if a.exposed.get() {
+                    // Held at its end, as a finished animation is.
+                    let at = if a.clock.rate < 0.0 { 0.0 } else { (a.delay + active).max(0.0) };
+                    a.clock.hold = Some(at);
                 }
             }
         }
         // Finished animations without forwards fill stop affecting style.
         let ended = &mut page.anim.ended;
         page.anim.animations.retain(|a| {
-            let keep = !(a.finished && !(a.fill == "forwards" || a.fill == "both"));
+            let keep = !(a.finished && !(a.fill == "forwards" || a.fill == "both" || a.exposed.get()));
             if !keep {
                 ended.insert(a.id);
             }
