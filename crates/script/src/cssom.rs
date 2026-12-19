@@ -3689,6 +3689,70 @@ fn computed_reference(realm: &mut Realm, value: &Value) -> JsResult<ComputedRefe
         .ok_or_else(|| realm.throw_type_error("Illegal invocation"))
 }
 
+/// Measure one ordinary HTML box for ResizeObserver. Read the current layout
+/// and style together, without constructing a live CSSStyleDeclaration or
+/// serializing each edge. None asks observers.js to use the full CSSOM path.
+fn resize_box(n: NodeRef) -> Option<[f64; 7]> {
+    // Frame and SVG geometry, pending stylesheet edits (which can run JS)
+    // and inline/replaced boxes have their own measurement rules.
+    if n.doc != 0 || state().borrow().render.sheets_pending
+        || !with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html))
+    {
+        return None;
+    }
+    with_env(|env| {
+        env.ensure_layout();
+        let s = env.computed_style(n.node)?;
+        if matches!(s.display, Display::None | Display::Contents) {
+            return Some([0.0; 7]);
+        }
+        if s.display == Display::Inline || s.effective_zoom != 1.0 || s.position_try_fallbacks.is_some() {
+            return None;
+        }
+        let r = env.node_rect(n.node)?;
+        let padding = padding_lengths(&s);
+        // Percentage and calculated padding resolve against the actual box
+        // (e.g. the grid area), as in computed_value_inner.
+        let used = if padding.iter().any(|l| !matches!(l, Length::Px(_))) {
+            Some(env.used_box_edges(n.node)?.1)
+        } else {
+            None
+        };
+        // Match parseFloat(px(...)): below 2^13px, f32 resolves thousandths
+        // uniquely. Larger edges use the normal CSS serializer.
+        let edge = |v: f32| (v.abs() < 8192.0).then(|| (v * 1000.0).round() as f64 / 1000.0 + 0.0);
+        let pad = |i: usize| match padding[i] {
+            Length::Px(v) => edge(*v),
+            Length::Percent(_) | Length::Calc(..) | Length::Math(_) => edge(used?[i]),
+            _ => None,
+        };
+        let (pt, pr, pb, pl) = (pad(0)?, pad(1)?, pad(2)?, pad(3)?);
+        let border = s.border_width;
+        let (w, h) = (r.w as f64, r.h as f64);
+        let cw = (w - pl - pr - edge(border.left)? - edge(border.right)?).max(0.0);
+        let ch = (h - pt - pb - edge(border.top)? - edge(border.bottom)?).max(0.0);
+        Some([w, h, cw, ch, pl, pt, if s.writing_mode.is_vertical() { 1.0 } else { 0.0 }])
+    })
+}
+
+/// Fill the private per-delivery scratch buffer. No observer state or
+/// measured geometry survives a callback or a rendering update here.
+pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Bool(false)) };
+    let V::Object(id) = arg(args, 1).v() else { return Ok(Value::Bool(false)) };
+    let rabbithole_js::ObjectKind::TypedArray(view) = &realm.obj(id).kind else { return Ok(Value::Bool(false)) };
+    if view.kind != rabbithole_js::heap::TypedArrayKind::Float64
+        || rabbithole_js::builtins::typed_array::typed_array_length(realm, view) < 7
+    {
+        return Ok(Value::Bool(false));
+    }
+    let Some(values) = resize_box(n) else { return Ok(Value::Bool(false)) };
+    for (i, v) in values.into_iter().enumerate() {
+        rabbithole_js::builtins::typed_array_set(realm, view, i, v);
+    }
+    Ok(Value::Bool(true))
+}
+
 /// A retained computed declaration observes stylesheet edits in the same task.
 fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property: &str) -> JsResult<Value> {
     let flush = {

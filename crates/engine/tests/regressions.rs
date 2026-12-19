@@ -2140,6 +2140,102 @@ fn scroll_compensation_applies_per_axis_only_to_anchors_sharing_the_scroller() {
 }
 
 #[test]
+fn resize_observer_measures_css_boxes_once_and_keeps_logical_snapshots() {
+    let mut e = engine(true);
+    e.set_device_pixel_ratio(1.5);
+    let mut page = load(&mut e, r#"
+        <style>
+            #probe { width:80.25px; height:30.25px; padding:4px 5% 2px calc(5% + 1px);
+                     border:2px solid; transform:scale(1.5) }
+            #other { width:18px; height:12px; writing-mode:vertical-rl }
+        </style>
+        <div style="width:240px"><div id=probe></div><div id=other></div></div>
+        <div style="height:2000px"></div>
+    "#);
+    eval(&e, &mut page, r#"
+        window.calls = [];
+        for (const box of ['content-box', 'border-box', 'device-pixel-content-box']) {
+            const ro = new ResizeObserver(es => {
+                calls.push(box[0] + es.length);
+                if (box === 'content-box' && !window.saved) window.saved = es;
+            });
+            ro.observe(probe, {box});
+            if (box === 'content-box') ro.observe(other);
+        }
+        window.describe = e => {
+            const r = e.contentRect;
+            const size = a => a[0].inlineSize + 'x' + a[0].blockSize;
+            return [r.x, r.y, r.width, r.height, size(e.borderBoxSize), size(e.contentBoxSize), size(e.devicePixelContentBoxSize)].join(',');
+        };
+    "#);
+    e.update_rendering(&mut page);
+    let snapshot = "13,4,80.25,30.25,109.25x40.25,80.25x30.25,120x45|0,0,18,12,12x18,12x18,18x27";
+    assert_eq!(eval(&e, &mut page, "saved.map(describe).join('|')"), snapshot);
+    assert_eq!(eval(&e, &mut page, "calls.splice(0).join(' ')"), "c2 b1 d1");
+
+    // Neither scrolling nor a painted transform changes the layout size.
+    // Avoid going through a public CSSStyleDeclaration for each target.
+    eval(&e, &mut page, r#"
+        window.reads = 0;
+        const readStyle = getComputedStyle;
+        window.getComputedStyle = (...args) => { reads++; return readStyle(...args); };
+        probe.style.transform = 'scale(2)';
+    "#);
+    for y in 1..=4 {
+        e.set_page_scroll(&mut page, 0.0, y as f32);
+        e.update_rendering(&mut page);
+    }
+    assert_eq!(eval(&e, &mut page, "[calls.length, reads].join(',')"), "0,0");
+
+    // The box flags decide what to compare. The second target swaps
+    // physical axes and keeps its logical dimensions.
+    eval(&e, &mut page, "probe.style.paddingLeft = '14px'; other.style.cssText = 'writing-mode:horizontal-tb;width:12px;height:18px'");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "calls.splice(0).join(' ')"), "b1");
+    eval(&e, &mut page, "probe.style.width = '80.125px'");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "calls.splice(0).join(' ')"), "c1 b1");
+    e.set_device_pixel_ratio(2.0);
+    e.set_page_scroll(&mut page, 0.0, 10.0);
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "calls.splice(0).join(' ')"), "d1");
+    assert_eq!(eval(&e, &mut page, "saved.map(describe).join('|')"), snapshot);
+}
+
+#[test]
+fn resize_observer_remeasures_after_callbacks_and_handles_non_css_boxes() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=probe style="width:30px;height:20px"></div>
+        <span id=textOnly>abc</span><canvas id=inlineCanvas width=11 height=7></canvas>
+        <svg width="100" height="100"><rect id=shape width="16" height="14"/></svg>
+        <div id=hiddenBox style="display:none;width:38px;height:12px"></div>
+    "#);
+    eval(&e, &mut page, r#"
+        window.log = [];
+        window.node = probe;
+        new ResizeObserver(([entry], ro) => {
+            ro.disconnect();
+            log.push('before:' + entry.contentRect.width);
+            node.style.width = '53px';
+        }).observe(node);
+        const ro = new ResizeObserver(es => {
+            for (const {target, contentRect:r} of es) log.push(target.id + ':' + r.width + 'x' + r.height);
+        });
+        for (const el of [node, textOnly, inlineCanvas, shape, hiddenBox]) ro.observe(el);
+    "#);
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.splice(0).join(' ')"),
+        "before:30 probe:53x20 textOnly:0x0 inlineCanvas:11x7 shape:16x14 hiddenBox:0x0");
+    eval(&e, &mut page, "node.remove(); shape.setAttribute('width', '27'); hiddenBox.style.display = 'block'");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.splice(0).join(' ')"), "probe:0x0 shape:27x14 hiddenBox:38x12");
+    eval(&e, &mut page, "document.body.appendChild(node)");
+    e.update_rendering(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.splice(0).join(' ')"), "probe:53x20");
+}
+
+#[test]
 fn resize_observers_see_boxes_resized_by_a_running_animation() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<style>body{margin:0}#a{width:200px;height:20px;scale:1}#t{position:absolute;position-anchor:--a;width:100px;height:10px}#a{anchor-name:--a}@keyframes g{from{width:200px}to{width:20px}}</style><div id=a></div><div id=t></div>");
