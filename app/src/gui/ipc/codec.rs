@@ -671,7 +671,7 @@ fn decode_icon(r: &mut Reader) -> Result<Option<Arc<Image>>, WireError> {
             let rgba = r.byte_vec()?;
             if rgba.len() as u64 != width as u64 * height as u64 * 4 { return Err(WireError::Invalid("icon pixels")); }
             Ok(Some(Arc::new(Image {
-                width, height, rgba, video_frame: false, natural_width, natural_height,
+                width, height, rgba: Arc::new(rgba), video_frame: false, natural_width, natural_height,
                 frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
             })))
         }
@@ -1772,7 +1772,7 @@ mod tests {
 
     fn icon() -> Arc<Image> {
         Arc::new(Image {
-            width: 2, height: 1, rgba: vec![1, 2, 3, 4, 5, 6, 7, 8], video_frame: false, natural_width: 16, natural_height: 8,
+            width: 2, height: 1, rgba: Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]), video_frame: false, natural_width: 16, natural_height: 8,
             frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
         })
     }
@@ -2026,7 +2026,7 @@ mod tests {
     fn favicon_edge_cases() {
         // No raster: none. Inconsistent buffer: none. Animated: the current frame.
         let broken = Arc::new(Image { broken: true, ..(*icon()).clone() });
-        let short = Arc::new(Image { rgba: vec![0; 3], ..(*icon()).clone() });
+        let short = Arc::new(Image { rgba: Arc::new(vec![0; 3]), ..(*icon()).clone() });
         for none in [None, Some(broken), Some(short)] {
             let back: FromContent = from_bytes(&to_bytes(&FromContent::Favicon(none))).unwrap();
             assert!(matches!(back, FromContent::Favicon(None)));

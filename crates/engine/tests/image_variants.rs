@@ -287,3 +287,55 @@ fn disabling_image_deferral_preserves_the_original_pixels_on_removal() {
     engine.restyle(&mut page);
     assert!(Arc::ptr_eq(page.images.values().next().unwrap(), &img));
 }
+
+fn densities(html: &str) -> (Engine, Page) {
+    let origin = serve(format!("<!doctype html><body>{html}"), checker_png(), None);
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.set_device_pixel_ratio(2.0);
+    let vp = Viewport { width: 800.0, height: 900.0 };
+    let page = engine.load(&format!("{origin}/"), vp).expect("load density control");
+    (engine, page)
+}
+
+#[test]
+fn density_views_share_pixels_and_the_cache_counts_only_reclaimable_storage() {
+    let (engine, mut page) = densities("<img id=a srcset='/big.png 2x'><img id=b srcset='/big.png 3x'>");
+    let a = page.doc.element_by_id("a").unwrap();
+    let b = page.doc.element_by_id("b").unwrap();
+    assert_eq!(page.image_info(a).natural_width, W / 2);
+    assert_eq!(page.image_info(b).natural_width, W / 3);
+    assert!(!Arc::ptr_eq(&page.images[&a], &page.images[&b]));
+    assert!(Arc::ptr_eq(&page.images[&a].rgba, &page.images[&b].rgba));
+    let bytes = (W * H * 4) as usize + checker_png().len();
+    let report = page.memory_report();
+    assert_eq!(report.images, 2);
+    assert_eq!(report.image_bytes, bytes);
+    assert_eq!(engine.loader.image_cache_stats(), (1, bytes, 1, 0));
+    let detail = engine.loader.cache_detail();
+    assert_eq!((detail.image_bytes, detail.image_unreferenced_bytes), (bytes, 0));
+    assert_eq!(engine.loader.trim_image_cache(true), 0);
+    assert_eq!(engine.loader.image_cache_stats().0, 0);
+    assert_eq!(page.images[&a].pixels(), page.images[&b].pixels());
+}
+
+#[test]
+fn density_views_share_the_css_decode_across_removal_and_restoration() {
+    let (engine, mut page) = densities("<div style='background-image:url(/big.png);height:30px'></div><img id=a srcset='/big.png 2x'>");
+    let a = page.doc.element_by_id("a").unwrap();
+    let bg = page.background_images.values().next().unwrap().clone();
+    assert_eq!(bg.natural_width, W);
+    assert_eq!(page.image_info(a).natural_width, W / 2);
+    assert!(Arc::ptr_eq(&page.images[&a].rgba, &bg.rgba));
+    let census = page.memory_census();
+    assert_eq!(census.memory.image_bytes, (W * H * 4) as usize + checker_png().len());
+    assert_eq!(census.background_image_bytes, 0);
+    engine.eval_in_page(&mut page, "var kept = document.getElementById('a'); kept.remove();");
+    engine.restyle(&mut page);
+    assert!(!page.images.contains_key(&a));
+    assert_eq!(page.memory_report().detached_image_bytes, 0);
+    engine.eval_in_page(&mut page, "document.body.appendChild(kept);");
+    engine.restyle(&mut page);
+    assert!(Arc::ptr_eq(&page.images[&a].rgba, &bg.rgba));
+    assert_eq!((page.image_info(a).natural_width, bg.natural_width), (W / 2, W));
+}

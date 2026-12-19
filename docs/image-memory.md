@@ -64,6 +64,15 @@ does not make it flip. Images that are animated, painted by a fixed box, scaled
 or filtered, or read by a script (canvas `drawImage`, `createImageBitmap`,
 WebGL) keep their pixels.
 
+## Density variants
+
+A source selected at different densities by `srcset` and CSS can have several
+natural sizes. Each image keeps its dimensions and shares the decoded bytes
+with other views of that decode. A resized raster gets its own pixels. The
+page census counts each buffer once across the document, its CSS images
+and its frames. Cache eviction removes the entire entry from the budget
+and reports only the bytes whose last owner was the entry being evicted.
+
 ## Removing an image
 
 When an `<img>` leaves the document, a large still that can be decoded

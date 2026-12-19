@@ -14,7 +14,9 @@ pub struct Image {
     pub height: u32,
     /// Straight (non-premultiplied) RGBA, row-major (first frame of an
     /// animation; use [`Image::pixels`] for the current frame).
-    pub rgba: Vec<u8>,
+    /// Different source densities can give these pixels different natural
+    /// sizes. Keep the decoded allocation shared across those image views.
+    pub rgba: Arc<Vec<u8>>,
     /// The current decoded picture of a video element.
     pub video_frame: bool,
     /// The raster of a child frame (iframe): painted 1:1 at whole device pixels.
@@ -268,14 +270,53 @@ pub fn supports_mime(mime: &str) -> bool {
     )
 }
 
+enum Storage<'a> {
+    All,
+    Exclusive,
+    Unique(&'a mut std::collections::HashSet<*const ()>),
+}
+
+impl Storage<'_> {
+    fn include<T: ?Sized>(&mut self, data: &Arc<T>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Exclusive => Arc::strong_count(data) == 1,
+            Self::Unique(seen) => seen.insert(Arc::as_ptr(data).cast()),
+        }
+    }
+}
+
 impl Image {
     /// Approximate heap bytes held by this image: (pixels, animation frames).
     pub fn heap_bytes(&self) -> (usize, usize) {
-        let mut px = self.rgba.len() + self.source.as_ref().map(|s| s.bytes.len()).unwrap_or(0);
-        if let Some(u) = &self.unoriented {
-            px += u.rgba.len();
+        self.storage_bytes(Storage::All)
+    }
+
+    /// As above, counting each backing allocation once across live views.
+    pub fn heap_bytes_once(&self, seen: &mut std::collections::HashSet<*const ()>) -> (usize, usize) {
+        self.storage_bytes(Storage::Unique(seen))
+    }
+
+    /// Storage released with the last reference to this image. Other images
+    /// can still own the pixels, encoded source or animation independently.
+    pub fn unshared_bytes(&self) -> usize {
+        let (a, b) = self.storage_bytes(Storage::Exclusive);
+        a + b
+    }
+
+    fn storage_bytes(&self, mut count: Storage<'_>) -> (usize, usize) {
+        let mut px = if count.include(&self.rgba) { self.rgba.len() } else { 0 };
+        if let Some(source) = &self.source {
+            if (!matches!(count, Storage::Exclusive) || Arc::strong_count(source) == 1) && count.include(&source.bytes) {
+                px += source.bytes.len();
+            }
         }
-        let anim = self.anim.as_ref().map(|a| a.frames.iter().map(|f| f.rgba.len()).sum()).unwrap_or(0);
+        if let Some(u) = &self.unoriented {
+            if (!matches!(count, Storage::Exclusive) || Arc::strong_count(u) == 1) && count.include(&u.rgba) {
+                px += u.rgba.len();
+            }
+        }
+        let anim = self.anim.as_ref().filter(|a| count.include(a)).map(|a| a.frames.iter().map(|f| f.rgba.len()).sum()).unwrap_or(0);
         (px, anim)
     }
 
@@ -342,7 +383,7 @@ impl Image {
 
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
+        Image { width, height, rgba: Arc::new(rgba), video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
     }
 
     /// Marker image for a failed load (1×1 transparent, natural size 0).
@@ -546,7 +587,7 @@ impl Image {
                 a.loop_count,
             ))
         });
-        Image { width: nw, height: nh, rgba, video_frame: self.video_frame, frame_raster: self.frame_raster, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
+        Image { width: nw, height: nh, rgba: Arc::new(rgba), video_frame: self.video_frame, frame_raster: self.frame_raster, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
             let swapped = u.width == self.height && u.height == self.width && self.width != self.height;
             Arc::new(if swapped { u.resized(nh, nw) } else { u.resized(nw, nh) })
         }), source: self.source.clone() }
@@ -824,7 +865,7 @@ mod tests {
         assert_eq!(big.variant_plan(0.1), None, "no kept bytes: nothing could undo it");
         let bytes = checker_png(800, 800);
         let mut animated = Image::decode(&bytes).unwrap().with_source(&bytes);
-        animated.anim = Some(Arc::new(Animation::new(vec![AnimFrame { rgba: animated.rgba.clone(), delay_ms: 10 }], 0)));
+        animated.anim = Some(Arc::new(Animation::new(vec![AnimFrame { rgba: animated.rgba.as_ref().clone(), delay_ms: 10 }], 0)));
         assert_eq!(animated.variant_plan(0.1), None);
     }
 
@@ -854,6 +895,25 @@ mod tests {
         let img = Image::decode(&bytes).unwrap();
         assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(img.pixel(1, 0)[1], 128);
+    }
+
+    #[test]
+    fn image_views_count_shared_pixels_orientation_and_animation_once() {
+        let mut img = Image::new(2, 1, vec![4; 8]);
+        img.unoriented = Some(Arc::new(Image::new(1, 2, vec![3; 8])));
+        img.anim = Some(Arc::new(Animation::new(vec![AnimFrame { rgba: vec![7; 8], delay_ms: 10 }], 0)));
+        assert_eq!(img.unshared_bytes(), 24);
+        let mut view = img.clone().with_natural_size(1, 1);
+        assert_eq!(img.unshared_bytes(), 0);
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(img.heap_bytes_once(&mut seen), (16, 8));
+        assert_eq!(view.heap_bytes_once(&mut seen), (0, 0));
+        Arc::make_mut(&mut view.rgba)[0] = 9;
+        assert_eq!(img.rgba[0], 4);
+        assert_eq!(img.unshared_bytes(), 8);
+        assert_eq!(view.heap_bytes_once(&mut seen), (8, 0));
+        drop(view);
+        assert_eq!(img.unshared_bytes(), 24);
     }
 
     #[test]

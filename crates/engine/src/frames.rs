@@ -2130,8 +2130,8 @@ impl Engine {
         // The previous raster holds this canvas' pixels before the repaint.
         let old = old.filter(|o| !fresh && o.width == pw && o.height == ph && o.anim.is_none() && o.vector.is_none());
         let Some(old) = old else { return Some(Image::new(pw, ph, canvas.to_rgba8())) };
-        if damage.is_empty() && (old.natural_width, old.natural_height) == natural {
-            return None;
+        if damage.is_empty() {
+            return ((old.natural_width, old.natural_height) != natural).then(|| old.clone().with_natural_size(natural.0, natural.1));
         }
         // Whole pixels covering each region (as `repaint_regions` paints them).
         let regions: Vec<(u32, u32, u32, u32)> = damage
@@ -2149,7 +2149,8 @@ impl Engine {
         if area * 2 > pw as u64 * ph as u64 {
             return Some(Image::new(pw, ph, canvas.to_rgba8()));
         }
-        let mut rgba = old.rgba.clone();
+        // The parent can still display the previous frame during a patch.
+        let mut rgba = old.rgba.as_ref().clone();
         for (x0, y0, x1, y1) in regions {
             canvas.write_rgba8_region(&mut rgba, x0, y0, x1, y1);
         }

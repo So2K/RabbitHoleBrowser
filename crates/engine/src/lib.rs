@@ -148,6 +148,22 @@ impl Caches {
         self.images.values().flatten().map(|i| { let (a, b) = i.heap_bytes(); a + b }).sum()
     }
 
+    /// Count reclaimable bytes separately from the cost of cache entries.
+    fn image_cache_stats(&self) -> (usize, usize, usize, usize) {
+        let mut storage = HashSet::new();
+        let (mut n, mut bytes, mut un, mut unb) = (0, 0, 0, 0);
+        for img in self.images.values().flatten() {
+            let (a, b) = img.heap_bytes_once(&mut storage);
+            n += 1;
+            bytes += a + b;
+            if Arc::strong_count(img) == 1 {
+                un += 1;
+                unb += img.unshared_bytes();
+            }
+        }
+        (n, bytes, un, unb)
+    }
+
     fn enforce_image_budget(&mut self) {
         if let Some(budget) = self.image_budget {
             self.evict_unreferenced_images(budget, IMAGE_EVICT_GRACE);
@@ -178,10 +194,12 @@ impl Caches {
             // Failed decodes (None) are tiny; keep them so they are not retried.
             let Some(Some(img)) = self.images.get(&k) else { continue };
             let (a, b) = img.heap_bytes();
+            // Evict the full entry from the cache budget. Its decoded
+            // pixels can still be visible on a page at another density.
+            freed += img.unshared_bytes();
             self.images.remove(&k);
             self.image_age.remove(&k);
             total = total.saturating_sub(a + b);
-            freed += a + b;
         }
         freed
     }
@@ -209,20 +227,33 @@ pub struct PageMemory {
     pub process_bytes: isize,
 }
 
+#[derive(Default)]
+struct CountedImages {
+    views: HashSet<*const Image>,
+    storage: HashSet<*const ()>,
+}
+
+impl CountedImages {
+    fn add(&mut self, img: &Arc<Image>) -> Option<(usize, usize)> {
+        self.views.insert(Arc::as_ptr(img)).then(|| img.heap_bytes_once(&mut self.storage))
+    }
+}
+
 impl Page {
-    /// Count what the page holds (images shared by several nodes once).
+    /// Count image views separately but charge shared pixels only once.
     pub fn memory_report(&mut self) -> PageMemory {
+        self.memory_with_images(&mut CountedImages::default())
+    }
+
+    fn memory_with_images(&mut self, seen: &mut CountedImages) -> PageMemory {
         let mut m = PageMemory { process_bytes: rabbithole_script::js::alloc::process_bytes_in_use(), ..Default::default() };
-        let mut seen: HashSet<*const Image> = HashSet::new();
-        let mut heaps: HashSet<usize> = HashSet::new();
-        self.add_memory(&mut m, &mut seen, &mut heaps);
+        self.add_memory(&mut m, seen, &mut HashSet::new());
         m
     }
 
-    fn add_memory(&mut self, m: &mut PageMemory, seen: &mut HashSet<*const Image>, heaps: &mut HashSet<usize>) {
+    fn add_memory(&mut self, m: &mut PageMemory, seen: &mut CountedImages, heaps: &mut HashSet<usize>) {
         for img in self.images.values() {
-            if seen.insert(Arc::as_ptr(img)) {
-                let (a, b) = img.heap_bytes();
+            if let Some((a, b)) = seen.add(img) {
                 m.images += 1;
                 m.image_bytes += a;
                 m.anim_bytes += b;
@@ -1634,20 +1665,9 @@ impl Loader {
         caches.enforce_image_budget();
     }
 
-    /// (entries, bytes, entries only the cache holds, bytes of those).
+    /// Entries, bytes, entries only the cache holds, and bytes their eviction can free.
     pub fn image_cache_stats(&self) -> (usize, usize, usize, usize) {
-        let caches = self.caches.lock().unwrap();
-        let (mut n, mut bytes, mut un, mut unb) = (0, 0, 0, 0);
-        for img in caches.images.values().flatten() {
-            let (a, b) = img.heap_bytes();
-            n += 1;
-            bytes += a + b;
-            if Arc::strong_count(img) == 1 {
-                un += 1;
-                unb += a + b;
-            }
-        }
-        (n, bytes, un, unb)
+        self.caches.lock().unwrap().image_cache_stats()
     }
 
     /// Forget every cached image and failed fetch (pages keep the ones

@@ -1022,12 +1022,21 @@ impl Page {
     fn restore_image(&mut self, n: NodeId) {
         let Some(saved) = self.image_state.detached.get(&n) else { return };
         let decoded = saved.decoded.upgrade().or_else(|| {
-            // After eviction another element may already have restored the
-            // same source. Keep shared pictures shared across reattachments.
-            self.images.values().find(|img| {
-                (img.natural_width, img.natural_height) == saved.natural
-                    && img.source.as_ref().is_some_and(|src| Arc::ptr_eq(src, &saved.source))
-            }).cloned()
+            // The same decode may still be used by another element or by
+            // CSS. A full-size raster is reusable even across densities.
+            let mut full = None;
+            for img in self.images.values().chain(self.background_images.values()) {
+                if !img.source.as_ref().is_some_and(|src| Arc::ptr_eq(src, &saved.source)) {
+                    continue;
+                }
+                if (img.natural_width, img.natural_height) == saved.natural {
+                    return Some(img.clone());
+                }
+                if (img.width, img.height) == (saved.source.full_width, saved.source.full_height) {
+                    full = Some(img);
+                }
+            }
+            full.map(|img| Arc::new((**img).clone().with_natural_size(saved.natural.0, saved.natural.1)))
         }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(Arc::new));
         if let Some(img) = decoded {
             self.images.insert(n, img);

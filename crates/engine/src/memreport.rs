@@ -80,20 +80,8 @@ impl Loader {
         d.integrity_entries = c.css_integrity.len();
         d.integrity_bytes = c.css_integrity.values().map(|(b, _, _)| b.len()).sum();
         d.documents = c.documents.len();
-        for img in c.images.values() {
-            match img {
-                Some(img) => {
-                    let (a, b) = img.heap_bytes();
-                    d.image_entries += 1;
-                    d.image_bytes += a + b;
-                    if Arc::strong_count(img) == 1 {
-                        d.image_unreferenced_entries += 1;
-                        d.image_unreferenced_bytes += a + b;
-                    }
-                }
-                None => d.image_failed_entries += 1,
-            }
-        }
+        (d.image_entries, d.image_bytes, d.image_unreferenced_entries, d.image_unreferenced_bytes) = c.image_cache_stats();
+        d.image_failed_entries = c.images.len() - d.image_entries;
         drop(c);
         let (hn, hb) = self.fetcher.net.cache.as_ref().map(|h| h.mem_stats()).unwrap_or((0, 0));
         d.http_mem_entries = hn;

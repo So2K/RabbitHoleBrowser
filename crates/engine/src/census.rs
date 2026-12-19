@@ -254,16 +254,17 @@ impl Page {
             size_computed_style: size_of::<rabbithole_style::computed::ComputedStyle>(),
             ..Default::default()
         };
-        c.memory = self.memory_report();
+        let mut images = CountedImages::default();
+        c.memory = self.memory_with_images(&mut images);
         let mut heaps: HashSet<usize> = HashSet::new();
         let mut styles: HashSet<usize> = HashSet::new();
-        self.census_into(&mut c, "main".to_string(), &mut heaps, &mut styles, &mut HashSet::new());
+        self.census_into(&mut c, "main".to_string(), &mut heaps, &mut styles, &mut HashSet::new(), &mut images);
         c.styles = styles.len();
         c.style_bytes += c.styles * c.size_computed_style;
         c
     }
 
-    fn census_into(&mut self, c: &mut PageCensus, label: String, heaps: &mut HashSet<usize>, styles: &mut HashSet<usize>, sources: &mut HashSet<usize>) {
+    fn census_into(&mut self, c: &mut PageCensus, label: String, heaps: &mut HashSet<usize>, styles: &mut HashSet<usize>, sources: &mut HashSet<usize>, images: &mut CountedImages) {
         use rabbithole_dom::NodeData;
         c.dom_nodes += self.doc.nodes.len();
         c.dom_bytes += self.doc.nodes.capacity() * size_of::<rabbithole_dom::Node>();
@@ -325,12 +326,8 @@ impl Page {
             c.scripts += 1;
             c.script_source_bytes += sc.source.capacity();
         }
-        let page_images: HashSet<*const Image> = self.images.values().map(Arc::as_ptr).collect();
-        let mut seen_bg: HashSet<*const Image> = HashSet::new();
         for img in self.background_images.values() {
-            let p = Arc::as_ptr(img);
-            if !page_images.contains(&p) && seen_bg.insert(p) {
-                let (a, b) = img.heap_bytes();
+            if let Some((a, b)) = images.add(img) {
                 c.background_images += 1;
                 c.background_image_bytes += a + b;
             }
@@ -360,7 +357,7 @@ impl Page {
         }
         for (i, child) in self.frames.children.iter_mut().enumerate() {
             if let Some(p) = child.page.as_mut() {
-                p.census_into(c, format!("{label}/frame{i}"), heaps, styles, sources);
+                p.census_into(c, format!("{label}/frame{i}"), heaps, styles, sources, images);
             }
         }
     }
