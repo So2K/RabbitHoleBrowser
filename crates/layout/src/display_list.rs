@@ -1174,11 +1174,22 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 (c, background::inner_radii(padding_radii(), &pad))
             }
         };
-        let grow = |r: f32| if r > 0.0 { (r + margin).max(0.0) } else { 0.0 };
+        // (A corner sharper than the margin grows less than the margin, so
+        // the curve stays smooth: CSS Shapes `shape-margin` / Chrome.)
+        let grow = |r: f32| match r {
+            r if r <= 0.0 => 0.0,
+            r if margin > 0.0 && r < margin => r + margin * (1.0 + (r / margin - 1.0).powi(3)),
+            r => (r + margin).max(0.0),
+        };
         // (A negative margin shrinks the clip, down to nothing.)
+        let (w0, h0) = (rect.w, rect.h);
         let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
         let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
-        (rect, radii.map(|(h, v)| (grow(h), grow(v))))
+        // (A fully rounded box, a circle or a pill, stays fully rounded,
+        // like the shadow of a spread box.)
+        let full = |r: f32, len: f32| len > 0.0 && r >= len / 2.0 - 0.01;
+        let radii = radii.map(|(h, v)| if margin > 0.0 && full(h, w0) && full(v, h0) { (w0 / 2.0 + margin, h0 / 2.0 + margin) } else { (grow(h), grow(v)) });
+        (rect, radii)
     }
 
     fn push_clip(&mut self, b: &LayoutBox) -> Option<u32> {
@@ -4029,3 +4040,8 @@ const _: fn() = || {
     send_sync::<DisplayItem>();
     send_sync::<LayerPlan>();
 };
+
+#[cfg(test)]
+pub(crate) fn overflow_clip_edge_for_test(b: &LayoutBox) -> (Rect, Radii) {
+    Painter::overflow_clip_edge(b)
+}
