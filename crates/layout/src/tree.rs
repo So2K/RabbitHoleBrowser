@@ -322,6 +322,9 @@ pub struct LayoutBox {
     pub marker: Option<Marker>,
     /// Marker text computed at build time (before positioning).
     pub marker_text: Option<Rc<str>>,
+    /// The marker text is exact (`::marker { content }` or a string
+    /// `list-style-type`): no gap or space is added after it.
+    pub marker_raw: bool,
     /// Outside `list-style-image` marker (loaded) of a list item.
     pub marker_image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
     /// Baseline offset from `rect.y` (for inline-block alignment), if known.
@@ -508,6 +511,7 @@ impl LayoutBox {
             ratio_only: false,
             marker: None,
             marker_text: None,
+            marker_raw: false,
             marker_image: None,
             baseline: None,
             flex_baselines: [FLEX_BASELINE_UNSET; 2],
@@ -1027,7 +1031,7 @@ impl LayoutBox {
         if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[0] != FLEX_BASELINE_UNSET {
             // An item without a baseline has one synthesized from its
             // border box's bottom edge.
-            return self.children.get(self.flex_baselines[0] as usize).map(|c| c.first_baseline().unwrap_or(self.synthesized_baseline_of(c)) + dy);
+            return self.children.get(self.flex_baselines[0] as usize).map(|c| self.clamped_to_scroll_border_box(c.first_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
         }
         if let Some(l) = self.lines.first() {
             return Some(l.baseline + dy);
@@ -1040,6 +1044,17 @@ impl LayoutBox {
             .or_else(|| self.marker.as_ref().map(|m| m.baseline))
             .or_else(|| self.synthesized_item_baseline(false))
             .map(|v| v + dy)
+    }
+
+    /// A flex or grid scroll container's baseline stays inside its border
+    /// box (a tall centered item must not push it out).
+    fn clamped_to_scroll_border_box(&self, baseline: f32) -> f32 {
+        let scrolls = |o| matches!(o, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
+        if scrolls(self.style.overflow_y) && !self.style.central_baseline() {
+            baseline.clamp(self.rect.y, self.rect.bottom().max(self.rect.y))
+        } else {
+            baseline
+        }
     }
 
     /// The baseline synthesized from an item's border box: its bottom
@@ -1071,7 +1086,7 @@ impl LayoutBox {
             return None;
         }
         if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[1] != FLEX_BASELINE_UNSET {
-            return self.children.get(self.flex_baselines[1] as usize).map(|c| c.last_baseline().unwrap_or(self.synthesized_baseline_of(c)) + dy);
+            return self.children.get(self.flex_baselines[1] as usize).map(|c| self.clamped_to_scroll_border_box(c.last_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
         }
         if let Some(l) = self.lines.last() {
             return Some(l.baseline + dy);

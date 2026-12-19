@@ -594,9 +594,10 @@ impl WhiteSpace {
     /// pair.
     pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
         match (collapse, nowrap) {
-            (0, false) => WhiteSpace::Normal,
-            (0, true) => WhiteSpace::Nowrap,
-            (1, false) => WhiteSpace::PreWrap,
+            (0 | 4, false) => WhiteSpace::Normal,
+            (0 | 4, true) => WhiteSpace::Nowrap,
+            // `discard` lays out as collapse and `preserve-spaces` as preserve.
+            (1 | 5, false) => WhiteSpace::PreWrap,
             (2, false) => WhiteSpace::PreLine,
             (3, false) => WhiteSpace::BreakSpaces,
             (2, true) => WhiteSpace::PreLineNowrap,
@@ -658,6 +659,51 @@ pub enum ListStyleType {
     Armenian,
     LowerArmenian,
     Georgian,
+    /// A counter style by name (kept in [`ComputedStyle::list_style_name`]).
+    Named,
+    /// A `<string>` marker (kept in [`ComputedStyle::list_style_name`]).
+    Str,
+}
+
+impl ListStyleType {
+    /// The counter style name of a predefined type.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            ListStyleType::None => "none",
+            ListStyleType::Disc => "disc",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+            ListStyleType::DecimalLeadingZero => "decimal-leading-zero",
+            ListStyleType::LowerAlpha => "lower-alpha",
+            ListStyleType::UpperAlpha => "upper-alpha",
+            ListStyleType::LowerRoman => "lower-roman",
+            ListStyleType::UpperRoman => "upper-roman",
+            ListStyleType::LowerGreek => "lower-greek",
+            ListStyleType::Armenian => "armenian",
+            ListStyleType::LowerArmenian => "lower-armenian",
+            ListStyleType::Georgian => "georgian",
+            ListStyleType::Named | ListStyleType::Str => "decimal",
+        }
+    }
+}
+
+/// A counter style as `counter()` / `counters()` name it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CounterStyleRef {
+    Type(ListStyleType),
+    Named(String),
+    /// `symbols(<system>? <symbol>+)`.
+    Symbols(String, Vec<String>),
+}
+
+/// One `counter-reset` entry: `name value?` or `reversed(name) value?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterReset {
+    pub name: String,
+    /// The initial value (`None`: omitted).
+    pub value: Option<i32>,
+    pub reversed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1491,6 +1537,9 @@ pub struct RareProps {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// `list-style-type`: the counter style name or the marker string when
+    /// the type is `Named` / `Str`.
+    pub list_style_name: Option<std::rc::Rc<str>>,
     /// `font-palette`: `None` = `normal`, else the keyword or palette name
     /// as written.
     pub font_palette: Option<std::rc::Rc<str>>,
@@ -1503,6 +1552,9 @@ pub struct RareMore {
     /// selection): `Some(None)` for the bare keyword, else its angle in
     /// degrees.
     pub font_oblique: Option<Option<f32>>,
+    /// `font-family` including its generic keywords (the family list used
+    /// for selection leaves them out); `None` when the list has none.
+    pub font_generics: Option<std::rc::Rc<[String]>>,
     /// Inherited keyword properties (see `props::keyword_props`): index
     /// and computed value, for those not at their initial value.
     pub keywords: Vec<(u8, std::rc::Rc<str>)>,
@@ -1510,7 +1562,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, keywords: Vec::new() }
+        RareMore { list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1652,6 +1704,11 @@ impl RareProps {
         self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
     }
 
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.more.as_ref()?.list_style_name.as_ref()
+    }
+
     /// `font-palette` (`None` = `normal`).
     pub fn font_palette(&self) -> Option<&std::rc::Rc<str>> {
         self.more.as_ref()?.font_palette.as_ref()
@@ -1665,6 +1722,11 @@ impl RareProps {
     /// `hyphenate-limit-lines` (`None` = `no-limit`).
     pub fn hyphenate_limit_lines(&self) -> Option<u32> {
         self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The whole `font-family` list when it names a generic family.
+    pub fn font_generics(&self) -> Option<&[String]> {
+        self.more.as_ref()?.font_generics.as_deref()
     }
 
     /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
@@ -1701,6 +1763,27 @@ impl ComputedStyle {
     }
 
     /// Change the rare properties (copied when shared).
+    /// Set `list-style-type` (with the name or string of `Named` / `Str`).
+    pub fn set_list_style_type(&mut self, t: ListStyleType, name: Option<std::rc::Rc<str>>) {
+        self.list_style_type = t;
+        if name.is_some() || self.rare.as_ref().is_some_and(|r| r.list_style_name().is_some()) {
+            self.rare_mut().set_more(|m| m.list_style_name = name);
+        }
+    }
+
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.rare.as_ref()?.list_style_name()
+    }
+
+    /// The `list-style-type` as a counter style reference.
+    pub fn list_style_ref(&self) -> CounterStyleRef {
+        match (self.list_style_type, self.list_style_name()) {
+            (ListStyleType::Named, Some(n)) => CounterStyleRef::Named(n.to_string()),
+            (t, _) => CounterStyleRef::Type(t),
+        }
+    }
+
     pub fn rare_mut(&mut self) -> &mut RareProps {
         std::rc::Rc::make_mut(self.rare.get_or_insert_with(Default::default))
     }
@@ -1745,6 +1828,36 @@ pub enum TransformOp {
     Perspective(Option<f32>),
     /// `matrix3d()` arguments (column-major, as written).
     Matrix3d(Box<[f32; 16]>),
+}
+
+/// Scale the lengths of a transform function (a different zoom).
+fn scale_transform_op(op: &mut TransformOp, ratio: f32) {
+    let l = |v: &mut Length| match v {
+        Length::Px(x) | Length::Calc(x, _) => *x *= ratio,
+        _ => {}
+    };
+    match op {
+        TransformOp::Translate(x, y) => {
+            l(x);
+            l(y);
+        }
+        TransformOp::Translate3d(x, y, z) => {
+            l(x);
+            l(y);
+            *z *= ratio;
+        }
+        TransformOp::Matrix(m) => {
+            m[4] *= ratio;
+            m[5] *= ratio;
+        }
+        TransformOp::Matrix3d(m) => {
+            for t in &mut m[12..15] {
+                *t *= ratio;
+            }
+        }
+        TransformOp::Perspective(Some(d)) => *d *= ratio,
+        _ => {}
+    }
 }
 
 impl TransformOp {
@@ -2144,9 +2257,9 @@ pub enum ContentItem {
     /// `attr(name)`
     Attr(String),
     /// `counter(name, style)`
-    Counter(String, ListStyleType),
+    Counter(String, CounterStyleRef),
     /// `counters(name, separator, style)`
-    Counters(String, String, ListStyleType),
+    Counters(String, String, CounterStyleRef),
     OpenQuote,
     CloseQuote,
     NoOpenQuote,
@@ -2314,6 +2427,11 @@ pub fn multiply_matrix(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
 /// Computed values for one element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    /// The computed `zoom` (a number; `normal`, `0` and `0%` compute to 1).
+    pub zoom: f32,
+    /// The product of the `zoom` of the element and its ancestors: the factor
+    /// absolute lengths were multiplied by at computed-value time.
+    pub effective_zoom: f32,
     pub display: Display,
     /// Display without root/item/out-of-flow blockification. Absolute static
     /// positions distinguish hypothetical block and inline-level boxes.
@@ -2676,6 +2794,8 @@ pub struct ComputedStyle {
     pub line_clamp: Option<u32>,
     /// `content-visibility: hidden`: the contents are not rendered.
     pub content_visibility_hidden: bool,
+    /// `content-visibility: auto`.
+    pub content_visibility_auto: bool,
     /// The containment bits (1 paint, 2 layout, 4 size) that
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
@@ -2716,6 +2836,8 @@ pub struct ComputedStyle {
     /// `container-type: inline-size` or `size`: a query container (and
     /// inline-size contained).
     pub container_inline: bool,
+    /// `container-type: scroll-state`: a scroll-state query container.
+    pub container_scroll_state: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -2795,8 +2917,9 @@ pub struct ComputedStyle {
 
     // ---- generated content & counters
     pub content: Content,
-    pub counter_reset: Vec<(String, i32)>,
+    pub counter_reset: Vec<CounterReset>,
     pub counter_increment: Vec<(String, i32)>,
+    pub counter_set: Vec<(String, i32)>,
     pub quotes: Vec<(String, String)>,
     /// Rarely used properties (`None`: all initial), shared between styles.
     pub rare: Option<std::rc::Rc<RareProps>>,
@@ -2855,6 +2978,8 @@ impl ComputedStyle {
     /// Initial values (the root element inherits from this).
     pub fn initial() -> ComputedStyle {
         ComputedStyle {
+            zoom: 1.0,
+            effective_zoom: 1.0,
             display: Display::Inline,
             display_before_blockification: Display::Inline,
             box_parent_display: Display::Inline,
@@ -3055,6 +3180,7 @@ impl ComputedStyle {
             tab_size_length: false,
             line_clamp: None,
             content_visibility_hidden: false,
+            content_visibility_auto: false,
             cv_contain: 0,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
@@ -3071,6 +3197,7 @@ impl ComputedStyle {
             display_text: None,
             container_size: false,
             container_inline: false,
+            container_scroll_state: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
@@ -3105,6 +3232,7 @@ impl ComputedStyle {
             content: Content::Normal,
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
+            counter_set: Vec::new(),
             quotes: Vec::new(),
             rare: None,
             pointer_events: PointerEvents::Auto,
@@ -3147,7 +3275,8 @@ impl ComputedStyle {
     }
 
     pub fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
-        ComputedStyle {
+        let mut s = ComputedStyle {
+            effective_zoom: parent.effective_zoom,
             justify_items: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items } else { ItemAlign::Normal },
             justify_items_flags: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items_flags } else { AlignFlags(AlignFlags::NORMAL) },
             color: parent.color,
@@ -3234,7 +3363,15 @@ impl ComputedStyle {
             widows: parent.widows,
             interpolate_size_keywords: parent.interpolate_size_keywords,
             ..ComputedStyle::initial()
+        };
+        // (The initial `medium` widths are zoomed with the element.)
+        let z = s.effective_zoom;
+        if z != 1.0 && z > 0.0 {
+            for v in [&mut s.computed_border_width.top, &mut s.computed_border_width.right, &mut s.computed_border_width.bottom, &mut s.computed_border_width.left, &mut s.column_rule_width, &mut s.outline_width] {
+                *v *= z;
+            }
         }
+        s
     }
 
     /// Resolve percentage letter / word spacings against the font size
@@ -3256,7 +3393,8 @@ impl ComputedStyle {
     pub fn inherited_eq(&self, o: &ComputedStyle) -> bool {
         // (Children resolve `inherit` / `unset` of SVG properties against
         // the parent's declared ones.)
-        self.color == o.color
+        self.effective_zoom == o.effective_zoom
+            && self.color == o.color
             && self.svg_props == o.svg_props
             && self.justify_items_flags.has(AlignFlags::LEGACY) == o.justify_items_flags.has(AlignFlags::LEGACY)
             && (!self.justify_items_flags.has(AlignFlags::LEGACY) || self.justify_items == o.justify_items && self.justify_items_flags == o.justify_items_flags)
@@ -3526,6 +3664,153 @@ impl ComputedStyle {
         self.font_weight >= 600
     }
 
+    /// The font size as the specified (unzoomed) value, for `rem`.
+    pub fn unzoomed_font_size(&self) -> f32 {
+        if self.effective_zoom > 0.0 { self.font_size / self.effective_zoom } else { self.font_size }
+    }
+
+    /// This style as inherited into an element whose effective zoom is
+    /// `ratio` times this one's: every length that crosses the zoom boundary
+    /// (inherited values and explicit `inherit`) keeps its unzoomed value.
+    pub fn zoomed(&self, ratio: f32) -> ComputedStyle {
+        let mut s = self.clone();
+        s.effective_zoom *= ratio;
+        let l = |v: &mut Length| match v {
+            Length::Px(x) => *x *= ratio,
+            Length::Calc(x, _) => *x *= ratio,
+            _ => {}
+        };
+        let f = |v: &mut f32| *v *= ratio;
+        s.font_size *= ratio;
+        if let Some(v) = s.font_size_unadjusted.as_mut() {
+            *v *= ratio;
+        }
+        if let Some(v) = s.line_height.as_mut() {
+            *v *= ratio;
+        }
+        f(&mut s.letter_spacing);
+        f(&mut s.word_spacing);
+        if let Some(p) = s.spacing_pct.as_mut() {
+            p[0].0 *= ratio;
+            p[1].0 *= ratio;
+        }
+        l(&mut s.text_indent);
+        if s.tab_size_length {
+            f(&mut s.tab_size);
+        }
+        f(&mut s.border_spacing.0);
+        f(&mut s.border_spacing.1);
+        if let UnderlineOffset::Px(v) = &mut s.text_underline_offset {
+            *v *= ratio;
+        }
+        for sh in s.text_shadow.iter_mut() {
+            sh.x *= ratio;
+            sh.y *= ratio;
+            sh.blur *= ratio;
+            sh.spread *= ratio;
+        }
+        for v in [&mut s.width, &mut s.height, &mut s.min_width, &mut s.max_width, &mut s.min_height, &mut s.max_height, &mut s.row_gap, &mut s.column_gap] {
+            l(v);
+        }
+        for e in [&mut s.margin, &mut s.padding, &mut s.inset] {
+            for v in [&mut e.top, &mut e.right, &mut e.bottom, &mut e.left] {
+                l(v);
+            }
+        }
+        for v in [&mut s.border_width.top, &mut s.border_width.right, &mut s.border_width.bottom, &mut s.border_width.left, &mut s.outline_width, &mut s.outline_offset, &mut s.border_radius] {
+            f(v);
+        }
+        for (a, b) in s.border_radii.iter_mut() {
+            l(a);
+            l(b);
+        }
+        if let Some(v) = s.text_decoration_thickness.as_mut() {
+            *v *= ratio;
+        }
+        for v in [&mut s.computed_border_width.top, &mut s.computed_border_width.right, &mut s.computed_border_width.bottom, &mut s.computed_border_width.left, &mut s.column_rule_width] {
+            f(v);
+        }
+        if let Some(v) = s.column_width.as_mut() {
+            *v *= ratio;
+        }
+        l(&mut s.shape_margin);
+        l(&mut s.flex_basis);
+        if s.rare.as_ref().is_some_and(|r| r.scroll().is_some()) {
+            if let Some(edges) = s.rare_mut().own.as_mut().and_then(|o| o.scroll.as_mut()) {
+                for v in edges.padding.iter_mut() {
+                    l(v);
+                }
+                for v in edges.margin.iter_mut() {
+                    f(v);
+                }
+            }
+        }
+        if let VerticalAlign::Length(v) = &mut s.vertical_align {
+            *v *= ratio;
+        }
+        l(&mut s.transform_origin.0);
+        l(&mut s.transform_origin.1);
+        for op in s.transform.iter_mut() {
+            scale_transform_op(op, ratio);
+        }
+        if let Some(t) = s.transform3d.as_mut() {
+            for op in [&mut t.translate, &mut t.rotate, &mut t.scale].into_iter().flatten() {
+                scale_transform_op(op, ratio);
+            }
+            if let Some(p) = t.perspective.as_mut() {
+                *p *= ratio;
+            }
+            l(&mut t.perspective_origin.0);
+            l(&mut t.perspective_origin.1);
+        }
+        for layer in s.background_layers.iter_mut() {
+            if let BackgroundSize::Explicit(a, b) = &mut layer.size {
+                l(a);
+                l(b);
+            }
+            l(&mut layer.position.0);
+            l(&mut layer.position.1);
+        }
+        for sh in s.box_shadow.iter_mut() {
+            sh.x *= ratio;
+            sh.y *= ratio;
+            sh.blur *= ratio;
+            sh.spread *= ratio;
+        }
+        for v in [&mut s.contain_intrinsic_width, &mut s.contain_intrinsic_height].into_iter().flatten() {
+            *v *= ratio;
+        }
+        s.overflow_clip_margin.1 *= ratio;
+        l(&mut s.object_position.0);
+        l(&mut s.object_position.1);
+        for t in s.grid_auto_columns.iter_mut().chain(s.grid_auto_rows.iter_mut()) {
+            zoom_track(t, ratio);
+        }
+        for item in s.grid_template_columns.iter_mut().chain(s.grid_template_rows.iter_mut()) {
+            zoom_track_item(item, ratio);
+        }
+        for layer in s.mask_layers.iter_mut() {
+            if let BackgroundSize::Explicit(a, b) = &mut layer.size {
+                l(a);
+                l(b);
+            }
+            l(&mut layer.position.0);
+            l(&mut layer.position.1);
+        }
+        for fl in s.filters.iter_mut().chain(s.backdrop_filters.iter_mut()) {
+            match fl {
+                FilterOp::Blur(v) => *v *= ratio,
+                FilterOp::DropShadow { x, y, blur, .. } => {
+                    *x *= ratio;
+                    *y *= ratio;
+                    *blur *= ratio;
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
     /// The computed `font-size` (before `font-size-adjust`).
     pub fn computed_font_size(&self) -> f32 {
         self.font_size_unadjusted.unwrap_or(self.font_size)
@@ -3553,5 +3838,41 @@ impl ComputedStyle {
     /// Does the element ask for the link (hand) cursor?
     pub fn cursor_pointer(&self) -> bool {
         self.cursor == "pointer"
+    }
+}
+
+fn zoom_length(v: &mut Length, ratio: f32) {
+    match v {
+        Length::Px(x) => *x *= ratio,
+        Length::Calc(x, _) => *x *= ratio,
+        _ => {}
+    }
+}
+
+fn zoom_track(t: &mut TrackSize, ratio: f32) {
+    match t {
+        TrackSize::Length(l) | TrackSize::FitContent(l) => zoom_length(l, ratio),
+        TrackSize::MinMax(a, b) => {
+            zoom_track(a, ratio);
+            zoom_track(b, ratio);
+        }
+        TrackSize::Calc(_, terms) => {
+            for term in terms.iter_mut() {
+                term.0 *= ratio;
+            }
+        }
+        TrackSize::Fr(_) => {}
+    }
+}
+
+fn zoom_track_item(item: &mut TrackListItem, ratio: f32) {
+    match item {
+        TrackListItem::Track { size, .. } => zoom_track(size, ratio),
+        TrackListItem::Repeat { tracks, .. } => {
+            for t in tracks.iter_mut() {
+                zoom_track_item(t, ratio);
+            }
+        }
+        _ => {}
     }
 }

@@ -6,6 +6,7 @@
 //! unknown, so false) and the engine restyles once layout has measured
 //! them.
 
+use crate::media::{escape_ident, fmt_num};
 use crate::selector::MatchState;
 use crate::tokenizer::Token;
 use rabbithole_dom::{Document, NodeId};
@@ -24,6 +25,39 @@ pub struct ContainerInfo {
     pub names: Vec<String>,
     /// Computed `font-size` (for `em` in queries).
     pub font_size: f32,
+    /// Not a size container (`container-type: scroll-state` alone).
+    pub no_size: bool,
+    /// Font metrics of the container in px (`0`: use the usual ratio of
+    /// the font size) and of the root element.
+    pub ex: f32,
+    pub ch: f32,
+    pub ic: f32,
+    pub cap: f32,
+    pub lh: f32,
+    pub root_font_size: f32,
+    pub root_ex: f32,
+    pub root_ch: f32,
+    pub root_ic: f32,
+    pub root_cap: f32,
+    pub root_lh: f32,
+    /// The scroll state of a `container-type: scroll-state` container.
+    pub scroll_state: Option<ScrollInfo>,
+}
+
+/// What `scroll-state()` queries ask about a scroll container. Sides are
+/// indexed top, right, bottom, left.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ScrollInfo {
+    /// Content can be scrolled towards the side.
+    pub scrollable: [bool; 4],
+    /// A sticky box of the container is stuck to the side.
+    pub stuck: [bool; 4],
+    /// The scroll position has moved away from the side's origin.
+    pub scrolled: [bool; 4],
+    /// Snapped horizontally / vertically.
+    pub snapped: [bool; 2],
+    /// Physical sides of block-start, block-end, inline-start, inline-end.
+    pub logical: [usize; 4],
 }
 
 impl ContainerInfo {
@@ -37,7 +71,39 @@ impl ContainerInfo {
     }
 
     fn physical(&self, horizontal: bool) -> Option<f32> {
+        if self.no_size {
+            return None;
+        }
         if horizontal != self.vertical { Some(self.inline_size()) } else { self.block_size() }
+    }
+
+    /// Can the container answer queries about all the axes in `a`?
+    fn has_axes(&self, a: &Axes) -> bool {
+        if self.no_size {
+            return false;
+        }
+        (!a.b || self.both_axes) && (!a.w || !self.vertical || self.both_axes) && (!a.h || self.vertical || self.both_axes)
+    }
+
+    fn ratio_or(v: f32, em: f32, fallback: f32) -> f32 {
+        if v > 0.0 { v } else { em * fallback }
+    }
+}
+
+/// The axes a condition asks about.
+#[derive(Debug, Clone, Copy, Default)]
+struct Axes {
+    w: bool,
+    h: bool,
+    i: bool,
+    b: bool,
+    style: bool,
+    scroll: bool,
+}
+
+impl Axes {
+    fn size(&self) -> bool {
+        self.w || self.h || self.i || self.b
     }
 }
 
@@ -67,6 +133,17 @@ pub enum Value {
     /// `a / b`.
     Ratio(f32),
     Ident(String),
+    /// A math function (`calc()`, `min()`...) resolving to a length.
+    Math(Vec<Token>),
+}
+
+/// A `scroll-state()` feature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollFeature {
+    Stuck,
+    Snapped,
+    Scrollable,
+    Scrolled,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,57 +152,140 @@ pub enum Condition {
     And(Vec<Condition>),
     Or(Vec<Condition>),
     /// `feature op value` comparisons that must all hold (`(a < width < b)`
-    /// is two), or a boolean test of the feature (`(width)`).
-    Size(Feature, Vec<(Op, Value)>),
+    /// is two), or a boolean test of the feature (`(width)`); the last
+    /// field is the canonical text.
+    Size(Feature, Vec<(Op, Value)>, String),
     /// `style(--name: value)` / `style(--name)`: a custom property of the
     /// container (whitespace-insensitive token comparison).
     Style(String, Option<Vec<Token>>),
-    /// Unknown syntax (`general-enclosed`), style queries on standard
-    /// properties and scroll-state queries: unknown, never true.
-    Unknown,
+    /// `(stuck: top)`, `(scrollable)`... inside `scroll-state()`.
+    Scroll(ScrollFeature, Option<String>),
+    /// `style(...)` / `scroll-state(...)` around a condition.
+    Wrapped(&'static str, Box<Condition>),
+    /// Unknown syntax (`general-enclosed`) and style queries on standard
+    /// properties: unknown, never true. Holds its text.
+    Unknown(String),
 }
 
-/// One `@container [name] <condition>`.
+/// One `[<container-name>]? <container-query>?`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clause {
+    pub name: Option<String>,
+    /// `None` for a name alone: any container of that name.
+    pub condition: Option<Condition>,
+    /// The canonical text of the query part.
+    pub query: String,
+    /// The query uses container-relative units.
+    pub cq_units: bool,
+}
+
+impl Clause {
+    /// `name query` as serialized.
+    pub fn text(&self) -> String {
+        match (&self.name, self.query.is_empty()) {
+            (Some(n), true) => escape_ident(n),
+            (Some(n), false) => format!("{} {}", escape_ident(n), self.query),
+            (None, _) => self.query.clone(),
+        }
+    }
+}
+
+/// An `@container` prelude: a list of alternatives, any of which may hold.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContainerQuery {
-    pub name: Option<String>,
-    pub condition: Condition,
+    pub clauses: Vec<Clause>,
 }
 
 impl ContainerQuery {
     pub fn uses_size(&self) -> bool {
-        self.condition.uses().0
+        self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(|c| c.uses().0))
+    }
+
+    /// The canonical `conditionText`.
+    pub fn text(&self) -> String {
+        self.clauses.iter().map(Clause::text).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Some alternative holds syntax this parser keeps as written
+    /// (`<general-enclosed>`).
+    pub fn has_unknown(&self) -> bool {
+        self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(Condition::has_unknown))
+    }
+
+    /// The (name, query) of each alternative, in canonical text.
+    pub fn conditions(&self) -> Vec<(String, String)> {
+        self.clauses.iter().map(|c| (c.name.as_deref().map(escape_ident).unwrap_or_default(), c.query.clone())).collect()
     }
 }
 
 /// Parse an `@container` prelude; `None` when it is invalid (the rule is
 /// then dropped).
 pub fn parse(prelude: &[Token]) -> Option<ContainerQuery> {
+    // Split at the top-level commas.
+    let mut clauses = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, t) in prelude.iter().enumerate() {
+        match t {
+            Token::OpenParen | Token::Function(_) | Token::OpenBracket => depth += 1,
+            Token::CloseParen | Token::CloseBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                clauses.push(parse_clause(&prelude[start..i])?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    clauses.push(parse_clause(&prelude[start..])?);
+    Some(ContainerQuery { clauses })
+}
+
+fn parse_clause(prelude: &[Token]) -> Option<Clause> {
     let toks: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
     let mut i = 0;
     let mut name = None;
     if let Some(Token::Ident(n)) = toks.first() {
         let l = n.to_ascii_lowercase();
-        if !matches!(l.as_str(), "not" | "and" | "or" | "none") {
+        if !matches!(l.as_str(), "not" | "none" | "and" | "or" | "default" | "initial" | "inherit" | "unset" | "revert" | "revert-layer") {
             name = Some(n.clone());
             i = 1;
-        } else if l == "none" {
+        } else if l != "not" {
             return None;
         }
     }
+    let cq_units = prelude.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq")));
     if i == toks.len() {
+        // A name alone.
+        return name.map(|n| Clause { name: Some(n), condition: None, query: String::new(), cq_units });
+    }
+    let mut p = Parser { toks: &toks, pos: i, mode: Mode::Size, invalid: false };
+    let condition = p.condition()?;
+    if p.pos != toks.len() {
         return None;
     }
-    let mut p = Parser { toks: &toks, pos: i, style: false };
-    let condition = p.condition()?;
-    (p.pos == toks.len()).then_some(ContainerQuery { name, condition })
+    let query = condition.text(false);
+    Some(Clause { name, condition: Some(condition), query, cq_units })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Size,
+    /// Inside `style()`: parenthesized features are style features.
+    Style,
+    /// Inside `scroll-state()`.
+    Scroll,
 }
 
 struct Parser<'a, 'b> {
     toks: &'b [&'a Token],
     pos: usize,
-    /// Inside `style()`: parenthesized features are style features.
-    style: bool,
+    mode: Mode,
+    /// A feature that is not valid in this mode was met.
+    invalid: bool,
+}
+
+fn is_math_function(f: &str) -> bool {
+    matches!(f.to_ascii_lowercase().as_str(), "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "-webkit-calc")
 }
 
 impl<'a> Parser<'a, '_> {
@@ -173,44 +333,144 @@ impl<'a> Parser<'a, '_> {
         None
     }
 
+    fn bad(&mut self, text: String) -> Condition {
+        if self.mode != Mode::Size {
+            self.invalid = true;
+        }
+        Condition::Unknown(text)
+    }
+
     fn in_parens(&mut self) -> Option<Condition> {
         match self.toks.get(self.pos)? {
             Token::OpenParen => {
                 self.pos += 1;
                 let inner = self.group()?;
-                let starts_condition = matches!(inner.first(), Some(Token::OpenParen | Token::Function(_)))
+                let starts_condition = matches!(inner.first(), Some(Token::OpenParen))
+                    || matches!(inner.first(), Some(Token::Function(f)) if !is_math_function(f))
                     || matches!(inner.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("not"));
                 if starts_condition {
-                    let mut sub = Parser { toks: &inner, pos: 0, style: self.style };
-                    if let Some(c) = sub.condition().filter(|_| sub.pos == inner.len()) {
+                    let mode = self.mode;
+                    let mut sub = Parser { toks: &inner, pos: 0, mode, invalid: false };
+                    let r = sub.condition().filter(|_| sub.pos == inner.len());
+                    if sub.invalid {
+                        self.invalid = true;
+                    }
+                    if let Some(c) = r {
                         return Some(c);
                     }
-                    return Some(Condition::Unknown);
+                    let text = format!("({})", ser(&inner));
+                    return Some(self.bad(text));
                 }
-                if self.style {
-                    return Some(style_feature(&inner).unwrap_or(Condition::Unknown));
+                match self.mode {
+                    Mode::Style => match style_feature(&inner) {
+                        Some(c) => Some(c),
+                        None => {
+                            let text = format!("({})", ser(&inner));
+                            Some(self.bad(text))
+                        }
+                    },
+                    Mode::Scroll => match scroll_feature(&inner) {
+                        Some(c) => Some(c),
+                        None => {
+                            let text = format!("({})", ser(&inner));
+                            Some(self.bad(text))
+                        }
+                    },
+                    Mode::Size => match feature(&inner) {
+                        Some(c) => Some(c),
+                        None => Some(Condition::Unknown(format!("({})", ser(&inner)))),
+                    },
                 }
-                Some(feature(&inner).unwrap_or(Condition::Unknown))
             }
-            Token::Function(f) if !self.style && f.eq_ignore_ascii_case("style") => {
-                // `style(<style-query>)`: one feature or a condition.
+            Token::Function(f) if self.mode == Mode::Size && (f.eq_ignore_ascii_case("style") || f.eq_ignore_ascii_case("scroll-state")) => {
+                // `style(<style-query>)` / `scroll-state(<query>)`: one
+                // feature or a condition.
+                let style = f.eq_ignore_ascii_case("style");
+                let fname = f.clone();
                 self.pos += 1;
                 let inner = self.group()?;
+                let (mode, wrap) = if style { (Mode::Style, "style") } else { (Mode::Scroll, "scroll-state") };
+                let unknown = |inner: &[&Token]| Condition::Unknown(format!("{}({})", fname, ser(inner)));
                 if !matches!(inner.first(), Some(Token::OpenParen)) && !matches!(inner.first(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case("not")) {
-                    return Some(style_feature(&inner).unwrap_or(Condition::Unknown));
+                    let leaf = if style { style_feature(&inner) } else { scroll_feature(&inner) };
+                    return Some(match leaf {
+                        Some(c) => Condition::Wrapped(wrap, Box::new(c)),
+                        None => unknown(&inner),
+                    });
                 }
-                let mut sub = Parser { toks: &inner, pos: 0, style: true };
-                Some(sub.condition().filter(|_| sub.pos == inner.len()).unwrap_or(Condition::Unknown))
+                let mut sub = Parser { toks: &inner, pos: 0, mode, invalid: false };
+                let r = sub.condition().filter(|_| sub.pos == inner.len());
+                Some(match r {
+                    Some(c) if !sub.invalid => Condition::Wrapped(wrap, Box::new(c)),
+                    _ => unknown(&inner),
+                })
             }
-            Token::Function(_) => {
-                // scroll-state(), ...: general-enclosed.
+            Token::Function(f) => {
+                // Other functions: general-enclosed.
+                let name = f.clone();
                 self.pos += 1;
-                self.group()?;
-                Some(Condition::Unknown)
+                let inner = self.group()?;
+                let text = format!("{}({})", name, ser(&inner));
+                Some(self.bad(text))
             }
             _ => None,
         }
     }
+}
+
+/// Serialize tokens (whitespace-free input) in the canonical spacing.
+fn ser(toks: &[&Token]) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&Token> = None;
+    for t in toks {
+        let t: &Token = t;
+        let binary = |t: &Token| matches!(t, Token::Delim('+' | '-' | '*' | '/' | '<' | '>' | '='));
+        let space = match (prev, t) {
+            (None, _) => false,
+            (_, Token::CloseParen | Token::Comma | Token::Colon) => false,
+            (Some(Token::OpenParen | Token::Function(_)), _) => false,
+            (Some(Token::Comma | Token::Colon), _) => true,
+            (Some(Token::Delim('<' | '>')), Token::Delim('=')) => false,
+            (Some(p), t) if binary(p) || binary(t) => true,
+            _ => true,
+        };
+        if space {
+            out.push(' ');
+        }
+        match t {
+            Token::Ident(s) => out.push_str(&escape_ident(s)),
+            Token::Function(s) => {
+                out.push_str(&escape_ident(s));
+                out.push('(');
+            }
+            Token::Number(n) => out.push_str(&fmt_num(f64::from(*n))),
+            Token::Percentage(n) => {
+                out.push_str(&fmt_num(f64::from(*n)));
+                out.push('%');
+            }
+            Token::Dimension(n, u) => {
+                out.push_str(&fmt_num(f64::from(*n)));
+                out.push_str(u);
+            }
+            Token::String(s) => {
+                out.push('"');
+                out.push_str(&s.replace('\\', "\\\\").replace('"', "\\\""));
+                out.push('"');
+            }
+            Token::Colon => out.push(':'),
+            Token::Comma => out.push(','),
+            Token::OpenParen => out.push('('),
+            Token::CloseParen => out.push(')'),
+            Token::Delim(c) => out.push(*c),
+            Token::Hash(s) | Token::HashUnrestricted(s) => {
+                out.push('#');
+                out.push_str(s);
+            }
+            _ => {}
+        }
+        prev = Some(t);
+    }
+    out
 }
 
 fn feature_name(s: &str) -> Option<(Feature, Option<Op>)> {
@@ -233,7 +493,8 @@ fn feature_name(s: &str) -> Option<(Feature, Option<Op>)> {
     Some((f, prefix))
 }
 
-/// A value: `<number>`, `<dimension>`, `<ratio>` or an identifier.
+/// A value: `<number>`, `<dimension>`, `<ratio>`, a math function or an
+/// identifier.
 fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
     if f == Feature::AspectRatio {
         // Ratios share the media query grammar: `calc()` parts, a negative
@@ -245,8 +506,108 @@ fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
         [Token::Number(v)] => Some(Value::Dim(*v, String::new())),
         [Token::Number(a), Token::Delim('/'), Token::Number(b)] if *b != 0.0 => Some(Value::Ratio(a / b)),
         [Token::Ident(s)] => Some(Value::Ident(s.to_ascii_lowercase())),
+        [Token::Function(name), ..] if is_math_function(name) => {
+            let mut pos = 0;
+            let (_, k) = math_unit(toks, &mut pos, &|v, u| unit_for_validation(v, u))?;
+            (pos == toks.len() && k == Kind::Len).then(|| Value::Math(toks.iter().map(|t| (*t).clone()).collect()))
+        }
         _ => None,
     }
+}
+
+/// Any known length unit resolves (the value is only checked for type).
+fn unit_for_validation(v: f64, unit: &str) -> Option<f64> {
+    let probe = ContainerInfo { font_size: 16.0, ..Default::default() };
+    let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
+    length_px(v as f32, &unit.to_ascii_lowercase(), &probe, &env, (800.0, 600.0)).map(f64::from)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Num,
+    Len,
+}
+
+type Quantity = (f64, Kind);
+
+fn math_unit(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>) -> Option<Quantity> {
+    match *t.get(*pos)? {
+        Token::Number(v) => {
+            *pos += 1;
+            Some((f64::from(*v), Kind::Num))
+        }
+        Token::Dimension(v, u) => {
+            *pos += 1;
+            r(f64::from(*v), u).map(|px| (px, Kind::Len))
+        }
+        Token::Ident(n) => {
+            *pos += 1;
+            match n.to_ascii_lowercase().as_str() {
+                "pi" => Some((std::f64::consts::PI, Kind::Num)),
+                "e" => Some((std::f64::consts::E, Kind::Num)),
+                _ => None,
+            }
+        }
+        Token::OpenParen => {
+            *pos += 1;
+            let q = math_sum(t, pos, r)?;
+            matches!(t.get(*pos), Some(Token::CloseParen)).then(|| *pos += 1)?;
+            Some(q)
+        }
+        Token::Function(f) => {
+            let f = f.to_ascii_lowercase();
+            *pos += 1;
+            let mut args = vec![math_sum(t, pos, r)?];
+            while matches!(t.get(*pos), Some(Token::Comma)) {
+                *pos += 1;
+                args.push(math_sum(t, pos, r)?);
+            }
+            matches!(t.get(*pos), Some(Token::CloseParen)).then(|| *pos += 1)?;
+            let kind = args[0].1;
+            if args.iter().any(|a| a.1 != kind) {
+                return None;
+            }
+            let v = match (f.as_str(), args.as_slice()) {
+                ("calc" | "-webkit-calc", [a]) => a.0,
+                ("min", _) => args.iter().map(|a| a.0).fold(f64::INFINITY, f64::min),
+                ("max", _) => args.iter().map(|a| a.0).fold(f64::NEG_INFINITY, f64::max),
+                ("clamp", [lo, v, hi]) => v.0.min(hi.0).max(lo.0),
+                ("abs", [a]) => a.0.abs(),
+                ("sign", [a]) => return Some((if a.0 > 0.0 { 1.0 } else if a.0 < 0.0 { -1.0 } else { a.0 }, Kind::Num)),
+                _ => return None,
+            };
+            Some((v, kind))
+        }
+        _ => None,
+    }
+}
+
+fn math_sum(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>) -> Option<Quantity> {
+    let mut acc = math_product(t, pos, r)?;
+    while let Some(Token::Delim(op @ ('+' | '-'))) = t.get(*pos).map(|t| *t) {
+        *pos += 1;
+        let q = math_product(t, pos, r)?;
+        if q.1 != acc.1 {
+            return None;
+        }
+        acc.0 = if *op == '+' { acc.0 + q.0 } else { acc.0 - q.0 };
+    }
+    Some(acc)
+}
+
+fn math_product(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>) -> Option<Quantity> {
+    let mut acc = math_unit(t, pos, r)?;
+    while let Some(Token::Delim(op @ ('*' | '/'))) = t.get(*pos).map(|t| *t) {
+        *pos += 1;
+        let q = math_unit(t, pos, r)?;
+        acc = match *op {
+            '*' if acc.1 == Kind::Num => (acc.0 * q.0, q.1),
+            '*' if q.1 == Kind::Num => (acc.0 * q.0, acc.1),
+            '/' if q.1 == Kind::Num && q.0 != 0.0 => (acc.0 / q.0, acc.1),
+            _ => return None,
+        };
+    }
+    Some(acc)
 }
 
 fn op_at(toks: &[&Token], i: usize) -> Option<(Op, usize)> {
@@ -257,6 +618,16 @@ fn op_at(toks: &[&Token], i: usize) -> Option<(Op, usize)> {
         (Some(Token::Delim('>')), _) => Some((Op::Gt, 1)),
         (Some(Token::Delim('=')), _) => Some((Op::Eq, 1)),
         _ => None,
+    }
+}
+
+fn op_text(op: Op) -> &'static str {
+    match op {
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Eq => "=",
+        Op::Ge => ">=",
+        Op::Gt => ">",
     }
 }
 
@@ -275,7 +646,42 @@ fn style_feature(inner: &[&Token]) -> Option<Condition> {
     match inner {
         [Token::Ident(n)] if n.starts_with("--") => Some(Condition::Style(n.clone(), None)),
         [Token::Ident(n), Token::Colon, rest @ ..] if n.starts_with("--") => {
+            // A trailing `!important` is dropped.
+            let rest = match rest {
+                [head @ .., Token::Delim('!'), Token::Ident(i)] if i.eq_ignore_ascii_case("important") => head,
+                _ => rest,
+            };
             Some(Condition::Style(n.clone(), Some(rest.iter().map(|t| (*t).clone()).collect())))
+        }
+        _ => None,
+    }
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+
+/// A `scroll-state()` feature: `stuck`, `snapped`, `scrollable` or
+/// `scrolled`, with an optional value.
+fn scroll_feature(inner: &[&Token]) -> Option<Condition> {
+    let kind = |n: &str| match n.to_ascii_lowercase().as_str() {
+        "stuck" => Some(ScrollFeature::Stuck),
+        "snapped" => Some(ScrollFeature::Snapped),
+        "scrollable" => Some(ScrollFeature::Scrollable),
+        "scrolled" => Some(ScrollFeature::Scrolled),
+        _ => None,
+    };
+    match inner {
+        [Token::Ident(n)] => kind(n).map(|k| Condition::Scroll(k, None)),
+        [Token::Ident(n), Token::Colon, Token::Ident(v)] => {
+            let k = kind(n)?;
+            let v = v.to_ascii_lowercase();
+            let ok = match k {
+                ScrollFeature::Snapped => matches!(v.as_str(), "none" | "x" | "y" | "block" | "inline" | "both"),
+                _ => {
+                    matches!(v.as_str(), "none" | "x" | "y" | "block" | "inline" | "block-start" | "block-end" | "inline-start" | "inline-end")
+                        || SIDES.contains(&v.as_str())
+                }
+            };
+            ok.then(|| Condition::Scroll(k, Some(v)))
         }
         _ => None,
     }
@@ -283,13 +689,15 @@ fn style_feature(inner: &[&Token]) -> Option<Condition> {
 
 /// `(name)`, `(name: value)` or the range forms.
 fn feature(inner: &[&Token]) -> Option<Condition> {
+    let name_text = |n: &str| n.to_ascii_lowercase();
     if let [Token::Ident(n)] = inner {
         let (f, prefix) = feature_name(&n.to_ascii_lowercase())?;
-        return prefix.is_none().then_some(Condition::Size(f, Vec::new()));
+        return prefix.is_none().then(|| Condition::Size(f, Vec::new(), format!("({})", name_text(n))));
     }
     if let [Token::Ident(n), Token::Colon, rest @ ..] = inner {
         let (f, prefix) = feature_name(&n.to_ascii_lowercase())?;
-        return Some(Condition::Size(f, vec![(prefix.unwrap_or(Op::Eq), value(f, rest)?)]));
+        let v = value(f, rest)?;
+        return Some(Condition::Size(f, vec![(prefix.unwrap_or(Op::Eq), v)], format!("({}: {})", name_text(n), ser(rest))));
     }
     // Range: `name op value`, `value op name` or `v1 op name op v2`.
     let ops: Vec<(usize, Op, usize)> = (0..inner.len()).filter_map(|i| op_at(inner, i).map(|(o, n)| (i, o, n))).collect();
@@ -300,11 +708,13 @@ fn feature(inner: &[&Token]) -> Option<Condition> {
             let (left, right) = (&inner[..*i], &inner[i + n..]);
             if let [Token::Ident(name)] = left {
                 let (f, None) = feature_name(&name.to_ascii_lowercase())? else { return None };
-                return Some(Condition::Size(f, vec![(*op, value(f, right)?)]));
+                let v = value(f, right)?;
+                return Some(Condition::Size(f, vec![(*op, v)], format!("({} {} {})", name_text(name), op_text(*op), ser(right))));
             }
             if let [Token::Ident(name)] = right {
                 let (f, None) = feature_name(&name.to_ascii_lowercase())? else { return None };
-                return Some(Condition::Size(f, vec![(flip(*op), value(f, left)?)]));
+                let v = value(f, left)?;
+                return Some(Condition::Size(f, vec![(flip(*op), v)], format!("({} {} {})", ser(left), op_text(*op), name_text(name))));
             }
             None
         }
@@ -316,36 +726,118 @@ fn feature(inner: &[&Token]) -> Option<Condition> {
             if !same_direction {
                 return None;
             }
-            Some(Condition::Size(f, vec![(flip(*a), value(f, left)?), (*b, value(f, right)?)]))
+            let (lv, rv) = (value(f, left)?, value(f, right)?);
+            let text = format!("({} {} {} {} {})", ser(left), op_text(*a), name_text(name), op_text(*b), ser(right));
+            Some(Condition::Size(f, vec![(flip(*a), lv), (*b, rv)], text))
         }
         _ => None,
     }
 }
 
+/// What a condition is evaluated against.
+struct Ev<'a> {
+    size: Option<&'a ContainerInfo>,
+    style: Option<(&'a dyn StyleSource, NodeId)>,
+    env: &'a crate::MediaEnv,
+    /// What `cq*` units resolve against (physical width and height).
+    basis: (f32, f32),
+}
+
 impl Condition {
+    /// The canonical text; `nested`: as an operand, where a feature
+    /// without parentheses needs them.
+    fn text(&self, nested: bool) -> String {
+        match self {
+            Condition::Not(c) => {
+                let t = format!("not {}", c.text(true));
+                if nested { format!("({t})") } else { t }
+            }
+            Condition::And(l) | Condition::Or(l) => {
+                let word = if matches!(self, Condition::And(_)) { " and " } else { " or " };
+                let t = l.iter().map(|c| c.text(true)).collect::<Vec<_>>().join(word);
+                if nested { format!("({t})") } else { t }
+            }
+            Condition::Size(_, _, t) | Condition::Unknown(t) => t.clone(),
+            Condition::Style(n, v) => {
+                let t = match v {
+                    None => escape_ident(n),
+                    Some(v) => {
+                        let toks: Vec<&Token> = v.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        format!("{}: {}", escape_ident(n), ser(&toks))
+                    }
+                };
+                if nested { format!("({t})") } else { t }
+            }
+            Condition::Scroll(k, v) => {
+                let name = match k {
+                    ScrollFeature::Stuck => "stuck",
+                    ScrollFeature::Snapped => "snapped",
+                    ScrollFeature::Scrollable => "scrollable",
+                    ScrollFeature::Scrolled => "scrolled",
+                };
+                let t = match v {
+                    None => name.to_string(),
+                    Some(v) => format!("{name}: {v}"),
+                };
+                if nested { format!("({t})") } else { t }
+            }
+            Condition::Wrapped(name, c) => format!("{name}({})", c.text(false)),
+        }
+    }
+
+    fn has_unknown(&self) -> bool {
+        match self {
+            Condition::Unknown(_) => true,
+            Condition::Not(c) | Condition::Wrapped(_, c) => c.has_unknown(),
+            Condition::And(l) | Condition::Or(l) => l.iter().any(Condition::has_unknown),
+            _ => false,
+        }
+    }
+
     /// (uses size features, uses style features).
     fn uses(&self) -> (bool, bool) {
         match self {
-            Condition::Not(c) => c.uses(),
+            Condition::Not(c) | Condition::Wrapped(_, c) => c.uses(),
             Condition::And(l) | Condition::Or(l) => l.iter().fold((false, false), |a, c| {
                 let b = c.uses();
                 (a.0 || b.0, a.1 || b.1)
             }),
-            Condition::Size(..) => (true, false),
+            Condition::Size(..) | Condition::Scroll(..) => (true, false),
             Condition::Style(..) => (false, true),
-            Condition::Unknown => (false, false),
+            Condition::Unknown(_) => (false, false),
+        }
+    }
+
+    /// The axes the condition needs a container to support.
+    fn axes(&self, a: &mut Axes) {
+        match self {
+            Condition::Not(c) | Condition::Wrapped(_, c) => c.axes(a),
+            Condition::And(l) | Condition::Or(l) => l.iter().for_each(|c| c.axes(a)),
+            Condition::Size(f, ..) => match f {
+                Feature::Width => a.w = true,
+                Feature::Height => a.h = true,
+                Feature::InlineSize => a.i = true,
+                Feature::BlockSize => a.b = true,
+                Feature::AspectRatio | Feature::Orientation => {
+                    a.w = true;
+                    a.h = true;
+                }
+            },
+            Condition::Style(..) => a.style = true,
+            Condition::Scroll(..) => a.scroll = true,
+            Condition::Unknown(_) => {}
         }
     }
 
     /// Kleene evaluation against a container's size (`None`: not a size
     /// container) and custom properties: `None` is unknown.
-    fn eval(&self, size: Option<&ContainerInfo>, style: Option<(&dyn StyleSource, NodeId)>, env: &crate::MediaEnv) -> Option<bool> {
+    fn eval(&self, ev: &Ev) -> Option<bool> {
         match self {
-            Condition::Not(x) => x.eval(size, style, env).map(|v| !v),
+            Condition::Not(x) => x.eval(ev).map(|v| !v),
             Condition::And(l) => {
                 let mut out = Some(true);
                 for x in l {
-                    match x.eval(size, style, env) {
+                    match x.eval(ev) {
                         Some(false) => return Some(false),
                         None => out = None,
                         _ => {}
@@ -356,7 +848,7 @@ impl Condition {
             Condition::Or(l) => {
                 let mut out = Some(false);
                 for x in l {
-                    match x.eval(size, style, env) {
+                    match x.eval(ev) {
                         Some(true) => return Some(true),
                         None => out = None,
                         _ => {}
@@ -364,23 +856,42 @@ impl Condition {
                 }
                 out
             }
-            Condition::Unknown => None,
+            Condition::Wrapped(_, c) => c.eval(ev),
+            Condition::Unknown(_) => None,
             Condition::Style(name, want) => {
-                let (src, n) = style?;
+                let (src, n) = ev.style?;
                 let have = src.custom_property(n, name)?;
                 Some(match (want, have) {
                     (None, have) => have.is_some(),
-                    (Some(w), Some(h)) => src.same_value(w, &h),
+                    (Some(w), Some(h)) => {
+                        // (`var()` in the query reads the container's own
+                        // custom properties; `!important` is no part of
+                        // the value compared.)
+                        let w = if w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+                            match src.substitute(n, w) {
+                                Some(v) => v,
+                                None => return None,
+                            }
+                        } else {
+                            w.clone()
+                        };
+                        src.same_value(&w, &h)
+                    }
                     (Some(_), None) => false,
                 })
             }
-            Condition::Size(f, cmps) => {
-                let c = size?;
+            Condition::Scroll(kind, want) => {
+                let c = ev.size?;
+                let s = c.scroll_state.as_ref()?;
+                Some(eval_scroll(*kind, want.as_deref(), s, c.vertical))
+            }
+            Condition::Size(f, cmps, _) => {
+                let c = ev.size?;
                 let actual = match f {
                     Feature::Width => c.physical(true)?,
                     Feature::Height => c.physical(false)?,
-                    Feature::InlineSize => c.inline_size(),
-                    Feature::BlockSize => c.block_size()?,
+                    Feature::InlineSize => if c.no_size { return None } else { c.inline_size() },
+                    Feature::BlockSize => c.block_size().filter(|_| !c.no_size)?,
                     Feature::AspectRatio => {
                         let (w, h) = (c.physical(true)?, c.physical(false)?);
                         if h <= 0.0 {
@@ -409,7 +920,17 @@ impl Condition {
                         (Feature::AspectRatio, Value::Ratio(r)) => *r,
                         (Feature::AspectRatio, Value::Dim(n, u)) if u.is_empty() => *n,
                         (Feature::AspectRatio, _) => return None,
-                        (_, Value::Dim(n, u)) => length_px(*n, u, c, env)?,
+                        (_, Value::Dim(n, u)) => length_px(*n, u, c, ev.env, ev.basis)?,
+                        (_, Value::Math(toks)) => {
+                            let refs: Vec<&Token> = toks.iter().collect();
+                            let mut pos = 0;
+                            let resolve = |v: f64, u: &str| length_px(v as f32, &u.to_ascii_lowercase(), c, ev.env, ev.basis).map(f64::from);
+                            let (v, k) = math_unit(&refs, &mut pos, &resolve)?;
+                            if pos != refs.len() || k != Kind::Len {
+                                return None;
+                            }
+                            v as f32
+                        }
                         _ => return None,
                     };
                     let ok = match op {
@@ -429,20 +950,75 @@ impl Condition {
     }
 }
 
+fn eval_scroll(kind: ScrollFeature, want: Option<&str>, s: &ScrollInfo, vertical: bool) -> bool {
+    let sides = match kind {
+        ScrollFeature::Stuck => s.stuck,
+        ScrollFeature::Scrollable => s.scrollable,
+        ScrollFeature::Scrolled => s.scrolled,
+        ScrollFeature::Snapped => {
+            let (x, y) = (s.snapped[0], s.snapped[1]);
+            return match want {
+                None => x || y,
+                Some("none") => !x && !y,
+                Some("x") => x,
+                Some("y") => y,
+                Some("block") => if vertical { x } else { y },
+                Some("inline") => if vertical { y } else { x },
+                Some("both") => x && y,
+                _ => false,
+            };
+        }
+    };
+    let any = sides.iter().any(|v| *v);
+    match want {
+        None => any,
+        Some("none") => !any,
+        Some("x") => sides[1] || sides[3],
+        Some("y") => sides[0] || sides[2],
+        Some("block") => sides[s.logical[0]] || sides[s.logical[1]],
+        Some("inline") => sides[s.logical[2]] || sides[s.logical[3]],
+        Some("block-start") => sides[s.logical[0]],
+        Some("block-end") => sides[s.logical[1]],
+        Some("inline-start") => sides[s.logical[2]],
+        Some("inline-end") => sides[s.logical[3]],
+        Some(side) => SIDES.iter().position(|x| *x == side).is_some_and(|i| sides[i]),
+    }
+}
+
 /// A query length in px; relative units use the container's font and
 /// the viewport.
-fn length_px(v: f32, unit: &str, c: &ContainerInfo, env: &crate::MediaEnv) -> Option<f32> {
+fn length_px(v: f32, unit: &str, c: &ContainerInfo, env: &crate::MediaEnv, basis: (f32, f32)) -> Option<f32> {
+    let fs = if c.font_size > 0.0 { c.font_size } else { 16.0 };
+    let root = if c.root_font_size > 0.0 { c.root_font_size } else { 16.0 };
+    let r = ContainerInfo::ratio_or;
+    let (bw, bh) = basis;
+    // Logical container units follow the container's writing mode.
+    let (bi, bb) = if c.vertical { (bh, bw) } else { (bw, bh) };
     Some(match unit {
         "" if v == 0.0 => 0.0,
         "px" => v,
-        "em" => v * c.font_size,
-        "rem" => v * 16.0,
-        "ex" => v * c.font_size * 0.5,
-        "ch" => v * c.font_size * 0.5,
-        "vw" | "svw" | "lvw" | "dvw" => v * env.width / 100.0,
-        "vh" | "svh" | "lvh" | "dvh" => v * env.height / 100.0,
-        "vmin" => v * env.width.min(env.height) / 100.0,
-        "vmax" => v * env.width.max(env.height) / 100.0,
+        "em" => v * fs,
+        "rem" => v * root,
+        "ex" => v * r(c.ex, fs, 0.5),
+        "rex" => v * r(c.root_ex, root, 0.5),
+        "ch" => v * r(c.ch, fs, 0.5),
+        "rch" => v * r(c.root_ch, root, 0.5),
+        "ic" => v * r(c.ic, fs, 1.0),
+        "ric" => v * r(c.root_ic, root, 1.0),
+        "cap" => v * r(c.cap, fs, 0.7),
+        "rcap" => v * r(c.root_cap, root, 0.7),
+        "lh" => v * r(c.lh, fs, 1.2),
+        "rlh" => v * r(c.root_lh, root, 1.2),
+        "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" => v * env.width / 100.0,
+        "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" => v * env.height / 100.0,
+        "vmin" | "svmin" | "lvmin" | "dvmin" => v * env.width.min(env.height) / 100.0,
+        "vmax" | "svmax" | "lvmax" | "dvmax" => v * env.width.max(env.height) / 100.0,
+        "cqw" => v * bw / 100.0,
+        "cqh" => v * bh / 100.0,
+        "cqi" => v * bi / 100.0,
+        "cqb" => v * bb / 100.0,
+        "cqmin" => v * bw.min(bh) / 100.0,
+        "cqmax" => v * bw.max(bh) / 100.0,
         "pt" => v * 4.0 / 3.0,
         "pc" => v * 16.0,
         "in" => v * 96.0,
@@ -472,6 +1048,11 @@ pub trait StyleSource {
     fn size_container(&self, _n: NodeId) -> Option<(bool, bool)> {
         None
     }
+    /// `value` with its `var()` references replaced by the custom
+    /// properties of `n` (`None` when it has none or cannot be resolved).
+    fn substitute(&self, _n: NodeId, _value: &[Token]) -> Option<Vec<Token>> {
+        None
+    }
     /// Do two values compute to the same value (same tokens, or the same
     /// color)?
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
@@ -491,22 +1072,35 @@ pub fn matches(
     style: Option<&dyn StyleSource>,
     env: &crate::MediaEnv,
 ) -> bool {
-    queries.iter().all(|q| query_matches(q, doc, node, pseudo, state, style, env))
+    queries.iter().all(|q| q.clauses.iter().any(|c| clause_matches(c, doc, node, pseudo, state, style, env)))
 }
 
-fn query_matches(q: &ContainerQuery, doc: &Document, node: NodeId, pseudo: bool, state: &MatchState, style: Option<&dyn StyleSource>, env: &crate::MediaEnv) -> bool {
-    let (needs_size, needs_style) = q.condition.uses();
-    if !needs_size && !needs_style {
-        return false;
+fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state: &MatchState, style: Option<&dyn StyleSource>, env: &crate::MediaEnv) -> bool {
+    let mut axes = Axes::default();
+    if let Some(c) = &cl.condition {
+        // A feature nothing here knows leaves no container eligible.
+        if c.has_unknown() {
+            return false;
+        }
+        c.axes(&mut axes);
+        if !axes.size() && !axes.style && !axes.scroll {
+            return false;
+        }
     }
+    let needs_size = axes.size();
     let mut cur = if pseudo { Some(node) } else { parent_element(doc, node) };
     while let Some(n) = cur {
         let size = state.containers.get(&n);
-        let candidate = if needs_size {
-            size.is_some_and(|c| q.name.as_ref().is_none_or(|name| c.names.iter().any(|x| x == name)))
+        let name_ok = |names: &[String]| cl.name.as_ref().is_none_or(|name| names.iter().any(|x| x == name));
+        let candidate = if needs_size || axes.scroll {
+            size.is_some_and(|c| {
+                name_ok(&c.names)
+                    && (!needs_size || c.has_axes(&axes))
+                    && (!axes.scroll || c.scroll_state.is_some())
+            })
         } else {
             // Every element is a style container.
-            match &q.name {
+            match &cl.name {
                 None => true,
                 Some(name) => match style.and_then(|s| s.container_names(n)) {
                     Some(names) => names.iter().any(|x| x == name),
@@ -515,14 +1109,18 @@ fn query_matches(q: &ContainerQuery, doc: &Document, node: NodeId, pseudo: bool,
             }
         };
         if candidate {
-            return q.condition.eval(size, style.map(|s| (s, n)), env) == Some(true);
+            let Some(condition) = &cl.condition else { return true };
+            let basis = if cl.cq_units { unit_basis(doc, n, state, env) } else { (env.width, env.height) };
+            let ev = Ev { size, style: style.map(|s| (s, n)), env, basis };
+            return condition.eval(&ev) == Some(true);
         }
         // (The nearest size container has no box: size queries fail.)
         if needs_size && size.is_none() {
             if let Some((true, inline)) = style.and_then(|s| s.size_container(n)) {
+                let named = cl.name.as_ref().is_none_or(|name| style.and_then(|s| s.container_names(n)).is_some_and(|names| names.iter().any(|x| x == name)));
                 let svg_content = doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
                     && parent_element(doc, n).and_then(|p| doc.element(p)).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);
-                if inline || svg_content {
+                if named && (inline || svg_content) {
                     return false;
                 }
             }
@@ -535,9 +1133,19 @@ fn query_matches(q: &ContainerQuery, doc: &Document, node: NodeId, pseudo: bool,
 /// The container `cq*` units of `node` resolve against: (width, height)
 /// of the nearest container for each axis, else the viewport.
 pub fn unit_basis(doc: &Document, node: NodeId, state: &MatchState, env: &crate::MediaEnv) -> (f32, f32) {
+    unit_basis_from(doc, parent_element(doc, node), state, env)
+}
+
+/// The basis for the pseudo-elements of `node`: the element itself may be
+/// their container.
+pub fn pseudo_unit_basis(doc: &Document, node: NodeId, state: &MatchState, env: &crate::MediaEnv) -> (f32, f32) {
+    unit_basis_from(doc, Some(node), state, env)
+}
+
+fn unit_basis_from(doc: &Document, start: Option<NodeId>, state: &MatchState, env: &crate::MediaEnv) -> (f32, f32) {
     let (mut w, mut h) = (None, None);
     if !state.containers.is_empty() {
-        let mut cur = parent_element(doc, node);
+        let mut cur = start;
         while let Some(n) = cur {
             if let Some(c) = state.containers.get(&n) {
                 if w.is_none() {
@@ -564,12 +1172,17 @@ mod tests {
     fn eval(prelude: &str, c: &ContainerInfo) -> Option<bool> {
         let q = parse(&Tokenizer::tokenize(prelude)).expect(prelude);
         let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
-        q.condition.eval(Some(c), None, &env)
+        let ev = Ev { size: Some(c), style: None, env: &env, basis: (800.0, 600.0) };
+        q.clauses[0].condition.as_ref().unwrap().eval(&ev)
+    }
+
+    fn text(prelude: &str) -> String {
+        parse(&Tokenizer::tokenize(prelude)).expect(prelude).text()
     }
 
     #[test]
     fn parse_and_evaluate() {
-        let inline = ContainerInfo { width: 300.0, height: 100.0, both_axes: false, vertical: false, names: vec!["card".into()], font_size: 10.0 };
+        let inline = ContainerInfo { width: 300.0, height: 100.0, both_axes: false, vertical: false, names: vec!["card".into()], font_size: 10.0, ..Default::default() };
         assert_eq!(eval("(min-width: 200px)", &inline), Some(true));
         assert_eq!(eval("(width > 300px)", &inline), Some(false));
         assert_eq!(eval("(width >= 300px)", &inline), Some(true));
@@ -584,15 +1197,86 @@ mod tests {
         assert_eq!(eval("(orientation: landscape) and (aspect-ratio > 2/1)", &size), Some(true));
         assert_eq!(eval("style(--x: 1)", &size), None);
         assert_eq!(
-            parse(&Tokenizer::tokenize("(style(--x: parent))")).unwrap().condition,
-            Condition::Style("--x".into(), Some(vec![Token::Ident("parent".into())])),
+            parse(&Tokenizer::tokenize("(style(--x: parent))")).unwrap().clauses[0].condition,
+            Some(Condition::Wrapped("style", Box::new(Condition::Style("--x".into(), Some(vec![Token::Ident("parent".into())])))))
         );
         assert_eq!(eval("style(color: red)", &size), None);
         let q = parse(&Tokenizer::tokenize("--bar not style(--bar: baz)")).unwrap();
-        assert_eq!(q.condition, Condition::Not(Box::new(Condition::Style("--bar".into(), Some(vec![Token::Ident("baz".into())])))));
+        assert_eq!(q.clauses[0].name.as_deref(), Some("--bar"));
         let q = parse(&Tokenizer::tokenize("card (width > 1px)")).unwrap();
-        assert_eq!(q.name.as_deref(), Some("card"));
+        assert_eq!(q.clauses[0].name.as_deref(), Some("card"));
         assert!(parse(&Tokenizer::tokenize("none (width > 1px)")).is_none());
-        assert!(parse(&Tokenizer::tokenize("card")).is_none());
+        // A name alone is a valid query; nothing at all is not.
+        assert!(parse(&Tokenizer::tokenize("card")).is_some());
+        assert!(parse(&Tokenizer::tokenize("")).is_none());
+        assert!(parse(&Tokenizer::tokenize("(width),")).is_none());
+        assert!(parse(&Tokenizer::tokenize("name screen")).is_none());
+        assert!(parse(&Tokenizer::tokenize("foo foo (width)")).is_none());
+    }
+
+    #[test]
+    fn math_in_features_and_units() {
+        let size = ContainerInfo { width: 100.0, height: 200.0, both_axes: true, font_size: 10.0, ..Default::default() };
+        assert_eq!(eval("(width: calc(10px + 9em))", &size), Some(true));
+        assert_eq!(eval("(width < max(10px, 10em))", &size), Some(false));
+        assert_eq!(eval("(calc(10px + 9em) <= width < max(30px, 30em))", &size), Some(true));
+        // The root font size, the viewport and container units.
+        let size = ContainerInfo { root_font_size: 20.0, ..size };
+        assert_eq!(eval("(width: 5rem)", &size), Some(true));
+        assert_eq!(eval("(width: 12.5vw)", &size), Some(true));
+    }
+
+    #[test]
+    fn axes_choose_the_container() {
+        let inline = ContainerInfo { width: 300.0, height: 100.0, ..Default::default() };
+        let size = ContainerInfo { both_axes: true, ..inline.clone() };
+        let axes = |q: &str| {
+            let mut a = Axes::default();
+            parse(&Tokenizer::tokenize(q)).unwrap().clauses[0].condition.as_ref().unwrap().axes(&mut a);
+            a
+        };
+        assert!(inline.has_axes(&axes("(width > 1px)")));
+        assert!(!inline.has_axes(&axes("(height > 1px)")));
+        assert!(!inline.has_axes(&axes("((width > 1px) or (height > 1px))")));
+        assert!(!inline.has_axes(&axes("(orientation: landscape)")));
+        assert!(size.has_axes(&axes("(height > 1px)")));
+        let vertical = ContainerInfo { vertical: true, ..inline };
+        assert!(!vertical.has_axes(&axes("(width > 1px)")));
+        assert!(vertical.has_axes(&axes("(height > 1px)")));
+    }
+
+    #[test]
+    fn serialization() {
+        assert_eq!(text("(  wiDTh  )"), "(width)");
+        assert_eq!(text("(width:100px)"), "(width: 100px)");
+        assert_eq!(text("(   MAX-WIDTH:100px  )"), "(max-width: 100px)");
+        assert_eq!(text("(100px>WIDTH>10px)"), "(100px > width > 10px)");
+        assert_eq!(text("(10px <=  width  <=  100px)"), "(10px <= width <= 100px)");
+        assert_eq!(text("(calc(1em + 1px) >= width >= max(10em, 10px))"), "(calc(1em + 1px) >= width >= max(10em, 10px))");
+        assert_eq!(text("(width),(height) ,--foo ,--bar"), "(width), (height), --foo, --bar");
+        assert_eq!(text("  --NAMe   "), "--NAMe");
+        assert_eq!(text("NAMe   (inline-sizE  < 1300px )"), "NAMe (inline-size < 1300px)");
+        assert_eq!(text("not ((width) and (height))"), "not ((width) and (height))");
+        assert_eq!(text("STYLE(--foo:bar)"), "style(--foo: bar)");
+        assert_eq!(text("scroll-state(stuck:top)"), "scroll-state(stuck: top)");
+    }
+
+    #[test]
+    fn style_and_scroll_state_features() {
+        // An invalid feature makes the whole function unknown.
+        let q = parse(&Tokenizer::tokenize("style((unknown) or (--foo: bar))")).unwrap();
+        assert!(matches!(q.clauses[0].condition, Some(Condition::Unknown(_))));
+        let q = parse(&Tokenizer::tokenize("scroll-state(stuck: auto)")).unwrap();
+        assert!(matches!(q.clauses[0].condition, Some(Condition::Unknown(_))));
+        let q = parse(&Tokenizer::tokenize("scroll-state((stuck: top) or (scrollable: y))")).unwrap();
+        assert!(matches!(q.clauses[0].condition, Some(Condition::Wrapped("scroll-state", _))));
+        let mut c = ContainerInfo { width: 10.0, height: 10.0, no_size: true, ..Default::default() };
+        c.scroll_state = Some(ScrollInfo { scrollable: [false, false, true, false], logical: [0, 2, 3, 1], ..Default::default() });
+        assert_eq!(eval("scroll-state(scrollable: bottom)", &c), Some(true));
+        assert_eq!(eval("scroll-state(scrollable: block-end)", &c), Some(true));
+        assert_eq!(eval("scroll-state(scrollable: top)", &c), Some(false));
+        assert_eq!(eval("scroll-state(stuck: none)", &c), Some(true));
+        // It is not a size container.
+        assert_eq!(eval("(width > 0px)", &c), None);
     }
 }
