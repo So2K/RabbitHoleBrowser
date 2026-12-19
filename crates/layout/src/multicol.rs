@@ -1255,6 +1255,22 @@ struct Set {
     flow_end: f32,
 }
 
+/// The positioned containing block's own shift and any constraint
+/// keeping it whole. Breaks inside descendants do not move this origin.
+#[derive(Clone, Copy)]
+struct Positioned {
+    off: f32,
+    lock: Option<usize>,
+    grid: bool,
+    definite: bool,
+}
+
+impl Positioned {
+    fn new(b: &LayoutBox, off: f32, lock: Option<usize>) -> Self {
+        Self { off, lock, grid: b.formatting == Formatting::Grid, definite: !b.style.height.is_auto() }
+    }
+}
+
 /// Moves the flow's pieces into their columns.
 struct Mover<'p> {
     struts: &'p [f32],
@@ -1264,9 +1280,8 @@ struct Mover<'p> {
     i: usize,
     off: f32,
     g: Geometry,
-    /// Nesting depth of positioned containers inside the flow (their
-    /// absolutely positioned descendants move with them).
-    positioned: u32,
+    /// Nearest positioned containing block inside this flow.
+    positioned: Option<Positioned>,
     /// The translation of the first piece placed in the current container
     /// (for its list marker).
     first: Option<(f32, f32)>,
@@ -1309,29 +1324,35 @@ impl Mover<'_> {
         if c.fixed || c.style.position == rabbithole_style::Position::Fixed {
             return;
         }
-        if self.positioned == 0 {
+        let Some(owner) = self.positioned else {
             // The outside containing block lays out its descendants
             // later. Move just the static position of the placeholder.
             let k = self.lock.or(overflow).unwrap_or_else(|| self.g.col(c.static_pos.1 + self.off));
             c.static_pos.0 += self.g.dx(k);
             c.static_pos.1 += self.off + self.g.dy(k);
             return;
-        }
-        let start = c.rect.y + self.off;
+        };
+        // Explicit top insets stay relative to the containing block.
+        // A bottom inset depends on growth if the size is automatic.
+        // Grid descendants may be anchored to a later track instead.
+        let top = !c.style.inset.top.is_auto();
+        let bottom = !c.style.inset.bottom.is_auto();
+        let off = if !owner.grid && (top || (bottom && owner.definite)) { owner.off } else { self.off };
+        let start = c.rect.y + off;
         // A relayout can turn a fragmented positioned box into a single
         // piece. Rebuild its geometry to clear the old fragments too.
-        if self.lock.is_none() && fragmentable_box(c)
-            && (c.col_pieces.is_some() || self.g.col(start) < self.g.end_column(c.rect.bottom() + self.off))
+        if owner.lock.is_none() && fragmentable_box(c)
+            && (c.col_pieces.is_some() || self.g.col(start) < self.g.end_column(c.rect.bottom() + off))
         {
             let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { struts: &[], sets: &[], spans: &[], i: 0, off: self.off, g: self.g, positioned: 1, first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
+            let mut sub = Mover { struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None)), first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
             let _ = sub.contents(c);
-            let end = (c.rect.bottom() + self.off).max(start);
+            let end = (c.rect.bottom() + off).max(start);
             sub.sets = &sets;
             sub.fragment(c, start, end, false, &[]);
         } else {
-            let k = self.lock.unwrap_or_else(|| self.g.col(start));
-            c.translate(self.g.dx(k), self.off + self.g.dy(k));
+            let k = owner.lock.unwrap_or_else(|| self.g.col(start));
+            c.translate(self.g.dx(k), off + self.g.dy(k));
         }
     }
 
@@ -1340,7 +1361,7 @@ impl Mover<'_> {
     /// containing block.
     fn move_leaf(&mut self, c: &mut LayoutBox, dx: f32, dy: f32) {
         c.translate(dx, dy);
-        if self.positioned > 0 && !crate::block::contains_positioned(&c.style) {
+        if self.positioned.is_some() && !crate::block::contains_positioned(&c.style) {
             self.reposition_abs(c, dx, dy);
         }
     }
@@ -1419,6 +1440,8 @@ impl Mover<'_> {
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
         let mut gutters = Vec::new();
+        let anchor = b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
+        let mut aligned = Vec::new();
         let rows = !b.flex_rows().is_empty();
         let mut in_row = false;
         for (i, new_line) in b.break_order() {
@@ -1454,6 +1477,9 @@ impl Mover<'_> {
                 overflow = None;
             }
             match c.flow {
+                Flow::Absolute if anchor && !c.fixed && c.style.position != rabbithole_style::Position::Fixed
+                    && c.style.inset.top.is_auto()
+                    && (!c.style.inset.bottom.is_auto() || (b.formatting == Formatting::Flex && c.static_align.is_some())) => aligned.push(i),
                 Flow::Absolute => self.move_abs(c, overflow),
                 Flow::FloatLeft | Flow::FloatRight => self.float(c),
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
@@ -1486,6 +1512,23 @@ impl Mover<'_> {
             self.end_row();
         } else if b.flex_order().is_some() {
             self.next();
+        }
+        // An automatic height can grow. Wait until all in-flow
+        // children are placed to resolve bottom and flex alignment.
+        for i in aligned {
+            let c = &mut b.children[i];
+            if let Some(a) = c.static_align.filter(|_| c.style.inset.bottom.is_auto()) {
+                let growth = if b.style.height.is_auto() { self.off - start } else { 0.0 };
+                let free = a.size.1 - c.margin_rect().h;
+                let align = |v: f32| (if a.safe.1 { v.max(0.0) } else { v }) * a.factor.1;
+                c.translate(0.0, align(free + growth) - align(free));
+                let end = self.off;
+                self.off = start;
+                self.move_abs(c, None);
+                self.off = end;
+            } else {
+                self.move_abs(c, None);
+            }
         }
         // Rules are painted in the unfragmented box, then clipped to
         // each piece. Move them by the intervening struts, suppressing
@@ -1522,13 +1565,15 @@ impl Mover<'_> {
             self.lock = Some(self.g.col(start));
         }
         let outer_first = self.first.take();
-        let positioned = crate::block::contains_positioned(&c.style);
-        self.positioned += positioned as u32;
+        let outer_positioned = self.positioned;
+        if crate::block::contains_positioned(&c.style) {
+            self.positioned = Some(Positioned::new(c, self.off, self.lock));
+        }
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
         let overflows = self.contents(c);
         self.nested -= barrier;
-        self.positioned -= positioned as u32;
+        self.positioned = outer_positioned;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
         self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] });
@@ -2203,12 +2248,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: 0, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+        let mut mover = Mover { struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: 0, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+    let mut mover = Mover { struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }
