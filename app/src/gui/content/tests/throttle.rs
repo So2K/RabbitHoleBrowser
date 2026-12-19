@@ -29,7 +29,7 @@ const ANIMATED: &str = "<!doctype html><html><head><style>\
     @keyframes spin{from{transform:translateX(0)}to{transform:translateX(200px)}}\
     #m{position:absolute;top:50px;left:0;width:60px;height:40px;background:#c33;animation:spin 1s linear infinite}\
     </style></head><body style='margin:0'><div id=m></div>\
-    <script>var raf=0;function f(){raf++;requestAnimationFrame(f)}requestAnimationFrame(f)</script></body></html>";
+    <script>var raf=0,nextRaf=0;function f(){if(++raf===nextRaf)console.log('raf-ready');requestAnimationFrame(f)}requestAnimationFrame(f)</script></body></html>";
 
 fn paints_of(tab: u64) -> u64 {
     let all = super::super::worker::TEST_PAINT_STATS.lock().unwrap();
@@ -43,19 +43,64 @@ fn count(rx: &Received, tab: u64, span: Duration) -> usize {
     n
 }
 
-fn raf(h: &ContentHandle, rx: &Received, tab: u64) -> i64 {
-    h.send(ToContent::Eval("raf".into()));
-    match wait_for(rx, tab, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))) {
-        Some((_, FromContent::EvalResult(r))) => r.trim().trim_matches('\'').parse().unwrap_or(-1),
-        _ => panic!("no evaluation result"),
-    }
+/// Sample a throttled frame for the whole interval so an intermittent
+/// wake-up or paint cannot escape the upper bounds.
+fn rates(h: &ContentHandle, rx: &Received, tab: u64, span: Duration) -> (u64, usize, i64) {
+    let (p0, r0) = (paints_of(tab), eval_num(h, rx, tab, "raf"));
+    let frames = count(rx, tab, span);
+    (paints_of(tab) - p0, frames, eval_num(h, rx, tab, "raf") - r0)
 }
 
-/// (paints, frames sent, animation frames) over `span`.
-fn rates(h: &ContentHandle, rx: &Received, tab: u64, span: Duration) -> (u64, usize, i64) {
-    let (p0, r0) = (paints_of(tab), raf(h, rx, tab));
-    let frames = count(rx, tab, span);
-    (paints_of(tab) - p0, frames, raf(h, rx, tab) - r0)
+#[derive(Clone, Copy, Debug)]
+struct Activity {
+    frames: u32,
+    raf: u32,
+    ticks: u32,
+}
+
+const ANIMATING: Activity = Activity { frames: 10, raf: 10, ticks: 0 };
+
+/// Arm one-shot signals in the existing callbacks before showing the page.
+/// Repeated Eval messages would drive the event loop themselves. Wait for
+/// real paints, deliveries and callbacks together, allowing a slow runner
+/// 200 ms per step, well below a hidden tab's one-second timer interval.
+fn expect_activity(h: &ContentHandle, rx: &Received, tab: u64, goal: Activity, show: impl FnOnce()) {
+    let mut arm = format!("nextRaf=raf+{}", goal.raf);
+    if goal.ticks != 0 {
+        arm.push_str(&format!(";nextTick=ticks+{}", goal.ticks));
+    }
+    eval_str(h, rx, tab, &arm);
+    let p0 = paints_of(tab);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(200) * goal.frames.max(goal.raf).max(goal.ticks);
+    show();
+    let mut frames = 0;
+    let mut raf = false;
+    let mut ticks = goal.ticks == 0;
+    while let Ok((when, id, msg)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if when > deadline { break; }
+        if id != tab { continue; }
+        match msg {
+            FromContent::Frame(_) => {
+                frames += 1;
+                // SetActive itself dirties the page. A second frame checks
+                // that the animation resumed promptly as well.
+                if frames == 2 {
+                    assert!(when <= start + Duration::from_millis(1500), "second frame after {:?}", when.saturating_duration_since(start));
+                }
+            }
+            FromContent::Console(lines) => for (_, line) in lines {
+                raf |= line == "raf-ready";
+                ticks |= line == "timer-ready";
+            },
+            _ => {}
+        }
+        if frames >= goal.frames && paints_of(tab) - p0 >= u64::from(goal.frames) && raf && ticks {
+            eprintln!("reached {goal:?} in {:?}, {} paints and {frames} frames", start.elapsed(), paints_of(tab) - p0);
+            return;
+        }
+    }
+    panic!("missed {goal:?} in {:?}, {} paints, {frames} frames, raf ready {raf}, timer ready {ticks}", start.elapsed(), paints_of(tab) - p0);
 }
 
 fn start(tab: u64, throttle_first: bool) -> (ContentHandle, Received) {
@@ -74,13 +119,12 @@ fn a_far_frame_animates_paints_and_sends_far_less_than_a_near_one() {
     let (hn, rn) = start(near, false);
     let (hf, rf) = start(far, true);
     let span = Duration::from_millis(2500);
-    let n = rates(&hn, &rn, near, span);
+    expect_activity(&hn, &rn, near, Activity { frames: 20, raf: 20, ticks: 0 }, || {});
     let f = rates(&hf, &rf, far, span);
-    eprintln!("near (paints, frames, raf) {n:?}, far {f:?} over 2.5 s");
-    assert!(n.0 >= 20 && n.1 >= 20 && n.2 >= 20, "the near frame stopped animating: {n:?}");
-    assert!(f.0 <= 2, "{} paints of a throttled frame in 2.5 s (near: {})", f.0, n.0);
-    assert!(f.1 <= 2, "{} frames sent for a throttled frame in 2.5 s (near: {})", f.1, n.1);
-    assert!(f.2 <= 12, "{} animation frames in a throttled frame in 2.5 s (near: {})", f.2, n.2);
+    eprintln!("far (paints, frames, raf) {f:?} over 2.5 s");
+    assert!(f.0 <= 2, "{} paints of a throttled frame in 2.5 s", f.0);
+    assert!(f.1 <= 2, "{} frames sent for a throttled frame in 2.5 s", f.1);
+    assert!(f.2 <= 12, "{} animation frames in a throttled frame in 2.5 s", f.2);
 }
 
 #[test]
@@ -88,19 +132,18 @@ fn throttling_a_running_frame_stops_it_and_lifting_it_resumes_at_once() {
     let tab = unique_tab();
     let (h, rx) = start(tab, false);
     let span = Duration::from_millis(1500);
-    let running = rates(&h, &rx, tab, span);
-    assert!(running.0 >= 10 && running.1 >= 10, "not animating before the throttle: {running:?}");
+    expect_activity(&h, &rx, tab, ANIMATING, || {});
     // What the browser sends when the frame scrolls far, or its tab goes to the background.
     h.send(ToContent::SetActive(false));
     h.send(ToContent::Throttle(true));
     count(&rx, tab, Duration::from_millis(500));
     let held = rates(&h, &rx, tab, span);
-    eprintln!("running {running:?}, throttled and hidden {held:?} over 1.5 s");
+    eprintln!("throttled and hidden {held:?} over 1.5 s");
     assert!(held.0 <= 1 && held.1 <= 1 && held.2 <= 8, "a throttled, hidden frame still works: {held:?}");
-    h.send(ToContent::Throttle(false));
-    h.send(ToContent::SetActive(true));
-    let back = rates(&h, &rx, tab, span);
-    assert!(back.0 >= 10 && back.1 >= 10, "the frame did not resume: {back:?}");
+    expect_activity(&h, &rx, tab, ANIMATING, || {
+        h.send(ToContent::Throttle(false));
+        h.send(ToContent::SetActive(true));
+    });
 }
 
 /// A tab that goes to the background sends SetActive(false) through its frame
@@ -113,16 +156,15 @@ fn the_frames_of_a_hidden_tab_are_throttled_and_resume_with_the_tab() {
     let tree = Tree::with_frame_for_test(h);
     let handle = || tree.live_frames().next().expect("the frame").0;
     let span = Duration::from_millis(1500);
-    let shown = rates(handle(), &rx, tab, span);
-    assert!(shown.0 >= 10 && shown.1 >= 10, "not animating while the tab is shown: {shown:?}");
+    expect_activity(handle(), &rx, tab, ANIMATING, || {});
     tree.route(&ToContent::SetActive(false), (0.0, 0.0), None);
     count(&rx, tab, Duration::from_millis(500));
     let hidden = rates(handle(), &rx, tab, span);
-    eprintln!("tab shown {shown:?}, tab hidden {hidden:?} over 1.5 s");
+    eprintln!("tab hidden {hidden:?} over 1.5 s");
     assert!(hidden.0 <= 1 && hidden.1 <= 1 && hidden.2 <= 8, "the frame of a hidden tab still works: {hidden:?}");
-    tree.route(&ToContent::SetActive(true), (0.0, 0.0), None);
-    let back = rates(handle(), &rx, tab, span);
-    assert!(back.0 >= 10 && back.1 >= 10, "the frame did not resume with its tab: {back:?}");
+    expect_activity(handle(), &rx, tab, ANIMATING, || {
+        tree.route(&ToContent::SetActive(true), (0.0, 0.0), None);
+    });
 }
 
 /// A top-level page with animation frames, a fast interval and a visibility log.
@@ -130,16 +172,13 @@ const TOP_LEVEL: &str = "<!doctype html><html><head><style>\
     @keyframes spin{from{transform:translateX(0)}to{transform:translateX(200px)}}\
     #m{position:absolute;top:50px;left:0;width:60px;height:40px;background:#c33;animation:spin 1s linear infinite}\
     </style></head><body style='margin:0'><div id=m></div>\
-    <script>var raf=0,ticks=0,vis=[];function f(){raf++;requestAnimationFrame(f)}requestAnimationFrame(f);\
-    setInterval(function(){ticks++},16);\
+    <script>var raf=0,ticks=0,vis=[],nextRaf=0,nextTick=0;\
+    function f(){if(++raf===nextRaf)console.log('raf-ready');requestAnimationFrame(f)}requestAnimationFrame(f);\
+    setInterval(function(){if(++ticks===nextTick)console.log('timer-ready')},16);\
     document.addEventListener('visibilitychange',function(){vis.push(document.visibilityState+':'+document.hidden)})</script></body></html>";
 
 fn eval_num(h: &ContentHandle, rx: &Received, tab: u64, expr: &str) -> i64 {
-    h.send(ToContent::Eval(expr.into()));
-    match wait_for(rx, tab, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))) {
-        Some((_, FromContent::EvalResult(r))) => r.trim().trim_matches('\'').parse().unwrap_or(-1),
-        _ => panic!("no evaluation result"),
-    }
+    eval_str(h, rx, tab, expr).parse().expect("numeric callback counter")
 }
 
 fn eval_str(h: &ContentHandle, rx: &Received, tab: u64, expr: &str) -> String {
@@ -166,12 +205,7 @@ fn a_hidden_top_level_tab_is_throttled_and_resumes_when_shown() {
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
     count(&rx, tab, Duration::from_millis(1500));
     assert_eq!(eval_str(&h, &rx, tab, "document.visibilityState + ':' + document.hidden"), "visible:false");
-    let span = Duration::from_millis(2000);
-    let shown = rates(&h, &rx, tab, span);
-    let t0 = eval_num(&h, &rx, tab, "ticks");
-    count(&rx, tab, span);
-    let shown_ticks = eval_num(&h, &rx, tab, "ticks") - t0;
-    assert!(shown.0 >= 10 && shown.2 >= 20 && shown_ticks >= 30, "not running while shown: {shown:?} ticks {shown_ticks}");
+    expect_activity(&h, &rx, tab, Activity { frames: 10, raf: 20, ticks: 30 }, || {});
 
     h.send(ToContent::SetActive(false));
     count(&rx, tab, Duration::from_millis(1500));
@@ -180,15 +214,15 @@ fn a_hidden_top_level_tab_is_throttled_and_resumes_when_shown() {
     let (p0, r0, k0) = (paints_of(tab), eval_num(&h, &rx, tab, "raf"), eval_num(&h, &rx, tab, "ticks"));
     let frames = count(&rx, tab, Duration::from_millis(3500));
     let (paints, raf, ticks) = (paints_of(tab) - p0, eval_num(&h, &rx, tab, "raf") - r0, eval_num(&h, &rx, tab, "ticks") - k0);
-    eprintln!("shown {shown:?} ticks {shown_ticks}/2 s; hidden paints {paints} frames {frames} raf {raf} ticks {ticks} over 3.5 s");
+    eprintln!("hidden paints {paints} frames {frames} raf {raf} ticks {ticks} over 3.5 s");
     assert!(paints <= 1 && frames <= 1, "a hidden tab painted {paints} times and sent {frames} frames");
     assert!(raf <= 1, "{raf} animation frames in a hidden tab");
     assert!((1..=8).contains(&ticks), "timers of a hidden tab should run about once a second, got {ticks} ticks in 3.5 s");
 
-    h.send(ToContent::SetActive(true));
-    let back = rates(&h, &rx, tab, Duration::from_millis(1500));
+    expect_activity(&h, &rx, tab, Activity { frames: 8, raf: 15, ticks: 15 }, || {
+        h.send(ToContent::SetActive(true));
+    });
     assert_eq!(eval_str(&h, &rx, tab, "vis.join()"), "hidden:true,visible:false");
-    assert!(back.0 >= 8 && back.1 >= 8 && back.2 >= 15, "the tab did not resume at once: {back:?}");
 }
 
 /// Each hidden/shown change of a top-level tab fires `visibilitychange` exactly once, whether or not
