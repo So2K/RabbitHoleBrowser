@@ -650,6 +650,10 @@ struct ImageBatch {
     hints: HashMap<String, (f32, f32)>,
 }
 
+/// Keep the decoded image alive until the page handles the notification.
+/// Cancelling the page drops queued completions with the receiver.
+type ImageReady = (String, Option<Arc<Image>>);
+
 /// Workers hold a weak reference only, so dropping the page cancels its
 /// waiting requests. A worker exits as soon as there is no more work.
 #[derive(Default)]
@@ -669,11 +673,11 @@ impl ImageQueue {
 
     /// Other workers can drain the backlog. If none could start, report
     /// completions without cache entries so normal image error handling runs.
-    fn start_failed(&mut self, tx: &Sender<String>) {
+    fn start_failed(&mut self, tx: &Sender<ImageReady>) {
         self.workers -= 1;
         if self.workers == 0 {
             for (url, _) in self.waiting.drain(..) {
-                let _ = tx.send(url.to_string());
+                let _ = tx.send((url.to_string(), None));
             }
         }
     }
@@ -701,8 +705,8 @@ pub struct ImageState {
     /// Includes queued URLs so restyles share the request and load waits for it.
     in_flight: HashSet<String>,
     queue: Arc<Mutex<ImageQueue>>,
-    tx: Sender<String>,
-    rx: Receiver<String>,
+    tx: Sender<ImageReady>,
+    rx: Receiver<ImageReady>,
     /// Elements whose source scripts changed (including detached
     /// `new Image()` elements, which are not in the tree).
     pub(crate) script_nodes: Vec<NodeId>,
@@ -829,8 +833,8 @@ impl ImageState {
             let worker = std::thread::Builder::new().spawn(move || {
                 // Release the queue lock before any network or decode work.
                 while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
-                    batch.loader.fetch_image_on_worker(&url, &batch.hints);
-                    if tx.send(url.to_string()).is_err() {
+                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.hints);
+                    if tx.send(ready).is_err() {
                         break;
                     }
                 }
@@ -1475,22 +1479,24 @@ impl Engine {
         if state.next_poll.is_none() {
             return variants;
         }
-        let mut done: HashSet<String> = HashSet::new();
-        while let Ok(key) = state.rx.try_recv() {
+        // Hold the reference through every consumer of this URL. Read the
+        // authoritative cache below so explicit invalidation still wins.
+        let mut done = HashMap::new();
+        while let Ok((key, image)) = state.rx.try_recv() {
             state.in_flight.remove(&key);
-            done.insert(key);
+            done.insert(key, image);
         }
         state.next_poll = (!state.in_flight.is_empty() || !state.variants_pending.is_empty()).then(|| Instant::now() + IMAGE_POLL_INTERVAL);
         if done.is_empty() {
             return variants;
         }
         if let Some(f) = page.image_state.favicon_url.clone() {
-            if done.contains(&f) {
+            if done.contains_key(&f) {
                 page.image_state.favicon = self.loader.cached_image(&f).flatten();
             }
         }
         let mut bg_changed = false;
-        for k in &done {
+        for k in done.keys() {
             if page.image_state.bg_pending.remove(k) {
                 if let Some(Some(img)) = self.loader.cached_image(k) {
                     page.background_images.insert(k.clone(), img);
@@ -1502,7 +1508,7 @@ impl Engine {
             .image_state
             .reqs
             .iter()
-            .filter(|(_, r)| r.status == Status::Loading && done.contains(&r.url))
+            .filter(|(_, r)| r.status == Status::Loading && done.contains_key(&r.url))
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         let mut changed = bg_changed || variants;
@@ -1515,7 +1521,7 @@ impl Engine {
             }
         }
         let ready: Vec<_> = page.image_state.environment_reqs.iter()
-            .filter(|(_, req)| req.status == Status::Loading && done.contains(&req.url))
+            .filter(|(_, req)| req.status == Status::Loading && done.contains_key(&req.url))
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         for (node, request) in ready {
@@ -2032,7 +2038,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(queue.waiting.len(), 2);
         queue.start_failed(&tx);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), urls);
+        assert_eq!(rx.try_iter().map(|(key, image)| { assert!(image.is_none()); key }).collect::<Vec<_>>(), urls);
         assert!(queue.waiting.is_empty());
         assert_eq!(queue.workers, 0);
     }

@@ -1502,8 +1502,7 @@ impl Loader {
             }
         }
         let urls: Vec<Url> = wanted.iter().map(|(_, u, _)| u.clone()).collect();
-        self.fetch_images_into_cache(&urls);
-        let caches = self.caches.lock().unwrap();
+        let caches = self.fetch_images_with_hints(&urls, None);
         wanted
             .into_iter()
             .filter_map(|(n, u, d)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
@@ -1554,27 +1553,28 @@ impl Loader {
             .filter(|(_, u)| u.scheme != "javascript")
             .collect();
         let urls: Vec<Url> = pairs.iter().map(|(_, u)| u.clone()).collect();
-        self.fetch_images_into_cache(&urls);
-        let caches = self.caches.lock().unwrap();
+        let caches = self.fetch_images_with_hints(&urls, None);
         pairs
             .into_iter()
             .filter_map(|(k, u)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (k, img)))
             .collect()
     }
 
-    pub(crate) fn fetch_images_into_cache(&self, urls: &[Url]) {
-        self.fetch_images_with_hints(urls, None);
-    }
-
     /// The page queue has already scheduled this URL on a background worker.
     /// Use the same thread for the request and its decode, including any
     /// size hint that reduces the decoded image before it reaches the cache.
-    fn fetch_image_on_worker(&self, url: &Url, hints: &HashMap<String, (f32, f32)>) {
-        self.fetch_images_with_hints(std::slice::from_ref(url), Some(hints));
+    fn fetch_image_on_worker(&self, url: &Url, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
+        let key = url.to_string();
+        let caches = self.fetch_images_with_hints(std::slice::from_ref(url), Some(hints));
+        let image = caches.images.get(&key).cloned().flatten();
+        (key, image)
     }
 
-    fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>) {
+    /// Hand off the locked cache on both hits and insertion so a forced trim
+    /// cannot evict an image before the caller takes its reference.
+    fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
         let mut to_fetch: Vec<Url> = Vec::new();
+        let mut hits = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             // Make room first: the images this call adds must stay until
@@ -1586,9 +1586,14 @@ impl Loader {
                     to_fetch.push(u.clone());
                 }
             }
-        }
-        if to_fetch.is_empty() {
-            return;
+            if to_fetch.is_empty() {
+                return caches;
+            }
+            // A mixed batch still needs its hits while the lock is released
+            // for the misses. Never reinsert them after an explicit clear.
+            if to_fetch.len() < urls.len() {
+                hits.extend(urls.iter().filter_map(|u| caches.images.get(&u.to_string())?.clone()));
+            }
         }
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = 32 * 1024 * 1024;
@@ -1646,6 +1651,7 @@ impl Loader {
             results.into_inner().unwrap()
         };
         let mut caches = self.caches.lock().unwrap();
+        drop(hits);
         for (k, img) in decoded {
             if img.is_none() {
                 let doc_type = jobs.iter().find(|(u, _)| u.to_string() == k).and_then(|(_, r)| r.as_ref()).map(|r| {
@@ -1661,6 +1667,7 @@ impl Loader {
             caches.image_age.insert(k.clone(), (seq, std::time::Instant::now()));
             caches.images.insert(k, img);
         }
+        caches
     }
 
     /// Limit the decoded-image cache to `bytes` (entries no page holds

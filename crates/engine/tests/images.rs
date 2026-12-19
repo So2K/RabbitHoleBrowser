@@ -437,6 +437,118 @@ mod image_preload {
         assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
     }
 
+    // Let the worker publish the decode, but don't let the page consume
+    // its completion yet. A memory-pressure notification can arrive here.
+    fn pending_decode(extra: &str) -> (Engine, Page, Arc<Broker>) {
+        let broker = Arc::new(Broker::default());
+        let (started, request) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *broker.gate.lock().unwrap() = Some((started, gate));
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.loader.prefetch_images = false;
+        engine.loader.fetcher.network_broker = Some(broker.clone());
+        let mut page = engine.load_html(&format!(r#"<!doctype html>
+            <script>var events = [];</script>
+            {extra}
+            <img id=i srcset="/hold.png 2x" onload="events.push('img')" onerror="events.push('error')">"#),
+            Url::parse_absolute(OWNER).unwrap(), VP);
+        request.recv_timeout(Duration::from_secs(5)).unwrap();
+        engine.tick(&mut page);
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine.loader.image_cache_stats().0 == 0 {
+            assert!(std::time::Instant::now() < deadline, "the image was not decoded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!page.images.contains_key(&by_id(&page, "i")));
+        (engine, page, broker)
+    }
+
+    #[test]
+    fn pending_decode_survives_trim_until_all_consumers_receive_it() {
+        let (engine, mut page, broker) = pending_decode(r#"
+            <link rel=icon href="/hold.png">
+            <link rel=preload as=image href="/hold.png" onload="events.push('link')" onerror="events.push('error')">
+            <div style="background-image:url(/hold.png);height:10px"></div>"#);
+        engine.loader.trim_image_cache(true);
+        settle(&engine, &mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.sort().join(',')"), "'img,link'");
+        let img = &page.images[&by_id(&page, "i")];
+        assert_eq!((img.width, img.natural_width), (20, 10));
+        assert!(Arc::ptr_eq(&img.rgba, &page.favicon().unwrap().rgba));
+        assert!(Arc::ptr_eq(&img.rgba, &page.background_images.values().next().unwrap().rgba));
+        assert_eq!(broker.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_decode_respects_explicit_cache_invalidation() {
+        let (engine, mut page, _) = pending_decode("");
+        engine.loader.clear_image_cache();
+        settle(&engine, &mut page);
+        assert_eq!(engine.eval_in_page(&mut page, "events.join(',')"), "'error'");
+        assert_eq!(page.image_info(by_id(&page, "i")).natural_width, 0);
+    }
+
+    #[test]
+    fn pending_decode_is_reclaimable_when_the_page_is_dropped() {
+        let (engine, page, _) = pending_decode("");
+        drop(page);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while engine.loader.image_cache_stats().2 == 0 {
+            assert!(std::time::Instant::now() < deadline, "cancelled page retained the decode");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(engine.loader.trim_image_cache(true), 20 * 10 * 4);
+    }
+
+    // A loader clone can prepare a page while the embedder trims its caches.
+    // The second URL blocks after the loader has found the first in the cache.
+    fn mixed_prefetch(html: &'static str, clear: bool) -> rabbithole_engine::LoadedPage {
+        let broker = Arc::new(Broker::default());
+        let (started, request) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *broker.gate.lock().unwrap() = Some((started, gate));
+        let mut loader = rabbithole_engine::Loader::new();
+        loader.fetcher.network_broker = Some(broker.clone());
+        let owner = Url::parse_absolute(OWNER).unwrap();
+        let warm = loader.load_html("<img src='/warm.png'>", owner.clone(), VP);
+        assert_eq!(warm.images.len(), 1);
+        drop(warm);
+        let background = loader.clone();
+        let load = std::thread::spawn(move || background.load_html(html, owner, VP));
+        request.recv_timeout(Duration::from_secs(5)).unwrap();
+        if clear {
+            loader.clear_image_cache();
+        } else {
+            loader.trim_image_cache(true);
+        }
+        release.send(()).unwrap();
+        let page = load.join().unwrap();
+        assert_eq!(broker.requests.lock().unwrap().len(), 2);
+        page
+    }
+
+    #[test]
+    fn mixed_prefetch_preserves_image_hits_during_trim() {
+        let page = mixed_prefetch("<img srcset='/warm.png 2x'><img src='/hold.png'>", false);
+        assert_eq!(page.images.len(), 2);
+        assert_eq!(page.images[0].1.natural_width, 10);
+        assert_eq!(page.images[1].1.natural_width, 20);
+    }
+
+    #[test]
+    fn mixed_prefetch_preserves_css_hits_during_trim() {
+        let page = mixed_prefetch("<div style='background-image:url(/warm.png),url(/hold.png)'></div>", false);
+        assert_eq!(page.background_images.len(), 2);
+    }
+
+    #[test]
+    fn mixed_prefetch_does_not_restore_explicitly_invalidated_hits() {
+        let page = mixed_prefetch("<img src='/warm.png'><img src='/hold.png'>", true);
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(page.doc.attr(page.images[0].0, "src"), Some("/hold.png"));
+    }
+
     #[test]
     fn preload_reports_csp_broker_and_decode_failures_without_fake_loads() {
         let broker = Arc::new(Broker::default());
