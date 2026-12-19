@@ -244,7 +244,60 @@ pub enum EventDetail {
     /// `transition*` (TransitionEvent: `name` = propertyName) or
     /// `animation*` (AnimationEvent: `name` = animationName) events.
     Animation { name: String, elapsed: f32, pseudo: String, transition: bool },
+    /// A `PointerEvent` of a pointer that is not the mouse (touch).
+    Pointer(Box<PointerDetail>),
+    /// A `TouchEvent` with its `Touch` lists.
+    Touch(Box<TouchDetail>),
     None,
+}
+
+/// A `PointerEvent` from a touch contact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointerDetail {
+    /// Viewport CSS px.
+    pub x: f32,
+    pub y: f32,
+    /// -1 for events that change no button (moves, boundary events).
+    pub button: i8,
+    pub buttons: u16,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+    pub pointer_id: i32,
+    pub pointer_type: &'static str,
+    pub primary: bool,
+    pub pressure: f32,
+    /// Contact size in CSS px.
+    pub width: f32,
+    pub height: f32,
+    /// `UIEvent.detail` (the click count of a compatibility `click`).
+    pub count: u8,
+}
+
+/// One contact in a `TouchEvent` list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchPoint {
+    pub id: u32,
+    pub target: NodeId,
+    /// Viewport CSS px.
+    pub x: f32,
+    pub y: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    pub force: f32,
+}
+
+/// The data of a `TouchEvent`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TouchDetail {
+    pub touches: Vec<TouchPoint>,
+    pub target_touches: Vec<TouchPoint>,
+    pub changed_touches: Vec<TouchPoint>,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
 }
 
 /// How an event is created.
@@ -1442,6 +1495,28 @@ impl ScriptHost {
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
         let st = self.state.borrow();
         st.listeners.values().flatten().any(|l| l.ty == event_type && !l.passive && !l.removed.get())
+    }
+
+    /// `(blocking, any)` for touch input: a non-passive `touchstart` or
+    /// `touchmove` listener (or handler) exists / any `touch*` or
+    /// `pointer*` listener exists. Handlers set through `on<type>`
+    /// count as non-passive except on the window.
+    pub fn touch_listeners(&self) -> (bool, bool) {
+        let st = self.state.borrow();
+        let mut any = false;
+        let mut blocking = false;
+        for ((key, ty), count) in &st.listener_counts {
+            if *count == 0 { continue; }
+            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            if ty != "touchstart" && ty != "touchmove" { continue; }
+            let registered: Vec<_> = st.listeners.get(key).map(|l| l.iter().filter(|l| l.ty == *ty && !l.removed.get()).collect()).unwrap_or_default();
+            if registered.iter().any(|l| !l.passive) {
+                blocking = true;
+            } else if *count > registered.len() && !matches!(key, TargetKey::Window) {
+                blocking = true;
+            }
+        }
+        (blocking, any)
     }
 
     /// Does the element have a callable `on<ty>` handler property set by script?

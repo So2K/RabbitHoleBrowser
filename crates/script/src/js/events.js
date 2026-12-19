@@ -98,15 +98,25 @@
 
   // ---------------------------------------------------------------- Touch
   const TS = Symbol('touch');
+  const f32 = Math.fround;
+  const TOUCH_FLOATS = new Set(['radiusX', 'radiusY', 'rotationAngle', 'force', 'altitudeAngle', 'azimuthAngle']);
   class Touch {
     constructor(init) {
-      if (!init || !(init.target instanceof g.EventTarget)) throw new TypeError("Failed to construct 'Touch': required member target is undefined.");
+      if (arguments.length < 1) throw new TypeError("Failed to construct 'Touch': 1 argument required, but only 0 present.");
+      if (init === null || typeof init !== 'object') throw new TypeError("Failed to construct 'Touch': The provided value is not of type 'TouchInit'.");
       if (init.identifier === undefined) throw new TypeError("Failed to construct 'Touch': required member identifier is undefined.");
-      hidden(this, TS, Object.assign({ clientX: 0, clientY: 0, screenX: 0, screenY: 0, pageX: 0, pageY: 0, radiusX: 0, radiusY: 0, rotationAngle: 0, force: 0, altitudeAngle: Math.PI / 2, azimuthAngle: 0, touchType: 'direct' }, init));
+      if (!(init.target instanceof g.EventTarget)) throw new TypeError("Failed to construct 'Touch': required member target is undefined.");
+      const v = Object.assign({ clientX: 0, clientY: 0, screenX: 0, screenY: 0, pageX: 0, pageY: 0, radiusX: 0, radiusY: 0, rotationAngle: 0, force: 0, altitudeAngle: 0, azimuthAngle: 0, touchType: 'direct' }, init);
+      v.identifier = Number(v.identifier) | 0;
+      for (const k of TOUCH_FLOATS) v[k] = f32(Number(v[k]));
+      for (const k of ['screenX', 'screenY', 'clientX', 'clientY', 'pageX', 'pageY']) v[k] = Number(v[k]);
+      hidden(this, TS, v);
     }
   }
+  // Getters carry their IDL names ("get identifier").
+  const getterNamed = (k, read) => Object.getOwnPropertyDescriptor({ get [k]() { return read(this, k); } }, k).get;
   for (const k of ['identifier', 'target', 'screenX', 'screenY', 'clientX', 'clientY', 'pageX', 'pageY', 'radiusX', 'radiusY', 'rotationAngle', 'force', 'altitudeAngle', 'azimuthAngle', 'touchType']) {
-    Object.defineProperty(Touch.prototype, k, { get() { return this[TS][k]; }, configurable: true, enumerable: true });
+    Object.defineProperty(Touch.prototype, k, { get: getterNamed(k, (t, key) => { const d = t[TS]; if (!d) throw new TypeError('Illegal invocation'); return d[key]; }), configurable: true, enumerable: true });
   }
   tag(Touch, 'Touch');
   class TouchList {
@@ -120,20 +130,43 @@
   define('Touch', Touch);
   define('TouchList', TouchList);
   if (g.TouchEvent) {
-    const Native = g.TouchEvent;
+    const TES = Symbol('touchEvent');
+    const lists = ['touches', 'targetTouches', 'changedTouches'];
+    const mods = ['ctrlKey', 'metaKey', 'shiftKey', 'altKey'];
+    const setTouchState = (ev, init) => {
+      const st = {};
+      for (const k of lists) st[k] = touchList(init ? init[k] : []);
+      for (const k of mods) st[k] = !!(init && init[k]);
+      hidden(ev, TES, st);
+    };
     const TouchEvent = class TouchEvent extends g.UIEvent {
       constructor(type, init = {}) {
         super(type, init);
-        assign(this, init, { altKey: false, metaKey: false, ctrlKey: false, shiftKey: false });
-        for (const k of ['touches', 'targetTouches', 'changedTouches']) Object.defineProperty(this, k, { value: touchList(init[k]), enumerable: true, configurable: true });
+        for (const k of lists) {
+          for (const t of (init && init[k]) || []) if (!(t instanceof Touch)) throw new TypeError(`Failed to construct 'TouchEvent': Failed to read the '${k}' property from 'TouchEventInit': The provided value is not of type 'Touch'.`);
+        }
+        setTouchState(this, init);
       }
     };
     tag(TouchEvent, 'TouchEvent');
-    defaults(TouchEvent, { touches: () => touchList([]), targetTouches: () => touchList([]), changedTouches: () => touchList([]), altKey: false, metaKey: false, ctrlKey: false, shiftKey: false });
+    for (const k of [...lists, ...mods]) {
+      Object.defineProperty(TouchEvent.prototype, k, { get: getterNamed(k, (ev, key) => { const d = ev[TES]; if (!d) throw new TypeError('Illegal invocation'); return d[key]; }), configurable: true, enumerable: true });
+    }
     hidden(TouchEvent.prototype, 'getModifierState', modifierState);
     N.registerProto('TouchEvent', TouchEvent.prototype);
+    // Native touch events: rows are [identifier, target, clientX, clientY,
+    // pageX, pageY, screenX, screenY, radiusX, radiusY, rotationAngle, force].
+    N.setFactory('touchEvent', function (touches, targetTouches, changedTouches, modifiers) {
+      const make = (rows) => touchList(Array.from(rows, (d) => new Touch({
+        identifier: d[0], target: d[1], clientX: d[2], clientY: d[3], pageX: d[4], pageY: d[5],
+        screenX: d[6], screenY: d[7], radiusX: d[8], radiusY: d[9], rotationAngle: d[10], force: d[11],
+      })));
+      hidden(this, TES, {
+        touches: make(touches), targetTouches: make(targetTouches), changedTouches: make(changedTouches),
+        ctrlKey: !!modifiers[0], shiftKey: !!modifiers[1], altKey: !!modifiers[2], metaKey: !!modifiers[3],
+      });
+    });
     define('TouchEvent', TouchEvent);
-    void Native;
   }
 
   // ------------------------------------------------- other event classes

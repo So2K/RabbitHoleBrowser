@@ -5611,6 +5611,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
     }
+    if matches!(name, "touch-action" | "-ms-touch-action") {
+        return Some(props::keyword_props::touch_action(&values::components(value)).is_some());
+    }
     if name == "overlay" {
         return Some(matches!(values::components(value).as_slice(), [part] if values::is_ident(part, "auto") || values::is_ident(part, "none")));
     }

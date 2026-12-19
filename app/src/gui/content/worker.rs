@@ -19,7 +19,7 @@ use super::frame::{Frame, Pixels, VideoLayer};
 use super::tiled;
 use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
-use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
+use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
@@ -106,6 +106,8 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::PointerUp { .. }
             | ToContent::Wheel { .. }
             | ToContent::TouchScroll { .. }
+            | ToContent::Touch { .. }
+            | ToContent::TouchPointerCancel { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
     )
@@ -999,6 +1001,8 @@ impl Worker {
         let favicon = page.favicon();
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
+        let (touch_blocking, touch_listeners) = self.engine.touch_listeners(page);
+        let touch_blocking = touch_blocking || self.engine.uses_touch_action(page);
         // Focus inside a frame: keys belong to the page, not to UI scrolling.
         let frame_focus = self.engine.keyboard_goes_to_frame(page);
         let key = (page.pointer.scroll_target, page.incr.generation());
@@ -1019,7 +1023,7 @@ impl Worker {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: self.embedded_control(),
-            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
+            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
         };
         if !console_lines.is_empty() {
@@ -1074,7 +1078,8 @@ impl Worker {
         self.last_sent = None;
         // Input and navigation end the throttling of animations at once.
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
-            | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Key(_) | ToContent::Text(_)
+            | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Touch { .. }
+            | ToContent::TouchPointerCancel { .. } | ToContent::Key(_) | ToContent::Text(_)
             | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
             | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
             self.quiet_paints = 0;
@@ -1192,6 +1197,14 @@ impl Worker {
                 self.scroll_under(x, y, dx, dy);
             }
             ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
+            ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => self.touch(seq, phase, id, x, y, mods, cancelable),
+            ToContent::TouchPointerCancel { id, mods } => {
+                self.page_op(|engine, page| ((), engine.touch_pointer_cancel(page, id, mods)));
+            }
+            #[cfg(test)]
+            ToContent::TestTouchCompat => {
+                if let Some(page) = self.page.as_mut() { page.pointer.touch_compat = true; }
+            }
             ToContent::Key(k) => self.key(&k),
             ToContent::Text(text) => {
                 // This message carries committed text, not IME preedit.
@@ -1740,6 +1753,15 @@ impl Worker {
 
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
+        // Android sends touch gestures as touch events; the engine then
+        // keeps the pointer calls for hover and the compatibility mouse
+        // events of a tap.
+        #[cfg(target_os = "android")]
+        let page = {
+            let mut page = page;
+            page.pointer.touch_compat = true;
+            page
+        };
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -3208,6 +3230,30 @@ impl Worker {
         }
     }
 
+    /// One finger event (see `ToContent::Touch`). A cancelable `Start` or
+    /// `Move` is always answered, even without a page, so the UI never has
+    /// to wait for its timeout on a page that is gone.
+    #[allow(clippy::too_many_arguments)]
+    fn touch(&mut self, seq: u32, phase: ToContentTouch, id: u32, x: f32, y: f32, mods: Modifiers, cancelable: bool) {
+        use rabbithole_engine::TouchPhase as P;
+        let engine_phase = match phase {
+            ToContentTouch::Start => P::Start,
+            ToContentTouch::Move => P::Move,
+            ToContentTouch::End => P::End,
+            ToContentTouch::Cancel => P::Cancel,
+        };
+        let answer = cancelable && matches!(phase, ToContentTouch::Start | ToContentTouch::Move);
+        let result = self.page_op(|engine, page| {
+            let mut r = engine.touch(page, engine_phase, id, x, y, mods, cancelable);
+            let out = std::mem::take(&mut r.outcome);
+            ((r.prevented, crate::gui::touch::action_bits(r.touch_action)), out)
+        });
+        if answer {
+            let (prevented, touch_action) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO));
+            self.send(FromContent::TouchAck { seq, prevented, touch_action });
+        }
+    }
+
     /// The pointer left the page: clear `:hover` and the cursor/link info.
     fn pointer_leave(&mut self, mods: Modifiers) {
         self.page_op(|engine, page| ((), engine.pointer_leave(page, mods)));
@@ -4457,23 +4503,33 @@ fn debug_time(what: &str, since: Instant) {
 /// them (pointer moves, scrolls, resizes): the content thread catches up
 /// with the latest state instead of replaying every step.
 fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
-    fn kind(m: &Inbox) -> u8 {
+    /// (kind, finger): kind 0 never coalesces.
+    fn kind(m: &Inbox) -> (u8, u32) {
         match m {
-            Inbox::Ui(ToContent::PointerMove { .. }) => 1,
-            Inbox::Ui(ToContent::Scroll { .. }) => 2,
-            Inbox::Ui(ToContent::Resize(_)) => 3,
-            _ => 0,
+            Inbox::Ui(ToContent::PointerMove { .. }) => (1, 0),
+            Inbox::Ui(ToContent::Scroll { .. }) => (2, 0),
+            Inbox::Ui(ToContent::Resize(_)) => (3, 0),
+            // Non-cancelable moves of one finger (the browser took the
+            // gesture): none is answered, the latest says it all. A
+            // cancelable one needs its own answer and always stays.
+            Inbox::Ui(ToContent::Touch { phase: ToContentTouch::Move, cancelable: false, id, .. }) => (4, *id),
+            _ => (0, 0),
         }
     }
     let mut out: Vec<Inbox> = Vec::with_capacity(batch.len());
     for m in batch {
         let k = kind(&m);
-        if k != 0 && out.last().map(kind) == Some(k) {
+        if k.0 != 0 && out.last().map(kind) == Some(k) {
             out.pop();
         }
         out.push(m);
     }
     out
+}
+
+#[cfg(test)]
+pub(super) fn is_user_input_for_tests(m: &ToContent) -> bool {
+    is_user_input(m)
 }
 
 #[cfg(test)]

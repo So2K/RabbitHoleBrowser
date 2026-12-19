@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::pointer::PointerUp;
-use rabbithole_engine::{ClickAction, Engine, Page, Viewport};
+use rabbithole_engine::{ClickAction, Engine, Page, TouchAction, TouchPhase, Viewport};
 use serde_json::Value;
 
 use crate::discover::TestId;
@@ -202,6 +202,132 @@ fn cookie_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Option<R
     }))
 }
 
+/// How far a finger may move before the browser decides who owns the
+/// gesture (CSS px), as the Android UI does.
+const TOUCH_SLOP: f32 = 8.0;
+/// How far apart two taps may land and still count as a double tap (CSS px).
+const DOUBLE_TAP_SLOP: f32 = 25.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum TouchOwner {
+    /// Still inside the slop: a tap so far.
+    Undecided,
+    /// The browser pans; the page only sees non-cancelable touch moves.
+    Browser,
+    /// The page keeps the gesture.
+    Page,
+}
+
+/// One touch pointer source of a `test_driver` action sequence.
+struct Finger {
+    /// The engine's finger id (stable per source).
+    id: u32,
+    pos: (f32, f32),
+    start: (f32, f32),
+    last_scroll: (f32, f32),
+    down: bool,
+    owner: TouchOwner,
+    action: TouchAction,
+    /// touchstart or a cancelable touchmove before the decision was cancelled.
+    prevented: bool,
+    /// Position and click count of the last tap that clicked, so a second
+    /// tap close to it is a double tap (click count 2, then `dblclick`).
+    last_tap: Option<(f32, f32, u8)>,
+}
+
+impl Finger {
+    fn new(id: u32) -> Finger {
+        Finger { id, pos: (0.0, 0.0), start: (0.0, 0.0), last_scroll: (0.0, 0.0), down: false, owner: TouchOwner::Undecided, action: TouchAction::AUTO, prevented: false, last_tap: None }
+    }
+}
+
+/// Pan the scroller under the finger, else the page, by the finger's travel
+/// since the last step.
+fn touch_pan(engine: &Engine, page: &mut Page, f: &mut Finger) {
+    let (dx, dy) = (f.last_scroll.0 - f.pos.0, f.last_scroll.1 - f.pos.1);
+    f.last_scroll = f.pos;
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let doc = (f.pos.0 + page.page_scroll.0, f.pos.1 + page.page_scroll.1);
+    if engine.scroll_at_view(page, doc, f.pos, dx, dy) {
+        return;
+    }
+    let max = ((page.content_width() - page.viewport.width).max(0.0), (page.content_height() - page.viewport.height).max(0.0));
+    let (sx, sy) = page.page_scroll;
+    engine.set_page_scroll(page, (sx + dx).clamp(0.0, max.0), (sy + dy).clamp(0.0, max.1));
+}
+
+/// One action of a touch pointer source: the events of a finger, with the
+/// gesture decision the Android UI makes (pan along the dominant axis when
+/// the page did not cancel the touch events and `touch-action` allows it),
+/// then the compatibility mouse events of a tap.
+fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Modifiers, f: &mut Finger, a: &Value) {
+    let num = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
+    match a["type"].as_str().unwrap_or("") {
+        "pointerMove" => {
+            f.pos = if a["origin"].as_str() == Some("pointer") { (f.pos.0 + num(&a["x"]), f.pos.1 + num(&a["y"])) } else { (num(&a["x"]), num(&a["y"])) };
+            if !f.down {
+                return;
+            }
+            let cancelable = f.owner != TouchOwner::Browser;
+            let r = engine.touch(page, TouchPhase::Move, f.id, f.pos.0, f.pos.1, m, cancelable);
+            if f.owner == TouchOwner::Undecided {
+                f.prevented |= r.prevented;
+                let (dx, dy) = (f.pos.0 - f.start.0, f.pos.1 - f.start.1);
+                if dx.hypot(dy) > TOUCH_SLOP {
+                    let vertical = dy.abs() >= dx.abs();
+                    if f.prevented || !f.action.allows_pan(vertical) {
+                        f.owner = TouchOwner::Page;
+                    } else {
+                        f.owner = TouchOwner::Browser;
+                        let _ = engine.touch_pointer_cancel(page, f.id, m);
+                        f.last_scroll = f.start;
+                        touch_pan(engine, page, f);
+                    }
+                }
+            } else if f.owner == TouchOwner::Browser {
+                touch_pan(engine, page, f);
+            }
+        }
+        "pointerDown" if !f.down => {
+            f.down = true;
+            f.start = f.pos;
+            f.owner = TouchOwner::Undecided;
+            let r = engine.touch(page, TouchPhase::Start, f.id, f.pos.0, f.pos.1, m, true);
+            f.action = r.touch_action;
+            f.prevented = r.prevented;
+        }
+        "pointerUp" if f.down => {
+            f.down = false;
+            engine.touch(page, TouchPhase::End, f.id, f.pos.0, f.pos.1, m, f.owner != TouchOwner::Browser);
+            if f.owner == TouchOwner::Undecided {
+                // A tap: the compatibility mouse events (swallowed by the
+                // engine when touchstart or touchend was cancelled).
+                let was = std::mem::replace(&mut page.pointer.touch_compat, true);
+                let _ = engine.pointer_move(page, f.pos.0, f.pos.1, m);
+                let count = f.last_tap.filter(|&(x, y, _)| (f.pos.0 - x).hypot(f.pos.1 - y) <= DOUBLE_TAP_SLOP)
+                    .map_or(1, |(_, _, count)| count.saturating_add(1));
+                let _ = engine.pointer_down_counted(page, f.pos.0, f.pos.1, 0, m, count);
+                let up = engine.pointer_up_counted(page, f.pos.0, f.pos.1, 0, m, count);
+                f.last_tap = up.clicked.map(|_| (f.pos.0, f.pos.1, count));
+                page.pointer.touch_compat = was;
+                apply_click_navigation(engine, page, up);
+            } else {
+                f.last_tap = None;
+            }
+        }
+        "pointerCancel" if f.down => {
+            f.down = false;
+            if f.owner != TouchOwner::Browser {
+                let _ = engine.touch_pointer_cancel(page, f.id, m);
+            }
+            engine.touch(page, TouchPhase::Cancel, f.id, f.pos.0, f.pos.1, m, false);
+        }
+        _ => {}
+    }
+}
+
 fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<(), String> {
     let num = |v: &Value| v.as_f64().unwrap_or(0.0) as f32;
     let mut m = rabbithole_engine::Modifiers::default();
@@ -230,9 +356,15 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
             let (mut px, mut py) = (0.0f32, 0.0f32);
             let mut last_click: Option<(u8, f32, f32, u8)> = None;
             let mut pressed_click = None;
+            let mut fingers: std::collections::HashMap<usize, Finger> = std::collections::HashMap::new();
             for i in 0..ticks {
-                for src in &sources {
+                for (index, src) in sources.iter().enumerate() {
                     let Some(a) = src["actions"].as_array().and_then(|a| a.get(i)) else { continue };
+                    if src["type"].as_str() == Some("pointer") && src["parameters"]["pointerType"].as_str() == Some("touch") {
+                        let f = fingers.entry(index).or_insert_with(|| Finger::new(index as u32 + 2));
+                        touch_action_step(engine, page, m, f, a);
+                        continue;
+                    }
                     let button = a["button"].as_u64().unwrap_or(0) as u8;
                     match (src["type"].as_str().unwrap_or(""), a["type"].as_str().unwrap_or("")) {
                         ("pointer", "pointerMove") => {
@@ -549,6 +681,74 @@ mod tests {
             click(&mut page, "heading");
             assert_eq!(page.page_scroll.1, scrolled);
             assert_eq!(engine.eval_in_page(&mut page, "events.join()"), "'scroll,scrollend'");
+        }
+    }
+
+    fn touch_page(engine: &mut Engine, body: &str) -> Page {
+        engine.scripting = true;
+        engine.loader.load_scripts = true;
+        let html = format!("<!doctype html><style>body {{ margin: 0 }} #t {{ width: 300px; height: 300px }}</style>{body}
+            <script>
+              var log = [];
+              for (const type of ['pointerdown','pointermove','pointerup','pointercancel','touchstart','touchmove','touchend','mousedown','mouseup','click'])
+                t.addEventListener(type, e => log.push(type + (e.pointerType ? ':' + e.pointerType : '')));
+            </script>");
+        let url = Url::parse("http://example.test/touch.html").unwrap();
+        engine.load_html(&html, url, Viewport { width: 800.0, height: 600.0 })
+    }
+
+    fn touch_actions(moves: &[(i32, i32)]) -> Value {
+        let mut actions = vec![json!({"type": "pointerMove", "x": moves[0].0, "y": moves[0].1}), json!({"type": "pointerDown", "button": 0})];
+        for &(x, y) in &moves[1..] {
+            actions.push(json!({"type": "pointerMove", "x": x, "y": y}));
+        }
+        actions.push(json!({"type": "pointerUp", "button": 0}));
+        json!({"action": "actions", "sources": [{"type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"}, "actions": actions}]})
+    }
+
+    #[test]
+    fn touch_tap_delivers_touch_events_then_compatibility_mouse() {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let mut page = touch_page(&mut engine, "<div id=t></div>");
+        perform_test_driver(&engine, &mut page, &touch_actions(&[(50, 50)])).unwrap();
+        let log = engine.eval_in_page(&mut page, "log.join()");
+        assert!(log.contains("pointerdown:touch") && log.contains("touchstart") && log.contains("touchend"), "{log}");
+        assert!(log.contains("mousedown") && log.contains("click"), "{log}");
+        assert!(!log.contains("pointerdown:mouse"), "{log}");
+    }
+
+    #[test]
+    fn touch_double_tap_fires_dblclick_even_when_pointerdown_is_cancelled() {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let mut page = touch_page(&mut engine, "<div id=t></div>");
+        engine.eval_in_page(&mut page, "t.addEventListener('pointerdown', e => e.preventDefault()); t.addEventListener('dblclick', e => log.push('dblclick:' + e.detail))");
+        let tap = [json!({"type": "pointerDown", "button": 0}), json!({"type": "pointerUp", "button": 0})];
+        let mut actions = vec![json!({"type": "pointerMove", "x": 50, "y": 50})];
+        actions.extend(tap.iter().cloned());
+        actions.push(json!({"type": "pause", "duration": 50}));
+        actions.extend(tap.iter().cloned());
+        let req = json!({"action": "actions", "sources": [{"type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"}, "actions": actions}]});
+        perform_test_driver(&engine, &mut page, &req).unwrap();
+        let log = engine.eval_in_page(&mut page, "log.join()");
+        assert!(log.contains("dblclick:2"), "{log}");
+        assert!(!log.contains("mousedown"), "{log}");
+    }
+
+    #[test]
+    fn touch_drag_pans_the_page_unless_touch_action_forbids_it() {
+        for (style, scrolls) in [("", true), ("touch-action: none", false), ("touch-action: pan-x", false)] {
+            let mut engine = Engine::new_bundled_fonts_only();
+            let mut page = touch_page(&mut engine, &format!("<div id=t style='{style}'></div><div style='height: 3000px'></div>"));
+            perform_test_driver(&engine, &mut page, &touch_actions(&[(50, 200), (50, 180), (50, 120), (50, 100)])).unwrap();
+            let log = engine.eval_in_page(&mut page, "log.join()");
+            if scrolls {
+                assert_eq!(page.page_scroll.1, 100.0, "{log}");
+                assert!(log.contains("pointercancel") && !log.contains("pointerup"), "{log}");
+            } else {
+                assert_eq!(page.page_scroll.1, 0.0, "{log}");
+                assert!(log.contains("pointerup:touch") && !log.contains("pointercancel"), "{log}");
+            }
+            assert!(!log.contains("click"), "{log}");
         }
     }
 }
