@@ -3414,7 +3414,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         }
                         let bw = style.border_width;
                         let widths = [bw.top, if *right_edge { bw.right } else { 0.0 }, bw.bottom, if *left_edge { bw.left } else { 0.0 }];
-                        let radii = style.resolved_radii(f.rect.w, f.rect.h);
+                        let mut radii = style.resolved_radii(f.rect.w, f.rect.h);
+                        // A sliced fragment is cut square where the box continues.
+                        if !*left_edge {
+                            radii[0] = (0.0, 0.0);
+                            radii[3] = (0.0, 0.0);
+                        }
+                        if !*right_edge {
+                            radii[1] = (0.0, 0.0);
+                            radii[2] = (0.0, 0.0);
+                        }
                         let geom = BoxGeometry {
                             border: f.rect,
                             padding: Rect::new(f.rect.x + widths[3], f.rect.y + widths[0], (f.rect.w - widths[1] - widths[3]).max(0.0), (f.rect.h - widths[0] - widths[2]).max(0.0)),

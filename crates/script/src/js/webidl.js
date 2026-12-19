@@ -108,7 +108,11 @@
     '.alert': 0, '.captureEvents': 0, '.releaseEvents': 0, '.confirm': 0, '.open': 0, '.prompt': 0, '.postMessage': 1,
   };
   const CTOR_LENGTHS = { Event: 1, CustomEvent: 1, DragEvent: 1, MutationObserver: 1, ToggleEvent: 1, CommandEvent: 1, NavigateEvent: 2,
-    NavigationCurrentEntryChangeEvent: 2, PageRevealEvent: 1, PageSwapEvent: 1, TrackEvent: 1 };
+    NavigationCurrentEntryChangeEvent: 2, PageRevealEvent: 1, PageSwapEvent: 1, TrackEvent: 1,
+    UIEvent: 1, MouseEvent: 1, PointerEvent: 1, WheelEvent: 1, KeyboardEvent: 1, InputEvent: 1, FocusEvent: 1, CompositionEvent: 1, TouchEvent: 1,
+    MessageEvent: 1, PopStateEvent: 1, HashChangeEvent: 1, ProgressEvent: 1, SubmitEvent: 1, TransitionEvent: 1, AnimationEvent: 1,
+    StorageEvent: 1, PageTransitionEvent: 1, CloseEvent: 1, ClipboardEvent: 1, FormDataEvent: 1, SecurityPolicyViolationEvent: 1,
+    PromiseRejectionEvent: 2, MediaQueryListEvent: 1, GamepadEvent: 1, DeviceOrientationEvent: 1, DeviceMotionEvent: 1 };
   const setLength = (f, n) => { if (typeof f === 'function') try { Object.defineProperty(f, 'length', { value: n, configurable: true }); } catch (e) { /* ignore */ } };
   for (const [path, n] of Object.entries(LENGTHS)) {
     const parts = path.split('.');

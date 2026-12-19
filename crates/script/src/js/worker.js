@@ -9,6 +9,7 @@
   const N = g.__rhNative;
   const C = g.__rhClone;
   const info = N.workerInfo();
+  if (N.geometryForWorker) N.geometryForWorker();
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   const tag = (K, name) => Object.defineProperty(K.prototype, Symbol.toStringTag, { value: name, configurable: true });
@@ -96,7 +97,7 @@
     'HTMLAllCollection', 'HTMLFormControlsCollection', 'RadioNodeList', 'HTMLOptionsCollection', 'DOMStringMap', 'MediaError', 'AudioTrackList',
     'AudioTrack', 'VideoTrackList', 'VideoTrack', 'TextTrackList', 'TextTrack', 'TextTrackCueList', 'TextTrackCue', 'TimeRanges', 'TrackEvent',
     'ValidityState', 'SubmitEvent', 'FormDataEvent', 'CanvasRenderingContext2D', 'CustomElementRegistry', 'ElementInternals', 'CustomStateSet',
-    'VisibilityStateEntry', 'UserActivation', 'ToggleEvent', 'CommandEvent', 'CloseWatcher', 'DataTransfer', 'DataTransferItemList',
+    'VisibilityStateEntry', 'PerformanceEventTiming', 'EventCounts', 'MediaSession', 'MediaMetadata', 'ChapterInformation', 'UserActivation', 'ToggleEvent', 'CommandEvent', 'CloseWatcher', 'DataTransfer', 'DataTransferItemList',
     'DataTransferItem', 'DragEvent', 'BarProp', 'Location', 'History', 'Navigation', 'NavigationHistoryEntry', 'NavigationTransition',
     'NavigationActivation', 'NavigateEvent', 'NavigationPrecommitController', 'NavigationDestination', 'NavigationCurrentEntryChangeEvent',
     'PopStateEvent', 'HashChangeEvent', 'PageSwapEvent', 'PageRevealEvent', 'PageTransitionEvent', 'BeforeUnloadEvent', 'NotRestoredReasonDetails',
@@ -107,6 +108,8 @@
   for (const k of gone) {
     try { if (!delete g[k]) Object.defineProperty(g, k, { value: undefined, configurable: true }); } catch (e) { /* non-configurable: keep */ }
   }
+  // Event Timing is Window-only.
+  try { delete g.Performance.prototype.eventCounts; delete g.Performance.prototype.interactionCount; } catch (e) { /* keep */ }
   // The worker's FontFaceSet (CSS Font Loading: WorkerGlobalScope.fonts).
   if (N.workerFontSet) { const set = N.workerFontSet; Object.defineProperty(g, 'fonts', { get() { return set; }, configurable: true, enumerable: true }); }
   Object.defineProperty(g, 'self', { get: { 'get self'() { return g; } }['get self'], set: { 'set self'(v) { Object.defineProperty(g, 'self', { value: v, writable: true, configurable: true }); } }['set self'], configurable: true });

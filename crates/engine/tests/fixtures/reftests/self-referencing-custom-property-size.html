@@ -1,0 +1,8 @@
+<!doctype html>
+<title>A self-referencing custom property is invalid, so var() uses its fallback</title>
+<link rel="match" href="self-referencing-custom-property-size-ref.html">
+<style>
+body { margin: 0; }
+.icon { --size: var(--size, 1rem); display: block; width: var(--size, 20px); height: var(--size, 20px); min-width: 10px; background: green; }
+</style>
+<div class="icon"></div>

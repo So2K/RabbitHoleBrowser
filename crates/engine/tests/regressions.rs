@@ -2045,3 +2045,169 @@ fn printable_keys_fire_keypress_after_an_uncanceled_keydown() {
     }
     assert_eq!(eval(&e, &mut page, "sent.join(',') + '|' + t.value"), "a,press:32,b|");
 }
+
+const SCROLLED_ANCHOR: &str = "body{margin:0}#s{overflow:scroll;width:100px;height:50px}#a{anchor-name:--a;height:50px;width:50px}#sp{height:50px}#t{position:absolute;position-anchor:--a;position-area:bottom right;width:60px;height:20px}";
+
+#[test]
+fn a_target_is_hidden_while_its_anchor_is_scrolled_out_of_view() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, &format!("<style>{SCROLLED_ANCHOR}</style><div id=s><div id=a>anchor</div><div id=sp></div></div><div id=t>target</div>"));
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+    eval(&e, &mut page, "s.scrollTop = 50");
+    assert!(!painted_text(&page).contains("target"), "{}", painted_text(&page));
+    eval(&e, &mut page, "s.scrollTop = 0");
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+    // `always` shows it whatever happens to the anchor.
+    eval(&e, &mut page, "t.style.positionVisibility = 'always'; s.scrollTop = 50");
+    assert!(painted_text(&page).contains("target"), "{}", painted_text(&page));
+}
+
+#[test]
+fn a_target_follows_its_anchor_through_scrolling() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, &format!("<style>{SCROLLED_ANCHOR}#t{{position-visibility:always}}</style><div id=s><div id=a>anchor</div><div id=sp></div></div><div id=t>target</div>"));
+    let y = eval(&e, &mut page, "t.getBoundingClientRect().y");
+    eval(&e, &mut page, "s.scrollTop = 20");
+    let moved = eval(&e, &mut page, "t.getBoundingClientRect().y");
+    assert_eq!((y.parse::<f32>().unwrap() - moved.parse::<f32>().unwrap()).round(), 20.0, "{y} then {moved}");
+}
+
+#[test]
+fn no_overflow_hides_a_box_that_leaves_its_containing_block_with_everything_inside() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#c{position:relative;width:100px;height:100px}#o{position:absolute;top:10px;width:100px;height:100px;position-visibility:no-overflow}#i{position:absolute;width:20px;height:20px;position-visibility:no-overflow}</style><div id=c><div id=o>outer<div id=i>inner</div></div></div>");
+    let text = painted_text(&page);
+    assert!(!text.contains("outer") && !text.contains("inner"), "{text}");
+    eval(&e, &mut page, "o.style.top = '0'");
+    let text = painted_text(&page);
+    assert!(text.contains("outer") && text.contains("inner"), "{text}");
+}
+
+#[test]
+fn position_visibility_is_a_supported_property() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=a style='position-visibility:no-overflow anchors-visible'></div><div id=b style='position-visibility:always no-overflow'></div><div id=c></div>");
+    assert_eq!(eval(&e, &mut page, "[CSS.supports('position-visibility','always'),getComputedStyle(a).positionVisibility,getComputedStyle(b).positionVisibility,getComputedStyle(c).positionVisibility].join('|')"),
+        "true|anchors-visible no-overflow|anchors-visible|anchors-visible");
+}
+
+#[test]
+fn anchors_are_measured_through_their_css_transforms() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{width:50px;height:25px;margin:40px 0 0 30px;transform:scale(2);transform-origin:0 0;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:bottom span-right;width:10px;height:10px}</style><div id=a></div><div id=t></div>");
+    let r = eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y].join(','); })()");
+    assert_eq!(r, "30,90");
+}
+
+#[test]
+fn a_fixed_target_tracks_an_anchor_in_the_scrolling_document() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0;height:3000px}#a{position:absolute;top:300px;left:200px;width:100px;height:100px;anchor-name:--a}#t{position:fixed;position-anchor:--a;top:anchor(top);left:anchor(right);width:10px;height:10px;position-visibility:always}</style><div id=a></div><div id=t></div>");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().y"), "300");
+    eval(&e, &mut page, "window.scrollTo(0, 100)");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().y"), "200");
+}
+
+#[test]
+fn scroll_compensation_applies_per_axis_only_to_anchors_sharing_the_scroller() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}.s{position:relative;width:200px;height:200px;overflow:scroll}.sp{width:500px;height:500px}.k{position:absolute;top:100px;left:100px;width:10px;height:10px}#d{anchor-name:--d}#g{anchor-name:--g}#t{position:fixed;position-anchor:--d;top:anchor(--g top);left:anchor(--g left);width:10px;height:10px;position-visibility:always}</style><div id=o class=s><div id=n class=s><div class=sp></div><div id=d class=k></div></div><div class=sp></div><div id=g class=k></div></div><div id=t></div>");
+    let at = |e: &_, page: &mut _, ox: &str, oy: &str| eval(e, page, &format!("(() => {{ n.style.overflowX='{ox}'; n.style.overflowY='{oy}'; o.scrollTo(0,0); o.scrollTo(50,50); const r = t.getBoundingClientRect(); return [r.left, r.top].join(','); }})()"));
+    assert_eq!(at(&e, &mut page, "scroll", "scroll"), "100,100");
+    assert_eq!(at(&e, &mut page, "clip", "scroll"), "50,100");
+    assert_eq!(at(&e, &mut page, "scroll", "clip"), "100,50");
+}
+
+#[test]
+fn resize_observers_see_boxes_resized_by_a_running_animation() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{width:200px;height:20px;scale:1}#t{position:absolute;position-anchor:--a;width:100px;height:10px}#a{anchor-name:--a}@keyframes g{from{width:200px}to{width:20px}}</style><div id=a></div><div id=t></div>");
+    eval(&e, &mut page, "window.log = []; new ResizeObserver(es => log.push(Math.round(es[0].contentRect.width))).observe(a); a.style.animation = 'g 400ms linear'; 0");
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        e.tick(&mut page);
+        e.update_rendering(&mut page);
+    }
+    let seen = eval(&e, &mut page, "log.length");
+    assert!(seen.parse::<u32>().unwrap() > 2, "{seen}");
+}
+
+#[test]
+fn a_box_too_big_for_its_position_area_stays_inside_the_initial_containing_block() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{position:absolute;left:100px;top:300px;width:40px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:left center;width:300px;height:10px}</style><div id=a></div><div id=t></div>");
+    assert_eq!(eval(&e, &mut page, "t.getBoundingClientRect().x"), "0");
+}
+
+#[test]
+fn computed_style_sees_container_queries_after_a_script_change() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>#c{width:100px;height:200px}#c.q{container-type:size} @container (width >= 100px) and (height >= 200px){#t{--hit:yes}} @container (inline-size > 300px), (block-size = 200px){#t{--list:yes}}</style><div id=c><div id=t></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--hit')"), "");
+    // The container appears and is measured when the style is read.
+    assert_eq!(eval(&e, &mut page, "c.className = 'q'; getComputedStyle(t).getPropertyValue('--hit')"), "yes");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--list')"), "yes");
+    assert_eq!(eval(&e, &mut page, "c.style.width = '50px'; getComputedStyle(t).getPropertyValue('--hit')"), "");
+}
+
+#[test]
+fn container_queries_pick_the_container_that_has_the_axis() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>.s{container-type:size;height:120px}.i{container-type:inline-size}@container (height > 100px){#t{--h:yes}} @container (width > 0px){#t{--w:yes}}</style><div class=s><div class=i><span id=t></span></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--h')"), "yes");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--w')"), "yes");
+}
+
+#[test]
+fn container_units_in_a_container_prelude_and_cssom_serialization() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style id=s>.p{container-type:inline-size;width:200px}.c{container-type:inline-size;width:50px}@container (width = 25cqw){#t{--u:yes}}@container Name (WIDTH:calc(10px + 1em)), (width < 1px){}</style><div class=p><div class=c><span id=t></span></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--u')"), "yes");
+    assert_eq!(eval(&e, &mut page, "s.sheet.cssRules[3].conditionText"), "Name (width: calc(10px + 1em)), (width < 1px)");
+    assert_eq!(eval(&e, &mut page, "s.sheet.cssRules[3].conditions.length"), "2");
+    assert_eq!(eval(&e, &mut page, "s.sheet.cssRules[3].containerName"), "");
+}
+
+#[test]
+fn style_sharing_keeps_container_units_apart() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>.c{container-type:inline-size;float:left}.u{display:block;width:50cqw}</style><div class=c style=\"width:100px\"><i class=u id=a></i></div><div class=c style=\"width:300px\"><i class=u id=b></i></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(a).width"), "50px");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(b).width"), "150px");
+}
+
+#[test]
+fn container_type_contain_and_content_visibility_parse_and_serialize() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=d style=\"container: Foo / inline-size scroll-state; content-visibility: auto\"></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(d).containerType"), "inline-size scroll-state");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(d).containerName"), "Foo");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(d).contentVisibility"), "auto");
+    assert_eq!(eval(&e, &mut page, "d.style.contain = 'layout size'; d.style.contain"), "size layout");
+    assert_eq!(eval(&e, &mut page, "d.style.contain = 'layout layout'; d.style.contain"), "size layout");
+}
+
+#[test]
+fn container_name_changes_restyle_the_whole_subtree() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>.c{container-name:--foo}@container --foo{#t{--m:yes}}</style><div id=c class=c><div><div id=t></div></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t).getPropertyValue('--m')"), "yes");
+    assert_eq!(eval(&e, &mut page, "c.className = ''; getComputedStyle(t).getPropertyValue('--m')"), "");
+    assert_eq!(eval(&e, &mut page, "c.className = 'c'; getComputedStyle(t).getPropertyValue('--m')"), "yes");
+}
+
+#[test]
+fn style_queries_substitute_var_and_ignore_important() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>#p{--a:x;--b:x}@container style(--a: var(--b)){#q{--v:yes}}@container style(--a: x !important){#q{--i:yes}}@container not style(--a: var(--b, y)){#q{--n:yes}}</style><div id=p><div id=q></div></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(q).getPropertyValue('--v')"), "yes");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(q).getPropertyValue('--i')"), "yes");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(q).getPropertyValue('--n')"), "");
+}
+
+#[test]
+fn pseudo_elements_resolve_container_units_against_the_originating_container() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>.c{container-type:inline-size;width:200px}.c::before{content:'x';font-size:10cqw}</style><div class=c id=t></div>");
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(t, '::before').fontSize"), "20px");
+}

@@ -98,6 +98,8 @@ mod tests_url_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
 #[cfg(test)]
+mod tests_fonts;
+#[cfg(test)]
 mod tests_media;
 #[cfg(test)]
 mod tests_realms;

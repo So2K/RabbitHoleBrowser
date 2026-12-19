@@ -38,7 +38,7 @@ pub(crate) fn line_rules(style: &ComputedStyle) -> lb::Rules {
             _ => 0,
         },
         cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH),
-        break_spaces: style.white_space == rabbithole_style::WhiteSpace::BreakSpaces,
+        break_spaces: style.white_space.is_break_spaces(),
     }
 }
 
@@ -888,7 +888,10 @@ impl<'a> Layouter<'a> {
         // line count, found by bisection over trial layouts (groups of at
         // most 6 lines; not with floats, which trial layouts would place
         // repeatedly).
-        let balance = cstyle.text_wrap_balance && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
+        // `text-wrap: pretty` does the same for the final group only, and only
+        // when its last line is a lone short word (an orphan).
+        let pretty = cstyle.text_wrap_style == 3;
+        let balance = (cstyle.text_wrap_style == 1 || pretty) && cstyle.white_space.wraps() && !items.iter().any(|it| matches!(it, InlineItem::Float(_)));
         let mut wrap_limits: Vec<Option<f32>> = Vec::new();
         let mut passes = if balance { 14 } else { 0 };
         // Per group: (lo, hi, wanted lines, balanced).
@@ -948,7 +951,15 @@ impl<'a> Layouter<'a> {
         if passes > 0 {
             if first_pass {
                 first_pass = false;
-                groups = group_stats.iter().map(|&(n, used)| (0.0, used.min(cb.width), n, (2..=6).contains(&n))).collect();
+                let last = group_stats.len().saturating_sub(1);
+                groups = group_stats
+                    .iter()
+                    .enumerate()
+                    .map(|(g, &(n, used, orphan))| {
+                        let wanted = if pretty { g == last && orphan && (2..=12).contains(&n) } else { (2..=6).contains(&n) };
+                        (0.0, used.min(cb.width), n, wanted)
+                    })
+                    .collect();
                 if clamped || !groups.iter().any(|g| g.3) {
                     passes = 0;
                 }
@@ -956,7 +967,7 @@ impl<'a> Layouter<'a> {
                 passes -= 1;
                 for (g, st) in groups.iter_mut().enumerate().filter(|(_, st)| st.3) {
                     let limit = wrap_limits.get(g).copied().flatten().unwrap_or(f32::MAX);
-                    let (n, used) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX));
+                    let (n, used, _) = group_stats.get(g).copied().unwrap_or((usize::MAX, f32::MAX, false));
                     if !clamped && n <= st.2 && used <= limit + 0.01 {
                         st.1 = limit.min(st.1);
                     } else {
@@ -1149,7 +1160,7 @@ struct InlineLayout<'l, 'a> {
     group: usize,
     /// Per group: line count and widest line content (trailing hanging
     /// spaces and justification excluded).
-    group_stats: Vec<(usize, f32)>,
+    group_stats: Vec<(usize, f32, bool)>,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
     /// Per item, the aligned inline box moving it (see `inline_nesting`).
@@ -1510,6 +1521,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         first != (flags & 2 != 0)
     }
 
+    /// The end edges (border and padding) every line carries for the open
+    /// `box-decoration-break: clone` boxes: room kept at the line's end.
+    fn clone_end_w(&self) -> f32 {
+        let cw = self.content_w;
+        self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| st.border_width.right + st.padding.right.resolve_or_zero(cw)).sum()
+    }
+
     fn pending_w(&self) -> f32 {
         self.cur.pending_space.map(|p| p.0).unwrap_or(0.0) + self.cur.pending_gap
     }
@@ -1543,7 +1561,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let trailing_ls = if self.cstyle.line_height_tight { 0.0 } else { self.style(item).letter_spacing.max(0.0) };
             // Other space separators (U+3000...) at the end of a line hang
             // as well, whatever `white-space` says (but `break-spaces`).
-            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces {
+            let sep_hang = if wraps && text.chars().next_back().is_some_and(lb::is_space_separator) &&  !self.style(item).white_space.is_break_spaces() {
                 let st = self.style(item).clone();
                 let font = self.lay.font_for(&st);
                 let sep: String = text.chars().rev().take_while(|c| lb::is_space_separator(*c)).collect();
@@ -1551,10 +1569,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             } else {
                 0.0
             };
-            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang <= self.cur.right + 0.01;
+            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + self.clone_end_w() <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
-            let hangs = wraps && self.style(item).white_space != rabbithole_style::WhiteSpace::BreakSpaces && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
+            let hangs = wraps &&  !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
             if fits || hangs || (!wraps && !break_before) || guard > 10_000 {
                 self.push_text(text, width, item, break_before);
                 return;
@@ -1592,7 +1610,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 return;
             }
             // Split the word by characters.
-            let avail = self.cur.right - self.cur.x - self.pending_w();
+            let avail = self.cur.right - self.cur.x - self.pending_w() - self.clone_end_w();
             let (head, head_w, tail) = self.split_to_fit(&text, item, avail, !self.cur.has_content, policy == BreakPolicy::Anywhere);
             if head.is_empty() {
                 if self.cur.has_content {
@@ -2093,10 +2111,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         {
             // Preserved spaces stay (they hang or overflow instead; right-
             // to-left lines still drop one, their hanging is not modelled).
-            let preserved = matches!(
-                item_style(self.items, self.cstyle, *item).white_space,
-                rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap | rabbithole_style::WhiteSpace::BreakSpaces
-            ) && self.cstyle.direction != Direction::Rtl;
+            let preserved_ws = item_style(self.items, self.cstyle, *item).white_space;
+            let preserved = (matches!(preserved_ws, rabbithole_style::WhiteSpace::Pre | rabbithole_style::WhiteSpace::PreWrap) || preserved_ws.is_break_spaces())
+                && self.cstyle.direction != Direction::Rtl;
             if text.ends_with(' ') && text.len() > 1 && !preserved {
                 text.pop();
                 let style = item_style(self.items, self.cstyle, *item).clone();
@@ -3194,7 +3211,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let st = self.style(*item).clone();
             let ws = st.white_space;
             let pre_wrap = ws == rabbithole_style::WhiteSpace::PreWrap;
-            if ws != rabbithole_style::WhiteSpace::BreakSpaces && *item != MARKER_ITEM {
+            if !ws.is_break_spaces() && *item != MARKER_ITEM {
                 let hangs = |c: char| (c == ' ' && pre_wrap) || lb::is_space_separator(c);
                 let n = text.chars().rev().take_while(|c| hangs(*c)).count();
                 if n > 0 {
@@ -3216,11 +3233,25 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         let used = self.cur.x - self.cur.left - hang;
         if self.group_stats.len() <= self.group {
-            self.group_stats.resize(self.group + 1, (0, 0.0));
+            self.group_stats.resize(self.group + 1, (0, 0.0, false));
         }
+        // A lone word on the line, a third of the width or less.
+        let line_text: Option<String> = (self.cstyle.text_wrap_style == 3).then(|| {
+            self.cur
+                .frags
+                .iter()
+                .map(|f| match &f.kind {
+                    PFKind::Text { text, .. } => Some(text.as_str()),
+                    PFKind::Box(_) => None,
+                })
+                .collect::<Option<String>>()
+        }).flatten();
+        let orphan = used <= (self.cur.align_right - self.cur.left) / 3.0
+            && line_text.is_some_and(|t| !t.trim().is_empty() && !t.trim().chars().any(char::is_whitespace));
         let gs = &mut self.group_stats[self.group];
         gs.0 += 1;
         gs.1 = gs.1.max(used - self.cur.justified);
+        gs.2 = orphan;
         let free = (self.cur.align_right - self.cur.left) - used;
         let rtl = self.cstyle.direction == Direction::Rtl;
         let shift_x = if rtl {
@@ -3420,6 +3451,7 @@ fn needs_bg(style: &ComputedStyle) -> bool {
     // containing block. Preserve its fragments so absolute descendants can
     // use its edges.
     style.position != rabbithole_style::Position::Static
+        || style.will_change_abs_cb
         || !style.filters.is_empty()
         || !style.backdrop_filters.is_empty()
         || !style.background_color.is_transparent()

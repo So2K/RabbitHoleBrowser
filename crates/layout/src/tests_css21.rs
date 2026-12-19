@@ -804,6 +804,32 @@ fn cloned_inline_boxes_get_their_edges_on_every_line() {
 }
 
 #[test]
+fn cloned_inline_padding_widens_every_line_and_sliced_does_not() {
+    let width = |css: &str| {
+        let fx = Fx::new("<div><span>a<br>b</span></div>", &format!("body {{ margin: 0 }} span {{ padding: 0 10px; background: red; {css} }}"));
+        let t = fx.layout();
+        let div = &t.root.children[0].children[0];
+        (0..2).map(|l| div.lines[l].fragments.iter().find_map(|f| match &f.kind { crate::tree::FragmentKind::InlineBox { .. } => Some(f.rect.w), _ => None }).unwrap()).collect::<Vec<_>>()
+    };
+    let sliced = width("");
+    let cloned = width("box-decoration-break: clone");
+    let webkit = width("-webkit-box-decoration-break: clone");
+    assert!(close(cloned[0] - sliced[0], 10.0) && close(cloned[1] - sliced[1], 10.0), "{sliced:?} {cloned:?}");
+    assert_eq!(cloned, webkit);
+}
+
+#[test]
+fn cloned_inline_breaks_lines_with_its_end_edge_reserved() {
+    let lines = |css: &str| {
+        let fx = Fx::new("<div id=d><span>aaa bbb ccc ddd</span></div>", &format!("body {{ margin: 0 }} #d {{ width: 200px }} span {{ border-right: 150px solid blue; {css} }}"));
+        let t = fx.layout();
+        box_of(&fx, &t, "d").lines.len()
+    };
+    assert_eq!(lines(""), 1);
+    assert!(lines("box-decoration-break: clone") > 1);
+}
+
+#[test]
 fn first_line_background_wraps_the_first_line() {
     let fx = Fx::new("<div id=d style='width:60px'>aaa bbb ccc ddd</div>", "body { margin: 0 } div::first-line { background: rgb(255, 192, 203) }");
     let t = fx.layout();

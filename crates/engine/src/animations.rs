@@ -373,7 +373,7 @@ macro_rules! discrete_props {
 discrete_props![
     "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
     "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
-    "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
+    "box-decoration-break", "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
     "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
     "caption-side", "empty-cells", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
@@ -389,7 +389,7 @@ discrete_props![
     "transform-style",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
-    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "hanging-punctuation", "ime-mode",
+    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
@@ -445,6 +445,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
 /// equality) and the style it comes from.
 #[derive(Debug, Clone)]
 struct DiscreteValue {
+    name: &'static str,
     css: String,
     style: Rc<ComputedStyle>,
 }
@@ -1303,7 +1304,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         } else {
             s.background_layers.iter().map(|l| l.position).collect()
         }),
-        Discrete(name) => Val::Discrete(DiscreteValue { css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
+        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
     }
 }
 
@@ -2858,9 +2859,26 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, t).map(Val::Positions).unwrap_or_else(discrete),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, t)).map(Val::Sizes).unwrap_or_else(discrete),
+        // `font-palette` interpolates as a `palette-mix()` of its endpoints.
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "font-palette" && y.name == "font-palette" && x.css != y.css => {
+            if t <= 0.0 { return a.clone(); }
+            if t >= 1.0 { return b.clone(); }
+            let pct = |v: f32| ((v as f64 * 1e4).round() / 1e4).to_string();
+            let text = format!("palette-mix(in oklab, {} {}%, {} {}%)", x.css, pct((1.0 - t) * 100.0), y.css, pct(t * 100.0));
+            let tokens = rabbithole_css::Tokenizer::tokenize(&text);
+            let mixed = rabbithole_style::props::palette_mix::PaletteMix::parse(&tokens).map(|m| m.serialize(true, &|_| String::new()));
+            match mixed {
+                Some(css) => {
+                    let mut style = (*x.style).clone();
+                    style.rare_mut().set_more(|m| m.font_palette = Some(Rc::from(css.as_str())));
+                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style) })
+                }
+                None => discrete(),
+            }
+        }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
-            if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t)) }
+            if t == 0.0 { a_val(a, k) } else if t == 1.0 { a_val(b, l) } else { Val::FontStyle(3, lerp(*a, *b, t).clamp(-90.0, 90.0)) }
         }
         (Val::Chars(x), Val::Chars(y)) => {
             // (Integers interpolate; `auto` only with `auto`.)
@@ -3437,6 +3455,13 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_))).map(|t| t.prop).collect();
+        // (`font-palette` interpolates, so it transitions without that.)
+        for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
+            let all = t.property.trim().eq_ignore_ascii_case("all");
+            if all || t.property.split(',').any(|n| n.trim().eq_ignore_ascii_case("font-palette")) {
+                discrete.push(Prop::Discrete("font-palette"));
+            }
+        }
         for t in after.transitions.iter().filter(|t| t.allow_discrete) {
             if t.property.trim().eq_ignore_ascii_case("all") {
                 discrete.extend(DISCRETE.iter().map(|n| Prop::Discrete(n)));
@@ -4477,6 +4502,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
+        (Val::Discrete(x), Val::Discrete(y)) => x.name == "font-palette" && y.name == "font-palette",
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),

@@ -272,9 +272,29 @@ fn key_get_modifier_state(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
         "Shift" => "shiftKey",
         "Alt" => "altKey",
         "Meta" => "metaKey",
-        _ => return Ok(Value::Bool(false)),
+        _ => {
+            let mods = realm.get_str(this, "__modifiers")?;
+            if mods.is_object() {
+                let v = realm.get_str(mods, &name)?;
+                return Ok(Value::Bool(realm.to_boolean(&v)));
+            }
+            return Ok(Value::Bool(false));
+        }
     };
     realm.get_str(this, prop)
+}
+
+/// EventModifierInit's `modifierAltGraph` / `modifierCapsLock`: kept in a
+/// hidden `__modifiers` object read by `getModifierState()`.
+fn define_extra_modifiers(realm: &mut Realm, id: ObjectId, dict: &Value) -> JsResult<()> {
+    let mods = realm.new_object_with_proto(None);
+    for (member, key) in [("modifierAltGraph", "AltGraph"), ("modifierCapsLock", "CapsLock")] {
+        if dict_bool(realm, dict, member)? == Some(true) {
+            realm.define_property(mods, key, Value::Bool(true), ACC);
+        }
+    }
+    realm.define_property(id, "__modifiers", Value::Object(mods), HIDDEN);
+    Ok(())
 }
 
 /// Legacy `keyCode` for a `key` value.
@@ -435,8 +455,17 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     // x/y aliases
     let cx = realm.get_str(Value::Object(id), "clientX")?;
     let cy = realm.get_str(Value::Object(id), "clientY")?;
+    // An untrusted event has no scroll offset or target box of its own:
+    // pageX/offsetX follow clientX (doubles for every mouse event).
+    for name in ["pageX", "offsetX"] {
+        realm.define_property(id, name, cx.clone(), ACC);
+    }
+    for name in ["pageY", "offsetY"] {
+        realm.define_property(id, name, cy.clone(), ACC);
+    }
     realm.define_property(id, "x", cx, ACC);
     realm.define_property(id, "y", cy, ACC);
+    define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
 
@@ -469,6 +498,7 @@ fn keyboard_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
     let which = dict_value(realm, &dict, "which")?;
     realm.define_property(id, "which", if which.is_undefined() { kc } else { which }, ACC);
     realm.define_method(id, "getModifierState", 1, key_get_modifier_state);
+    define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
 

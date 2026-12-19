@@ -6,7 +6,7 @@
 //! image playback on the engine tick.
 
 use crate::{Engine, Page, Viewport};
-use rabbithole_css::{parse_media_query, MediaAlternative, MediaEnv, MediaFeature, MediaQuery};
+use rabbithole_css::{parse_media_query, MediaEnv};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Image, Rect};
 use rabbithole_layout::LayoutBox;
@@ -216,50 +216,8 @@ pub fn media_matches(query: &str, vp: Viewport, dpr: f32, scripting: bool) -> bo
     if q.is_empty() {
         return true;
     }
-    let mq = parse_media_query(q);
     let env = MediaEnv { width: vp.width, height: vp.height, screen: true, scripting };
-    if mq.alternatives.is_empty() {
-        return true;
-    }
-    mq.alternatives.iter().any(|alt| {
-        let one = |f: &MediaFeature| -> bool {
-            if let MediaFeature::Other(name, value) = f {
-                if let Some(res) = resolution_value(value) {
-                    match name.as_str() {
-                        "min-resolution" | "-webkit-min-device-pixel-ratio" | "min-device-pixel-ratio" | "min--moz-device-pixel-ratio" => return dpr + 1e-3 >= res,
-                        "max-resolution" | "-webkit-max-device-pixel-ratio" | "max-device-pixel-ratio" | "max--moz-device-pixel-ratio" => return dpr <= res + 1e-3,
-                        "resolution" | "-webkit-device-pixel-ratio" | "device-pixel-ratio" => return (dpr - res).abs() < 1e-3,
-                        _ => {}
-                    }
-                }
-            }
-            let single = MediaQuery { alternatives: vec![MediaAlternative { negated: false, media_type: None, features: vec![f.clone()] }] };
-            single.evaluate(&env)
-        };
-        let type_ok = match alt.media_type.as_deref() {
-            None | Some("all") | Some("screen") => true,
-            _ => false,
-        };
-        let r = type_ok && alt.features.iter().all(one);
-        r != alt.negated
-    })
-}
-
-fn resolution_value(v: &str) -> Option<f32> {
-    let v = v.trim().to_ascii_lowercase();
-    if let Some(n) = v.strip_suffix("dppx") {
-        return n.trim().parse().ok();
-    }
-    if let Some(n) = v.strip_suffix("dpcm") {
-        return n.trim().parse::<f32>().ok().map(|d| d * 2.54 / 96.0);
-    }
-    if let Some(n) = v.strip_suffix("dpi") {
-        return n.trim().parse::<f32>().ok().map(|d| d / 96.0);
-    }
-    if let Some(n) = v.strip_suffix('x') {
-        return n.trim().parse().ok();
-    }
-    v.parse().ok()
+    parse_media_query(q).evaluate_dpr(&env, dpr)
 }
 
 /// Evaluate a CSS length as used in `sizes` (px, em, rem, vw, vh, vmin,
