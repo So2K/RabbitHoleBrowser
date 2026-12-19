@@ -1058,7 +1058,7 @@ impl<'a> SelectorParser<'a> {
                         let mut want_number = true;
                         for t in inner.iter().filter(|t| !matches!(t, Token::Whitespace)) {
                             match t {
-                                Token::Number(value) if want_number && value.fract() == 0.0 => { levels.push(*value as i32); want_number = false; }
+                                Token::Number(value, crate::NumberType::Integer) if want_number => { levels.push(*value as i32); want_number = false; }
                                 Token::Comma if !want_number => want_number = true,
                                 _ => return None,
                             }
@@ -1337,7 +1337,7 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
     let (a, rest, after): (i32, String, &[Token]) = match t {
         [Token::Ident(k)] if k.eq_ignore_ascii_case("odd") => return Some((2, 1)),
         [Token::Ident(k)] if k.eq_ignore_ascii_case("even") => return Some((2, 0)),
-        [Token::Number(n)] => return Some((0, int(*n)?)),
+        [Token::Number(n, crate::NumberType::Integer)] => return Some((0, int(*n)?)),
         [Token::Dimension(n, u), after @ ..] if u.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => (int(f64::from(*n))?, u[1..].to_ascii_lowercase(), after),
         [Token::Delim('+'), Token::Ident(k), after @ ..] | [Token::Ident(k), after @ ..] if k.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => {
             if matches!(t.first(), Some(Token::Delim('+'))) && k.starts_with('-') { return None; }
@@ -1355,7 +1355,7 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
                 let mut r = r;
                 while let [Token::Whitespace, x @ ..] = r { r = x; }
                 match r {
-                    [Token::Number(n)] if *n >= 0.0 => {
+                    [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 => {
                         let b = int(*n)?;
                         Some((a, if *sign == '-' { -b } else { b }))
                     }
@@ -1363,11 +1363,11 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
                 }
             }
             // (A signed number token: `n +5`, `n -5`.)
-            [Token::Number(n)] => Some((a, int(*n)?)),
+            [Token::Number(n, crate::NumberType::Integer)] => Some((a, int(*n)?)),
             _ => None,
         },
         "-" => match after {
-            [Token::Number(n)] if *n >= 0.0 => Some((a, -int(*n)?)),
+            [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 => Some((a, -int(*n)?)),
             _ => None,
         },
         r if r.starts_with('-') => {

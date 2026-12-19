@@ -62,15 +62,7 @@ fn symbol(c: &[Token]) -> Option<String> {
 }
 
 fn integer(c: &[Token]) -> Option<i64> {
-    match c {
-        [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i64),
-        // A math function resolves to a number, rounded to an integer.
-        [Token::Function(_), ..] => {
-            let v = crate::values::math(c, crate::color_calc::Ty::NUMBER)?;
-            (!v.is_nan()).then(|| v.round() as i64)
-        }
-        _ => None,
-    }
+    values::integer(c).map(|n| n as i64)
 }
 
 /// A `<non-negative-integer>`: a math function that resolves below zero
@@ -228,7 +220,7 @@ fn token_text(t: &Token) -> String {
     match t {
         Token::Ident(s) => s.clone(),
         Token::String(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
-        Token::Number(n) => format!("{n}"),
+        Token::Number(n, _) => format!("{n}"),
         Token::Comma => ",".to_string(),
         Token::Whitespace => " ".to_string(),
         _ => String::new(),

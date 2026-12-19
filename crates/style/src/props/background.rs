@@ -399,7 +399,7 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
             let ([from], [to], [amount]) = (from.as_slice(), to.as_slice(), amount.as_slice()) else { return None };
             let pct = match amount {
                 [Token::Percentage(p)] => *p,
-                [Token::Number(n)] => *n as f32 * 100.0,
+                [Token::Number(n, _)] => *n as f32 * 100.0,
                 _ => return None,
             }.clamp(0.0, 100.0);
             let from = parse_image_value(from, current, ctx)?;
@@ -852,7 +852,7 @@ fn apply_mask_border(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, 
             let rest: Vec<&[Token]> = comps.iter().copied().filter(|c| !is_mode(c)).collect();
             // (The mode is one component of the `||` list: not inside a slice / width / outset group.)
             if let Some(i) = comps.iter().position(|c| is_mode(c)) {
-                let inner = |c: Option<&&[Token]>| c.is_some_and(|c| !matches!(c, [Token::Delim('/')]) && (matches!(c, [Token::Number(_) | Token::Percentage(_) | Token::Dimension(..)]) || values::is_ident(c, "fill") || values::is_ident(c, "auto")));
+                let inner = |c: Option<&&[Token]>| c.is_some_and(|c| !matches!(c, [Token::Delim('/')]) && (matches!(c, [Token::Number(..) | Token::Percentage(_) | Token::Dimension(..)]) || values::is_ident(c, "fill") || values::is_ident(c, "auto")));
                 if i > 0 && i + 1 < comps.len() && inner(comps.get(i - 1)) && inner(comps.get(i + 1)) {
                     return;
                 }
@@ -1024,7 +1024,7 @@ fn parse_bi_slice(comps: &[&[Token]]) -> Option<([Length; 4], bool)> {
             continue;
         }
         match c {
-            [Token::Number(n)] if *n >= 0.0 => vals.push(Length::Px(*n as f32)),
+            [Token::Number(n, _)] if *n >= 0.0 => vals.push(Length::Px(*n as f32)),
             [Token::Percentage(p)] if *p >= 0.0 => vals.push(Length::Percent(*p)),
             _ => return None,
         }
@@ -1038,7 +1038,7 @@ fn parse_bi_widths(comps: &[&[Token]], ctx: &LengthContext, outset: bool) -> Opt
     for c in comps {
         let v = if !outset && values::is_ident(c, "auto") {
             BorderImageWidth::Auto
-        } else if let [Token::Number(n)] = c {
+        } else if let [Token::Number(n, _)] = c {
             if *n < 0.0 {
                 return None;
             }
@@ -1082,7 +1082,7 @@ fn parse_bi_repeat(comps: &[&[Token]]) -> Option<(BorderImageRepeat, BorderImage
 fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initial: BorderImage) -> Option<BorderImage> {
     let mut out = initial;
     let (mut seen_src, mut seen_slice, mut seen_repeat) = (false, false, false);
-    let is_slice_tok = |c: &[Token]| matches!(c, [Token::Number(_)] | [Token::Percentage(_)]) || values::is_ident(c, "fill");
+    let is_slice_tok = |c: &[Token]| matches!(c, [Token::Number(..)] | [Token::Percentage(_)]) || values::is_ident(c, "fill");
     let is_repeat_tok = |c: &[Token]| matches!(values::ident(c).as_deref(), Some("stretch" | "repeat" | "round" | "space"));
     let mut i = 0;
     while i < comps.len() {

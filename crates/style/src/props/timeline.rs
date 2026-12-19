@@ -407,7 +407,7 @@ fn dashed(c: &[Token]) -> Option<Arc<str>> {
 
 /// One `<length-percentage>` (no `auto`).
 pub fn length_percentage(c: &[Token], ctx: &LengthContext) -> Option<Length> {
-    if let [Token::Number(n)] = c {
+    if let [Token::Number(n, _)] = c {
         return (*n == 0.0).then_some(Length::Px(0.0));
     }
     if values::ident(c).is_some() {

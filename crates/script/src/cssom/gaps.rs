@@ -34,7 +34,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<String> {
     }
     let (_, part) = g::property(name)?;
     let text = |c: &[Token]| -> String {
-        if matches!(c, [Token::Number(n)] if *n == 0.0) && matches!(part, Part::Inset | Part::InsetCap | Part::InsetJunction | Part::InsetStart | Part::InsetEnd | Part::InsetOne(_)) {
+        if matches!(c, [Token::Number(n, _)] if *n == 0.0) && matches!(part, Part::Inset | Part::InsetCap | Part::InsetJunction | Part::InsetStart | Part::InsetEnd | Part::InsetOne(_)) {
             "0px".into()
         } else {
             tokens_to_css(c)
@@ -76,7 +76,7 @@ fn rule_lists(value: &str) -> Option<[String; 3]> {
 fn inset_texts(part: Part, value: &str) -> Option<[Option<String>; 4]> {
     let tokens = rabbithole_css::Tokenizer::tokenize(value);
     let parts = values::components(&tokens);
-    let one = |c: &[Token]| if matches!(c, [Token::Number(n)] if *n == 0.0) { "0px".to_string() } else { tokens_to_css(c) };
+    let one = |c: &[Token]| if matches!(c, [Token::Number(n, _)] if *n == 0.0) { "0px".to_string() } else { tokens_to_css(c) };
     let pair = |c: &[&[Token]]| -> Option<(String, String)> {
         match c {
             [a] => Some((one(a), one(a))),

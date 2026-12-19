@@ -56,7 +56,7 @@ fn substituted(tokens: &[Token]) -> bool {
 /// as `0px`).
 fn lp_text(c: &[Token]) -> Option<String> {
     t::length_percentage(c, &PROBE)?;
-    if matches!(c, [Token::Number(_)]) {
+    if matches!(c, [Token::Number(..)]) {
         return Some("0px".into());
     }
     match rabbithole_style::specified_math::specified("margin-left", c, &tokens_to_css) {
@@ -303,7 +303,7 @@ fn expand_animation(parts: &[&[Token]]) -> Option<Longhands> {
         let (mut duration, mut timing, mut delay, mut count, mut direction, mut fill, mut state, mut name) = (None, None, None, None, None, None, None, None);
         let mut times = 0;
         for c in item {
-            if let [Token::Number(n)] = c {
+            if let [Token::Number(n, _)] = c {
                 if count.replace(format!("{n}")).is_some() {
                     return None;
                 }

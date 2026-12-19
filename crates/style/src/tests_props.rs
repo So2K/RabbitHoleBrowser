@@ -2474,3 +2474,34 @@ fn z_index_keeps_integer_precision_through_typed_substitutions() {
     );
     assert_eq!(style_of(&doc, &tree, "div").z_index, Some(2147483645));
 }
+
+#[test]
+fn integer_properties_distinguish_integer_tokens_from_numbers() {
+    for number in ["1e1", "1.1E+1", "10.0", "10.5"] {
+        let s = one(&format!(
+            "z-index: 3; z-index: {number}; order: 4; order: {number}; \
+             reading-order: 5; reading-order: {number}; column-count: 6; column-count: {number}; \
+             orphans: 7; orphans: {number}; widows: 8; widows: {number}; \
+             counter-reset: n 9; counter-reset: n {number};"
+        ));
+        assert_eq!((s.z_index, s.order, s.reading_order), (Some(3), 4, 5), "{number}");
+        assert_eq!((s.column_count, s.orphans, s.widows), (Some(6), 7, 8), "{number}");
+        assert_eq!(s.counter_reset[0].value, Some(9), "{number}");
+    }
+    assert_eq!(one("z-index: +10").z_index, Some(10));
+    assert_eq!(one("--x: 1e1; z-index: var(--x)").z_index, None);
+    assert_eq!(one("--x: 1e1; z-index: calc(var(--x))").z_index, Some(10));
+    assert_eq!(one("flex-grow: 1e1").flex_grow, 10.0);
+}
+
+#[test]
+fn integer_properties_round_computed_values_then_clamp() {
+    let s = one(
+        "z-index: calc(-1.5); order: calc(-1.5); reading-order: calc(-1.5); \
+         counter-reset: n calc(-1.5); column-count: calc(0.1); \
+         orphans: calc(1.1e1); widows: calc(-3.5); line-clamp: calc(2.5);"
+    );
+    assert_eq!((s.z_index, s.order, s.reading_order), (Some(-1), -1, -1));
+    assert_eq!(s.counter_reset[0].value, Some(-1));
+    assert_eq!((s.column_count, s.orphans, s.widows, s.line_clamp), (Some(1), 11, 1, Some(3)));
+}

@@ -120,37 +120,16 @@ fn column_width(c: &[Token], ctx: &ApplyCtx) -> Option<Option<f32>> {
 }
 
 /// `column-count` (`auto` = `None`); a positive integer.
-fn column_count(c: &[Token]) -> Option<Option<u32>> {
+pub(crate) fn column_count(c: &[Token]) -> Option<Option<u32>> {
     if values::is_ident(c, "auto") {
         return Some(None);
     }
-    let n = match c {
-        [Token::Number(n)] => *n as f32,
-        [Token::Function(_), ..] => super::math_value(c, &|t| match t {
-            Token::Number(n) => Some(*n as f32),
-            _ => None,
-        })?,
-        _ => return None,
-    };
-    if c.len() == 1 && n.fract() != 0.0 {
-        return None;
-    }
-    let n = n.round();
-    (n >= 1.0).then(|| Some(n.min(1000.0) as u32))
+    values::integer_at_least(c, 1.0).map(|n| Some(n.min(1000.0) as u32))
 }
 
-/// `orphans` / `widows`: a positive integer.
-fn positive_integer(c: &[Token]) -> Option<u16> {
-    match c {
-        [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => Some(n.min(u16::MAX as f64) as u16),
-        [Token::Function(_), ..] => {
-            // (A calculated integer rounds to the nearest; values below
-            // the range clamp to 1.)
-            let n = values::number(c)?.round();
-            Some(n.clamp(1.0, u16::MAX as f32) as u16)
-        }
-        _ => None,
-    }
+/// A positive integer for orphans and widows.
+pub(crate) fn positive_integer(c: &[Token]) -> Option<u16> {
+    values::integer_at_least(c, 1.0).map(|n| n as u16)
 }
 
 /// The [`ComputedStyle::column_rule_list`] bit of a `column-rule-*`

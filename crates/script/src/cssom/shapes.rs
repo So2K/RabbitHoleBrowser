@@ -32,7 +32,7 @@ fn corner_values(x: &[String], y: &[String]) -> String {
 /// their canonical form.
 fn arg(c: &[Token]) -> String {
     match c {
-        [Token::Number(n)] if *n == 0.0 => "0px".into(),
+        [Token::Number(n, _)] if *n == 0.0 => "0px".into(),
         [Token::Function(_), ..] => match rabbithole_style::specified_math::specified("shape-margin", c, &tokens_to_css) {
             Some(Some(v)) => v,
             _ => tokens_to_css(c),

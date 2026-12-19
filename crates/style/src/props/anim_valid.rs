@@ -73,19 +73,12 @@ fn easing_basic(c: &[Token]) -> bool {
             if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.len() != 1) {
                 return false;
             }
-            let jump = match args.get(1) {
-                None => "end".to_string(),
-                Some(a) => match values::ident(a[0]) {
-                    Some(k) if matches!(k.as_str(), "start" | "end" | "jump-start" | "jump-end" | "jump-both" | "jump-none") => k,
-                    _ => return false,
-                },
-            };
-            match values::number(args[0][0]) {
-                Some(v) => v.fract() == 0.0 && v >= if jump == "jump-none" { 2.0 } else { 1.0 },
-                None => unknown(&args[0]),
-            }
+            // The ordinary grammar above has already checked concrete
+            // counts, including invalid math. Only defer substitutions.
+            crate::specified_math::pending_substitution(args[0][0])
+                && args.get(1).is_none_or(|a| super::misc::step_position(a[0]).is_some())
         }
-        "linear" => !args.is_empty() && args.iter().all(|a| (1..=3).contains(&a.len()) && matches!(a[0], [Token::Number(_)] | [Token::Function(_), ..])),
+        "linear" => !args.is_empty() && args.iter().all(|a| (1..=3).contains(&a.len()) && matches!(a[0], [Token::Number(..)] | [Token::Function(_), ..])),
         _ => false,
     }
 }
@@ -187,7 +180,7 @@ pub fn easing_css(c: &[Token]) -> Option<String> {
         return None;
     }
     match n {
-        [Token::Number(v)] => Some(format!("steps({v})")),
+        [Token::Number(v, _)] => Some(format!("steps({v})")),
         _ => None,
     }
 }

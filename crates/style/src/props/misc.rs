@@ -51,10 +51,14 @@ fn fmt_position(x: f64) -> String {
     if s == "-0" || s.is_empty() { "0".into() } else { s.to_string() }
 }
 
+pub(super) fn step_position(c: &[Token]) -> Option<String> {
+    values::ident(c).filter(|k| matches!(k.as_str(), "start" | "end" | "jump-start" | "jump-end" | "jump-both" | "jump-none"))
+}
+
 /// A `<number>` component (math functions evaluated).
 fn easing_number(c: &[Token]) -> Option<f64> {
     match c {
-        [Token::Number(n)] => Some(f64::from(*n)),
+        [Token::Number(n, _)] => Some(f64::from(*n)),
         [Token::Function(_), ..] => values::number(c).map(f64::from),
         _ => None,
     }
@@ -95,7 +99,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
             let one = |x: &Vec<&[Token]>| match x.as_slice() { [c] => easing_number(c), _ => None };
             let (x1, y1, x2, y2) = (one(a)?, one(b)?, one(c2)?, one(d)?);
             // (A literal x outside 0..1 is invalid; a calculated one clamps.)
-            let literal = |x: &Vec<&[Token]>| matches!(x.as_slice(), [[Token::Number(_)]]);
+            let literal = |x: &Vec<&[Token]>| matches!(x.as_slice(), [[Token::Number(..)]]);
             if (literal(a) && !(0.0..=1.0).contains(&x1)) || (literal(c2) && !(0.0..=1.0).contains(&x2)) {
                 return None;
             }
@@ -116,16 +120,12 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
             let pos = match pos {
                 None => "end".to_string(),
                 Some(p) => match p.as_slice() {
-                    [p] => values::ident(p).filter(|k| matches!(k.as_str(), "start" | "end" | "jump-start" | "jump-end" | "jump-both" | "jump-none"))?,
+                    [p] => step_position(p)?,
                     _ => return None,
                 },
             };
-            let min = if pos == "jump-none" { 2 } else { 1 };
-            let steps = match n {
-                [Token::Number(v)] if v.fract() == 0.0 && *v >= min as f64 => *v as i64,
-                [Token::Function(_), ..] => ((easing_number(n)? + 0.5).floor() as i64).max(min),
-                _ => return None,
-            };
+            let min = if pos == "jump-none" { 2.0 } else { 1.0 };
+            let steps = values::integer_at_least(n, min)? as i64;
             let steps = if computed { steps.to_string() } else { match n { [Token::Function(_), ..] => easing_component_text(n, steps as f64), _ => steps.to_string() } };
             Some(if pos == "end" || pos == "jump-end" { format!("steps({steps})") } else { format!("steps({steps}, {pos})") })
         }
@@ -1095,11 +1095,7 @@ pub fn hyphenate_limit_chars(comps: &[&[Token]]) -> Option<[i32; 3]> {
         if values::is_ident(c, "auto") {
             return Some(HYPHENATE_AUTO);
         }
-        match c {
-            [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
-            [Token::Function(_), ..] => values::number(c).map(|n| n.round() as i32),
-            _ => None,
-        }
+        values::integer(c).map(|n| n as i32)
     };
     let v: Vec<i32> = comps.iter().map(|c| one(c)).collect::<Option<_>>()?;
     Some(match v.as_slice() {
@@ -1117,19 +1113,14 @@ pub fn hyphenate_limit_lines(comps: &[&[Token]]) -> Option<Option<u32>> {
     if values::is_ident(c, "no-limit") {
         return Some(None);
     }
-    let n = match c {
-        [Token::Number(n)] if n.fract() == 0.0 => *n,
-        [Token::Function(_), ..] => values::number_f64(c)?.round(),
-        _ => return None,
-    };
-    (n >= 0.0).then(|| Some(n.min(u32::MAX as f64) as u32))
+    values::integer_at_least(c, 0.0).map(|n| Some(n as u32))
 }
 
 /// `shape-image-threshold`: a number or percentage (unclamped).
 pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
     let [c] = comps else { return None };
     match c {
-        [Token::Number(n)] => Some(*n as f32),
+        [Token::Number(n, _)] => Some(*n as f32),
         [Token::Percentage(p)] => Some(*p / 100.0),
         [Token::Function(_), ..] => values::number(c),
         _ => None,
@@ -1143,7 +1134,7 @@ fn calc_text(tokens: &[Token]) -> String {
         match t {
             Token::Function(f) => { out.push_str(f); out.push('('); }
             Token::Ident(s) => out.push_str(s),
-            Token::Number(n) => out.push_str(&crate::color_calc::fmt_number(*n as f64)),
+            Token::Number(n, _) => out.push_str(&crate::color_calc::fmt_number(*n as f64)),
             Token::Percentage(n) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push('%'); }
             Token::Dimension(n, u) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push_str(u); }
             Token::Whitespace => out.push(' '),

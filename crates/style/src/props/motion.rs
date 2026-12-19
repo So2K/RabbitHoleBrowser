@@ -69,7 +69,7 @@ impl Ray {
                 }
             } else {
                 // (A unitless zero is not an angle here.)
-                if matches!(a, [Token::Number(_)]) { return None; }
+                if matches!(a, [Token::Number(..)]) { return None; }
                 let deg = super::angle(a)?.to_degrees();
                 if angle.replace(deg).is_some() { return None; }
             }
@@ -126,7 +126,7 @@ impl OffsetRotate {
                 if facing.replace(reverse).is_some() { return None; }
             } else {
                 // The angle grammar requires units, even for zero.
-                if matches!(**part,[Token::Number(_)]) { return None; }
+                if matches!(**part,[Token::Number(..)]) { return None; }
                 let angle = super::angle(part)?.to_degrees();
                 if degrees.replace(angle).is_some() { return None; }
             }
@@ -192,7 +192,7 @@ pub fn split_offset<'a, 'b>(comps: &'a [&'b [Token]], ctx: &LengthContext) -> Op
         // The path: `none`, or one shape / ray / url with a reference box.
         let mut n = 1;
         if !values::is_ident(rest[0], "none") {
-            while n < rest.len() && n < 2 && (box_kw(rest[n]) || box_kw(rest[0])) && !matches!(rest[n], [Token::Number(_)] | [Token::Percentage(_)] | [Token::Dimension(..)]) {
+            while n < rest.len() && n < 2 && (box_kw(rest[n]) || box_kw(rest[0])) && !matches!(rest[n], [Token::Number(..)] | [Token::Percentage(_)] | [Token::Dimension(..)]) {
                 n += 1;
             }
         }
@@ -200,7 +200,7 @@ pub fn split_offset<'a, 'b>(comps: &'a [&'b [Token]], ctx: &LengthContext) -> Op
         if !path_valid(path_parts, ctx) {
             continue;
         }
-        let lengthish = |c: &[Token]| len_no_auto(c, ctx).is_some() || matches!(c, [Token::Number(n)] if *n == 0.0);
+        let lengthish = |c: &[Token]| len_no_auto(c, ctx).is_some() || matches!(c, [Token::Number(n, _)] if *n == 0.0);
         let rotate_ok = |r: &[&[Token]]| OffsetRotate::parse(r).is_some();
         let split = match tail.len() {
             0 => Some((&tail[..0], &tail[..0])),

@@ -51,7 +51,7 @@ pub fn parse_filter_list(comps: &[&[Token]], current: Color, ctx: &LengthContext
         let amount = |default: f32| -> Option<f32> {
             match a0 {
                 None => Some(default),
-                Some([Token::Number(n)]) if *n >= 0.0 => Some(*n as f32),
+                Some([Token::Number(n, _)]) if *n >= 0.0 => Some(*n as f32),
                 Some([Token::Percentage(p)]) if *p >= 0.0 => Some(p / 100.0),
                 // A calculation is clamped to the range (CSS Values 4 §10.12).
                 Some(c @ [Token::Function(_), ..]) => number_or_percentage(c).map(|v| v.max(0.0)),
@@ -310,7 +310,7 @@ fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Opt
                     let d = match zlen(0) {
                         Some(d) => d,
                         None if webkit => match a {
-                            [Token::Number(n)] => *n as f32,
+                            [Token::Number(n, _)] => *n as f32,
                             _ => return None,
                         },
                         None => return None,
@@ -630,7 +630,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
             } else if let (Some(d), 1) = (super::px(c0, ctx).or_else(|| match c0 {
                 // (`-webkit-perspective: <number>` is in px.)
-                [Token::Number(n)] if webkit => Some(*n as f32),
+                [Token::Number(n, _)] if webkit => Some(*n as f32),
                 _ => None,
             }), comps.len()) {
                 if d >= 0.0 {

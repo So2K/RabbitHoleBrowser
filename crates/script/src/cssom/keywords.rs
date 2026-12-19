@@ -1,5 +1,5 @@
 //! CSSOM computed values of keyword properties and plain colors.
-use super::color_css;
+use super::{color_css, escape_css_identifier};
 use rabbithole_style::{ComputedStyle, TextAlign};
 
 /// A unit variant name in kebab case (`ScaleDown` → `scale-down`).
@@ -255,15 +255,15 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "counter-reset" => {
             if s.counter_reset.is_empty() { "none".into() } else {
                 s.counter_reset.iter().map(|c| match (c.reversed, c.value) {
-                    (true, None) => format!("reversed({})", c.name),
-                    (true, Some(v)) => format!("reversed({}) {v}", c.name),
-                    (false, v) => format!("{} {}", c.name, v.unwrap_or(0)),
+                    (true, None) => format!("reversed({})", escape_css_identifier(&c.name)),
+                    (true, Some(v)) => format!("reversed({}) {v}", escape_css_identifier(&c.name)),
+                    (false, v) => format!("{} {}", escape_css_identifier(&c.name), v.unwrap_or(0)),
                 }).collect::<Vec<_>>().join(" ")
             }
         }
         "counter-increment" | "counter-set" => {
             let list = if prop == "counter-set" { &s.counter_set } else { &s.counter_increment };
-            if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ") }
+            if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{} {v}", escape_css_identifier(n))).collect::<Vec<_>>().join(" ") }
         }
         _ => return None,
     })

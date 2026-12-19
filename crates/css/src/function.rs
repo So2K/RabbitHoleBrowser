@@ -326,18 +326,18 @@ impl Component {
                 "transform-function" | "transform-list" => ["matrix", "translate", "scale", "rotate", "skew", "perspective"].iter().any(|prefix| name.starts_with(prefix)),
                 "integer" | "number" | "length" | "length-percentage" | "percentage" | "angle" | "time" | "resolution" => {
                     MATH_FUNCTIONS.contains(&name.as_str()) && inner.iter().any(|t| {
-                        matches!(t, Token::Number(_)) && self.name == "integer" || self.matches_one(std::slice::from_ref(t))
+                        matches!(t, Token::Number(..)) && self.name == "integer" || self.matches_one(std::slice::from_ref(t))
                     })
                 }
                 _ => false,
             };
         }
         match self.name.as_str() {
-            "integer" => matches!(value, [Token::Number(n)] if n.is_finite() && n.fract() == 0.0),
-            "number" => matches!(value, [Token::Number(_)]),
+            "integer" => matches!(value, [Token::Number(n, crate::NumberType::Integer)] if n.is_finite()),
+            "number" => matches!(value, [Token::Number(..)]),
             "percentage" => matches!(value, [Token::Percentage(_)]),
             "length" | "length-percentage" => match value {
-                [Token::Number(n)] => *n == 0.0,
+                [Token::Number(n, _)] => *n == 0.0,
                 [Token::Dimension(_, u)] => is_length_unit(u),
                 [Token::Percentage(_)] => self.name == "length-percentage",
                 _ => false,

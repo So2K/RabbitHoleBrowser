@@ -47,7 +47,7 @@ pub(crate) fn srgb_args(c: &[Token]) -> Option<(Vec<&[Token]>, Option<&[Token]>)
     let v = vec![p[0], p[2], p[4]];
     if matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("rgb") || f.eq_ignore_ascii_case("rgba")) {
         let percentages = v.iter().any(|v| matches!(*v, [Token::Percentage(_)]));
-        if percentages && v.iter().any(|v| matches!(*v, [Token::Number(_)])) { return None; }
+        if percentages && v.iter().any(|v| matches!(*v, [Token::Number(..)])) { return None; }
     }
     Some((v, p.get(6).copied()))
 }

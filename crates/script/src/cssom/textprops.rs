@@ -45,7 +45,7 @@ fn overflow_wrap(parts: &[&[Token]]) -> Option<String> {
 /// A `<length>` (unitless zero allowed) or a percentage, as text.
 fn length(c: &[Token], percent: bool, negative: bool) -> Option<String> {
     match c {
-        [Token::Number(n)] if *n == 0.0 => Some("0px".into()),
+        [Token::Number(n, _)] if *n == 0.0 => Some("0px".into()),
         [Token::Dimension(v, _)] if negative || *v >= 0.0 => Some(tokens_to_css(c)),
         [Token::Percentage(v)] if percent && (negative || *v >= 0.0) => Some(tokens_to_css(c)),
         _ => None,
@@ -101,7 +101,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
                 return None;
             }
             match parts.as_slice() {
-                [[Token::Number(n)]] if *n >= 0.0 => Some(tokens_to_css(tokens)),
+                [[Token::Number(n, _)]] if *n >= 0.0 => Some(tokens_to_css(tokens)),
                 [c] => length(c, false, false),
                 _ => None,
             }

@@ -42,7 +42,7 @@ fn is_length_unit(u: &str) -> bool {
 /// `<length-percentage [0,∞]>` as specified.
 fn length_percentage(c: &[Token]) -> Option<String> {
     match c {
-        [Token::Number(n)] if *n == 0.0 => Some("0px".into()),
+        [Token::Number(n, _)] if *n == 0.0 => Some("0px".into()),
         [Token::Dimension(n, u)] => {
             let u = u.to_ascii_lowercase();
             (is_length_unit(&u) && *n >= 0.0).then(|| format!("{}{u}", fmt_number(f64::from(*n))))
@@ -205,9 +205,13 @@ fn simple_list(comps: &[&[Token]]) -> Option<Vec<Item>> {
     (sizes > 0).then_some(items)
 }
 
-fn positive_integer(c: &[Token]) -> Option<String> {
+fn integer_css(c: &[Token], positive: bool) -> Option<String> {
     match c {
-        [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => Some(fmt_number(f64::from(*n))),
+        [Token::Number(n, rabbithole_css::NumberType::Integer)] if *n > 0.0 || (!positive && *n < 0.0) => Some(fmt_number(*n)),
+        [Token::Function(f), ..] if color_calc::is_math_function(f) => {
+            let calc = color_calc::parse(c, &[])?;
+            (calc.ty()? == Ty::NUMBER).then(|| calc.simplify().to_css())
+        }
         _ => None,
     }
 }
@@ -255,7 +259,7 @@ fn track_list(comps: &[&[Token]]) -> Option<String> {
                 let (count, auto) = match ident(count).as_deref() {
                     Some(k @ ("auto-fill" | "auto-fit")) => (k.to_string(), true),
                     Some(_) => return None,
-                    None => (positive_integer(count)?, false),
+                    None => (integer_css(count, true)?, false),
                 };
                 let fixed = list.iter().all(|it| !matches!(it, Item::Size(_, false)));
                 if auto {
@@ -318,7 +322,7 @@ fn subgrid(comps: &[&[Token]]) -> Option<String> {
             auto_fill = true;
             "auto-fill".to_string()
         } else {
-            positive_integer(count)?
+            integer_css(count, true)?
         };
         let mut names = Vec::new();
         let mut j = 0;
@@ -466,22 +470,7 @@ fn grid_line(comps: &[&[Token]]) -> Option<(String, bool)> {
             name = Some(n);
             continue;
         }
-        let n = match c {
-            [Token::Number(n)] if n.fract() == 0.0 => {
-                if *n == 0.0 {
-                    return None;
-                }
-                fmt_number(f64::from(*n))
-            }
-            [Token::Function(f), ..] if color_calc::is_math_function(f) => {
-                let calc = color_calc::parse(c, &[])?;
-                if calc.ty()? != Ty::NUMBER {
-                    return None;
-                }
-                calc.simplify().to_css()
-            }
-            _ => return None,
-        };
+        let n = integer_css(c, false)?;
         if num.is_some() {
             return None;
         }
@@ -813,7 +802,7 @@ fn template(comps: &[&[Token]]) -> Option<(String, String, String)> {
         let mut size = "auto".to_string();
         if let Some(c) = rows_part.get(i) {
             if !matches!(c, [Token::String(_)] | [Token::OpenBracket]) {
-                let ([Token::Function(_), ..] | [Token::Dimension(..)] | [Token::Percentage(_)] | [Token::Number(_)] | [Token::Ident(_)]) = c else {
+                let ([Token::Function(_), ..] | [Token::Dimension(..)] | [Token::Percentage(_)] | [Token::Number(..)] | [Token::Ident(_)]) = c else {
                     return None;
                 };
                 if let [Token::Function(f), ..] = c {

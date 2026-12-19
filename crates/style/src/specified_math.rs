@@ -89,7 +89,7 @@ pub fn property_expect(name: &str, components: usize) -> Expect {
         | "animation-iteration-count" | "-webkit-line-clamp" | "math-depth" => Number,
         "rotate" if components == 1 => Angle,
         "font-style" => Angle,
-        "font-size-adjust" | "font-variation-settings" => Number,
+        "font-size-adjust" | "font-variation-settings" | "font-feature-settings" => Number,
         "font-stretch" | "font-width" | "ascent-override" | "descent-override" | "line-gap-override" | "size-adjust" | "superscript-position-override"
         | "subscript-position-override" | "superscript-size-override" | "subscript-size-override" => Percentage,
         "transition-delay" | "transition-duration" | "animation-delay" | "animation-duration" => Time,
@@ -131,6 +131,12 @@ fn tree_counting(name: &str) -> bool {
 fn substitution_function(name: &str) -> bool {
     const SUBSTITUTED: [&str; 8] = ["var", "env", "attr", "if", "inherit", "random", "random-item", "ident"];
     name.starts_with("--") || SUBSTITUTED.iter().any(|f| name.eq_ignore_ascii_case(f))
+}
+
+/// Some numeric inputs acquire their grammar only after substitution on
+/// the styled element. Do not validate them as concrete integers yet.
+pub fn pending_substitution(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if substitution_function(f) || tree_counting(f)))
 }
 
 /// The specified value of a declaration with math functions: `None` when
@@ -358,7 +364,7 @@ mod tests {
                     out.push_str(f);
                     out.push('(');
                 }
-                Token::Number(n) => out.push_str(&n.to_string()),
+                Token::Number(n, _) => out.push_str(&n.to_string()),
                 Token::Dimension(n, u) => out.push_str(&format!("{n}{u}")),
                 Token::Percentage(n) => out.push_str(&format!("{n}%")),
                 Token::Comma => out.push(','),

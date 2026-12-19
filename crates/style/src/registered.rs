@@ -181,20 +181,20 @@ fn matches_type(name: &str, typed: bool, value: &[Token]) -> bool {
     };
     match name {
         "length" => match c {
-            [Token::Number(n)] => *n == 0.0,
+            [Token::Number(n, _)] => *n == 0.0,
             [Token::Dimension(..)] => matches!(values::parse_length(c), Some(l) if !l.is_auto()),
             _ if is_math(c) => math_type(c, Ty::PERCENT) == Some(Ty::LENGTH),
             _ => false,
         },
         "length-percentage" => match c {
-            [Token::Number(n)] => *n == 0.0,
+            [Token::Number(n, _)] => *n == 0.0,
             [Token::Dimension(..) | Token::Percentage(_)] => matches!(values::parse_length(c), Some(l) if !l.is_auto()),
             _ if is_math(c) => math_type(c, Ty::LENGTH) == Some(Ty::LENGTH),
             _ => false,
         },
         "percentage" => matches!(c, [Token::Percentage(_)]) || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::PERCENT)),
-        "number" => matches!(c, [Token::Number(_)]) || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::NUMBER)),
-        "integer" => matches!(c, [Token::Number(n)] if n.fract() == 0.0) || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::NUMBER)),
+        "number" => matches!(c, [Token::Number(..)]) || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::NUMBER)),
+        "integer" => matches!(c, [Token::Number(_, rabbithole_css::NumberType::Integer)]) || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::NUMBER)),
         "angle" => matches!(c, [Token::Dimension(..)]) && crate::props::angle(c).is_some() || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::ANGLE)),
         "time" => matches!(c, [Token::Dimension(..)]) && crate::props::seconds(c).is_some() || (is_math(c) && math_type(c, Ty::PERCENT) == Some(Ty::TIME)),
         "resolution" => {
@@ -298,7 +298,7 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
         },
         "number" | "integer" => {
             let n = values::number_f64(c)?;
-            vec![Token::Number(if name == "integer" { (n + 0.5).floor() } else { n })]
+            vec![Token::computed_number(if name == "integer" { (n + 0.5).floor() } else { n })]
         }
         "angle" => vec![Token::Dimension(crate::props::angle(c)?.to_degrees(), "deg".into())],
         "time" => vec![Token::Dimension(crate::props::seconds(c)?, "s".into())],

@@ -220,7 +220,7 @@ fn wide(n: f32) -> f64 {
 
 fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
     match c {
-        [Token::Number(n)] if !top => Some(Calc::Num(*n)),
+        [Token::Number(n, _)] if !top => Some(Calc::Num(*n)),
         [Token::Percentage(n)] if !top => Some(Calc::Pct(wide(*n))),
         [Token::Dimension(n, u)] if !top => {
             let u = u.to_ascii_lowercase();

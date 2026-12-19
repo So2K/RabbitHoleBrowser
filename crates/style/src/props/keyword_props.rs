@@ -257,9 +257,8 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
                     Some(k @ ("drop" | "raise")) => format!("{} {k}", num_css(v)),
                     Some(_) => return None,
                     None => {
-                        let s = number(m)?;
-                        if s < 1.0 || s.fract() != 0.0 { return None; }
-                        format!("{} {}", num_css(v), num_css(s))
+                        let s = values::integer_at_least(m, 1.0)?;
+                        format!("{} {}", num_css(v), s as u32)
                     }
                 }
             }

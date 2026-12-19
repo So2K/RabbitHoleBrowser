@@ -104,7 +104,7 @@ fn computed_lp(l: &Length) -> String {
 fn lp(c: &[Token], mode: Mode) -> Option<String> {
     match c {
         [Token::Percentage(p)] => Some(format!("{}%", num(*p))),
-        [Token::Number(n)] if *n == 0.0 => Some("0px".into()),
+        [Token::Number(n, _)] if *n == 0.0 => Some("0px".into()),
         [Token::Dimension(v, u)] => {
             let value = values::parse_length(c)?;
             Some(match mode {

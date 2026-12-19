@@ -161,12 +161,7 @@ fn parse_repeat<'a, T>(c: &'a [Token], item: &impl Fn(&[&'a [Token]]) -> Option<
 
 /// A positive integer repeat count (math functions round).
 pub fn repeat_count(c: &[Token]) -> Option<u32> {
-    let n = match c {
-        [Token::Number(n)] if n.fract() == 0.0 => *n,
-        [Token::Function(_), ..] => values::number_f64(c)?.round(),
-        _ => return None,
-    };
-    (n >= 1.0).then(|| n.min(100_000.0) as u32)
+    values::integer_at_least(c, 1.0).map(|n| n.min(100_000.0) as u32)
 }
 
 /// A gap rule width in px (`<line-width>`, snapped like border widths).
@@ -340,7 +335,7 @@ pub fn inset(c: &[Token], ctx: &ApplyCtx) -> Option<GapInset> {
     if values::ident(c).is_some() {
         return None;
     }
-    if let [Token::Number(n)] = c {
+    if let [Token::Number(n, _)] = c {
         return (*n == 0.0).then_some(GapInset::Len(Length::Px(0.0)));
     }
     let l = super::len_no_auto(c, ctx)?;

@@ -145,7 +145,7 @@ pub fn specified(name: &str, tokens: &[Token], serialize: &impl Fn(&[Token]) -> 
                 return Some(math_node(id)?.to_css());
             }
             values::parse_length(c)?;
-            return Some(if matches!(c,[Token::Number(n)] if *n == 0.) { "0px".into() } else { serialize(c) });
+            return Some(if matches!(c,[Token::Number(n, _)] if *n == 0.) { "0px".into() } else { serialize(c) });
         }
         let query = parse(c,inset,ctx,0)?;
         let parts = values::components(&c[1..c.len()-1]);

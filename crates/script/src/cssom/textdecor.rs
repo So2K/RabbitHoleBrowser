@@ -36,7 +36,7 @@ pub(super) fn length_percentage(name: &str, c: &[Token]) -> Option<String> {
         None => {}
     }
     match c {
-        [Token::Number(n)] if *n == 0.0 => Some("0px".into()),
+        [Token::Number(n, _)] if *n == 0.0 => Some("0px".into()),
         [Token::Dimension(_, u)] if is_length_unit(u) => Some(tokens_to_css(c)),
         [Token::Percentage(_)] => Some(tokens_to_css(c)),
         _ => None,

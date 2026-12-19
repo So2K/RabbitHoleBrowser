@@ -89,7 +89,7 @@ fn color(tokens: &[Token], s: &ComputedStyle) -> Option<String> {
 }
 
 fn length(c: &[Token], s: &ComputedStyle) -> Option<String> {
-    if let [Token::Number(n)] = c {
+    if let [Token::Number(n, _)] = c {
         return Some(format!("{}px", number(*n as f32)));
     }
     let font = s.computed_font_size();
@@ -124,12 +124,12 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         }
         "stop-color" | "flood-color" | "lighting-color" => color(tokens, s),
         "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => match comps.as_slice() {
-            [[Token::Number(n)]] => Some(number((*n as f32).clamp(0.0, 1.0))),
+            [[Token::Number(n, _)]] => Some(number((*n as f32).clamp(0.0, 1.0))),
             [[Token::Percentage(p)]] => Some(number((p / 100.0).clamp(0.0, 1.0))),
             _ => None,
         },
         "stroke-miterlimit" => match comps.as_slice() {
-            [[Token::Number(n)]] if *n >= 0.0 => Some(number(*n as f32)),
+            [[Token::Number(n, _)]] if *n >= 0.0 => Some(number(*n as f32)),
             _ => None,
         },
         "stroke-width" | "stroke-dashoffset" => match comps.as_slice() {
