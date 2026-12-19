@@ -2881,6 +2881,9 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             match (x, y) {
                 (U::Px(p), U::Px(q)) => Val::Uo(U::Px(lerp(*p, *q, t)), *fx),
                 (U::Percent(p), U::Percent(q)) => Val::Uo(U::Percent(lerp(*p, *q, t)), *fx),
+                // (A zero length leaves the percentage alone: `calc(70% + 0px)` is `70%`.)
+                (U::Percent(p), U::Px(q)) if *q == 0.0 => Val::Uo(U::Percent(lerp(*p, 0.0, t)), *fx),
+                (U::Px(p), U::Percent(q)) if *p == 0.0 => Val::Uo(U::Percent(lerp(0.0, *q, t)), *fx),
                 (U::Px(_), U::Percent(_)) | (U::Percent(_), U::Px(_)) if t <= 0.0 => a.clone(),
                 (U::Px(_), U::Percent(_)) | (U::Percent(_), U::Px(_)) if t >= 1.0 => b.clone(),
                 (U::Px(p), U::Percent(q)) => Val::Uo(U::Px(lerp(*p, q * fy / 100.0, t)), *fx),
