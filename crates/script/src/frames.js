@@ -43,6 +43,7 @@
     if (new Set(entries).size !== entries.length) throw cloneError('Duplicate transferable');
     for (const entry of entries) {
       if (codec.isPort(entry) || codec.offscreen.has(entry)) continue;
+      if (codec.transferables.some((t) => t.is(entry))) continue;
       try { bufferLength.call(entry); } catch (_) { throw cloneError('Non-transferable object'); }
     }
     return entries;
@@ -56,7 +57,7 @@
   // postMessage/structuredClone): WindowProxies cross by reference as
   // { t: 'win', f: frame id } instead of failing with DataCloneError.
   const HOLE = { t: 'h' };
-  function serialize(value, ports, offscreen, windows) {
+  function serialize(value, ports, offscreen, windows, transferred) {
     const pendingCanvases = [];
     const seen = new Map();
     let next = 0;
@@ -80,6 +81,7 @@
       if (seen.has(v)) return { t: 'ref', id: seen.get(v) };
       const id = next++;
       seen.set(v, id);
+      if (transferred && transferred.has(v)) return { t: 'pl', id, k: 'xfer', v: transferred.get(v) };
       if (codec.offscreen.has(v)) {
         if (!offscreen || !offscreen.has(v)) throw cloneError('OffscreenCanvas without transfer');
         const record = { t: 'canvas', id };
@@ -123,7 +125,12 @@
           if (bufferDetached.call(v)) throw cloneError('ArrayBuffer');
           return { t: 'ab', id, s: encodeBytes(v) };
         }
-        case 'Error': return { t: 'e', id, n: String(v.name), m: String(v.message) };
+        case 'Error': {
+          // Only an own data property carries the message over.
+          const d = Object.getOwnPropertyDescriptor(v, 'message');
+          return { t: 'e', id, n: String(v.name), m: d && 'value' in d ? String(d.value) : '' };
+        }
+        case 'DOMException': return { t: 'e', id, n: String(v.name), m: String(v.message), dom: 1 };
       }
       if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
         const buffer = v.buffer;
@@ -140,6 +147,7 @@
         return { t: 'port', id, i: ports.get(v) };
       }
       if (typeof Node === 'function' && v instanceof Node) throw cloneError(tag);
+      if (codec.transferables.some((t) => t.is(v))) throw cloneError(tag);
       if ((typeof EventTarget === 'function' && v instanceof EventTarget) || (typeof Event === 'function' && v instanceof Event) || (typeof MessageChannel === 'function' && v instanceof MessageChannel)) throw cloneError(tag);
       const props = [];
       for (const k of Object.keys(v)) append(props, [k, enc(v[k])]);
@@ -203,6 +211,7 @@
           break;
         }
         case 'e': {
+          if (x.dom && typeof DOMException === 'function') { out = new DOMException(x.m, x.n); break; }
           const C = globalThis[x.n];
           out = typeof C === 'function' && C.prototype instanceof Error || C === Error ? new C(x.m) : new Error(x.m);
           break;
@@ -593,21 +602,29 @@
     if (sourcePort !== undefined && list.includes(sourcePort)) throw cloneError('Source MessagePort');
     const ports = list.filter(codec.isPort);
     const index = ports.length ? new Map(ports.map((port, i) => [port, i])) : null;
-    const d = serialize(value, index, list.length ? new Set(list) : null);
+    // Transferable platform objects (streams) run their transfer steps first.
+    let transferred = null;
+    for (const item of list) {
+      const t = codec.transferables.find((x) => x.is(item));
+      if (t) (transferred = transferred || new Map()).set(item, t.take(item));
+    }
+    const d = serialize(value, index, list.length ? new Set(list) : null, false, transferred);
     // Payload getters may throw or detach an entry while serializing the graph.
     for (const item of list) {
+      if (transferred && transferred.has(item)) continue;
       if (codec.offscreen.has(item)) codec.checkCanvasTransfer(item);
       else if (codec.isPort(item) ? codec.portDetached(item) : bufferDetached.call(item)) {
         throw cloneError('Detached transferable');
       }
     }
     for (const item of list) {
+      if (transferred && transferred.has(item)) continue;
       if (codec.offscreen.has(item)) codec.detachCanvas(item);
       else if (!codec.isPort(item)) transferBuffer.call(item);
     }
     return { d, ports: ports.length ? ports.map(codec.movePort) : ports };
   }
-  const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false, platform: [] };
+  const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false, platform: [], transferables: [] };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
   // Serializable geometry platform objects.
   {
