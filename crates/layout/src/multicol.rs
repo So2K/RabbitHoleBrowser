@@ -339,7 +339,11 @@ fn starts_with_forced_break(c: &LayoutBox) -> bool {
 /// Does the last in-flow item end with a bottom margin that sticks out of
 /// the container (it would have to be truncated at a break)?
 fn ends_with_margin(c: &LayoutBox) -> bool {
-    child_order(c).into_iter().map(|i| &c.children[i]).rev().find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|i| i.margin_rect().bottom() > i.rect.bottom() + EPS)
+    child_order(c).into_iter().rev().map(|i| &c.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|last| {
+        // A resolved auto margin belongs to the alignment area.
+        last.margin.bottom > EPS && !(c.formatting == Formatting::Flex && last.style.margin.bottom.is_auto()
+            && last.margin_rect().bottom() <= c.content_rect.bottom() + EPS)
+    })
 }
 
 /// The order in which the children of `b` are met down the flow: document
@@ -1101,8 +1105,10 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     for p in &mut pos[i + 1..end] {
                         *p = f32::NAN;
                     }
-                    placed = true;
-                    used = used.max(g.col(pos[i]) + 1);
+                    if h > EPS || end > i + 1 {
+                        placed = true;
+                        used = used.max(g.col(pos[i]) + 1);
+                    }
                     i = end;
                     continue;
                 }
@@ -1545,6 +1551,7 @@ impl Mover<'_> {
 
     fn block(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
         let mut overflow = None;
+        let mut preceding_end = None;
         let mut overflows = Vec::new();
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
@@ -1584,12 +1591,22 @@ impl Mover<'_> {
             }
             if c.flow == Flow::InFlow {
                 overflow = None;
+                preceding_end = Some(c.rect.bottom());
             }
             match c.flow {
                 Flow::Absolute if anchor && !c.fixed && c.style.position != rabbithole_style::Position::Fixed
                     && c.style.inset.top.is_auto()
                     && (!c.style.inset.bottom.is_auto() || (b.formatting == Formatting::Flex && c.static_align.is_some())) => aligned.push(i),
-                Flow::Absolute => self.move_abs(c, overflow),
+                Flow::Absolute => {
+                    // When only its inline position is static, a
+                    // placeholder at the preceding block's exact end
+                    // belongs to that block's last column.
+                    let trailing = preceding_end.filter(|y: &f32| (c.static_pos.1 - *y).abs() <= EPS
+                        && c.style.inset.left.is_auto() && c.style.inset.right.is_auto()
+                        && (!c.style.inset.top.is_auto() || !c.style.inset.bottom.is_auto()))
+                        .map(|y| self.g.end_column(y + self.off));
+                    self.move_abs(c, overflow.or(trailing));
+                }
                 Flow::FloatLeft | Flow::FloatRight => self.float(c),
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
                     let at = self.i;

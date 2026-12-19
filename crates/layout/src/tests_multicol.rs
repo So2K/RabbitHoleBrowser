@@ -834,3 +834,24 @@ fn forced_balance_preserves_a_fractional_height() {
     assert!(close(fx.rect(&tree, "mc").h, 70.75));
     assert_eq!(fx.pieces(&tree, "b").len(), 2);
 }
+
+#[test]
+fn an_enclosed_auto_margin_preserves_alignment_across_columns() {
+    for direction in ["column", "row"] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; position:relative">
+            <div style="display:flex; flex-direction:{direction}; height:200px">
+                <div id=a style="height:100px; width:100px; margin:auto 0"></div>
+            </div><div id=b style="position:absolute; bottom:0; width:30px; height:20px"></div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.pieces(&tree, "a"), [Rect::new(0.0, 50.0, 100.0, 50.0), Rect::new(100.0, 0.0, 100.0, 50.0)]);
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 80.0, 30.0, 20.0));
+    }
+}
+
+#[test]
+fn an_empty_flex_item_at_the_end_does_not_add_a_column_rule() {
+    let fx = Fx::new(r#"<div id=mc style="columns:1; width:100px; height:100px; column-gap:10px; column-fill:auto; column-rule:2px solid">
+        <div style="height:100px"></div><div style="display:flex"><div></div></div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.find(&tree, "mc").col_rules.is_none());
+}
