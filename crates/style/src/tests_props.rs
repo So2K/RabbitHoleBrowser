@@ -1767,6 +1767,11 @@ fn container_and_contain_values_validate_and_serialize() {
     assert_eq!(container_specified("container-type", &t("size")).as_deref(), Some("size"));
     assert!(container_specified("container-type", &t("block-size")).is_none());
     assert!(container_specified("container-type", &t("normal size")).is_none());
+    assert_eq!(container_specified("container-type", &t("anchored")).as_deref(), Some("anchored"));
+    assert_eq!(container_specified("container-type", &t("size anchored")).as_deref(), Some("size anchored"));
+    assert_eq!(container_specified("container-type", &t("anchored inline-size")).as_deref(), Some("inline-size anchored"));
+    assert!(container_specified("container-type", &t("anchored anchored")).is_none());
+    assert!(container_specified("container-type", &t("normal anchored")).is_none());
     assert!(container_specified("container-type", &t("size inline-size")).is_none());
     assert!(container_specified("container-type", &t("scroll-state scroll-state")).is_none());
     assert_eq!(container_specified("container-name", &t("foo bar")).as_deref(), Some("foo bar"));
