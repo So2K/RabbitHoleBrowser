@@ -229,6 +229,9 @@ fn navigating_a_deferred_frame_by_location_or_form_target_loads_the_new_target()
 #[test]
 fn an_offscreen_document_does_not_tick_css_animations_and_is_current_when_shown() {
     let mut engine = Engine::new_bundled_fonts_only();
+    // next_script_due() also includes the image poller. Do not start an
+    // unrelated /favicon.ico fetch whose completion would depend on DNS.
+    engine.loader.load_images = false;
     let mut page = engine.load_html(
         "<style>@keyframes m{from{margin-left:0}to{margin-left:100px}} #a{width:10px;height:10px;animation:m 1s linear infinite}</style><div id=a></div>",
         url(OWNER), VIEW);
