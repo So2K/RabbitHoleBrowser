@@ -230,8 +230,8 @@ impl SceneBackend for Pass<'_> {
         self.be.slots = self.be.slots.max(n.min(self.be.capacity));
     }
 
-    fn upload(&mut self, slot: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
-        if w == 0 || h == 0 || slot >= self.be.capacity {
+    fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
+        if w == 0 || h == 0 || slot >= self.be.capacity || x.saturating_add(w) > 256 || y.saturating_add(h) > 256 {
             return;
         }
         let needed = (h as usize - 1) * stride + w as usize;
@@ -245,7 +245,7 @@ impl SceneBackend for Pass<'_> {
             ctx.active_texture(glow::TEXTURE0 + UNIT_ARRAY);
             ctx.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.be.array));
             ctx.pixel_store_i32(glow::UNPACK_ROW_LENGTH, stride as i32);
-            ctx.tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, 0, 0, 0, slot as i32, w as i32, h as i32, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
+            ctx.tex_sub_image_3d(glow::TEXTURE_2D_ARRAY, 0, x as i32, y as i32, slot as i32, w as i32, h as i32, 1, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
             ctx.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
             ctx.active_texture(glow::TEXTURE0);
         }

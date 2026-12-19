@@ -289,6 +289,30 @@ fn gl_harness() {
         prev = Some(f);
     }
 
+    // Patches: the changed part of a tile goes up at its offset, read with the
+    // tile's row stride, over the slot that holds the generation before.
+    {
+        use crate::gui::content::tiles::PatchRect;
+        let mut cache = TileCache::new(CacheConfig::default());
+        let mut prev = super::page(&|_, _| 1);
+        let steps: [(u64, Option<(u64, PatchRect)>, u32); 4] = [(1, None, 0), (2, Some((1, super::A)), 1), (3, Some((2, super::B)), 1), (4, None, 0)];
+        for (gen, patch, parts) in steps {
+            let f = if gen == 1 { super::page(&|_, _| 1) } else { super::with_tile(&prev, gen, patch, 20 + gen as u32) };
+            let mut cpu = chrome(TARGET.0, TARGET.1);
+            f.present(&mut cpu, AREA, (0.0, 0.0), 1.0);
+            let p = plan(&input(&f, AREA, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+            let (img, s, _) = gl.render(&p, &mut cache, 1, &chrome(TARGET.0, TARGET.1), if gen == 1 { UploadPlan::Full } else { UploadPlan::Skip });
+            if gen > 1 {
+                assert_eq!(s.part_uploads, parts, "patch step {gen}");
+                if let Some((_, r)) = patch {
+                    assert_eq!(s.upload_bytes, super::rect_bytes(r));
+                }
+            }
+            rep.add(format!("patched tile (1,1) generation {gen}"), &img, &cpu.data, 0);
+            prev = f;
+        }
+    }
+
     // A small cache: the page walks down and slots are evicted and reused.
     let cfg = CacheConfig { capacity_slots: 20, prefetch_per_frame: 0 };
     let mut small = Gl::new(TARGET, 20).expect("second context");

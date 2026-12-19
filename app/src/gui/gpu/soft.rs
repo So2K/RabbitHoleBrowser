@@ -79,10 +79,11 @@ impl SceneBackend for SoftBackend {
             self.slots.push(vec![0xdead_beef; 256 * 256]);
         }
     }
-    fn upload(&mut self, slot: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
+    fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
         let s = &mut self.slots[slot as usize];
-        for y in 0..h as usize {
-            s[y * 256..y * 256 + w as usize].copy_from_slice(&pixels[y * stride..y * stride + w as usize]);
+        for row in 0..h as usize {
+            let at = (y as usize + row) * 256 + x as usize;
+            s[at..at + w as usize].copy_from_slice(&pixels[row * stride..row * stride + w as usize]);
         }
         self.uploads += 1;
     }

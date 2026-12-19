@@ -260,7 +260,7 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
                 FromContent::Frame(f) => {
                     frames += 1;
                     if let Some(t) = &f.tiles {
-                        let d = tile_store.apply(t);
+                        let d = tile_store.apply(&mut t.clone());
                         tile_frames += 1;
                         tiles_sent += d.changed.len() as u64;
                         tiles_same += d.unchanged as u64;

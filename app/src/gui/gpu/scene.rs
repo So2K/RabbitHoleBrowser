@@ -14,7 +14,7 @@
 //! CPU, whose composed page area is then uploaded as the window texture.
 
 use super::sprites;
-use crate::gui::content::tiles::{tree_valid, TileData, TileLayerKind, TILE_PIXELS};
+use crate::gui::content::tiles::{tree_valid, PatchStep, TileData, TileLayerKind, TILE_PIXELS};
 use crate::gui::content::{clip_ints, Frame, TileBuf, TileKey};
 use rabbithole_engine::gfx::{Color, Rect};
 use rabbithole_engine::layout::paint::{PageLayer, TILE_SIZE};
@@ -346,6 +346,9 @@ pub struct NeededTile {
     pub buf: TileBuf,
     /// Seen in the page area (else only a prefetch).
     pub visible: bool,
+    /// The patches in place that led to `gen` (see `TileUpdate::patch`): a
+    /// texture of an earlier generation needs only the changed part.
+    pub patch: Option<Arc<[PatchStep]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,7 +545,7 @@ impl Builder {
                         self.stats.tile_quads += 1;
                     }
                     if self.seen_tiles.insert(u.key) {
-                        self.needed.tiles.push(NeededTile { key: u.key, gen: u.gen, buf: buf.clone(), visible });
+                        self.needed.tiles.push(NeededTile { key: u.key, gen: u.gen, buf: buf.clone(), visible, patch: u.patch.clone() });
                     } else if visible {
                         if let Some(n) = self.needed.tiles.iter_mut().find(|n| n.key == u.key) {
                             n.visible = true;

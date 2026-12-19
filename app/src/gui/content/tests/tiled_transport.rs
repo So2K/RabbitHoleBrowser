@@ -94,7 +94,7 @@ fn a_dom_change_changes_only_a_few_tiles_and_the_damage_covers_the_pixels() {
         let mut damage = TileDamage::default();
         let mut prev: Option<&Shot> = None;
         for (i, s) in shots.iter().enumerate() {
-            let d = store.apply(s.frame.tiles.as_ref().expect("tiles"));
+            let d = store.apply(&mut s.frame.tiles.clone().expect("tiles"));
             damage.add(&d);
             let win = damage.take_window((0.0, 0.0), dev.2, (0, 0));
             if let Some(p) = prev {
@@ -128,7 +128,7 @@ fn damage_of_frames_the_window_never_drew_is_merged() {
     let first = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).unwrap_or(first);
     let mut store = TileStore::new();
     let mut damage = TileDamage::default();
-    damage.add(&store.apply(first.tiles.as_ref().unwrap()));
+    damage.add(&store.apply(&mut first.tiles.clone().unwrap()));
     assert_eq!(damage.take_window((0.0, 0.0), dev.2, (0, 0)), None, "the first show is whole");
     let before = present(&first, (0.0, 0.0), dev);
     // Three changes in different places, each its own frame; the window draws none of them.
@@ -137,7 +137,7 @@ fn damage_of_frames_the_window_never_drew_is_merged() {
     for src in ["document.getElementById('d1').style.background='#c33'", "document.getElementById('d5').style.background='#3c3'", "document.getElementById('d2').firstChild.textContent='x'"] {
         h.send(ToContent::Eval(src.into()));
         while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, Duration::from_millis(700), is_frame) {
-            damage.add(&store.apply(f.tiles.as_ref().unwrap()));
+            damage.add(&store.apply(&mut f.tiles.clone().unwrap()));
             frames += 1;
             last = f;
         }
@@ -222,7 +222,7 @@ fn an_animated_picture_changes_its_own_tiles_only() {
     while let Some((_, FromContent::Frame(f))) = wait_for(&rx, tab, end.saturating_duration_since(Instant::now()), is_frame) {
         let t = f.tiles.as_ref().expect("a tile frame");
         assert!(t.valid());
-        let d = store.apply(t);
+        let d = store.apply(&mut t.clone());
         if Instant::now() >= start {
             changed += d.changed.len();
             worst = worst.max(d.changed.len());
@@ -259,8 +259,8 @@ fn margin_tiles_rastered_in_the_background_reach_the_tile_store_in_a_follow_up_f
         assert!(canvas_empty(&first) && canvas_empty(&last), "scale {}: a frame carried pixels", dev.2);
         assert!(b.updates.len() > a.updates.len(), "scale {}: the margin never reached a frame ({} tiles, then {})", dev.2, a.updates.len(), b.updates.len());
         let mut store = TileStore::new();
-        store.apply(a);
-        let n = store.apply(b);
+        store.apply(&mut a.clone());
+        let n = store.apply(&mut b.clone());
         assert!(!n.changed.is_empty(), "scale {}: the follow-up frame changed nothing in the UI store", dev.2);
         assert_eq!(present(&last, (0.0, 0.0), dev), canvas[0].px, "scale {}: {}", dev.2, diff(&present(&last, (0.0, 0.0), dev), &canvas[0].px, dev.0));
     }
