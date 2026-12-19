@@ -16,7 +16,7 @@ const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "view-transition-name", "view-transition-class", "animation-timeline", "scroll-timeline", "scroll-timeline-name", "view-timeline", "view-timeline-name",
     "animation-range", "timeline-scope", "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
     "field-sizing", "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "-webkit-box-reflect",
-    "offset", "zoom", "dynamic-range-limit", "container-name-x",
+    "zoom", "dynamic-range-limit", "container-name-x",
 ];
 
 /// Properties disabled in this implementation use the same feature
@@ -28,12 +28,8 @@ pub fn property_enabled(name: &str) -> bool {
 /// Values we do not implement for otherwise supported properties.
 const UNSUPPORTED_VALUES: &[(&str, &str)] = &[
     ("display", "masonry"),
-    ("display", "ruby"),
-    ("display", "math"),
     ("grid-template-rows", "masonry"),
     ("grid-template-columns", "masonry"),
-    ("text-wrap", "pretty"),
-    ("text-wrap-style", "pretty"),
 ];
 
 /// Checks `property: value` against the property grammars, which live in
@@ -164,6 +160,8 @@ impl<'a> Cond<'a> {
                     "font-format" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "woff" | "woff2" | "truetype" | "opentype" | "collection")),
                     "font-tech" => single_ident(inner).is_some_and(|f| font_tech_supported(&f)),
                     "at-rule" => at_rule_supported(inner),
+                    // Named features the engine implements (CSS Conditional 5).
+                    "named-feature" => single_ident(trim(inner)).is_some_and(|f| f == "anchor-position-follows-transforms"),
                     _ => false,
                 })
             }
@@ -309,8 +307,10 @@ fn at_rule_supported(toks: &[Token]) -> bool {
     match toks {
         [Token::AtKeyword(k)] => matches!(
             k.to_ascii_lowercase().as_str(),
-            "media" | "supports" | "import" | "namespace" | "charset" | "font-face" | "keyframes" | "-webkit-keyframes" | "layer"
+            "media" | "supports" | "import" | "namespace" | "font-face" | "keyframes" | "-webkit-keyframes" | "layer"
                 | "container" | "scope" | "page" | "property" | "font-feature-values" | "counter-style" | "starting-style" | "position-try"
+                // The feature value blocks nested in `@font-feature-values`.
+                | "swash" | "stylistic" | "ornaments" | "annotation" | "styleset" | "character-variant" | "font-palette-values"
         ),
         _ => false,
     }
@@ -350,6 +350,10 @@ mod tests {
         assert!(!ok("selector(div, div)"));
         assert!(!ok("selector(:is(:foo, .a))"));
         assert!(ok("selector(:is(.a))"));
+        assert!(ok("named-feature(anchor-position-follows-transforms)"));
+        assert!(ok("named-feature( anchor-position-follows-transforms )"));
+        assert!(!ok("named-feature(  foo   anchor-position-follows-transforms  )"));
+        assert!(!ok("named-feature(unknown-feature)"));
         assert!(ok("font-format(opentype)"));
         assert!(!ok("font-format(truetype opentype)"));
         assert!(!ok("font-format(\"woff\")"));
@@ -361,5 +365,7 @@ mod tests {
         assert!(ok("at-rule(@supports) and at-rule( @media )"));
         assert!(ok("at-rule(@support\\73)"));
         assert!(!ok("at-rule(@foo)"));
+        assert!(ok("at-rule(@swash)"));
+        assert!(!ok("at-rule(@charset)"));
     }
 }

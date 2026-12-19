@@ -28,6 +28,21 @@ pub fn valid_family_list(comps: &[&[Token]]) -> bool {
 }
 
 pub fn family_names(comps: &[&[Token]]) -> Vec<String> {
+    family_names_with(comps, false)
+}
+
+/// Store the family list of `comps` in `style`: the selection list and,
+/// when the list names a generic family, the complete list.
+pub fn set_family_list(style: &mut ComputedStyle, comps: &[&[Token]]) {
+    style.font_family_list = family_names_with(comps, false);
+    let full = family_names_with(comps, true);
+    let generics = (full.len() != style.font_family_list.len()).then(|| std::rc::Rc::<[String]>::from(full));
+    if generics.is_some() || style.rare.as_ref().is_some_and(|r| r.font_generics().is_some()) {
+        style.rare_mut().set_more(|m| m.font_generics = generics);
+    }
+}
+
+fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
     let mut out = Vec::new();
     for fam in values::split_commas(comps) {
         let mut name = String::new();
@@ -52,6 +67,10 @@ pub fn family_names(comps: &[&[Token]]) -> Vec<String> {
         // family: it keeps its quotes so selection does not interpret it.
         if quoted && generic_keyword(&lower) {
             out.push(format!("\"{n}\""));
+            continue;
+        }
+        if keep_generics && !quoted && generic_keyword(&lower) {
+            out.push(lower);
             continue;
         }
         if matches!(
@@ -436,7 +455,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 return true;
             }
             style.font_monospace_only = monospace_only(comps);
-            style.font_family_list = family_names(comps);
+            set_family_list(style, comps);
             if let Some(f) = crate::cascade::family_of(comps) {
                 style.font_family = f;
             }
@@ -660,8 +679,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             style.text_autospace = !kws.iter().any(|k| k == "no-autospace");
         }
         "text-wrap-style" => match values::ident(c0).as_deref() {
-            Some("balance") => style.text_wrap_balance = true,
-            Some("auto" | "stable" | "pretty") => style.text_wrap_balance = false,
+            Some("auto") => style.text_wrap_style = 0,
+            Some("balance") => style.text_wrap_style = 1,
+            Some("stable") => style.text_wrap_style = 2,
+            Some("pretty") => style.text_wrap_style = 3,
             _ => return true,
         },
         "font-synthesis" => {
@@ -721,19 +742,18 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         },
         "white-space-collapse" => {
             if let Some(kw) = values::ident(c0) {
-                style.white_space = match kw.as_str() {
-                    "collapse" => {
-                        if style.white_space == WhiteSpace::Nowrap {
-                            WhiteSpace::Nowrap
-                        } else {
-                            WhiteSpace::Normal
-                        }
-                    }
-                    "preserve" => WhiteSpace::PreWrap,
-                    "break-spaces" => WhiteSpace::BreakSpaces,
-                    "preserve-breaks" => WhiteSpace::PreLine,
+                let collapse = match kw.as_str() {
+                    "collapse" => 0,
+                    "preserve" => 1,
+                    "preserve-breaks" => 2,
+                    "break-spaces" => 3,
+                    // Kept as their own computed values, laid out as the nearest
+                    // supported behaviour (see `WhiteSpace::from_parts`).
+                    "discard" => 4,
+                    "preserve-spaces" => 5,
                     _ => return true,
                 };
+                style.set_white_space_parts(Some(collapse), None);
             }
         }
         "hyphens" => {
@@ -795,7 +815,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             };
         }
         "font-stretch"
-        | "font-optical-sizing" | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
+        | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
         | "text-spacing"
         | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}

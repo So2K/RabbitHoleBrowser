@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "font-optical-sizing", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -76,7 +77,7 @@ fn canonical(name: &str) -> &str {
 
 /// Is `name` one of these properties?
 pub fn handles(name: &str) -> bool {
-    index(canonical(name)).is_some()
+    name == "text-box" || index(canonical(name)).is_some()
 }
 
 /// Is `name` one of these properties, and inherited?
@@ -150,6 +151,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
+        "font-optical-sizing" => single(comps, &["auto", "none"])?,
         "hanging-punctuation" => match comps {
             [c] if values::is_ident(c, "none") => "none".into(),
             _ => some_of(comps, &[&["first"], &["force-end", "allow-end"], &["last"]])?,
@@ -273,9 +275,24 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
     }
 }
 
+/// The canonical specified value of `name`, or `None` when invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
+    parse(canonical(name), comps, &|_| None)
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
+    if name == "text-box" {
+        // `normal | [ <'text-box-trim'> || <'text-box-edge'> ]`
+        let (trim, edge) = match text_box(comps, px) {
+            Some(v) => v,
+            None => return true,
+        };
+        store(style, 23, Some(Rc::from(edge)));
+        store(style, 24, Some(Rc::from(trim)));
+        return true;
+    }
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
     if let Some(v) = parse(name, comps, px) {
@@ -284,9 +301,44 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     true
 }
 
+/// The longhands of the `text-box` shorthand: (trim, edge).
+fn text_box(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<(String, String)> {
+    if let [c] = comps {
+        if values::is_ident(c, "normal") {
+            return Some(("none".into(), "auto".into()));
+        }
+    }
+    let mut trim = None;
+    let mut edge: Vec<&[Token]> = Vec::new();
+    for c in comps {
+        if let Some(k) = values::ident(c).filter(|k| ["none", "trim-start", "trim-end", "trim-both"].contains(&k.as_str())) {
+            if trim.is_some() {
+                return None;
+            }
+            trim = Some(k);
+        } else {
+            edge.push(c);
+        }
+    }
+    let edge = if edge.is_empty() { "auto".to_string() } else { parse("text-box-edge", &edge, px)? };
+    Some((trim.unwrap_or_else(|| "trim-both".into()), edge))
+}
+
+/// Reset `name` to its initial value (the `font` shorthand resets some).
+pub fn reset(name: &str, style: &mut ComputedStyle) {
+    if let Some(i) = index(canonical(name)) {
+        store(style, i, None);
+    }
+}
+
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
 /// Returns false for other properties.
 pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
+    if name == "text-box" {
+        copy("text-box-trim", from, to);
+        copy("text-box-edge", from, to);
+        return true;
+    }
     let Some(i) = index(canonical(name)) else { return false };
     let inherited = PROPS[i as usize].inherited;
     let v = list(from, inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| v.clone());

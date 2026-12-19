@@ -200,7 +200,8 @@ fn d_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 }
 
 fn d_scrolling_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    d_document_element(realm, this, &[])
+    let d = this_doc(realm, &this)?;
+    Ok(wrap_opt(realm, d, crate::element::scrolling_element(d)))
 }
 
 fn d_current_script(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

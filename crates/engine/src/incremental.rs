@@ -57,7 +57,7 @@ pub struct IncrementalState {
     style: Option<StyleEngine>,
     /// Some element was styled as a query container: layout measures them
     /// for container queries and `cq*` units.
-    has_containers: bool,
+    pub(crate) has_containers: bool,
     /// Revision of this document view and the shared host catalog.
     fonts_seen: Option<(u64, u64)>,
     /// `@font-face` rules seen by the styles (count, hash), to load fonts
@@ -715,7 +715,14 @@ impl Engine {
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
-                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()))));
+                    let asks = |s: &rabbithole_style::ComputedStyle| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()));
+                    // Generated content (icon fonts reached through `::before` or
+                    // `::after`) asks for its family like an element does.
+                    let pseudo_asks = |c: &rabbithole_style::StyleChange| {
+                        c.pseudo_changed
+                            && [&page.styles.before, &page.styles.after].iter().any(|list| list.get(c.node).and_then(|s| s.as_ref()).is_some_and(|s| asks(s)))
+                    };
+                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| asks(s)) || pseudo_asks(c));
                 }
                 for c in &out.changes {
                     if c.old.as_ref().is_none_or(|s| s.display.is_none()) {
@@ -920,9 +927,10 @@ impl Engine {
     /// function can make a computed value depend on pending layout.
     pub(crate) fn flush_computed_style(&self, page: &mut Page) {
         self.flush_style(page);
+        page.incr.has_containers |= rabbithole_style::take_containers_seen();
         if (page.incr.layout_dirty || page.incr.layout_full
             || page.incr.viewport_seen != (page.viewport.width, page.viewport.height))
-            && page.incr.style.as_ref().is_some_and(StyleEngine::has_size_query_functions)
+            && (page.incr.has_containers || page.incr.style.as_ref().is_some_and(StyleEngine::has_size_query_functions))
         {
             self.flush_layout(page);
         }
@@ -940,7 +948,9 @@ impl Engine {
             if !page.incr.has_containers {
                 return;
             }
-            let found = collect_containers(&page.layout.root);
+            let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let root_style = page.doc.html_element().and_then(|h| page.styles.get(h).cloned());
+            let found = collect_containers(&page.layout.root, root_style.as_deref());
             if *page.state.containers == found {
                 return;
             }
@@ -1400,12 +1410,33 @@ fn se_state_differs(se: &StyleEngine, state: &rabbithole_css::MatchState) -> boo
 }
 
 /// The query containers of a layout tree with their content-box sizes.
-fn collect_containers(root: &rabbithole_layout::LayoutBox) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
+fn collect_containers(
+    root: &rabbithole_layout::LayoutBox,
+    root_style: Option<&rabbithole_style::ComputedStyle>,
+) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
+    use rabbithole_css::container::{ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
     let mut stack = vec![root];
+    // `ch`, `ex` and `ic` come in em: container queries want px.
+    let units = |s: &rabbithole_style::ComputedStyle| {
+        let (ch, ex, ic) = rabbithole_style::values::font_units(s);
+        (ch * s.font_size, ex * s.font_size, ic * s.font_size, 0.7 * s.font_size, s.line_height_px())
+    };
+    let (root_fs, root_units) = match root_style {
+        Some(s) => (s.font_size, units(s)),
+        None => (16.0, (8.0, 8.0, 16.0, 11.2, 18.0)),
+    };
     while let Some(b) = stack.pop() {
         let s = &b.style;
-        if s.container_inline {
+        // (Size containment, hence a size container, does not apply to
+        // tables and their internal boxes.)
+        let table_like = matches!(
+            s.display,
+            rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable | rabbithole_style::Display::TableCell | rabbithole_style::Display::TableRow
+                | rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup
+                | rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup
+        );
+        if (s.container_inline && !table_like) || s.container_scroll_state {
             if let Some(n) = b.node {
                 // Vertical subtrees are laid out transposed (logical
                 // width = inline size).
@@ -1415,13 +1446,48 @@ fn collect_containers(root: &rabbithole_layout::LayoutBox) -> HashMap<NodeId, ra
                 if !s.container_size {
                     if s.writing_mode.is_vertical() { width = 0.0 } else { height = 0.0 }
                 }
-                out.entry(n).or_insert_with(|| rabbithole_css::container::ContainerInfo {
+                let (ch, ex, ic, cap, lh) = units(s);
+                let scroll_state = s.container_scroll_state.then(|| {
+                    use rabbithole_style::{Direction, WritingMode};
+                    let rtl = s.direction == Direction::Rtl;
+                    let (bs, be, is, ie) = match s.writing_mode {
+                        WritingMode::HorizontalTb => (0, 2, 3, 1),
+                        WritingMode::VerticalRl => (1, 3, 0, 2),
+                        WritingMode::VerticalLr => (3, 1, 0, 2),
+                        WritingMode::SidewaysLr => (3, 1, 2, 0),
+                    };
+                    let (is, ie) = if rtl { (ie, is) } else { (is, ie) };
+                    let mut info = ScrollInfo { logical: [bs, be, is, ie], ..Default::default() };
+                    if b.scroll_container {
+                        let p = b.padding_rect();
+                        let area = super::scrolling_area(b);
+                        let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
+                        let (ox, oy) = b.scroll_offset;
+                        info.scrollable = [oy > 0.5, ox < max.0 - 0.5 && max.0 > 0.5, oy < max.1 - 0.5 && max.1 > 0.5, ox > 0.5];
+                        info.scrolled = [oy > 0.5, ox < max.0 - 0.5 && ox > 0.5, oy < max.1 - 0.5 && oy > 0.5, ox > 0.5];
+                    }
+                    info
+                });
+                out.entry(n).or_insert_with(|| ContainerInfo {
                     width,
                     height,
                     both_axes: s.container_size,
                     vertical: s.writing_mode.is_vertical(),
                     names: s.container_names.as_deref().cloned().unwrap_or_default(),
                     font_size: s.font_size,
+                    no_size: !s.container_inline || table_like,
+                    ex,
+                    ch,
+                    ic,
+                    cap,
+                    lh,
+                    root_font_size: root_fs,
+                    root_ch: root_units.0,
+                    root_ex: root_units.1,
+                    root_ic: root_units.2,
+                    root_cap: root_units.3,
+                    root_lh: root_units.4,
+                    scroll_state,
                 });
             }
         }

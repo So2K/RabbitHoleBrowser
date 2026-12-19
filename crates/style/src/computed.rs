@@ -404,6 +404,32 @@ pub enum Display {
 }
 
 impl Display {
+    /// The keyword the box kind serializes to.
+    pub fn keyword(&self) -> &'static str {
+        match self {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
+            Display::Table => "table",
+            Display::InlineTable => "inline-table",
+            Display::TableRow => "table-row",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableHeaderGroup => "table-header-group",
+            Display::TableFooterGroup => "table-footer-group",
+            Display::TableCell => "table-cell",
+            Display::TableCaption => "table-caption",
+            Display::TableColumn => "table-column",
+            Display::TableColumnGroup => "table-column-group",
+            Display::FlowRoot => "flow-root",
+            Display::Contents => "contents",
+        }
+    }
     pub fn is_none(&self) -> bool {
         matches!(self, Display::None)
     }
@@ -429,7 +455,13 @@ pub enum ReadingFlow {
     Normal,
     SourceOrder,
     FlexFlow,
+    FlexVisual,
     GridOrder,
+    GridRows,
+    GridColumns,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 impl ReadingFlow {
@@ -439,6 +471,12 @@ impl ReadingFlow {
             "source-order" => Self::SourceOrder,
             "flex-flow" => Self::FlexFlow,
             "grid-order" => Self::GridOrder,
+            "flex-visual" => Self::FlexVisual,
+            "grid-rows" => Self::GridRows,
+            "grid-columns" => Self::GridColumns,
+            "grid-lanes-flow" => Self::GridLanesFlow,
+            "grid-lanes-track" => Self::GridLanesTrack,
+            "grid-lanes-order" => Self::GridLanesOrder,
             _ => return None,
         })
     }
@@ -449,6 +487,12 @@ impl ReadingFlow {
             Self::SourceOrder => "source-order",
             Self::FlexFlow => "flex-flow",
             Self::GridOrder => "grid-order",
+            Self::FlexVisual => "flex-visual",
+            Self::GridRows => "grid-rows",
+            Self::GridColumns => "grid-columns",
+            Self::GridLanesFlow => "grid-lanes-flow",
+            Self::GridLanesTrack => "grid-lanes-track",
+            Self::GridLanesOrder => "grid-lanes-order",
         }
     }
 
@@ -457,8 +501,8 @@ impl ReadingFlow {
             Self::Normal => false,
             Self::SourceOrder => matches!(display, Display::Block | Display::InlineBlock | Display::FlowRoot |
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid),
-            Self::FlexFlow => matches!(display, Display::Flex | Display::InlineFlex),
-            Self::GridOrder => matches!(display, Display::Grid | Display::InlineGrid),
+            Self::FlexFlow | Self::FlexVisual => matches!(display, Display::Flex | Display::InlineFlex),
+            Self::GridOrder | Self::GridRows | Self::GridColumns | Self::GridLanesFlow | Self::GridLanesTrack | Self::GridLanesOrder => matches!(display, Display::Grid | Display::InlineGrid),
         }
     }
 }
@@ -524,17 +568,72 @@ pub enum WhiteSpace {
     PreWrap,
     PreLine,
     BreakSpaces,
+    /// `white-space: preserve-breaks nowrap`.
+    PreLineNowrap,
+    /// `white-space: break-spaces nowrap`.
+    BreakSpacesNowrap,
+}
+
+impl ComputedStyle {
+    /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
+    /// value) and derive the layout keyword.
+    pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
+        if let Some(c) = collapse {
+            self.ws_collapse = c;
+        }
+        if let Some(n) = nowrap {
+            self.ws_nowrap = n;
+        }
+        self.white_space = WhiteSpace::from_parts(self.ws_collapse, self.ws_nowrap);
+    }
 }
 
 impl WhiteSpace {
+    /// The layout keyword for a `white-space-collapse` (0 collapse, 1
+    /// preserve, 2 preserve-breaks, 3 break-spaces) and `text-wrap-mode`
+    /// pair.
+    pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
+        match (collapse, nowrap) {
+            (0 | 4, false) => WhiteSpace::Normal,
+            (0 | 4, true) => WhiteSpace::Nowrap,
+            // `discard` lays out as collapse and `preserve-spaces` as preserve.
+            (1 | 5, false) => WhiteSpace::PreWrap,
+            (2, false) => WhiteSpace::PreLine,
+            (3, false) => WhiteSpace::BreakSpaces,
+            (2, true) => WhiteSpace::PreLineNowrap,
+            (3, true) => WhiteSpace::BreakSpacesNowrap,
+            _ => WhiteSpace::Pre,
+        }
+    }
+    /// The `(white-space-collapse, nowrap)` pair of a `white-space` keyword.
+    pub fn parts(self) -> (u8, bool) {
+        match self {
+            WhiteSpace::Normal => (0, false),
+            WhiteSpace::Nowrap => (0, true),
+            WhiteSpace::Pre => (1, true),
+            WhiteSpace::PreWrap => (1, false),
+            WhiteSpace::PreLine => (2, false),
+            WhiteSpace::BreakSpaces => (3, false),
+            WhiteSpace::PreLineNowrap => (2, true),
+            WhiteSpace::BreakSpacesNowrap => (3, true),
+        }
+    }
+    /// `break-spaces` collapse, with either wrap mode.
+    pub fn is_break_spaces(&self) -> bool {
+        matches!(self, WhiteSpace::BreakSpaces | WhiteSpace::BreakSpacesNowrap)
+    }
+    /// `preserve-breaks` collapse, with either wrap mode.
+    pub fn is_pre_line(&self) -> bool {
+        matches!(self, WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
+    }
     pub fn collapses(&self) -> bool {
-        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
+        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
     }
     pub fn wraps(&self) -> bool {
         matches!(self, WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
     }
     pub fn preserves_newlines(&self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces | WhiteSpace::PreLineNowrap | WhiteSpace::BreakSpacesNowrap)
     }
 }
 
@@ -560,6 +659,51 @@ pub enum ListStyleType {
     Armenian,
     LowerArmenian,
     Georgian,
+    /// A counter style by name (kept in [`ComputedStyle::list_style_name`]).
+    Named,
+    /// A `<string>` marker (kept in [`ComputedStyle::list_style_name`]).
+    Str,
+}
+
+impl ListStyleType {
+    /// The counter style name of a predefined type.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            ListStyleType::None => "none",
+            ListStyleType::Disc => "disc",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+            ListStyleType::DecimalLeadingZero => "decimal-leading-zero",
+            ListStyleType::LowerAlpha => "lower-alpha",
+            ListStyleType::UpperAlpha => "upper-alpha",
+            ListStyleType::LowerRoman => "lower-roman",
+            ListStyleType::UpperRoman => "upper-roman",
+            ListStyleType::LowerGreek => "lower-greek",
+            ListStyleType::Armenian => "armenian",
+            ListStyleType::LowerArmenian => "lower-armenian",
+            ListStyleType::Georgian => "georgian",
+            ListStyleType::Named | ListStyleType::Str => "decimal",
+        }
+    }
+}
+
+/// A counter style as `counter()` / `counters()` name it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CounterStyleRef {
+    Type(ListStyleType),
+    Named(String),
+    /// `symbols(<system>? <symbol>+)`.
+    Symbols(String, Vec<String>),
+}
+
+/// One `counter-reset` entry: `name value?` or `reversed(name) value?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterReset {
+    pub name: String,
+    /// The initial value (`None`: omitted).
+    pub value: Option<i32>,
+    pub reversed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1393,6 +1537,9 @@ pub struct RareProps {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// `list-style-type`: the counter style name or the marker string when
+    /// the type is `Named` / `Str`.
+    pub list_style_name: Option<std::rc::Rc<str>>,
     /// `font-palette`: `None` = `normal`, else the keyword or palette name
     /// as written.
     pub font_palette: Option<std::rc::Rc<str>>,
@@ -1405,6 +1552,9 @@ pub struct RareMore {
     /// selection): `Some(None)` for the bare keyword, else its angle in
     /// degrees.
     pub font_oblique: Option<Option<f32>>,
+    /// `font-family` including its generic keywords (the family list used
+    /// for selection leaves them out); `None` when the list has none.
+    pub font_generics: Option<std::rc::Rc<[String]>>,
     /// Inherited keyword properties (see `props::keyword_props`): index
     /// and computed value, for those not at their initial value.
     pub keywords: Vec<(u8, std::rc::Rc<str>)>,
@@ -1412,7 +1562,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, keywords: Vec::new() }
+        RareMore { list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1554,6 +1704,11 @@ impl RareProps {
         self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
     }
 
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.more.as_ref()?.list_style_name.as_ref()
+    }
+
     /// `font-palette` (`None` = `normal`).
     pub fn font_palette(&self) -> Option<&std::rc::Rc<str>> {
         self.more.as_ref()?.font_palette.as_ref()
@@ -1567,6 +1722,11 @@ impl RareProps {
     /// `hyphenate-limit-lines` (`None` = `no-limit`).
     pub fn hyphenate_limit_lines(&self) -> Option<u32> {
         self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The whole `font-family` list when it names a generic family.
+    pub fn font_generics(&self) -> Option<&[String]> {
+        self.more.as_ref()?.font_generics.as_deref()
     }
 
     /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
@@ -1603,6 +1763,27 @@ impl ComputedStyle {
     }
 
     /// Change the rare properties (copied when shared).
+    /// Set `list-style-type` (with the name or string of `Named` / `Str`).
+    pub fn set_list_style_type(&mut self, t: ListStyleType, name: Option<std::rc::Rc<str>>) {
+        self.list_style_type = t;
+        if name.is_some() || self.rare.as_ref().is_some_and(|r| r.list_style_name().is_some()) {
+            self.rare_mut().set_more(|m| m.list_style_name = name);
+        }
+    }
+
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.rare.as_ref()?.list_style_name()
+    }
+
+    /// The `list-style-type` as a counter style reference.
+    pub fn list_style_ref(&self) -> CounterStyleRef {
+        match (self.list_style_type, self.list_style_name()) {
+            (ListStyleType::Named, Some(n)) => CounterStyleRef::Named(n.to_string()),
+            (t, _) => CounterStyleRef::Type(t),
+        }
+    }
+
     pub fn rare_mut(&mut self) -> &mut RareProps {
         std::rc::Rc::make_mut(self.rare.get_or_insert_with(Default::default))
     }
@@ -2046,9 +2227,9 @@ pub enum ContentItem {
     /// `attr(name)`
     Attr(String),
     /// `counter(name, style)`
-    Counter(String, ListStyleType),
+    Counter(String, CounterStyleRef),
     /// `counters(name, separator, style)`
-    Counters(String, String, ListStyleType),
+    Counters(String, String, CounterStyleRef),
     OpenQuote,
     CloseQuote,
     NoOpenQuote,
@@ -2312,6 +2493,11 @@ pub struct ComputedStyle {
     /// bit 2 `hanging`.
     pub text_indent_flags: u8,
     pub white_space: WhiteSpace,
+    /// `white-space-collapse` (inherited): 0 collapse, 1 preserve, 2
+    /// preserve-breaks, 3 break-spaces. `white_space` is derived from this and
+    /// `ws_nowrap` (`text-wrap-mode: nowrap`).
+    pub ws_collapse: u8,
+    pub ws_nowrap: bool,
     pub vertical_align: VerticalAlign,
 
     pub list_style_type: ListStyleType,
@@ -2522,8 +2708,8 @@ pub struct ComputedStyle {
     pub mix_blend_mode: u8,
     /// `isolation: isolate`.
     pub isolate: bool,
-    /// `text-wrap-style: balance` (inherited).
-    pub text_wrap_balance: bool,
+    /// `text-wrap-style` (inherited): 0 auto, 1 balance, 2 stable, 3 pretty.
+    pub text_wrap_style: u8,
     /// `text-autospace` adds space between ideographs and other letters
     /// or digits (inherited; off unless specified).
     pub text_autospace: bool,
@@ -2570,6 +2756,8 @@ pub struct ComputedStyle {
     pub line_clamp: Option<u32>,
     /// `content-visibility: hidden`: the contents are not rendered.
     pub content_visibility_hidden: bool,
+    /// `content-visibility: auto`.
+    pub content_visibility_auto: bool,
     /// The containment bits (1 paint, 2 layout, 4 size) that
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
@@ -2601,11 +2789,17 @@ pub struct ComputedStyle {
     /// `display: run-in` (computed as `block`): the box becomes the first
     /// inline box of the block that follows it, when there is one.
     pub run_in: bool,
+    /// The canonical `display` keywords when they say more than `display`
+    /// does (`flow-root list-item`, `ruby-base`, `run-in flex`), with the
+    /// `display` they were computed for: used only while it still matches.
+    pub display_text: Option<(Display, &'static str)>,
     /// `container-type: size`: a size container, which is size-contained.
     pub container_size: bool,
     /// `container-type: inline-size` or `size`: a query container (and
     /// inline-size contained).
     pub container_inline: bool,
+    /// `container-type: scroll-state`: a scroll-state query container.
+    pub container_scroll_state: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -2685,8 +2879,9 @@ pub struct ComputedStyle {
 
     // ---- generated content & counters
     pub content: Content,
-    pub counter_reset: Vec<(String, i32)>,
+    pub counter_reset: Vec<CounterReset>,
     pub counter_increment: Vec<(String, i32)>,
+    pub counter_set: Vec<(String, i32)>,
     pub quotes: Vec<(String, String)>,
     /// Rarely used properties (`None`: all initial), shared between styles.
     pub rare: Option<std::rc::Rc<RareProps>>,
@@ -2805,6 +3000,8 @@ impl ComputedStyle {
             text_indent: Length::ZERO,
             text_indent_flags: 0,
             white_space: WhiteSpace::Normal,
+            ws_collapse: 0,
+            ws_nowrap: false,
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -2922,7 +3119,7 @@ impl ComputedStyle {
             break_inside: 0,
             orphans: 2,
             widows: 2,
-            text_wrap_balance: false,
+            text_wrap_style: 0,
             text_autospace: false,
             wrap_inside_avoid: false,
             font_synthesis_style: true,
@@ -2942,6 +3139,7 @@ impl ComputedStyle {
             tab_size_length: false,
             line_clamp: None,
             content_visibility_hidden: false,
+            content_visibility_auto: false,
             cv_contain: 0,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
@@ -2955,8 +3153,10 @@ impl ComputedStyle {
             current_color_deps: None,
             contain_style: false,
             run_in: false,
+            display_text: None,
             container_size: false,
             container_inline: false,
+            container_scroll_state: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
@@ -2991,6 +3191,7 @@ impl ComputedStyle {
             content: Content::Normal,
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
+            counter_set: Vec::new(),
             quotes: Vec::new(),
             rare: None,
             pointer_events: PointerEvents::Auto,
@@ -3066,7 +3267,7 @@ impl ComputedStyle {
             text_emphasis_over: parent.text_emphasis_over,
             text_emphasis_right: parent.text_emphasis_right,
             ruby_under: parent.ruby_under,
-            text_wrap_balance: parent.text_wrap_balance,
+            text_wrap_style: parent.text_wrap_style,
             text_autospace: parent.text_autospace,
             font_synthesis_style: parent.font_synthesis_style,
             font_synthesis_small_caps: parent.font_synthesis_small_caps,
@@ -3078,6 +3279,8 @@ impl ComputedStyle {
             text_indent: parent.text_indent,
             text_indent_flags: parent.text_indent_flags,
             white_space: parent.white_space,
+            ws_collapse: parent.ws_collapse,
+            ws_nowrap: parent.ws_nowrap,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             list_style_image: parent.list_style_image.clone(),
@@ -3173,7 +3376,7 @@ impl ComputedStyle {
             && self.text_emphasis_over == o.text_emphasis_over
             && self.text_emphasis_right == o.text_emphasis_right
             && self.ruby_under == o.ruby_under
-            && self.text_wrap_balance == o.text_wrap_balance
+            && self.text_wrap_style == o.text_wrap_style
             && self.text_autospace == o.text_autospace
             && self.font_synthesis_style == o.font_synthesis_style
             && self.font_synthesis_small_caps == o.font_synthesis_small_caps
@@ -3185,6 +3388,8 @@ impl ComputedStyle {
             && self.text_indent == o.text_indent
             && self.text_indent_flags == o.text_indent_flags
             && self.white_space == o.white_space
+            && self.ws_collapse == o.ws_collapse
+            && self.ws_nowrap == o.ws_nowrap
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
             && self.visibility == o.visibility

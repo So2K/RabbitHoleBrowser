@@ -52,13 +52,45 @@ pub fn script_fallback_families(ch: char) -> &'static [&'static str] {
 
 /// Platform default candidates for the generic families.
 fn generic_candidates(name: &str) -> Option<&'static [&'static str]> {
-    generic_candidates_for(name, cfg!(target_os = "android"))
+    let platform = if cfg!(target_os = "android") {
+        Platform::Android
+    } else if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else {
+        Platform::Linux
+    };
+    generic_candidates_for(name, platform)
+}
+
+/// The platform whose generic family mapping applies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Platform {
+    Android,
+    Windows,
+    Mac,
+    Linux,
 }
 
 /// [`generic_candidates`] for Android (`android`, the Chrome-on-Android
 /// mapping of the stock fonts) or for the desktop platforms.
-fn generic_candidates_for(name: &str, android: bool) -> Option<&'static [&'static str]> {
-    if android {
+fn generic_candidates_for(name: &str, platform: Platform) -> Option<&'static [&'static str]> {
+    // Chrome's own defaults: `sans-serif` is Arial on Windows and Helvetica
+    // on macOS (only `system-ui` and friends are the UI font).
+    match (platform, name) {
+        (Platform::Windows, "sans-serif") => return Some(&["Arial", "Liberation Sans", "Noto Sans", "Segoe UI", "DejaVu Sans", "Helvetica"]),
+        (Platform::Mac, "sans-serif") => return Some(&["Helvetica", "Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans"]),
+        (Platform::Linux, "sans-serif") => return Some(&["Arial", "Liberation Sans", "Noto Sans", "DejaVu Sans", "Helvetica", "Cantarell", "Ubuntu", "Roboto"]),
+        (Platform::Windows, "serif") => return Some(&["Times New Roman", "Liberation Serif", "Noto Serif", "Georgia", "DejaVu Serif"]),
+        (Platform::Mac, "serif") => return Some(&["Times", "Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif"]),
+        (Platform::Linux, "serif") => return Some(&["Times New Roman", "Liberation Serif", "Noto Serif", "DejaVu Serif", "Georgia", "Times"]),
+        (Platform::Windows, "monospace") => return Some(&["Consolas", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
+        (Platform::Mac, "monospace") => return Some(&["Menlo", "Courier", "Courier New", "Liberation Mono", "Noto Sans Mono", "DejaVu Sans Mono"]),
+        (Platform::Linux, "monospace") => return Some(&["Liberation Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Courier New", "Consolas", "Menlo"]),
+        _ => {}
+    }
+    if platform == Platform::Android {
         match name {
             "sans-serif" | "system-ui" | "ui-sans-serif" | "-apple-system" | "fantasy" => return Some(&["Roboto", "Noto Sans", "Droid Sans", "DejaVu Sans"]),
             "cursive" => return Some(&["Dancing Script", "Roboto", "DejaVu Sans"]),
@@ -464,30 +496,39 @@ pub fn decode_font_container(data: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod generic_candidate_tests {
-    use super::generic_candidates_for;
+    use super::{generic_candidates_for, Platform};
 
     #[test]
     fn android_generics_use_the_stock_fonts() {
         for n in ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system"] {
-            assert_eq!(generic_candidates_for(n, true).unwrap()[0], "Roboto", "{n}");
+            assert_eq!(generic_candidates_for(n, Platform::Android).unwrap()[0], "Roboto", "{n}");
         }
-        assert_eq!(generic_candidates_for("serif", true).unwrap()[0], "Noto Serif");
-        let mono = generic_candidates_for("monospace", true).unwrap();
+        assert_eq!(generic_candidates_for("serif", Platform::Android).unwrap()[0], "Noto Serif");
+        let mono = generic_candidates_for("monospace", Platform::Android).unwrap();
         assert_eq!(mono[0], "Droid Sans Mono");
         assert!(mono.contains(&"Cutive Mono"));
-        assert_eq!(generic_candidates_for("emoji", true).unwrap()[0], "Noto Color Emoji");
-        assert_eq!(generic_candidates_for("math", true), generic_candidates_for("math", false));
-        assert!(generic_candidates_for("bogus", true).is_none());
+        assert_eq!(generic_candidates_for("emoji", Platform::Android).unwrap()[0], "Noto Color Emoji");
+        assert_eq!(generic_candidates_for("math", Platform::Android), generic_candidates_for("math", Platform::Linux));
+        assert!(generic_candidates_for("bogus", Platform::Android).is_none());
     }
 
     #[test]
-    fn desktop_generics_are_unchanged() {
-        let sans: &[&str] = &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"];
-        for n in ["sans-serif", "system-ui", "ui-sans-serif", "-apple-system", "cursive", "fantasy"] {
-            assert_eq!(generic_candidates_for(n, false), Some(sans), "{n}");
+    fn desktop_generics_follow_chrome_per_platform() {
+        let ui: &[&str] = &["Segoe UI", "Helvetica Neue", "Helvetica", "Arial", "Noto Sans", "Liberation Sans", "DejaVu Sans", "Cantarell", "Ubuntu", "Roboto"];
+        for p in [Platform::Windows, Platform::Mac, Platform::Linux] {
+            for n in ["system-ui", "ui-sans-serif", "-apple-system", "cursive", "fantasy"] {
+                assert_eq!(generic_candidates_for(n, p), Some(ui), "{n} {p:?}");
+            }
         }
-        assert_eq!(generic_candidates_for("serif", false), Some(&["Times New Roman", "Georgia", "Times", "Noto Serif", "Liberation Serif", "DejaVu Serif"][..]));
-        assert_eq!(generic_candidates_for("monospace", false), Some(&["Consolas", "Menlo", "Cascadia Mono", "SF Mono", "Courier New", "Noto Sans Mono", "Liberation Mono", "DejaVu Sans Mono"][..]));
-        assert_eq!(generic_candidates_for("emoji", false), Some(&["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Noto Emoji"][..]));
+        let first = |n: &str, p| generic_candidates_for(n, p).unwrap()[0];
+        assert_eq!(first("sans-serif", Platform::Windows), "Arial");
+        assert_eq!(first("sans-serif", Platform::Mac), "Helvetica");
+        assert_eq!(first("sans-serif", Platform::Linux), "Arial");
+        assert!(generic_candidates_for("sans-serif", Platform::Linux).unwrap().contains(&"DejaVu Sans"));
+        assert_eq!(first("serif", Platform::Windows), "Times New Roman");
+        assert_eq!(first("serif", Platform::Mac), "Times");
+        assert_eq!(first("monospace", Platform::Windows), "Consolas");
+        assert_eq!(first("monospace", Platform::Mac), "Menlo");
+        assert_eq!(generic_candidates_for("emoji", Platform::Linux), Some(&["Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", "Noto Emoji"][..]));
     }
 }

@@ -1326,12 +1326,12 @@ impl StyleEngine {
     /// it is not set or is invalid at computed-value time.
     pub fn custom_property(&self, node: rabbithole_dom::NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         let vars = self.vars.get(node)?.as_ref()?;
-        crate::cascade::substitute_vars(vars.get(name)?, vars, 0)
+        crate::cascade::resolve_custom_property(name, vars)
     }
 
     pub fn pseudo_custom_property(&self, node: NodeId, pseudo: rabbithole_css::PseudoElement, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         if let Some((_, vars)) = self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == pseudo)) {
-            return crate::cascade::substitute_vars(vars.get(name)?, vars, 0);
+            return crate::cascade::resolve_custom_property(name, vars);
         }
         self.custom_property(node, name)
     }
@@ -1447,6 +1447,17 @@ impl StyleEngine {
         // Shared styles depend on `@font-feature-values`.
         self.share.clear();
         tree.font_faces = collect_font_faces(author, &self.env, opts);
+        for sheet in author {
+            let mut rules = Vec::new();
+            sheet.counter_styles(&self.env, &mut rules);
+            for (name, decls) in rules {
+                if crate::counter_style::name_allowed(name) {
+                    if let Some(r) = crate::counter_style::parse_rule(name, decls) {
+                        tree.counter_styles.insert(name.to_string(), Rc::new(r));
+                    }
+                }
+            }
+        }
         tree.color_profiles = crate::color_profile::collect(author, &self.env, opts);
         self.color_profiles = Rc::new(tree.color_profiles.iter().cloned().collect());
         let mut fv: std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>> = std::collections::HashMap::new();
@@ -2107,6 +2118,11 @@ impl StyleEngine {
                     }
                     root_fs = out.style.font_size;
                     tree.root_font_size = root_fs;
+                }
+                // Container queries by name (and style queries) of the whole
+                // subtree select among the ancestors' names.
+                if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
                 }
                 let style = match &old {
                     Some(o) if Rc::ptr_eq(o, &out.style) || **o == *out.style => o.clone(),
