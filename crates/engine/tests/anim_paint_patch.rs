@@ -154,3 +154,39 @@ fn a_distant_animated_element_matches_full_layout_after_scrolling_to_it() {
         assert_eq!(extent(&p), initial);
     }
 }
+
+#[test]
+fn animated_overflow_includes_descendant_transforms_and_line_fragments() {
+    for content in ["<aside></aside>", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"] {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}section{{width:300px;height:155px;overflow:auto}}\
+            main{{width:80px;height:70px;white-space:nowrap;animation:move 20s linear infinite}}\
+            aside{{width:80px;height:40px;transform:translateX(210px)}}\
+            @keyframes move{{0%,10%,90%,100%{{transform:translateX(1px)}}40%,65%{{transform:translateX(41px)}}}}\
+            </style><section><main>{content}</main></section>"
+        );
+        let mut e = Engine::new_bundled_fonts_only();
+        let mut p = e.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
+        let parent = p.doc.find_element("section").unwrap();
+        let width = |p: &rabbithole_engine::Page| p.layout.box_of(&p.doc, parent).unwrap().scroll_width;
+        e.tick(&mut p);
+        e.present(&mut p);
+        let before = width(&p);
+        for seconds in [10, 9] {
+            e.start -= Duration::from_secs(seconds);
+            e.tick(&mut p);
+            e.present(&mut p);
+            let actual = width(&p);
+            if content.starts_with("<aside") {
+                assert_eq!(e.scroll_at(&mut p, 120.0, 98.0, 80.0, 0.0), seconds == 10);
+                let x = e.element_scroll(&p, parent).unwrap().0.0;
+                assert_eq!(x, if seconds == 10 { 31.0 } else { 0.0 });
+                e.set_element_scroll(&mut p, parent, 0.0, 0.0);
+            }
+            p.incr.invalidate_layout();
+            e.present(&mut p);
+            assert_eq!(actual, width(&p), "content {content} after {seconds}s");
+            if seconds == 10 { assert!(actual > before); } else { assert_eq!(actual, before); }
+        }
+    }
+}

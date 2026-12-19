@@ -1699,31 +1699,26 @@ impl LayoutTree {
         self.box_and_coordinates(doc, node).and_then(|(_, m)| m).is_some_and(|m| m[0].abs() < 0.5 && m[1].abs() > 0.5)
     }
 
-    /// Give `node`'s box the style `new` without laying out again, when the
-    /// two styles differ only in `transform` and `opacity` and nothing that
-    /// layout reads can change: the box keeps (or has not) a transform and a
-    /// stacking context, every transform is 2D, and the transformed subtree
-    /// cannot change the scrollable overflow of any ancestor. Returns
-    /// false (the tree untouched) otherwise; the
-    /// caller then lays out as for any style change. Only a repaint is due
-    /// after a true.
+    /// Update a 2D transform or opacity in place when the box keeps its
+    /// containing block and stacking context and its motion cannot change
+    /// scrollable overflow. Return true when only a repaint is needed.
+    /// On failure the tree is untouched and the caller runs normal layout.
     pub fn patch_paint_style(&mut self, doc: &rabbithole_dom::Document, node: NodeId, new: &Rc<ComputedStyle>) -> bool {
         /// Boxes of a subtree checked at most (a large animated subtree lays out).
         const MAX_SUBTREE: usize = 512;
-        fn extent(b: &LayoutBox, r: &mut Rect, left: &mut usize) -> bool {
+        fn can_move(b: &LayoutBox, left: &mut usize) -> bool {
             // Anchor queries use the transformed bounds of the anchor,
             // including transforms on its ancestors. A dependent box may
             // live outside this subtree even when no overflow changes.
             if b.style.anchor_names.is_some() {
                 return false;
             }
-            *r = r.union(&b.rect);
             for c in &b.children {
                 if *left == 0 {
                     return false;
                 }
                 *left -= 1;
-                if !extent(c, r, left) {
+                if !can_move(c, left) {
                     return false;
                 }
             }
@@ -1733,14 +1728,12 @@ impl LayoutTree {
         if path.is_empty() {
             return false;
         }
-        let mut ancestors: Vec<Rect> = Vec::with_capacity(path.len());
         let mut parent = &self.root;
         let mut b = parent;
         for &i in &path {
             if b.style.has_transform() || b.wm_transform.is_some() {
                 return false;
             }
-            ancestors.push(b.rect);
             parent = b;
             b = &b.children[i];
         }
@@ -1760,38 +1753,31 @@ impl LayoutTree {
         if same != *old {
             return false;
         }
-        let mut sub = b.rect;
-        let mut left = MAX_SUBTREE;
+        // A higher ancestor can be empty or viewport-sized even when the
+        // child is inside its parent. The parent already contributes its
+        // padding box to the scrolling area, except where a negative margin
+        // cuts it short. Check the actual overflow before and after the
+        // change, including line fragments and transformed descendants.
+        let area = parent.padding_rect().intersect(&parent.margin_rect());
+        let covered = |b: &LayoutBox| {
+            let r = crate::block::transformed_overflow(b);
+            r.x >= area.x && r.y >= area.y && r.right() <= area.right() && r.bottom() <= area.bottom()
+        };
         let transform_changed = old.transform != new.transform;
-        if transform_changed && !extent(b, &mut sub, &mut left) {
+        let mut left = MAX_SUBTREE;
+        if transform_changed && (!old.has_transform() || parent.scroll_offset != (0.0, 0.0)
+            || area.is_empty() || !can_move(b, &mut left) || !covered(b))
+        {
             return false;
         }
-        let parent_area = (parent.scroll_offset == (0.0, 0.0) && old.has_transform())
-            .then(|| parent.content_rect.intersect(&parent.margin_rect()));
-        let before = b.transformed_bounds(sub);
         let mut b = &mut self.root;
         for &i in &path {
             b = &mut b.children[i];
         }
         b.style = new.clone();
-        if transform_changed {
-            let all = before.union(&b.transformed_bounds(sub));
-            let inside = |r: &Rect, a: &Rect| r.x >= a.x && r.y >= a.y && r.right() <= a.right() && r.bottom() <= a.bottom();
-            if !ancestors.iter().all(|a| inside(&all, a)) {
-                // A higher ancestor can be empty or viewport-sized even
-                // when the transformed child is fully inside its parent.
-                // The parent already contributes its content area to
-                // scrolling bounds, except where a negative margin cuts
-                // it short. In this case check both actual contributions
-                // (including line fragments and transformed descendants).
-                let covered = |b: &LayoutBox| parent_area.is_some_and(|a| !a.is_empty() && inside(&crate::block::transformed_overflow(b), &a));
-                let now = covered(b);
-                b.style = old;
-                if !now || !covered(b) {
-                    return false;
-                }
-                b.style = new.clone();
-            }
+        if transform_changed && !covered(b) {
+            b.style = old;
+            return false;
         }
         true
     }

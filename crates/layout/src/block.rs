@@ -3533,7 +3533,11 @@ pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
 /// for absolute and fixed descendants. The two walks account for the
 /// margins of deeper boxes differently.
 pub(crate) fn transformed_overflow(b: &LayoutBox) -> Rect {
-    content_bounds(b).union(&content_bounds_scoped(b, true, true, false, MarginArea::Exact))
+    // Keep the transformed border itself even for boxes that clip both
+    // axes and stop the overflow walk at their untransformed border.
+    b.transformed_bounds(b.rect)
+        .union(&content_bounds(b))
+        .union(&content_bounds_scoped(b, true, true, false, MarginArea::Exact))
 }
 
 /// Is `c` in flow, or an out-of-flow box whose containing block is inside
