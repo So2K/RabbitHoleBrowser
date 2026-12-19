@@ -41,8 +41,8 @@ pub(crate) struct ColPiece {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ColumnGroups {
     Rows(ColRows),
-    /// Breaks propagated from the outer edges of flex lines.
-    Flex(FlexBreaks),
+    /// Breaks propagated from flex lines and gaps within that flow.
+    Flex(FlexBreaks, Vec<FlexGap>),
 }
 
 impl LayoutBox {
@@ -53,12 +53,19 @@ impl LayoutBox {
         }
     }
 
+    fn flex_gap_before(&self, item: usize) -> Option<(f32, f32)> {
+        let ColumnGroups::Flex(_, gaps) = self.column_groups.as_deref()? else { return None };
+        let gap = &gaps[gaps.binary_search_by_key(&item, |g| g.item).ok()?];
+        let bottom = self.content_rect.y + gap.end;
+        Some((bottom - gap.size, bottom))
+    }
+
     fn breaks(&self) -> FlexBreaks {
         let mut edges = FlexBreaks {
             before: BreakBetween::of(self.style.break_before),
             after: BreakBetween::of(self.style.break_after),
         };
-        if let Some(ColumnGroups::Flex(lines)) = self.column_groups.as_deref() {
+        if let Some(ColumnGroups::Flex(lines, _)) = self.column_groups.as_deref() {
             edges.before = edges.before.max(lines.before);
             edges.after = edges.after.max(lines.after);
         }
@@ -190,6 +197,8 @@ fn sliceable_flex(c: &LayoutBox) -> bool {
             && matches!(item.kind, BoxKind::Block | BoxKind::AnonymousBlock)
             && matches!(item.formatting, Formatting::Block | Formatting::Inline | Formatting::Flex)
             && can_fragment(item)
+            // Trimming a nested gap could change only this branch.
+            && !matches!(item.column_groups.as_deref(), Some(ColumnGroups::Flex(_, gaps)) if !gaps.is_empty())
             && item.lines.is_empty()
             && (item.content_rect.h > EPS || item.rect.h <= EPS)
             && !mc::is_forced_break(s.break_before)
@@ -326,6 +335,15 @@ impl BreakBetween {
     }
 }
 
+/// A gap in block progression, including distributed space. The end
+/// is relative to the flex content box so translations preserve it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FlexGap {
+    pub item: usize,
+    pub end: f32,
+    pub size: f32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FlexBreaks {
     before: BreakBetween,
@@ -351,8 +369,9 @@ impl FlexBreaks {
         }
     }
 
-    pub(crate) fn store(self, b: &mut LayoutBox) {
-        b.column_groups = (self != Self::default()).then(|| Box::new(ColumnGroups::Flex(self)));
+    pub(crate) fn store(self, b: &mut LayoutBox, mut gaps: Vec<FlexGap>) {
+        gaps.sort_unstable_by_key(|g| g.item);
+        b.column_groups = (self != Self::default() || !gaps.is_empty()).then(|| Box::new(ColumnGroups::Flex(self, gaps)));
     }
 }
 
@@ -375,6 +394,8 @@ enum Ev {
     End { bottom: f32, edge: bool, last: u32 },
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
+    /// A flex gap, truncated at the first fragmentainer boundary.
+    Gap { top: f32, bottom: f32 },
     /// A spanner (`column-span: all`): ends a column set. `h` is its height
     /// laid out across the container, `delta` how much taller that is than
     /// in the flow.
@@ -385,7 +406,7 @@ impl Ev {
     fn top(&self) -> Option<f32> {
         match *self {
             Ev::Start { top, .. } | Ev::Leaf { top, .. } | Ev::Span { top, .. } => Some(top),
-            Ev::End { .. } => None,
+            Ev::End { .. } | Ev::Gap { .. } => None,
         }
     }
 }
@@ -543,6 +564,9 @@ impl Collector {
         let mut prev = NONE;
         let mut previous = BreakBetween::Auto;
         for i in child_order(b) {
+            if let Some((top, bottom)) = b.flex_gap_before(i) {
+                self.push(Ev::Gap { top, bottom });
+            }
             let c = &b.children[i];
             if c.clamped || crate::table::is_column(c) {
                 continue;
@@ -771,6 +795,18 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         }
         match evs[i] {
             Ev::Span { .. } => {}
+            Ev::Gap { top, bottom } => {
+                // A gutter belongs to the preceding fragment. If it
+                // reaches the end of the column, discard the remainder
+                // before considering any break on the following item.
+                let end = g.end(g.end_column(top + off));
+                let amount = end - (bottom + off);
+                if amount < -EPS {
+                    struts[i] += amount;
+                    pushes.push((i, i, amount));
+                    off += amount;
+                }
+            }
             Ev::End { bottom, edge: true, last } if last != NONE && force_at == usize::MAX => {
                 // The block-end border and padding go with the last child.
                 let bt = bottom + off;
@@ -1185,6 +1221,9 @@ impl Mover<'_> {
     fn block(&mut self, b: &mut LayoutBox) {
         let mut overflow = None;
         for i in child_order(b) {
+            if b.flex_gap_before(i).is_some() {
+                self.next();
+            }
             let c = &mut b.children[i];
             if c.clamped || crate::table::is_column(c) {
                 continue;

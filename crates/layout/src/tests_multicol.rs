@@ -395,3 +395,44 @@ fn a_placeholder_after_a_monolithic_overflow_stays_in_its_column() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 0.0, 100.0, 25.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(110.0, 5.0, 20.0, 10.0));
 }
+
+#[test]
+fn a_wrapped_row_gap_is_truncated_once_for_all_of_its_items() {
+    // At 80px only the first 20px of a gap larger than a column fit.
+    // The aligned item starts lower and must not consume the gap again.
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto">
+        <div id=f style="display:flex; flex-wrap:wrap; row-gap:175px">
+            <div style="width:60px; height:80px"></div><div style="width:40px"></div>
+            <div id=a style="width:40px; height:20px; align-self:end"></div><div id=b style="width:60px; height:50px"></div>
+        </div><div id=c style="height:25px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(110.0, 0.0, 100.0, 50.0)]);
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(110.0, 30.0, 40.0, 20.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 60.0, 50.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(110.0, 50.0, 100.0, 25.0));
+}
+
+#[test]
+fn column_flex_gaps_follow_flex_order_and_keep_space_in_the_same_column() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column-reverse; gap:20px">
+            <div id=c style="height:25px"></div>
+            <div id=b style="height:20px"></div>
+            <div id=a style="height:50px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 0.0, 100.0, 50.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(0.0, 70.0, 100.0, 20.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 0.0, 100.0, 25.0));
+}
+
+#[test]
+fn a_gap_starting_at_a_column_end_is_entirely_discarded() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column; row-gap:15px">
+            <div style="height:100px"></div>
+            <div id=b style="height:40px; break-before:column"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 40.0));
+}
