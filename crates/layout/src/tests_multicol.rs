@@ -215,8 +215,6 @@ fn flex_and_grid_containers_that_cannot_be_split_cleanly_stay_whole() {
         r#"<div id=f style="display:grid"><div style="columns:2; height:60px"></div><div style="height:80px"></div></div>"#,
         // a forced break at the start propagates to the container
         r#"<div id=f style="display:flex; flex-direction:column"><div><div style="height:60px; break-before:column"></div></div><div style="height:80px"></div></div>"#,
-        // a bottom margin sticking out of the container
-        r#"<div id=f style="display:flex; flex-direction:column"><div style="height:60px"></div><div style="height:80px; margin-bottom:50px"></div></div>"#,
     ];
     for c in cases {
         let fx = Fx::new(&format!(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">{c}</div>"#));
@@ -854,4 +852,67 @@ fn an_empty_flex_item_at_the_end_does_not_add_a_column_rule() {
         <div style="height:100px"></div><div style="display:flex"><div></div></div></div>"#);
     let tree = fx.layout();
     assert!(fx.find(&tree, "mc").col_rules.is_none());
+}
+
+#[test]
+fn an_enclosed_trailing_margin_moves_with_the_last_flex_item() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:50px"></div><div id=b style="height:60px; margin-bottom:20px; break-inside:avoid"></div>
+        </div><div id=c style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 60.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 80.0, 100.0, 20.0));
+}
+
+#[test]
+fn an_auto_height_flex_box_fragments_with_its_final_margin() {
+    // The second item crosses the column boundary. Its remaining
+    // 40px and the 50px margin both fit in the second fragment.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div id=f style="display:flex; flex-direction:column">
+            <div style="height:60px"></div><div id=b style="height:80px; margin-bottom:50px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, 90.0)]);
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 60.0, 100.0, 40.0), Rect::new(100.0, 0.0, 100.0, 40.0)]);
+}
+
+#[test]
+fn an_enclosed_flex_margin_advances_the_next_sibling() {
+    for (first, last, margin, y) in [(60, 80, 50, 90.0), (50, 60, 20, 30.0)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div id=f style="display:flex; flex-direction:column">
+                <div style="height:{first}px"></div><div style="height:{last}px; margin-bottom:{margin}px"></div>
+            </div><div id=next style="height:10px"></div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, y)]);
+        assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, y, 100.0, 10.0));
+    }
+}
+
+#[test]
+fn a_trailing_margin_outside_a_definite_flex_box_does_not_extend_it() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div id=f style="display:flex; flex-direction:column; height:140px">
+            <div style="flex:none; height:60px"></div><div id=b style="flex:none; height:80px; margin-bottom:50px"></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, 40.0)]);
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 60.0, 100.0, 40.0), Rect::new(100.0, 0.0, 100.0, 40.0)]);
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 40.0, 100.0, 10.0));
+}
+
+#[test]
+fn an_oversized_final_margin_does_not_consume_another_column() {
+    for (height, margin) in [(50, 150), (100, 25)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div id=f style="display:flex; flex-direction:column">
+                <div style="height:0"></div><div style="height:{height}px; margin-bottom:{margin}px"></div>
+            </div><div id=next style="height:10px"></div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "f"), Rect::new(0.0, 0.0, 100.0, (height + margin) as f32));
+        assert!(fx.pieces(&tree, "f").is_empty());
+        assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 0.0, 100.0, 10.0));
+    }
 }

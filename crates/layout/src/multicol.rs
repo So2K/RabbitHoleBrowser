@@ -339,11 +339,31 @@ fn starts_with_forced_break(c: &LayoutBox) -> bool {
 /// Does the last in-flow item end with a bottom margin that sticks out of
 /// the container (it would have to be truncated at a break)?
 fn ends_with_margin(c: &LayoutBox) -> bool {
-    child_order(c).into_iter().rev().map(|i| &c.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|last| {
-        // A resolved auto margin belongs to the alignment area.
-        last.margin.bottom > EPS && !(c.formatting == Formatting::Flex && last.style.margin.bottom.is_auto()
-            && last.margin_rect().bottom() <= c.content_rect.bottom() + EPS)
-    })
+    let Some(last) = child_order(c).into_iter().rev().map(|i| &c.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped) else { return false };
+    if last.margin.bottom <= EPS {
+        return false;
+    }
+    if c.formatting != Formatting::Flex {
+        return true;
+    }
+    // A definite container keeps its size and resolved auto margins
+    // belong to the alignment area. Otherwise account for the final
+    // margin explicitly, as a gap after the last item.
+    c.style.height.resolve_definite(None).is_none()
+        && !last.style.margin.bottom.is_auto() && flex_trailing_margin(c).is_none()
+}
+
+/// The final flex margin contributes to the container's auto height
+/// only as far as the column containing the preceding border edge.
+fn flex_trailing_margin(c: &LayoutBox) -> Option<(f32, f32)> {
+    if c.formatting != Formatting::Flex || !c.style.height.is_auto() || c.flex_order().is_some() {
+        return None;
+    }
+    let bottom = c.content_rect.bottom();
+    let last = c.children.iter().filter(|i| i.flow == Flow::InFlow && !i.clamped)
+        .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))?;
+    (!last.style.margin.bottom.is_auto() && last.margin.bottom > EPS && (last.margin_rect().bottom() - bottom).abs() <= EPS)
+        .then_some((last.rect.bottom(), bottom))
 }
 
 /// The order in which the children of `b` are met down the flow: document
@@ -765,6 +785,9 @@ impl Collector {
             self.end_row(row);
         } else if b.flex_order().is_some() {
             self.push(Ev::Resume { start, previous: NONE, reserve: None });
+        }
+        if let Some((top, bottom)) = flex_trailing_margin(b) {
+            self.push(Ev::Gap { top, bottom });
         }
     }
 }
@@ -1552,6 +1575,7 @@ impl Mover<'_> {
     fn block(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
         let mut overflow = None;
         let mut preceding_end = None;
+        let trailing_margin = flex_trailing_margin(b);
         let mut overflows = Vec::new();
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
@@ -1638,6 +1662,15 @@ impl Mover<'_> {
             self.end_row();
         } else if b.flex_order().is_some() {
             self.next();
+        }
+        if let Some((top, bottom)) = trailing_margin {
+            let before = self.off;
+            self.next();
+            // The margin stops advancing flow at the boundary, but
+            // the box still paints to its own unfragmented bottom.
+            if self.off < before - EPS {
+                overflows.push((top + before, bottom + before));
+            }
         }
         // An automatic height can grow. Wait until all in-flow
         // children are placed to resolve bottom and flex alignment.
