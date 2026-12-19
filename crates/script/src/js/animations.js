@@ -1164,7 +1164,10 @@
   function playStateOf(a) {
     const st = a[S];
     const ct = currentTimeOf(a);
-    if (ct === null && !st.pendingTask && st.startTime === null) return 'idle';
+    if (ct === null && !st.pendingTask && st.startTime === null) {
+      // A CSS animation on an inactive scroll / view timeline waits for it to become active.
+      return st.cssTl && st.autoAlign && st.holdTime === null ? 'running' : 'idle';
+    }
     if (st.cssPending) return 'running';
     if (st.pendingTask === 'pause' || (st.startTime === null && st.pendingTask !== 'play')) return 'paused';
     const rate = st.pendingRate !== null ? st.pendingRate : st.rate;
@@ -1436,7 +1439,7 @@
     const e = a[S].effect;
     if (!e) return false;
     const r = effectState(a);
-    if (!r || r.phase === 'idle') return false;
+    if (!r || r.phase === 'idle') return !!(a[S].cssTl && a[S].autoAlign && currentTimeOf(a) === null && playStateOf(a) === 'running');
     if (r.activeTime !== null) return true;
     const rate = a[S].rate;
     if (r.phase === 'before' && rate > 0) return true;

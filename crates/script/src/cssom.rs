@@ -2146,8 +2146,32 @@ fn might_use_custom_function(value: &str) -> bool {
     })
 }
 
+/// `value` with the blocks still open at its end closed (css-syntax: the end
+/// of the input closes them), so that what is stored re-parses the same.
+fn close_open_blocks(value: &str) -> Option<String> {
+    use rabbithole_css::Token;
+    if !value.contains(['(', '[', '{']) {
+        return None;
+    }
+    let mut stack = Vec::new();
+    for t in rabbithole_css::Tokenizer::tokenize(value) {
+        match t {
+            Token::OpenParen | Token::Function(_) => stack.push(')'),
+            Token::OpenBracket => stack.push(']'),
+            Token::OpenBrace => stack.push('}'),
+            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    (!stack.is_empty()).then(|| value.chars().chain(stack.into_iter().rev()).collect())
+}
+
 fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let value = value.trim();
+    let closed = close_open_blocks(value);
+    let value = closed.as_deref().unwrap_or(value);
     if prop == "all" && !value.is_empty() && rabbithole_style::cascade::supports_declaration("all", &rabbithole_css::Tokenizer::tokenize(value)) == Some(false) {
         return;
     }

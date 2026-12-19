@@ -947,7 +947,21 @@ impl Engine {
         // Scroll-driven animations follow the geometry just laid out (a
         // patched style needs one more layout; a few rounds at most).
         for _ in 0..3 {
-            if !page.anim.has_timelines() || !self.sample_timelines_now(page) {
+            if !page.anim.has_timelines() {
+                break;
+            }
+            if !page.anim.tl_frame {
+                // Running timelines are sampled by the next frame, not by a
+                // flush a script asked for (only new ones are); a changed
+                // layout makes that frame due.
+                if page.anim.tl_layouts() != page.incr.stats.layout_full + page.incr.stats.layout_incremental {
+                    page.anim.tl_pending = true;
+                }
+                if !page.anim.has_fresh_tl() {
+                    break;
+                }
+            }
+            if !self.sample_timelines_now(page) {
                 break;
             }
             self.flush_layout_containers(page);
