@@ -1675,6 +1675,43 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn container_and_contain_values_validate_and_serialize() {
+    use crate::props::{effects::contain_specified, misc::container_specified};
+    let t = |s: &str| rabbithole_css::Tokenizer::tokenize(s);
+    assert_eq!(container_specified("container-type", &t("scroll-state inline-size")).as_deref(), Some("inline-size scroll-state"));
+    assert_eq!(container_specified("container-type", &t("size")).as_deref(), Some("size"));
+    assert!(container_specified("container-type", &t("block-size")).is_none());
+    assert!(container_specified("container-type", &t("normal size")).is_none());
+    assert!(container_specified("container-type", &t("size inline-size")).is_none());
+    assert!(container_specified("container-type", &t("scroll-state scroll-state")).is_none());
+    assert_eq!(container_specified("container-name", &t("foo bar")).as_deref(), Some("foo bar"));
+    assert!(container_specified("container-name", &t("foo, bar")).is_none());
+    assert!(container_specified("container-name", &t("none none")).is_none());
+    assert!(container_specified("container-name", &t("\"foo\"")).is_none());
+    assert!(container_specified("container-name", &t("DEFAULT")).is_none());
+    assert_eq!(container_specified("container-name", &t("\\!escaped")).as_deref(), Some("\\!escaped"));
+    assert_eq!(container_specified("container", &t("foo / normal")).as_deref(), Some("foo"));
+    assert_eq!(container_specified("container", &t("FOO/size")).as_deref(), Some("FOO / size"));
+    assert_eq!(container_specified("container", &t("none / inline-size")).as_deref(), Some("none / inline-size"));
+    assert!(container_specified("container", &t("a / b")).is_none());
+    assert_eq!(contain_specified(&t("layout paint style size")).as_deref(), Some("size layout style paint"));
+    assert_eq!(contain_specified(&t("layout inline-size")).as_deref(), Some("inline-size layout"));
+    assert_eq!(contain_specified(&t("strict")).as_deref(), Some("strict"));
+    for bad in ["auto", "layout layout", "strict layout", "none strict", "size inline-size", "paint content"] {
+        assert!(contain_specified(&t(bad)).is_none(), "{bad}");
+    }
+    // A scroll-state container is a query container for layout to measure.
+    let doc = rabbithole_html::parse("<div style=\"container-type: scroll-state; contain: size layout size\"></div>");
+    let sheets: Vec<rabbithole_css::Stylesheet> = Vec::new();
+    let tree = style_tree(&doc, &sheets, &env());
+    let div = style_of(&doc, &tree, "div");
+    assert!(div.container_scroll_state);
+    assert!(!div.container_inline);
+    // (The invalid `contain` is dropped.)
+    assert!(!div.contain_size);
+}
+
+#[test]
 fn legacy_webkit_aliases_cascade_as_the_standard_property() {
     let s = one("-webkit-padding-before: 3px; -webkit-padding-end: 4px; -webkit-margin-start: 5px; -webkit-margin-after: 6px");
     assert_eq!(s.padding.top, Length::Px(3.0));

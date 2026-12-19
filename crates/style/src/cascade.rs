@@ -916,6 +916,8 @@ struct ShareKey {
     slot: Option<PseudoElement>,
     presentational: usize,
     style_attr: usize,
+    /// What `cq*` units resolve against (bits of the width and height).
+    cq: (u32, u32),
     /// Matched rules: (index identity, rule) pairs.
     rules: Vec<(usize, u32)>,
 }
@@ -966,7 +968,9 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
     fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
         let s = self.styles.get(n)?.as_ref()?;
-        Some((s.container_size || s.container_inline, s.display == Display::Inline))
+        let table_like = matches!(s.display, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
+        // (Tables and their parts are containers that cannot be queried.)
+        Some((s.container_size || s.container_inline, table_like || matches!(s.display, Display::Inline | Display::None | Display::Contents)))
     }
 
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
@@ -976,6 +980,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
         Self::same_query_value(a, b)
+    }
+
+    fn substitute(&self, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        let vars = self.vars.get(n)?.as_ref()?;
+        substitute_vars(value, vars, 0)
     }
 }
 
@@ -1137,7 +1146,9 @@ pub(crate) fn compute_element<'a>(
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
     let share = if need_attrs || scoped_rules { None } else { share };
+    let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
+        cq: (cq_w.to_bits(), cq_h.to_bits()),
         parent: Rc::as_ptr(parent) as usize,
         vars: Rc::as_ptr(parent_vars) as usize,
         root_fs: root_font_size.to_bits(),
@@ -1157,7 +1168,6 @@ pub(crate) fn compute_element<'a>(
             return out;
         }
     }
-    let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     crate::values::set_container_unit_basis(cq_w, cq_h);
     let out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     if let (Some(cache), Some(k)) = (share, key) {
@@ -1595,6 +1605,11 @@ fn cascade_matched(
             continue;
         }
         let root_fs = if is_root { out.style.font_size } else { root_font_size };
+        // (The element itself is the container its pseudo-elements query.)
+        if !opts.state.containers.is_empty() {
+            let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, opts.state, env);
+            crate::values::set_container_unit_basis(w, h);
+        }
         let vars = custom_properties(&decls, &out.vars, None, functions.as_ref(), true);
         if !Rc::ptr_eq(&vars, &out.vars) {
             out.pseudo_vars.push((which, vars.clone()));
@@ -3892,7 +3907,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.tab_size = from.tab_size;
             to.tab_size_length = from.tab_size_length;
         }
-        "content-visibility" => to.content_visibility_hidden = from.content_visibility_hidden,
+        "content-visibility" => {
+            to.content_visibility_hidden = from.content_visibility_hidden;
+            to.content_visibility_auto = from.content_visibility_auto;
+        }
         "overflow-anchor" => to.overflow_anchor_none = from.overflow_anchor_none,
         "overscroll-behavior" => {
             to.overscroll_x = from.overscroll_x;
@@ -3906,6 +3924,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             if prop != "container-name" {
                 to.container_size = from.container_size;
                 to.container_inline = from.container_inline;
+                to.container_scroll_state = from.container_scroll_state;
             }
             if prop != "container-type" {
                 to.container_names = from.container_names.clone();
@@ -5876,6 +5895,15 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
+    }
+    if name == "contain" {
+        return Some(props::effects::contain_specified(value).is_some());
+    }
+    if name == "content-visibility" {
+        return Some(matches!(values::components(value).as_slice(), [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "visible" | "auto" | "hidden"))));
+    }
+    if matches!(name, "container" | "container-name" | "container-type") {
+        return Some(props::misc::container_specified(name, value).is_some());
     }
     if name == "display" {
         return Some(display_specified(value).is_some());

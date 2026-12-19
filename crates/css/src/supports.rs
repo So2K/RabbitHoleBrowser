@@ -305,8 +305,10 @@ fn at_rule_supported(toks: &[Token]) -> bool {
     match toks {
         [Token::AtKeyword(k)] => matches!(
             k.to_ascii_lowercase().as_str(),
-            "media" | "supports" | "import" | "namespace" | "charset" | "font-face" | "keyframes" | "-webkit-keyframes" | "layer"
+            "media" | "supports" | "import" | "namespace" | "font-face" | "keyframes" | "-webkit-keyframes" | "layer"
                 | "container" | "scope" | "page" | "property" | "font-feature-values" | "counter-style" | "starting-style" | "position-try"
+                // The feature value blocks nested in `@font-feature-values`.
+                | "swash" | "stylistic" | "ornaments" | "annotation" | "styleset" | "character-variant" | "font-palette-values"
         ),
         _ => false,
     }
@@ -357,5 +359,7 @@ mod tests {
         assert!(ok("at-rule(@supports) and at-rule( @media )"));
         assert!(ok("at-rule(@support\\73)"));
         assert!(!ok("at-rule(@foo)"));
+        assert!(ok("at-rule(@swash)"));
+        assert!(!ok("at-rule(@charset)"));
     }
 }
