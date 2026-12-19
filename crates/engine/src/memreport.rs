@@ -206,6 +206,7 @@ fn tab_json(label: &str, url: &str, c: &census::PageCensus) -> Value {
         "layout": {"boxes": c.layout_boxes, "bytes": c.layout_bytes, "inline_items": c.layout_items, "lines": c.layout_lines},
         "display_list": {"items": c.display_items, "bytes": c.display_bytes, "hit_bytes": c.display_hit_bytes},
         "images": {"count": c.memory.images, "pixel_bytes": c.memory.image_bytes, "animation_frame_bytes": c.memory.anim_bytes,
+                   "detached_source_bytes": c.memory.detached_image_bytes,
                    "background_images": c.background_images, "background_image_bytes": c.background_image_bytes},
         "sizes": {"css_rule": std::mem::size_of::<rabbithole_css::Rule>(), "css_style_rule": std::mem::size_of::<rabbithole_css::StyleRule>(), "css_selector": std::mem::size_of::<rabbithole_css::Selector>(), "css_compound": std::mem::size_of::<rabbithole_css::selector::Compound>(), "css_pseudo": std::mem::size_of::<rabbithole_css::selector::Pseudo>(), "css_attr_selector": std::mem::size_of::<rabbithole_css::selector::AttrSelector>(), "css_declaration": std::mem::size_of::<rabbithole_css::Declaration>(), "css_token": std::mem::size_of::<rabbithole_css::Token>(), "dom_node": c.size_dom_node, "computed_style": c.size_computed_style, "layout_box": c.size_layout_box, "display_item": c.size_display_item},
     })

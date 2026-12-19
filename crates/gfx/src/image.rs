@@ -56,6 +56,18 @@ pub struct ImageSource {
     pub full_height: u32,
 }
 
+impl ImageSource {
+    /// Recover a still after discarding its decoded pixels. The same bytes
+    /// can have different natural dimensions on two srcset elements.
+    pub fn decode(self: &Arc<Self>, natural_width: u32, natural_height: u32) -> Option<Image> {
+        let mut full = Image::decode(&self.bytes)?;
+        full.natural_width = natural_width;
+        full.natural_height = natural_height;
+        full.source = Some(self.clone());
+        (full.width == self.full_width && full.height == self.full_height).then_some(full)
+    }
+}
+
 impl std::fmt::Debug for ImageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "ImageSource({} bytes, {}x{})", self.bytes.len(), self.full_width, self.full_height)
@@ -522,12 +534,7 @@ impl Image {
 
     /// Decode the kept bytes again at full size (natural size kept).
     pub fn decode_again(&self) -> Option<Image> {
-        let src = self.source.as_ref()?;
-        let mut full = Image::decode(&src.bytes)?;
-        full.natural_width = self.natural_width;
-        full.natural_height = self.natural_height;
-        full.source = self.source.clone();
-        (full.width == src.full_width && full.height == src.full_height).then_some(full)
+        self.source.as_ref()?.decode(self.natural_width, self.natural_height)
     }
 
     /// Box-filtered copy at `nw`×`nh` pixels (natural size preserved).

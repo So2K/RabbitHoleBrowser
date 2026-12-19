@@ -64,6 +64,22 @@ does not make it flip. Images that are animated, painted by a fixed box, scaled
 or filtered, or read by a script (canvas `drawImage`, `createImageBitmap`,
 WebGL) keep their pixels.
 
+## Removing an image
+
+When an `<img>` leaves the document, a large still that can be decoded
+again releases its reference to the pixel buffer. This also applies if
+the request finishes after removal. The page keeps the encoded bytes,
+the natural dimensions and a weak reference to the decode. The cache and
+other users of the same pixels retain their normal lifetimes. The page
+memory report includes those retained sources in the image byte count
+and reports their contribution separately as `detached_source_bytes`.
+
+Reinserting the element restores the image before layout, including for
+synchronous geometry reads. Reading its pixels into a canvas also works
+after eviction. Both operations use the original bytes without another
+request or load event. Elements created off the tree as preloads and
+images pinned by script pixel reads keep their current behavior.
+
 ## Switches
 
 - `RH_NO_IMAGE_DEFER=1`: no deferral and no dropping (the old behaviour:

@@ -121,7 +121,7 @@ impl PageCensus {
         ));
         v.push(format!("layout boxes={} bytes={} items={} lines={} (LayoutBox={}B)", self.layout_boxes, self.layout_bytes, self.layout_items, self.layout_lines, self.size_layout_box));
         v.push(format!("display items={} bytes={} hit_bytes={} (DisplayItem={}B)", self.display_items, self.display_bytes, self.display_hit_bytes, self.size_display_item));
-        v.push(format!("images n={} pixel_bytes={} anim_bytes={}", self.memory.images, self.memory.image_bytes, self.memory.anim_bytes));
+        v.push(format!("images n={} pixel_bytes={} anim_bytes={} detached_source_bytes={}", self.memory.images, self.memory.image_bytes, self.memory.anim_bytes, self.memory.detached_image_bytes));
         v
     }
 

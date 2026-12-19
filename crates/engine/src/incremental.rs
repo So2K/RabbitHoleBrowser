@@ -1028,6 +1028,7 @@ impl Engine {
 
     fn flush_layout_once(&self, page: &mut Page) {
         self.flush_style(page);
+        self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
