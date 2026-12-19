@@ -111,6 +111,14 @@ impl RangedSource {
         self.lock().have.clone()
     }
 
+    /// Inspect contiguous bytes already downloaded at `pos`, without copying
+    /// the media or treating holes in a ranged download as zeroes.
+    pub(crate) fn with_buffered<T>(&self, pos: u64, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let st = self.lock();
+        let end = has(&st.have, pos)?;
+        Some(read(&st.data[pos as usize..end as usize]))
+    }
+
     pub fn complete(&self) -> bool {
         self.lock().complete
     }

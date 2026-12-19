@@ -7,6 +7,7 @@
 
 use crate::audio::AudioSink;
 use crate::decode::{Decoder, Pcm};
+use crate::demux::mp4::CompositionTimes;
 use crate::demux::TrackInfo;
 use crate::mse::MseHandle;
 use crate::source::{ByteFetcher, RangedSource};
@@ -23,7 +24,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
 /// Where the media data comes from.
 pub enum PlayerSource {
@@ -474,6 +475,16 @@ fn push_pcm(shared: &Shared, pts: f64, mut pcm: Pcm, from: f64) -> bool {
 
 // ------------------------------------------------------------ direct files
 
+fn file_video_times(tb: Option<TimeBase>, composition: Option<&CompositionTimes>, raw: i64) -> (f64, f64) {
+    let seconds = |ticks: i64| tb.and_then(|tb| tb.calc_time(ticks.into())).map(secs).unwrap_or(0.0);
+    if let Some((pts, dts)) = composition.and_then(|c| c.timestamps(raw)) {
+        (seconds(pts), seconds(dts))
+    } else {
+        let pts = seconds(raw);
+        (pts, pts)
+    }
+}
+
 fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: bool) {
     *shared.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(src.clone());
     let mut hint = Hint::new();
@@ -515,6 +526,11 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported video track ({vcodec})"));
         return;
     }
+    let composition = if vtx.is_some() && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
+        video_id.and_then(|id| CompositionTimes::read(&src, id))
+    } else {
+        None
+    };
     let mut decoder = audio.and_then(|t| t.codec_params.as_ref()?.audio()).and_then(|a| Decoder::new(a).ok());
     let audio_id = audio.map(|t| t.id);
     let time_base = audio.and_then(|t| t.time_base);
@@ -665,14 +681,14 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                             shared.fail(ERR_DECODE, "video sample exceeds the decoder limit".into());
                             return;
                         }
-                        let pts = video_tb.and_then(|tb| tb.calc_time(p.pts)).map(secs).unwrap_or(0.0);
+                        let (pts, dts) = file_video_times(video_tb, composition.as_ref(), p.pts.get());
                         if infer_video_duration {
                             let span = video_tb.and_then(|tb| tb.calc_duration(p.dur)).map(secs).unwrap_or(0.0);
                             // B pictures can be read after a later presentation time.
                             video_end = video_end.max(pts + span);
                         }
                         let key = crate::video::is_key(&vcodec, &p.data);
-                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts: pts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
+                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
                     }
                     continue;
                 }

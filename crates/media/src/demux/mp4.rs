@@ -75,21 +75,134 @@ fn box_header(b: &[u8]) -> Option<([u8; 4], Option<u64>, usize)> {
 }
 
 /// Children of a fully buffered container box payload.
-fn boxes(mut b: &[u8]) -> Vec<([u8; 4], &[u8])> {
-    let mut out = Vec::new();
-    while let Some((ty, size, hl)) = box_header(b) {
-        let size = size.unwrap_or(b.len() as u64);
-        if size < hl as u64 || size > b.len() as u64 {
-            break;
-        }
-        out.push((ty, &b[hl..size as usize]));
-        b = &b[size as usize..];
-    }
-    out
+fn boxes(mut b: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
+    std::iter::from_fn(move || {
+        let (ty, size, hl) = box_header(b)?;
+        let size = usize::try_from(size.unwrap_or(b.len() as u64)).ok()?;
+        let body = b.get(hl..size)?;
+        b = &b[size..];
+        Some((ty, body))
+    })
 }
 
 fn find<'a>(b: &'a [u8], ty: &[u8; 4]) -> Option<&'a [u8]> {
-    boxes(b).into_iter().find(|(t, _)| t == ty).map(|(_, d)| d)
+    boxes(b).find(|(t, _)| t == ty).map(|(_, d)| d)
+}
+
+/// Start of the first non-empty edit, in media ticks (e.g. encoder delay).
+fn edit_offset(trak: &[u8]) -> i64 {
+    let Some(elst) = find(trak, b"edts").and_then(|e| find(e, b"elst")).filter(|e| e.len() >= 8) else { return 0 };
+    let wide = elst[0] == 1;
+    for edit in elst[8..].chunks_exact(if wide { 20 } else { 12 }).take(be32(elst, 4) as usize) {
+        let media_time = if wide { be64(edit, 8) as i64 } else { be32(edit, 4) as i32 as i64 };
+        if media_time >= 0 {
+            return media_time;
+        }
+    }
+    0
+}
+
+/// Symphonia 0.6.1 returns the unedited decode timestamp as packet PTS
+/// for MP4. Join the progressive track's stts and ctts runs once, keeping
+/// only the exclusive decode-time end and composition offset of each run.
+pub(crate) struct CompositionTimes {
+    runs: Vec<(i64, i64)>,
+    edit: i64,
+}
+
+impl CompositionTimes {
+    pub(crate) fn read(src: &crate::source::RangedSource, track_id: u32) -> Option<Self> {
+        // The probe has traversed these headers. Skip mdat by its declared
+        // length, including for a trailing moov with a gap in the download.
+        let mut pos = 0;
+        while let Some((ty, Some(size), hl)) = src.with_buffered(pos, box_header)? {
+            if size < hl as u64 {
+                return None;
+            }
+            if &ty == b"moov" {
+                let size = usize::try_from(size).ok()?;
+                if let Some(times) = src.with_buffered(pos, |b| b.get(hl..size).map(|m| Self::parse(m, track_id)))? {
+                    return times;
+                }
+                // A seekable probe may have skipped a large ctts. Fill this
+                // metadata gap only, using a separate interruptible cursor.
+                use std::io::{Read, Seek, SeekFrom};
+                if size > 16 << 20 {
+                    return None;
+                }
+                let mut reader = src.reader();
+                reader.seek(SeekFrom::Start(pos.checked_add(hl as u64)?)).ok()?;
+                let mut body = vec![0; size - hl];
+                reader.read_exact(&mut body).ok()?;
+                return Self::parse(&body, track_id);
+            }
+            pos = pos.checked_add(size)?;
+        }
+        None
+    }
+
+    fn parse(moov: &[u8], track_id: u32) -> Option<Self> {
+        fn entries(table: &[u8]) -> Option<std::slice::ChunksExact<'_, u8>> {
+            let data = table.get(8..)?;
+            let n = be32(table, 4) as usize;
+            if n == 0 || n > 1 << 20 {
+                return None;
+            }
+            Some(data.get(..n * 8)?.chunks_exact(8))
+        }
+
+        let (_, trak) = boxes(moov).find(|(ty, trak)| {
+            ty == b"trak" && find(trak, b"tkhd").is_some_and(|t| {
+                let at = if t.first() == Some(&1) { 20 } else { 12 };
+                t.len() >= at + 4 && be32(t, at) == track_id
+            })
+        })?;
+        let mdia = find(trak, b"mdia")?;
+        let stbl = find(find(mdia, b"minf")?, b"stbl")?;
+        let ctts = find(stbl, b"ctts")?;
+        let stts = find(stbl, b"stts")?;
+        let offsets = entries(ctts)?;
+        let mut durations = entries(stts)?;
+        if ctts[0] > 1 || stts[0] != 0 {
+            return None;
+        }
+        let mut runs = Vec::with_capacity(offsets.len());
+        let (mut left, mut step, mut end) = (0, 0i64, 0i64);
+        for run in offsets {
+            let mut count = be32(run, 0);
+            if count == 0 {
+                return None;
+            }
+            while count > 0 {
+                if left == 0 {
+                    let duration = durations.next()?;
+                    left = be32(duration, 0);
+                    step = be32(duration, 4) as i64;
+                    if left == 0 || step == 0 {
+                        return None;
+                    }
+                }
+                let n = count.min(left);
+                end = end.checked_add(step.checked_mul(n as i64)?)?;
+                left -= n;
+                count -= n;
+            }
+            let offset = be32(run, 4);
+            runs.push((end, if ctts[0] == 1 { offset as i32 as i64 } else { offset as i64 }));
+        }
+        if left != 0 || durations.len() != 0 {
+            return None;
+        }
+        Some(Self { runs, edit: edit_offset(trak) })
+    }
+
+    /// Stateless lookup also works after a seek or a reopened demuxer.
+    pub(crate) fn timestamps(&self, raw: i64) -> Option<(i64, i64)> {
+        let i = self.runs.partition_point(|&(end, _)| end <= raw);
+        let dts = raw.checked_sub(self.edit)?;
+        let pts = dts.checked_add(self.runs.get(i)?.1)?;
+        Some((pts, dts))
+    }
 }
 
 /// MPEG-4 descriptor length (up to 4 bytes of 7 bits).
@@ -189,9 +302,9 @@ fn parse_sample_entry(t: &mut TrackInfo, stsd: &[u8]) {
         }
         78
     };
-    let kids = if body.len() > child_start { boxes(&body[child_start..]) } else { Vec::new() };
+    let kids = body.get(child_start..).unwrap_or_default();
     if t.encrypted {
-        if let Some((_, sinf)) = kids.iter().find(|(k, _)| k == b"sinf") {
+        if let Some(sinf) = find(kids, b"sinf") {
             if let Some(frma) = find(sinf, b"frma") {
                 if frma.len() >= 4 {
                     fourcc = [frma[0], frma[1], frma[2], frma[3]];
@@ -217,7 +330,7 @@ fn parse_sample_entry(t: &mut TrackInfo, stsd: &[u8]) {
     if t.codec.is_empty() {
         t.codec = String::from_utf8_lossy(&fourcc).into_owned();
     }
-    for (k, d) in kids {
+    for (k, d) in boxes(kids) {
         match &k {
             b"esds" => {
                 if let Some((oti, dsi)) = parse_esds(d) {
@@ -310,34 +423,7 @@ impl Mp4Parser {
                 _ => TrackKind::Other,
             };
             st.kind = Some(kind);
-            // Edit list: a single entry with a positive media_time shifts
-            // presentation (AAC / Opus priming).
-            if let Some(elst) = find(trak, b"edts").and_then(|e| find(e, b"elst")) {
-                if elst.len() >= 8 {
-                    let v = elst[0];
-                    let count = be32(elst, 4);
-                    let mut pos = 8;
-                    for _ in 0..count {
-                        let (seg_dur, media_time) = if v == 1 {
-                            if elst.len() < pos + 20 {
-                                break;
-                            }
-                            (be64(elst, pos), be64(elst, pos + 8) as i64)
-                        } else {
-                            if elst.len() < pos + 12 {
-                                break;
-                            }
-                            (be32(elst, pos) as u64, be32(elst, pos + 4) as i32 as i64)
-                        };
-                        pos += if v == 1 { 20 } else { 12 };
-                        if media_time >= 0 {
-                            st.edit_offset = media_time;
-                            break;
-                        }
-                        let _ = seg_dur;
-                    }
-                }
-            }
+            st.edit_offset = edit_offset(trak);
             let mut info = TrackInfo::new(st.id as u64, kind);
             if let Some(stsd) = find(mdia, b"minf").and_then(|m| find(m, b"stbl")).and_then(|s| find(s, b"stsd")) {
                 parse_sample_entry(&mut info, stsd);

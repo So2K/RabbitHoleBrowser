@@ -20,6 +20,74 @@ fn wait_for(p: &Player, secs: f64, what: &str, f: impl Fn(&Status) -> bool) -> S
     }
 }
 
+/// Four one-byte samples. The media data precedes the movie metadata so
+/// looking up composition times has to skip it without moving the demuxer.
+fn progressive_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32) -> RangedSource {
+    use crate::demux::mp4::build::{bx, full};
+    fn words(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+    let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
+    let mdat = bx(b"mdat", &[0, 2, 1, 3]);
+    let stbl = bx(b"stbl", &[
+        full(b"stsd", 0, 0, &[words(&[1]), bx(b"avc1", &[0; 78])].concat()),
+        full(b"stts", 0, 0, &words(stts)),
+        full(b"ctts", version, 0, &words(ctts)),
+        full(b"stsc", 0, 0, &words(&[1, 1, 4, 1])),
+        full(b"stsz", 0, 0, &words(&[1, 4])),
+        full(b"stco", 0, 0, &words(&[1, ftyp.len() as u32 + 8])),
+    ].concat());
+    let mdia = bx(b"mdia", &[
+        full(b"mdhd", 0, 0, &words(&[0, 0, 1000, 160, 0])),
+        full(b"hdlr", 0, 0, &[&[0; 4][..], b"vide", &[0; 13]].concat()),
+        bx(b"minf", &stbl),
+    ].concat());
+    let tkhd = full(b"tkhd", 0, 3, &[words(&[0, 0, 7, 0, 160]), vec![0; 60]].concat());
+    let edts = bx(b"edts", &full(b"elst", 0, 0, &words(&[1, 160, edit, 65536])));
+    let trak = bx(b"trak", &[tkhd, edts, mdia].concat());
+    let mvhd = full(b"mvhd", 0, 0, &[words(&[0, 0, 1000, 160]), vec![0; 80]].concat());
+    let moov = bx(b"moov", &[mvhd, trak].concat());
+    RangedSource::from_bytes([ftyp, mdat, moov].concat(), "video/mp4")
+}
+
+#[test]
+fn progressive_mp4_presents_b_frames_in_order_after_seek() {
+    // v0 with an origin edit and v1 with signed offsets encode the same
+    // display order. Check actual packets, including seek and rewind.
+    for (version, edit, offsets) in [(0, 80, [80, 120, 40, 80]), (1, 0, [0, 40, (-40i32) as u32, 0])] {
+        let [a, b, c, d] = offsets;
+        let src = progressive_mp4(version, &[4, 1, a, 1, b, 1, c, 1, d], &[1, 4, 40], edit);
+        let mss = MediaSourceStream::new(Box::new(src.reader()), MediaSourceStreamOptions::default());
+        let mut f = symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
+        let track = &f.tracks()[0];
+        let (id, tb) = (track.id, track.time_base);
+        let times = CompositionTimes::read(&src, id).unwrap();
+        assert!(CompositionTimes::read(&src, 1).is_none());
+        for start in [0u32, 2, 0, 1] {
+            f.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: (start * 40).into(), track_id: id }).unwrap();
+            for index in start..4 {
+                let p = f.next_packet().unwrap().unwrap();
+                let (pts, dts) = file_video_times(tb, Some(&times), p.pts.get());
+                assert_eq!((pts * 1000.0).round(), p.data[0] as f64 * 40.0);
+                assert_eq!((dts * 1000.0).round(), (index * 40) as f64 - edit as f64);
+            }
+        }
+    }
+}
+
+#[test]
+fn progressive_mp4_joins_variable_duration_runs_and_ignores_bad_tables() {
+    let src = progressive_mp4(1, &[2, 3, 10, 1, 0], &[2, 2, 30, 2, 50], 0);
+    let times = CompositionTimes::read(&src, 7).unwrap();
+    assert_eq!(times.timestamps(60), Some((70, 60)));
+    assert_eq!(times.timestamps(110), Some((110, 110)));
+    assert_eq!(times.timestamps(160), None);
+    for ctts in [&[0][..], &[1, 0, 5], &[1, 3, 1], &[1, 5, 1], &[u32::MAX, 4, 0]] {
+        assert!(CompositionTimes::read(&progressive_mp4(0, ctts, &[1, 4, 40], 0), 7).is_none());
+    }
+    assert_eq!(file_video_times(TimeBase::try_new(1, 1000), None, 100), (0.1, 0.1));
+}
+
 #[test]
 fn wav_file_plays_seeks_and_ends() {
     null_env();
