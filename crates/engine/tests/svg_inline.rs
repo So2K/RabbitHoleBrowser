@@ -280,3 +280,14 @@ fn svg_document_honors_explicit_size_and_view_box() {
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20, 45).id"), "r");
     assert_eq!(eval(&mut e, &mut p, "document.documentElement.localName + ':' + document.body"), "svg:null");
 }
+
+#[test]
+fn svg_uses_css_color_functions_in_attributes_and_styles() {
+    let mut e = engine();
+    let mut p = drawing(&mut e, "", "<rect id='r' x='10' y='10' width='60' height='60' \
+        fill='color(srgb 0 1 0)' style='stroke:hwb(240 0% 0%);stroke-width:6'/>");
+    assert_eq!(rgb(&e, &p, 30, 30), (0, 255, 0));
+    assert_eq!(rgb(&e, &p, 11, 30), (0, 0, 255));
+    eval(&mut e, &mut p, "document.getElementById('r').style.fill = 'oklab(1 0 0)'");
+    assert_eq!(rgb(&e, &p, 30, 30), (255, 255, 255));
+}
