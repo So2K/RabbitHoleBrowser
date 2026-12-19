@@ -167,3 +167,18 @@ fn an_animated_clip_path_updates_other_elements_paint_and_hits() {
         assert!(p.incr.stats.display_lists > before.display_lists);
     }
 }
+
+#[test]
+fn calculated_stroke_width_updates_style_pixels_and_pointer_geometry() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=100 height=100><rect id=r x=20 y=20 width=50 height=50 fill=none stroke=red /></svg>"));
+    let setup = "const r = document.getElementById('r'), m = r.attributeStyleMap;
+        m.set('stroke-width', new CSSMathSum(CSS.px(7), CSS.px(5)));
+        getComputedStyle(r).strokeWidth";
+    assert_eq!(eval(&mut e, &mut p, setup), "12px");
+    assert_eq!(rgb(&e, &p, 16, 45), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(16, 45).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "m.set('stroke-width', CSS.px(-5)); getComputedStyle(r).strokeWidth"), "0px");
+    assert_eq!(rgb(&e, &p, 16, 45), (255, 255, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(16, 45).id"), "s");
+}

@@ -364,3 +364,54 @@ fn typed_compound_values_round_trip_as_property_bound_values() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), format!("{}CSSKeywordValue", "CSSStyleValue|".repeat(8)));
 }
+
+#[test]
+fn svg_stroke_properties_keep_numeric_types_and_ranges() {
+    let (e, mut page) = load("<!doctype html><svg><path id=s style='font-size:10px'/></svg>");
+    let js = "const t = document.getElementById('s'), m = t.attributeStyleMap, c = t.computedStyleMap();
+        const bad = [];
+        for (const [name, value] of [
+            ['stroke-width', CSS.s(1)], ['stroke-dashoffset', CSS.deg(1)],
+            ['stroke-dasharray', CSS.fr(1)], ['stroke-miterlimit', CSS.px(1)],
+            ['stroke-miterlimit', new CSSMathSum(CSS.percent(3), CSS.percent(1))]
+        ]) {
+            try { m.set(name, value); bad.push(name); } catch (e) {
+                if (!(e instanceof TypeError)) bad.push('wrong exception');
+            }
+        }
+        const out = [bad.join(',')];
+        for (const [name, value] of [
+            ['stroke-miterlimit', new CSSMathSum(CSS.number(2), CSS.number(3))],
+            ['stroke-miterlimit', CSS.number(-1)],
+            ['stroke-width', CSS.em(-2)],
+            ['stroke-width', CSS.number(3)],
+            ['stroke-dasharray', CSS.percent(-10)],
+            ['stroke-dasharray', new CSSMathSum(CSS.number(3), CSS.number(4))],
+            ['stroke-dashoffset', CSS.percent(-3)]
+        ]) {
+            m.set(name, value);
+            out.push(m.get(name).constructor.name, String(c.get(name)));
+        }
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "|CSSMathSum|5|CSSMathSum|0|CSSMathSum|0px|CSSUnitValue|3px|CSSMathSum|0%|CSSMathSum|7px|CSSUnitValue|-3%");
+}
+
+#[test]
+fn svg_stroke_metrics_validate_the_whole_list_and_compute_before_inheritance() {
+    let (e, mut page) = load("<!doctype html><svg style='font-size:10px; stroke-width:calc(1em + 2px)'><g id=t style='font-size:20px; stroke-dasharray:1, 2em 3%'><path id=p stroke-dashoffset='calc(3px - 8px)'/></g></svg>");
+    let js = "const t = document.getElementById('t'), p = document.getElementById('p');
+        const out = [getComputedStyle(t).strokeWidth, getComputedStyle(p).strokeDashoffset];
+        for (const bad of ['1, -2', ', 3', '4,', '1,, 2', '1 none', 'auto', 'calc(4s)']) {
+            if (CSS.supports('stroke-dasharray', bad)) out.push(bad);
+            t.style.strokeDasharray = bad;
+        }
+        out.push(getComputedStyle(t).strokeDasharray);
+        t.style.setProperty('--width', '4px');
+        t.style.strokeWidth = 'calc(var(--width) + 2px)';
+        t.style.strokeWidth = '-3px';
+        out.push(getComputedStyle(t).strokeWidth);
+        t.style.strokeDasharray = 'none';
+        out.push(getComputedStyle(t).strokeDasharray);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "12px|-5px|1px, 40px, 3%|6px|none");
+}
