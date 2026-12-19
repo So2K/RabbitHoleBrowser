@@ -7,8 +7,9 @@ CPU (`android_present.rs`).
 
 ## Switching it on
 
-- Settings page, "GPU compositing (experimental)" (Android). It applies to the
-  next frame; no restart.
+- Settings page, "GPU compositing (experimental)" (Android). Turning it off applies at
+  once; turning it on applies when the browser comes back from the background
+  (or restarts): a window the CPU path has locked cannot be given to EGL.
 - `debug.rabbithole.gpu` = `0` or `1` (Android property) or `RH_GPU=0|1`: an
   explicit value wins over the setting. Both are read once per process.
 - Forced failures for testing, read about once a second:
@@ -29,8 +30,10 @@ the present thread before the native window goes away. The next frame after
 a resume creates it again. A GPU error (context creation, shader, a lost
 context, a failed swap) is logged, the GPU state is destroyed (so the CPU can
 lock the window again) and that frame is presented by the CPU. The next
-frame tries the GPU again, at most twice more (`policy::MAX_RETRIES`); after
-that the session stays on the CPU path.
+window (the app coming back from the background) tries the GPU again, at most
+twice more (`policy::MAX_RETRIES`); after that the session stays on the CPU
+path. (The same window cannot be retried: once the CPU has locked it, EGL
+fails with `EGL_BAD_ALLOC`; measured on the A50.)
 
 ## Layout of `app/src/gui/gpu/`
 
