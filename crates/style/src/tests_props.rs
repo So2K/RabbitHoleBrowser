@@ -2150,3 +2150,12 @@ fn custom_property_cycles_spare_the_variables_that_only_reach_them() {
     // A declaration invalid at computed-value time computes as unset, not as the earlier one.
     assert_eq!(s.width, Length::Auto);
 }
+
+#[test]
+fn outline_offset_snaps_its_magnitude_and_keeps_the_sign() {
+    assert_eq!(one("outline-offset: 0.1px").outline_offset, 1.0);
+    assert_eq!(one("outline-offset: -0.5px").outline_offset, -1.0);
+    assert_eq!(one("outline-offset: 2.75px").outline_offset, 2.0);
+    assert_eq!(one("outline-offset: -2.75px").outline_offset, -2.0);
+    assert_eq!(one("outline-offset: 0px").outline_offset, 0.0);
+}

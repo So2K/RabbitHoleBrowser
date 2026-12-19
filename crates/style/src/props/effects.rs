@@ -592,7 +592,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.outline_offset = 0.0;
                 style.outline_offset_inset = true;
             } else if let Some(v) = super::px(c0, ctx) {
-                style.outline_offset = v;
+                style.outline_offset = snap_outline_offset(v);
                 style.outline_offset_inset = false;
             }
         }
@@ -901,6 +901,12 @@ pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
 /// up to 1px, others round down (CSS Basic UI 4 §5.2).
 fn snap_outline_width(w: f32) -> f32 {
     if w > 0.0 && w < 1.0 { 1.0 } else { w.floor() }
+}
+
+/// The computed `outline-offset` snaps its magnitude like `outline-width`
+/// and keeps its sign.
+fn snap_outline_offset(v: f32) -> f32 {
+    v.signum() * snap_outline_width(v.abs())
 }
 
 /// `contain`: `none | strict | content | [ [ size | inline-size ] || layout || style || paint ]`
