@@ -2933,7 +2933,14 @@ impl<'a> Layouter<'a> {
                     horizontal: b.style.writing_mode == rabbithole_style::WritingMode::HorizontalTb,
                     wm: b.style.writing_mode,
                 });
-                self.layout_absolute(&mut b.children[i], area.unwrap_or(cb), static_right, static_rect);
+                let columns = b.col_pieces.as_deref().filter(|_| b.formatting == Formatting::Flex
+                    && !contains_positioned(&b.style) && !fixed && b.children[i].static_align.is_some());
+                if let Some(cols) = columns.filter(|_| b.style.height.is_auto()) {
+                    if let Some(a) = &mut b.children[i].static_align {
+                        a.size.1 = cols.content.h;
+                    }
+                }
+                self.layout_absolute(&mut b.children[i], area.unwrap_or(cb), static_right, static_rect, columns);
                 found = true;
             }
             let child = &mut b.children[i];
@@ -2953,7 +2960,7 @@ impl<'a> Layouter<'a> {
         found
     }
 
-    fn layout_absolute(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>) {
+    fn layout_absolute(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>, columns: Option<&crate::multicol::ColPieces>) {
         let fixed_cb = std::mem::take(&mut self.fixed_cb);
         // A top-layer box is positioned as a sibling of the document root.
         let top_layer = c.is_top_layer_root();
@@ -2979,7 +2986,7 @@ impl<'a> Layouter<'a> {
         } else {
             (cb, static_rect)
         };
-        self.layout_absolute_in(c, cb, static_right && !top_layer, static_rect, fixed_cb && !top_layer);
+        self.layout_absolute_in(c, cb, static_right && !top_layer, static_rect, fixed_cb && !top_layer, columns);
         self.fixed_cb = fixed_cb;
         self.abs_cb_rtl = saved_rtl;
         self.abs_cb_scroll = saved_scroll;
@@ -2989,7 +2996,7 @@ impl<'a> Layouter<'a> {
         }
     }
 
-    fn layout_absolute_in(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>, fixed_cb: bool) {
+    fn layout_absolute_in(&mut self, c: &mut LayoutBox, cb: Rect, static_right: bool, static_rect: Option<StaticRect>, fixed_cb: bool, columns: Option<&crate::multicol::ColPieces>) {
         let cb = if c.style.position == Position::Fixed && !fixed_cb {
             Rect::new(0.0, 0.0, self.ctx.viewport_width, self.ctx.viewport_height)
         } else {
@@ -3284,6 +3291,13 @@ impl<'a> Layouter<'a> {
                 }
                 _ => {}
             }
+        }
+        if let Some(cols) = columns.filter(|_| c.static_align.is_some() && t.is_none() && btm.is_none()) {
+            let (dx, dy) = cols.static_shift(c.static_pos, y);
+            if l.is_none() && r.is_none() {
+                x += dx;
+            }
+            y += dy;
         }
         // The static position is where the box would have been in flow; it
         // must not move with the box (laying it out again would drift).

@@ -916,3 +916,93 @@ fn an_oversized_final_margin_does_not_consume_another_column() {
         assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 0.0, 100.0, 10.0));
     }
 }
+
+#[test]
+fn an_external_absolute_uses_the_column_of_its_aligned_static_position() {
+    // The aligned position depends on the absolute child's used
+    // height, which can be known only after layout of the flex box.
+    for (justify, x, y) in [("start", 0.0, 0.0), ("center", 50.0, 50.0), ("end", 150.0, 0.0)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:4; width:200px; height:100px; column-gap:0; position:relative">
+            <div style="display:flex; flex-direction:column; justify-content:{justify}; height:400px">
+                <div id=a style="position:absolute; width:20px"><div style="height:100px"></div></div>
+                <div id=b style="position:absolute; left:12px; height:100px; width:20px"></div>
+                <div id=c style="position:absolute; top:15px; height:20px; width:20px"></div>
+                <div style="height:400px"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(x, y, 20.0, 100.0));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(12.0, y, 20.0, 100.0));
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(0.0, 15.0, 20.0, 20.0));
+    }
+}
+
+#[test]
+fn the_first_unbreakable_piece_of_a_flex_item_can_move_the_row() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:40px"></div>
+            <div id=a style="width:50px"><div style="height:40px; contain:size"></div></div>
+            <div id=b style="width:50px"><div style="height:80px; contain:size"></div></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 50.0, 80.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 50.0, 80.0));
+}
+
+#[test]
+fn a_margin_allows_a_local_break_inside_an_already_started_row() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:50px"></div>
+            <div id=a style="width:50px; height:60px; margin-top:40px; contain:size"></div>
+            <div id=b style="width:50px"></div>
+        </div><div id=c style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 50.0, 60.0));
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(50.0, 50.0, 50.0, 50.0), Rect::new(150.0, 0.0, 50.0, 60.0)]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 60.0, 100.0, 20.0));
+}
+
+#[test]
+fn the_space_below_a_short_item_absorbs_a_local_break() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:50px"></div>
+            <div style="width:50px; height:150px"></div>
+            <div id=a style="width:50px; height:70px; margin-top:40px; contain:size"></div>
+        </div><div id=c style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(150.0, 0.0, 50.0, 70.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn a_spanner_can_move_after_the_columns_of_a_nested_flex_item() {
+    for flow in ["column", "row wrap"] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div style="display:flex; flex-flow:{flow}">
+                <div id=a style="width:100px; columns:2; column-gap:0; column-fill:auto">
+                    <div id=b style="height:160px"></div>
+                    <div id=c style="column-span:all; height:30px; break-inside:avoid"></div>
+                </div>
+                <div id=d style="width:100px; height:50px"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 0.0, 50.0, 80.0), Rect::new(50.0, 0.0, 50.0, 80.0)]);
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 0.0, 100.0, 30.0));
+        assert_eq!(fx.rect(&tree, "d"), Rect::new(100.0, 30.0, 100.0, 50.0));
+    }
+}
+
+#[test]
+fn the_next_flex_column_can_start_with_a_forced_margin() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column; flex-wrap:wrap; height:400px">
+            <div style="width:50px; height:400px"></div>
+            <div id=b style="width:50px; height:50px; margin-top:100px; break-before:column"></div>
+            <div id=c style="width:50px; height:50px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(250.0, 0.0, 50.0, 50.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(250.0, 50.0, 50.0, 50.0));
+}
