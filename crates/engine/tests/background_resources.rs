@@ -82,7 +82,12 @@ fn route(routes: &mut Routes, path: &str, mime: &str, body: impl Into<Vec<u8>>, 
 }
 
 fn open(origin: &str) -> (Engine, Page) {
+    open_at_dpr(origin, 1.0)
+}
+
+fn open_at_dpr(origin: &str, dpr: f32) -> (Engine, Page) {
     let mut engine = Engine::new_bundled_fonts_only();
+    engine.set_device_pixel_ratio(dpr);
     engine.loader.load_images = false;
     let vp = Viewport { width: 800.0, height: 600.0 };
     let url = Url::parse(&format!("{origin}/")).unwrap();
@@ -486,6 +491,8 @@ fn resource_timing_keeps_the_render_blocking_status_at_request_time() {
         <script>document.getElementById('early').removeAttribute('blocking')</script>
         <link rel="stylesheet" href="/head.css">
         <link rel="stylesheet" media="print" href="/print.css">
+        <link rel="stylesheet" media="(min-resolution: 2dppx)" href="/dense.css">
+        <link rel="stylesheet" media="(max-resolution: 2dppx)" href="/sparse.css">
         <link rel="alternate stylesheet" title="other" href="/alt.css">
         </head><body>
         <script src="/body.js"></script>
@@ -493,16 +500,21 @@ fn resource_timing_keeps_the_render_blocking_status_at_request_time() {
     let expected = [
         ("classic.js", true), ("defer.js", false), ("module.js", false), ("explicit.js", true),
         ("body.js", false), ("head.css", true), ("print.css", false), ("alt.css", false),
+        ("dense.css", true), ("sparse.css", false), ("dense-import.css", true),
         ("body.css", false), ("import.css", true), ("other.css", false), ("late.css", false),
         ("late-blocking.css", true), ("late.js", false), ("late-blocking.js", true),
     ];
     for (name, _) in expected {
         let mime = if name.ends_with(".js") { "text/javascript" } else { "text/css" };
-        let body = if name == "head.css" { "@import url(import.css); @import url(other.css) print;" } else { " " };
+        let body = match name {
+            "head.css" => "@import url(import.css); @import url(other.css) print;",
+            "dense.css" => "@import url(dense-import.css) (min-resolution: 2dppx);",
+            _ => " ",
+        };
         route(&mut routes, &format!("/{name}"), mime, body, false);
     }
     let (origin, _) = serve(routes);
-    let (engine, mut page) = open(&origin);
+    let (engine, mut page) = open_at_dpr(&origin, 2.625);
     eval(&engine, &mut page, r#"
         for (const blocking of [false, true]) {
             const script = document.createElement('script'), link = document.createElement('link');

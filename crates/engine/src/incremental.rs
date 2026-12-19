@@ -626,7 +626,7 @@ impl Engine {
                 // (The document URL's origin: unchanged by pushState.)
                 let origin = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
                 let mut refused = Vec::new();
-                let env = page_media_env(page, self.scripting);
+                let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
                 if page.resources.background {
                     let mut deferred = Vec::new();
                     page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);

@@ -2837,7 +2837,7 @@ impl Engine {
         if !csp.is_empty() {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
-            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting), Some(&origin), &csp, &mut refusals);
+            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting, self.device_pixel_ratio), Some(&origin), &csp, &mut refusals);
             page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
             let mut found = Vec::new();
             for n in page.doc.descendants(Document::ROOT) {

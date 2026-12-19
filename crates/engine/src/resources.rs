@@ -146,7 +146,7 @@ impl Engine {
         res.clock.get_or_insert(self.start);
         let loader = self.resource_loader(page);
         let tx = page.resources.tx.clone();
-        let env = crate::page_media_env(page, self.scripting);
+        let env = crate::page_media_env(page, self.scripting, self.device_pixel_ratio);
         std::thread::spawn(move || {
             loader.fetch_css_with_imports(&fresh, env);
             let _ = tx.send(Done::Css(fresh.iter().map(|r| r.url.without_fragment().to_string()).collect()));
