@@ -2509,6 +2509,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
         }
         "line-height" => s.line_height.map(px).unwrap_or_else(|| "normal".into()),
+        "width" if s.box_sizing == rabbithole_style::BoxSizing::BorderBox => px(r.w),
+        "height" if s.box_sizing == rabbithole_style::BoxSizing::BorderBox => px(r.h),
         "width" => px(r.w - s.border_width.left - s.border_width.right - s.padding.left.resolve_or_zero(cb.w) - s.padding.right.resolve_or_zero(cb.w)),
         "height" => px(r.h - s.border_width.top - s.border_width.bottom - s.padding.top.resolve_or_zero(cb.w) - s.padding.bottom.resolve_or_zero(cb.w)),
         "margin-top" => length_css(&s.margin.top, cb.w),
