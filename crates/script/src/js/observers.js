@@ -233,7 +233,11 @@
   }
 
   const viewportRect = (doc) => {
-    const de = doc.documentElement;
+    let de = doc.documentElement;
+    // In quirks mode the root element's clientWidth / clientHeight are its
+    // own box (a document taller than the view reports its full height);
+    // the body reports the viewport (CSSOM View).
+    if (doc === g.document && doc.compatMode === 'BackCompat' && doc.body) de = doc.body;
     return mk(0, 0, (de && de.clientWidth) || g.innerWidth, (de && de.clientHeight) || g.innerHeight);
   };
 
