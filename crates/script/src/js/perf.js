@@ -493,7 +493,7 @@
   if (g.document && g.getComputedStyle) {
     const SKIP = /^(script|style|noscript|template|head|title|meta|link|base|datalist|option)$/;
     const TAGGED = /^(img|video|canvas|svg|input|textarea)$/;
-    const PASS_ELEMENTS = 300, PASS_MS = 8;
+    const PASS_ELEMENTS = 1000, PASS_MS = 8;
     const queue = [], queued = new Set();
     let scheduled = false, lastRun = 0, stopAt = 0, mo = null, started = false, finished = false;
     let fpDone = false, fcpDone = false, lcpEnded = false, best = 0, loadRescan = true;
@@ -506,7 +506,13 @@
     const addTree = (n, cap = 1000) => {
       if (n.nodeType !== 1) { if (n.parentElement) push(n.parentElement); return; }
       push(n);
-      if (n.firstElementChild) { let c = 0; for (const d of n.querySelectorAll('*')) { push(d); if (++c >= cap) break; } }
+      // Document order, without building the list of every descendant.
+      let c = 0, d = n.firstElementChild;
+      while (d && c < cap) {
+        push(d); c++;
+        if (d.firstElementChild) d = d.firstElementChild;
+        else { while (d && d !== n && !d.nextElementSibling) d = d.parentElement; d = d && d !== n ? d.nextElementSibling : null; }
+      }
     };
     const stop = () => { finished = true; queue.length = 0; queued.clear(); if (mo) { mo.disconnect(); mo = null; } };
     const emitPaint = (name) => record(entry(PerformancePaintTiming, { name, entryType: 'paint', startTime: frameTime }));
@@ -514,7 +520,7 @@
       scheduled = false;
       if (finished) return;
       const now = lastRun = frameTime = nativeNow();
-      if (document.readyState === 'complete' && !stopAt) { stopAt = now + 30000; if (loadRescan) { loadRescan = false; if (document.body) addTree(document.body, 3000); } }
+      if (document.readyState === 'complete' && !stopAt) { stopAt = now + 30000; if (loadRescan) { loadRescan = false; if (document.body) addTree(document.body, 600); } }
       if (stopAt && now > stopAt) { stop(); return; }
       if (stopAt && now > stopAt - 20000) lcpEnded = true;
       if (document.hidden) { return; }
@@ -536,7 +542,7 @@
       const inDoc = (r) => r.width > 0 && r.height > 0 && r.right + sx > 0 && r.bottom + sy > 0 && r.left + sx < dw && r.top + sy < dh;
       const clip = (r) => { const w = Math.min(r.right, vw) - Math.max(r.left, 0), h = Math.min(r.bottom, vh) - Math.max(r.top, 0); return w > 0 && h > 0 ? w * h : 0; };
       const rectOf = (el) => (el === root || el === body ? { left: 0, top: 0, right: dw, bottom: dh, width: dw, height: dh } : el.getBoundingClientRect());
-      let cand = null, fp = false, fcp = false, examined = 0;
+      let cand = null, fp = false, fcp = false, examined = 0, below = 0;
       for (let i = 0; i < queue.length && examined < PASS_ELEMENTS; i++, examined++) {
         if ((examined & 15) === 15 && nativeNow() - now > PASS_MS) break;
         const el = queue[i];
@@ -544,10 +550,24 @@
         queue[i] = null;
         if (!el.isConnected) continue;
         const et = el.hasAttribute('elementtiming');
-        const needFcp = !fcpDone, needLcp = !lcpEnded;
+        const needFcp = !fcpDone && !fcp, needLcp = !lcpEnded;
         if (!needFcp && !needLcp && !et) continue;
         const tn = el.localName;
         if (SKIP.test(tn)) continue;
+        // After the first contentful paint only LCP candidates matter, and one
+        // can be no bigger than its visible box: skip what cannot beat the best.
+        // Below the fold the rest of the queue is dropped after a run of such
+        // elements (the tracker ignores content that is never scrolled to).
+        if (!needFcp && !et && el !== root && el !== body) {
+          const r0 = el.getBoundingClientRect(), a0 = clip(r0);
+          if (a0 === 0) {
+            if (r0.top >= vh && ++below >= 32) { for (let j = i + 1; j < queue.length; j++) { const q = queue[j]; if (q) { queued.delete(q); queue[j] = null; } } break; }
+            if (r0.top < vh) below = 0;
+            continue;
+          }
+          below = 0;
+          if (a0 <= best) continue;
+        }
         let hasText = false;
         for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3 && /\S/.test(n.data.replace(/\u00a0/g, 'x'))) { hasText = true; break; }
         const styled = el === root || el === body || el.hasAttribute('class') || el.hasAttribute('style');
@@ -634,7 +654,7 @@
     const start = () => {
       if (started || finished) return;
       started = true;
-      if (document.documentElement) addTree(document.documentElement, 3000);
+      if (document.documentElement) addTree(document.documentElement, 600);
       if (g.MutationObserver) {
         mo = new g.MutationObserver((records) => {
           for (const m of records) {
