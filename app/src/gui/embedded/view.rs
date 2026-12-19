@@ -26,10 +26,53 @@ pub(super) struct Display {
     surface: Surface,
     layers: Vec<Placement>,
     holes: Vec<Hole>,
-    scratch: Option<Canvas>,
+    scratch: Scratch,
+}
+
+/// What was painted into the one existing child canvas. No frame or
+/// renderer-owned pixels are retained here. The parent may change
+/// independently, so ownership and hit testing are rebuilt on every draw.
+#[derive(Clone, Copy, PartialEq)]
+struct ChildView {
+    route: Route,
+    seq: u64,
+    visible: Rect,
+    scroll: (f32, f32),
+    scale: f32,
+}
+
+#[derive(Default)]
+struct Scratch {
+    canvas: Option<Canvas>,
+    painted: Option<ChildView>,
+}
+
+impl Scratch {
+    fn pixels(&mut self, (w, h): (u32, u32), view: Option<ChildView>, paint: impl FnOnce(&mut Canvas)) -> &Canvas {
+        let dst = self.canvas.get_or_insert_with(|| Canvas::new(w, h));
+        if dst.width != w || dst.height != h {
+            // Only the visible part is read. Surface::put checks all bounds again.
+            dst.width = w;
+            dst.height = h;
+            dst.data.resize(w as usize * h as usize, 0xffffff);
+            self.painted = None;
+        }
+        if view.is_none() || view != self.painted {
+            paint(dst);
+            self.painted = view;
+        }
+        dst
+    }
 }
 
 impl Display {
+    /// Do not depend on the renderer advancing its sequence number.
+    pub(super) fn frame_changed(&mut self, route: Route) {
+        if self.scratch.painted.is_some_and(|v| v.route == route) {
+            self.scratch.painted = None;
+        }
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.valid = false;
         self.layers.clear();
@@ -106,7 +149,7 @@ impl Display {
     }
 
     fn bytes(&self) -> usize {
-        self.surface.bytes() + self.scratch.as_ref().map_or(0, |c| c.data.capacity() * 4)
+        self.surface.bytes() + self.scratch.canvas.as_ref().map_or(0, |c| c.data.capacity() * 4)
     }
 }
 
@@ -125,7 +168,7 @@ impl Tree {
         let display = &mut self.display;
         display.invalidate();
         if self.nodes.is_empty() {
-            if display.scratch.is_some() { *display = Display::default(); }
+            if display.scratch.canvas.is_some() { *display = Display::default(); }
             return;
         }
         if root.remote_revision != self.root_revision || (root.scale - scale).abs() >= 0.001
@@ -167,22 +210,19 @@ impl Tree {
             if clip.is_empty() { continue; }
 
             let (w, h) = (doc.view.width, doc.view.height);
-            let scratch = display.scratch.get_or_insert_with(|| Canvas::new(w, h));
-            if scratch.width != w || scratch.height != h {
-                // Only the visible part is painted and read below, so other
-                // pixels need no clearing (`put` checks every bound again).
-                scratch.width = w;
-                scratch.height = h;
-                scratch.data.resize(w as usize * h as usize, 0xffffff);
-            }
+            let route = Route::of(&doc.handle);
             // Paint only the whole pixels of the child that `put` can copy.
             let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
-            frame.present_within(scratch, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, scale);
+            // A video can advance without a new frame from the renderer.
+            let view = frame.video.is_empty().then_some(ChildView { route, seq: frame.seq, visible, scroll: doc.scroll, scale });
+            let scratch = display.scratch.pixels((w, h), view, |dst| {
+                frame.present_within(dst, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, scale);
+            });
             let token = (index + 1) as u8;
             let marker = rabbithole_engine::remote_frame_color(node.spec.id);
             if display.surface.put(dst, scratch, (x, y), clip, marker, parent.token, token) {
                 display.layers.push(Placement {
-                    route: Route::of(&doc.handle), origin: (x, y), clip,
+                    route, origin: (x, y), clip,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
                     interactive: node.spec.interactive && parent.interactive, token,
                 });
@@ -245,6 +285,58 @@ impl Tree {
 mod tests {
     use super::*;
     use crate::gui::embedded::{placeholder::Kind, Route};
+
+    #[test]
+    fn only_a_matching_static_view_reuses_the_child_pixels() {
+        let mut d = Display::default();
+        let route = Route { tab: 1, epoch: 2 };
+        let visible = Rect::new(0.0, 0.0, 4.0, 3.0);
+        let first = ChildView { route, seq: 5, visible, scroll: (0.0, 0.0), scale: 1.0 };
+        let size = (4, 3);
+        let fill = |n| move |c: &mut Canvas| c.data.fill(n);
+        d.scratch.pixels(size, Some(first), fill(1));
+        d.frame_changed(Route { tab: 1, epoch: 3 });
+        let pixels = d.scratch.pixels(size, Some(first), |_| panic!("same frame"));
+        assert_eq!(pixels.data, vec![1; 12]);
+        d.frame_changed(route);
+        assert_eq!(d.scratch.pixels(size, Some(first), fill(2)).data[0], 2);
+        for changed in [
+            ChildView { seq: 6, ..first },
+            ChildView { route: Route { tab: 1, epoch: 3 }, ..first },
+            ChildView { visible: Rect::new(1.0, 0.0, 3.0, 3.0), ..first },
+            ChildView { scroll: (0.0, 1.0), ..first },
+            ChildView { scale: 1.5, ..first },
+        ] {
+            assert_eq!(d.scratch.pixels(size, Some(changed), fill(3)).data[0], 3);
+            assert_eq!(d.scratch.pixels(size, Some(first), fill(2)).data[0], 2);
+        }
+        assert_eq!(d.scratch.pixels((6, 3), Some(first), fill(4)).data, vec![4; 18]);
+        // Live pictures are always repainted and replace the old view.
+        assert_eq!(d.scratch.pixels(size, None, fill(5)).data[0], 5);
+        assert_eq!(d.scratch.pixels(size, None, fill(6)).data[0], 6);
+        assert_eq!(d.scratch.pixels(size, Some(first), fill(7)).data[0], 7);
+    }
+
+    #[test]
+    fn cached_pixels_cannot_reclaim_a_marker_now_covered_by_the_parent() {
+        let mut d = Display::default();
+        let mut dst = Canvas::new(3, 1);
+        let clip = Rect::new(0.0, 0.0, 3.0, 1.0);
+        let view = ChildView {
+            route: Route { tab: 4, epoch: 7 }, seq: 3, visible: clip, scroll: (0.0, 0.0), scale: 1.0,
+        };
+        for parent in [[1, 1, 1], [1, 2, 1]] {
+            dst.data.copy_from_slice(&parent);
+            assert!(d.surface.reset(&dst));
+            let child = d.scratch.pixels((3, 1), Some(view), |c| {
+                assert_eq!(parent, [1, 1, 1]);
+                c.data.fill(3);
+            });
+            assert!(d.surface.put(&mut dst, child, (0.0, 0.0), clip, 1, 0, 1));
+            assert_eq!(d.surface.hit(1.0, 0.0), Some(u8::from(parent[1] == 1)));
+        }
+        assert_eq!(dst.data, vec![3, 2, 3]);
+    }
 
     #[test]
     fn placeholder_hit_uses_page_css_coordinates_and_the_painted_scroll() {
