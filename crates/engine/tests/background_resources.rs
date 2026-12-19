@@ -268,6 +268,27 @@ fn idle_same_origin_frame_paints_images_and_dispatches_events() {
 }
 
 #[test]
+fn empty_css_imports_do_not_request_the_document() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", r#"<!doctype html>
+        <style>@import url(); @import url(''); @import url(""); @import ""; @import url(real.css);</style>
+        <div>box</div>"#, false);
+    route(&mut routes, "/real.css", "text/css", "div { width: 123px }", false);
+    let (origin, _) = serve(routes);
+    let mut engine = Engine::new_bundled_fonts_only();
+    let vp = Viewport { width: 800.0, height: 600.0 };
+    let loaded = engine.loader.load(&format!("{origin}/"), vp).unwrap();
+    // Check actual fetches before the page drains its resource timing queue.
+    let requests: Vec<_> = engine.loader.resource_timings.lock().unwrap().iter()
+        .filter(|e| e.dest == rabbithole_engine::net::Destination::Style)
+        .map(|e| e.request_url.to_string())
+        .collect();
+    assert_eq!(requests, [format!("{origin}/real.css")]);
+    let mut page = engine.build_page(loaded, vp);
+    assert_eq!(eval(&engine, &mut page, "String(document.querySelector('div').offsetWidth)"), "123");
+}
+
+#[test]
 fn script_inserted_stylesheet_loads_in_the_background() {
     let mut routes = Routes::new();
     route(&mut routes, "/", "text/html", r#"<!doctype html><body><div id="t" style="height:10px">box</div></body>"#, false);
