@@ -3199,12 +3199,15 @@ struct TlBinding {
     phase: TlPhase,
     /// Progress at the last sample.
     last: Option<f64>,
+    /// Not sampled yet: a style flush a script asked for samples these
+    /// (a new animation or timeline), never the ones already running.
+    fresh: bool,
 }
 
 impl TlBinding {
     /// `None` for animations on the document timeline (`auto`).
     fn for_spec(spec: &rabbithole_style::Animation) -> Option<TlBinding> {
-        (spec.timeline != TimelineSpec::Auto).then(|| TlBinding { spec: spec.timeline.clone(), start: spec.range_start, end: spec.range_end, paused: spec.paused, phase: TlPhase::Inactive, last: None })
+        (spec.timeline != TimelineSpec::Auto).then(|| TlBinding { spec: spec.timeline.clone(), start: spec.range_start, end: spec.range_end, paused: spec.paused, phase: TlPhase::Inactive, last: None, fresh: true })
     }
 }
 
@@ -3304,6 +3307,10 @@ pub struct AnimationState {
     /// Scroll-driven animations must be sampled again: a scroller moved
     /// or the layout changed.
     pub(crate) tl_pending: bool,
+    /// Inside the frame update ("update animations and send events"):
+    /// only there are scroll timelines sampled; a layout flush asked by a
+    /// script (`getComputedStyle`, `elementsFromPoint`) must not snapshot.
+    pub(crate) tl_frame: bool,
     /// Layouts done (layout flush count) when they were last sampled.
     tl_layouts: u64,
     /// A compositor moves and fades promotable elements by itself: their
@@ -3355,6 +3362,15 @@ impl AnimationState {
     /// Anything running (or events to deliver)?
     pub fn active(&self) -> bool {
         !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
+    }
+
+    /// Is there a scroll-driven animation that was never sampled?
+    pub(crate) fn has_fresh_tl(&self) -> bool {
+        self.animations.iter().any(|a| a.tl.as_ref().is_some_and(|t| t.fresh && !t.paused))
+    }
+
+    pub(crate) fn tl_layouts(&self) -> u64 {
+        self.tl_layouts
     }
 
     /// Does a scroll-driven animation need to follow scrolling?
@@ -4227,7 +4243,9 @@ impl Engine {
         if page.anim.tl_pending {
             // (Sampling happens in the layout flush, which has the geometry.)
             let before = page.incr.generation();
+            page.anim.tl_frame = true;
             self.flush_layout(page);
+            page.anim.tl_frame = false;
             tl_changed = page.incr.generation() != before;
         }
         let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
@@ -4351,11 +4369,16 @@ impl Engine {
             page.anim.tl_pending = false;
             return false;
         }
-        if !page.anim.tl_pending && page.anim.tl_layouts == layouts {
+        if !page.anim.tl_pending && page.anim.tl_layouts == layouts && !(!page.anim.tl_frame && page.anim.has_fresh_tl()) {
             return false;
         }
-        page.anim.tl_pending = false;
-        page.anim.tl_layouts = layouts;
+        // Outside a frame only the animations never sampled are (a script's
+        // flush must not snapshot the running ones).
+        let only_fresh = !page.anim.tl_frame;
+        if !only_fresh {
+            page.anim.tl_pending = false;
+            page.anim.tl_layouts = layouts;
+        }
         let now = now_ms(self);
         let samples: Vec<(usize, Option<f64>)> = page
             .anim
@@ -4363,7 +4386,7 @@ impl Engine {
             .iter()
             .enumerate()
             .filter_map(|(i, a)| {
-                let t = a.tl.as_ref().filter(|t| !t.paused)?;
+                let t = a.tl.as_ref().filter(|t| !t.paused && (!only_fresh || t.fresh))?;
                 let p = if rendered(page, a.node) { timelines::progress(page, a.node, &t.spec, t.start, t.end) } else { None };
                 Some((i, p))
             })
@@ -4372,6 +4395,7 @@ impl Engine {
         for (i, p) in samples {
             let a = &mut page.anim.animations[i];
             let Some(t) = a.tl.as_mut() else { continue };
+            t.fresh = false;
             if t.last == p && (p.is_some() || t.phase == TlPhase::Inactive) {
                 continue;
             }
