@@ -830,12 +830,10 @@ fn expand_interpolation(stops: &[WideStop], interp: ColorInterp) -> Vec<ColorSto
     out
 }
 
-/// Stops of a gradient whose colors have missing components (`none`, or
-/// hues made powerless) in the interpolation space: each segment mixes its
-/// two colors with CSS Color 4 interpolation, where a component missing
-/// in one takes the other's (so a stop between two segments may differ on
-/// either side). `None` when no color misses anything (or with hints).
-fn stops_with_missing_components(stops: &[GradientStop], len: f32, interp: ColorInterp) -> Option<Vec<ColorStop>> {
+/// Interpolate polar colors and colors with missing components in the
+/// requested space. A component missing on one side takes its neighbour's
+/// value, so a middle stop can differ between its two adjacent segments.
+fn component_stops(stops: &[GradientStop], len: f32, interp: ColorInterp) -> Option<Vec<ColorStop>> {
     use rabbithole_style::color_model::{interpolate, Abs, Space};
     use rabbithole_style::InterpSpace as I;
     if stops.len() < 2 || stops.iter().any(|s| s.hint) {
@@ -864,7 +862,12 @@ fn stops_with_missing_components(stops: &[GradientStop], len: f32, interp: Color
         return None;
     }
     let colors: Vec<Abs> = stops.iter().map(|s| s.components.as_ref().map(|c| c.0).unwrap_or_else(|| Abs::from_gfx(s.color)).convert(space)).collect();
-    if colors.iter().all(|c| c.missing == 0) {
+    // Round-tripping a specified hue through linear RGB can turn equal
+    // angles into a tiny positive difference. With `longer hue` this
+    // reverses the direction of an entire turn. Use the original components
+    // for the explicit and the missing-hue cases alike.
+    let native_hue = polar && stops.iter().any(|s| s.components.as_ref().is_some_and(|c| c.0.space == space));
+    if !native_hue && colors.iter().all(|c| c.missing == 0) {
         return None;
     }
     let offsets: Vec<f32> = resolve_wide_stops(stops, len, Some(interp)).iter().map(|w| w.offset).collect();
@@ -894,7 +897,7 @@ fn out_of_gamut(w: &rabbithole_style::Wide) -> bool {
 /// Stops ready for a paint: at least two, average color for degenerate
 /// repeating gradients.
 fn prepare_stops(stops: &[GradientStop], len: f32, repeating: bool, interp: ColorInterp) -> Result<Vec<ColorStop>, Paint> {
-    let mut resolved = if let Some(r) = stops_with_missing_components(stops, len, interp) {
+    let mut resolved = if let Some(r) = component_stops(stops, len, interp) {
         r
     } else if !interp.is_srgb() || stops.iter().any(|s| s.wide.as_ref().is_some_and(out_of_gamut)) {
         let wide = resolve_wide_stops(stops, len, Some(interp));
