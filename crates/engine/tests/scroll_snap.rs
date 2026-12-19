@@ -26,13 +26,13 @@ const SLIDES: &str = r#"
 #[test]
 fn script_scrolls_land_on_snap_positions() {
     let (engine, mut page) = load(SLIDES);
-    // Padding and margin cancel: the slides sit at 0, 300 and 600.
+    // Padding and margin both pull the snap position back by 20: 0 (clamped), 260 and 560.
     let result = eval(&engine, &mut page, r#"
         const port = document.getElementById('port');
         const at = x => { port.scrollTo(x, 0); return port.scrollLeft; };
         [at(100), at(200), at(460), at(5000)].join(',')
     "#);
-    assert_eq!(result, "0,300,300,600");
+    assert_eq!(result, "0,260,560,600");
 }
 
 #[test]
@@ -62,7 +62,10 @@ fn a_mandatory_container_snaps_again_when_its_slides_move() {
         const before = p.scrollTop;
         for (const s of document.querySelectorAll('.s')) s.style.height = '150px';
         p.offsetHeight;
-        String([before, p.scrollTop].join(','))
+        String(before)
     "#);
-    assert_eq!(result, "200,300");
+    assert_eq!(result, "200");
+    // The re-snap happens when the frame is produced, not inside the script.
+    engine.flush_display_list(&mut page);
+    assert_eq!(eval(&engine, &mut page, "String(document.getElementById('port').scrollTop)"), "150");
 }
