@@ -462,6 +462,7 @@
   define('DOMQuad', DOMQuad);
   // Natives build rects / rect lists through these.
   g.__rhNative.setFactory('rect', (x, y, w, h) => makeRect(DOMRect, x, y, w, h));
+  g.__rhNative.makeRectList = makeRectList;
   g.__rhNative.setFactory('rectList', (rects) => makeRectList(Array.from(rects)));
   // A worker scope has no CSS parsing: no string constructor, no
   // setMatrixValue, no WebKitCSSMatrix alias and the default stringifier

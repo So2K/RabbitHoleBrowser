@@ -625,23 +625,25 @@
       return out;
     }
     getClientRects() {
-      const rects = [];
       const s = requireLiveRange(this);
-      if (!hasLivePoints(s)) return rects;
-      const nodes = [];
-      if (s.sc === s.ec && (s.sc.nodeType === 3)) nodes.push(s.sc.parentNode);
-      else for (const n of containedTop(this)) nodes.push(n.nodeType === 1 ? n : n.parentNode);
-      for (const n of nodes) if (n && n.getBoundingClientRect) { const r = n.getBoundingClientRect(); if (r.width || r.height) rects.push(r); }
-      if (!rects.length && s.sc.nodeType === 1 && s.sc.getBoundingClientRect) rects.push(s.sc.getBoundingClientRect());
-      if (!rects.length && s.sc.parentNode && s.sc.parentNode.getBoundingClientRect) rects.push(s.sc.parentNode.getBoundingClientRect());
+      if (!hasLivePoints(s)) return N.makeRectList([]);
+      const rects = N.rangeClientRects(s.a, s.b);
+      if (!rects.length && N.svgTextRange && s.sc === s.ec) {
+        const rect = N.svgTextRange(s.sc, s.so, s.eo);
+        if (rect) return N.makeRectList([rect]);
+      }
       return rects;
     }
     getBoundingClientRect() {
       const rs = this.getClientRects();
       if (!rs.length) return new g.DOMRect(0, 0, 0, 0);
       let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
-      for (const x of rs) { l = Math.min(l, x.left); t = Math.min(t, x.top); r = Math.max(r, x.right); b = Math.max(b, x.bottom); }
-      return new g.DOMRect(l, t, r - l, b - t);
+      for (const x of rs) {
+        if (!x.width || !x.height) continue;
+        l = Math.min(l, x.left); t = Math.min(t, x.top);
+        r = Math.max(r, x.right); b = Math.max(b, x.bottom);
+      }
+      return l === Infinity ? rs[0] : new g.DOMRect(l, t, r - l, b - t);
     }
     createContextualFragment(html) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'createContextualFragment' on 'Range': 1 argument required, but only 0 present.");

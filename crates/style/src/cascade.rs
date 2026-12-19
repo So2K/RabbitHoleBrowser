@@ -3022,6 +3022,9 @@ pub fn lang_code(tag: &str) -> u8 {
     }
     match primary.as_str() {
         "ja" => LANG_JA,
+        "zh" if script.as_deref() == Some("hant")
+            || script.is_none() && tag.split(['-', '_']).nth(1).is_some_and(|region|
+                matches!(region.to_ascii_lowercase().as_str(), "tw" | "hk" | "mo")) => LANG_ZH_HANT,
         "zh" => LANG_ZH,
         "ko" => LANG_KO,
         "tr" | "az" => LANG_TR,

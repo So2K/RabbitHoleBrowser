@@ -7,6 +7,7 @@
 
 use crate::tree::{Fragment, FragmentKind, LayoutBox};
 use rabbithole_dom::{Document, NodeId};
+use rabbithole_gfx::{FontContext, Matrix, Rect};
 use rabbithole_style::highlight::{PaintHighlights, SelectionStyles};
 use rabbithole_style::{StyledTree, UserSelect};
 use std::collections::HashMap;
@@ -20,21 +21,27 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c' | '\u{a0}')
 }
 
-/// Text fragments of the text nodes accepted by `want`, per node, in
-/// tree (and line) order.
-fn collect<'a>(b: &'a LayoutBox, want: &dyn Fn(NodeId) -> bool, out: &mut HashMap<NodeId, Vec<&'a Fragment>>) {
+/// Visit rendered text in line order. Apply the layout-only coordinate
+/// system of each writing mode separately from author CSS transforms.
+fn walk_text<'a>(b: &'a LayoutBox, coordinates: Option<Matrix>, visit: &mut impl FnMut(NodeId, &'a Fragment, Option<Matrix>)) {
+    let coordinates = if b.is_top_layer_root() { None } else { coordinates };
     for line in &b.lines {
         for f in &line.fragments {
             if let FragmentKind::Text { src, .. } = &f.kind {
-                if let Some(n) = crate::tree::text_src(*src).filter(|&n| want(n)) {
-                    out.entry(n).or_default().push(f);
-                }
+                if let Some(n) = crate::tree::text_src(*src) { visit(n, f, coordinates); }
             }
         }
     }
+    let coordinates = b.child_coordinates(coordinates);
     for c in &b.children {
-        collect(c, want, out);
+        walk_text(c, coordinates, visit);
     }
+}
+
+fn collect<'a>(root: &'a LayoutBox, want: &dyn Fn(NodeId) -> bool, out: &mut HashMap<NodeId, Vec<&'a Fragment>>) {
+    walk_text(root, None, &mut |node, f, _| {
+        if want(node) { out.entry(node).or_default().push(f); }
+    });
 }
 
 /// Align the texts shown for one text node with its data: for each
@@ -78,7 +85,7 @@ pub fn align_fragments(data: &str, shown: &[&str]) -> Vec<Vec<u32>> {
             }
             // Collapsed spaces, soft hyphens and combining marks a
             // transform removed are not shown.
-            while pos < src.len() && (is_space(src[pos]) || src[pos] == '\u{ad}' || (is_mark(src[pos]) && !is_mark(c) && src[pos] != c)) && !(src[pos] == '\u{ad}' && c == '-') {
+            while pos < src.len() && (is_space(src[pos]) || src[pos] == '\u{ad}' || (is_mark(src[pos]) && !is_mark(c) && src[pos] != c)) && !(src[pos] == '\u{ad}' && matches!(c, '-' | '\u{2010}')) {
                 pos += 1;
             }
             let inserted_hyphen = matches!(c, '-' | '\u{2010}') && i + 1 == chars.len() && src.get(pos).is_none_or(|&s| s != c && s != '\u{ad}');
@@ -106,10 +113,92 @@ pub fn align_fragments(data: &str, shown: &[&str]) -> Vec<Vec<u32>> {
     out
 }
 
+/// A text fragment and the mapping from its line to document space.
+pub struct RangeFragment<'a> {
+    fragment: &'a Fragment,
+    coordinates: Option<Matrix>,
+}
+
+/// Fragments in line order, scoped to the text nodes in a range.
+pub fn range_fragments<'a>(root: &'a LayoutBox, want: &dyn Fn(NodeId) -> bool) -> HashMap<NodeId, Vec<RangeFragment<'a>>> {
+    let mut result = HashMap::<_, Vec<_>>::new();
+    walk_text(root, None, &mut |node, fragment, coordinates| {
+        if want(node) { result.entry(node).or_default().push(RangeFragment { fragment, coordinates }); }
+    });
+    result
+}
+
+/// Byte boundaries of the displayed clusters intersecting a DOM range.
+/// Partial surrogate pairs, combining marks and joined emoji include the
+/// whole cluster. A collapsed range has one zero-width caret instead.
+fn range_bytes(text: &str, offsets: &[u32], range: &std::ops::Range<usize>) -> Option<(usize, usize)> {
+    let lo = *offsets.first()? as usize;
+    let hi = *offsets.last()? as usize;
+    if range.is_empty() {
+        if range.start < lo || range.start > hi { return None; }
+        let index = offsets.partition_point(|&off| (off as usize) < range.start);
+        let b = text.char_indices().nth(index).map_or(text.len(), |(b, _)| b);
+        return Some((b, b));
+    }
+    if range.start >= hi || range.end <= lo { return None; }
+    let mut start = None;
+    let mut end = 0;
+    let mut cluster = 0;
+    let mut join = false;
+    for (i, (byte, ch)) in text.char_indices().enumerate() {
+        if !join && !crate::inline::extends_cluster(ch) && (i == 0 || offsets[i] != offsets[i - 1]) {
+            cluster = byte;
+        }
+        let from = offsets[i] as usize;
+        let to = offsets[i + 1] as usize;
+        if from < range.end && to > range.start {
+            start.get_or_insert(cluster);
+            end = byte + ch.len_utf8();
+        } else if start.is_some() {
+            if cluster >= end { break; }
+            end = byte + ch.len_utf8();
+        }
+        join = ch == '\u{200d}';
+    }
+    start.map(|b| (b, end))
+}
+
+/// Measure only the selected part of each rendered line fragment. Layout
+/// has already resolved line breaks, font fallback and collapsed spaces.
+pub fn text_range_rects(
+    fragments: &[RangeFragment<'_>], source: &str, range: std::ops::Range<usize>, fonts: &FontContext,
+) -> Vec<Rect> {
+    let texts: Vec<&str> = fragments.iter().map(|f| match &f.fragment.kind {
+        FragmentKind::Text { text, .. } => text.as_ref(),
+        _ => "",
+    }).collect();
+    let mut boxes = Vec::new();
+    for (placed, offsets) in fragments.iter().zip(align_fragments(source, &texts)) {
+        let f = placed.fragment;
+        let FragmentKind::Text { text, font, size, letter_spacing, word_spacing, .. } = &f.kind else { continue };
+        let Some((lo, hi)) = range_bytes(text, &offsets, &range) else { continue };
+        let mut r = f.rect;
+        let advance = r.w;
+        let measure = |byte: usize| {
+            if byte == 0 { return 0.0; }
+            if byte == text.len() { return advance; }
+            let prefix = &text[..byte];
+            fonts.measure(*font, *size, prefix) + *letter_spacing * rabbithole_gfx::font::letter_spaced_chars(prefix) as f32
+                + crate::tree::word_spacing_before(text, byte, *word_spacing)
+        };
+        let (a, b) = (measure(lo), measure(hi));
+        r.x += a.min(b);
+        r.w = (b - a).abs();
+        boxes.push(crate::tree::physical_rect(placed.coordinates, r));
+        if range.is_empty() { break; }
+    }
+    boxes
+}
+
 /// Source offsets of every text fragment of the nodes accepted by `want`
 /// (keyed by fragment address; see [`align_fragments`]).
 pub fn fragment_sources(root: &LayoutBox, doc: &Document, want: &dyn Fn(NodeId) -> bool) -> HashMap<usize, Vec<u32>> {
-    let mut per_node: HashMap<NodeId, Vec<&Fragment>> = HashMap::new();
+    let mut per_node = HashMap::new();
     collect(root, want, &mut per_node);
     let mut out = HashMap::new();
     for (node, frags) in per_node {
@@ -242,6 +331,7 @@ mod tests {
 
     #[test]
     fn hyphens_and_utf16() {
+        assert_eq!(align_fragments("\u{ad}", &["\u{2010}"]), vec![vec![0, 1]]);
         let offs = align_fragments("hy\u{ad}phen 😀x", &["hy-", "phen 😀x"]);
         assert_eq!(offs[0], vec![0, 1, 2, 3]);
         assert_eq!(offs[1][0], 3);

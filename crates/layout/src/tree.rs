@@ -692,7 +692,7 @@ impl LayoutBox {
 
     /// Compose the layout-only writing-mode mappings along a box path.
     /// Author transforms are applied later for viewport-relative geometry.
-    fn child_coordinates(&self, parent: Option<Matrix>) -> Option<Matrix> {
+    pub(crate) fn child_coordinates(&self, parent: Option<Matrix>) -> Option<Matrix> {
         match (parent, self.wm_transform) {
             (Some(outer), Some(inner)) => Some(rabbithole_style::multiply_matrix(outer, inner)),
             (outer, inner) => outer.or(inner),

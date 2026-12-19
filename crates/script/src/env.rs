@@ -97,6 +97,10 @@ pub trait HostEnv {
     fn selection_text(&mut self) -> Option<String> {
         None
     }
+    /// The rendered boxes of a DOM range, in viewport coordinates.
+    fn range_client_rects(&mut self, _frame: Option<u64>, _start: rabbithole_dom::BoundaryPoint, _end: rabbithole_dom::BoundaryPoint) -> Vec<Rect> {
+        Vec::new()
+    }
     /// The caret position (text node, UTF-16 offset) nearest to a viewport
     /// point in laid out text (`caretPositionFromPoint`).
     fn caret_position(&mut self, _x: f32, _y: f32) -> Option<(NodeId, usize)> {

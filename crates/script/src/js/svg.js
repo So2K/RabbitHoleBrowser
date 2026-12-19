@@ -1166,6 +1166,38 @@
   // ---------------------------------------------------------- text content
   const TC = R('SVGTextContentElement');
   if (TC) {
+    // SVG text has no CSS line fragments. Measure in the element's user
+    // space, then map just the selected part through its screen matrix.
+    N.svgTextRange = function (node, start, end) {
+      const isText = node.nodeType === 3;
+      const el = isText ? node.parentNode : node;
+      if (!(el instanceof TC) || !el.isConnected || !el.ownerSVGElement || noBoxFor(el)) return null;
+      const text = el.textContent || '';
+      let prefix = 0;
+      if (isText) {
+        for (let child = el.firstChild; child && child !== node; child = child.nextSibling)
+          if (child.nodeType === 3 || child.nodeType === 1) prefix += child.textContent.length;
+        start += prefix; end += prefix;
+      } else {
+        const offset = (index) => {
+          let count = 0;
+          for (let child = el.firstChild; child && index-- > 0; child = child.nextSibling)
+            if (child.nodeType === 3 || child.nodeType === 1) count += child.textContent.length;
+          return count;
+        };
+        start = offset(start); end = offset(end);
+      }
+      if (!text || (!isText && start === end)) return null;
+      if (start < end) {
+        if (start > 0 && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) --start;
+        if (end < text.length && text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) ++end;
+      }
+      const r = bbox(el), measure = textMetrics(el);
+      const left = start ? measure(text.slice(0, start)).width : 0;
+      const right = end === text.length ? r.width : measure(text.slice(0, end)).width;
+      const b = mapRect({ x: r.x + left, y: r.y, width: right - left, height: r.height }, ctm(el, true));
+      return b && new g.DOMRect(b.x, b.y, b.width, b.height);
+    };
     const chars = (el) => Array.from(el.textContent || '');
     const startX = (el) => len(el, 'x', 'x') + len(el, 'dx', 'x');
     const startY = (el) => len(el, 'y', 'y') + len(el, 'dy', 'y');

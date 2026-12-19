@@ -546,6 +546,18 @@ impl FontContext {
         self.variant(base, Rc::from(merged), chain).unwrap_or(font)
     }
 
+    /// Punctuation can come from a later face of a CSS font-family list.
+    /// Apply its half-width metrics there too, preserving each face's defaults.
+    pub fn with_punctuation_trim(&self, font: FontId, features: &[FontFeature]) -> FontId {
+        let chain = self.shaping.chains.borrow().get(&font.0).cloned();
+        let mut settings = features.to_vec();
+        settings.extend([(*b"halt", 1), (*b"vhal", 1)]);
+        let primary = self.with_features(font, &settings);
+        let Some(chain) = chain else { return primary };
+        let fallbacks = chain.iter().map(|&face| self.with_features(FontId(face), &settings).0).collect();
+        self.with_chain(primary, fallbacks)
+    }
+
     /// `font` falling back to `chain` (the faces chosen for the later
     /// families of a `font-family` list) for characters outside the
     /// unicode-ranges of its family (CSS Fonts 4 §5.2: such characters
