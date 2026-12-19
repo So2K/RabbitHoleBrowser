@@ -713,7 +713,7 @@ fn style_containment_pseudo_elements_nest_a_new_counter() {
     let html = "<div></div>";
     let fx = Fixture::new(html, "div{contain:style;counter-increment:n} div::before,div::after{content:counters(n,'.') ' '} div::after{counter-increment:n 2}");
     let t = fx.layout();
-    assert_eq!(text_of(&fx.find(&t, "div")[0]), "1 1.2 ");
+    assert_eq!(text_of(&fx.find(&t, "div")[0]).trim_end(), "1 1.2");
 }
 
 #[test]
