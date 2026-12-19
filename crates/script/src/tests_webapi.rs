@@ -2515,6 +2515,87 @@ fn performance_timeline_and_idle_callbacks() {
 
 
 #[test]
+fn user_timing_arguments_and_errors() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const t = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        console.log([t(() => performance.mark()), t(() => performance.mark('a', 5)), t(() => performance.mark('a', { startTime: -1 })),
+          t(() => performance.mark('navigationStart')), t(() => new PerformanceMark('a', 'x')), t(() => performance.measure('m', 'nope')),
+          t(() => performance.measure('m', { start: 1 }, 'x')), t(() => performance.measure('m', 'domComplete')), t(() => performance.getEntriesByType()),
+          t(() => performance.now.call(null))].join());
+        const m = performance.measure('d', { start: 5, duration: 10 });
+        console.log(m.startTime, m.duration, performance.measure('e', null, undefined).startTime, performance.mark.length, performance.measure.length, PerformanceMark.length);
+        console.log(Object.getOwnPropertyDescriptor(PerformanceMark, 'prototype').writable);
+        performance.mark('b', { startTime: 20 }); performance.mark('a2', { startTime: 10 });
+        console.log(performance.getEntriesByType('mark').map((e) => e.name).join());
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "TypeError,TypeError,TypeError,SyntaxError,TypeError,SyntaxError,TypeError,InvalidAccessError,TypeError,TypeError",
+            "5 10 0 1 1 1",
+            "false",
+            "a2,b"
+        ]
+    );
+}
+
+#[test]
+fn performance_observer_validation_and_dropped_entries() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const t = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const po = new PerformanceObserver(() => {});
+        po.observe({ entryTypes: ['mark'] });
+        console.log(t(() => po.observe({ type: 'measure' })), t(() => po.observe({ entryTypes: 'mark' })), t(() => po.observe({})),
+          t(() => po.observe({ entryTypes: ['mark'], type: 'mark' })), t(() => po.observe(5)), t(() => po.observe.call({}, {})));
+        po.disconnect();
+        po.observe({ type: 'mark' });
+        console.log(t(() => po.observe({ entryTypes: ['mark'] })));
+        const types = PerformanceObserver.supportedEntryTypes;
+        console.log(JSON.stringify(types) === JSON.stringify([...types].sort()), types.includes('paint'), types.includes('layout-shift'));
+        let n = 0;
+        const po2 = new PerformanceObserver((list, obs, opts) => { console.log('dropped', opts.droppedEntriesCount, list.getEntries().length); if (!n++) setTimeout(() => performance.mark('y'), 0); });
+        po2.observe({ type: 'mark' });
+        performance.mark('x');
+        po.disconnect();
+        console.log(po.takeRecords().length, typeof LargestContentfulPaint, typeof LayoutShift, typeof PerformanceServerTiming);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "InvalidModificationError TypeError TypeError TypeError TypeError TypeError",
+            "InvalidModificationError",
+            "true true false",
+            "0 function function function",
+            "dropped 0 1",
+            "dropped undefined 1",
+        ]
+    );
+}
+
+#[test]
+fn long_tasks_reach_observers_and_the_buffer() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        new PerformanceObserver((l) => {
+          const e = l.getEntries()[0];
+          console.log(e.entryType, e.name, e.duration >= 50, Number.isInteger(e.duration), e.attribution[0].containerType, e instanceof PerformanceLongTaskTiming, PerformanceObserver.supportedEntryTypes.includes('longtask'));
+          new PerformanceObserver((l2) => console.log('buffered', l2.getEntries().length)).observe({ type: 'longtask', buffered: true });
+        }).observe({ entryTypes: ['longtask'] });
+        const end = Date.now() + 60;
+        while (Date.now() < end);
+        "#,
+    );
+    assert_eq!(out, vec!["longtask self true true window true true", "buffered 1"]);
+}
+
+#[test]
 fn user_activation_uses_captured_clock_without_queued_expiry_timers() {
     let (mut env, mut host) = setup("<button>Activate</button>");
     let button = env.doc.find_element("button").unwrap();

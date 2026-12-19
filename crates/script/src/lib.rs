@@ -100,6 +100,8 @@ mod tests_navapi;
 #[cfg(test)]
 mod tests_worker_nested_ports;
 #[cfg(test)]
+mod tests_workers_loading;
+#[cfg(test)]
 mod tests_url_lifetime;
 #[cfg(test)]
 mod tests_canvas_fonts;
@@ -143,6 +145,13 @@ use rabbithole_net::Url;
 use std::cell::RefCell;
 use crate::host::{HashMap, HashSet};
 use std::rc::Rc;
+
+thread_local! {
+    /// Nesting of host entries into script; only the outermost is a task.
+    static TASK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+/// A task at least this long (ms) is a long task.
+const LONG_TASK_MS: f64 = 50.0;
 
 /// A finished subresource fetch for Resource Timing, reported by the
 /// embedder (times in ms on the engine clock that `now_ms` uses).
@@ -628,7 +637,7 @@ impl ScriptHost {
             shared_range_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("Range.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
-            fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| realm.new_private_symbol(rabbithole_js::JsStr::new(name))).collect(),
+            fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
             constructing_form_data: Default::default(),
@@ -698,6 +707,7 @@ impl ScriptHost {
             event_stack: Vec::new(),
             time_origin: now,
             resource_timing_hook: None,
+            long_task_hook: None,
             resource_timing_wanted: true,
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
@@ -834,6 +844,9 @@ impl ScriptHost {
             realm.switch_realm(self.index);
         }
         let mark = realm.stack_mark();
+        // The outermost entry is one task for Long Tasks timing.
+        let outermost = TASK_DEPTH.with(|d| { let v = d.get(); d.set(v + 1); v == 0 });
+        let task_start = std::time::Instant::now();
         let r = match rabbithole_js::panics::catch(|| {
             host::release_retired_frame_roots(realm);
             if details_toggles_pending {
@@ -850,11 +863,30 @@ impl ScriptHost {
                 R::after_panic(&msg)
             }
         };
+        TASK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        let task_ms = task_start.elapsed().as_secs_f64() * 1000.0;
+        if outermost && task_ms >= LONG_TASK_MS {
+            self.report_long_task(task_ms);
+        }
         let realm = self.agent.realm_mut();
         if realm.current_realm != outer_realm {
             realm.switch_realm(outer_realm);
         }
         r
+    }
+
+    /// Tell the page's Long Tasks code about a task of `task_ms` that just ended.
+    fn report_long_task(&mut self, task_ms: f64) {
+        let Some(hook) = self.state.borrow().long_task_hook.clone() else { return };
+        let origin = self.state.borrow().time_origin;
+        let end = with_env(|env| env.now_ms()) - origin;
+        let realm = self.agent.realm_mut();
+        realm.begin_task();
+        if let Err(error) = realm.call(hook, Value::Undefined, &[Value::Number((end - task_ms).max(0.0)), Value::Number(task_ms)]) {
+            let text = realm.error_to_string(&error);
+            host::log("error", &format!("Uncaught {text} (long task)"));
+        }
+        realm.run_jobs();
     }
 
     /// This host's realm, made the running one of its agent.

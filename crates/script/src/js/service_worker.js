@@ -8,6 +8,8 @@
   const g = globalThis, N = g.__rhNative, api = g.__rhSW, cloneCodec = g.__rhClone;
   const info = N.swSnapshot();
   class ServiceWorkerGlobalScope extends g.WorkerGlobalScope {}
+  // A module service worker imports with `import`: importScripts always throws.
+  if (info.module) Object.defineProperty(g, 'importScripts', { value: function importScripts() { throw new TypeError('importScripts() is disallowed in module service workers.'); }, writable: true, configurable: true });
   Object.defineProperty(ServiceWorkerGlobalScope.prototype, Symbol.toStringTag, { value: 'ServiceWorkerGlobalScope', configurable: true });
   Object.defineProperty(g, 'ServiceWorkerGlobalScope', { value: ServiceWorkerGlobalScope, configurable: true, writable: true });
   Object.setPrototypeOf(g, ServiceWorkerGlobalScope.prototype);
@@ -29,7 +31,8 @@
       const s = lifetime.get(this);
       if (!s || s.closed || (!s.dispatching && !s.pending)) throw new DOMException('The event lifetime cannot be extended.', 'InvalidStateError');
       s.pending++;
-      Promise.resolve(value).then(() => { s.pending--; finish(this); }, () => { s.failed = true; s.pending--; finish(this); });
+      N.swPending(1);
+      Promise.resolve(value).then(() => { s.pending--; N.swPending(-1); finish(this); }, () => { s.failed = true; s.pending--; N.swPending(-1); finish(this); });
     }
   }
   Object.defineProperty(ExtendableEvent.prototype, Symbol.toStringTag, { value: 'ExtendableEvent', configurable: true });
@@ -192,7 +195,18 @@
     get(id) {
       if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'get' on 'Clients': 1 argument required, but only 0 present."));
       const key = `${id}`;
-      return Promise.resolve().then(() => key === '' ? undefined : clientById(key));
+      if (key === '') return Promise.resolve(undefined);
+      // A navigation's resulting client exists as soon as its fetch event is
+      // dispatched: it is returned before its document executes (messages
+      // posted to it wait), because the worker may need it to produce the
+      // response the document is waiting for.
+      return new Promise(resolve => {
+        Promise.resolve().then(() => {
+          const found = clientById(key);
+          const pending = found ? null : N.swClientPending(key);
+          resolve(found || (pending ? makeClient(pending) : undefined));
+        });
+      });
     }
     matchAll(options = {}) {
       return new Promise((resolve, reject) => {

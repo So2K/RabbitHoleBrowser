@@ -109,6 +109,11 @@
     'PopStateEvent', 'HashChangeEvent', 'PageSwapEvent', 'PageRevealEvent', 'PageTransitionEvent', 'BeforeUnloadEvent', 'NotRestoredReasonDetails',
     'NotRestoredReasons', 'DOMParser', 'XMLSerializer', 'Sanitizer', 'Navigator', 'PluginArray', 'MimeTypeArray', 'Plugin', 'MimeType',
     'Worklet', 'Storage', 'StorageEvent', 'External', 'chrome', 'speechSynthesis', 'SpeechSynthesis', 'SpeechSynthesisUtterance',
+    // Window members and Window-only interfaces that must not be reachable from a worker's global.
+    'open', 'stop', 'getComputedStyle', 'getSelection', 'releaseEvents', 'captureEvents', 'XPathEvaluator', 'XSLTProcessor', 'XPathExpression',
+    'XPathResult', 'Image', 'Option', 'Audio', 'SVGUnitTypes', 'closed', 'event', 'innerHeight', 'innerWidth', 'outerHeight', 'outerWidth',
+    'pageXOffset', 'pageYOffset', 'screenLeft', 'screenTop', 'screenX', 'screenY', 'status', 'length', 'DOMImplementation', 'UIEvent',
+    'FocusEvent', 'MouseEvent', 'WheelEvent', 'InputEvent', 'KeyboardEvent', 'CompositionEvent', 'PointerEvent', 'TouchEvent', 'VTTCue', 'VTTRegion',
     ...(info.shared ? [] : ['SharedWorkerGlobalScope']), 'SharedWorker',
     ...Object.getOwnPropertyNames(g).filter((k) => /^(HTML|SVG)[A-Za-z]*Element$/.test(k) || k === 'TimeEvent')];
   for (const k of gone) {
@@ -158,11 +163,31 @@
     },
     close() { N.workerClose(); },
     importScripts(...urls) {
-      for (const u of urls) {
-        const href = new URL(String(u), g.location.href).href;
-        const src = N.loadScriptSync(href);
-        if (src === null) throw domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${href}' failed to load.`, 'NetworkError');
-        N.workerEvalScript(src, href);
+      if (N.workerInfo().module) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts().");
+      // Every URL is parsed before any script is fetched or run.
+      const hrefs = urls.map((u) => {
+        try { return new URL(String(u), g.location.href).href; }
+        catch (e) { throw domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '${u}' is invalid.`, 'SyntaxError'); }
+      });
+      // Every script is fetched before the first one runs.
+      const failed = (href) => domError(`Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '${href}' failed to load.`, 'NetworkError');
+      const fetched = hrefs.map((href) => {
+        const loaded = N.loadScriptSync(href);
+        if (loaded === null) throw failed(href);
+        return loaded;
+      });
+      for (let i = 0; i < hrefs.length; i++) {
+        const href = hrefs[i];
+        const [src, finalUrl] = fetched[i];
+        try {
+          N.workerEvalScript(src, href);
+        } catch (e) {
+          // Errors of a script from another origin are muted.
+          let cross = false;
+          try { const f = new URL(finalUrl); cross = (f.protocol === 'http:' || f.protocol === 'https:') && f.origin !== g.location.origin; } catch (_) {}
+          if (cross) throw failed(href);
+          throw e;
+        }
       }
     },
   };
@@ -200,17 +225,18 @@
       }
       return;
     }
+    if (m.t === 'bc') { C.broadcastFromOwner(m); return; }
     if (m.t === 'connect') {
       const ch = new g.MessageChannel();
       bridge(ch.port2, m.b);
-      g.dispatchEvent(new g.MessageEvent('connect', { data: '', ports: [ch.port1], source: ch.port1 }));
+      g.dispatchEvent(N.trustEvent(new g.MessageEvent('connect', { data: '', ports: [ch.port1], source: ch.port1 })));
       return;
     }
     if (m.t === 'msg') {
       let data;
       const ports = incomingPorts(m.ports);
       try { data = C.deserialize(m.d, ports); } catch (e) { g.dispatchEvent(new g.MessageEvent('messageerror', {})); return; }
-      g.dispatchEvent(new g.MessageEvent('message', { data, ports }));
+      g.dispatchEvent(N.trustEvent(new g.MessageEvent('message', { data, ports })));
     }
   });
 })();

@@ -2039,6 +2039,14 @@ impl Realm {
         Ok(())
     }
 
+    /// Like [`Realm::exec`], telling a compile (early) error from an
+    /// exception thrown while running: `Err((true, error))` is a compile error.
+    pub fn exec_phased(&mut self, source: &str, filename: &str) -> Result<(), (bool, Value)> {
+        let code = self.compile_script_cached(source, filename, false).map_err(|e| (true, e))?;
+        self.run_script(code).map_err(|e| (false, e))?;
+        Ok(())
+    }
+
     pub fn compile(&mut self, source: &str, filename: &str, is_module: bool) -> Result<Rc<FunctionCode>, Value> {
         self.compile_with(source, filename, is_module, true)
     }

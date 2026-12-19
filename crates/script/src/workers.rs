@@ -48,6 +48,8 @@ pub(crate) struct WorkerState {
     pub to_owner: Vec<String>,
     /// `close()` was called in this worker.
     pub closing: bool,
+    /// This worker's entry script is a module script.
+    pub module: bool,
 }
 
 /// A running worker.
@@ -82,6 +84,8 @@ struct WorkerStart {
 pub(crate) struct PendingWorker {
     start: WorkerStart,
     fetch: WorkerScriptFetch,
+    /// Redirects a service worker answered the script request with so far.
+    redirects: u8,
 }
 
 struct WorkerScriptFetch {
@@ -254,11 +258,25 @@ fn worker_close(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// `N.loadScriptSync(url)` → source text or null (importScripts).
+/// "UTF-8 decode": worker scripts ignore the response's charset and any
+/// UTF-16 byte order mark; only a UTF-8 one is removed.
+fn utf8_decode(body: &[u8]) -> String {
+    String::from_utf8_lossy(body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(body)).into_owned()
+}
+
+/// `N.loadScriptSync(url)` -> `[source, finalUrl]` or null (importScripts).
+/// A network error, an error status and a response whose MIME type is not
+/// a JavaScript MIME type (data: and blob: URLs included) are failures.
 fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
-    match crate::fetch::do_fetch(&url, "GET", &[], &[]) {
-        Ok(r) if r.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&r.body, r.charset.as_deref()))),
+    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode(), Some(Destination::Script)) {
+        // A service worker's imports must carry a JavaScript MIME type; other workers also accept none.
+        Ok(r) if r.status < 400 && (if crate::service_worker::is_worker(&state().borrow().service_worker) { crate::node::is_js_mime(&r.content_type) } else { r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type) }) => {
+            let source = utf8_decode(&r.body);
+            crate::service_worker::record_import(&url, &source);
+            let final_url = Value::str(&r.url.to_string());
+            Ok(realm.new_array_value(vec![Value::str(&source), final_url]))
+        }
         _ => Ok(Value::Null),
     }
 }
@@ -314,6 +332,21 @@ fn json_str(s: &str) -> String {
 
 fn error_message(message: &str, url: &str) -> String {
     format!("{{\"t\":\"error\",\"message\":{},\"filename\":{}}}", json_str(message), json_str(url))
+}
+
+/// A worker that could not be started (its script failed to load, parse or
+/// link): its creator gets a plain `error` event, not an `ErrorEvent`.
+fn load_failure_message(message: &str, url: &str) -> String {
+    format!("{{\"t\":\"error\",\"plain\":true,\"message\":{},\"filename\":{}}}", json_str(message), json_str(url))
+}
+
+/// The part of a shared worker's key that names it (`url\nname`); the rest,
+/// after `\u{1}`, is its options (type, credentials, extended lifetime).
+fn shared_name(key: &str) -> &str {
+    key.split('\u{1}').next().unwrap_or(key)
+}
+fn shared_options(key: &str) -> &str {
+    key.split_once('\u{1}').map_or("", |(_, o)| o)
 }
 
 /// How long the collector may work for a worker between two of its tasks.
@@ -469,6 +502,11 @@ impl ScriptHost {
                     }
                 }
                 for e in w.errors.borrow_mut().drain(..) {
+                    // A shared worker's uncaught errors are reported at its
+                    // global scope only, never at the SharedWorker objects.
+                    if w.shared.is_some() {
+                        continue;
+                    }
                     let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
                     out.push(error_message(&msg, &w.url.to_string()));
                 }
@@ -499,21 +537,31 @@ impl ScriptHost {
     }
 
     fn start_worker(&mut self, env: &mut dyn HostEnv, id: u32, url: &str, name: &str, shared: Option<String>, module: bool) {
+        let fail = |host: &mut ScriptHost, env: &mut dyn HostEnv, msg: String| {
+            host.enter(env, |realm| call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&load_failure_message(&msg, url))]));
+        };
         if let Some(key) = &shared {
-            if let Some(w) = self.workers.iter_mut().find(|w| w.shared.as_ref() == Some(key)) {
+            let named = |other: &Option<String>| other.as_deref().is_some_and(|o| shared_name(o) == shared_name(key));
+            if let Some(w) = self.workers.iter_mut().find(|w| named(&w.shared)) {
                 // Another SharedWorker object for the same worker: it
-                // connects through its own port (sent by messaging.js).
+                // connects through its own port (sent by messaging.js),
+                // unless its options differ from the running worker's.
+                if shared_options(w.shared.as_deref().unwrap_or("")) != shared_options(key) {
+                    fail(self, env, "A shared worker with this name exists with different options".into());
+                    return;
+                }
                 w.aliases.push(id);
                 return;
             }
-            if let Some(w) = self.pending_workers.iter_mut().find(|w| w.start.shared.as_ref() == Some(key)) {
+            if let Some(w) = self.pending_workers.iter_mut().find(|w| named(&w.start.shared)) {
+                if shared_options(w.start.shared.as_deref().unwrap_or("")) != shared_options(key) {
+                    fail(self, env, "A shared worker with this name exists with different options".into());
+                    return;
+                }
                 w.start.aliases.push(id);
                 return;
             }
         }
-        let fail = |host: &mut ScriptHost, env: &mut dyn HostEnv, msg: String| {
-            host.enter(env, |realm| call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&error_message(&msg, url))]));
-        };
         if self.workers.len() + self.pending_workers.len() >= MAX_WORKERS {
             fail(self, env, "Too many workers".into());
             return;
@@ -554,7 +602,7 @@ impl ScriptHost {
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
                 Ok(Some((reply, cancellation))) => {
                     let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
-                    self.pending_workers.push(PendingWorker { start, fetch });
+                    self.pending_workers.push(PendingWorker { start, fetch, redirects: 0 });
                     return;
                 }
                 Ok(None) => env.fetch(request),
@@ -569,17 +617,40 @@ impl ScriptHost {
         let mut index = 0;
         while let Some(pending) = self.pending_workers.get(index) {
             let response = match pending.fetch.reply.try_recv() {
-                Ok(result) => result.map(|reply| reply.response),
+                Ok(result) => result.and_then(|reply| reply.into_buffered()),
                 Err(TryRecvError::Disconnected) => Err("Worker startup response disconnected".into()),
                 Err(TryRecvError::Empty) => {
                     index += 1;
                     continue;
                 }
             };
-            let PendingWorker { start, mut fetch } = self.pending_workers.remove(index);
+            let PendingWorker { mut start, mut fetch, redirects } = self.pending_workers.remove(index);
             drop(fetch.cancellation.take());
-            self.finish_worker(env, start, response);
             progress = true;
+            // A redirect response from a service worker is followed (the next request may be intercepted again).
+            let next = match &response {
+                Ok(r) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && redirects < 20 => r.header("location").and_then(|location| start.url.join(location.trim())).filter(|u| u.is_http()),
+                _ => None,
+            };
+            if let Some(next) = next {
+                let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
+                let request = Request::get(next.clone())
+                    .with_dest(destination)
+                    .with_referer(self.referrer_source(env))
+                    .with_referrer_policy(self.request_referrer_policy(env))
+                    .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
+                start.url = next;
+                match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
+                    Ok(Some((reply, cancellation))) => {
+                        let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
+                        self.pending_workers.insert(index, PendingWorker { start, fetch, redirects: redirects + 1 });
+                    }
+                    Ok(None) => { let fetched = env.fetch(request); self.finish_worker(env, start, fetched) }
+                    Err(error) => self.finish_worker(env, start, Err(error)),
+                }
+                continue;
+            }
+            self.finish_worker(env, start, response);
         }
         progress
     }
@@ -588,9 +659,16 @@ impl ScriptHost {
         let WorkerStart { id, shared, aliases, url, name, module, inbox, creator_csp } = start;
         let source_url = url.to_string();
         let response = match response {
-            Ok(response) if response.status < 400 => response,
+            // An HTTP(S) worker script must have a JavaScript MIME type (blob:
+            // and data: URLs are exempt).
+            Ok(response)
+                if response.status < 400
+                    && (!response.url.is_http() || response.content_type.is_empty() || crate::node::is_js_mime(&response.content_type)) =>
+            {
+                response
+            }
             _ => {
-                let failure = error_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
+                let failure = load_failure_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
                 self.enter(env, |realm| {
                     for id in std::iter::once(id).chain(aliases) {
                         call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
@@ -599,7 +677,7 @@ impl ScriptHost {
                 return;
             }
         };
-        let source = rabbithole_net::decode_text(&response.body, response.charset.as_deref());
+        let source = utf8_decode(&response.body);
         // The worker's URL is its script's final URL (after redirects),
         // which keeps the request's fragment unless a redirect set one.
         let url = if response.url.is_http() {
@@ -620,6 +698,7 @@ impl ScriptHost {
         };
         let errors = Rc::new(RefCell::new(Vec::new()));
         let mut doc = Document::new();
+        let loaded;
         let host = {
             let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
             let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
@@ -631,15 +710,34 @@ impl ScriptHost {
                 host.set_worker_graph_csp(graph_csp);
             }
             if module {
-                let _ = host.run_external_module(&mut wenv, &source, &source_url);
-            } else {
-                let _ = host.run_script(&mut wenv, &source, &source_url, false);
+                host.state.borrow_mut().workers.module = true;
             }
+            // The worker's realm can fetch the blob URLs its creator has made so
+            // far (script-sized ones; a later revocation is not seen).
+            {
+                let creator = self.state.borrow();
+                let mut own = host.state.borrow_mut();
+                for (url, (bytes, ty)) in creator.blob_urls.iter().filter(|(_, (bytes, _))| bytes.len() <= (1 << 20)) {
+                    own.blob_urls.entry(url.clone()).or_insert_with(|| (bytes.clone(), ty.clone()));
+                }
+            }
+            loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);
             let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
             host.run_jobs(&mut wenv);
             (host, graph_violations)
         };
         let (host, graph_violations) = host;
+        if !loaded {
+            // The script did not compile or its module graph did not load:
+            // the worker never starts and its creator gets a plain event.
+            let failure = load_failure_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
+            self.enter(env, |realm| {
+                for id in std::iter::once(id).chain(aliases) {
+                    call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
+                }
+            });
+            return;
+        }
         if !graph_violations.is_empty() {
             self.enter(env, |realm| {
                 for (violation, blocked) in &graph_violations {
@@ -648,6 +746,32 @@ impl ScriptHost {
             });
         }
         self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
+    }
+
+    /// Run a worker's entry script. `false`: it failed to compile or (for a
+    /// module) to load its graph; an exception it throws is reported to the
+    /// worker's global as usual.
+    fn run_worker_entry(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, module: bool) -> bool {
+        self.own_realm().begin_task_with(crate::script_budget(source.len()));
+        self.enter(env, |realm| {
+            if module {
+                return crate::modules::run_worker_module(realm, source, url);
+            }
+            let r = realm.exec_phased(source, url);
+            crate::shadow::flush(realm);
+            match r {
+                Ok(()) => true,
+                Err((true, e)) => {
+                    let msg = realm.error_to_string(&e);
+                    crate::host::log("error", &format!("Uncaught {msg} ({url})"));
+                    false
+                }
+                Err((false, e)) => {
+                    crate::host::report_error(realm, &e, url);
+                    true
+                }
+            }
+        })
     }
 
     /// Workers waiting to start or with messages to deliver.
@@ -676,5 +800,12 @@ fn worker_info(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Val
     realm.set_str(Value::Object(o), "name", Value::str(&name))?;
     realm.set_str(Value::Object(o), "shared", Value::Bool(shared))?;
     realm.set_str(Value::Object(o), "id", Value::Number(id as f64))?;
+    let (module, closing) = {
+        let st = state();
+        let st = st.borrow();
+        (st.workers.module, st.workers.closing)
+    };
+    realm.set_str(Value::Object(o), "module", Value::Bool(module))?;
+    realm.set_str(Value::Object(o), "closing", Value::Bool(closing))?;
     Ok(Value::Object(o))
 }

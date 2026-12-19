@@ -122,6 +122,17 @@ pub(crate) struct AgentTable {
     /// one realm then works on an object of another, as for platform
     /// objects.
     pub(crate) agent_symbols: std::collections::HashMap<String, SymbolId>,
+    pub(crate) agent_private_symbols: std::collections::HashMap<String, SymbolId>,
+}
+
+/// A private symbol shared by every realm of the agent: Request, Response
+/// and Headers slots written by one frame must be readable by another's
+/// `fetch` or constructors.
+pub(crate) fn shared_private_symbol(realm: &mut Realm, name: &str) -> SymbolId {
+    if let Some(id) = table(realm).and_then(|t| t.agent_private_symbols.get(name).copied()) { return id; }
+    let id = realm.new_private_symbol(JsStr::new(name));
+    if let Some(t) = table_mut(realm) { t.agent_private_symbols.insert(name.to_string(), id); }
+    id
 }
 
 pub(crate) fn table(realm: &Realm) -> Option<&AgentTable> {

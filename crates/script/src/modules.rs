@@ -402,7 +402,14 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
     let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
-        Some(blocked) => blocked,
+        Some(blocked) => {
+            // A static import the creator's policy refuses is a failure to
+            // load the worker's module graph, not an exception it threw.
+            if blocked {
+                state().borrow_mut().modules.fetch_failed = true;
+            }
+            blocked
+        }
         None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
     };
     if graph_check(realm, &url, false) {
@@ -838,6 +845,27 @@ pub(crate) fn run_module_script(realm: &mut Realm, source: &str, url: &str, exte
             Err(msg)
         }
     }
+}
+
+/// Run a worker's entry module. `Ok(false)` is a load failure: the module
+/// graph could not be fetched or compiled (the worker's creator gets a
+/// plain `error` event); `Ok(true)` ran it, reporting an exception thrown
+/// by evaluation as usual.
+pub(crate) fn run_worker_module(realm: &mut Realm, source: &str, url: &str) -> bool {
+    collect_import_maps(realm);
+    state().borrow_mut().modules.fetch_failed = false;
+    let r = evaluate_entry(realm, source, url, true);
+    realm.run_jobs();
+    let Err(e) = r else { return true };
+    let fetch_failed = std::mem::take(&mut state().borrow_mut().modules.fetch_failed);
+    let syntax = realm.error_to_string(&e).starts_with("SyntaxError");
+    if fetch_failed || syntax {
+        let msg = realm.error_to_string(&e);
+        host::log("error", &format!("Uncaught {msg} ({url})"));
+        return false;
+    }
+    host::report_error(realm, &e, url);
+    true
 }
 
 #[cfg(test)]
