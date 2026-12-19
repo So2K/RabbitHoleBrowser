@@ -12,8 +12,8 @@ the README.
 | Phase | Status |
 |---|---|
 | 1. Engines and web compatibility | Mostly done |
-| 2. Usability | In progress for 0.2.65 |
-| 3. GPU compositing | Design written, milestone 1 in progress |
+| 2. Usability | In progress |
+| 3. GPU compositing | Milestone 1 complete, partial texture updates available |
 | 4. Multiprocess and sandboxing | Renderer processes on by default on Linux, macOS and Windows x64 MSVC |
 | 5. Optimizing JIT and JIT hardening | Baseline hardening in progress. Optimizing tier planned |
 | 6. Embeddable engine | Not started |
@@ -165,27 +165,20 @@ result with its date and revision.
 
 ## Phase 3. GPU compositing
 
-**Status:** design written; milestone 1 in progress, behind a flag and off by
-default. The design document lands with milestone 1.
+The [GPU presenter](gpu-presenter.md) composes CPU-painted tiles,
+fixed and sticky layers, transform and opacity animations and the browser UI.
+Android uses it by default. Desktop users can enable it with `RH_GPU=1`.
+The software fallback remains available.
 
-**Design summary:** keep the software rasterizer for page pixels. Move
-per-frame composition (scroll, fixed and sticky layers, transform and opacity
-animations, browser chrome) to the GPU through OpenGL or OpenGL ES (`glow` and
-`glutin`), enabled with `RH_GPU_COMPOSITE=1`, with a software fallback always
-available.
+The first milestone includes a pixel comparison against the software path.
+The second milestone adds partial tile uploads and tracks changes to
+the UI and embedded frames. Separate video textures are still planned.
+Later work includes a Metal backend on macOS and enabling GPU composition
+by default on desktop where measurements support it.
 
-Milestones:
-
-1. A GPU presenter for scroll, fixed/sticky and transform/opacity layers on
-   desktop, then Android, with a measurement harness and pixel comparison
-   against the software path.
-2. Damage-based tile uploads, video planes as textures, and chrome caching.
-3. A Metal backend on macOS, and GPU compositing on by default where it is
-   measured to be better.
-
-**Exit criteria:** scrolling and transform/opacity animations composited on the
-GPU on desktop and Android, pixel-identical to the software path, with measured
-gains.
+The phase requires pixel agreement with the software path and measured
+gains for scrolling and transform and opacity animations on both Android
+and desktop. GPU rasterization is a separate project.
 
 ## Phase 4. Multiprocess and sandboxing
 

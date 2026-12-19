@@ -1,11 +1,12 @@
 # GPU presenter (experimental)
 
-Android only for now, off by default. The software rasterizer still produces
-every pixel; the window canvas is uploaded as an OpenGL ES 3 texture and drawn
-as one quad, instead of being swizzled into the `ANativeWindow` buffer by the
-CPU (`android_present.rs`).
+GPU composition is enabled by default on Android and opt-in on desktop.
+The software rasterizer paints page tiles and layers. The GPU combines
+them with the browser UI, video and embedded frames. If a scene cannot
+be represented by these layers, the CPU composes the whole window and
+the GPU presents that canvas as one quad.
 
-## Switching it on
+## Controls
 
 - Settings page, "GPU compositing (experimental)" (Android). Turning it off applies at
   once; turning it on applies when the browser comes back from the background
@@ -17,7 +18,7 @@ CPU (`android_present.rs`).
 - Measurements: the existing `debug.rabbithole.scrollstats` lines carry the
   present counters of both paths (see below).
 
-## Threads and lifecycle
+## Android threads and lifecycle
 
 The GL context is current on one thread, the `rh-present` thread that already
 presents the CPU path; the UI thread never touches GL. The double buffer and
@@ -46,17 +47,29 @@ fails with `EGL_BAD_ALLOC`; measured on the A50.)
 | `plan.rs`, `window.rs` | the window canvas as a frame: dirty rectangle to upload plan, one opaque quad at the content origin over the background colour. |
 | `egl.rs` (Android) | raw EGL: display, ES 3 context that outlives the surface, window surface per `ANativeWindow`. |
 | `engine.rs` (Android) | the present thread's presenter: GPU frame, CPU fallback, retries, counters. |
+| `scene.rs`, `ui.rs`, `patch.rs` | Select visible layers, track window damage and plan CPU patches. |
+| `tile_cache.rs`, `array_backend.rs`, `exec.rs` | Allocate texture slots, upload updated tiles and draw the visible quads. |
+| `host.rs`, `desktop.rs` | Desktop presentation. |
 
-## Extending it (tiles and layers)
+## Texture storage and updates
 
-Add textures with new `TextureKey`s (`FIRST_FREE_KEY` and above), put their
-pixels in `Frame::uploads` (a sub-rectangle of a texture is allowed once the
-texture exists; the first upload of a key must cover all of it), and list the
-quads in `Frame::draws` in paint order. Corners can be any quad (rotation,
-scale), `opacity` multiplies a premultiplied texture, `smooth` selects
-bilinear filtering, `clip` is a scissor rectangle in device pixels. Use
-`Compositor::retain` to drop textures that left the window. The GL code does
-not need to change.
+Each slot in the GL texture array holds one 256 × 256 RGBA tile (256 KiB).
+The default limit is 48 MiB. `RH_GPU_TILE_MB` or the Android property
+`debug.rabbithole.gpu_tile_mb` overrides the limit. A frame whose visible
+tiles exceed the limit falls back to CPU composition.
+
+On Android a scene starts with at most 96 slots if the visible tiles
+and prefetch allowance fit. A larger scene grows the array to the
+configured limit. The array keeps its size while scrolling. When a
+canvas-only frame is presented three seconds or more after the last tiled
+frame, the array shrinks to a single slice. Resizing invalidates every
+cached slot, including tiles whose content generation has stayed the same.
+
+The presenter compares the parts of the window texture that the GPU
+samples. A stationary embedded frame only needs another upload if its
+pixels change. A new or moved patch always gets its pixels refreshed.
+The tile cache can also replay partial changes when it has a continuous
+history from the previous generation. Otherwise it uploads the full tile.
 
 ## Counters
 
