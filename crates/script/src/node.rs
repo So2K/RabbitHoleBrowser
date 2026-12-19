@@ -1551,9 +1551,9 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),
         }
+        // HTML's "execute the script element" fires load or error for
+        // this element before the next ready script can change its globals.
         schedule_script_events(realm);
-    }
-    if any {
         realm.begin_task();
         realm.run_jobs();
     }

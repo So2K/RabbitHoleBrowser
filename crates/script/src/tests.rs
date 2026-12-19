@@ -2863,10 +2863,42 @@ fn dynamic_scripts_finishing_after_the_poll_wait_for_their_resource_timings() {
 }
 
 #[test]
+fn simultaneous_dynamic_scripts_fire_load_before_the_next_script_runs() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.background_requests = Some(Vec::new());
+    run(&mut env, &mut host, r#"
+        window.seen = [];
+        for (const name of ['a', 'b']) {
+            const s = document.createElement('script');
+            s.src = name + '.js';
+            s.onload = () => {
+                seen.push(name + '=' + window.source);
+                window.source = 'cleared';
+            };
+            document.head.appendChild(s);
+        }
+    "#);
+    let requests = env.background_requests.take().unwrap();
+    assert_eq!(requests.len(), 2);
+    // Complete both before the next tick. Each handler must see its
+    // own script's global even when the network delivers them together.
+    for (req, tx) in requests {
+        let name = req.url.path.rsplit('/').next().unwrap().trim_end_matches(".js");
+        let body = format!("window.source = '{name}'").into_bytes();
+        tx.send(Ok(Response {
+            url: req.url, status: 200, content_type: "application/javascript".into(),
+            charset: None, headers: Vec::new(), body, status_text: None,
+        })).unwrap();
+    }
+    host.run_timers(&mut env, 2000.0);
+    host.run_jobs(&mut env);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.sort().join())"), ["a=a,b=b"]);
+}
+
+#[test]
 fn async_false_scripts_run_in_insertion_order() {
     let out = dynamic_script_run("s.async = false;", [(1, true), (0, true)]);
-    // Load events are queued tasks, delivered after the run that finished both.
-    assert_eq!(out, ["a run", "b run", "a load", "b load"]);
+    assert_eq!(out, ["a run", "a load", "b run", "b load"]);
 }
 
 #[test]
@@ -2902,7 +2934,7 @@ fn script_async_flag_and_attribute() {
 #[test]
 fn failed_ordered_script_does_not_block_the_next() {
     let out = dynamic_script_run("s.async = false;", [(1, true), (0, false)]);
-    assert_eq!(out, ["b run", "a error", "b load"]);
+    assert_eq!(out, ["a error", "b run", "b load"]);
 }
 
 #[test]
