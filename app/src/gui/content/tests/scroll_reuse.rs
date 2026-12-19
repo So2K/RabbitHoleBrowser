@@ -250,6 +250,49 @@ fn lazy_images_with_a_fixed_button() {
     run(706, "lazy-images", STEPS, true);
 }
 
+#[test]
+fn trimming_a_hidden_page_releases_the_previous_paint() {
+    let tab = unique_tab();
+    let (sink, rx) = sink();
+    let cfg = config(ViewSize::new(VIEW.0, VIEW.1, 1.0));
+    let loader = cfg.loader.clone();
+    let h = ContentHandle::spawn(tab, 1, cfg, sink);
+    h.send(ToContent::SetActive(true));
+    load(&h, &format!(
+        "<!doctype html><body style='margin:0'>\
+         <div style='height:100px;background:url({})'></div>\
+         <div id=old style='position:fixed;left:0;top:100px;width:240px;height:90px;background:url({})'></div>",
+        picture(1), picture(2)
+    ));
+    let timeout = Duration::from_secs(30);
+    let fixed = 100 * VIEW.0 as usize;
+    // The top-left pixel of each picture identifies its seed. A progressive
+    // load can send several frames before both images are present.
+    let before = wait_for(&rx, tab, timeout, |msg| {
+        let FromContent::Frame(f) = msg else { return false };
+        let px = present(f, f.scroll);
+        px[0] & 0xffffff == 0x255b00 && px[fixed] & 0xffffff == 0x4ab600
+    });
+    assert!(before.is_some(), "both backgrounds painted");
+    assert_eq!(loader.image_cache_stats().0, 2);
+
+    // Replace the display list while the worker cannot paint. The browser
+    // can keep showing the old frame until the tab is visible again.
+    h.send(ToContent::SetActive(false));
+    h.send(ToContent::Eval("document.getElementById('old').style.background = '#123456'".into()));
+    wait_for(&rx, tab, timeout, |m| matches!(m, FromContent::EvalResult(_))).expect("background replaced");
+    h.send(ToContent::TrimMemory);
+    h.send(ToContent::Eval("1".into()));
+    wait_for(&rx, tab, timeout, |m| matches!(m, FromContent::EvalResult(_))).expect("trim finished");
+    assert_eq!(loader.image_cache_stats().0, 1, "only the live background survives the trim");
+
+    h.send(ToContent::SetActive(true));
+    let (_, FromContent::Frame(f)) = wait_for(&rx, tab, timeout, is_frame).expect("first frame back") else { unreachable!() };
+    let px = present(&f, f.scroll);
+    assert_eq!(px[0] & 0xffffff, 0x255b00);
+    assert_eq!(px[fixed] & 0xffffff, 0x123456);
+}
+
 /// Timing of a drag over an image-heavy feed with a sticky header and a fixed
 /// bar: `RH_BENCH_DIR=<dir with index.html and img*.png> cargo test --release
 /// scroll_bench -- --ignored --nocapture` (add `RH_LEGACY_SCROLL_PAINT=1` for the

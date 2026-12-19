@@ -1860,8 +1860,17 @@ impl Worker {
         rabbithole_js::alloc::quarantine_frees(false);
         self.teardown_more = false;
         self.post_navigation_due = None;
+        let image_trim = Instant::now();
         self.drop_paint_cache();
+        // A tab switch can reuse layer runs. On a trim release the worker's
+        // previous display items before checking image ownership.
+        self.tiles.reset();
+        self.layer_tiles.reset();
+        if let Some(page) = self.page.as_mut() {
+            page.incr.forget_canvas();
+        }
         let freed_images = self.engine.loader.trim_image_cache(true);
+        let image_trim_us = image_trim.elapsed().as_micros();
         self.engine.loader.trim_caches(true);
         self.engine.fonts.trim_memory();
         let t0 = std::time::Instant::now();
@@ -1873,7 +1882,7 @@ impl Worker {
         rabbithole_js::trim_thread_caches();
         let st = rabbithole_js::alloc::reclaim_stats();
         crate::gui::memlog::log_line(&format!("trim reclaim={st:?}"));
-        crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
+        crate::gui::memlog::log_line(&format!("trim tab={} freed_images={} freed_js_objects={freed_objects} image_trim_us={image_trim_us}", self.tab_id, crate::gui::memlog::fmt_mb(freed_images)));
         crate::gui::memlog::purge();
         self.mem_report("after trim");
     }

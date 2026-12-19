@@ -379,6 +379,37 @@ fn replacing_and_removing_a_background_unpins_its_pixels() {
 }
 
 #[test]
+fn forgetting_the_canvas_releases_the_old_display_list_and_repaints_every_pixel() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/red.png", "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = css_image_page(&origin,
+        "<!doctype html><body style='margin:0'><div style='height:20px;background:url(red.png)'></div>");
+    let old = Arc::downgrade(&page.background_images[&format!("{origin}/red.png")].rgba);
+    let mut canvas = Canvas::new(320, 240);
+    engine.render_damage(&mut page, &mut canvas);
+    assert_eq!(canvas.data[0], 0xff0000);
+
+    eval(&engine, &mut page, "document.querySelector('div').style.background = 'blue'");
+    assert!(page.background_images.is_empty());
+    engine.loader.trim_image_cache(true);
+    assert!(old.upgrade().is_some(), "the previous paint is still needed for damage");
+    page.incr.forget_canvas();
+    engine.loader.trim_image_cache(true);
+    assert!(old.upgrade().is_none());
+    assert!(engine.paint_damage_since(&mut page, (0.0, 0.0)).is_none());
+
+    canvas.data.fill(0x123456);
+    let damage = engine.render_damage(&mut page, &mut canvas);
+    assert_eq!(damage, [rabbithole_engine::gfx::Rect::new(0.0, 0.0, 320.0, 240.0)]);
+    assert_eq!(canvas.data[0], 0x0000ff);
+    let mut fresh = Canvas::new(320, 240);
+    engine.render(&page, &mut fresh, 0.0, 0.0);
+    assert!(canvas.data == fresh.data);
+    assert!(engine.render_damage(&mut page, &mut canvas).is_empty());
+}
+
+#[test]
 fn restyles_preserve_other_css_image_users_and_hover_can_reuse_the_cache() {
     let mut routes = Routes::new();
     for name in ["shared", "before", "after", "marker", "border", "mask", "far"] {
