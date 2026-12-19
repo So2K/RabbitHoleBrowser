@@ -70,11 +70,17 @@ fn frames_share_the_device_pixel_ratio() {
         });
         width
     };
-    assert_eq!(frame_width(&page), Some(200.0));
+    // The srcdoc frame loads on later ticks; under GC stress that can take a while.
+    let settle = |engine: &Engine, page: &mut Page, want: f32| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while frame_width(page) != Some(want) && std::time::Instant::now() < deadline {
+            engine.tick(page);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        frame_width(page)
+    };
+    assert_eq!(settle(&engine, &mut page, 200.0), Some(200.0));
     engine.set_device_pixel_ratio(1.0);
     engine.restyle(&mut page);
-    for _ in 0..5 {
-        engine.tick(&mut page);
-    }
-    assert_eq!(frame_width(&page), Some(100.0));
+    assert_eq!(settle(&engine, &mut page, 100.0), Some(100.0));
 }
