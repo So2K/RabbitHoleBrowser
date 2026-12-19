@@ -912,6 +912,10 @@ impl Engine {
 
     /// Touch compatibility mode: only `:hover` follows the finger.
     fn silent_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>) {
+        // A tap may set :hover, but it does not leave a stationary mouse
+        // behind. A later layout must not synthesize mouse boundaries in
+        // addition to the ones sent by the next compatibility tap.
+        page.pointer.last_pos = None;
         let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
         if old != target {
             page.pointer.hover = target;
@@ -1206,7 +1210,7 @@ impl Engine {
         if !document.is_for(&page.doc) {
             return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
-        page.pointer.last_pos = Some((x, y));
+        page.pointer.last_pos = (!page.pointer.touch_compat).then_some((x, y));
         let Some(target) = pointer_target(page, x, y) else {
             page.pointer.down = None;
             page.pointer.pressed = false;
@@ -1347,7 +1351,7 @@ impl Engine {
         if !document.is_for(&page.doc) {
             return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
         }
-        page.pointer.last_pos = Some((x, y));
+        page.pointer.last_pos = (!page.pointer.touch_compat).then_some((x, y));
         let had_capture = page.pointer.tracks_capture(&page.doc);
         self.update_pointer_capture(page, &mut out, (x, y), button, m);
         if !document.is_for(&page.doc) {
