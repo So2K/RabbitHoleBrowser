@@ -2385,6 +2385,12 @@ impl Engine {
     /// A child document arrived: build it (running its scripts) and fire
     /// `load` on the iframe.
     fn install_frame(&self, page: &mut Page, i: usize, result: Result<Loaded, String>, client: Option<rabbithole_script::ServiceWorkerClient>, out: &mut ScriptOutcome) {
+        // Downloading a response leaves the current document in place.
+        // An initial download still needs the empty fallback below.
+        let frame = &page.frames.children[i];
+        if matches!(result, Ok(Loaded::Download(_))) && !frame.initial_document && frame.page.is_some() {
+            return;
+        }
         if self.frame_isolation.is_some() {
             // Guard synthetic responses and explicit context installation too.
             let redirected = match &result {

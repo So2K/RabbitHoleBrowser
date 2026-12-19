@@ -570,6 +570,13 @@ impl Worker {
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
+        let downloads = tx.clone();
+        engine.link_download = Some(Box::new(move |req| {
+            // Script alone must never save a file to disk.
+            if req.user_activation {
+                let _ = downloads.send(Inbox::Download(req));
+            }
+        }));
         // Far-away images load with the page: deferring them repaints the page
         // fully on scroll (the scroll reuse tests), so the app turns it off. The
         // engine's own image tests switch it on where they need it.
@@ -761,6 +768,7 @@ impl Worker {
                     }
                     Inbox::ContextHandoff(_) => unreachable!("handoffs use the browser forwarder"),
                     Inbox::Load { generation, result } => self.on_load(generation, result),
+                    Inbox::Download(req) => self.download(req),
                     Inbox::TilesReady => self.tiles_wake = true,
                 }
                 if self.quit {
@@ -1447,14 +1455,7 @@ impl Worker {
                 if let Some(r) = referer {
                     req = req.with_referer(r);
                 }
-                if let Some(hook) = &self.config.download {
-                    // The owner of the downloads (the browser process) fetches and saves it.
-                    hook(req);
-                    return;
-                }
-                let sink = self.sink.clone();
-                let (tab_id, epoch) = (self.tab_id, self.epoch);
-                loader::spawn_download(self.engine.loader.clone(), req, self.download_prefs(), move |d| sink(tab_id, epoch, FromContent::Download(d)));
+                self.download(req);
             }
             ToContent::Shutdown => {
                 // Closing the tab unloads its document: pagehide/unload
@@ -1510,6 +1511,17 @@ impl Worker {
                 _ => {}
             }
         }
+    }
+
+    fn download(&self, req: Request) {
+        if let Some(hook) = &self.config.download {
+            // The browser process owns the download and its settings.
+            hook(req);
+            return;
+        }
+        let sink = self.sink.clone();
+        let (tab_id, epoch) = (self.tab_id, self.epoch);
+        loader::spawn_download(self.engine.loader.clone(), req, self.download_prefs(), move |d| sink(tab_id, epoch, FromContent::Download(d)));
     }
 
     fn download_prefs(&self) -> DownloadPrefs {

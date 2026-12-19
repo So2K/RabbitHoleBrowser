@@ -500,6 +500,8 @@ pub(crate) enum Inbox {
     /// A browser-approved context command sent to its replacement process.
     ContextHandoff(ToContent),
     Load { generation: u64, result: LoadResult },
+    /// A download link activated in the page or one of its frames.
+    Download(Request),
     /// A batch of tiles rastered in the background is done (see `tiled`).
     TilesReady,
 }

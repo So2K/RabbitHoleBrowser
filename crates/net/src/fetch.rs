@@ -936,6 +936,8 @@ pub struct TimingEvent {
     pub cross_origin_redirect: bool,
     /// MIME type essence of the response.
     pub content_type: String,
+    /// For distinguishing frame downloads from document responses.
+    pub content_disposition: Option<String>,
     pub content_encoding: String,
     pub content_length: Option<u64>,
     pub timing_allow_origin: Option<String>,
@@ -1373,6 +1375,7 @@ impl Fetcher {
             redirected: false,
             cross_origin_redirect: false,
             content_type: String::new(),
+            content_disposition: None,
             content_encoding: String::new(),
             content_length: None,
             timing_allow_origin: None,
@@ -1394,6 +1397,9 @@ impl Fetcher {
             let origin = req.url.origin();
             event.cross_origin_redirect = o.url_list.iter().chain(std::iter::once(&o.url)).any(|u| u.origin() != origin);
             event.content_type = mime.split(';').next().unwrap_or("").to_string();
+            if matches!(req.dest, Destination::IFrame | Destination::Frame) {
+                event.content_disposition = header(o, "content-disposition");
+            }
             event.content_encoding = header(o, "content-encoding").unwrap_or_default();
             event.content_length = header(o, "content-length").and_then(|v| v.trim().parse().ok());
             let tao: Vec<&str> = o.headers.iter().filter(|(k, _)| k == "timing-allow-origin").map(|(_, v)| v.as_str()).collect();

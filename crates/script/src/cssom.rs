@@ -3448,7 +3448,19 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "flex-shrink" => effects::num(s.flex_shrink),
         "order" => s.order.to_string(),
         "user-select" => "auto".into(),
-        "content" => "normal".into(),
+        "content" => {
+            use rabbithole_style::{Content, ContentItem};
+            match &s.content {
+                Content::None => "none".into(),
+                Content::Items(items) => match items.as_slice() {
+                    [ContentItem::Url(url)] => format!("url({})", css_string(url)),
+                    [ContentItem::ScaledUrl(url, scale)] => format!("image-set(url({}) {}dppx)", css_string(url), effects::num(*scale)),
+                    [ContentItem::String(text)] => css_string(text),
+                    _ => "normal".into(),
+                },
+                Content::Normal => "normal".into(),
+            }
+        }
         p if p.starts_with("transition") || p.starts_with("animation") => timing_css(s, p).unwrap_or_default(),
         _ => String::new(),
     }

@@ -705,6 +705,12 @@ impl Default for Loader {
             if !event.beacon && matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
                 return;
             }
+            // Downloads never create a new frame document or a timing
+            // entry, even when the response arrives before the load task.
+            if matches!(event.dest, Destination::IFrame | Destination::Frame)
+                && is_download(event.content_disposition.as_deref(), &event.content_type) {
+                return;
+            }
             let mut queue = queue.lock().unwrap();
             if queue.len() >= 1024 {
                 queue.remove(0);
@@ -2118,6 +2124,9 @@ pub struct Engine {
     pub fonts: Rc<FontContext>,
     pub(crate) edit_clipboard: std::cell::RefCell<editing::EditClipboard>,
     pub loader: Loader,
+    /// Delegate hyperlink downloads to the embedder. A headless engine
+    /// makes the request but has no destination on disk.
+    pub link_download: Option<Box<dyn Fn(Request)>>,
     /// Run page scripts (JavaScript) when building pages.
     pub scripting: bool,
     /// Start far-away cross-origin frames without a `loading` attribute only
@@ -2385,6 +2394,7 @@ impl Engine {
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
+            link_download: None,
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
@@ -2413,6 +2423,7 @@ impl Engine {
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
+            link_download: None,
             frames: Default::default(),
             edit_clipboard: Default::default(),
             frame_context: Default::default(),
