@@ -210,7 +210,7 @@ fn parse_lazy_body_with(f: &Function, lb: &LazyBody, validation: Option<std::syn
 /// errors are not checked again: the first parse of the script did. `pos`
 /// and `is_async` are the function's own; the result must match them and
 /// the span exactly, else the source is not the one that was parsed.
-pub fn reparse_function(source: &std::rc::Rc<str>, span: (u32, u32), pos: Pos, is_async: bool, info: ReparseInfo) -> Result<std::rc::Rc<Function>, ParseError> {
+pub fn reparse_function(source: &std::sync::Arc<str>, span: (u32, u32), pos: Pos, is_async: bool, info: ReparseInfo) -> Result<std::rc::Rc<Function>, ParseError> {
     let bad = |what: &str| ParseError { message: format!("Cannot parse the function again ({what})"), line: pos.line, column: pos.column };
     if info.kind == ReparseKind::None || span.0 >= span.1 || span.1 as usize > source.len() || !source.is_char_boundary(span.0 as usize) {
         return Err(bad("no source"));
@@ -330,7 +330,7 @@ pub struct Parser<'a> {
     /// Some body was skipped.
     skipped: bool,
     /// The source, shared by the skipped bodies (made on first use).
-    lazy_src: Option<std::rc::Rc<str>>,
+    lazy_src: Option<std::sync::Arc<str>>,
     /// Parsing a job of the parallel early-error check: its nested bodies
     /// become jobs whether or not they run at once.
     in_job: bool,
@@ -3125,7 +3125,7 @@ impl<'a> Parser<'a> {
         let source = match &self.lazy_src {
             Some(s) => s.clone(),
             None => {
-                let s: std::rc::Rc<str> = std::rc::Rc::from(self.lx.source());
+                let s: std::sync::Arc<str> = crate::srcshare::share(self.lx.source());
                 self.lazy_src = Some(s.clone());
                 s
             }

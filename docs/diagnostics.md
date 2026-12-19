@@ -30,6 +30,7 @@ None of them logs URLs, hosts, page text or form data, except
 | `RH_NO_IMAGE_DEFER`, `RH_NO_IMAGE_DROP` | Engine image deferral and far-pixel dropping off (see [image memory](image-memory.md)). | `OnceLock`. |
 | `RH_PAINT_PROF=1` / `2` | Numbers-only split of each paint's cost on stderr. | `OnceLock`; timers only when on. |
 | `RH_NO_DAMAGE_LAYER_REUSE`, `RH_NO_SKIP_SEND`, `RH_NO_FIXED_SCROLL_REUSE`, `RH_NO_ANIM_THROTTLE`, `RH_NO_OPAQUE_LAYER` | Turn individual painting shortcuts off for comparison runs. `RH_NO_ANIM_THROTTLE` can also be set at build time. | `OnceLock`. |
+| `RH_BG_THROTTLE=0` (Android: `debug.rabbithole.bgthrottle=0`) | Turn background-tab throttling off. By default a tab that is not shown reports `document.hidden`, fires `visibilitychange`, gets no animation frames, CSS animation steps or paints, runs timers in one-second batches (long timer chains once a minute after five minutes hidden), and keeps its normal pace while it plays audible media or holds a WebSocket. | `OnceLock`, read once per content thread. |
 | `RH_AUTOPLAY=1` | Video may start without a tap (headless runs, tests). | One environment read per play attempt. |
 | `RH_BENCH_SCALE`, `RH_BENCH_SCROLL` | Scale and scroll window of the built-in scroll benchmark. | Only in the benchmark. |
 

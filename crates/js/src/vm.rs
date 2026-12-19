@@ -4401,7 +4401,7 @@ impl Realm {
                             crate::builtins::object::freeze(self, Value::Undefined, &[Value::Object(arr)])?;
                             let r = frame!().code().realm.get();
                             let pin = match (&frame!().code().source, key.start != u32::MAX) {
-                                (Some(src), true) => crate::realm::TemplatePin::Source(Rc::downgrade(src), Rc::downgrade(&frame!().code().filename)),
+                                (Some(src), true) => crate::realm::TemplatePin::Source(std::sync::Arc::downgrade(src), Rc::downgrade(&frame!().code().filename)),
                                 _ => {
                                     // SAFETY: a frame's code is the value of an `Rc` (its
                                     // closure's or `FrameExtra::code`), alive while the frame runs.

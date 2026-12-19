@@ -196,11 +196,20 @@ const JS_APIS: &[(&str, &str)] = &[
 
 /// Is the document hidden: its tab is in the background, or it is unloading.
 pub(crate) fn document_hidden() -> bool {
-    media::page_hidden() || state().borrow().unload_hidden
+    if media::page_hidden() { return true; }
+    let state = state();
+    let st = state.borrow();
+    st.hidden || st.unload_hidden
 }
 
 /// Timers of a throttled (offscreen embedded) document run at most this often.
 const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
+/// A tab hidden for this long (ms) runs long timer chains once a minute.
+pub(crate) const INTENSIVE_AFTER_MS: f64 = 300_000.0;
+/// Interval (ms) of intensive throttling.
+const INTENSIVE_BATCH_MS: f64 = 60_000.0;
+/// Timers nested at least this deep are subject to intensive throttling.
+const INTENSIVE_CHAIN: u32 = 5;
 /// An incoming message keeps a throttled document responsive this long.
 const THROTTLE_GRACE_MS: f64 = 3000.0;
 
@@ -641,6 +650,10 @@ impl ScriptHost {
             vt_hook: None,
             throttled: false,
             timer_gate: 0.0,
+            hidden: false,
+            hidden_since: 0.0,
+            intensive_gate: 0.0,
+            cur_chain: 0,
             grace_until: 0.0,
             last_tick: 0.0,
             last_hidden: media::page_hidden(),
@@ -1332,6 +1345,7 @@ impl ScriptHost {
             let mut timers_run = 0usize;
             let timers_start = std::time::Instant::now();
             let mut timer_ran = false;
+            let mut chained_ran = false;
             loop {
                 if ran && timers_run > 0 && std::time::Instant::now() >= slice_end
                     && timers_start.elapsed() >= TIMERS_MIN_SLICE
@@ -1345,9 +1359,11 @@ impl ScriptHost {
                     let mut st = st.borrow_mut();
                     let mut best: Option<usize> = None;
                     // A throttled document runs its timers in batches.
-                    let gated = st.throttling_at(now_ms) && now_ms < st.timer_gate;
+                    let throttling = st.throttling_at(now_ms);
+                    let gated = throttling && now_ms < st.timer_gate;
+                    let intensive = throttling && st.intensive_at(now_ms);
                     for (i, t) in st.timers.iter().enumerate() {
-                        if t.due > now_ms || gated {
+                        if t.due > now_ms || gated || (intensive && t.chain >= INTENSIVE_CHAIN && now_ms < st.intensive_gate) {
                             continue;
                         }
                         let better = match best {
@@ -1363,10 +1379,12 @@ impl ScriptHost {
                     }
                     best.map(|i| {
                         let t = &mut st.timers[i];
-                        let item = (t.callback.clone(), t.args.clone(), t.interval);
+                        let chain = t.chain;
+                        let item = (t.callback.clone(), t.args.clone(), t.interval, chain);
                         match t.interval {
                             Some(iv) => {
                                 t.due = now_ms + iv;
+                                t.chain = chain.saturating_add(1);
                             }
                             None => {
                                 st.timers.remove(i);
@@ -1375,12 +1393,15 @@ impl ScriptHost {
                         item
                     })
                 };
-                let Some((cb, args, interval)) = next else { break };
+                let Some((cb, args, interval, chain)) = next else { break };
                 ran = true;
                 timers_run += 1;
                 timer_ran = true;
+                chained_ran |= chain >= INTENSIVE_CHAIN;
+                state().borrow_mut().cur_chain = chain.saturating_add(1);
                 realm.begin_task();
                 host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
+                state().borrow_mut().cur_chain = 0;
                 realm.begin_task();
                 shadow::flush(realm);
                 if interval.is_none() {
@@ -1396,6 +1417,9 @@ impl ScriptHost {
                 let st = state();
                 let mut st = st.borrow_mut();
                 st.timer_gate = if st.throttling_at(now_ms) { now_ms + THROTTLED_TIMER_BATCH_MS } else { 0.0 };
+                if chained_ran && st.throttling_at(now_ms) && st.intensive_at(now_ms) {
+                    st.intensive_gate = now_ms + INTENSIVE_BATCH_MS;
+                }
             }
             // Animation frames (~60 Hz).
             let frame_due = {
@@ -1499,20 +1523,45 @@ impl ScriptHost {
         self.state.borrow_mut().webanim.stamp = stamp;
     }
 
+    /// The document's tab is in the background (or shown again):
+    /// `document.hidden` and `visibilityState` follow. A hidden document is
+    /// also throttled by the embedder (`set_throttled`). Returns whether the
+    /// state changed (the caller fires `visibilitychange`).
+    pub fn set_hidden(&self, hidden: bool, now_ms: f64) -> bool {
+        let mut st = self.state.borrow_mut();
+        if st.hidden == hidden { return false; }
+        st.hidden = hidden;
+        // The caller fires visibilitychange itself: run_timers must not fire it again.
+        st.last_hidden = hidden;
+        st.hidden_since = now_ms;
+        st.intensive_gate = 0.0;
+        st.timer_gate = 0.0;
+        true
+    }
+
+    /// Is the document hidden (`document.hidden`)?
+    pub fn is_hidden(&self) -> bool {
+        self.state.borrow().hidden
+    }
+
     /// Earliest time (ms, same clock as `now_ms`) at which a timer or
     /// animation frame is due, if any.
     pub fn next_due(&self) -> Option<f64> {
         let st = self.state.borrow();
         let throttling = st.throttling_at(st.last_tick);
         let gate = if throttling { st.timer_gate } else { 0.0 };
-        let mut due = st.timers.iter().map(|t| t.due.max(gate)).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
+        let intensive = throttling && st.intensive_at(st.last_tick);
+        let mut due = st.timers.iter().map(|t| {
+            let d = t.due.max(gate);
+            if intensive && t.chain >= INTENSIVE_CHAIN { d.max(st.intensive_gate) } else { d }
+        }).fold(None, |acc: Option<f64>, d| Some(acc.map(|a| a.min(d)).unwrap_or(d)));
         if !throttling && !st.render_suppressed && (!st.rafs.is_empty() || st.webanim.frames_wanted() || st.vt_pending) {
             let frame = st.last_frame + 16.0;
             due = Some(due.map(|d| d.min(frame)).unwrap_or(frame));
         }
-        if st.media_active() {
+        if st.media_active() && !throttling {
             // Media pipelines are polled by js/media.js timers; keep the
-            // loop responsive.
+            // loop responsive. A throttled document polls them with its timers.
             let soon = st.last_tick + 50.0;
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
@@ -1532,8 +1581,8 @@ impl ScriptHost {
             due = Some(due.map(|time| time.min(st.last_tick)).unwrap_or(st.last_tick));
         }
         if !st.pending_script_fetches.is_empty() || !st.pending_fetches.is_empty() || !st.pending_fetch_reads.is_empty() {
-            // Poll background script downloads every ~10 ms.
-            let soon = st.last_tick + 10.0;
+            // Poll background script downloads every ~10 ms (a hidden tab: every 250 ms).
+            let soon = st.last_tick + if st.hidden && st.throttled { 250.0 } else { 10.0 };
             due = Some(due.map(|d| d.min(soon)).unwrap_or(soon));
         }
         drop(st);

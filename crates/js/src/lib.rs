@@ -25,6 +25,7 @@
 //! host keeps across calls must be kept alive with [`Realm::root`].
 
 pub mod alloc;
+pub mod srcshare;
 mod arguments;
 mod console;
 pub mod ast;

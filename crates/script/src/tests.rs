@@ -871,6 +871,106 @@ fn a_throttled_document_batches_timers_and_runs_no_animation_frames() {
     assert!(out[0].contains("raf"), "{}", out[0]);
 }
 
+/// What the embedder does for a tab that went to the background.
+fn hide(host: &mut ScriptHost, env: &mut MockEnv, at: f64) {
+    host.set_throttled(true);
+    assert!(host.set_hidden(true, at));
+    env.now = at;
+}
+
+#[test]
+fn a_hidden_document_reports_it_and_fires_visibilitychange() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, "window.log = []; document.addEventListener('visibilitychange', () => log.push(document.visibilityState + ':' + document.hidden));");
+    let out = run(&mut env, &mut host, "console.log(document.visibilityState + ':' + document.hidden)");
+    assert_eq!(out[0], "visible:false");
+    assert!(host.set_hidden(true, 1000.0));
+    assert!(!host.set_hidden(true, 1001.0), "no change, no event");
+    host.dispatch_document_event(&mut env, "visibilitychange", true);
+    assert!(host.set_hidden(false, 2000.0));
+    host.dispatch_document_event(&mut env, "visibilitychange", true);
+    let out = run(&mut env, &mut host, "console.log(log.join(','))");
+    assert_eq!(out[0], "hidden:true,visible:false");
+}
+
+#[test]
+fn a_hidden_document_runs_no_animation_frames_and_one_timer_batch_a_second() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 16); requestAnimationFrame(function f() { log.push('raf'); requestAnimationFrame(f); });");
+    hide(&mut host, &mut env, 1000.0);
+    let mut t = 1000.0;
+    while t < 6000.0 {
+        t += 16.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    let out = run(&mut env, &mut host, "console.log(log.filter(x => x == 'raf').length + ',' + log.filter(x => x == 'i').length)");
+    let (raf, i) = out[0].split_once(',').unwrap();
+    assert_eq!(raf, "0", "no animation frame while hidden");
+    let i: u32 = i.parse().unwrap();
+    assert!((4..=6).contains(&i), "about one interval run per second over five seconds, got {i}");
+    // Shown again: frames and the normal timer rate come back at once.
+    host.set_hidden(false, t);
+    host.set_throttled(false);
+    for _ in 0..4 {
+        t += 16.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    let out = run(&mut env, &mut host, "console.log(log.filter(x => x == 'raf').length + ',' + log.filter(x => x == 'i').length)");
+    assert!(out[0].starts_with(|c: char| c != '0'), "frames resumed: {}", out[0]);
+}
+
+#[test]
+fn a_document_hidden_for_five_minutes_runs_long_timer_chains_once_a_minute() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, "window.log = []; window.chain = 0; (function f() { chain++; log.push('c'); setTimeout(f, 0); })(); setInterval(() => log.push('s'), 1000);");
+    hide(&mut host, &mut env, 1000.0);
+    let count = |env: &mut MockEnv, host: &mut ScriptHost, what: &str| -> usize {
+        run(env, host, &format!("console.log(log.filter(x => x == '{what}').length)"))[0].parse().unwrap()
+    };
+    // Five minutes in the basic mode: both the chain and the interval run once a second.
+    let mut t = 1000.0;
+    while t < 301_000.0 {
+        t += 100.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    let (c0, s0) = (count(&mut env, &mut host, "c"), count(&mut env, &mut host, "s"));
+    assert!(c0 >= 250, "a chain runs once a second in basic throttling, got {c0}");
+    // Five more minutes: intensive mode, the chain runs about once a minute, a short interval is as before.
+    while t < 601_000.0 {
+        t += 100.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    let (c1, s1) = (count(&mut env, &mut host, "c"), count(&mut env, &mut host, "s"));
+    assert!(c1 - c0 <= 12, "about five chain runs in five minutes, got {}", c1 - c0);
+    assert!(s1 - s0 <= 12, "an interval counts as a chain, got {}", s1 - s0);
+    let _ = s0;
+    // A fresh timer (not part of a chain) still runs within a second.
+    run(&mut env, &mut host, "setTimeout(() => log.push('n'), 0);");
+    for _ in 0..12 {
+        t += 100.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    assert_eq!(count(&mut env, &mut host, "n"), 1, "a timer that starts a new chain is only batched by a second");
+    // Back in front: everything is released at once.
+    host.set_hidden(false, t);
+    host.set_throttled(false);
+    // A chain nested deeper than five levels waits 4 ms a step, so it runs about once per 16 ms pass.
+    for _ in 0..10 {
+        t += 16.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    assert!(count(&mut env, &mut host, "c") > c1 + 6, "the chain runs freely again");
+}
+
 #[test]
 fn an_incoming_message_keeps_a_throttled_document_responsive_for_a_while() {
     let (mut env, mut host) = setup("<div></div>");

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 fn run(src: &str, stress: u8, gc: bool, jit: Option<u32>) -> String {
-    HOOK_COLLECTS.with(|c| c.set([0; 8]));
+    HOOK_COLLECTS.with(|c| c.set([0; 16]));
     let mut realm = Realm::new();
     realm.gc_enabled = gc;
     realm.gcx.stress = stress;

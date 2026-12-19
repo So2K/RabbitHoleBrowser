@@ -599,7 +599,7 @@ pub enum FunctionBody {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LazyBody {
     /// The whole source text the body is part of.
-    pub source: std::rc::Rc<str>,
+    pub source: std::sync::Arc<str>,
     /// Byte offset of the opening `{` and just past the closing `}`.
     pub start: usize,
     pub end: usize,

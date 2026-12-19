@@ -4066,8 +4066,16 @@ impl Engine {
             page.styles.any_position_area |= style.needs_anchor_layout();
             page.styles.any_motion_path |= style.has_motion_path();
             if let Some(slot) = page.styles.styles.get_mut(node) {
-                *slot = Some(Rc::new(style));
-                page.incr.style_patched(node);
+                let style = Rc::new(style);
+                *slot = Some(style.clone());
+                // A transform or opacity step that moves nothing layout reads
+                // (a spinner) repaints without laying the ancestors out again.
+                let clean = page.incr.layout_current() && !page.incr.has_box_damage();
+                if clean && !crate::incremental::paint_patch_off() && page.layout.patch_paint_style(&page.doc, node, &style) {
+                    page.incr.style_patched_paint_only();
+                } else {
+                    page.incr.style_patched(node);
+                }
                 crate::incremental::redraw_inline_svg(page, node);
             }
         }

@@ -647,3 +647,37 @@ fn script_load_fetches_a_preload_none_video() {
     let out = pump(&mut env, &mut host, 10.0, "log.includes('canplay')", "log.join('+')");
     assert_eq!(out.trim_matches('\''), "canplay", "{out}");
 }
+
+/// Audible media keeps a hidden document at its normal timer rate; muted media does not.
+#[test]
+fn only_audible_media_exempts_a_hidden_document_from_throttling() {
+    null_audio();
+    let (mut env, mut host) = setup("<html><body><button id=b>Go</button></body></html>");
+    // Unmuted audio starts only once the user has interacted with the page (as in `autoplay_policy_seek_and_errors`).
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        const a = new Audio();
+        a.src = URL.createObjectURL(new Blob([wav(30, 8000)], {{ type: 'audio/wav' }}));
+        window.a = a;
+        a.play().catch(() => {{}});
+        "#
+    ));
+    let _ = pump(&mut env, &mut host, 30.0, "a.readyState >= 3 && !a.paused", "1");
+    host.document_ready(&mut env);
+    host.set_throttled(true);
+    host.set_hidden(true, env.now);
+    // pump() advanced the clock; finish loading state for the check.
+    assert!(host.media_active());
+    assert!(!host.throttling(), "a playing, unmuted audio track exempts the hidden document");
+    run(&mut env, &mut host, "a.muted = true;");
+    let _ = pump(&mut env, &mut host, 1.0, "false", "1");
+    assert!(host.throttling(), "muted media does not exempt it");
+    run(&mut env, &mut host, "a.muted = false;");
+    let _ = pump(&mut env, &mut host, 1.0, "false", "1");
+    assert!(!host.throttling());
+    run(&mut env, &mut host, "a.pause();");
+    let _ = pump(&mut env, &mut host, 1.0, "false", "1");
+    assert!(host.throttling(), "paused media does not exempt it");
+}
