@@ -550,3 +550,58 @@ fn an_avoided_flex_item_does_not_lock_a_taller_peer() {
     assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 60.0, 50.0, 20.0));
     assert_eq!(fx.pieces(&tree, "b"), [Rect::new(50.0, 60.0, 50.0, 40.0), Rect::new(150.0, 0.0, 50.0, 20.0)]);
 }
+
+#[test]
+fn a_break_in_a_fixed_height_item_overflows_without_moving_its_sibling() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div id=a style="height:110px">
+                <div style="height:80px; contain:size"></div>
+                <div id=b style="height:30px; contain:size"></div>
+            </div><div id=c style="height:90px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a")[1], Rect::new(100.0, 0.0, 100.0, 10.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 30.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 10.0, 100.0, 90.0));
+}
+
+#[test]
+fn trimming_a_gutter_cannot_shrink_a_definite_flex_container() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div id=f style="display:flex; flex-direction:column; height:160px; row-gap:40px">
+            <div style="height:80px"></div><div id=b style="height:40px"></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f")[1], Rect::new(100.0, 0.0, 100.0, 60.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 40.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 60.0, 100.0, 10.0));
+}
+
+#[test]
+fn a_content_basis_can_expand_despite_a_specified_item_height() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div id=a style="height:10px; flex-basis:content">
+                <div style="height:50px; contain:size"></div>
+                <div style="height:100px; contain:size"></div>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, 100.0)]);
+}
+
+#[test]
+fn a_late_aligned_item_does_not_drag_earlier_container_fragments_along() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:50px"></div>
+        <div id=f style="display:flex; flex-direction:column; height:345px; justify-content:end">
+            <div id=a style="height:50px; contain:size"></div>
+            <div id=b style="height:50px; contain:size"></div>
+        </div><div id=next style="height:5px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f")[0], Rect::new(0.0, 50.0, 100.0, 50.0));
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(300.0, 0.0, 100.0, 50.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(300.0, 50.0, 100.0, 50.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(300.0, 95.0, 100.0, 5.0));
+}
