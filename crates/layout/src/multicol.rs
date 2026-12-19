@@ -172,8 +172,9 @@ impl LayoutBox {
 pub(crate) struct ColRows {
     pub rows: Vec<(f32, f32)>,
     pub break_before: bool,
-    /// The space assumed left for the first row.
-    pub room: f32,
+    /// The space assumed left for the first row. Independent sets
+    /// separated by spanners were balanced without that assumption.
+    pub room: Option<f32>,
 }
 
 /// The fragments of a box broken across columns, with its unfragmented
@@ -336,8 +337,9 @@ fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBo
 /// cannot share the same break decisions.
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
-        // A nested multicol item has its own row breaks.
-        && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
+        // A nested multicol item must expose its own row breaks.
+        && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some())
+            && (c.formatting != Formatting::Flex || i.column_rows().is_none()))
         && !starts_with_forced_break(c)
         && !ends_with_margin(c)
         && stacked_children(c)
@@ -1782,7 +1784,7 @@ impl Mover<'_> {
         let mut shifts: Vec<(f32, f32, (f32, f32))> = Vec::with_capacity(rows.len());
         for (r, &(top, h)) in rows.iter().enumerate() {
             self.next();
-            if r == 0 && self.lock.is_none() {
+            if let Some(assumed) = assumed.filter(|_| r == 0 && self.lock.is_none()) {
                 // Where the first row really starts (what came before may
                 // have been pushed): the space left there.
                 let t = top + self.off;
@@ -2030,6 +2032,28 @@ fn spanner_widths(lay: &mut Layouter, b: &mut LayoutBox, full: &Cb, out: &mut st
     }
 }
 
+/// Balanced column sets separated by direct, indivisible spanners
+/// can move as whole rows of the enclosing fragmentation context.
+fn independent_spanner_rows(b: &LayoutBox, rows: &mut Vec<(f32, f32)>) -> bool {
+    if !b.children.iter().any(|c| !c.clamped && is_spanner(c)) {
+        return false;
+    }
+    for child in b.children.iter().filter(|c| c.flow == Flow::InFlow && !c.clamped) {
+        if is_spanner(child) {
+            if !mc::avoids_column_break(child.style.break_inside) || child.rect.h <= EPS
+                || child.breaks() != FlexBreaks::default()
+            {
+                return false;
+            }
+            rows.push((child.rect.y, child.rect.h));
+        } else if fragmentable(child) && !spanner_barrier(child) && has_spanner(child) {
+            return false;
+        }
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0 + EPS)
+}
+
 fn has_spanner(b: &LayoutBox) -> bool {
     b.formatting == Formatting::Block && b.children.iter().any(|c| c.flow == Flow::InFlow && !c.clamped && (is_spanner(c) || (fragmentable(c) && !spanner_barrier(c) && has_spanner(c))))
 }
@@ -2225,9 +2249,15 @@ impl Layouter<'_> {
         // More rows than enclosing columns left: not broken, what does not
         // fit overflows the enclosing column as a whole.
         let too_many = first_row.is_some() && row_list.len() > columns_left;
-        b.column_groups = first_row
-            .filter(|_| !too_many && (row_list.len() > 1 || restart || (!row_list.is_empty() && has_positioned_fragments(b, false))))
-            .map(|room| Box::new(ColumnGroups::Rows(ColRows { rows: row_list, break_before: restart, room })));
+        b.column_groups = if self.in_column_flow && b.flow == Flow::InFlow && first_row.is_none() && style.height.is_auto()
+            && !b.clips && !b.wm_wrapper && !style.contain_size && !row_list.is_empty() && independent_spanner_rows(b, &mut row_list)
+        {
+            Some(Box::new(ColumnGroups::Rows(ColRows { rows: row_list, break_before: false, room: None })))
+        } else {
+            first_row
+                .filter(|_| !too_many && (row_list.len() > 1 || restart || (!row_list.is_empty() && has_positioned_fragments(b, false))))
+                .map(|room| Box::new(ColumnGroups::Rows(ColRows { rows: row_list, break_before: restart, room: Some(room) })))
+        };
         ((end - content_y).max(0.0), misplaced, empty_first, too_many)
     }
 }

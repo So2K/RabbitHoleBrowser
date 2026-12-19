@@ -975,3 +975,21 @@ fn the_space_below_a_short_item_absorbs_a_local_break() {
     assert_eq!(fx.rect(&tree, "a"), Rect::new(150.0, 0.0, 50.0, 70.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, 0.0, 100.0, 20.0));
 }
+
+#[test]
+fn a_spanner_can_move_after_the_columns_of_a_nested_flex_item() {
+    for flow in ["column", "row wrap"] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div style="display:flex; flex-flow:{flow}">
+                <div id=a style="width:100px; columns:2; column-gap:0; column-fill:auto">
+                    <div id=b style="height:160px"></div>
+                    <div id=c style="column-span:all; height:30px; break-inside:avoid"></div>
+                </div>
+                <div id=d style="width:100px; height:50px"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0.0, 0.0, 50.0, 80.0), Rect::new(50.0, 0.0, 50.0, 80.0)]);
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 0.0, 100.0, 30.0));
+        assert_eq!(fx.rect(&tree, "d"), Rect::new(100.0, 30.0, 100.0, 50.0));
+    }
+}
