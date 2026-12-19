@@ -141,7 +141,7 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.77)
+## Status (v0.2.78)
 
 This delivery reduces work in hidden tabs and memory reserved for Android
 compositing. Pages and embedded frames now use the display pixel ratio
