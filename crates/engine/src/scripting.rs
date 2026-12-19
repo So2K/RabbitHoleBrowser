@@ -2067,6 +2067,9 @@ impl Engine {
         let prepared = if page.script.service_worker_client.is_some() { page.script.host.take() } else { None };
         let host = prepared.unwrap_or_else(|| self.new_script_host(page));
         page.script.host = Some(host);
+        // Parser resources can finish before the realm exists. Publish
+        // their timings before scripts can clear the buffer or observe it.
+        self.deliver_resource_timings(page);
         let mut classic = Vec::new();
         let mut deferred = Vec::new();
         let mut asyncs = Vec::new();
