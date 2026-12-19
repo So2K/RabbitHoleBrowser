@@ -2297,6 +2297,9 @@ impl Engine {
             (result, self.settle(page, false))
         } else { (Ok(()), self.tick_scripts(page)) };
         out.merge(script_out);
+        // A layout or tree change under a still pointer changes what it is over.
+        let modifiers = page.pointer.modifiers;
+        self.refresh_pointer_hover(page, &mut out, modifiers, true);
         // Script animations updated by this frame.
         if page.anim.script.is_some() && self.sync_script_animations(page) {
             images_changed = true;
@@ -2966,7 +2969,7 @@ pub fn mouse_init(x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool
     EventInit {
         bubbles: true,
         cancelable: true,
-        detail: Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }),
+        detail: Some(EventDetail::Mouse { x, y, button, buttons: rabbithole_script::buttons_mask(button), ctrl, shift, alt, meta }),
     }
 }
 

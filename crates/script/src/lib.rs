@@ -231,12 +231,29 @@ pub const TICK_SLICE: std::time::Duration = std::time::Duration::from_millis(100
 /// already used (one timer task at least).
 const TIMERS_MIN_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// `button` value of mouse events that report no changed button (`button` -1).
+pub const NO_BUTTON: u8 = 255;
+
+/// `MouseEvent.buttons` bit of a `button` value.
+pub fn buttons_mask(button: u8) -> u8 {
+    match button {
+        0 => 1,
+        1 => 4,
+        2 => 2,
+        3 => 8,
+        4 => 16,
+        _ => 0,
+    }
+}
+
 /// Extra data carried by a dispatched event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum EventDetail {
-    Mouse { x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool, meta: bool },
+    /// `button`: the changed button, `NO_BUTTON` for events that report none
+    /// (`button` -1); `buttons`: the bitmask of pressed buttons.
+    Mouse { x: f32, y: f32, button: u8, buttons: u8, ctrl: bool, shift: bool, alt: bool, meta: bool },
     /// Mouse input with an explicit consecutive-click count.
-    MouseClick { x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool, meta: bool, count: u8 },
+    MouseClick { x: f32, y: f32, button: u8, buttons: u8, ctrl: bool, shift: bool, alt: bool, meta: bool, count: u8 },
     /// `wheel` (WheelEvent): pointer position and scroll deltas in CSS px
     /// (`deltaMode` 0).
     Wheel { x: f32, y: f32, dx: f32, dy: f32, ctrl: bool, shift: bool, alt: bool, meta: bool },

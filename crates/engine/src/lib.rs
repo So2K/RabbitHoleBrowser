@@ -2986,6 +2986,7 @@ impl Engine {
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
+        page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         // Anchored boxes follow their anchors through scrolling, which only a
         // new layout resolves.
         let anchored = page.styles.any_position_area
