@@ -210,3 +210,35 @@ fn stylesheet_integer_declarations_use_the_same_validation_as_inline_style() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "4|2|4|7|3|item 0|11");
 }
+
+#[test]
+fn sheet_selector_filters_invalid_lists_in_source_and_nested_groups() {
+    let (e, mut page) = load(r#"<style id="s">
+        [a='x' i i] { color: red }
+        .good, :nth-child(n-b1) { width: 7px }
+        [a='x'i] { color: green }
+        @media all { [a i=x] {} :nth-of-type(2n + 1) {} }
+    </style><div class=good a=X></div>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const list = document.getElementById('s').sheet.cssRules;
+        const el = document.querySelector('.good');
+        return [list.length, list[1].cssRules?.length, getComputedStyle(el).color].join('/');
+    })()"#);
+    assert_eq!(got, "2/1/rgb(0, 128, 0)");
+}
+
+#[test]
+fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving_lists() {
+    let (e, mut page) = load("<body></body>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@namespace t "urn:test"; t|p {} z|x {} :is(.a, [a=x q]) {} :nth-last-child(+ n + 4) {}');
+        const result = [sheet.cssRules.length];
+        for (const selector of ['t|p', 'z|p', ':is(.a,[a=x q])', ':nth-last-child(+ n + 4)']) {
+            try { sheet.insertRule(selector + ' {}', sheet.cssRules.length); result.push('ok'); }
+            catch(e) { result.push(e.name); }
+        }
+        return result.join('/');
+    })()"#);
+    assert_eq!(got, "3/ok/SyntaxError/ok/SyntaxError");
+}
