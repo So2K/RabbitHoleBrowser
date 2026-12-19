@@ -38,9 +38,13 @@ fn a_spinner_inside_its_ancestors_repaints_without_layout() {
     assert!(st.paint_only_patches >= 3, "patches: {}", st.paint_only_patches);
     assert!(st.layout_incremental <= 2, "layout passes while spinning: {}", st.layout_incremental);
     // What was painted is what a full layout paints now.
+    // (`render_damage` repaints only what changed, so a blank canvas would stay blank where nothing changed:
+    // lay the page out again, then paint all of it into a new canvas.)
     page.incr.invalidate_layout();
+    let mut scratch = Canvas::new(600, 400);
+    let _ = engine.render_damage(&mut page, &mut scratch);
     let mut fresh = Canvas::new(600, 400);
-    let _ = engine.render_damage(&mut page, &mut fresh);
+    engine.render(&page, &mut fresh, 0.0, 0.0);
     assert!(canvas.data == fresh.data, "the patched frame differs from a full layout");
 }
 
