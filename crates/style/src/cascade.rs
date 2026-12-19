@@ -1947,7 +1947,7 @@ fn apply_declarations(
     let lh = if !uses_lh {
         0.0
     } else {
-        let probe_ctx = LengthContext { zoom: 1.0, font_size: style.font_size, ch, ex, ic, ..parent_ctx };
+        let probe_ctx = LengthContext { font_size: style.font_size, ch, ex, ic, ..parent_ctx };
         for (matched, value) in &resolved {
             if matched.decl.name == "line-height" {
                 let ctx = ApplyCtx { len: probe_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
