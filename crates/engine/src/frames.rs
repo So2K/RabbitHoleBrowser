@@ -1172,9 +1172,19 @@ impl Page {
             return None;
         }
         f.page.as_ref()?;
+        let (cx, cy) = self.frame_viewport_point(node, x, y)?;
+        Some((node, cx, cy))
+    }
+
+    /// The content box is in layout coordinates, before the enclosing
+    /// fixed, sticky and transform scopes recorded by paint.
+    pub(crate) fn frame_viewport_point(&self, node: NodeId, x: f32, y: f32) -> Option<(f32, f32)> {
         let r = self.frame_content_rect(node)?;
-        let (dx, dy) = (x + self.page_scroll.0, y + self.page_scroll.1);
-        Some((node, dx - r.x, dy - r.y))
+        // A captured frame may lose its paint scope during the gesture.
+        // Keep forwarding the sequence in document coordinates in that case.
+        let (dx, dy) = self.display_list.hits.frame_point(node, (x, y), self.page_scroll)
+            .unwrap_or((x + self.page_scroll.0, y + self.page_scroll.1));
+        Some((dx - r.x, dy - r.y))
     }
 
     /// Cursor and link under viewport point `(x, y)` for the embedder's
@@ -1183,7 +1193,8 @@ impl Page {
     pub fn hover_info(&self, x: f32, y: f32) -> HoverInfo {
         if let Some((node, cx, cy)) = self.frame_at_viewport(x, y) {
             if let Some(child) = self.frames.get(node).and_then(|c| c.page.as_deref()) {
-                return child.hover_info(cx - child.page_scroll.0, cy - child.page_scroll.1);
+                // Each page applies its own scroll during hit testing.
+                return child.hover_info(cx, cy);
             }
         }
         let node = self.node_at_viewport(x, y);
@@ -2785,8 +2796,8 @@ impl Engine {
     /// frame (the child handled it).
     pub(crate) fn frame_pointer_move(&self, page: &mut Page, x: f32, y: f32, m: crate::Modifiers, captured: Option<NodeId>, out: &mut ScriptOutcome) -> bool {
         let hit = captured.and_then(|node| {
-            let rect = page.frame_content_rect(node)?;
-            Some((node, x + page.page_scroll.0 - rect.x, y + page.page_scroll.1 - rect.y))
+            let (cx, cy) = page.frame_viewport_point(node, x, y)?;
+            Some((node, cx, cy))
         }).or_else(|| page.frame_at_viewport(x, y));
         let prev = page.pointer.frame_hover;
         if prev.is_some() && prev != hit.map(|h| h.0) {
@@ -2856,8 +2867,7 @@ impl Engine {
     /// child (activation behaviour runs there).
     pub(crate) fn frame_pointer_up(&self, page: &mut Page, x: f32, y: f32, button: u8, m: crate::Modifiers, count: u8, dispatch_double_click: bool) -> Option<crate::pointer::PointerUp> {
         let node = page.pointer.frame_press.take()?;
-        let r = page.frame_content_rect(node)?;
-        let (cx, cy) = (x + page.page_scroll.0 - r.x, y + page.page_scroll.1 - r.y);
+        let (cx, cy) = page.frame_viewport_point(node, x, y)?;
         let mut out = ScriptOutcome::default();
         let i = Self::child_index(page, node)?;
         let id = page.frames.children[i].id;

@@ -1575,6 +1575,57 @@ fn adjacent_high_z_indices_order_frame_and_mask_for_paint_and_input() {
 }
 
 #[test]
+fn frame_input_uses_the_painted_coordinates_even_after_leaving_a_clip() {
+    use rabbithole_engine::TouchPhase;
+    let mut e = engine();
+    let inner = r#"<!doctype html><body style="margin:0">
+        <button id="go" style="border:0;width:60px;height:60px"></button>
+        <script>
+            window.events = [];
+            for (const type of ['touchstart','touchmove','touchend','click']) {
+                addEventListener(type, ev => {
+                    const p = ev.changedTouches ? ev.changedTouches[0] : ev;
+                    events.push(type + ':' + ev.target.id + '@' + p.clientX + ',' + p.clientY);
+                });
+            }
+        </script>"#;
+    // The visible part of the frame is 100 CSS pixels wide. Aim at the
+    // button's centre (30,30), then move to (120,30) in the clipped part.
+    for (style, x, y, outside) in [
+        ("position:absolute", 70.0, 70.0, 160.0),
+        ("position:fixed;transform:translate(30px,40px) scale(2)", 130.0, 180.0, 310.0),
+    ] {
+        let html = format!(r#"<!doctype html><body style="margin:0;height:1500px">
+            <div style="{style};left:40px;top:80px;width:100px;height:80px;overflow:hidden;transform-origin:0 0">
+                <iframe id="frame" style="display:block;border:0;width:200px;height:160px" srcdoc="{}"></iframe>
+            </div>"#, escape_attr(inner));
+        let mut page = load(&mut e, &html);
+        page.pointer.touch_compat = true;
+        e.set_page_scroll(&mut page, 0.0, 40.0);
+        let frame = page.doc.element_by_id("frame").unwrap();
+        assert_eq!(page.node_at_viewport(x, y), Some(frame), "{style}");
+        assert_ne!(page.node_at_viewport(outside, y), Some(frame), "{style}");
+        let m = Modifiers::default();
+        // A fresh tap in the clipped part must stay outside the child.
+        for phase in [TouchPhase::Start, TouchPhase::End] {
+            e.touch(&mut page, phase, 0, outside, y, m, true);
+        }
+        e.click_at(&mut page, outside, y, m);
+        for (phase, px) in [(TouchPhase::Start, x), (TouchPhase::Move, outside), (TouchPhase::End, outside)] {
+            e.touch(&mut page, phase, 0, px, y, m, true);
+        }
+        for phase in [TouchPhase::Start, TouchPhase::End] {
+            e.touch(&mut page, phase, 0, x, y, m, true);
+        }
+        e.click_at(&mut page, x, y, m);
+        assert_eq!(eval(&e, child(&mut page, 0), "events.join('|')"), concat!(
+            "touchstart:go@30,30|touchmove:go@120,30|touchend:go@120,30|",
+            "touchstart:go@30,30|touchend:go@30,30|click:go@30,30"
+        ), "{style}");
+    }
+}
+
+#[test]
 fn clicks_and_keys_are_routed_into_the_frame() {
     let mut e = engine();
     let inner = r#"<style>body{margin:0}</style><button id="b" style="width:100px;height:40px" onclick="document.body.dataset.clicked = 'yes'">go</button><input id="i" style="display:block;width:100px;height:20px">"#;
@@ -1956,8 +2007,8 @@ fn same_origin_child_scripts_its_parent() {
 #[test]
 fn hover_feedback_comes_from_inside_frames() {
     let mut e = engine();
-    let inner = r#"<style>html,body{margin:0}</style><a id="l" href="https://example.test/inner" style="display:block;height:40px">link</a><input id="t" style="display:block;height:30px;width:100px">"#;
-    let page = load(
+    let inner = r#"<style>html,body{margin:0;height:400px}</style><a id="l" href="https://example.test/inner" style="display:block;height:40px">link</a><input id="t" style="display:block;height:30px;width:100px">"#;
+    let mut page = load(
         &mut e,
         &format!(r#"<body style="margin:0"><iframe style="border:0;width:300px;height:200px;display:block" srcdoc="{}"></iframe><p style="margin:0;height:50px">outside</p></body>"#, escape_attr(inner)),
     );
@@ -1969,6 +2020,9 @@ fn hover_feedback_comes_from_inside_frames() {
     assert!(over_input.link.is_none());
     let outside = page.hover_info(20.0, 220.0);
     assert!(outside.link.is_none());
+    // The child's own scroll moves the input to the link's old position.
+    assert!(e.scroll_at(&mut page, 20.0, 20.0, 0.0, 40.0));
+    assert_eq!(page.hover_info(20.0, 15.0), over_input);
 }
 
 /// A same-origin parent drives its frame the way Speedometer does: events

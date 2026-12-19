@@ -591,6 +591,17 @@ pub enum HitScope {
     Shape(u32),
 }
 
+impl HitScope {
+    fn local_point(self, (x, y): (f32, f32), view: (f32, f32)) -> Option<(f32, f32)> {
+        match self {
+            Self::Fixed => Some(view),
+            Self::Transform(m) => m.map(|m| crate::tree::map_point(m, x, y)),
+            Self::Sticky { delta, .. } => Some((x - delta.0, y - delta.1)),
+            Self::Clip(_) | Self::Shape(_) => Some((x, y)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HitScopeNode {
     pub parent: Option<u32>,
@@ -624,6 +635,23 @@ pub struct HitList {
 impl HitList {
     pub fn passive_frame(&self, node: NodeId) -> Option<&HitEntry> {
         self.passive_frames.iter().rev().find(|e| e.node == node)
+    }
+
+    /// Map a point into the coordinate space of an already targeted frame.
+    /// Clips govern the initial hit, but a captured pointer or touch may have
+    /// moved outside them. Only the transforms apply to that sequence.
+    pub fn frame_point(&self, node: NodeId, view: (f32, f32), page_scroll: (f32, f32)) -> Option<(f32, f32)> {
+        fn map(list: &HitList, scope: Option<u32>, doc: (f32, f32), view: (f32, f32)) -> Option<(f32, f32)> {
+            let Some(index) = scope else { return Some(doc) };
+            let item = list.scopes[index as usize];
+            item.scope.local_point(map(list, item.parent, doc, view)?, view)
+        }
+        let doc = (view.0 + page_scroll.0, view.1 + page_scroll.1);
+        if self.scopes.is_empty() {
+            return Some(doc);
+        }
+        let entry = self.entries.iter().rev().find(|e| e.node == node).or_else(|| self.passive_frame(node))?;
+        map(self, entry.scope, doc, view)
     }
 
     fn sticky_total(&self, ancestor: Option<u32>) -> (f32, f32) {
@@ -706,20 +734,12 @@ impl HitList {
             Some(p) => self.scope_point(p, doc, view, memo),
         };
         let r = base.and_then(|(x, y)| match node.scope {
-            HitScope::Fixed => Some(view),
-            HitScope::Clip(r) => {
-                if r.contains(x, y) {
-                    Some((x, y))
-                } else {
-                    None
-                }
-            }
-            HitScope::Transform(m) => m.map(|m| crate::tree::map_point(m, x, y)),
-            HitScope::Sticky { delta, .. } => Some((x - delta.0, y - delta.1)),
+            HitScope::Clip(r) => r.contains(x, y).then_some((x, y)),
             HitScope::Shape(i) => {
                 let (poly, rule) = &self.shapes[i as usize];
                 crate::clip_path::contains(poly, *rule, x, y).then_some((x, y))
             }
+            scope => scope.local_point((x, y), view),
         });
         memo[s as usize] = Some(r);
         r
