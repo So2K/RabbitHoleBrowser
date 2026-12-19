@@ -194,6 +194,64 @@ The complete earlier table and historical figures are in
 page shows the compiled version and the latest dated results from the
 committed records.
 
+## Rendering compared with Chrome
+
+Four public pages, from easiest to hardest to render, captured above the fold
+in Google Chrome and in RabbitHole at the same viewport. The pairs show
+rendering capability, not speed: RabbitHole was given 25 s after load and
+Chrome a 30 s virtual-time budget, so images, fonts and late scripts had
+settled in both. Pages are live and change over time; the captures are single
+snapshots, not a conformance measure.
+
+Conditions: 2026-12-18, RabbitHole 0.2.76 (`d6eddede`) and Chrome 158.0.8127.108
+headless on Windows 11 x64, viewport 1280 × 800, device scale 1, same
+desktop Chrome user agent, from a network in Spain. Chrome was set to Spanish
+only for the Amazon capture, because RabbitHole receives a Spanish page there.
+Images are palette-reduced PNGs.
+
+**1. Wikipedia, article "Rabbit"** (static HTML, server-rendered, large CSS)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Wikipedia in Chrome](docs/images/compare/wikipedia-chrome.png) | ![Wikipedia in RabbitHole](docs/images/compare/wikipedia-rabbithole.png) |
+
+Layout, text, infobox and photograph match, including the fundraising banner
+that both browsers receive. Differences: several small icons in the header
+and tab row (menu, language, bookmark, overflow) are missing or replaced by
+placeholder marks, and some lines wrap at different words.
+
+**2. GitHub, repository rust-lang/rust** (server-rendered with a scripted shell)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![GitHub in Chrome](docs/images/compare/github-chrome.png) | ![GitHub in RabbitHole](docs/images/compare/github-rabbithole.png) |
+
+Header, tabs, file list, sidebar and icons match. Only text anti-aliasing and
+a few truncation points differ.
+
+**3. Apple, home page** (large responsive layout, web fonts, SVG, CSS animation)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Apple in Chrome](docs/images/compare/apple-chrome.png) | ![Apple in RabbitHole](docs/images/compare/apple-rabbithole.png) |
+
+Navigation, artwork and typography match. Differences: the hero background is
+light pink in Chrome and light grey in RabbitHole, and the icons in the
+country selector at the top render as empty boxes in RabbitHole.
+
+**4. Amazon, home page** (script-built carousel, many images, dense cards)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Amazon in Chrome](docs/images/compare/amazon-chrome.png) | ![Amazon in RabbitHole](docs/images/compare/amazon-rabbithole.png) |
+
+Header, search bar, delivery notice, carousel and product cards render in the
+same positions. Text uses slightly different fonts and spacing; the area below
+the fold was not compared.
+
+YouTube and a news front page were tried first and replaced: both show a
+cookie-consent wall in this region, which hides the page in both browsers.
+
 ## Known limitations
 
 - In desktop process mode and on [Android](docs/android-frames.md),
