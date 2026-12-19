@@ -98,6 +98,12 @@ presentation time so that a later reference picture can be displayed
 after the B-frames that depend on it. The player keeps one entry per
 composition run. It does not expand runs into a table of every sample.
 
+For a direct MP4 whose video codec the file reader leaves unknown, the
+player checks the selected track's sample description (`stsd`). A single
+clear `av01` entry with dimensions and a version 1 `av1C` record selects
+the existing AV1 decoder. The lookup shares the metadata scan above.
+It leaves known codecs and protected entries alone.
+
 When a sync sample table (`stss`) is present, the player maps its
 one-based sample numbers to timestamps using the same duration table.
 It seeks the reader to a sync sample at or before the requested position.

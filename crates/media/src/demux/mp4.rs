@@ -162,7 +162,30 @@ pub(crate) struct VideoSampleTimes {
     sync: Vec<i64>,
 }
 
-impl VideoSampleTimes {
+/// Supplement the selected file track without a second scan of the movie.
+#[derive(Default)]
+pub(crate) struct VideoTrack {
+    pub(crate) times: Option<VideoSampleTimes>,
+    pub(crate) av1_size: Option<(u32, u32)>,
+}
+
+/// Symphonia 0.6.1 reports an unknown video codec for av01. Accept only
+/// a single clear visual sample entry with a version 1 AV1 config record.
+fn av1_size(stsd: &[u8]) -> Option<(u32, u32)> {
+    let (kind, entry) = boxes(stsd.get(8..)?).next()?;
+    if stsd[0] != 0 || be32(stsd, 4) != 1 || &kind != b"av01" {
+        return None;
+    }
+    let children = entry.get(78..)?;
+    let config = find(children, b"av1C")?;
+    if config.len() < 4 || config[0] != 0x81 || find(children, b"sinf").is_some() {
+        return None;
+    }
+    let (w, h) = (be16(entry, 24), be16(entry, 26));
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+impl VideoTrack {
     pub(crate) fn read(src: &crate::source::RangedSource, track_id: u32) -> Option<Self> {
         // The probe has traversed these headers. Skip mdat by its declared
         // length, including for a trailing moov with a gap in the download.
@@ -174,8 +197,8 @@ impl VideoSampleTimes {
             }
             if &ty == b"moov" {
                 let size = usize::try_from(size).ok()?;
-                if let Some(times) = src.with_buffered(pos, |b| b.get(hl..size).map(|m| Self::parse(m, track_id)))? {
-                    return times;
+                if let Some(track) = src.with_buffered(pos, |b| b.get(hl..size).map(|m| Self::parse(m, track_id)))? {
+                    return track;
                 }
                 // A seekable probe may have skipped a large ctts. Fill this
                 // metadata gap only, using a separate interruptible cursor.
@@ -203,6 +226,15 @@ impl VideoSampleTimes {
         })?;
         let mdia = find(trak, b"mdia")?;
         let stbl = find(find(mdia, b"minf")?, b"stbl")?;
+        Some(Self {
+            times: VideoSampleTimes::parse(trak, stbl),
+            av1_size: find(stbl, b"stsd").and_then(av1_size),
+        })
+    }
+}
+
+impl VideoSampleTimes {
+    fn parse(trak: &[u8], stbl: &[u8]) -> Option<Self> {
         let stts = find(stbl, b"stts")?;
         let sync = find(stbl, b"stss").and_then(|s| sync_times(s, stts)).unwrap_or_default();
         let Some(ctts) = find(stbl, b"ctts") else {

@@ -68,6 +68,9 @@ indexed WebM, the player can start decoding at an earlier keyframe
 without showing the intervening pictures. Late audio from the old
 position no longer moves the clock after a seek.
 
+Direct MP4 playback also recognizes a clear AV1 video track when the
+file reader leaves its codec unspecified.
+
 ### CSS and web APIs
 
 The device pixel ratio now reaches media queries, image selection and

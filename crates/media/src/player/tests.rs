@@ -20,6 +20,10 @@ fn wait_for(p: &Player, secs: f64, what: &str, f: impl Fn(&Status) -> bool) -> S
     }
 }
 
+fn sample_times(src: &RangedSource, id: u32) -> Option<VideoSampleTimes> {
+    VideoTrack::read(src, id)?.times
+}
+
 /// Four one-byte samples. The media data precedes the movie metadata so
 /// looking up composition times has to skip it without moving the demuxer.
 fn progressive_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32) -> RangedSource {
@@ -27,19 +31,25 @@ fn progressive_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32) -> Ranged
 }
 
 fn progressive_mp4_with_sync(version: u8, ctts: &[u32], stts: &[u32], edit: u32, sync: &[u32]) -> RangedSource {
+    let entry = crate::demux::mp4::build::bx(b"avc1", &[0; 78]);
+    let data = four_sample_mp4(version, ctts, stts, edit, sync, entry, &[0, 2, 1, 3]);
+    RangedSource::from_bytes(data, "video/mp4")
+}
+
+fn four_sample_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32, sync: &[u32], entry: Vec<u8>, data: &[u8]) -> Vec<u8> {
     use crate::demux::mp4::build::{bx, full};
     fn words(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_be_bytes()).collect()
     }
     let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
-    let mdat = bx(b"mdat", &[0, 2, 1, 3]);
+    let mdat = bx(b"mdat", data);
     let stbl = bx(b"stbl", &[
-        full(b"stsd", 0, 0, &[words(&[1]), bx(b"avc1", &[0; 78])].concat()),
+        full(b"stsd", 0, 0, &[words(&[1]), entry].concat()),
         full(b"stts", 0, 0, &words(stts)),
         if ctts.is_empty() { Vec::new() } else { full(b"ctts", version, 0, &words(ctts)) },
         if sync.is_empty() { Vec::new() } else { full(b"stss", 0, 0, &words(sync)) },
         full(b"stsc", 0, 0, &words(&[1, 1, 4, 1])),
-        full(b"stsz", 0, 0, &words(&[1, 4])),
+        full(b"stsz", 0, 0, &words(&[data.len() as u32 / 4, 4])),
         full(b"stco", 0, 0, &words(&[1, ftyp.len() as u32 + 8])),
     ].concat());
     let mdia = bx(b"mdia", &[
@@ -52,7 +62,41 @@ fn progressive_mp4_with_sync(version: u8, ctts: &[u32], stts: &[u32], edit: u32,
     let trak = bx(b"trak", &[tkhd, edts, mdia].concat());
     let mvhd = full(b"mvhd", 0, 0, &[words(&[0, 0, 1000, 160]), vec![0; 80]].concat());
     let moov = bx(b"moov", &[mvhd, trak].concat());
-    RangedSource::from_bytes([ftyp, mdat, moov].concat(), "video/mp4")
+    [ftyp, mdat, moov].concat()
+}
+
+#[test]
+fn progressive_mp4_plays_av1_from_the_selected_sample_entry() {
+    use crate::demux::mp4::build::bx;
+    null_env();
+    // Remux the first self-contained frame of the existing AV1 fixture.
+    let mut sb = SourceBufferState::new("video/mp4; codecs=\"av01.0.00M.08\"").unwrap();
+    sb.append(include_bytes!("../../tests/fixtures/red-av1-frag.mp4")).unwrap();
+    let samples = sb.tracks[0].frames[0].data.repeat(4);
+    let play = |kind, config: &[u8]| {
+        let mut visual = vec![0; 78];
+        visual[7] = 1;
+        visual[24..28].copy_from_slice(&[0, 64, 0, 48]);
+        visual.extend(bx(b"av1C", config));
+        let data = four_sample_mp4(0, &[], &[1, 4, 40], 0, &[], bx(kind, &visual), &samples);
+        Player::for_element(PlayerSource::Bytes { data, mime: "video/mp4".into() }, true)
+    };
+
+    let config = &[0x81, 0, 0x0c, 0];
+    let p = play(b"av01", config);
+    let st = wait_for(&p, 10.0, "paused AV1 picture", |s| s.error.is_some() || p.video_reader().current().is_some());
+    assert!(st.error.is_none(), "{st:?}");
+    assert_eq!((st.video_codec.as_str(), st.video_width, st.video_height), ("av1", 64, 48));
+    let (_, frame) = p.video_reader().current().unwrap();
+    assert_eq!((frame.width, frame.height), (64, 48));
+    assert!(frame.rgba[0] > 200 && frame.rgba[1] < 40 && frame.rgba[2] < 40);
+
+    // Bytes in the payload, a protected entry or a truncated record must
+    // never select this decoder on their own.
+    for bad in [play(b"dumm", config), play(b"encv", config), play(b"av01", &[0x81]), play(b"av01", &[0, 0, 0, 0])] {
+        let st = wait_for(&bad, 10.0, "unsupported entry", |s| s.error.is_some() || s.ready > 0);
+        assert_eq!(st.error.as_ref().map(|e| e.0), Some(ERR_SRC_NOT_SUPPORTED), "{st:?}");
+    }
 }
 
 #[test]
@@ -66,8 +110,8 @@ fn progressive_mp4_presents_b_frames_in_order_after_seek() {
         let mut f = symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
         let track = &f.tracks()[0];
         let (id, tb) = (track.id, track.time_base);
-        let times = VideoSampleTimes::read(&src, id).unwrap();
-        assert!(VideoSampleTimes::read(&src, 1).is_none());
+        let times = sample_times(&src, id).unwrap();
+        assert!(sample_times(&src, 1).is_none());
         for start in [0u32, 2, 0, 1] {
             f.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: (start * 40).into(), track_id: id }).unwrap();
             for index in start..4 {
@@ -89,7 +133,7 @@ fn progressive_mp4_seeks_back_to_the_required_sync_sample() {
         let mss = MediaSourceStream::new(Box::new(src.reader()), MediaSourceStreamOptions::default());
         let mut f = symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
         let (id, tb) = (f.tracks()[0].id, f.tracks()[0].time_base);
-        let times = VideoSampleTimes::read(&src, id).unwrap();
+        let times = sample_times(&src, id).unwrap();
         for (ms, expected) in [(45, 0), (111, 60), (65, if ctts.is_empty() { 60 } else { 0 }), (70, 60), (0, 0)] {
             let time = Time::try_from_secs_f64(ms as f64 / 1000.0).unwrap();
             let position = file_seek_target(time, None, Some(id), tb, Some(&times));
@@ -109,7 +153,7 @@ fn the_last_movie_box_can_extend_to_the_end_of_the_resource() {
     let pos = bytes.windows(4).position(|k| k == b"moov").unwrap();
     bytes[pos - 4..pos].fill(0);
     let src = RangedSource::from_bytes(bytes, "video/mp4");
-    let times = VideoSampleTimes::read(&src, 7).unwrap();
+    let times = sample_times(&src, 7).unwrap();
     assert_eq!(times.sync_at_or_before(119), Some(0));
     assert_eq!(times.sync_at_or_before(120), Some(120));
     assert_eq!(times.timestamps(120), Some((120, 80)));
@@ -119,7 +163,7 @@ fn the_last_movie_box_can_extend_to_the_end_of_the_resource() {
 fn a_bad_sync_table_cannot_break_composition_times() {
     for sync in [&[0][..], &[1, 0], &[2, 1], &[2, 3, 2], &[2, 1, 1], &[1, 5], &[u32::MAX, 1]] {
         let src = progressive_mp4_with_sync(0, &[1, 4, 40], &[1, 4, 40], 40, sync);
-        let times = VideoSampleTimes::read(&src, 7).unwrap();
+        let times = sample_times(&src, 7).unwrap();
         assert_eq!(times.sync_at_or_before(120), None);
         assert_eq!(times.timestamps(80), Some((80, 40)));
     }
@@ -128,12 +172,12 @@ fn a_bad_sync_table_cannot_break_composition_times() {
 #[test]
 fn progressive_mp4_joins_variable_duration_runs_and_ignores_bad_tables() {
     let src = progressive_mp4(1, &[2, 3, 10, 1, 0], &[2, 2, 30, 2, 50], 0);
-    let times = VideoSampleTimes::read(&src, 7).unwrap();
+    let times = sample_times(&src, 7).unwrap();
     assert_eq!(times.timestamps(60), Some((70, 60)));
     assert_eq!(times.timestamps(110), Some((110, 110)));
     assert_eq!(times.timestamps(160), None);
     for ctts in [&[0][..], &[1, 0, 5], &[1, 3, 1], &[1, 5, 1], &[u32::MAX, 4, 0]] {
-        assert!(VideoSampleTimes::read(&progressive_mp4(0, ctts, &[1, 4, 40], 0), 7).is_none());
+        assert!(sample_times(&progressive_mp4(0, ctts, &[1, 4, 40], 0), 7).is_none());
     }
     assert_eq!(file_video_times(TimeBase::try_new(1, 1000), None, 100), (0.1, 0.1));
 }

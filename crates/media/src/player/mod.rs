@@ -7,7 +7,7 @@
 
 use crate::audio::AudioSink;
 use crate::decode::{Decoder, Pcm};
-use crate::demux::mp4::VideoSampleTimes;
+use crate::demux::mp4::{VideoSampleTimes, VideoTrack};
 use crate::demux::TrackInfo;
 use crate::mse::MseHandle;
 use crate::source::{ByteFetcher, RangedSource};
@@ -537,28 +537,32 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
     let video = tracks.iter().find(|t| matches!(t.codec_params, Some(CodecParameters::Video(_))));
     let video_id = video.map(|t| t.id);
     let video_tb = video.and_then(|t| t.time_base);
-    let (vcodec, vconfig) = match video.and_then(|t| t.codec_params.as_ref()) {
+    let mp4 = if format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
+        video_id.and_then(|id| VideoTrack::read(&src, id)).unwrap_or_default()
+    } else {
+        VideoTrack::default()
+    };
+    let sample_times = mp4.times;
+    let (vcodec, vconfig, video_size) = match video.and_then(|t| t.codec_params.as_ref()) {
         Some(CodecParameters::Video(v)) => {
-            let codec = video_codec_name(v.codec);
+            let (codec, size) = match (v.codec, mp4.av1_size) {
+                (symphonia::core::codecs::video::CODEC_ID_NULL_VIDEO, Some(size)) => ("av1".to_string(), size),
+                _ => (video_codec_name(v.codec), (v.width.unwrap_or(0) as u32, v.height.unwrap_or(0) as u32)),
+            };
             let config = v.extra_data.first().map(|e| &e.data[..]).unwrap_or_default();
             if video_element && !crate::video::accepts_init(&codec, config) {
                 shared.fail(ERR_SRC_NOT_SUPPORTED, "unsupported video configuration".into());
                 return;
             }
-            (codec, config.to_vec())
+            (codec, config.to_vec(), size)
         }
-        _ => (String::new(), Vec::new()),
+        _ => (String::new(), Vec::new(), (0, 0)),
     };
     let vtx = if crate::video::can_decode_video(&vcodec) { spawn_video(shared, None, vcodec.clone(), vconfig) } else { None };
     if video_element && video.is_some() && vtx.is_none() {
         shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported video track ({vcodec})"));
         return;
     }
-    let sample_times = if vtx.is_some() && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
-        video_id.and_then(|id| VideoSampleTimes::read(&src, id))
-    } else {
-        None
-    };
     let mut decoder = audio.and_then(|t| t.codec_params.as_ref()?.audio()).and_then(|a| Decoder::new(a).ok());
     let audio_id = audio.map(|t| t.id);
     let time_base = audio.and_then(|t| t.time_base);
@@ -608,11 +612,8 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         st.duration = duration;
         st.has_audio = decoder.is_some();
         st.has_video = video.is_some();
-        if let Some(CodecParameters::Video(v)) = video.and_then(|t| t.codec_params.as_ref()) {
-            st.video_width = v.width.unwrap_or(0) as u32;
-            st.video_height = v.height.unwrap_or(0) as u32;
-            st.video_codec = video_codec_name(v.codec);
-        }
+        (st.video_width, st.video_height) = video_size;
+        st.video_codec = vcodec.clone();
         if let Some(a) = audio.and_then(|t| t.codec_params.as_ref()?.audio()) {
             st.audio_codec = crate::decode::codec_name(a).to_string();
         }
