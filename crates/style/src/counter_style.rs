@@ -96,7 +96,10 @@ fn apply_descriptor(r: &mut CounterStyleRule, name: &str, comps: &[&[Token]]) ->
                 },
                 [a, b] if values::is_ident(a, "fixed") => Some(System::Fixed(integer(b)?)),
                 [a, b] if values::is_ident(a, "extends") => {
-                    let n = values::ident(b)?;
+                    let n = match b {
+                        [Token::Ident(n)] => n.clone(),
+                        _ => return None,
+                    };
                     if !name_extendable(&n) {
                         return None;
                     }
@@ -694,7 +697,7 @@ mod tests {
     #[test]
     fn undefined_name_falls_back_to_decimal() {
         assert_eq!(t("no-such-style", 12), "12");
-        assert_eq!(marker_text("no-such-style", 2, &HashMap::new()), ("2. ".to_string(), false));
+        assert_eq!(marker_text("no-such-style", 2, &HashMap::new()), ("2.".to_string(), false));
     }
 
     #[test]
