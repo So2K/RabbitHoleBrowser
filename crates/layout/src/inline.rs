@@ -2676,6 +2676,25 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
+    /// How far a line's content moves for `align` with `free` space left.
+    fn align_shift(&self, align: TextAlign, free: f32) -> f32 {
+        if self.cstyle.direction == Direction::Rtl {
+            // Content was mirrored to the right edge (start); `right` means
+            // the end (left) edge.
+            match align {
+                TextAlign::End | TextAlign::Left => -free.max(0.0),
+                TextAlign::Center => -(free / 2.0).max(0.0),
+                _ => 0.0,
+            }
+        } else {
+            match align {
+                TextAlign::End | TextAlign::Right => free.max(0.0),
+                TextAlign::Center => (free / 2.0).max(0.0),
+                _ => 0.0,
+            }
+        }
+    }
+
     /// The alignment of the current line: `text-align-last` applies to
     /// the last line of the block and lines ending in a forced break.
     fn line_align(&self, last: bool) -> TextAlign {
@@ -2905,7 +2924,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if !self.cur.has_content && !self.cur.boxed && !forced {
             if self.cur.frags.is_empty() {
                 if !self.line_abs.is_empty() {
-                    self.place_line_abs(0.0);
+                    // An empty line still aligns the static position of its
+                    // inline-level absolutes (a zero-width hypothetical box).
+                    let align = self.line_align(true);
+                    let free = self.cur.align_right - self.cur.left;
+                    let shift = self.align_shift(align, free);
+                    self.place_line_abs(shift);
                 }
                 return;
             }
@@ -3253,22 +3277,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         gs.1 = gs.1.max(used - self.cur.justified);
         gs.2 = orphan;
         let free = (self.cur.align_right - self.cur.left) - used;
-        let rtl = self.cstyle.direction == Direction::Rtl;
-        let shift_x = if rtl {
-            // Content was mirrored to the right edge (start); `right` means
-            // the end (left) edge.
-            match align {
-                TextAlign::End | TextAlign::Left => -free.max(0.0),
-                TextAlign::Center => -(free / 2.0).max(0.0),
-                _ => 0.0,
-            }
-        } else {
-            match align {
-                TextAlign::End | TextAlign::Right => free.max(0.0),
-                TextAlign::Center => (free / 2.0).max(0.0),
-                _ => 0.0,
-            }
-        };
+        let shift_x = self.align_shift(align, free);
 
         if !self.line_abs.is_empty() {
             self.place_line_abs(shift_x);
