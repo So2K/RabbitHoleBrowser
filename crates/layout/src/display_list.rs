@@ -986,7 +986,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Push the overflow clip `r` of an ancestor, with the rounded corners
     /// its box has.
     fn push_clip_rect(&mut self, r: Rect) {
-        let radii = self.clip_radii.borrow().get(&clip_key(&r)).copied();
+        let radii = {
+            let m = self.clip_radii.borrow();
+            if m.is_empty() { None } else { m.get(&clip_key(&r)).copied() }
+        };
         match radii {
             Some(radii) => self.list.push(DisplayItem::PushClipRounded(r, radii)),
             None => self.list.push(DisplayItem::PushClip(r)),
@@ -1364,8 +1367,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
         // The root element's group also holds the canvas background
         // images it paints, which can extend past its own boxes.
-        let group_bounds = if std::ptr::eq(root, self.root) && self.canvas_source.is_some() { root.subtree_bounds().union(&self.bounds) } else { root.subtree_bounds() };
+        // (Computed only when a layer or filter needs it: it walks the subtree.)
+        let (area0, is_root0) = (self.bounds, std::ptr::eq(root, self.root) && self.canvas_source.is_some());
+        let group_bounds_of = move || if is_root0 { root.subtree_bounds().union(&area0) } else { root.subtree_bounds() };
         if layer {
+            let group_bounds = group_bounds_of();
             self.list.push(DisplayItem::PushLayer(group_bounds));
         }
         // (Inside the element's opacity / mask group: they apply to the
@@ -1405,7 +1411,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
             self.forget_scrollers(filter_start.0);
             let e = crate::filter::spread(&root.style.filters);
-            let mut b = group_bounds;
+            let mut b = group_bounds_of();
             // 3D-transformed descendants may project far outside the boxes.
             if items.iter().any(|it| matches!(it, DisplayItem::Transform3d(_))) {
                 if let Some(x) = crate::paint3d::extent(items.iter()) {
