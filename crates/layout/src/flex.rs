@@ -496,8 +496,10 @@ impl<'a> Layouter<'a> {
         let mut line_cross: Vec<(f32, f32)> = Vec::new();
         let in_columns = self.in_column_flow && b.flow == Flow::InFlow;
         let mut gaps = Vec::new();
-        let parallel = in_columns && axis == Axis::Column && n_lines > 1 && !style.height.is_auto() && !gap_rules
+        let parallel_flow = in_columns && !gap_rules
             && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
+        let parallel = parallel_flow && axis == Axis::Column && n_lines > 1 && !style.height.is_auto();
+        let parallel_rows = parallel_flow && axis == Axis::Row && n_lines < items.len();
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -560,7 +562,7 @@ impl<'a> Layouter<'a> {
 
             // Cross axis.
             let line_start = if style.flex_wrap == FlexWrap::WrapReverse { cross_offset - lc } else { cross_offset };
-            if gap_rules {
+            if gap_rules || parallel_rows {
                 line_cross.push((line_start, lc));
             }
             // (Wrap-reverse: the largest descent of the first-baseline group.)
@@ -797,18 +799,29 @@ impl<'a> Layouter<'a> {
                 }
             }
             let mut columns = Vec::new();
-            if parallel && (!gaps.is_empty() || !crate::multicol::sliceable_flex(b)) {
+            let mut rows = Vec::new();
+            if (parallel && !gaps.is_empty()) || ((parallel || parallel_rows) && !crate::multicol::sliceable_flex(b)) {
                 columns.reserve(b.children.len());
                 columns.extend(b.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| (i, false)));
-                for r in &lines {
-                    let line = &ids[r.clone()];
+                for li in 0..n_lines {
+                    let index = if parallel_rows && wrap_reverse { n_lines - 1 - li } else { li };
+                    let line = &ids[lines[index].clone()];
+                    let start = columns.len();
                     for j in 0..line.len() {
-                        let i = line[if dir_reverse { line.len() - 1 - j } else { j }];
+                        let i = line[if parallel && dir_reverse { line.len() - 1 - j } else { j }];
                         columns.push((items[i].idx, j == 0));
+                    }
+                    if parallel_rows {
+                        let members = &mut columns[start..];
+                        members.sort_by(|&(a, _), &(bidx, _)| b.children[a].margin_rect().y.total_cmp(&b.children[bidx].margin_rect().y).then(a.cmp(&bidx)));
+                        for (j, m) in members.iter_mut().enumerate() {
+                            m.1 = j == 0;
+                        }
+                        rows.push(crate::multicol::FlexRow::new(line_cross[index], b, members));
                     }
                 }
             }
-            breaks.store(b, gaps, columns);
+            breaks.store(b, gaps, columns, rows);
         } else if b.column_groups.is_some() {
             b.column_groups = None;
         }
