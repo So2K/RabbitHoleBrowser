@@ -1190,7 +1190,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     && (need <= g.height(k) + EPS || (avoid_inside && prev != NONE))
                 {
                     shortfall = shortfall.min(t + need - g.end(k));
-                    if let Some(j) = earlier_break(&pos, g, avoid_before, prev) {
+                    if let Some(j) = earlier_break(evs, &pos, g, avoid_before, prev) {
                         backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
                         continue;
                     }
@@ -1241,7 +1241,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     }
                 } else if bt > g.end(k) + EPS && t > g.start(k) + EPS {
                     shortfall = shortfall.min(bt - g.end(k));
-                    let earlier = earlier_break(&pos, g, avoid_before, prev).or_else(|| line.and_then(|l| line_break(evs, &pos, g, a, i, k, l)));
+                    let earlier = earlier_break(evs, &pos, g, avoid_before, prev).or_else(|| line.and_then(|l| line_break(evs, &pos, g, a, i, k, l)));
                     if let Some(j) = earlier.filter(|&j| j >= a) {
                         backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
                         continue;
@@ -1403,7 +1403,7 @@ fn previous_boundary(evs: &[Ev], pos: &[f32], ends: &[usize], g: &Geometry, a: u
     }
     let before = g.end_column(t);
     let valid = |j: usize| j >= a && pos[j].is_finite() && g.col(pos[j]) == before;
-    let mut result = earlier_break(pos, g, true, prev).filter(|&j| valid(j));
+    let mut result = earlier_break(evs, pos, g, true, prev).filter(|&j| valid(j));
     let mut at = prev as usize;
     while at >= a && matches!(evs[at], Ev::Start { avoid_inside: false, .. }) {
         let end = ends[at];
@@ -1432,13 +1432,29 @@ fn previous_boundary(evs: &[Ev], pos: &[f32], ends: &[usize], g: &Geometry, a: u
 /// `break-before: avoid` (or the previous sibling's `break-after:
 /// avoid`): break before the previous sibling instead, unless it starts
 /// its column.
-fn earlier_break(pos: &[f32], g: &Geometry, avoid_before: bool, prev: u32) -> Option<usize> {
+fn earlier_break(evs: &[Ev], pos: &[f32], g: &Geometry, avoid_before: bool, prev: u32) -> Option<usize> {
     if !avoid_before || prev == NONE {
         return None;
     }
-    let j = prev as usize;
-    let t = pos[j];
-    (t.is_finite() && t > g.start(g.col(t)) + EPS).then_some(j)
+    let mut j = prev as usize;
+    let column = g.col(pos[j]);
+    // Do not replace a forced break with an unforced one: the margin
+    // following the original break must be preserved.
+    let movable = |i: usize| pos[i].is_finite() && g.col(pos[i]) == column && pos[i] > g.start(column) + EPS
+        && !matches!(evs[i], Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. });
+    if !movable(j) {
+        return None;
+    }
+    // Keep consecutive avoided boundaries together while there is
+    // still room to move their first box.
+    while let Ev::Start { prev, avoid_before: true, .. } | Ev::Leaf { prev, avoid_before: true, .. } = evs[j] {
+        let p = prev as usize;
+        if p >= j || !movable(p) {
+            break;
+        }
+        j = p;
+    }
+    Some(j)
 }
 
 /// `orphans` / `widows` (CSS Fragmentation 3 §4.4): a break before line

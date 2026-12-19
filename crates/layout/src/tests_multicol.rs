@@ -1215,3 +1215,31 @@ fn a_boxless_or_flex_fieldset_keeps_its_child_layout() {
         assert_eq!(fx.rect(&tree, "b"), Rect::new(x, y, 25., 30.), "{display}\n{}", tree.dump());
     }
 }
+
+#[test]
+fn consecutive_avoided_breaks_can_move_a_group_of_items() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:150px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:100px"></div>
+            <div id=a style="height:25px"></div>
+            <div id=b style="height:25px; break-before:avoid"></div>
+            <div id=c style="height:55px; break-before:avoid; break-inside:avoid"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 25.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 50.0, 100.0, 55.0));
+}
+
+#[test]
+fn an_avoided_boundary_cannot_move_a_sibling_off_a_forced_margin() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:20px"></div>
+            <div id=a style="height:15px; break-before:column; margin-top:20px"></div>
+            <div id=b style="height:75px; break-before:avoid; break-inside:avoid"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100., 20., 100., 15.), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(200., 0., 100., 75.));
+}
