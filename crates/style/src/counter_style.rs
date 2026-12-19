@@ -687,6 +687,12 @@ mod tests {
     }
 
     #[test]
+    fn undefined_name_falls_back_to_decimal() {
+        assert_eq!(t("no-such-style", 12), "12");
+        assert_eq!(marker_text("no-such-style", 2, &HashMap::new()), ("2. ".to_string(), false));
+    }
+
+    #[test]
     fn fallback_and_rules() {
         assert_eq!(t("lower-roman", 4000), "4000");
         let decls = rabbithole_css::parse_declaration_list("system: cyclic; symbols: 'a' 'b'; suffix: ') ';");

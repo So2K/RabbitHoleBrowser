@@ -286,9 +286,11 @@ fn invalid_list_style_and_weight_are_dropped() {
     let s = one("list-style: none none");
     assert_eq!(s.list_style_type, ListStyleType::None);
     assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
-    // A counter style name the engine does not know falls back to decimal, in any case.
-    assert_eq!(one("list-style-type: Custom-Style").list_style_type, ListStyleType::Decimal);
-    assert_eq!(one("list-style-type: custom-style").list_style_type, ListStyleType::Decimal);
+    // A counter style name the engine does not know is kept by name (layout falls back to decimal
+    // when no @counter-style defines it); names are case-sensitive.
+    let s = one("list-style-type: Custom-Style");
+    assert_eq!(s.list_style_type, ListStyleType::Named);
+    assert_eq!(s.list_style_name().map(|n| &**n), Some("Custom-Style"));
     assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
     assert_eq!(one("font-weight: 1000").font_weight, 1000);
     assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
