@@ -1712,6 +1712,8 @@ fn text_wrap_longhands_and_white_space_pairs() {
     assert_eq!(s.white_space, WhiteSpace::Pre);
     let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
     assert_eq!(s.white_space, WhiteSpace::Pre);
+    assert_eq!(one("white-space-collapse: discard").white_space, WhiteSpace::Normal);
+    assert_eq!(one("white-space-collapse: preserve-spaces").white_space, WhiteSpace::PreWrap);
     let s = one("white-space: pre; text-wrap-mode: wrap");
     assert_eq!(s.white_space, WhiteSpace::PreWrap);
     let s = one("white-space: wrap");

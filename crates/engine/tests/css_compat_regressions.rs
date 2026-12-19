@@ -29,8 +29,8 @@ fn empty_function_result_equals_an_empty_custom_property() {
 #[test]
 fn white_space_collapse_accepts_discard_and_preserve_spaces() {
     let (e, mut page) = load("<!doctype html><div id=d></div>");
-    let js = "const d = document.getElementById('d'); ['discard', 'preserve-spaces'].map(k => { d.style.whiteSpaceCollapse = ''; d.attributeStyleMap.set('white-space-collapse', new CSSKeywordValue(k)); return d.style.whiteSpaceCollapse; }).join(' ')";
-    assert_eq!(eval(&e, &mut page, js), "discard preserve-spaces");
+    let js = "const d = document.getElementById('d'); ['discard', 'preserve-spaces'].map(k => { d.style.whiteSpaceCollapse = ''; d.attributeStyleMap.set('white-space-collapse', new CSSKeywordValue(k)); const r = d.attributeStyleMap.get('white-space-collapse'); return d.style.whiteSpaceCollapse + '/' + r.value; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "discard/discard preserve-spaces/preserve-spaces");
 }
 
 #[test]

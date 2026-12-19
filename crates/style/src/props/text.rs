@@ -728,6 +728,11 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     "preserve" => 1,
                     "preserve-breaks" => 2,
                     "break-spaces" => 3,
+                    // Accepted (they are valid values), laid out as the nearest
+                    // supported behaviour: `discard` as collapse, `preserve-spaces`
+                    // as preserve.
+                    "discard" => 0,
+                    "preserve-spaces" => 1,
                     _ => return true,
                 };
                 style.set_white_space_parts(Some(collapse), None);
