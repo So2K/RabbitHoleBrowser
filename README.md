@@ -11,6 +11,8 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
+[See how it renders compared with Chrome](#rendering-compared-with-chrome).
+
 ![RabbitHole 0.2.69 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
@@ -140,13 +142,13 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.76)
+## Status (v0.2.77)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
-| 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
+| 3. GPU compositing | GPU composition of scroll, layers and animations | Milestone 1 done: tiles painted by the CPU and composed on the GPU, on by default on Android; desktop presenter off by default. GPU rasterization not started | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
 | 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses isolated services by default in this tree | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Baseline hardening in progress. Optimizing tier planned | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
@@ -341,8 +343,12 @@ Keyboard shortcuts, all CLI commands and the MCP tool list are in
 - **Performance overlay.** Settings has a switch, off by default, that shows
   the memory, CPU and frame rate of the browser and each renderer over the
   page. See [diagnostics](docs/diagnostics.md).
-- **Touch scrolling.** A fling coasts longer, and menus and sheets glide
-  instead of stopping at once.
+- **Touch input.** Pages get touch and pointer events, so drag and swipe
+  gestures work (sliders, carousels, canvas drawing); `touch-action` decides
+  between the page and scrolling. A fling coasts longer, and menus and sheets
+  glide instead of stopping at once.
+- **GPU composition on Android.** On by default; the "GPU compositing" switch
+  in Settings turns it off.
 
 ## Dependencies
 
