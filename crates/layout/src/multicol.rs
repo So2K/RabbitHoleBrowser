@@ -38,6 +38,34 @@ pub(crate) struct ColPiece {
     pub dy: f32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ColumnGroups {
+    Rows(ColRows),
+    /// Breaks propagated from the outer edges of flex lines.
+    Flex(FlexBreaks),
+}
+
+impl LayoutBox {
+    fn column_rows(&self) -> Option<&ColRows> {
+        match self.column_groups.as_deref()? {
+            ColumnGroups::Rows(rows) => Some(rows),
+            _ => None,
+        }
+    }
+
+    fn breaks(&self) -> FlexBreaks {
+        let mut edges = FlexBreaks {
+            before: BreakBetween::of(self.style.break_before),
+            after: BreakBetween::of(self.style.break_after),
+        };
+        if let Some(ColumnGroups::Flex(lines)) = self.column_groups.as_deref() {
+            edges.before = edges.before.max(lines.before);
+            edges.after = edges.after.max(lines.after);
+        }
+        edges
+    }
+}
+
 /// The rows of columns of a multi-column container broken by an
 /// enclosing one: (top, height) in the enclosing flow, and whether it
 /// starts at the next enclosing fragmentainer (nothing fitted in the
@@ -276,6 +304,58 @@ fn table_part(c: &LayoutBox) -> bool {
     }
 }
 
+/// Only the precedence relevant to a column break. A forced break
+/// always wins over a request to avoid the same breakpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BreakBetween {
+    #[default]
+    Auto,
+    Avoid,
+    Force,
+}
+
+impl BreakBetween {
+    fn of(value: u8) -> Self {
+        if mc::is_forced_break(value) {
+            Self::Force
+        } else if mc::avoids_column_break(value) {
+            Self::Avoid
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FlexBreaks {
+    before: BreakBetween,
+    after: BreakBetween,
+}
+
+impl FlexBreaks {
+    /// An item's first/last in-flow descendant can carry a break up
+    /// through a chain of block containers. Nested flex containers have
+    /// already recorded the contributions from their own lines.
+    pub(crate) fn include(&mut self, item: &LayoutBox, start: bool) {
+        let edge = if start { &mut self.before } else { &mut self.after };
+        let mut c = item;
+        while !c.clamped && *edge != BreakBetween::Force {
+            let breaks = c.breaks();
+            *edge = (*edge).max(if start { breaks.before } else { breaks.after });
+            if c.formatting != Formatting::Block || !can_fragment(c) {
+                break;
+            }
+            let mut children = c.children.iter().filter(|i| i.flow == Flow::InFlow && !i.clamped);
+            let Some(child) = (if start { children.next() } else { children.next_back() }) else { break };
+            c = child;
+        }
+    }
+
+    pub(crate) fn store(self, b: &mut LayoutBox) {
+        b.column_groups = (self != Self::default()).then(|| Box::new(ColumnGroups::Flex(self)));
+    }
+}
+
 const NONE: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy)]
@@ -461,7 +541,7 @@ impl Collector {
 
     fn block(&mut self, b: &LayoutBox) {
         let mut prev = NONE;
-        let (mut forced_after, mut avoid_after) = (false, false);
+        let mut previous = BreakBetween::Auto;
         for i in child_order(b) {
             let c = &b.children[i];
             if c.clamped || crate::table::is_column(c) {
@@ -474,24 +554,23 @@ impl Collector {
                     let delta = self.deltas.pop_front().unwrap_or(0.0);
                     self.push(Ev::Span { top: c.rect.y, h: c.rect.h, mt: c.margin.top, mb: c.margin.bottom, delta });
                     prev = NONE;
-                    forced_after = false;
-                    avoid_after = false;
+                    previous = BreakBetween::Auto;
                 }
                 Flow::InFlow => {
-                    let s = &c.style;
-                    let forced = forced_after || mc::is_forced_break(s.break_before);
-                    let avoid_before = avoid_after || mc::avoids_column_break(s.break_before);
+                    let breaks = c.breaks();
+                    let before = previous.max(breaks.before);
+                    let forced = before == BreakBetween::Force;
+                    let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;
                     if fragmentable(c) {
                         self.container(c, forced, avoid_before, prev);
-                    } else if let Some(rows) = &c.col_rows {
+                    } else if let Some(rows) = c.column_rows() {
                         self.rows(c, &rows.rows, forced || rows.break_before, avoid_before, prev);
                     } else {
                         self.push(Ev::Leaf { top: c.rect.y, bottom: c.rect.bottom(), forced, avoid_before, prev, mt: c.margin.top, line: None });
                     }
                     prev = here;
-                    forced_after = mc::is_forced_break(s.break_after);
-                    avoid_after = mc::avoids_column_break(s.break_after);
+                    previous = breaks.after;
                 }
             }
         }
@@ -1093,7 +1172,7 @@ impl Mover<'_> {
                     }
                 }
                 Flow::InFlow if fragmentable(c) => self.container(c),
-                Flow::InFlow if c.col_rows.is_some() => self.rows(c),
+                Flow::InFlow if c.column_rows().is_some() => self.rows(c),
                 Flow::InFlow => {
                     self.next();
                     let (dx, dy) = self.shift(c.rect.y);
@@ -1135,7 +1214,8 @@ impl Mover<'_> {
     fn rows(&mut self, c: &mut LayoutBox) {
         self.next();
         let start = c.rect.y + self.off;
-        let (rows, assumed) = c.col_rows.take().map(|r| (r.rows, r.room)).unwrap_or_default();
+        let Some(ColumnGroups::Rows(data)) = c.column_groups.take().map(|g| *g) else { return };
+        let (rows, assumed) = (data.rows, data.room);
         let mut shifts: Vec<(f32, f32, (f32, f32))> = Vec::with_capacity(rows.len());
         for (r, &(top, h)) in rows.iter().enumerate() {
             self.next();
@@ -1491,10 +1571,12 @@ impl Layouter<'_> {
         b.content_rect.w = w;
         let mut local = Bfc::new();
         let flow_cb = Cb { x: x0, width: w, height: cb.height };
+        let in_columns = std::mem::replace(&mut self.in_column_flow, true);
         let h = match b.formatting {
             Formatting::Inline => self.layout_inline(b, &flow_cb, &mut local),
             _ => self.layout_block_children_of(b, &flow_cb, &mut local),
         };
+        self.in_column_flow = in_columns;
         let total = if local.is_empty() { h } else { h.max(local.max_bottom() - content_y) };
         b.content_rect.x = saved.x;
         b.content_rect.w = saved.w;
@@ -1563,9 +1645,9 @@ impl Layouter<'_> {
         // More rows than enclosing columns left: not broken, what does not
         // fit overflows the enclosing column as a whole.
         let too_many = first_row.is_some() && row_list.len() > columns_left;
-        b.col_rows = first_row
+        b.column_groups = first_row
             .filter(|_| !too_many && (row_list.len() > 1 || restart || (!row_list.is_empty() && has_positioned_fragments(b, false))))
-            .map(|room| Box::new(ColRows { rows: row_list, break_before: restart, room }));
+            .map(|room| Box::new(ColumnGroups::Rows(ColRows { rows: row_list, break_before: restart, room })));
         ((end - content_y).max(0.0), misplaced, empty_first, too_many)
     }
 }
