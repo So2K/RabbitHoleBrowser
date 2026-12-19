@@ -58,14 +58,14 @@ fn a_mandatory_container_snaps_again_when_its_slides_move() {
         <div id=port><div class=s></div><div class=s></div><div class=s></div></div>"#);
     let result = eval(&engine, &mut page, r#"
         const p = document.getElementById('port');
-        p.scrollTop = 200;
+        p.scrollTop = 100;
         const before = p.scrollTop;
-        for (const s of document.querySelectorAll('.s')) s.style.height = '150px';
+        for (const s of document.querySelectorAll('.s')) s.style.height = '80px';
         p.offsetHeight;
         String(before)
     "#);
-    assert_eq!(result, "200");
+    assert_eq!(result, "100");
     // The re-snap happens when the frame is produced, not inside the script.
     engine.flush_display_list(&mut page);
-    assert_eq!(eval(&engine, &mut page, "String(document.getElementById('port').scrollTop)"), "150");
+    assert_eq!(eval(&engine, &mut page, "String(document.getElementById('port').scrollTop)"), "80");
 }
