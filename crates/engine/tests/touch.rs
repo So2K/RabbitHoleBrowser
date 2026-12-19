@@ -490,3 +490,33 @@ fn cancelled_pointerdown_suppresses_compat_mousedown_but_not_click() {
     assert!(up.clicked.is_some());
     assert_eq!(eval(&e, &mut p, "log.join(',')"), "click");
 }
+
+#[test]
+fn a_tap_does_not_leave_a_hovering_mouse_for_layout_to_refresh() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <div id=box style="width:160px;height:120px"></div>
+        <script>
+        window.seen = [];
+        const box = document.getElementById("box");
+        for (const type of ["mouseover", "mouseout", "mouseenter", "mouseleave"]) {
+            box.addEventListener(type, ev => seen.push(ev.type + "-" + ev.target.id));
+        }
+        box.onmouseup = () => {
+            if (!box.firstChild) box.innerHTML = '<div id=child style="width:160px;height:120px"></div>';
+        };
+        </script>"#);
+    start(&e, &mut p, 20.0, 20.0);
+    end(&e, &mut p, 20.0, 20.0);
+    compat_tap(&e, &mut p, 20.0, 20.0);
+    // A mixed-input embedder may enable compatibility mode just for the tap.
+    p.pointer.touch_compat = false;
+    e.tick(&mut p);
+    e.tick(&mut p);
+    assert_eq!(eval(&e, &mut p, "seen.join(',')"), "mouseover-box,mouseenter-box");
+    p.pointer.touch_compat = true;
+    start(&e, &mut p, 20.0, 20.0);
+    end(&e, &mut p, 20.0, 20.0);
+    compat_tap(&e, &mut p, 20.0, 20.0);
+    assert_eq!(eval(&e, &mut p, "seen.join(',')"), "mouseover-box,mouseenter-box,mouseout-box,mouseover-child");
+}
