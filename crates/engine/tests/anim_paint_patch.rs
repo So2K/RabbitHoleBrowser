@@ -33,6 +33,10 @@ fn run(extra: &str, steps: usize) -> (rabbithole_engine::Page, Engine, Canvas) {
 
 #[test]
 fn a_spinner_inside_its_ancestors_repaints_without_layout() {
+    // `RH_NO_PAINT_PATCH=1` lays out for every step on purpose; there is nothing to count then.
+    if std::env::var("RH_NO_PAINT_PATCH").is_ok_and(|v| v == "1") {
+        return;
+    }
     let (mut page, mut engine, canvas) = run("", 12);
     let st = page.incr.stats.clone();
     assert!(st.paint_only_patches >= 3, "patches: {}", st.paint_only_patches);
