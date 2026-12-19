@@ -1056,3 +1056,30 @@ fn horizontal_grid_lanes_do_not_detach_spanning_items_or_split_a_scroll_containe
         assert_eq!(fx.rect(&tree, "b").y, 20.0);
     }
 }
+
+#[test]
+fn the_margin_at_the_bottom_of_a_flow_root_stops_at_the_column_edge() {
+    for (owner, height, margin, parent_height) in [
+        ("display:flow-root", 70, 50, 100.),
+        ("display:flow-root", 70, 40, 100.),
+        ("display:flow-root", 50, 20, 70.),
+        ("display:flow-root;height:120px", 70, 50, 120.),
+        ("display:flow-root;min-height:120px", 70, 50, 120.),
+    ] {
+        let fx = Fx::new(&format!(r#"<div style="columns:3; column-gap:0; width:300px; height:100px; column-fill:auto">
+            <div id=b style="{owner}">
+                <div id=a style="height:{height}px; margin-bottom:{margin}px"></div>
+            </div>
+            <div id=c style="height:25px;break-before:column"></div>
+        </div>"#));
+        let tree = fx.layout();
+        let x = if parent_height > 100. { 200. } else { 100. };
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(x, 0., 100., 25.), "{}", tree.dump());
+        if parent_height <= 100. {
+            assert_eq!(fx.rect(&tree, "b"), Rect::new(0., 0., 100., parent_height));
+            assert!(fx.pieces(&tree, "b").is_empty());
+        } else {
+            assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0., 0., 100., 100.), Rect::new(100., 0., 100., 20.)]);
+        }
+    }
+}
