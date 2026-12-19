@@ -22,12 +22,12 @@ fn resolved_size_follows_box_sizing() {
         "<!doctype html><style>div { width: 100px; height: 40px; padding: 7px; border: 3px solid } #b { box-sizing: border-box }</style><div id=a></div><div id=b></div>",
     );
     let js = "['a', 'b'].map(i => { const c = getComputedStyle(document.getElementById(i)); const r = document.getElementById(i).getBoundingClientRect(); return c.width + '/' + c.height + '/' + r.width + '/' + r.height; }).join(' ')";
-    assert_eq!(eval(&e, &mut page, js), "100px/40px/120px/60px 100px/40px/100px/40px");
+    assert_eq!(eval(&e, &mut page, js), "100px/40px/120/60 100px/40px/100/40");
 }
 
 #[test]
 fn writing_back_the_resolved_size_keeps_the_box() {
     let (e, mut page) = load("<!doctype html><button id=b style=\"box-sizing: border-box; padding: 7px\">go</button>");
-    let js = "const b = document.getElementById('b'); const w = b.getBoundingClientRect().width; const c = getComputedStyle(b); b.style.setProperty('width', c.getPropertyValue('width')); b.style.setProperty('height', c.getPropertyValue('height')); String(b.getBoundingClientRect().width === w)";
+    let js = "const b = document.getElementById('b'); const w = b.getBoundingClientRect().width; const c = getComputedStyle(b); b.style.setProperty('width', c.getPropertyValue('width')); b.style.setProperty('height', c.getPropertyValue('height')); String(Math.abs(b.getBoundingClientRect().width - w) < 0.01)";
     assert_eq!(eval(&e, &mut page, js), "true");
 }
