@@ -396,9 +396,9 @@ impl IncrementalState {
         }
     }
 
-    /// The canvas the page was painted into is gone: the next damage-based
-    /// paint repaints everything.
-    pub(crate) fn forget_canvas(&mut self) {
+    /// The embedder discarded the canvas. Release its previous display list
+    /// and require a full repaint without invalidating the current layout.
+    pub fn forget_canvas(&mut self) {
         self.painted_dl = None;
         self.animated.clear();
         self.canvas = CanvasSync::Unknown;
