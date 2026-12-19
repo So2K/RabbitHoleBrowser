@@ -670,7 +670,7 @@ pub fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
 
 fn is_javascript_url(href: &str) -> bool {
     let h = href.trim_start();
-    h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")
+    h.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:"))
 }
 
 /// Element with activation behaviour at or above `target`.
