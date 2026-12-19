@@ -267,10 +267,12 @@ fn column_flex_within(c: &LayoutBox) -> bool {
 /// break (which would propagate to the container)?
 fn starts_with_forced_break(c: &LayoutBox) -> bool {
     let mut cur = c;
+    let mut propagated = c.formatting == Formatting::Flex && c.breaks().before == BreakBetween::Force;
     while let Some(first) = child_order(cur).into_iter().map(|i| &cur.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped) {
-        if mc::is_forced_break(first.style.break_before) {
+        if !propagated && mc::is_forced_break(first.style.break_before) {
             return true;
         }
+        propagated = false;
         cur = first;
     }
     false
@@ -618,7 +620,13 @@ impl Collector {
                 }
                 Flow::InFlow => {
                     let breaks = c.breaks();
-                    let before = previous.max(breaks.before);
+                    // A leading break on a flex item was already
+                    // considered at its container's outer edge.
+                    let before = if prev == NONE && b.formatting == Formatting::Flex {
+                        BreakBetween::Auto
+                    } else {
+                        previous.max(breaks.before)
+                    };
                     let forced = before == BreakBetween::Force;
                     let avoid_before = before == BreakBetween::Avoid;
                     let here = self.evs.len() as u32;

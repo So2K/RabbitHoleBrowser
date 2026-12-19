@@ -490,3 +490,20 @@ fn avoiding_a_break_in_the_second_flex_column_cannot_rewind_the_first() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 50.0, 50.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(150.0, 50.0, 50.0, 50.0));
 }
+
+#[test]
+fn a_leading_flex_break_is_consumed_once_even_with_padding() {
+    // At the start of the set there is no previous content. With a
+    // preceding block the whole flex box advances exactly one column.
+    for (prior, x) in [("", 0.0), ("<div style='height:20px'></div>", 100.0)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+            {prior}<div id=f style="display:flex; flex-direction:column; padding-top:10px">
+                <div id=a style="height:40px; break-before:column"></div>
+                <div id=b style="height:50px; break-before:column"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(x, 10.0, 100.0, 40.0));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(x + 100.0, 0.0, 100.0, 50.0));
+        assert_eq!(fx.pieces(&tree, "f").len(), 2);
+    }
+}
