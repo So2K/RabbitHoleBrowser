@@ -298,6 +298,7 @@ fn a_finished_animation_leaves_the_final_state_in_ordinary_tiles() {
 }
 
 /// CPU seconds (user + system) the whole process has used.
+#[cfg(unix)]
 fn process_cpu() -> f64 {
     // SAFETY: getrusage fills a plain struct we own.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
@@ -306,6 +307,12 @@ fn process_cpu() -> f64 {
     }
     let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
     t(ru.ru_utime) + t(ru.ru_stime)
+}
+
+/// Not measured off Unix (the benchmark only prints CPU time there).
+#[cfg(not(unix))]
+fn process_cpu() -> f64 {
+    0.0
 }
 
 /// Measurement (not a test): the content side's work per animation tick with the compositor off and on,
