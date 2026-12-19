@@ -2066,7 +2066,7 @@ impl StyleEngine {
     /// Walk from the root, (re)computing marked elements (all when `all`).
     /// Returns how many elements were recomputed.
     fn walk(&mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions, all: bool, changes: &mut Vec<StyleChange>) -> usize {
-        let Some(html) = doc.html_element() else { return 0 };
+        let Some(html) = doc.html_element().or_else(|| doc.svg_root()) else { return 0 };
         enum Step {
             Enter { node: NodeId, parent: Rc<ComputedStyle>, pvars: Rc<Vars>, root_fs: f32, force: bool, pchange: u8 },
             Exit(NodeId),
@@ -2262,7 +2262,7 @@ impl StyleEngine {
     /// element for which `changed` holds (or that has no stored style);
     /// from there down they are computed again.
     pub fn style_chain_partial(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: &StyledTree, changed: &dyn Fn(NodeId) -> bool) -> Option<Vec<(NodeId, Rc<ComputedStyle>)>> {
-        let html = doc.html_element()?;
+        let html = doc.html_element().or_else(|| doc.svg_root())?;
         // From the target up to the root element.
         let mut chain = Vec::new();
         let mut cur = Some(target);
@@ -2306,7 +2306,7 @@ impl StyleEngine {
     }
 
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
-        let html = doc.html_element()?;
+        let html = doc.html_element().or_else(|| doc.svg_root())?;
         let mut chain = Vec::new();
         let mut cur = Some(target);
         let mut start: Option<(Rc<ComputedStyle>, Rc<Vars>)> = None;
