@@ -111,6 +111,16 @@ pub enum CalcSizeBasis {
     Nested(Box<MathNode>),
 }
 
+/// Layout represents each percentage as a fraction of a base named
+/// "%". Restore its CSS unit before simplifying the computed expression.
+fn css_calculation(c: &crate::color_calc::Calc) -> crate::color_calc::Calc {
+    use crate::color_calc::Calc;
+    c.map_leaves(&|leaf| match leaf {
+        Calc::Key(k) if k == "%" => Some(Calc::Pct(100.0)),
+        _ => None,
+    }).simplify_in(false)
+}
+
 /// Evaluate a computed calculation (`size` and `%` keys).
 fn eval_size_calc(c: &crate::color_calc::Calc, base: f32, size: f32) -> f32 {
     let key = |k: &str| match k {
@@ -247,15 +257,15 @@ impl MathNode {
             MathNode::Clamp(a) => format!("clamp({})", list(&a[..])),
             MathNode::FitContent(a) => format!("fit-content({})", a.to_css()),
             MathNode::Stretch => "stretch".to_string(),
-            MathNode::Calc(c) => c.to_css(),
+            MathNode::Calc(c) => css_calculation(c).to_css(),
             MathNode::CalcSize(c) => {
                 let basis = match &c.0 {
                     CalcSizeBasis::Any => "any".to_string(),
                     CalcSizeBasis::Keyword(k) => k.to_string(),
-                    CalcSizeBasis::Length(l) => l.to_css(),
+                    CalcSizeBasis::Length(l) => css_calculation(l).to_css_component(),
                     CalcSizeBasis::Nested(n) => n.to_css(),
                 };
-                format!("calc-size({basis}, {})", c.1.to_css())
+                format!("calc-size({basis}, {})", css_calculation(&c.1).to_css_bare())
             }
             MathNode::Leaf(px, p) if *p == 0.0 => format!("{}px", num(*px)),
             MathNode::Leaf(px, p) if *px == 0.0 => format!("{}%", num(*p)),

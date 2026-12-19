@@ -2693,12 +2693,19 @@ fn unzoom_css(text: &str, zoom: f32) -> String {
     out
 }
 
-/// Computed value of `prop` for a node, as a CSS string.
+/// Resolved CSSOM value of a property for a node, as a CSS string.
 pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
+    style_value(n, prop, ValueStage::Resolved)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ValueStage { Computed, Resolved }
+
+fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     if ZOOM_NESTED.with(|z| z.replace(true)) {
-        return computed_value_inner(n, prop);
+        return computed_value_inner(n, prop, stage);
     }
-    let value = computed_value_inner(n, prop);
+    let value = computed_value_inner(n, prop, stage);
     ZOOM_NESTED.with(|z| z.set(false));
     let value = value?;
     if prop == "zoom" {
@@ -2721,7 +2728,47 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
     })
 }
 
-fn computed_value_inner(n: NodeRef, prop: &str) -> Option<String> {
+/// Typed OM exposes computed box properties. A percentage, auto size,
+/// or template track list remains meaningful without a layout box.
+fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
+    use rabbithole_style::Length;
+    let length = match prop {
+        "width" => &s.width,
+        "height" => &s.height,
+        "min-width" => &s.min_width,
+        "min-height" => &s.min_height,
+        "max-width" if s.max_width.is_auto() => return Some("none".into()),
+        "max-height" if s.max_height.is_auto() => return Some("none".into()),
+        "max-width" => &s.max_width,
+        "max-height" => &s.max_height,
+        "margin-top" => &s.margin.top,
+        "margin-right" => &s.margin.right,
+        "margin-bottom" => &s.margin.bottom,
+        "margin-left" => &s.margin.left,
+        "padding" => return Some(padding_css(s, None)),
+        "padding-top" => &s.padding.top,
+        "padding-right" => &s.padding.right,
+        "padding-bottom" => &s.padding.bottom,
+        "padding-left" => &s.padding.left,
+        "top" => &s.inset.top,
+        "right" => &s.inset.right,
+        "bottom" => &s.inset.bottom,
+        "left" => &s.inset.left,
+        "grid-template-columns" => return Some(grid::computed(&s.grid_template_columns)),
+        "grid-template-rows" => return Some(grid::computed(&s.grid_template_rows)),
+        _ => return None,
+    };
+    if prop.starts_with("padding-") {
+        match length {
+            Length::Percent(v) if *v < 0.0 => return Some("0%".into()),
+            Length::Px(v) if *v < 0.0 => return Some("0px".into()),
+            _ => {}
+        }
+    }
+    Some(position_css(length))
+}
+
+fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let prop = match prop {
         "-webkit-transform" => "transform",
         "-webkit-perspective" => "perspective",
@@ -2768,7 +2815,7 @@ fn computed_value_inner(n: NodeRef, prop: &str) -> Option<String> {
     // writing mode) when they agree.
     if prop.starts_with("border-block") || prop.starts_with("border-inline") {
         if let Some(sides) = border_sides(prop) {
-            let parts: Option<Vec<Vec<String>>> = sides.iter().map(|side| side.iter().map(|l| computed_value(n, l)).collect()).collect();
+            let parts: Option<Vec<Vec<String>>> = sides.iter().map(|side| side.iter().map(|l| computed_value_inner(n, l, stage)).collect()).collect();
             if let Some(parts) = parts {
                 return Some(if parts.windows(2).all(|w| w[0] == w[1]) { parts[0].join(" ") } else { String::new() });
             }
@@ -2776,7 +2823,7 @@ fn computed_value_inner(n: NodeRef, prop: &str) -> Option<String> {
     }
     // Flow-relative box shorthands combine their longhands.
     if let Some(longhands) = box_longhands(prop).filter(|_| prop.contains("-block") || prop.contains("-inline") || matches!(prop, "margin" | "inset" | "border-width" | "border-style")) {
-        let values: Vec<String> = longhands.iter().map(|l| computed_value(n, l)).collect::<Option<_>>()?;
+        let values: Vec<String> = longhands.iter().map(|l| computed_value_inner(n, l, stage)).collect::<Option<_>>()?;
         let texts: Vec<&str> = values.iter().map(String::as_str).collect();
         return Some(combine_box(&texts).unwrap_or_default());
     }
@@ -2788,13 +2835,16 @@ fn computed_value_inner(n: NodeRef, prop: &str) -> Option<String> {
             None => None,
         };
         if let Some(physical) = style.and_then(|s| physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl)) {
-            return computed_value(n, &physical);
+            return computed_value_inner(n, &physical, stage);
         }
     }
     if let Some(frame) = frame_id_of(n.doc) {
         // A same-origin frame's document. Grid templates have a dedicated
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
+        if stage == ValueStage::Computed {
+            if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
+        }
         let s = anchor_style(n,prop,Some(frame),s);
         if let Some(rows) = grid::axis(prop).filter(|_| matches!(s.display, Display::Grid | Display::InlineGrid)) {
             if let Some(tracks) = with_env(|env| env.frame_used_grid_tracks(frame, n.node, rows)) {
@@ -2810,8 +2860,11 @@ fn computed_value_inner(n: NodeRef, prop: &str) -> Option<String> {
     // Style first (cheap: computed on demand when the DOM changed); the
     // layout box only when the value actually depends on it, so scripts
     // that interleave style writes and reads don't force full layouts.
-    let style = with_env(|env| env.computed_style(n.node));
-    let s = anchor_style(n,prop,None,style?);
+    let style = with_env(|env| env.computed_style(n.node))?;
+    if stage == ValueStage::Computed {
+        if let Some(value) = computed_box_value(&style, prop) { return Some(value); }
+    }
+    let s = anchor_style(n,prop,None,style);
     if let Some(value) = resolved_inset(n, &s, prop) { return Some(value); }
     let pct = |l: &rabbithole_style::Length| matches!(l, rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..) | rabbithole_style::Length::Math(_));
     let needs_box = match prop {
@@ -3805,6 +3858,10 @@ pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> 
 
 /// A retained computed declaration observes stylesheet edits in the same task.
 fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property: &str) -> JsResult<Value> {
+    read_style_value(realm, reference, property, ValueStage::Resolved)
+}
+
+fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
     let flush = {
         let host = state();
         let host = host.borrow();
@@ -3831,7 +3888,7 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
             .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
             .or_else(|| computed_value(node, property)),
-        None => computed_value(node, property),
+        None => style_value(node, property, stage),
     };
     Ok(Value::str(&value.unwrap_or_default()))
 }
@@ -3843,15 +3900,16 @@ pub(crate) fn dom_epoch_native(realm: &mut Realm, _: Value, args: &[Value]) -> J
     Ok(Value::Number(crate::host::with_doc(n.doc, |doc| doc.epoch()) as f64))
 }
 
-/// `computedValue(element, property)`: one computed style value, as
-/// `getComputedStyle(element).getPropertyValue(property)` (for the editing
-/// algorithms, which read many).
+/// A single style value without allocating a CSSStyleDeclaration. Typed
+/// OM requests the computed value with the optional third argument.
+/// Editing and observer code use resolved values as in getComputedStyle.
 pub(crate) fn computed_value_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)) else {
         return Err(realm.throw_type_error("computedValue: parameter 1 is not of type 'Element'."));
     };
     let prop = arg_str(realm, args, 1)?;
-    read_computed_value(realm, ComputedReference { node: n, pseudo: None }, &prop)
+    let stage = if args.get(2).is_some_and(|v| realm.to_boolean(v)) { ValueStage::Computed } else { ValueStage::Resolved };
+    read_style_value(realm, ComputedReference { node: n, pseudo: None }, &prop, stage)
 }
 
 /// `exSize(element)`: the x-height of the element's font in px (what an
