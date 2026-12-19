@@ -201,6 +201,19 @@ impl VideoInput {
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            status: Mutex::new(Status::default()),
+            ctl: Mutex::new(Control { playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
+            cv: Condvar::new(),
+            sink: AudioSink::new(),
+            stop: AtomicBool::new(false),
+            source: Mutex::new(None),
+            seek_gen: AtomicU64::new(0),
+            video: Mutex::new(VideoOut::default()),
+        }
+    }
+
     fn status(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -257,16 +270,7 @@ impl Player {
     /// An audio element can play just the soundtrack. A video element
     /// with an unsupported picture track should try its next source.
     pub fn for_element(source: PlayerSource, video_element: bool) -> Player {
-        let shared = Arc::new(Shared {
-            status: Mutex::new(Status::default()),
-            ctl: Mutex::new(Control { playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
-            cv: Condvar::new(),
-            sink: AudioSink::new(),
-            stop: AtomicBool::new(false),
-            source: Mutex::new(None),
-            seek_gen: AtomicU64::new(0),
-            video: Mutex::new(VideoOut::default()),
-        });
+        let shared = Arc::new(Shared::new());
         let s2 = shared.clone();
         // The tab a browser-side decoder is bound to (isolated Android renderer).
         #[cfg(target_os = "android")]
@@ -1101,6 +1105,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
     let mut drained = false;
     // A picture was presented since the last flush.
     let mut presented = false;
+    let mut after_seek = None;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -1166,6 +1171,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         }
         // Next coded frame.
         let input = match &mse {
+            None if after_seek.is_some() => after_seek.take(),
             None => match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(p) => Some(p),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -1199,6 +1205,12 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             continue;
         };
         if input.generation() != gen {
+            // A seek can wake recv_timeout with the first packet of the
+            // new generation. Flush before decoding it, but keep its key
+            // frame. Older generations must still be discarded.
+            if input.generation() == shared.seek_gen.load(Ordering::SeqCst) {
+                after_seek = Some(input);
+            }
             continue;
         }
         let start = crate::video_stats::clock();
