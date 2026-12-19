@@ -6193,6 +6193,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
     }
+    if name == "object-position" {
+        return Some(crate::specified_math::pending_substitution(value) ||
+            props::clip_path::object_position(&values::components(value), &values::calc_context(), WritingMode::HorizontalTb, Direction::Ltr).is_some());
+    }
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
     }

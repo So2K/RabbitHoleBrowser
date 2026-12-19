@@ -1119,6 +1119,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
+        || name == "object-position"
         || rabbithole_style::cascade::integer_validator(name).is_some()
         || wrap_property(name)
         || font_props::handles(name)
@@ -1304,6 +1305,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if name == "object-position" {
+            if wide || rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
+            return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
+                .then(|| shapes::specified_position(&parts));
+        }
         if let Some(valid) = rabbithole_style::cascade::integer_validator(name) {
             if !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
                 if !valid(&parts) {

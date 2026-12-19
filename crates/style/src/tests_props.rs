@@ -2522,3 +2522,14 @@ fn negative_box_literals_are_invalid_but_calculations_clamp_after_substitution()
     assert_eq!(computed.margin.left, Length::Percent(-4.0));
     assert_eq!(one("width:calc(50% - 25px)").width, Length::Calc(-25.0, 50.0));
 }
+
+#[test]
+fn object_position_axis_offsets_survive_until_the_free_space_is_known() {
+    let style = one("object-position:x-start min(25%, 10px) y-end 4px; direction:rtl");
+    let (x, y) = style.object_position;
+    assert_eq!(x.resolve(100.0), Some(90.0));
+    assert_eq!(x.resolve(20.0), Some(15.0));
+    assert_eq!(y.resolve(50.0), Some(46.0));
+    let physical = one("direction:rtl; object-position:left top; object-position:bottom right 5px");
+    assert_eq!(physical.object_position, (Length::Percent(0.0), Length::Percent(0.0)));
+}

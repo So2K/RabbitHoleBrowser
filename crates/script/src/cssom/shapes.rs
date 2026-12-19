@@ -43,9 +43,9 @@ fn arg(c: &[Token]) -> String {
 
 pub(super) fn specified_position(parts: &[&[Token]]) -> String {
     let keyword = |part: &[Token]| ident(part).unwrap_or_default();
-    let mut values: Vec<String> = parts.iter().map(|p| arg(p)).collect();
-    let vertical = |s: &str| matches!(s,"top" | "bottom");
-    let horizontal = |s: &str| matches!(s,"left" | "right");
+    let mut values: Vec<String> = parts.iter().map(|p| ident(p).unwrap_or_else(|| arg(p))).collect();
+    let vertical = |s: &str| matches!(s, "top" | "bottom" | "y-start" | "y-end");
+    let horizontal = |s: &str| matches!(s, "left" | "right" | "x-start" | "x-end");
     match parts {
         [a] if vertical(&keyword(a)) => values.insert(0, "center".into()),
         [_] => values.push("center".into()),
