@@ -1394,3 +1394,13 @@ fn paused_mse_video_shows_its_first_picture() {
         assert!(ok, "{fixture}: the paused video never showed a picture");
     }
 }
+
+#[test]
+fn screen_size_is_the_display_in_css_pixels_rounded_up() {
+    let phone = ViewSize::new(1080, 1800, 2.625).with_screen(1080, 2340);
+    assert_eq!(phone.screen_css(), Some((412.0, 892.0)));
+    let s8 = ViewSize::new(1080, 1700, 3.0).with_screen(1080, 2220);
+    assert_eq!(s8.screen_css(), Some((360.0, 740.0)));
+    assert_eq!(ViewSize::new(1080, 1800, 2.625).screen_css(), None);
+    assert_eq!(ViewSize::new(10, 10, 1.0).with_screen(0, 0).screen, None);
+}

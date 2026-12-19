@@ -661,7 +661,23 @@ impl App {
     pub(crate) fn view_for(&self, idx: usize) -> ViewSize {
         let area = self.chrome().page_area();
         let zoom = self.tabs.get(idx).map(|t| t.zoom).unwrap_or(1.0);
-        ViewSize::new(area.w.max(1.0) as u32, area.h.max(1.0) as u32, self.ui_scale() * zoom)
+        let view = ViewSize::new(area.w.max(1.0) as u32, area.h.max(1.0) as u32, self.ui_scale() * zoom);
+        match self.screen_pixels() {
+            Some((w, h)) => view.with_screen(w, h),
+            None => view,
+        }
+    }
+
+    /// The whole display in device pixels: the full Android window
+    /// (system bars included), or the monitor on desktop.
+    fn screen_pixels(&self) -> Option<(u32, u32)> {
+        #[cfg(target_os = "android")]
+        if self.window.is_some() {
+            let full = self.android_window().full;
+            return (full.width > 0 && full.height > 0).then_some((full.width, full.height));
+        }
+        let size = self.window.as_ref()?.current_monitor()?.size();
+        (size.width > 0 && size.height > 0).then_some((size.width, size.height))
     }
 
     /// Tell a tab's content thread about its view size when it changed.
