@@ -3384,8 +3384,20 @@ impl<'a> Layouter<'a> {
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
-        // The default marker ends with a space of its own font.
-        let gap = if b.marker_raw { 0.0 } else { self.measurer.space_width(font, size) };
+        // A built-in outside bullet sits in a gutter. Use the same
+        // centre for all three shapes, independent of the advance of the
+        // glyph we draw. Text counters end in a space, while author
+        // content already includes its own spacing.
+        use rabbithole_style::ListStyleType;
+        let gap = if b.marker_raw {
+            0.0
+        } else if matches!(b.style.list_style_type, ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square) {
+            let diameter = self.ctx.fonts.line_metrics(font, size).ascent.round() / 3.0;
+            let center = 7.0 + diameter.floor() + diameter.round() / 2.0;
+            center - width / 2.0
+        } else {
+            self.measurer.space_width(font, size)
+        };
         // Next to the first line (which may have been pushed by a float).
         // (An indented first line carries its marker along.)
         let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };
