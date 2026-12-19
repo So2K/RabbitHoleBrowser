@@ -652,7 +652,10 @@ fn script_load_fetches_a_preload_none_video() {
 #[test]
 fn only_audible_media_exempts_a_hidden_document_from_throttling() {
     null_audio();
-    let (mut env, mut host) = setup("<html><body></body></html>");
+    let (mut env, mut host) = setup("<html><body><button id=b>Go</button></body></html>");
+    // Unmuted audio starts only once the user has interacted with the page (as in `autoplay_policy_seek_and_errors`).
+    let button = env.doc.find_element("button").unwrap();
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
     run(&mut env, &mut host, &format!(
         r#"{WAV_JS}
         const a = new Audio();
