@@ -102,3 +102,21 @@ fn feature_queries_enable_implemented_subgrid_projection_and_3d_compositing() {
         CSS.supports('grid-template-rows','subgrid 12px'), getComputedStyle(nested).transformStyle,
         end.getBoundingClientRect().width].join('|')"#), "true|false|preserve-3d|60");
 }
+
+#[test]
+fn grid_repeat_budget_keeps_the_unexpanded_cssom_count() {
+    let mut e = engine();
+    let mut p = load(&mut e, "<div id=g style='display:grid;grid-template-columns:repeat(10001, 1px)'></div>", 500.);
+    let js = r#"
+        const g = document.getElementById('g');
+        const s = getComputedStyle(g);
+        const result = [g.style.gridTemplateColumns, s.gridTemplateColumns.split(' ').length];
+        g.style.display = 'block';
+        result.push(s.gridTemplateColumns);
+        g.style.display = 'grid';
+        g.style.gridTemplateColumns = 'repeat(max(2, 2.5), 1px)';
+        result.push(s.gridTemplateColumns);
+        result.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut p, js), "repeat(10001, 1px)|10000|repeat(10001, 1px)|1px 1px 1px");
+}

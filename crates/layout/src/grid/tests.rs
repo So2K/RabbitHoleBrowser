@@ -201,3 +201,44 @@ fn explicit_minimums_of_items_spanning_flexible_tracks_grow_them_by_flex_factor(
     resolve_intrinsic_tracks(&mut tracks,&[Contribution{start:0,end:2,min:100.,max:100.,auto_min:false,minimum:100.,baseline:None}],0.);
     assert_eq!([tracks[0].base,tracks[1].base],[100.,0.]);
 }
+
+fn named_unit_track(names: Vec<String>) -> TrackListItem {
+    TrackListItem::Track { names, size: TrackSize::Length(Length::Px(1.0)) }
+}
+
+#[test]
+fn grid_repeat_budget_covers_whole_patterns_and_all_repetitions_on_an_axis() {
+    // All requests stay small even if a future regression removes the cap.
+    let pair = TrackListItem::Repeat {
+        count: Some(5_001),
+        auto_fit: false,
+        tracks: vec![named_unit_track(vec![]), named_unit_track(vec![])],
+    };
+    let auto = TrackListItem::Repeat { count: None, auto_fit: false, tracks: vec![named_unit_track(vec![])] };
+    let list = [pair, auto];
+    let expanded = expand_tracks(&list, Some(10_002.0), 0.0);
+    assert_eq!(expanded.tracks.len(), 10_000);
+    assert_eq!(expanded.names.len(), expanded.tracks.len() + 1);
+    assert_eq!(super::auto_repeat_shape(&list), (10_000, 0));
+    assert_eq!(expand_tracks(&list[1..], Some(10_001.0), 0.0).tracks.len(), 10_000);
+    assert_eq!(expand_tracks(&list[1..], Some(9_999.0), 0.0).tracks.len(), 9_999);
+    assert!(super::expand_tracks_sized(&list[1..], None, 0.0, None, Some(0)).tracks.is_empty());
+}
+
+#[test]
+fn grid_repeat_name_budget_accounts_for_leading_and_trailing_names() {
+    let count = 600;
+    let name = "n".repeat(1_000);
+    let list = [TrackListItem::Repeat {
+        count: Some(count),
+        auto_fit: false,
+        tracks: vec![named_unit_track(vec![name.clone()]), TrackListItem::Names(vec![name.clone()])],
+    }];
+    let expanded = expand_tracks(&list, None, 0.0);
+    let limit = 1_000_000 / (2 * (std::mem::size_of::<String>() + name.len()));
+    assert_eq!(expanded.tracks.len(), limit);
+    assert_eq!(expanded.names.first().unwrap(), std::slice::from_ref(&name));
+    assert_eq!(expanded.names.last().unwrap(), std::slice::from_ref(&name));
+    assert_eq!(expanded.names[1], [name.clone(), name]);
+    assert_eq!(super::auto_repeat_shape(&list), (limit, 0));
+}

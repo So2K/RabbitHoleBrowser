@@ -372,15 +372,65 @@ fn repeat_fixed_size_of(t: &Track) -> f32 {
     }
 }
 
+/// Limit repeat() expansion per axis. The specified CSSOM count stays
+/// intact. Both sizing and placement must include the same clipped
+/// repetitions, including any names after the last track.
+#[derive(Default)]
+struct RepeatBudget {
+    tracks: usize,
+    name_bytes: usize,
+}
+
+impl RepeatBudget {
+    // CSS Grid allows a UA limit on large grids. Keep at least 9,999
+    // tracks in either axis, and bound the cost of cloning line names.
+    const TRACKS: usize = 10_000;
+    const NAME_BYTES: usize = 1_000_000;
+
+    fn take(&mut self, pattern: &[TrackListItem], requested: usize) -> usize {
+        let mut tracks = 0;
+        let mut bytes = 0usize;
+        for item in pattern {
+            let names = match item {
+                TrackListItem::Track { names, .. } => {
+                    tracks += 1;
+                    names
+                }
+                TrackListItem::Names(names) => names,
+                TrackListItem::Repeat { .. } | TrackListItem::Subgrid { .. } => return 0,
+            };
+            for name in names {
+                bytes = bytes.saturating_add(std::mem::size_of::<String>()).saturating_add(name.len());
+            }
+        }
+        // Divide before multiplying. Empty or malformed patterns cannot
+        // spend an unbounded iteration count doing no useful work.
+        if tracks == 0 { return 0; }
+        let mut reps = requested.min((Self::TRACKS - self.tracks) / tracks);
+        if bytes != 0 {
+            reps = reps.min((Self::NAME_BYTES - self.name_bytes) / bytes);
+        }
+        self.tracks += reps * tracks;
+        self.name_bytes += reps * bytes;
+        reps
+    }
+}
+
 /// The number of tracks before an automatic repetition, and in one
 /// repetition of it.
 fn auto_repeat_shape(list: &[TrackListItem]) -> (usize, usize) {
+    let mut budget = RepeatBudget::default();
     let mut before = 0;
     for it in list {
         match it {
             TrackListItem::Track { .. } => before += 1,
-            TrackListItem::Repeat { count: Some(n), tracks, .. } => before += (*n).max(1) as usize * tracks.iter().filter(|t| matches!(t, TrackListItem::Track { .. })).count(),
-            TrackListItem::Repeat { count: None, tracks, .. } => return (before, tracks.iter().filter(|t| matches!(t, TrackListItem::Track { .. })).count()),
+            TrackListItem::Repeat { count, tracks, .. } => {
+                let start = budget.tracks;
+                budget.take(tracks, count.unwrap_or(1).max(1) as usize);
+                let added = budget.tracks - start;
+                if count.is_none() { return (before, added); }
+                before += added;
+            }
             _ => {}
         }
     }
@@ -430,6 +480,7 @@ fn expand_tracks_sized(list: &[TrackListItem], avail: Option<f32>, gap: f32, siz
     let mut fixed_sum = 0.0f32;
     let mut fixed_count = 0usize;
     let mut inner_size = 0.0f32;
+    let mut budget = RepeatBudget::default();
     for it in list {
         match it {
             TrackListItem::Track { size, .. } => {
@@ -437,12 +488,12 @@ fn expand_tracks_sized(list: &[TrackListItem], avail: Option<f32>, gap: f32, siz
                 fixed_count += 1;
             }
             TrackListItem::Repeat { count, tracks, .. } => {
-                let n = count.map(|n| n.max(1) as usize);
-                for _ in 0..n.unwrap_or(1) {
+                let reps = budget.take(tracks, count.unwrap_or(1).max(1) as usize);
+                for _ in 0..reps {
                     for t in tracks {
                         if let TrackListItem::Track { size, .. } = t {
                             let v = next(size);
-                            if n.is_some() {
+                            if count.is_some() {
                                 fixed_sum += v;
                                 fixed_count += 1;
                             } else {
@@ -455,6 +506,7 @@ fn expand_tracks_sized(list: &[TrackListItem], avail: Option<f32>, gap: f32, siz
             _ => {}
         }
     }
+    let mut budget = RepeatBudget::default();
     for item in list {
         match item {
             // An axis without an inherited span uses the standalone fallback.
@@ -478,7 +530,7 @@ fn expand_tracks_sized(list: &[TrackListItem], avail: Option<f32>, gap: f32, siz
                     }
                 };
                 let auto = count.is_none();
-                for _ in 0..reps {
+                for _ in 0..budget.take(inner, reps) {
                     for t in inner {
                         match t {
                             TrackListItem::Track { names: pre, size } => push_track(&mut tracks, &mut names, pre, size, auto && *auto_fit),
