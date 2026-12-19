@@ -194,7 +194,7 @@ impl ScriptOutcome {
     }
 }
 
-std::thread_local! {
+rabbithole_tls::thread_local! {
     /// Bitmask of the mouse buttons held down (`MouseEvent.buttons`).
     static PRESSED_BUTTONS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
