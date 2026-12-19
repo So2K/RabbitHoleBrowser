@@ -236,13 +236,25 @@ pub fn spawn_tiles(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJo
 /// [`spawn_tiles`] that calls `notify` once, after the last tile that was
 /// not cancelled has been rastered.
 pub fn spawn_tiles_notify(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJob>, notify: Option<BatchNotify>) -> TileBatch {
+    spawn_tiles_inner(pool, source, jobs, notify, None)
+}
+
+/// [`spawn_tiles_notify`] that calls `notify` after every tile instead of once at the
+/// end, so its owner can take tiles in as they finish (it decides how often to act:
+/// `notify` runs on the pool thread that rastered the tile; the second argument is
+/// `true` for the last tile of the batch, which must not be skipped).
+pub fn spawn_tiles_progress(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJob>, notify: Arc<dyn Fn(bool) + Send + Sync>) -> TileBatch {
+    spawn_tiles_inner(pool, source, jobs, None, Some(notify))
+}
+
+fn spawn_tiles_inner(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec<TileJob>, notify: Option<BatchNotify>, progress: Option<Arc<dyn Fn(bool) + Send + Sync>>) -> TileBatch {
     let group = pool.group();
     let results = Arc::new(Mutex::new(Vec::with_capacity(jobs.len())));
     let cancelled = Arc::new(AtomicBool::new(false));
     let left = Arc::new(std::sync::atomic::AtomicUsize::new(jobs.len()));
     for (i, job) in jobs.iter().enumerate() {
         let (src, results, cancelled, rect) = (Arc::clone(&source), Arc::clone(&results), Arc::clone(&cancelled), job.rect);
-        let (left, notify) = (Arc::clone(&left), notify.clone());
+        let (left, notify, progress) = (Arc::clone(&left), notify.clone(), progress.clone());
         group.spawn(job.priority, move || {
             if cancelled.load(Ordering::Relaxed) {
                 return;
@@ -250,7 +262,11 @@ pub fn spawn_tiles_notify(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec
             // A panic leaves no pixels: `take_done` rasters that tile again on the caller's thread.
             let pixels = catch_unwind(AssertUnwindSafe(|| raster_pixels(&src.items, Some(&src.index), rect, &src.view, src.fast.as_ref(), &*src.fonts))).ok();
             results.lock().unwrap_or_else(|e| e.into_inner()).push((i, pixels));
-            if left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let last = left.fetch_sub(1, Ordering::AcqRel) == 1;
+            if let Some(p) = &progress {
+                p(last);
+            }
+            if last {
                 if let Some(n) = &notify {
                     n();
                 }
@@ -495,6 +511,29 @@ mod tests {
         batch.wait_through(Priority::Behind);
         assert_eq!(batch.take_done(&fonts).len(), jobs.len());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_progress_batch_tells_its_owner_after_every_tile_and_marks_the_last() {
+        let _serial = serial();
+        let fonts = FontContext::new();
+        let items = Arc::new(items());
+        let index = Arc::new(ItemIndex::build_items(&items, &[]));
+        let jobs = jobs();
+        let pool = RasterPool::new(2);
+        let source = Arc::new(OwnedSource::prepare(items, index, TileView::new(1.0), &fonts, &jobs));
+        let (calls, lasts) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (c, l) = (Arc::clone(&calls), Arc::clone(&lasts));
+        let mut batch = spawn_tiles_progress(&pool, source, jobs.clone(), Arc::new(move |last| {
+            c.fetch_add(1, Ordering::SeqCst);
+            if last {
+                l.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        batch.wait_through(Priority::Behind);
+        assert_eq!(batch.take_done(&fonts).len(), jobs.len());
+        assert_eq!(calls.load(Ordering::SeqCst), jobs.len());
+        assert_eq!(lasts.load(Ordering::SeqCst), 1);
     }
 
     /// A smooth image drawn smaller than it is: the quicker bilinear scaling and the exact one differ.
