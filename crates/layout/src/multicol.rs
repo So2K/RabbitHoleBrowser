@@ -750,6 +750,25 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         budget -= 1;
         offsets[i] = off;
         placed_at[i] = placed;
+        // A natural boundary, without any overflow, can also separate
+        // siblings that requested to stay together. If moving the
+        // predecessor costs an extra column, balancing can instead
+        // grow the column by the amount needed to fit the next box.
+        let avoid = match evs[i] {
+            Ev::Start { top, h, forced: false, avoid_before: true, prev, .. } => Some((top, h, prev)),
+            Ev::Leaf { top, bottom, forced: false, avoid_before: true, prev, .. } => Some((top, bottom - top, prev)),
+            _ => None,
+        };
+        if let Some((top, h, prev)) = avoid.filter(|_| force_at == usize::MAX) {
+            let t = top + off;
+            if h > EPS && at_column_start(g, t) {
+                if let Some(j) = earlier_break(&pos, g, true, prev).filter(|&j| j >= a && g.col(pos[j]) + 1 == g.col(t)) {
+                    shortfall = shortfall.min(h);
+                    backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
+                    continue;
+                }
+            }
+        }
         match evs[i] {
             Ev::Span { .. } => {}
             Ev::End { bottom, edge: true, last } if last != NONE && force_at == usize::MAX => {
@@ -1064,8 +1083,16 @@ impl Mover<'_> {
     /// An absolutely positioned box whose containing block is inside the
     /// flow is fragmented by the columns where it lies (CSS Fragmentation
     /// 3 §4.1: no content moves past breaks inside it).
-    fn move_abs(&mut self, c: &mut LayoutBox) {
-        if self.positioned == 0 || c.fixed || c.style.position == rabbithole_style::Position::Fixed {
+    fn move_abs(&mut self, c: &mut LayoutBox, overflow: Option<usize>) {
+        if c.fixed || c.style.position == rabbithole_style::Position::Fixed {
+            return;
+        }
+        if self.positioned == 0 {
+            // The outside containing block lays out its descendants
+            // later. Move just the static position of the placeholder.
+            let k = self.lock.or(overflow).unwrap_or_else(|| self.g.col(c.static_pos.1 + self.off));
+            c.static_pos.0 += self.g.dx(k);
+            c.static_pos.1 += self.off + self.g.dy(k);
             return;
         }
         let start = c.rect.y + self.off;
@@ -1103,7 +1130,7 @@ impl Mover<'_> {
         for c in &mut b.children {
             if c.flow == Flow::Absolute {
                 c.translate(-dx, -dy);
-                self.move_abs(c);
+                self.move_abs(c, None);
             } else if !crate::block::contains_positioned(&c.style) {
                 self.reposition_abs(c, dx, dy);
             }
@@ -1137,7 +1164,7 @@ impl Mover<'_> {
         }
         for c in &mut b.children {
             if c.flow == Flow::Absolute {
-                self.move_abs(c);
+                self.move_abs(c, None);
             }
         }
     }
@@ -1156,13 +1183,17 @@ impl Mover<'_> {
     }
 
     fn block(&mut self, b: &mut LayoutBox) {
+        let mut overflow = None;
         for i in child_order(b) {
             let c = &mut b.children[i];
             if c.clamped || crate::table::is_column(c) {
                 continue;
             }
+            if c.flow == Flow::InFlow {
+                overflow = None;
+            }
             match c.flow {
-                Flow::Absolute => self.move_abs(c),
+                Flow::Absolute => self.move_abs(c, overflow),
                 Flow::FloatLeft | Flow::FloatRight => self.float(c),
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
                     let at = self.i;
@@ -1175,6 +1206,13 @@ impl Mover<'_> {
                 Flow::InFlow if c.column_rows().is_some() => self.rows(c),
                 Flow::InFlow => {
                     self.next();
+                    // A monolithic leaf taller than a column overflows
+                    // that column. Its trailing static placeholders are
+                    // there too, before the next in-flow box advances.
+                    let k = self.g.col(c.rect.y + self.off);
+                    if c.rect.h > self.g.height(k) + EPS {
+                        overflow = Some(k);
+                    }
                     let (dx, dy) = self.shift(c.rect.y);
                     self.move_leaf(c, dx, dy);
                 }

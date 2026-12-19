@@ -337,3 +337,61 @@ fn interior_breaks_do_not_propagate_to_the_edges_of_a_flex_container() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 20.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 20.0, 100.0, 15.0));
 }
+
+#[test]
+fn an_avoided_natural_column_boundary_moves_the_preceding_sibling() {
+    // At 100px there is no overflow to trigger a break, but either of
+    // the two siblings can ask to keep the pair in the same column.
+    for (after, before) in [("auto", "avoid"), ("avoid-column", "auto")] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div style="height:25px"></div>
+            <div id=a style="height:75px; break-after:{after}"></div>
+            <div style="display:flex"><div id=b style="height:25px; width:100px; break-before:{before}"></div></div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 100.0, 75.0));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 75.0, 100.0, 25.0));
+    }
+}
+
+#[test]
+fn a_balanced_column_can_grow_to_avoid_a_natural_break() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; width:200px; column-gap:0">
+        <div style="height:25px"></div><div style="height:50px"></div>
+        <div id=b style="height:25px; break-before:avoid"></div>
+        <div id=c style="height:50px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "mc").h, 100.0);
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(0.0, 75.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 0.0, 100.0, 50.0));
+}
+
+#[test]
+fn an_outside_containing_block_uses_the_fragmented_static_position() {
+    // The width and height are definite. Each inset pair can independently
+    // use either the containing block or the placeholder in the next column.
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto; position:relative">
+        <div style="height:25px"></div>
+        <div style="height:20px; break-before:column"></div>
+        <div id=a style="position:absolute; width:20px; height:10px"></div>
+        <div id=b style="position:absolute; top:5px; width:20px; height:10px"></div>
+        <div id=c style="position:absolute; left:5px; width:20px; height:10px"></div>
+        <div id=d style="position:absolute; left:5px; top:5px; width:20px; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(110.0, 20.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 5.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(5.0, 20.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "d"), Rect::new(5.0, 5.0, 20.0, 10.0));
+}
+
+#[test]
+fn a_placeholder_after_a_monolithic_overflow_stays_in_its_column() {
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto; position:relative">
+        <div style="height:150px; contain:size"></div>
+        <div id=a style="position:absolute; top:5px; width:20px; height:10px"></div>
+        <div id=b style="height:25px"></div>
+        <div id=c style="position:absolute; top:5px; width:20px; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 5.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 0.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(110.0, 5.0, 20.0, 10.0));
+}
