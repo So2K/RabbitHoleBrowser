@@ -6,6 +6,78 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.77
+
+Touch input on Android. Pages now receive touch events (`touchstart`,
+`touchmove`, `touchend`, `touchcancel`) and pointer events of type
+`touch`, with implicit pointer capture, the compatibility mouse events and
+`click` after a tap, and `dblclick` after a double tap. The page decides
+who owns a gesture: when it cancels the touch or its `touch-action` rules
+out the direction of the drag, the page keeps the finger and the browser
+does not scroll; otherwise scrolling and flinging work as before. Touches
+reach embedded frames from other sites. `touch-action` is parsed,
+serialized and accepted by `CSS.supports()`.
+
+Web API compatibility: Fetch Metadata headers, popups and their openers,
+Content Security Policy (`script-src-attr`, `wasm-unsafe-eval`, inherited
+policies for local schemes, `javascript:` URLs), IndexedDB, storage,
+the scheduler, console, clipboard and notifications, `IntersectionObserver`
+v2 and `ResizeObserver` fixes, and a new implementation of the WHATWG
+Streams standard. Sandboxed frames without `allow-same-origin` now get their
+own opaque origin: storage and cookies throw, messages carry a null origin,
+requests send `Origin: null`, and the popup, modal and top-navigation sandbox
+flags are enforced. IndexedDB stores `ArrayBuffer` values in a new format; a
+profile opened again with an older version loses those values.
+
+CSS: Media Queries 4 and 5 parsing and evaluation (ranges, calculations,
+viewport units), container queries (name-only and axis selection, `cq`
+units), `@import` with `layer()` and `supports()`, nested cascade layers and
+`@scope` in shadow roots. CSS Fonts: validated `@font-face`,
+`@font-feature-values` and `@font-palette-values`, a reworked `FontFace` and
+`FontFaceSet`, per-platform generic families, and a font budget that fetches
+only the weights a page uses. Anchor positioning gains `position-visibility`
+and correct placement through transforms, scrolling and chains. Also the
+`offset` shorthand, canonical transform serialization, `box-decoration-break:
+clone`, the `white-space-collapse` keywords, `will-change` stacking contexts,
+Typed OM colour values, and DOMMatrix, DOMPoint, DOMRect and DOMQuad
+rewritten to the Geometry specification. The document's scrolling element now
+follows the document mode, and `clientLeft`/`clientTop` report border widths.
+
+GPU composition on Android (experimental, on by default). The page is
+still painted by the CPU in tiles, and the tiles are composed on the GPU
+with OpenGL ES; embedded frames and video are drawn over them as
+CPU-composed patches. If the GPU fails, the browser falls back to the CPU by
+itself. The "GPU compositing" switch in Settings turns it off; `RH_GPU` (on
+Android the `debug.rabbithole.gpu` property) set to 0 or 1 overrides the
+setting. On desktop the GPU presenter exists but stays off by default.
+
+Web Platform Tests, subtests passed in 0.2.76 and 0.2.77 (same machine,
+same WPT checkout, built-in test server, 2026-12-19):
+
+| Area | 0.2.76 | 0.2.77 |
+|---|---|---|
+| css-transforms | 4778 | 5016 |
+| css-conditional | 2260 | 2875 |
+| css-fonts | 6906 | 8381 |
+| css-anchor-position | 13050 | 13126 |
+| cssom-view | 1646 | 1852 |
+| css-typed-om | 11885 | 12131 |
+| fetch/api | 3258 | 3278 |
+| xhr | 1107 | 1125 |
+| content-security-policy | 1899 | 1969 |
+| IndexedDB | 2816 | 3115 |
+| streams | 2049 | 2886 |
+| intersection-observer | 238 | 376 |
+| resize-observer | 92 | 118 |
+| html/browsers/the-window-object | 255 | 632 |
+| pointerevents | 693 | 886 |
+| touch-events | 133 | 819 |
+
+CSS reference tests: 17,453 to 17,468 of 19,627 pass, with no test that
+passed before failing now.
+
+The README has a rendering comparison with Chrome on four public pages.
+
 ## 0.2.76
 
 Tiled rendering is on by default. Pages are painted in tiles, and after a
