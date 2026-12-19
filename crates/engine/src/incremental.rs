@@ -279,6 +279,12 @@ impl IncrementalState {
     /// display list is out of date.
     pub(crate) fn style_patched_paint_only(&mut self) {
         self.dl_dirty = true;
+        self.style_patched_image_only();
+    }
+
+    /// The pending raster will replace the old image in the display list
+    /// at presentation. Its geometry and hit-test root have not moved.
+    pub(crate) fn style_patched_image_only(&mut self) {
         self.stats.style_incremental += 1;
         self.stats.paint_only_patches += 1;
         self.clear_rects();
@@ -1599,9 +1605,11 @@ fn collect_containers(
 /// `<svg>` drawing).
 /// An animation changed the style of `node`: when it is inside a rendered
 /// inline `<svg>`, draw that one again when the page is presented.
-pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) {
+/// Return whether the change is internal to a replaced image. The root
+/// itself can also affect the surrounding boxes.
+pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
     if page.incr.inline_svgs.is_empty() || !in_svg(&page.doc, node) {
-        return;
+        return false;
     }
     let mut top = None;
     let mut cur = Some(node);
@@ -1611,18 +1619,18 @@ pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) {
         }
         cur = page.doc.parent(c);
     }
-    let Some(t) = top.filter(|t| page.incr.inline_svgs.contains(t)) else { return };
+    let Some(t) = top.filter(|t| page.incr.inline_svgs.contains(t)) else { return false };
     let Page { images, incr, .. } = page;
-    let Some(svg) = incr.svg_trees.get_mut(&t) else { return };
+    let Some(svg) = incr.svg_trees.get_mut(&t) else { return false };
     svg.tree = None;
     match incr.pending_svgs.iter_mut().find(|p| p.node == t && images.get(&t).is_some_and(|i| Arc::ptr_eq(i, &p.placeholder))) {
         Some(p) => p.tree = None,
         None => {
-            if let Some(image) = images.get(&t) {
-                incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
-            }
+            let Some(image) = images.get(&t) else { return false };
+            incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
         }
     }
+    node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
 }
 
 fn in_svg(doc: &Document, n: NodeId) -> bool {

@@ -86,3 +86,71 @@ fn moving_an_anchor_or_its_ancestor_needs_layout_even_inside_the_parent() {
         assert_eq!(page.layout.patch_paint_style(&page.doc, node, &next), can_patch, "anchor on {selector}");
     }
 }
+
+#[test]
+fn a_transform_inside_a_parent_below_the_viewport_can_repaint_without_layout() {
+    use rabbithole_engine::style::{Length, TransformOp};
+    use std::rc::Rc;
+    for (extra, dx, can_patch) in [
+        ("", 40.0, true),
+        ("", 260.0, false),
+        ("aside{transform:translateX(220px)}", 40.0, false),
+        ("aside{margin-left:220px}", 40.0, false),
+        ("article{display:flex}section{flex:none;margin-right:-185px}", 40.0, false),
+    ] {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}div{{height:900px}}article{{height:0}}\
+            section{{width:300px;height:180px}}main,aside{{width:80px;height:80px}}\
+            main{{transform:translateX(0)}}{extra}</style>\
+            <div></div><article><section><main><aside></aside></main></section></article>"
+        );
+        let mut e = Engine::new_bundled_fonts_only();
+        let mut p = e.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
+        let node = p.doc.find_element("main").unwrap();
+        let mut next = p.styles.get(node).unwrap().clone();
+        Rc::make_mut(&mut next).transform = vec![TransformOp::Translate(Length::Px(dx), Length::Px(0.0))];
+        let before = p.layout.box_of(&p.doc, node).unwrap().style.clone();
+        let accepted = p.layout.patch_paint_style(&p.doc, node, &next);
+        assert_eq!(accepted, can_patch, "shift {dx} with {extra}");
+        let after = p.layout.box_of(&p.doc, node).unwrap();
+        assert!(Rc::ptr_eq(&after.style, if accepted { &next } else { &before }));
+    }
+}
+
+#[test]
+fn a_distant_animated_element_matches_full_layout_after_scrolling_to_it() {
+    let html = "<!doctype html><style>body{margin:0}header{height:900px}section{height:0}\
+        article{width:300px;height:180px;padding:8px;overflow:auto}main{width:60px;height:60px;\
+        animation:slide 60s linear infinite;background:red}aside{width:60px;height:40px;background:blue}\
+        @keyframes slide{from{transform:translateX(1px)}to{transform:translateX(201px)}}\
+        </style><header></header><section><article><main><aside></aside></main></article></section>";
+    let mut e = Engine::new_bundled_fonts_only();
+    let mut p = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
+    let parent = p.doc.find_element("article").unwrap();
+    let extent = |p: &rabbithole_engine::Page| {
+        let b = p.layout.box_of(&p.doc, parent).unwrap();
+        (b.scroll_width, b.scroll_height)
+    };
+    e.tick(&mut p);
+    e.present(&mut p);
+    let initial = extent(&p);
+    for _ in 0..4 {
+        let before = p.incr.stats.paint_only_patches;
+        e.start -= Duration::from_secs(10);
+        e.tick(&mut p);
+        e.present(&mut p);
+        if std::env::var("RH_NO_PAINT_PATCH").as_deref() != Ok("1") {
+            assert!(p.incr.stats.paint_only_patches > before);
+        }
+        let mut frame = Canvas::new(600, 400);
+        e.render(&p, &mut frame, 0.0, 900.0);
+        assert!(frame.data.iter().any(|&v| v != frame.data[0]));
+        assert_eq!(extent(&p), initial);
+        p.incr.invalidate_layout();
+        e.present(&mut p);
+        let mut fresh = Canvas::new(600, 400);
+        e.render(&p, &mut fresh, 0.0, 900.0);
+        assert!(frame.data == fresh.data);
+        assert_eq!(extent(&p), initial);
+    }
+}
