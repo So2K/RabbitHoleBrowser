@@ -115,3 +115,25 @@ fn raster_fonts_are_send_and_sync() {
     fn check<T: Send + Sync>() {}
     check::<RasterFonts>();
 }
+
+#[test]
+fn glyphs_align_when_the_layer_starts_half_a_pixel_below_the_baseline() {
+    let fc = FontContext::new();
+    let font = fc.select(Family::Sans, 400, false);
+    let render = |height, y, oblique| {
+        let mut c = Canvas::new(100, height);
+        c.clear(Color::WHITE);
+        c.draw_text_ext(&fc, font, 32.0, "gyp", 10.0, y, Color::BLACK, 0.0, false, oblique);
+        c
+    };
+    for oblique in [false, true] {
+        let full = render(48, 31.5, oblique);
+        let clipped = render(16, -0.5, oblique);
+        let expected = &full.data[32 * 100..];
+        assert!(expected.iter().any(|&p| p != full.data[0]));
+        assert!(expected == clipped.data, "different descenders with oblique={oblique}");
+        let scrolled = render(48, 31.5 - 1.0 / 16384.0, oblique);
+        assert!(full.data == scrolled.data, "fractional scale moved glyphs with oblique={oblique}");
+        assert!(full.data != render(48, 31.48, oblique).data);
+    }
+}

@@ -97,6 +97,31 @@ pub(crate) struct TextMetrics {
     pub size: f32,
 }
 
+/// Split an explicit line height around the rounded font metrics. The
+/// smaller half of the leading goes above the alphabetic baseline, even
+/// when negative. Keep the line advance exact.
+fn line_extents(m: rabbithole_gfx::font::LineMetrics, height: Option<f32>, central: bool) -> (f32, f32) {
+    if let Some(h) = height.filter(|_| !central) {
+        let above = ((h + m.ascent.round() - m.descent.round()) * 0.5).floor();
+        return (above, h - above);
+    }
+    // Normal line spacing and runs aligned on a central baseline retain
+    // the fractional centre of the font box.
+    let h = height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
+    let half = (h - (m.ascent + m.descent)) * 0.5;
+    (m.ascent + half, m.descent + half)
+}
+
+#[test]
+fn normal_and_central_lines_keep_the_fractional_font_centre() {
+    let m = rabbithole_gfx::font::LineMetrics { ascent: 13.75, descent: 3.5, line_gap: 0.0 };
+    for (height, central) in [(Some(15.0), true), (None, false)] {
+        let (above, below) = line_extents(m, height, central);
+        assert_eq!(above + below, height.unwrap_or(18.0));
+        assert_eq!(above - below, m.ascent - m.descent);
+    }
+}
+
 pub(crate) fn item_style<'b>(items: &'b [InlineItem], container: &'b Rc<ComputedStyle>, idx: usize) -> &'b Rc<ComputedStyle> {
     if idx == MARKER_ITEM {
         return container;
@@ -468,17 +493,16 @@ impl<'a> Layouter<'a> {
         let font = self.font_for(style);
         let size = style.font_size;
         let m = self.ctx.fonts.line_metrics(font, size);
-        let lh = if style.line_height_tight {
-            m.ascent + m.descent
+        let (above, below) = if style.line_height_tight {
+            (m.ascent, m.descent)
         } else {
-            style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m))
+            line_extents(m, style.line_height, style.central_baseline())
         };
-        let half = (lh - (m.ascent + m.descent)) / 2.0;
         TextMetrics {
             asc: m.ascent,
             desc: m.descent,
-            above: m.ascent + half,
-            below: m.descent + half,
+            above,
+            below,
             font,
             size,
         }
@@ -1302,8 +1326,8 @@ fn fallback_extents(memo: &mut Vec<u8>, lay: &Layouter, items: &[InlineItem], cs
     let mut out: Option<(f32, f32)> = None;
     for ff in lay.ctx.fonts.fallback_faces(tm.font, text) {
         let m = lay.ctx.fonts.metrics(ff, tm.size);
-        let half = (rabbithole_gfx::font::normal_line_height(m) - (m.ascent + m.descent)) / 2.0;
-        let (fa, fd) = (m.ascent + half + shift, m.descent + half - shift);
+        let (above, below) = line_extents(m, None, false);
+        let (fa, fd) = (above + shift, below - shift);
         out = Some(out.map_or((fa, fd), |(a, d)| (a.max(fa), d.max(fd))));
     }
     out

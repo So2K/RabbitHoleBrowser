@@ -93,6 +93,16 @@ pub fn text_runs(text: &str, small_caps: bool) -> Vec<(String, f32)> {
     runs
 }
 
+// Tiled scrollers can carry an integer scroll in the layer origin or
+// in the transformed text position. At fractional scale the two paths
+// differ by a few float ulps. Use the same 1/64 px grid as transformed
+// glyphs, rounding half-pixel ties upwards even above the layer origin.
+#[inline]
+fn snap_baseline(y: f32) -> i32 {
+    let subpixel = (y as f64 * 64.0 + 0.5).floor();
+    ((subpixel + 32.0) / 64.0).floor() as i32
+}
+
 impl Canvas {
     // ------------------------------------------------------------ transforms
 
@@ -634,7 +644,7 @@ impl Canvas {
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
         let mut mask = Mask { x0, y0, width: w as u32, height: h as u32, data: vec![0; w * h] };
-        let baseline = (origin.y as f64 + 0.5).floor() as i32;
+        let baseline = snap_baseline(origin.y);
         for g in &glyphs {
             if g.glyph == ZERO_WIDTH_GLYPH {
                 continue;
@@ -720,12 +730,12 @@ impl Canvas {
                         let bm = fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter);
                         if !bm.is_empty() {
                             let base_x = gx.floor() as i32 + bm.left;
-                            let base_y = (so.y - g.dy).round() as i32 - bm.top;
+                            let base_y = snap_baseline(so.y - g.dy) - bm.top;
                             if shear == 0.0 {
                                 self.draw_glyph(&bm, base_x - ox, base_y - oy, color);
                             } else {
                                 // Shear around the baseline: x += (baseline - y) * shear
-                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (so.y.round() - base_y as f32), base_y as f32];
+                                let mm = [1.0, 0.0, -shear, 1.0, base_x as f32 + shear * (snap_baseline(so.y) as f32 - base_y as f32), base_y as f32];
                                 self.blit_mask_affine(&bm.coverage, bm.width, bm.height, &mm, color);
                             }
                         }

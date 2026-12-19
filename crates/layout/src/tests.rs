@@ -110,6 +110,28 @@ fn text_of(b: &LayoutBox) -> String {
 }
 
 #[test]
+fn negative_leading_keeps_the_baseline_above_the_next_row() {
+    // DejaVu Sans Mono at 15px has rounded ascent/descent 14 and 4.
+    // 15px line height leaves -3px leading, with -2px above the baseline.
+    let fx = Fixture::new("<div>9<br>10</div>", "body{margin:0}div{font:15px/1 'DejaVu Sans Mono'}");
+    let tree = fx.layout();
+    let lines = &fx.find(&tree, "div")[0].lines;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].baseline - lines[0].rect.y, 12.0);
+    assert_eq!(lines[1].baseline - lines[0].baseline, 15.0);
+}
+
+#[test]
+fn fractional_leading_preserves_the_line_advance() {
+    let fx = Fixture::new("<div>9<br>10</div>", "body{margin:0}div{font:15px/18.5px 'DejaVu Sans Mono'}");
+    let tree = fx.layout();
+    let lines = &fx.find(&tree, "div")[0].lines;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].baseline - lines[0].rect.y, 14.0);
+    assert_eq!(lines[1].baseline - lines[0].baseline, 18.5);
+}
+
+#[test]
 fn replaced_boxes_use_their_outer_display_when_joining_lines() {
     for (tag, element) in [("canvas", "<canvas width=4 height=4></canvas>"), ("img", "<img width=4 height=4>")] {
         let html = format!("<!doctype html>{element}{element}");
