@@ -60,7 +60,9 @@
         if (buffer().length >= size()) perf.dispatchEvent(new EventC('resourcetimingbufferfull'));
         const target = buffer();
         while (secondary.length && target.length < size()) target.push(secondary.shift());
-        if (secondary.length === before) break;
+        // A handler may add entries synchronously. Stop unless it freed
+        // more slots than it consumed (Resource Timing, fire a buffer full event).
+        if (secondary.length >= before) break;
       }
       if (secondary.length) dropped(secondary.length);
       secondary = [];

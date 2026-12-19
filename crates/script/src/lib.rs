@@ -1404,6 +1404,19 @@ impl ScriptHost {
     /// [`TICK_SLICE`] of timer work the call yields; timers still due stay
     /// due and run on the next call.
     pub fn run_timers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
+        self.poll_script_fetches();
+        self.run_timers_after_script_poll(env, now_ms)
+    }
+
+    /// Take a snapshot of completed dynamic scripts before the embedder
+    /// drains Resource Timing. Each response is sent after its timing entry.
+    pub fn poll_script_fetches(&mut self) {
+        node::poll_script_fetches(&mut self.state.borrow_mut().pending_script_fetches);
+    }
+
+    /// Like [`Self::run_timers`] after [`Self::poll_script_fetches`]. Responses
+    /// that arrived during this tick wait until their timings can be delivered.
+    pub fn run_timers_after_script_poll(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
         let own = self.enter(env, |realm| {
             let slice_end = std::time::Instant::now() + TICK_SLICE;
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
