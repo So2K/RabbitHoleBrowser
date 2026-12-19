@@ -294,3 +294,24 @@ fn empty_inline_element_contributes_its_line_height() {
     let h = fx.block(&t, "d").rect.h;
     assert!(h > 80.0, "{h}");
 }
+
+#[test]
+fn nowrap_span_keeps_an_atomic_inline_on_its_line() {
+    // `nowrap` on the inline element holding an inline-block stops a line
+    // break before it, including at min-content width.
+    let fx = Fx::new("<div id=d style='width:min-content'><span style='white-space:nowrap'>AAAA<b style='display:inline-block;width:30px;height:10px'></b></span></div><div id=w style='width:min-content'><span>AAAA<b style='display:inline-block;width:30px;height:10px'></b></span></div>");
+    let t = fx.layout();
+    let d = fx.block(&t, "d");
+    assert_eq!(d.lines.len(), 1, "nowrap: one line");
+    assert!(d.rect.w > 30.0 + 20.0, "width {}", d.rect.w);
+    assert_eq!(fx.block(&t, "w").lines.len(), 2, "wrapping holder breaks before the atomic");
+}
+
+#[test]
+fn atomic_opening_a_nowrap_span_may_still_break_before_it() {
+    // The break between two atomics is up to their nearest common ancestor:
+    // here the wrapping block, not the `pre` spans around each of them.
+    let fx = Fx::new("<div id=d style='width:20px'><span style='white-space:pre'><b style='display:inline-block;width:20px;height:10px'></b></span><span style='white-space:pre'><b style='display:inline-block;width:20px;height:10px'></b></span></div>");
+    let t = fx.layout();
+    assert_eq!(fx.block(&t, "d").lines.len(), 2);
+}

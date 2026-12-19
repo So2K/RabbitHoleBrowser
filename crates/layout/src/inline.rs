@@ -778,7 +778,13 @@ impl<'a> Layouter<'a> {
                 InlineItem::Atomic(c) => {
                     // Atomic inlines break on both sides, except next to
                     // glue (GL but NBSP, WJ, ZWJ).
-                    let before = container_wraps && !prev_char.is_some_and(glues_atomic);
+                    // `nowrap` on a span stops the lines breaking around its atomics.
+                    // (The break between two items is up to their nearest common
+                    // ancestor: the holder's parent when the atomic opens it.)
+                    let first_in_holder = matches!((pieces.last(), stack.last()), (Some(Piece::Open(o)), Some(h)) if o == h);
+                    let owner = if first_in_holder { stack.len().checked_sub(2).map(|i| stack[i]) } else { stack.last().copied() };
+                    let holder_wraps = owner.map_or(container_wraps, |o| item_style(items, container, o).white_space.wraps());
+                    let before = holder_wraps && !prev_char.is_some_and(glues_atomic);
                     prev_char = None;
                     space_opp = None;
                     last_char = None;
