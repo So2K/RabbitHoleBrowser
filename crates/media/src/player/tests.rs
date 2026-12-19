@@ -733,3 +733,48 @@ fn leading_audio_can_unblock_a_file_while_the_decoder_needs_more_packets() {
     drop(tx);
     worker.join().unwrap();
 }
+
+#[test]
+fn buffered_av1_picture_is_presented_while_the_next_packet_is_decoding() {
+    // The third packet makes the second picture due, then waits for it.
+    // Presenting only on return from decode() would miss this deadline.
+    struct Burst {
+        shared: Arc<Shared>,
+        presented: std::sync::mpsc::Receiver<()>,
+        observed: Arc<AtomicBool>,
+    }
+    impl crate::video::VideoDecoder for Burst {
+        fn flush(&mut self) {}
+        fn decode(&mut self, _: &[u8], pts: f64) -> Vec<VideoFrame> {
+            if pts == 20.0 {
+                self.shared.ctl().wall_time = 10.0;
+                let done = self.presented.recv_timeout(Duration::from_secs(5)).is_ok();
+                self.observed.store(done, Ordering::SeqCst);
+            }
+            vec![VideoFrame { pts, width: 1, height: 1, rgba: Arc::new(vec![0; 4]), timing: None }]
+        }
+    }
+
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Waiting;
+    let (shown, presented) = std::sync::mpsc::channel();
+    let watch = shared.clone();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if watch.video.lock().unwrap().last_pts == Some(10.0) {
+            let _ = shown.send(());
+        }
+    });
+    p.video_reader().listen(&wake);
+    let observed = Arc::new(AtomicBool::new(false));
+    let decoder = Burst { shared: shared.clone(), presented, observed: observed.clone() };
+    let (tx, rx) = std::sync::mpsc::channel();
+    for pts in [0.0, 10.0, 20.0] {
+        tx.send(VideoInput::Packet(VPacket { pts, dts: pts, key: true, data: Arc::from([]), gen: 0, config: 0, new_cfg: None })).unwrap();
+    }
+    drop(tx);
+    p.play();
+    run_video(&shared, rx, None, Box::new(decoder), ("av1".into(), Vec::new()));
+    assert!(observed.load(Ordering::SeqCst));
+}

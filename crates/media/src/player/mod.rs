@@ -1163,6 +1163,72 @@ fn spawn_video(shared: &Arc<Shared>, mse: Option<MseHandle>, codec: String, conf
     Some(tx)
 }
 
+mod file_av1;
+
+fn present_due(
+    shared: &Shared,
+    queue: &mut VecDeque<VideoFrame>,
+    gen: u64,
+    skip_before: f64,
+    direct: bool,
+    drained: bool,
+    presented: &mut bool,
+) {
+    // Present the latest frame that is due.
+    let t = shared.time();
+    let mut due: Option<VideoFrame> = None;
+    // Paused with nothing on screen for this position (the first picture,
+    // or a seek): show the first picture even when its presentation time
+    // is a composition offset ahead of the clock, as a progressive file
+    // does, instead of leaving the element blank until it plays.
+    // A direct seek starts at an earlier key frame. Keep the latest
+    // preroll picture hidden until another picture or EOF tells us
+    // whether it covers the target. A paused seek must not round up.
+    let preroll = direct && queue.front().is_some_and(|f| f.pts < skip_before);
+    let waiting = preroll && queue.len() == 1 && !drained;
+    // A picture with a future timestamp also releases the clock. It
+    // cannot become due if the player waits for its presentation.
+    if direct && !*presented && !waiting && (!queue.is_empty() || drained) {
+        shared.start_file_clock(gen);
+    }
+    let playing = shared.ctl().playing;
+    let slack = if preroll || (direct && *presented && !playing) {
+        0.0
+    } else if !*presented && !playing {
+        0.25
+    } else {
+        0.005
+    };
+    while !waiting && queue.front().is_some_and(|f| f.pts <= t + slack) {
+        if due.as_ref().is_some_and(|f| f.pts >= skip_before || !direct) {
+            shared.video.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
+            crate::perf::add(crate::perf::Counter::LateDrops, 1);
+        }
+        due = queue.pop_front();
+    }
+    if let Some(f) = due {
+        let mut v = shared.video.lock().unwrap_or_else(|e| e.into_inner());
+        if v.unread && v.frame.is_some() {
+            crate::perf::add(crate::perf::Counter::Overwritten, 1);
+        }
+        if let Some(prev) = v.last_pts.filter(|p| f.pts > *p && f.pts - *p < 1.0) {
+            crate::perf::add(crate::perf::Counter::PtsGaps, 1);
+            crate::perf::add(crate::perf::Counter::PtsGapUs, ((f.pts - prev) * 1e6) as u64);
+        }
+        v.last_pts = Some(f.pts);
+        v.unread = true;
+        v.frame = Some(f);
+        v.serial += 1;
+        v.shown += 1;
+        crate::perf::add(crate::perf::Counter::Shown, 1);
+        v.generation = gen;
+        *presented = true;
+        let wake = v.wake.as_ref().and_then(Weak::upgrade);
+        drop(v);
+        if let Some(wake) = wake { wake(); }
+    }
+}
+
 fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Option<MseHandle>, mut dec: Box<dyn crate::video::VideoDecoder>, mut built: (String, Vec<u8>)) {
     let mut decode_work = Duration::ZERO;
     let mut frame_bytes = crate::perf::FrameBytes::default();
@@ -1178,6 +1244,10 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
     // A picture was presented since the last flush.
     let mut presented = false;
     let mut after_seek = None;
+    let direct_av1 = mse.is_none() && built.0 == "av1";
+    let worker = std::cell::LazyCell::new(file_av1::Worker::new);
+    let mut peak = Duration::ZERO;
+    let mut prefill = false;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return;
@@ -1195,65 +1265,27 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             next_dts = None;
             drained = false;
             presented = false;
-        }
-        // Present the latest frame that is due.
-        let t = shared.time();
-        let mut due: Option<VideoFrame> = None;
-        // Paused with nothing on screen for this position (the first picture,
-        // or a seek): show the first picture even when its presentation time
-        // is a composition offset ahead of the clock, as a progressive file
-        // does, instead of leaving the element blank until it plays.
-        // A direct seek starts at an earlier key frame. Keep the latest
-        // preroll picture hidden until another picture or EOF tells us
-        // whether it covers the target. A paused seek must not round up.
-        let preroll = mse.is_none() && queue.front().is_some_and(|f| f.pts < skip_before);
-        let waiting = preroll && queue.len() == 1 && !drained;
-        // A picture with a future timestamp also releases the clock. It
-        // cannot become due if the player waits for its presentation.
-        if mse.is_none() && !presented && !waiting && (!queue.is_empty() || drained) {
-            shared.start_file_clock(gen);
+            // An AV1 temporal unit may contain several invisible reference
+            // frames. Buffer the first two pictures before starting the clock.
+            prefill = direct_av1;
         }
         let playing = shared.ctl().playing;
-        let slack = if preroll || (mse.is_none() && presented && !playing) {
-            0.0
-        } else if !presented && !playing {
-            0.25
-        } else {
-            0.005
-        };
-        while !waiting && queue.front().is_some_and(|f| f.pts <= t + slack) {
-            if due.as_ref().is_some_and(|f| f.pts >= skip_before || mse.is_some()) {
-                shared.video.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
-                crate::perf::add(crate::perf::Counter::LateDrops, 1);
-            }
-            due = queue.pop_front();
+        if prefill && (drained || queue.len() >= 2 || (!playing && !queue.is_empty())) {
+            prefill = false;
         }
-        if let Some(f) = due {
-            let mut v = shared.video.lock().unwrap_or_else(|e| e.into_inner());
-            if v.unread && v.frame.is_some() {
-                crate::perf::add(crate::perf::Counter::Overwritten, 1);
-            }
-            if let Some(prev) = v.last_pts.filter(|p| f.pts > *p && f.pts - *p < 1.0) {
-                crate::perf::add(crate::perf::Counter::PtsGaps, 1);
-                crate::perf::add(crate::perf::Counter::PtsGapUs, ((f.pts - prev) * 1e6) as u64);
-            }
-            v.last_pts = Some(f.pts);
-            v.unread = true;
-            v.frame = Some(f);
-            v.serial += 1;
-            v.shown += 1;
-            crate::perf::add(crate::perf::Counter::Shown, 1);
-            v.generation = gen;
-            presented = true;
-            let wake = v.wake.as_ref().and_then(Weak::upgrade);
-            drop(v);
-            if let Some(wake) = wake { wake(); }
+        if !prefill {
+            present_due(shared, &mut queue, gen, skip_before, mse.is_none(), drained, &mut presented);
         }
-        // A paused video that shows its picture keeps only the next one: full
-        // size pictures are megabytes each (a parked or paused video holds
-        // little memory; playback restarts from the decoder's position).
+        // Once paused, avoid decoding more pictures if one is waiting.
+        // Keep any previously queued pictures for a gapless resume.
         frame_bytes.set(queue.iter().map(|f| f.rgba.len()).sum());
-        let hold = if presented && !playing { 1 } else { 4 };
+        let hold = if presented && !playing {
+            1
+        } else if direct_av1 && playing {
+            file_av1::lookahead(&queue, peak)
+        } else {
+            4
+        };
         if queue.len() >= hold {
             std::thread::sleep(Duration::from_millis(4));
             continue;
@@ -1267,6 +1299,9 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                     // The file reader stops at AHEAD seconds of queued audio.
                     // If the decoder has consumed all available packets and
                     // needs more, let a leading audio track make progress.
+                    if !queue.is_empty() {
+                        prefill = false;
+                    }
                     if !presented && shared.sink.buffered_secs() > AHEAD {
                         shared.start_file_clock(gen);
                     }
@@ -1345,7 +1380,33 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 if need_key && !pkt.key { continue; }
                 need_key = false;
                 drained = false;
-                dec.decode(&pkt.data, pkt.pts)
+                // Keep paused, preroll and preload work on this thread. A
+                // helper only pays off when a picture could become due.
+                let offload = if direct_av1 && playing && !prefill && !queue.is_empty() { worker.as_ref() } else { None };
+                let began = direct_av1.then(Instant::now);
+                let decoded = if let Some(worker) = offload {
+                    let Some((decoder, frames)) = worker.decode(dec, pkt.data, pkt.pts, || {
+                        if queue.is_empty() || shared.stop.load(Ordering::SeqCst) || shared.seek_gen.load(Ordering::SeqCst) != gen {
+                            return;
+                        }
+                        let n = queue.len();
+                        present_due(shared, &mut queue, gen, skip_before, true, false, &mut presented);
+                        if n != queue.len() {
+                            frame_bytes.set(queue.iter().map(|f| f.rgba.len()).sum());
+                        }
+                    }) else {
+                        shared.fail(ERR_DECODE, "AV1 decoder stopped".into());
+                        return;
+                    };
+                    dec = decoder;
+                    frames
+                } else {
+                    dec.decode(&pkt.data, pkt.pts)
+                };
+                if let Some(start) = began {
+                    peak = peak.max(start.elapsed());
+                }
+                decoded
             }
             VideoInput::End(_) => {
                 if drained { continue; }
