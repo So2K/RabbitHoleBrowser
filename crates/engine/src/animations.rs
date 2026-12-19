@@ -4706,6 +4706,23 @@ mod tests {
     }
 
     #[test]
+    fn text_decoration_lengths_interpolate() {
+        use rabbithole_style::UnderlineOffset as U;
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Px(15.0)), &Val::Uo(U::Px(0.0)), 0.3));
+        assert_eq!(s.text_underline_offset, U::Px(10.5));
+        set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Auto), &Val::Uo(U::Px(4.0)), 0.6));
+        assert_eq!(s.text_underline_offset, U::Px(4.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(2.0), false), &Val::Thick(Some(12.0), false), 0.5));
+        assert_eq!(s.text_decoration_thickness, Some(7.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(None, false), &Val::Thick(Some(12.0), false), 0.5));
+        assert_eq!(s.text_decoration_thickness, Some(12.0));
+        let mut declared = Vec::new();
+        props_declared("text-underline-offset", &mut declared);
+        assert_eq!(declared, vec![Prop::TextUnderlineOffset]);
+    }
+
+    #[test]
     fn filters_pad_accumulate_and_clamp() {
         use rabbithole_style::FilterOp::*;
         // The shorter list takes the identities of the longer one's tail.
