@@ -294,7 +294,7 @@
   // `entries` holds the other types.
   const visible = () => entries.concat(resourceBuffer);
   pm('getEntries', function getEntries() { settleEvents(); return byStart(visible()); }, 0);
-  pm('getEntriesByType', function getEntriesByType(type) { need(1, arguments.length, 'getEntriesByType'); settleEvents(); type = String(type); return byStart(type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type)); }, 1);
+  pm('getEntriesByType', function getEntriesByType(type) { need(1, arguments.length, 'getEntriesByType'); settleEvents(); type = String(type); if (type === 'largest-contentful-paint' || type === 'element') wantPaintTypes(true); return byStart(type === 'resource' ? resourceBuffer.slice() : entries.filter((e) => e.entryType === type)); }, 1);
   pm('getEntriesByName', function getEntriesByName(name, type) { need(1, arguments.length, 'getEntriesByName'); settleEvents(); name = String(name); return byStart(visible().filter((e) => e.name === name && (type === undefined || e.entryType === String(type)))); }, 1);
   const isWindow = !!g.document;
   pm('mark', function mark(name, options) {
@@ -413,6 +413,9 @@
   // Entries dropped from a full buffer, by type.
   let SORTED = null;
   const SUPPORTED_EXTRA = [];
+  // Starts the LCP / Element Timing tracker (assigned by the tracker below).
+  // The tracker stays off until something can observe those entry types.
+  let wantPaintTypes = (sync) => {};
   const allSupported = () => (SUPPORTED_EXTRA.length ? SUPPORTED.concat(SUPPORTED_EXTRA) : SUPPORTED);
   const dropCounts = { resource: 0 };
   const longTasks = [];
@@ -451,6 +454,7 @@
         if (!supported.length) return;
         st.mode = 'multiple';
         st.types = new Set(supported);
+        if (st.types.has('largest-contentful-paint') || st.types.has('element')) wantPaintTypes(false);
         st.threshold = 104;
       } else {
         if (st.mode === 'multiple') throw domError(`${ctx}: This PerformanceObserver has performed observe({entryTypes:...}), therefore it cannot perform observe({type:...})`, 'InvalidModificationError');
@@ -458,6 +462,7 @@
         if (!allSupported().includes(type)) return;
         st.mode = 'single';
         st.types.add(type);
+        if (type === 'largest-contentful-paint' || type === 'element') wantPaintTypes(!!options.buffered);
         if (options.durationThreshold !== undefined) {
           const d = Number(options.durationThreshold);
           if (d !== d) throw new TypeError(`${ctx}: Failed to read the 'durationThreshold' property from 'PerformanceObserverInit': The provided double value is non-finite.`);
@@ -699,7 +704,7 @@
     const TAGGED = /^(img|video|canvas|svg|input|textarea)$/;
     const PASS_ELEMENTS = 1000, PASS_MS = 8;
     const queue = [], queued = new Set();
-    let scheduled = false, lastRun = 0, stopAt = 0, mo = null, started = false, finished = false;
+    let scheduled = false, lastRun = 0, stopAt = 0, mo = null, started = false, finished = false, lcpWanted = false, canRestart = false, inputSeen = false;
     let fpDone = false, fcpDone = false, lcpEnded = false, best = 0, loadRescan = true;
     const waiting = new WeakSet();
     const lcpSeen = new WeakMap(), loadSeen = new WeakMap(), etReported = new WeakMap();
@@ -718,15 +723,15 @@
         else { while (d && d !== n && !d.nextElementSibling) d = d.parentElement; d = d && d !== n ? d.nextElementSibling : null; }
       }
     };
-    const stop = () => { finished = true; queue.length = 0; queued.clear(); if (mo) { mo.disconnect(); mo = null; } };
+    const stop = (restartable) => { finished = true; canRestart = restartable === true; started = false; queue.length = 0; queued.clear(); if (mo) { mo.disconnect(); mo = null; } };
     const emitPaint = (name) => record(entry(PerformancePaintTiming, { name, entryType: 'paint', startTime: frameTime }));
     const run = () => {
       scheduled = false;
       if (finished) return;
       const now = lastRun = frameTime = nativeNow();
       if (document.readyState === 'complete' && !stopAt) { stopAt = now + 30000; if (loadRescan) { loadRescan = false; if (document.body) addTree(document.body, 600); } }
-      if (stopAt && now > stopAt) { stop(); return; }
-      if (stopAt && now > stopAt - 20000) lcpEnded = true;
+      if (stopAt && now > stopAt) { stop(false); return; }
+      lcpEnded = inputSeen || !lcpWanted || !!(stopAt && now > stopAt - 20000);
       if (document.hidden) { return; }
       const root = document.documentElement, body = document.body;
       if (!root || !body) return;
@@ -753,7 +758,7 @@
         queued.delete(el);
         queue[i] = null;
         if (!el.isConnected) continue;
-        const et = el.hasAttribute('elementtiming');
+        const et = lcpWanted && el.hasAttribute('elementtiming');
         const needFcp = !fcpDone && !fcp, needLcp = !lcpEnded;
         if (!needFcp && !needLcp && !et) continue;
         const tn = el.localName;
@@ -848,6 +853,9 @@
           record(entry(LargestContentfulPaint, { name: '', entryType: 'largest-contentful-paint', startTime: frameTime, renderTime: frameTime, loadTime: cand.loadTime, size: cand.size, url: cand.url, element: cand.el, id: cand.el.id }));
         }
       }
+      // Nothing observes LCP or element entries: the tracker ends with the
+      // first contentful paint, and wakes again if one is asked for later.
+      if (fcpDone && !lcpWanted) { stop(true); return; }
       if (queue.length) schedule();
     };
     const schedule = () => {
@@ -872,10 +880,23 @@
       }
       schedule();
     };
-    document.addEventListener('DOMContentLoaded', () => { start(); schedule(); }, { capture: true });
-    g.addEventListener('load', () => { start(); schedule(); }, { capture: true });
-    g.addEventListener('pagehide', stop, { capture: true });
-    for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) lcpEnded = true; }, { capture: true, passive: true });
+    // A page that declares elementtiming attributes can be observed later.
+    const probe = () => { if (!lcpWanted && document.querySelector('[elementtiming]')) wantPaintTypes(false); };
+    document.addEventListener('DOMContentLoaded', () => { probe(); start(); schedule(); }, { capture: true });
+    g.addEventListener('load', () => { probe(); start(); schedule(); }, { capture: true });
+    g.addEventListener('pagehide', () => stop(false), { capture: true });
+    // Called when LCP or element entries are observed or read. A late call
+    // restarts a tracker that ended with the first contentful paint, and with
+    // `sync` runs one bounded catch-up pass so buffered entries exist at once.
+    wantPaintTypes = (sync) => {
+      if (!lcpWanted) {
+        lcpWanted = true;
+        if (finished && canRestart) { finished = false; canRestart = false; stopAt = 0; loadRescan = true; }
+        if (document.readyState !== 'loading') { start(); if (!sync) schedule(); }
+      }
+      if (sync && !finished && started) run();
+    };
+    for (const t of ['keydown', 'mousedown', 'pointerdown', 'wheel', 'touchstart']) g.addEventListener(t, (e) => { if (e.isTrusted) inputSeen = true; }, { capture: true, passive: true });
   }
 
   // --------------------------------------- Layout Instability and Long Tasks
