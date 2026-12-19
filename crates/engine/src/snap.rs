@@ -210,6 +210,10 @@ impl crate::Engine {
                 if !b.scroll_container {
                     return None;
                 }
+                // Areas fragmented into columns are not placed on the scrolling axis yet.
+                if b.style.column_count.is_some() || b.style.column_width.is_some() {
+                    return None;
+                }
                 let p = b.padding_rect();
                 let area = scrolling_area(b);
                 let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
