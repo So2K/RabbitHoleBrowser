@@ -304,7 +304,8 @@ fn throttled_animations_keep_events_promises_and_times() {
         ['animationstart','animationiteration','animationend'].forEach(function(n){m.addEventListener(n,function(e){stamp(n,e.elapsedTime)})});\
         setTimeout(function(){t0=performance.now();m.classList.add('go');var a=m.getAnimations();stamp('count',a.length);\
           a[0].finished.then(function(){stamp('finished')});\
-          setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime))},400);\
+          setTimeout(function(){var b=m.getAnimations();stamp('mid',b.length+'/'+Math.round(b[0].currentTime));\
+            stamp('startTime',Math.round(b[0].startTime-t0))},400);\
           setTimeout(function(){stamp('after',m.getAnimations().length)},1700)},1500);</script></body></html>";
     load(&h, html);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
@@ -326,17 +327,23 @@ fn throttled_animations_keep_events_promises_and_times() {
     let secs = |v: &str| v.parse::<f64>().unwrap_or(-1.0);
     assert!(secs(&start[0].1).abs() < 1e-3 && (secs(&iter[0].1) - 0.6).abs() < 1e-3 && (secs(&end[0].1) - 1.2).abs() < 1e-3, "elapsedTime of the events: {log}");
     assert!((0..=250).contains(&start[0].0), "animationstart at {} ms: {log}", start[0].0);
-    assert!((500..=800).contains(&iter[0].0), "animationiteration at {} ms: {log}", iter[0].0);
-    assert!((1150..=1500).contains(&end[0].0), "animationend at {} ms: {log}", end[0].0);
+    // Adding the class requests a pending animation. Its clock starts on
+    // the first animation frame, which can run late on a busy machine.
+    // Keep the startup deadline separate from the animation deadlines.
+    let start_offset = field("startTime").first().and_then(|v| v.1.parse::<i64>().ok()).unwrap_or(-1);
+    assert!((0..=start[0].0).contains(&start_offset), "animation startTime: {log}");
+    assert!((500..=800).contains(&(iter[0].0 - start_offset)), "animationiteration at {} ms: {log}", iter[0].0 - start_offset);
+    assert!((1150..=1500).contains(&(end[0].0 - start_offset)), "animationend at {} ms: {log}", end[0].0 - start_offset);
     let fin = field("finished");
-    assert!(fin.len() == 1 && (1150..=1500).contains(&fin[0].0), "finished: {log}");
+    assert!(fin.len() == 1 && (1150..=1500).contains(&(fin[0].0 - start_offset)), "finished: {log}");
     let mid = field("mid");
     let mid_time: i64 = mid.first().and_then(|m| m.1.split('/').nth(1)).and_then(|v| v.parse().ok()).unwrap_or(-1);
     // The timeline moves at animation steps, so `currentTime` trails the clock by up to one
     // throttle interval, plus whatever the machine delayed the step by. A script timer that
     // ran late measures that delay (the tests of a run share its cores). Stuck or much slower
     // stepping would trail by the whole 400 ms.
-    let (mid_at, ran_late) = (mid.first().map_or(-1, |m| m.0), mid.first().map_or(0, |m| (m.0 - 400).max(0)));
+    let mid_at = mid.first().map_or(-1, |m| m.0 - start_offset);
+    let ran_late = (mid_at - 400).max(0);
     let lag = mid_at - mid_time;
     let allowed = 100 + ran_late + 150;
     assert!(mid.first().is_some_and(|m| m.1.starts_with("1/")) && mid_time > 0 && (-5..=allowed).contains(&lag), "getAnimations()/currentTime {mid_time} at {mid_at} ms trails by {lag} ms (allowed {allowed}): {log}");
