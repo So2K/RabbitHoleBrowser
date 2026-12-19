@@ -89,8 +89,21 @@ impl FlexRow {
             let item = &b.children[m.item];
             edges.include(item, true);
             edges.include(item, false);
-            if mc::avoids_column_break(item.style.break_inside) || !can_fragment(item) {
-                keep = keep.max(item.rect.bottom() - b.content_rect.y - top);
+            // A break before the first unbreakable child can move
+            // the entire row. Once a margin or padding precedes it,
+            // that break is local to this item instead.
+            let origin = b.content_rect.y + top;
+            let mut first = item;
+            while (first.rect.y - origin).abs() <= EPS {
+                if mc::avoids_column_break(first.style.break_inside) || !can_fragment(first) {
+                    keep = keep.max(first.rect.bottom() - origin);
+                    break;
+                }
+                if first.formatting != Formatting::Block {
+                    break;
+                }
+                let Some(child) = first.children.iter().find(|c| c.flow == Flow::InFlow && !c.clamped) else { break };
+                first = child;
             }
         }
         Self { top, height, edges, keep }
@@ -516,7 +529,7 @@ enum Ev {
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
     /// Restore the common origin of a group of parallel flows.
-    Resume { start: usize, previous: u32, reserve: Option<f32> },
+    Resume { start: usize, previous: u32, reserve: Option<f32>, below: f32 },
     /// End of a row: the greatest displacement of its parallel items.
     Join { last: u32 },
     /// A flex gap, truncated at the first fragmentainer boundary.
@@ -706,7 +719,7 @@ impl Collector {
                     self.end_row(row);
                 }
                 if b.flex_rows().is_empty() {
-                    self.push(Ev::Resume { start, previous: NONE, reserve: None });
+                    self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0 });
                     prev = NONE;
                     previous = BreakBetween::Auto;
                 }
@@ -736,12 +749,13 @@ impl Collector {
                     previous = row.edges.after;
                 }
             }
-            if let Some((_, last)) = &mut current {
+            let c = &b.children[i];
+            if let Some((bottom, last)) = &mut current {
                 let previous = *last;
                 *last = self.evs.len() as u32;
-                self.push(Ev::Resume { start: prev as usize, previous, reserve: stretch.then_some(reserve) });
+                let below = if stretch { 0.0 } else { (*bottom - c.margin_rect().bottom()).max(0.0) };
+                self.push(Ev::Resume { start: prev as usize, previous, reserve: stretch.then_some(reserve), below });
             }
-            let c = &b.children[i];
             if c.clamped || crate::table::is_column(c) {
                 continue;
             }
@@ -793,7 +807,7 @@ impl Collector {
         if let Some(row) = current {
             self.end_row(row);
         } else if b.flex_order().is_some() {
-            self.push(Ev::Resume { start, previous: NONE, reserve: None });
+            self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0 });
         }
         if let Some((top, bottom)) = flex_trailing_margin(b) {
             self.push(Ev::Gap { top, bottom });
@@ -969,6 +983,16 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         // inside the container's padding.)
         at == i && i > a && matches!(evs[i - 1], Ev::Start { edge: true, .. })
     };
+    // A shorter, non-stretched member may move down within its
+    // own row. Only the excess beyond the row end grows the row.
+    let row_end = |member: u32, off: f32, pos: &[f32]| {
+        let at = member as usize;
+        let space = match evs[at] {
+            Ev::Resume { below, .. } => below,
+            _ => 0.0,
+        };
+        (off - space).max(pos[at])
+    };
     while i < b {
         if budget == 0 {
             break;
@@ -998,8 +1022,8 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         match evs[i] {
             Ev::Span { .. } => {}
             Ev::Join { last } => {
-                let amount = pos[last as usize] - off;
-                if amount > 0.0 {
+                let amount = row_end(last, off, &pos) - off;
+                if amount.abs() > EPS {
                     struts[i] += amount;
                     pushes.push((i, i, amount));
                     off += amount;
@@ -1024,7 +1048,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 }
             }
             Ev::Resume { start, previous, .. } => {
-                pos[i] = if previous == NONE { off } else { off.max(pos[previous as usize]) };
+                pos[i] = if previous == NONE { off } else { row_end(previous, off, &pos) };
                 // A break in one flex item cannot move its peers or
                 // grow the definite block size of their container.
                 let base = match evs[start] {

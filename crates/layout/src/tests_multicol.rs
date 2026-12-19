@@ -935,3 +935,43 @@ fn an_external_absolute_uses_the_column_of_its_aligned_static_position() {
         assert_eq!(fx.rect(&tree, "c"), Rect::new(0.0, 15.0, 20.0, 20.0));
     }
 }
+
+#[test]
+fn the_first_unbreakable_piece_of_a_flex_item_can_move_the_row() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:40px"></div>
+            <div id=a style="width:50px"><div style="height:40px; contain:size"></div></div>
+            <div id=b style="width:50px"><div style="height:80px; contain:size"></div></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 50.0, 80.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 50.0, 80.0));
+}
+
+#[test]
+fn a_margin_allows_a_local_break_inside_an_already_started_row() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:50px"></div>
+            <div id=a style="width:50px; height:60px; margin-top:40px; contain:size"></div>
+            <div id=b style="width:50px"></div>
+        </div><div id=c style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 50.0, 60.0));
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(50.0, 50.0, 50.0, 50.0), Rect::new(150.0, 0.0, 50.0, 60.0)]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 60.0, 100.0, 20.0));
+}
+
+#[test]
+fn the_space_below_a_short_item_absorbs_a_local_break() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:50px"></div>
+            <div style="width:50px; height:150px"></div>
+            <div id=a style="width:50px; height:70px; margin-top:40px; contain:size"></div>
+        </div><div id=c style="height:20px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(150.0, 0.0, 50.0, 70.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, 0.0, 100.0, 20.0));
+}
