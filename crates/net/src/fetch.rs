@@ -1575,7 +1575,7 @@ impl Fetcher {
         let mut h: Vec<(String, RequestHeaderValue)> = Vec::with_capacity(20);
         let mode = req.metadata_mode.or_else(|| req.mode.map(|m| m.as_str())).unwrap_or(default_mode(req.dest));
         if self.header_profile == HeaderProfile::Browser {
-            let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+            let brand = crate::ua_hints::default_sec_ch_ua();
             h.push(("sec-ch-ua".into(), brand.into()));
             h.push(("sec-ch-ua-mobile".into(), mobile_hint().into()));
             h.push(("sec-ch-ua-platform".into(), platform_name().into()));
@@ -2519,22 +2519,26 @@ pub fn is_tracker_host(host: &str) -> bool {
     TRACKER_DOMAINS.iter().any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
-/// Chrome major version we present as.
-pub const CHROME_MAJOR: u32 = 142;
+pub use crate::ua_hints::CHROME_MAJOR;
 
 /// RabbitHole's User-Agent: Chrome's for the current OS (the reduced form
 /// Chrome sends, with `Mobile` on Android) followed by a `RabbitHole/`
 /// token, as Chromium-based browsers such as Edge add their own.
 pub fn default_user_agent() -> &'static str {
-    if cfg!(target_os = "android") {
-        concat!("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
-    } else if cfg!(target_os = "windows") {
-        concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
-    } else if cfg!(target_os = "macos") {
-        concat!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
-    } else {
-        concat!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 RabbitHole/", env!("CARGO_PKG_VERSION"))
-    }
+    static UA: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let chrome = crate::ua_hints::chrome_token();
+        let version = env!("CARGO_PKG_VERSION");
+        if cfg!(target_os = "android") {
+            format!("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) {chrome} Mobile Safari/537.36 RabbitHole/{version}")
+        } else if cfg!(target_os = "windows") {
+            format!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) {chrome} Safari/537.36 RabbitHole/{version}")
+        } else if cfg!(target_os = "macos") {
+            format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) {chrome} Safari/537.36 RabbitHole/{version}")
+        } else {
+            format!("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) {chrome} Safari/537.36 RabbitHole/{version}")
+        }
+    });
+    UA.as_str()
 }
 
 /// `Sec-CH-UA-Mobile`.
@@ -2598,7 +2602,7 @@ pub(crate) fn fetch_site(initiator: Option<&Url>, url: &Url) -> &'static str {
 pub fn browser_headers(dest: Destination, method: &str, url: &Url, initiator: Option<&Url>, accept_language: &str) -> Vec<(String, String)> {
     let mut h: Vec<(String, String)> = Vec::with_capacity(12);
     let mut push = |k: &str, v: &str| h.push((k.to_string(), v.to_string()));
-    let brand = format!("\"Chromium\";v=\"{CHROME_MAJOR}\", \"RabbitHole\";v=\"{CHROME_MAJOR}\", \"Not_A Brand\";v=\"99\"");
+    let brand = crate::ua_hints::default_sec_ch_ua();
     push("sec-ch-ua", &brand);
     push("sec-ch-ua-mobile", mobile_hint());
     push("sec-ch-ua-platform", platform_name());

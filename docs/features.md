@@ -77,7 +77,7 @@ under [known limitations](../README.md#known-limitations).
 
 **Networking & the browser**
 
-- Own HTTP/2 (HPACK, flow control) and HTTP/1.1 over rustls, memory + disk HTTP
+- Own HTTP/2 (HPACK, flow control) and HTTP/1.1 over rustls (optionally BoringSSL, feature `tls-boring`), memory + disk HTTP
   cache, cookies with SameSite/partitioning, CORS, gzip/deflate/brotli/zstd,
   WebSocket and EventSource clients.
 - Desktop UI drawn by the engine: tabs (pinning, drag, reopen), omnibox with

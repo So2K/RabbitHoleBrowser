@@ -63,6 +63,51 @@ pub struct StreamPriority {
     pub incremental: bool,
 }
 
+/// The PRIORITY fields of a request HEADERS frame, as Chromium builds its
+/// dependency tree: each new stream depends exclusively on the newest open
+/// stream of the same or a more urgent level (stream 0 when there is none),
+/// so earlier requests of equal or higher priority stay ahead of it. The
+/// weight on the wire is `weight - 1` (RFC 9113 §6.2).
+fn headers_priority(p: StreamPriority, open: impl Iterator<Item = (u32, u8)>) -> (u32, bool, u8) {
+    let mut best: Option<(u8, u32)> = None;
+    for (id, urgency) in open.filter(|&(_, u)| u <= p.urgency) {
+        // Prefer the least urgent qualifying level (closest to ours), then the newest stream in it.
+        if best.map_or(true, |(bu, bid)| urgency > bu || (urgency == bu && id > bid)) {
+            best = Some((urgency, id));
+        }
+    }
+    (best.map_or(0, |(_, id)| id), true, (p.weight.clamp(1, 256) - 1) as u8)
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+
+    fn prio(urgency: u8) -> StreamPriority {
+        StreamPriority { weight: 256, urgency, incremental: false }
+    }
+
+    #[test]
+    fn first_request_is_exclusive_on_stream_zero() {
+        let (dep, exclusive, weight) = headers_priority(prio(0), std::iter::empty());
+        assert_eq!((dep, exclusive, weight), (0, true, 255));
+        let mut out = Vec::new();
+        frame::header_frames(1, b"x", true, 16384, Some((dep, exclusive, weight)), &mut out);
+        // 9-byte frame header, then the dependency with the exclusive bit, then the weight.
+        assert_eq!(&out[9..14], &[0x80, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn later_requests_queue_behind_equal_or_more_urgent_streams() {
+        // Same level: behind the newest one of that level.
+        assert_eq!(headers_priority(prio(2), [(1, 0), (3, 2), (5, 2)].into_iter()).0, 5);
+        // No stream at our level: behind the newest of the closest more urgent level.
+        assert_eq!(headers_priority(prio(3), [(1, 0), (3, 1), (5, 4)].into_iter()).0, 3);
+        // Only less urgent streams open: directly under the root.
+        assert_eq!(headers_priority(prio(0), [(1, 2), (3, 4)].into_iter()).0, 0);
+    }
+}
+
 #[derive(Debug, Default)]
 struct StreamState {
     /// Final response head: status + headers.
@@ -80,6 +125,8 @@ struct StreamState {
     counted: bool,
     /// An extended CONNECT tunnel (see [`H2Conn::open_tunnel`]).
     tunnel: bool,
+    /// RFC 9218 urgency the stream was opened with (for the dependency tree).
+    urgency: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -322,17 +369,16 @@ impl H2Conn {
             let mut w = inner.writer.lock().unwrap();
             id = w.next_id;
             w.next_id += 2;
-            let (max_frame, init_window) = {
+            let (max_frame, prio) = {
                 let mut st = inner.st.lock().unwrap();
                 st.last_opened = id;
+                let prio = priority.map(|p| headers_priority(p, st.streams.iter().filter(|(_, s)| s.counted && !s.tunnel).filter_map(|(&sid, s)| Some((sid, s.urgency?)))));
                 let send_window = st.peer_initial_window;
-                st.streams.insert(id, StreamState { send_window, counted: true, local_closed: !has_body, ..Default::default() });
-                (st.peer_max_frame, send_window)
+                st.streams.insert(id, StreamState { send_window, counted: true, local_closed: !has_body, urgency: priority.map(|p| p.urgency), ..Default::default() });
+                (st.peer_max_frame, prio)
             };
-            let _ = init_window;
             let block = w.encoder.encode_bytes(fields.iter().map(|(name, value)| (name.as_str(), value.as_bytes())));
             let mut out = Vec::with_capacity(block.len() + 32);
-            let prio = priority.map(|p| (0u32, false, (p.weight.clamp(1, 256) - 1) as u8));
             header_frames(id, &block, !has_body, max_frame, prio, &mut out);
             if let Err(e) = inner.send_frames(&out) {
                 drop(w);

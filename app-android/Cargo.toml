@@ -18,6 +18,7 @@ doctest = false
 
 [features]
 default = ["jit"]
+tls-boring = ["rabbithole-net/tls-boring"]
 jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
 
 [target.'cfg(target_os = "android")'.dependencies]

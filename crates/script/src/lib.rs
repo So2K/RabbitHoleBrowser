@@ -191,6 +191,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:media.js", include_str!("js/media.js")),
     ("rabbithole:observable.js", include_str!("js/observable.js")),
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
+    ("rabbithole:chromium.js", include_str!("js/chromium.js")),
 ];
 
 /// Is the document hidden: its tab is in the background, or it is unloading.

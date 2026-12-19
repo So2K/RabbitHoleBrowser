@@ -317,7 +317,7 @@ Keyboard shortcuts, all CLI commands and the MCP tool list are in
 External crates cover platform plumbing, TLS, codecs, font shaping and
 outlines, cryptography and the WebRTC transport, not browser engine
 functionality. The main ones are `winit` and `softbuffer` (window and pixels),
-`rustls`/`ring` and AWS-LC (TLS and cryptography), `rustybuzz` and `fontdue`
+`rustls`/`ring`, optionally BoringSSL, and AWS-LC (TLS and cryptography), `rustybuzz` and `fontdue`
 (shaping and outlines), `rav1d`, `rusty_vp9`, `symphonia`, `opus` and the
 `image` family (media and images), `str0m` (ICE, DTLS, SRTP) and `sctp-proto`
 (data channels, vendored in `vendor/sctp-proto` with a small patch).

@@ -112,3 +112,14 @@ version). RabbitHole uses them under the Creative Commons
 Attribution-ShareAlike 3.0 Unported licence
 (https://creativecommons.org/licenses/by-sa/3.0/); "The EasyList authors
 (https://easylist.to/)" are attributed as the source. See docs/adblock.md.
+
+------------------------------------------------------------------------------
+BoringSSL (linked through the boring and boring-sys crates, crates/net)
+
+When the optional `tls-boring` feature is on, TLS connections use BoringSSL, built from the source that boring-sys bundles
+(https://boringssl.googlesource.com/boringssl). It is unmodified and is
+licensed under the Apache License, Version 2.0; its LICENSE file, shipped in
+that source, also carries the notices for the third-party code it includes
+(for example the OpenSSL, SSLeay and ISC-licensed parts).
+
+Copyright (c) Google Inc. and the BoringSSL authors

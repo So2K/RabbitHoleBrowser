@@ -601,13 +601,13 @@ fn ua_platform() -> &'static str {
     }
 }
 
-/// `[{brand, version}]` in the order of the `Sec-CH-UA` request header.
+/// `[{brand, version}]` in the order of the `Sec-CH-UA` request header
+/// (Chromium's GREASE brand algorithm, shared with the network layer).
 fn ua_brands(realm: &mut Realm, major: &str, full: bool) -> Value {
-    let v = if full { format!("{major}.0.0.0") } else { major.to_string() };
-    let nb = if full { "99.0.0.0" } else { "99" };
+    let m: u32 = major.parse().unwrap_or(rabbithole_net::CHROME_MAJOR);
     let mut list = Vec::new();
-    for (b, ver) in [("Chromium", v.as_str()), ("RabbitHole", v.as_str()), ("Not_A Brand", nb)] {
-        let o = object_from(realm, vec![("brand", Value::str(b)), ("version", Value::str(ver))]);
+    for (b, ver) in rabbithole_net::ua_hints::brand_list(m, rabbithole_net::ua_hints::PRODUCT_BRAND, full) {
+        let o = object_from(realm, vec![("brand", Value::str(&b)), ("version", Value::str(&ver))]);
         list.push(o);
     }
     realm.new_array_value(list)
@@ -668,11 +668,12 @@ fn uad_high_entropy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let mut pairs = uad_low_entropy(realm);
     for h in &hints {
         let v = match h.as_str() {
-            "architecture" => Value::str(if cfg!(target_arch = "aarch64") { "arm" } else { "x86" }),
-            "bitness" => Value::str(if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
-            "model" => Value::str(""),
-            "platformVersion" => Value::str(if cfg!(target_os = "android") { "10.0.0" } else if cfg!(windows) { "10.0.0" } else if cfg!(target_os = "macos") { "10.15.7" } else { "" }),
-            "uaFullVersion" => Value::str(&format!("{major}.0.0.0")),
+            // Chromium on Android reports neither architecture nor bitness.
+            "architecture" => Value::str(if cfg!(target_os = "android") { "" } else if cfg!(target_arch = "aarch64") { "arm" } else { "x86" }),
+            "bitness" => Value::str(if cfg!(target_os = "android") { "" } else if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
+            "model" => Value::str(if cfg!(target_os = "android") { "K" } else { "" }),
+            "platformVersion" => Value::str(if cfg!(target_os = "android") { "10.0.0" } else if cfg!(windows) { "15.0.0" } else if cfg!(target_os = "macos") { "15.0.0" } else { "6.8.0" }),
+            "uaFullVersion" => Value::str(&if major == rabbithole_net::CHROME_MAJOR.to_string() { rabbithole_net::ua_hints::CHROME_FULL_VERSION.to_string() } else { format!("{major}.0.0.0") }),
             "fullVersionList" => ua_brands(realm, &major, true),
             "wow64" => Value::Bool(false),
             "formFactors" => {
@@ -716,7 +717,7 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
         ("vendorSub", Value::str("")),
         ("onLine", Value::Bool(true)),
         ("cookieEnabled", Value::Bool(true)),
-        ("hardwareConcurrency", Value::Number(4.0)),
+        ("hardwareConcurrency", Value::Number(std::thread::available_parallelism().map_or(4, |n| n.get()) as f64)),
         ("maxTouchPoints", Value::Number(if cfg!(target_os = "android") { 5.0 } else { 0.0 })),
         ("doNotTrack", Value::Null),
         ("pdfViewerEnabled", Value::Bool(false)),

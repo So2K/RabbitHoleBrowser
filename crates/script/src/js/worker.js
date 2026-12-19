@@ -53,6 +53,12 @@
     Object.defineProperty(g, name, { value: K, writable: true, configurable: true });
   };
   workerInterface('WorkerNavigator', g.navigator);
+  // WorkerNavigator has no window-only members: navigator.webdriver and
+  // friends are undefined in workers, as in Chromium.
+  {
+    const P = Object.getPrototypeOf(g.navigator);
+    if (P) for (const k of ['webdriver', 'plugins', 'mimeTypes', 'pdfViewerEnabled', 'javaEnabled', 'cookieEnabled', 'doNotTrack', 'maxTouchPoints']) delete P[k];
+  }
   workerInterface('WorkerLocation', g.location);
 
   // ---- members of WorkerGlobalScope (and its WindowOrWorkerGlobalScope
@@ -102,7 +108,7 @@
     'NavigationActivation', 'NavigateEvent', 'NavigationPrecommitController', 'NavigationDestination', 'NavigationCurrentEntryChangeEvent',
     'PopStateEvent', 'HashChangeEvent', 'PageSwapEvent', 'PageRevealEvent', 'PageTransitionEvent', 'BeforeUnloadEvent', 'NotRestoredReasonDetails',
     'NotRestoredReasons', 'DOMParser', 'XMLSerializer', 'Sanitizer', 'Navigator', 'PluginArray', 'MimeTypeArray', 'Plugin', 'MimeType',
-    'Worklet', 'Storage', 'StorageEvent', 'External',
+    'Worklet', 'Storage', 'StorageEvent', 'External', 'chrome', 'speechSynthesis', 'SpeechSynthesis', 'SpeechSynthesisUtterance',
     ...(info.shared ? [] : ['SharedWorkerGlobalScope']), 'SharedWorker',
     ...Object.getOwnPropertyNames(g).filter((k) => /^(HTML|SVG)[A-Za-z]*Element$/.test(k) || k === 'TimeEvent')];
   for (const k of gone) {

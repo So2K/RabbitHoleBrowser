@@ -2642,6 +2642,52 @@ fn platform_apis() {
     );
 }
 
+/// What passive bot checks read in a Chromium-family browser: window.chrome,
+/// consistent Notification / Permissions state, Chromium's Navigator member
+/// order, no Firefox-only members, speechSynthesis, native-looking functions.
+#[test]
+fn chromium_family_surface() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        (async () => {
+          console.log('chrome', typeof chrome, Object.keys(chrome).join(), typeof chrome.runtime, chrome.app.isInstalled, Object.keys(chrome.loadTimes()).length, Object.keys(chrome.csi()).join());
+          console.log('chrome.fn', String(chrome.loadTimes), String(chrome.csi), chrome.app.installState.name);
+          const q = await navigator.permissions.query({ name: 'notifications' });
+          console.log('notif', Notification.permission, q.state);
+          console.log('perm', (await navigator.permissions.query({ name: 'geolocation' })).state, (await navigator.permissions.query({ name: 'clipboard-write' })).state);
+          console.log('request', await Notification.requestPermission(), Notification.permission, (await navigator.permissions.query({ name: 'notifications' })).state);
+          const names = Object.getOwnPropertyNames(Navigator.prototype);
+          console.log('order', names.indexOf('maxTouchPoints') < names.indexOf('userAgent'), names.indexOf('userAgent') < names.indexOf('webdriver'), names.indexOf('webdriver') < names.indexOf('plugins'), 'oscpu' in navigator, 'taintEnabled' in navigator);
+          console.log('nav', navigator.webdriver, navigator.productSub, navigator.pdfViewerEnabled, navigator.plugins.length, navigator.mimeTypes.length);
+          console.log('speech', typeof speechSynthesis, speechSynthesis.getVoices().length, speechSynthesis.speaking, Object.prototype.toString.call(speechSynthesis), new SpeechSynthesisUtterance('hi').text);
+          console.log('misc', fetch.length, Function.prototype.toString.call(speechSynthesis.getVoices), typeof webkitRTCPeerConnection);
+          console.log('now', typeof performance.now());
+          console.log('cores', navigator.hardwareConcurrency >= 1, navigator.deviceMemory);
+          console.log('mm', matchMedia('(prefers-reduced-motion: no-preference)').matches, matchMedia('(prefers-reduced-motion: reduce)').matches, matchMedia('(color-gamut: srgb)').matches);
+          const gl = document.createElement('canvas').getContext('webgl');
+          const ext = gl.getExtension('WEBGL_debug_renderer_info');
+          console.log('gl', gl.getParameter(gl.VENDOR), gl.getParameter(gl.RENDERER), gl.getParameter(ext.UNMASKED_RENDERER_WEBGL).startsWith('ANGLE ('));
+          const w = new Worker(URL.createObjectURL(new Blob(['postMessage([typeof navigator.webdriver, typeof navigator.plugins, typeof navigator.userAgent])'])));
+          console.log('worker', await new Promise((r) => { w.onmessage = (e) => r(e.data.join()); }));
+        })().catch((e) => console.log('ERR ' + e + ' ' + e.stack));
+        "#,
+    );
+    assert_eq!(out[0], "chrome object loadTimes,csi,app undefined false 13 startE,onloadT,pageT,tran");
+    assert_eq!(out[1], "chrome.fn function loadTimes() { [native code] } function csi() { [native code] } installState");
+    assert_eq!(out[2], "notif denied denied");
+    assert_eq!(out[3], "perm denied granted");
+    assert_eq!(out[4], "request denied denied denied");
+    assert_eq!(out[5], "order true true true false false");
+    assert_eq!(out[6], "nav false 20030107 true 5 2");
+    assert_eq!(out[7], "speech object 0 false [object SpeechSynthesis] hi");
+    assert_eq!(out[8], "misc 1 function getVoices() { [native code] } function");
+    assert_eq!(out[10], "cores true 8");
+    assert_eq!(out[11], "mm true false true");
+    assert_eq!(out[12], "gl WebKit WebKit WebGL true");
+    assert_eq!(out[13], "worker undefined,undefined,string");
+}
+
 #[test]
 fn web_locks_reject_conflicting_options_before_touching_queue() {
     let out = logs_of(

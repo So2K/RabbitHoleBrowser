@@ -2,7 +2,7 @@
 //! and text decoding.
 //!
 //! The HTTP stack is our own: HTTP/2 (framing, HPACK, flow control) and
-//! HTTP/1.1 over TCP or TLS (rustls, ALPN `h2`/`http/1.1`), connection
+//! HTTP/1.1 over TCP or TLS (rustls or BoringSSL, ALPN `h2`/`http/1.1`), connection
 //! pooling and per-host limits (`client`), an RFC 9111 HTTP cache in
 //! memory and on disk (`cache`), Fetch-standard CORS / referrer policy /
 //! redirect semantics for scripts (`cors`), plus WebSocket (`websocket`)
@@ -25,11 +25,13 @@ pub mod reporting;
 pub mod mime;
 pub mod h1;
 pub mod h2;
+mod tls;
 pub mod transport;
 pub mod broker;
 pub mod websocket;
 pub mod eventsource;
 mod headers;
+pub mod ua_hints;
 pub mod netlog;
 pub mod robots;
 pub mod blocker;

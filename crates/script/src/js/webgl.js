@@ -573,8 +573,9 @@
       switch (pname) {
         case GL.VERSION: return s.version === 2 ? 'WebGL 2.0 (RabbitHole experimental software subset)' : 'WebGL 1.0 (RabbitHole experimental software subset)';
         case GL.SHADING_LANGUAGE_VERSION: return s.version === 2 ? 'WebGL GLSL ES 3.00 (experimental subset)' : 'WebGL GLSL ES 1.0 (experimental subset)';
-        case GL.VENDOR: return 'RabbitHole'; case GL.RENDERER: return 'RabbitHole software rasterizer (experimental)';
-        case 0x9245: case 0x9246: if (!s.debugInfo) { flag(s, GL.INVALID_ENUM); return null; } return pname === 0x9245 ? 'RabbitHole' : 'RabbitHole software rasterizer (experimental)';
+        // The masked strings every Chromium-family browser returns; the unmasked ones are in ANGLE's format and say what renders.
+        case GL.VENDOR: return 'WebKit'; case GL.RENDERER: return 'WebKit WebGL';
+        case 0x9245: case 0x9246: if (!s.debugInfo) { flag(s, GL.INVALID_ENUM); return null; } return pname === 0x9245 ? 'Google Inc. (RabbitHole)' : 'ANGLE (RabbitHole, RabbitHole Software Rasterizer, Unspecified Version)';
         case GL.SHADER_COMPILER: return true;
         case 0x85B5: if (s.version === 2) return s.currentVAO; flag(s, GL.INVALID_ENUM); return null;
         case 0x8D6B: if (s.version === 2) return 4294967294; flag(s, GL.INVALID_ENUM); return null;

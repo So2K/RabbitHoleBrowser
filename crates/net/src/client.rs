@@ -152,7 +152,7 @@ fn await_response_start(io: &mut io::BufReader<Stream>, token: &CancelToken, lim
     }
     if let Stream::Tls(t) = io.get_mut() {
         // Decrypted bytes the socket no longer shows.
-        if !t.conn.process_new_packets().is_ok_and(|state| state.plaintext_bytes_to_read() == 0) {
+        if t.has_pending() {
             return Ok(());
         }
     }

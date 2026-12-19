@@ -21,6 +21,8 @@ required-features = ["jit"]
 lab-h264 = ["dep:rabbithole-media", "rabbithole-media/lab-h264"]
 # The baseline JavaScript compiler is enabled by default on supported targets.
 default = ["jit"]
+# TLS through BoringSSL configured like Chromium instead of rustls.
+tls-boring = ["rabbithole-net/tls-boring"]
 jit = ["rabbithole-js/jit", "rabbithole-engine/jit", "rabbithole-agent/jit"]
 
 [dependencies]

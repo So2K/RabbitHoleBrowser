@@ -7,18 +7,29 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# TLS through BoringSSL configured like Chromium (Chrome-shaped ClientHello).
+# Off by default: without it the pure-Rust rustls backend is used.
+tls-boring = ["dep:boring", "dep:boring-sys", "dep:foreign-types"]
+
 [dependencies]
 rabbithole-sandbox.workspace = true
 rabbithole-tls.workspace = true
 rabbithole-unicode.workspace = true
 rabbithole-adblock.workspace = true
-# Pure-Rust TLS (ring backend, which builds with zig as C compiler).
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# TLS: rustls on AWS-LC (already built for WebRTC), with the brotli certificate
+# decompressor and the X25519MLKEM768 hybrid, ordered like Chromium (see tls.rs).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "brotli", "std", "tls12", "logging"] }
 webpki-roots = "1"
+# BoringSSL (what Chromium-family browsers ship); certificates are still verified by rustls-webpki.
+boring = { version = "5", optional = true, default-features = false }
+foreign-types = { version = "0.5", optional = true }
+boring-sys = { version = "5", optional = true, default-features = false }
 # Content-Encoding decoders (pure Rust).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli-decompressor = "4"
 ruzstd = "0.8"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 serde_json = "1"

@@ -1,4 +1,4 @@
-//! Connections: DNS (with a small cache), TCP connect, TLS via rustls with
+//! Connections: DNS (with a small cache), TCP connect, TLS (see [`crate::tls`]) with
 //! ALPN, HTTP proxies from the environment, and a thread-safe split of a
 //! TLS stream into independent read/write halves (for HTTP/2 and
 //! WebSocket, where one thread reads while others write).
@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection};
+use crate::tls::{make_configs, Config, Core};
 
 /// Application protocols we offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,24 +21,11 @@ pub enum Alpn {
     Http1,
 }
 
-type TlsConfigs = (Arc<ClientConfig>, Arc<ClientConfig>);
+type TlsConfigs = (Arc<Config>, Arc<Config>);
 static LOOPBACK_TLS: OnceLock<TlsConfigs> = OnceLock::new();
 
-fn make_configs(roots: rustls::RootCertStore) -> TlsConfigs {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut h1 = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("TLS protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    h1.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let mut both = h1.clone();
-    both.alpn_protocols.insert(0, b"h2".to_vec());
-    (Arc::new(both), Arc::new(h1))
-}
-
 /// Install the certificate authority for a local test server. Its chain,
-/// validity interval and server name are verified by rustls as usual.
+/// validity interval and server name are verified as usual.
 pub fn install_loopback_ca(pem: &[u8]) -> io::Result<()> {
     use rustls::pki_types::{pem::PemObject, CertificateDer};
     let cert = CertificateDer::from_pem_slice(pem).map_err(io::Error::other)?;
@@ -72,7 +58,7 @@ fn local_tls_endpoint(host: &str, peer: SocketAddr) -> bool {
     peer.ip().is_loopback() && (crate::cookies::is_loopback_host(host) || is_test_host(host))
 }
 
-fn tls_config(host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<ClientConfig> {
+fn tls_config(host: &str, peer: SocketAddr, alpn: Alpn) -> Arc<Config> {
     static PUBLIC_TLS: OnceLock<TlsConfigs> = OnceLock::new();
     let local = LOOPBACK_TLS.get().filter(|_| local_tls_endpoint(host, peer));
     let (both, h1) = local.unwrap_or_else(|| PUBLIC_TLS.get_or_init(|| {
@@ -341,10 +327,38 @@ fn connect_tunnel(proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io
 
 // --------------------------------------------------------------- stream
 
+/// A TLS connection over a socket: the sans-IO [`Core`] plus the socket
+/// it is pumped through.
+pub struct TlsStream {
+    core: Core,
+    sock: TcpStream,
+    plain: Vec<u8>,
+    pos: usize,
+    out: Vec<u8>,
+}
+
+impl TlsStream {
+    /// Decrypted bytes waiting to be read (the socket no longer shows them).
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pos < self.plain.len() || self.core.has_plain()
+    }
+
+    /// Write the ciphertext the TLS engine has queued.
+    fn flush_out(&mut self) -> io::Result<()> {
+        self.out.clear();
+        self.core.take_out(&mut self.out);
+        if self.out.is_empty() {
+            Ok(())
+        } else {
+            self.sock.write_all(&self.out)
+        }
+    }
+}
+
 /// A connected byte stream (plain TCP or TLS).
 pub enum Stream {
     Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<ClientConnection, TcpStream>>),
+    Tls(Box<TlsStream>),
 }
 
 impl Stream {
@@ -369,12 +383,21 @@ impl Stream {
                 Ok((ReadHalf { shared: shared.clone(), sock: r, plain: Vec::new(), pos: 0, eof: false }, WriteHalf { shared }))
             }
             Stream::Tls(t) => {
-                let rustls::StreamOwned { mut conn, sock } = *t;
-                conn.set_buffer_limit(None);
+                let TlsStream { core, sock, plain, pos, .. } = *t;
                 let r = sock.try_clone()?;
-                let shared = Arc::new(SplitShared { tls: Some(Mutex::new(conn)), wsock: Mutex::new(sock) });
-                Ok((ReadHalf { shared: shared.clone(), sock: r, plain: Vec::new(), pos: 0, eof: false }, WriteHalf { shared }))
+                let shared = Arc::new(SplitShared { tls: Some(Mutex::new(core)), wsock: Mutex::new(sock) });
+                Ok((ReadHalf { shared: shared.clone(), sock: r, plain, pos, eof: false }, WriteHalf { shared }))
             }
+        }
+    }
+}
+
+/// Read from a socket, retrying when a signal interrupts a timed read.
+fn read_retry(sock: &mut TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match sock.read(buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            r => break r,
         }
     }
 }
@@ -382,17 +405,29 @@ impl Stream {
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            // Timed reads are not restarted after a signal handler: retry.
-            Stream::Plain(s) => loop {
-                match s.read(buf) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    r => break r,
+            Stream::Plain(s) => read_retry(s, buf),
+            Stream::Tls(t) => loop {
+                if t.pos < t.plain.len() {
+                    let n = buf.len().min(t.plain.len() - t.pos);
+                    buf[..n].copy_from_slice(&t.plain[t.pos..t.pos + n]);
+                    t.pos += n;
+                    return Ok(n);
                 }
-            },
-            Stream::Tls(t) => match t.read(buf) {
-                // Servers often close without close_notify; treat as EOF.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
-                r => r,
+                t.plain.clear();
+                t.pos = 0;
+                let t = &mut **t;
+                t.core.take_plain(&mut t.plain);
+                if !t.plain.is_empty() {
+                    continue;
+                }
+                // Servers often close without close_notify; that is EOF too.
+                if t.core.peer_closed() {
+                    return Ok(0);
+                }
+                let mut raw = [0u8; 16 * 1024];
+                let n = read_retry(&mut t.sock, &mut raw)?;
+                t.core.feed(&raw[..n], n == 0)?;
+                t.flush_out()?;
             },
         }
     }
@@ -402,13 +437,17 @@ impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             Stream::Plain(s) => s.write(buf),
-            Stream::Tls(t) => t.write(buf),
+            Stream::Tls(t) => {
+                t.core.write_plain(buf)?;
+                t.flush_out()?;
+                Ok(buf.len())
+            }
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Plain(s) => s.flush(),
-            Stream::Tls(t) => t.flush(),
+            Stream::Tls(t) => t.flush_out(),
         }
     }
 }
@@ -438,21 +477,35 @@ pub fn connect(scheme: &str, host: &str, port: u16, alpn: Alpn, timeout: Duratio
     if !secure {
         return Ok(Connected { stream: Stream::Plain(tcp), h2: false, via_proxy });
     }
-    let name_str = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let name = ServerName::try_from(name_str).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    let mut conn = ClientConnection::new(tls_config(host, tcp.peer_addr()?, alpn), name).map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let name = host.trim_start_matches('[').trim_end_matches(']');
+    let mut core = Core::new(&tls_config(host, tcp.peer_addr()?, alpn), name)?;
     let mut tcp = tcp;
-    while conn.is_handshaking() {
-        conn.complete_io(&mut tcp).map_err(|e| io::Error::new(e.kind(), format!("TLS handshake with {host}: {e}")))?;
+    let mut out = Vec::new();
+    let hs = |e: io::Error| io::Error::new(e.kind(), format!("TLS handshake with {host}: {e}"));
+    loop {
+        out.clear();
+        core.take_out(&mut out);
+        if !out.is_empty() {
+            tcp.write_all(&out).map_err(hs)?;
+        }
+        if !core.is_handshaking() {
+            break;
+        }
+        let mut raw = [0u8; 16 * 1024];
+        let n = read_retry(&mut tcp, &mut raw).map_err(hs)?;
+        if n == 0 {
+            return Err(hs(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed during the TLS handshake")));
+        }
+        core.feed(&raw[..n], false).map_err(hs)?;
     }
-    let h2 = conn.alpn_protocol() == Some(b"h2");
-    Ok(Connected { stream: Stream::Tls(Box::new(rustls::StreamOwned::new(conn, tcp))), h2, via_proxy })
+    let h2 = core.is_h2();
+    Ok(Connected { stream: Stream::Tls(Box::new(TlsStream { core, sock: tcp, plain: Vec::new(), pos: 0, out })), h2, via_proxy })
 }
 
 // ---------------------------------------------------------------- split
 
 struct SplitShared {
-    tls: Option<Mutex<ClientConnection>>,
+    tls: Option<Mutex<Core>>,
     /// Socket used for writing; its lock also orders TLS records.
     wsock: Mutex<TcpStream>,
 }
@@ -466,13 +519,11 @@ impl SplitShared {
             Some(tls) => {
                 let mut out = Vec::with_capacity(data.len() + 64);
                 {
-                    let mut conn = tls.lock().unwrap();
+                    let mut core = tls.lock().unwrap();
                     if !data.is_empty() {
-                        conn.writer().write_all(data)?;
+                        core.write_plain(data)?;
                     }
-                    while conn.wants_write() {
-                        conn.write_tls(&mut out)?;
-                    }
+                    core.take_out(&mut out);
                 }
                 sock.write_all(&out)
             }
@@ -528,31 +579,13 @@ impl Read for ReadHalf {
             };
             let mut needs_write = false;
             {
-                let mut conn = tls.lock().unwrap();
-                let mut slice = &raw[..n];
-                if n == 0 {
-                    // TCP EOF: let rustls see it.
-                    let _ = conn.read_tls(&mut slice);
+                let mut core = tls.lock().unwrap();
+                core.feed(&raw[..n], n == 0)?;
+                core.take_plain(&mut self.plain);
+                if core.peer_closed() {
+                    self.eof = true;
                 }
-                loop {
-                    if !slice.is_empty() {
-                        conn.read_tls(&mut slice)?;
-                    }
-                    let state = conn.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                    let avail = state.plaintext_bytes_to_read();
-                    if avail > 0 {
-                        let start = self.plain.len();
-                        self.plain.resize(start + avail, 0);
-                        conn.reader().read_exact(&mut self.plain[start..])?;
-                    }
-                    if state.peer_has_closed() {
-                        self.eof = true;
-                    }
-                    if slice.is_empty() {
-                        break;
-                    }
-                }
-                needs_write = needs_write || conn.wants_write();
+                needs_write = needs_write || core.wants_write();
             }
             if needs_write {
                 // e.g. a TLS 1.3 KeyUpdate response.

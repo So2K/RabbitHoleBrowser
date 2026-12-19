@@ -664,7 +664,6 @@
   setNav('mimeTypes', index(mimes, MimeTypeArray, 'type'));
   setNav('pdfViewerEnabled', true);
   method(g.Navigator, 'javaEnabled', function () { return false; });
-  method(g.Navigator, 'taintEnabled', function () { return false; });
   method(g.Navigator, 'registerProtocolHandler', function () {});
   method(g.Navigator, 'unregisterProtocolHandler', function () {});
   method(g.Navigator, 'vibrate', function () { return false; });
@@ -672,7 +671,6 @@
   method(g.Navigator, 'share', function () { return Promise.reject(domError('Share is not available.', 'NotAllowedError')); });
   method(g.Navigator, 'getGamepads', function () { return []; });
   method(g.Navigator, 'requestMediaKeySystemAccess', function () { return Promise.reject(domError('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError')); });
-  acc(g.Navigator, 'oscpu', function () { return undefined; });
 
   // Capture the monotonic clock before page scripts can replace it. Expiry is
   // state, not a queued task: it must not keep an otherwise idle page pending,

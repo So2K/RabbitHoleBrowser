@@ -89,14 +89,15 @@ fn navigator_identity_is_consistent() {
     let major = rabbithole_engine::net::CHROME_MAJOR.to_string();
     let ua = eval(&engine, &mut page, "navigator.userAgent");
     assert!(ua.contains(&format!("Chrome/{major}.")), "{ua}");
-    assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join()"), format!("Chromium/{major},RabbitHole/{major},Not_A Brand/99"));
+    assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.brands.map(b => b.brand + '/' + b.version).join()"), rabbithole_engine::net::ua_hints::brand_list(rabbithole_engine::net::CHROME_MAJOR, "RabbitHole", false).iter().map(|(b, v)| format!("{b}/{v}")).collect::<Vec<_>>().join(","));
     assert_eq!(eval(&engine, &mut page, "navigator.userAgentData.mobile + ' ' + (navigator.userAgentData === navigator.userAgentData) + ' ' + typeof navigator.userAgentData.platform"), "false true string");
     assert_eq!(eval(&engine, &mut page, "Object.prototype.toString.call(navigator.userAgentData)"), "[object NavigatorUAData]");
     assert_eq!(eval(&engine, &mut page, "JSON.stringify(navigator.userAgentData).indexOf('brands') >= 0"), "true");
     assert_eq!(eval(&engine, &mut page, "navigator.vendor"), "Google Inc.");
     assert_eq!(eval(&engine, &mut page, "navigator.appVersion === navigator.userAgent.slice(8)"), "true");
-    eval(&engine, &mut page, "navigator.userAgentData.getHighEntropyValues(['uaFullVersion','fullVersionList','bitness']).then(v => { window.he = v.uaFullVersion + '|' + v.fullVersionList[1].version + '|' + v.bitness + '|' + v.brands.length; })");
-    assert_eq!(eval(&engine, &mut page, "window.he"), format!("{major}.0.0.0|{major}.0.0.0|64|3"));
+    let full = rabbithole_engine::net::ua_hints::CHROME_FULL_VERSION;
+    eval(&engine, &mut page, "navigator.userAgentData.getHighEntropyValues(['uaFullVersion','fullVersionList','bitness']).then(v => { window.he = v.uaFullVersion + '|' + v.fullVersionList.find(b => b.brand == 'RabbitHole').version + '|' + v.bitness + '|' + v.brands.length; })");
+    assert_eq!(eval(&engine, &mut page, "window.he"), format!("{full}|{full}|64|3"));
     // The bot identity sends no client hints: no userAgentData either.
     let mut bot = Engine::new_bundled_fonts_only();
     bot.loader.fetcher.set_header_profile(rabbithole_engine::net::HeaderProfile::Bot);
