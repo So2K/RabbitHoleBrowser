@@ -1817,6 +1817,12 @@ fn apply_declarations(
         if let Some(site) = functions.filter(|_| has_call(&m.decl.value)) {
             let evaluation = site.evaluation(m.tree, local, pseudo);
             let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
+                .filter(|value| {
+                    // An identifier assembled at computed-value time may
+                    // still be invalid for the receiving property.
+                    !m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("ident")))
+                        || supports_declaration(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
+                })
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
             resolved.push((m, std::borrow::Cow::Owned(value)));
         } else if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
@@ -2918,6 +2924,11 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                         None => return None,
                     },
                 }
+            }
+            Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("ident") => {
+                let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
+                out.push(evaluation?.ident(args, vars, depth)?);
+                i = value.len() - rest.len();
             }
             Token::Function(name) if evaluation.is_some() && name.starts_with("--") => {
                 let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;

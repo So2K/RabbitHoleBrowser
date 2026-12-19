@@ -98,16 +98,17 @@ pub const RULE_USES_ROLLBACK: u8 = 2;
 /// same way).
 pub const RULE_USES_CUSTOM_FUNCTION: u8 = 4;
 
-/// Whether a value calls a custom function or `if()` / `inherit()`, which
+/// Whether a value calls a custom function or `ident()` / `if()` / `inherit()`, which
 /// evaluate against the element at computed-value time. (An `if()` with
 /// `attr()` values or URLs is left alone: attribute-tainted values, which
 /// must not become URLs, are not tracked through its conditions.)
 pub fn value_uses_custom_function(value: &[Token]) -> bool {
-    let (mut conditional, mut unsafe_inputs) = (false, false);
+    let (mut conditional, mut unsafe_inputs, mut ident) = (false, false, false);
     for t in value {
         match t {
             Token::Function(name) if name.starts_with("--") => return true,
             Token::Function(name) => {
+                ident |= name.eq_ignore_ascii_case("ident");
                 unsafe_inputs |= ["attr", "url", "src", "image", "image-set", "-webkit-image-set", "cross-fade"].iter().any(|n| name.eq_ignore_ascii_case(n));
                 conditional |= name.eq_ignore_ascii_case("if") || name.eq_ignore_ascii_case("inherit");
             }
@@ -115,7 +116,7 @@ pub fn value_uses_custom_function(value: &[Token]) -> bool {
             _ => {}
         }
     }
-    conditional && !unsafe_inputs
+    if conditional { !unsafe_inputs } else { ident }
 }
 
 /// Does a declaration need `attr()` substituted at computed-value time?

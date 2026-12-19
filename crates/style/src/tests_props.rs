@@ -1834,6 +1834,30 @@ fn transition_and_animation_longhands_are_validated() {
 }
 
 #[test]
+fn view_transition_ident_resolves_parts_on_the_element() {
+    use crate::cascade::supports_declaration as check;
+    let valid = |v| check("view-transition-name", &rabbithole_css::Tokenizer::tokenize(v));
+    for v in ["ident()", "ident( )", "ident({})", "ident(x, y)"] {
+        assert_eq!(valid(v), Some(false), "{v}");
+    }
+    for v in ["ident(27px)", "ident(rgb(1,2,3))", "ident(abc 1)", "ident(ident(a) b)"] {
+        assert_eq!(valid(v), Some(true), "{v}");
+    }
+    let get = |s: &ComputedStyle| crate::props::keyword_props::computed(s, "view-transition-name").unwrap();
+    let (doc, t) = styled("<div><p></p><span></span></div>",
+        r#"span { --prefix: ident("item" "-"); view-transition-name: ident(var(--prefix) calc(2 * sibling-index())) }"#);
+    assert_eq!(get(style_of(&doc, &t, "span")), "item-4");
+    assert_eq!(get(&one(r#"view-transition-name: ident(4 "north")"#)), r"\34 north");
+    assert_eq!(get(&one("view-transition-name: ident(a calc(-1.5))")), "a-1");
+    assert_eq!(get(&one("view-transition-name: ident(1.25)")), "none");
+    assert_eq!(get(&one("view-transition-name: outer; view-transition-name: ident(27px)")), "none");
+    assert_eq!(get(&one("view-transition-name: ident(ident(side) bar)")), "sidebar");
+    assert_eq!(one("width: 10px; width: ident(wid th)").width, Length::Auto);
+    let source = format!("view-transition-name: ident({})", "z".repeat(66_000));
+    assert_eq!(get(&one(&source)), "none", "a single identifier cannot bypass the expansion budget");
+}
+
+#[test]
 fn computed_duration_clamps_calculations_but_delay_keeps_the_sign() {
     let s = one("animation: a 4s; animation-duration: calc(2s - 3s); animation-delay: calc(2s - 3s); transition: opacity 2s; transition-duration: calc(-1s)");
     assert_eq!(s.animations[0].duration, 0.0);

@@ -234,6 +234,34 @@ impl<'a> FunctionEvaluation<'a> {
         Some(())
     }
 
+    /// Compute ident() only after substituting its arguments. The result is
+    /// one token, so account for the bytes as well as the input token count
+    /// when a chain of calls concatenates earlier results.
+    pub(super) fn ident(self, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Token> {
+        let tokens = substitute_value(unbrace(trim(args)), vars, depth + 1, Some(self))?;
+        let mut name = String::new();
+        for piece in crate::values::components(&tokens) {
+            let digits;
+            let text = match piece {
+                [Token::Ident(s) | Token::String(s)] => s,
+                _ => {
+                    let value = match piece {
+                        [Token::Number(n)] if n.fract() == 0.0 => f64::from(*n),
+                        [Token::Function(_), ..] => crate::values::math(piece, crate::color_calc::Ty::NUMBER)?,
+                        _ => return None,
+                    };
+                    if !value.is_finite() { return None; }
+                    // Integer calculations break ties towards positive infinity.
+                    digits = ((value + 0.5).floor() as i32).to_string();
+                    &digits
+                }
+            };
+            self.charge(text.len())?;
+            name.push_str(text);
+        }
+        (!name.is_empty()).then_some(Token::Ident(name))
+    }
+
     fn begin(self, context: Context<'a>) -> Option<Resolution<'a>> {
         let mut current = self.resolving;
         while let Some(resolution) = current {

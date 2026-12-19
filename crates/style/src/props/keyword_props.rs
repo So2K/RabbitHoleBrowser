@@ -173,7 +173,7 @@ pub fn specified_checked(name: &str, comps: &[&[Token]]) -> Option<Option<String
 
 fn custom_ident(c: &[Token]) -> Option<String> {
     match c {
-        [Token::Ident(s)] if !matches!(s.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "default" | "revert" | "revert-layer") => Some(s.clone()),
+        [Token::Ident(s)] if !matches!(s.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "default" | "revert" | "revert-layer") => Some(rabbithole_css::media::escape_ident(s)),
         _ => None,
     }
 }
