@@ -35,6 +35,7 @@ pub(crate) fn line_rules(style: &ComputedStyle) -> lb::Rules {
             WordBreak::KeepAll => 1,
             WordBreak::AutoPhrase => 2,
             WordBreak::BreakAll => 3,
+            WordBreak::Manual => 4,
             _ => 0,
         },
         cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH),
@@ -504,6 +505,27 @@ impl<'a> Layouter<'a> {
         (next - pos).max(0.0)
     }
 
+    /// A marker's text with its tabs replaced by the spaces that reach the
+    /// next tab stop of the marker's `tab-size`.
+    pub(crate) fn expand_marker_tabs(&mut self, style: &ComputedStyle, text: &str) -> String {
+        if !text.contains('\t') {
+            return text.to_string();
+        }
+        let font = self.font_for(style);
+        let space = self.measurer.space_width(font, style.font_size).max(0.01);
+        let mut out = String::new();
+        for ch in text.chars() {
+            if ch == '\t' {
+                let pos = self.measurer.width(font, style.font_size, &out);
+                let n = (self.tab_width(style, style, pos) / space).round().max(1.0) as usize;
+                out.extend(std::iter::repeat(' ').take(n));
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     /// Build (and cache) the measured pieces of an inline container.
     pub(crate) fn ensure_pieces(&mut self, b: &mut LayoutBox) {
         if b.pieces.is_some() {
@@ -813,12 +835,15 @@ impl<'a> Layouter<'a> {
         self.ensure_pieces(b);
         let mut pieces = b.pieces.take().unwrap_or_default();
         let items = std::mem::take(&mut b.items);
+        let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
         let mut inserted_marker = false;
         if let Some(mt) = &b.marker_text {
             if cstyle.list_style_position == ListStylePosition::Inside {
                 let font = self.font_for(&cstyle);
-                let text = format!("{mt} ");
+                let mstyle = b.node.and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::Marker)).unwrap_or_else(|| cstyle.clone());
+                let mt = self.expand_marker_tabs(&mstyle, mt);
+                let text = if b.marker_raw { mt } else { format!("{mt} ") };
                 let width = self.measurer.width(font, cstyle.font_size, &text);
                 pieces.insert(
                     0,
@@ -1007,9 +1032,77 @@ impl<'a> Layouter<'a> {
         if b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr && b.style.layout_transposed {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
+        let height = self.trim_text_box(b, &mut lines, height, clear_break);
         b.lines = lines;
         return height;
         }
+    }
+
+    /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
+    /// first line and below the last one, down to the `text-box-edge`
+    /// metrics of the block's font. Returns the new content height.
+    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool) -> f32 {
+        use rabbithole_style::props::keyword_props::computed;
+        if b.style.rare.is_none() || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
+            return height;
+        }
+        let trim = computed(&b.style, "text-box-trim").unwrap_or_default();
+        if trim == "none" || trim.is_empty() {
+            return height;
+        }
+        let edge = computed(&b.style, "text-box-edge").unwrap_or_default();
+        let mut parts = edge.split(' ');
+        let over = match parts.next() {
+            Some("auto") | None => "text",
+            Some(o) => o,
+        };
+        let under = match parts.next() {
+            Some(u) => u,
+            None if matches!(over, "ideographic" | "ideographic-ink") => over,
+            None => "text",
+        };
+        let m = self.text_metrics(&b.style);
+        let size = m.size;
+        let over_metric = match over {
+            "cap" => self.ctx.fonts.cap_height_em(&b.style.font_family_list, b.style.font_family, b.style.font_weight, b.style.is_italic()).map_or(m.asc, |c| c * size),
+            "ex" => self.ctx.fonts.unit_metrics(&b.style.font_family_list, b.style.font_family, b.style.font_weight, b.style.is_italic()).1 * size,
+            _ => m.asc,
+        };
+        let under_metric = match under {
+            "alphabetic" => 0.0,
+            _ => m.desc,
+        };
+        let mut height = height;
+        let top = if matches!(trim.as_str(), "trim-start" | "trim-both") {
+            let first = &lines[0];
+            first.baseline - first.rect.y - over_metric
+        } else {
+            0.0
+        };
+        // (A trailing clearing break keeps its line: the clearance wins.)
+        let bottom = if !clear_break && matches!(trim.as_str(), "trim-end" | "trim-both") {
+            let last = &lines[lines.len() - 1];
+            last.rect.bottom() - last.baseline - under_metric
+        } else {
+            0.0
+        };
+        if top != 0.0 {
+            for line in lines.iter_mut() {
+                line.rect.y -= top;
+                line.baseline -= top;
+                for f in &mut line.fragments {
+                    f.rect.y -= top;
+                    f.baseline -= top;
+                    if let crate::tree::FragmentKind::Box(i) = f.kind {
+                        if let Some(c) = b.children.get_mut(i) {
+                            c.translate(0.0, -top);
+                        }
+                    }
+                }
+            }
+            height -= top;
+        }
+        height - bottom
     }
 }
 
@@ -1579,10 +1672,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             // Nothing on a line shortened by floats yet and the word does
             // not fit beside them: the line moves down past them
-            // (CSS 2.1 §9.5).
+            // (CSS 2.1 §9.5), even when it overflows the full width too.
             // (Only on the first line: later ones keep their place, as in
             // browsers.)
-            if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && width <= self.content_w + 0.01 && self.cur.right - self.cur.left < self.content_w - 0.01 {
+            if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && self.cur.right - self.cur.left < self.content_w - 0.01 {
                 if let Some(ny) = self.bfc.next_y(self.cur.y) {
                     let (l, r) = self.bfc.inline_available(ny, self.strut_h().max(1.0), self.content_x, self.content_w);
                     self.cur.y = ny;
@@ -1885,6 +1978,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     fn place_float(&mut self, c: usize) {
         let y = self.cur.y;
+        // A float behind one that waits for the next line waits too: floats
+        // keep their source order (CSS 2.1 §9.5.1 rule 5).
+        if !self.pending_floats.is_empty() {
+            self.pending_floats.push(c);
+            return;
+        }
         if self.cur.has_content {
             // A float met in the middle of a line goes at the top of that
             // line when it fits beside the line's content (CSS 2.1 §9.5.1);

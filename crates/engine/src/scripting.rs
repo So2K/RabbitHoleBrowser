@@ -859,6 +859,11 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn pseudo_rect(&mut self, node: NodeId, after: bool) -> Option<Rect> {
+        self.ensure_layout();
+        let pseudo = if after { rabbithole_css::PseudoElement::After } else { rabbithole_css::PseudoElement::Before };
+        self.page.layout.pseudo_box_rect(node, pseudo)
+    }
     fn offset_adjustment(&mut self, frame: Option<u64>, node: NodeId, parent: Option<NodeId>) -> (f32, f32) {
         self.with_frame_layout(frame, |page| {
             if page.scroll_offsets.is_empty() && page.styles.get(node).is_none_or(|s| s.position != rabbithole_style::Position::Sticky) {
@@ -959,6 +964,14 @@ impl HostEnv for EngineEnv<'_> {
         match pseudo {
             Placeholder | SliderThumb | ProgressValue | FileSelectorButton => styles.marker.get(node)?.clone(),
             Backdrop if self.page.doc.top_layer.contains(&node) => styles.marker.get(node)?.clone(),
+            Selection | TargetText | SpellingError | GrammarError | Highlight(_) => {
+                let page = &*self.page;
+                let se = page.incr.style_engine()?;
+                let opts = rabbithole_style::StyleOptions {
+                    state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+                };
+                se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
+            }
             _ => styles.pseudo(node, pseudo).cloned(),
         }
     }
@@ -1016,6 +1029,14 @@ impl HostEnv for EngineEnv<'_> {
     fn scroll(&self) -> (f32, f32) {
         self.page.page_scroll
     }
+    fn set_scroll_relative(&mut self, by: bool) {
+        self.page.scroll_by = by;
+    }
+    fn scroll_settled(&mut self) -> (f32, f32) {
+        self.ensure_layout();
+        self.engine.settle_scroll_anchoring(self.page);
+        self.page.page_scroll
+    }
     fn set_scroll(&mut self, x: f32, y: f32) {
         // Instant: scripts see the new position right away (clamped to the
         // scrollable area); the embedder follows `scroll_to`.
@@ -1025,6 +1046,8 @@ impl HostEnv for EngineEnv<'_> {
         let max_y = (self.page.content_height() - vp.height).max(0.0);
         let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
         let (x, y) = (finite(x).clamp(0.0, max_x), finite(y).clamp(0.0, max_y));
+        let from = self.page.scroll_by.then_some(self.page.page_scroll);
+        let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
         self.engine.set_instant_page_scroll(self.page, x, y);
         self.page.requested_scroll = Some((x, y));
     }
@@ -2460,6 +2483,9 @@ impl Engine {
             (result, self.settle(page, false))
         } else { (Ok(()), self.tick_scripts(page)) };
         out.merge(script_out);
+        // A layout or tree change under a still pointer changes what it is over.
+        let modifiers = page.pointer.modifiers;
+        self.refresh_pointer_hover(page, &mut out, modifiers, true);
         // Script animations updated by this frame.
         if page.anim.script.is_some() && self.sync_script_animations(page) {
             images_changed = true;
@@ -3168,7 +3194,7 @@ pub fn mouse_init(x: f32, y: f32, button: u8, ctrl: bool, shift: bool, alt: bool
     EventInit {
         bubbles: true,
         cancelable: true,
-        detail: Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }),
+        detail: Some(EventDetail::Mouse { x, y, button, buttons: rabbithole_script::buttons_mask(button), ctrl, shift, alt, meta }),
     }
 }
 

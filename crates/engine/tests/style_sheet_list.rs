@@ -5,10 +5,15 @@ use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
 
 fn load(html: &str) -> (Engine, Page) {
+    load_at(html, "https://example.test/")
+}
+
+/// Load with `base` as the page URL (same-origin sheets from a local server).
+fn load_at(html: &str, base: &str) -> (Engine, Page) {
     let mut e = Engine::new_bundled_fonts_only();
     e.scripting = true;
     e.loader.load_scripts = true;
-    let page = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let page = e.load_html(html, Url::parse(base).unwrap(), Viewport { width: 800.0, height: 600.0 });
     (e, page)
 }
 
@@ -67,7 +72,7 @@ fn style_sheet_list_sees_a_link_that_loads_after_the_first_read() {
         ("/imp.css", 100, 200, "@import url(\"/inner.css\"); #p { padding-left: 2px }"),
         ("/inner.css", 200, 200, "#p { border-left: 5px solid red }"),
     ]);
-    let (e, mut page) = load("<!doctype html><p id=p>x</p>");
+    let (e, mut page) = load_at("<!doctype html><p id=p>x</p>", &format!("http://127.0.0.1:{port}/"));
     // Read the (empty) list first, then add a link whose response is slow.
     let r = eval(
         &e,
@@ -106,7 +111,7 @@ fn style_sheet_list_sees_a_link_that_loads_after_the_first_read() {
 #[test]
 fn style_sheet_list_follows_disabled_set_through_the_property() {
     let port = serve(vec![("/a.css", 0, 200, "#p { margin-left: 9px }")]);
-    let (e, mut page) = load(&format!("<!doctype html><link rel=stylesheet href='http://127.0.0.1:{port}/a.css'><style>#p{{padding-left:4px}}</style><p id=p>x</p>"));
+    let (e, mut page) = load_at(&format!("<!doctype html><link rel=stylesheet href='http://127.0.0.1:{port}/a.css'><style>#p{{padding-left:4px}}</style><p id=p>x</p>"), &format!("http://127.0.0.1:{port}/"));
     let r = eval(
         &e,
         &mut page,
@@ -130,4 +135,12 @@ fn style_sheet_list_drops_sheets_the_content_security_policy_refuses() {
     eval(&e, &mut page, "const s = document.createElement('style'); s.textContent = '#a{padding-left:9px}'; document.head.appendChild(s); document.styleSheets.length");
     assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('a')).paddingLeft"), "0px");
     assert_eq!(eval(&e, &mut page, "[document.styleSheets.length, document.styleSheets.length].join('|')"), "0|0");
+}
+
+#[test]
+fn cross_origin_link_sheet_hides_its_rules() {
+    let port = serve(vec![("/x.css", 0, 200, "#p { margin-left: 7px }")]);
+    let (e, mut page) = load(&format!("<!doctype html><link rel=stylesheet href='http://127.0.0.1:{port}/x.css'><p id=p>x</p>"));
+    let r = eval(&e, &mut page, "const s = document.styleSheets[0]; let n = 'none'; try { s.cssRules; } catch (x) { n = x.name; } n");
+    assert_eq!(r, "SecurityError");
 }

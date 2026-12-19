@@ -644,7 +644,15 @@ impl<'a> SelectorParser<'a> {
                         self.vt_seen = true;
                     }
                     match parsed {
-                        PseudoParse::Class(p) => c.pseudos.push(p),
+                        PseudoParse::Class(p) => {
+                            // Highlight pseudo-elements take no user-action
+                            // pseudo-classes (CSS Pseudo-Elements 4 §3.2).
+                            if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))
+                                && matches!(p, Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin) {
+                                return None;
+                            }
+                            c.pseudos.push(p);
+                        }
                         PseudoParse::Element(e) => {
                             if c.pseudo_element.is_some() {
                                 return None;
@@ -958,6 +966,10 @@ impl<'a> SelectorParser<'a> {
                             if let Some(subject) = selector.compounds.last_mut() {
                                 if subject.tag.is_none() { subject.namespace = None; }
                             }
+                        }
+                        // (Highlight pseudo-elements cannot be negated.)
+                        if lname == "not" && list.iter().any(|s| matches!(s.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))) {
+                            return None;
                         }
                         if lname != "not" { list.retain(|s| s.pseudo_element.is_none()); }
                         match lname.as_str() {
@@ -2443,6 +2455,14 @@ mod tests {
     use super::*;
     use crate::tokenizer::Tokenizer;
 
+    #[test]
+    fn directional_marks_are_strong_for_dir_auto() {
+        assert_eq!(first_strong_rtl("\u{200F}TES"), Some(true));
+        assert_eq!(first_strong_rtl("\u{061C}1"), Some(true));
+        assert_eq!(first_strong_rtl("\u{200E}\u{05D0}"), Some(false));
+        assert_eq!(first_strong_rtl("123"), None);
+    }
+
     fn parse(s: &str) -> Vec<Selector> {
         let toks = Tokenizer::tokenize(s);
         SelectorParser::new(&toks).parse_list().expect("valid selector")
@@ -2783,6 +2803,12 @@ pub fn lang_range_matches(range: &str, tag: &str) -> bool {
 pub fn first_strong_rtl(s: &str) -> Option<bool> {
     for c in s.chars() {
         let cp = c as u32;
+        // The directional marks are strong themselves (LRM; RLM, ALM).
+        match cp {
+            0x200E => return Some(false),
+            0x200F | 0x061C => return Some(true),
+            _ => {}
+        }
         if matches!(cp, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF) && c.is_alphabetic() {
             return Some(true);
         }
@@ -2874,4 +2900,25 @@ fn auto_rtl(doc: &Document, node: NodeId) -> bool {
         return el.attr("value").and_then(first_strong_rtl).unwrap_or(false);
     }
     auto_direction(doc, node).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod highlight_selector_tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn valid(s: &str) -> bool {
+        let toks = Tokenizer::tokenize(s);
+        SelectorParser::new(&toks).parse_list().is_some()
+    }
+
+    #[test]
+    fn highlight_pseudo_elements_reject_user_action_classes_and_negation() {
+        assert!(valid("::selection"));
+        assert!(valid("p::selection"));
+        assert!(!valid("::selection:hover"));
+        assert!(!valid("::highlight(x):active"));
+        assert!(!valid(":not(::selection)"));
+        assert!(valid("::before:hover"));
+    }
 }

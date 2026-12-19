@@ -26,6 +26,10 @@ pub struct LengthContext {
     pub ic: f32,
     /// The element's computed line height in px (`lh` unit).
     pub lh: f32,
+    /// The element's effective `zoom`: absolute and viewport lengths are
+    /// multiplied by it (`font_size`, `lh` and `root_font_size` aside: the
+    /// first two are already zoomed, the root's font size is unzoomed).
+    pub zoom: f32,
 }
 
 rabbithole_tls::thread_local! {
@@ -45,7 +49,7 @@ rabbithole_tls::thread_local! {
     /// The units of the element being styled, for math functions
     /// evaluated while parsing (`sign(1em - 10px)`).
     static CALC_CONTEXT: std::cell::Cell<LengthContext> = const { std::cell::Cell::new(LengthContext {
-        font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2,
+        font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2, zoom: 1.0,
     }) };
 }
 
@@ -403,13 +407,13 @@ impl Lin {
     }
     /// Px value of all non-percentage terms.
     fn px_part(&self, ctx: &LengthContext) -> f32 {
-        self.px
-            + self.em * ctx.font_size
+        (self.px
             + self.rem * ctx.root_font_size
             + self.vw * ctx.viewport_w / 100.0
             + self.vh * ctx.viewport_h / 100.0
             + self.vmin * ctx.viewport_w.min(ctx.viewport_h) / 100.0
-            + self.vmax * ctx.viewport_w.max(ctx.viewport_h) / 100.0
+            + self.vmax * ctx.viewport_w.max(ctx.viewport_h) / 100.0) * ctx.zoom
+            + self.em * ctx.font_size
             + self.ch * ctx.font_size * ctx.ch
             + self.ex * ctx.font_size * ctx.ex
             + self.ic * ctx.font_size * ctx.ic
@@ -728,14 +732,14 @@ impl LengthValue {
     /// percentage-free argument.
     pub fn resolve(&self, ctx: &LengthContext) -> Length {
         match self {
-            LengthValue::Px(v) => Length::Px(*v),
+            LengthValue::Px(v) => Length::Px(v * ctx.zoom),
             LengthValue::Em(v) => Length::Px(v * ctx.font_size),
-            LengthValue::Rem(v) => Length::Px(v * ctx.root_font_size),
+            LengthValue::Rem(v) => Length::Px(v * ctx.root_font_size * ctx.zoom),
             LengthValue::Percent(p) => Length::Percent(*p),
-            LengthValue::Vw(v) => Length::Px(v * ctx.viewport_w / 100.0),
-            LengthValue::Vh(v) => Length::Px(v * ctx.viewport_h / 100.0),
-            LengthValue::Vmin(v) => Length::Px(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0),
-            LengthValue::Vmax(v) => Length::Px(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0),
+            LengthValue::Vw(v) => Length::Px(v * ctx.viewport_w / 100.0 * ctx.zoom),
+            LengthValue::Vh(v) => Length::Px(v * ctx.viewport_h / 100.0 * ctx.zoom),
+            LengthValue::Vmin(v) => Length::Px(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0 * ctx.zoom),
+            LengthValue::Vmax(v) => Length::Px(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0 * ctx.zoom),
             LengthValue::Ch(v) => Length::Px(v * ctx.font_size * ctx.ch),
             LengthValue::Ex(v) => Length::Px(v * ctx.font_size * ctx.ex),
             LengthValue::Ic(v) => Length::Px(v * ctx.font_size * ctx.ic),
@@ -1434,6 +1438,20 @@ pub fn set_scheme_dark(dark: bool) -> bool {
     SCHEME_DARK.with(|v| v.replace(dark))
 }
 
+rabbithole_tls::thread_local! {
+    /// The `accent-color` of the element whose declarations are being
+    /// applied (`AccentColor` / `AccentColorText` resolve against it).
+    static ACCENT: std::cell::Cell<Option<Color>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn set_accent(c: Option<Color>) {
+    ACCENT.with(|v| v.set(c));
+}
+
+pub fn accent() -> Option<Color> {
+    ACCENT.with(|v| v.get())
+}
+
 pub fn scheme_dark() -> bool {
     SCHEME_DARK.with(|v| v.get())
 }
@@ -1611,7 +1629,7 @@ mod tests {
     use rabbithole_css::Tokenizer;
 
     fn ctx() -> LengthContext {
-        LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 1000.0, viewport_h: 500.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 }
+        LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 1000.0, viewport_h: 500.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 }
     }
 
     fn len(s: &str) -> Length {

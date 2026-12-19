@@ -171,12 +171,30 @@ impl<'a> Layouter<'a> {
                     _ => cmax,
                 };
                 (w.min(m), w.min(m))
+            } else if matches!(style.max_width, Length::MinContent | Length::MaxContent | Length::FitContent) && !kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+                // `max-width: min-content` / `max-content` cap the box at
+                // the contents' size (the shrink-to-fit of a float around it);
+                // `fit-content` caps each contribution at its own.
+                let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+                match style.max_width {
+                    Length::MinContent => (w.min(cmin), w.min(cmin)),
+                    Length::MaxContent => (w.min(cmax), w.min(cmax)),
+                    _ => (w.min(cmin), w.min(cmax)),
+                }
             } else if kw_min && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
                 let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
                 let (lo, hi) = match style.min_width {
                     Length::MinContent => (cmin, cmin),
                     Length::MaxContent => (cmax, cmax),
-                    _ => (cmin, cmax),
+                    // `fit-content(<length>)` is that length clamped to the
+                    // contents' range, in both contributions.
+                    m => match fit_content_fixed(m) {
+                        Some(Some(a)) => {
+                            let v = cmax.min(adj(a).max(cmin));
+                            (v, v)
+                        }
+                        _ => (cmin, cmax),
+                    },
                 };
                 (w.max(lo), w.max(hi))
             } else {
@@ -214,6 +232,21 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
+        } else if matches!(style.width, Length::MinContent | Length::MaxContent) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
+            // An intrinsic keyword width contributes that size to both
+            // contributions (CSS Sizing 3 §5.1).
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let mut w = if style.width == Length::MinContent { cmin } else { cmax.max(cmin) };
+            // A definite height transfers through `aspect-ratio` instead.
+            if let (Some(ratio), Some(h)) = (style.aspect_ratio.filter(|r| *r > 0.0), own_h) {
+                reads_outer |= style.height.has_percent() || style.min_height.has_percent() || style.max_height.has_percent();
+                let h_min = style.min_height.resolve_definite(outer_h).map(adj_v).unwrap_or(0.0);
+                let h_max = style.max_height.resolve_definite(outer_h).map(adj_v).unwrap_or(f32::INFINITY).max(h_min);
+                let h = h.clamp(h_min, h_max);
+                let t = if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((h + pb_v) * ratio - pb).max(0.0) } else { h * ratio };
+                w = if style.min_width.is_auto() { t.max(cmin) } else { t };
+            }
+            (w, w)
         } else if let (Some(Some(a)), true) = (fit_content_fixed(style.width), b.kind != BoxKind::Image) {
             // `width: fit-content(<length>)` contributes its clamped size
             // (a percentage argument is cyclic: the width acts as auto).
@@ -397,7 +430,7 @@ impl<'a> Layouter<'a> {
         if let Some(mt) = &b.marker_text {
             if cstyle.list_style_position == rabbithole_style::ListStylePosition::Inside {
                 let font = self.font_for(&cstyle);
-                let w = self.measurer.width(font, cstyle.font_size, &format!("{mt} "));
+                let w = self.measurer.width(font, cstyle.font_size, &if b.marker_raw { mt.to_string() } else { format!("{mt} ") });
                 line += w;
                 run += w;
             }

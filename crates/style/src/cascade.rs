@@ -1356,7 +1356,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
 fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
     let (ch, ex, ic) = crate::values::font_units(style);
-    let ctx = LengthContext { font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
+    let ctx = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
     crate::values::set_calc_context(ctx);
     let previous_color = crate::values::current_color();
     crate::values::set_current_color(Some(style.color));
@@ -1576,7 +1576,7 @@ fn cascade_matched(
     let vars = if pending.is_empty() {
         vars
     } else {
-        compute_registered(vars, &pending, &style, if is_root { style.font_size } else { root_font_size }, env)
+        compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
@@ -1604,7 +1604,7 @@ fn cascade_matched(
         if decls.is_empty() {
             continue;
         }
-        let root_fs = if is_root { out.style.font_size } else { root_font_size };
+        let root_fs = if is_root { out.style.unzoomed_font_size() } else { root_font_size };
         // (The element itself is the container its pseudo-elements query.)
         if !opts.state.containers.is_empty() {
             let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, opts.state, env);
@@ -1807,16 +1807,6 @@ fn apply_declarations(
     pseudo: bool,
     functions: Option<&FunctionSite>,
 ) -> ComputedStyle {
-    let mut style = ComputedStyle::inherit_from(parent);
-    style.author_widget_style = local.iter().any(|m| {
-        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
-    });
-    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
-        // The last declaration of the size decides who sets it.
-        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
-        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
-    }
-
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
     let mut resolved: Vec<(&Matched, std::borrow::Cow<[Token]>)> = Vec::with_capacity(local.len());
@@ -1848,6 +1838,29 @@ fn apply_declarations(
         }
     }
 
+    // `zoom`: an element that changes the effective zoom inherits the
+    // parent's lengths in its own (unzoomed) terms.
+    let own_zoom = declared_zoom(resolved.iter().map(|(m, v)| (m.decl.name.as_str(), &**v)), parent);
+    let zoomed_parent;
+    let parent = if own_zoom != 1.0 {
+        zoomed_parent = parent.zoomed(own_zoom);
+        &zoomed_parent
+    } else {
+        parent
+    };
+    let mut style = ComputedStyle::inherit_from(parent);
+    style.zoom = own_zoom;
+    style.author_widget_style = local.iter().any(|m| {
+        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
+    });
+    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
+        // The last declaration of the size decides who sets it.
+        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
+        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+        // (Bits 4 and 8: sized by a presentational hint, `size` / `cols` / `rows`.)
+        let hint_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| m.rank == Rank::AuthorNormal && m.order == 0 && m.decl.name != "all");
+        style.ua_default_size |= (hint_sets(&["width", "inline-size"]) as u8) << 2 | (hint_sets(&["height", "block-size"]) as u8) << 3;
+    }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
     let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
@@ -1863,6 +1876,7 @@ fn apply_declarations(
         ex: pex,
         ic: pic,
         lh: if uses_lh { parent.line_height_px() } else { 0.0 },
+        zoom: style.effective_zoom,
     };
     // (Whether a font size is declared, and the size of an absolute
     // keyword: both depend on the final family, see below.)
@@ -1950,13 +1964,14 @@ fn apply_declarations(
     // Pass 2: everything else.
     let len = LengthContext {
         font_size: style.font_size,
-        root_font_size: if is_root { style.font_size } else { root_font_size },
+        root_font_size: if is_root { style.unzoomed_font_size() } else { root_font_size },
         viewport_w: env.width,
         viewport_h: env.height,
         ch,
         ex,
         ic,
         lh,
+        zoom: style.effective_zoom,
     };
     // `color` first: `currentcolor` in every other property (borders,
     // backgrounds, shadows...) is the element's final color, whatever the
@@ -1967,6 +1982,15 @@ fn apply_declarations(
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
     crate::values::set_calc_context(len);
+    // (`AccentColorText` in `color` needs the accent first.)
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     for (matched, value) in &resolved {
         let name = matched.decl.name.as_str();
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
@@ -1976,6 +2000,16 @@ fn apply_declarations(
     }
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
+    // `accent-color` next: `AccentColor` and `AccentColorText` resolve
+    // against it (the inherited one in `accent-color` itself).
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     crate::values::set_vertical_writing_mode(style.writing_mode.is_vertical());
     for (i, (matched, value)) in resolved.iter().enumerate() {
         let name = match matched.decl.name.as_str() {
@@ -2030,6 +2064,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::values::set_accent(None);
     crate::values::set_vertical_writing_mode(false);
     crate::values::set_scheme_dark(previous_scheme);
     // `text-align: match-parent` on the root computes to `start`.
@@ -2109,11 +2144,37 @@ fn apply_declarations(
         }
     }
 
+    // An element whose box is always a block container makes an atomic
+    // inline for `display: inline` (CSS Display §2.5).
+    if !pseudo && style.display == Display::Inline && matches!(doc.tag(node), Some("button" | "fieldset" | "textarea")) {
+        style.display = Display::InlineBlock;
+    }
+
     // Blockification (CSS Display §2.7): the root, out-of-flow and floated
     // boxes, and the children of flex/grid containers (flex/grid items,
     // including their ::before/::after).
+    if !pseudo && matches!(doc.tag(node), Some("img" | "input" | "select" | "textarea" | "video" | "audio" | "canvas" | "iframe" | "embed" | "object" | "image")) {
+        // A replaced element with a table display type is handled as
+        // `block` (for `table`) or `inline` (CSS Tables 3 §2.1).
+        style.display = match style.display {
+            Display::Table => Display::Block,
+            Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => Display::Inline,
+            d => d,
+        };
+    }
+    if matches!(style.display, Display::TableColumn | Display::TableColumnGroup) {
+        // `writing-mode` and `direction` do not apply to table columns and
+        // column groups (CSS Writing Modes 3 §3.1, §2.1).
+        style.writing_mode = parent.writing_mode;
+        style.writing_sideways = parent.writing_sideways;
+        style.direction = parent.direction;
+    }
     style.display_before_blockification = style.display;
-    let in_flex_or_grid = !is_root && matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+    // (A child of a `display: contents` element is an item of the flex or
+    // grid container that element sits in.)
+    style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
+    let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
         style.display = match style.display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
@@ -2171,7 +2232,9 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
         || style.float != Float::None
         || matches!(style.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid);
     style.applied_decorations = if blocks { Vec::new() } else { parent.applied_decorations.clone() };
-    if style.text_decoration.any() {
+    // (A `display: contents` element has no box to decorate: its decoration
+    // does not reach its children.)
+    if style.text_decoration.any() && style.display != Display::Contents {
         let fs = style.font_size;
         let underline_offset = match style.text_underline_offset {
             UnderlineOffset::Auto => None,
@@ -2238,7 +2301,7 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
     let (ch, ex, ic) = crate::values::font_units(base);
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let len = LengthContext { font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
+    let len = LengthContext { zoom: base.effective_zoom, font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
     let keep = |_: &str, raw: &str| Some(raw.to_string());
     let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &keep };
     crate::values::set_calc_context(len);
@@ -2248,8 +2311,13 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
         }
         if d.name == "font-size" {
             let (pch, pex, pic) = crate::values::font_units(parent);
-            let pctx = LengthContext { font_size: parent.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
+            let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
+            let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
             apply_font_size(&d.value, &mut style, parent, &pctx);
+            continue;
+        }
+        if d.name == "zoom" {
+            style.zoom = declared_zoom(std::iter::once((d.name.as_str(), d.value.as_slice())), parent);
             continue;
         }
         apply_property(&d.name, &d.value, &mut style, parent, &ctx);
@@ -2877,6 +2945,12 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
 fn first_strong_rtl(s: &str) -> Option<bool> {
     for c in s.chars() {
         let cp = c as u32;
+        // The directional marks are strong themselves (LRM; RLM, ALM).
+        match cp {
+            0x200E => return Some(false),
+            0x200F | 0x061C => return Some(true),
+            _ => {}
+        }
         if matches!(cp, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF) && c.is_alphabetic() {
             return Some(true);
         }
@@ -3549,6 +3623,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.text_decoration_style = from.text_decoration_style;
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "text-underline-offset" => to.text_underline_offset = from.text_underline_offset,
         "text-emphasis" => {
@@ -3560,10 +3635,14 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-emphasis-position" => {
             to.text_emphasis_over = from.text_emphasis_over;
             to.text_emphasis_right = from.text_emphasis_right;
+            to.text_emphasis_auto = from.text_emphasis_auto;
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
         "text-wrap-style" => to.text_wrap_style = from.text_wrap_style,
-        "text-autospace" => to.text_autospace = from.text_autospace,
+        "text-autospace" => {
+            to.text_autospace = from.text_autospace;
+            props::keyword_props::copy(prop, from, to);
+        }
         "wrap-inside" => to.wrap_inside_avoid = from.wrap_inside_avoid,
         "text-wrap" => {
             to.text_wrap_style = from.text_wrap_style;
@@ -3613,7 +3692,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "interpolate-size" => to.interpolate_size_keywords = from.interpolate_size_keywords,
         "widows" => to.widows = from.widows,
         "text-underline-position" => to.text_underline_position = from.text_underline_position,
-        "text-decoration-inset" => to.text_decoration_inset = from.text_decoration_inset,
+        "text-decoration-inset" => {
+            to.text_decoration_inset = from.text_decoration_inset;
+            to.text_decoration_inset_auto = from.text_decoration_inset_auto;
+        }
         "text-decoration-line" => to.text_decoration = from.text_decoration,
         "text-transform" => {
             to.text_transform = from.text_transform;
@@ -3632,12 +3714,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
         "vertical-align" => to.vertical_align = from.vertical_align,
         "list-style" => {
-            to.list_style_type = from.list_style_type;
+            to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
             to.list_style_image = from.list_style_image.clone();
         }
         "list-style-image" => to.list_style_image = from.list_style_image.clone(),
-        "list-style-type" => to.list_style_type = from.list_style_type,
+        "list-style-type" => to.set_list_style_type(from.list_style_type, from.list_style_name().cloned()),
         "list-style-position" => to.list_style_position = from.list_style_position,
         "overflow" => {
             to.overflow_x = from.overflow_x;
@@ -3769,10 +3851,37 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "grid-row-end" => to.grid_row_end = from.grid_row_end.clone(),
         "grid-column-start" => to.grid_column_start = from.grid_column_start.clone(),
         "grid-column-end" => to.grid_column_end = from.grid_column_end.clone(),
-        "background-image" | "background-size" | "background-position" | "background-repeat" | "background-attachment"
-        | "background-origin" | "background-clip" => {
+        "background-image" => {
             to.background_layers = from.background_layers.clone();
             to.background_image = from.background_image.clone();
+        }
+        // `inherit` on one background longhand takes that property only:
+        // the layers of this element keep the other properties (an image
+        // set on the same element stays), values repeating over them.
+        "background-size" | "background-position" | "background-repeat" | "background-attachment" | "background-origin" | "background-clip" => {
+            let initial = [BackgroundLayer::default()];
+            let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
+            if to.background_layers.is_empty() {
+                to.background_layers.push(BackgroundLayer::default());
+            }
+            for (i, layer) in to.background_layers.iter_mut().enumerate() {
+                let f = &src[i % src.len()];
+                match prop {
+                    "background-size" => layer.size = f.size,
+                    "background-position" => layer.position = f.position,
+                    "background-repeat" => layer.repeat = f.repeat,
+                    "background-attachment" => {
+                        layer.fixed = f.fixed;
+                        layer.local = f.local;
+                    }
+                    "background-origin" => layer.origin = f.origin,
+                    _ => {
+                        layer.clip = f.clip;
+                        layer.clip_text = f.clip_text;
+                        layer.clip_border_area = f.clip_border_area;
+                    }
+                }
+            }
         }
         "background-position-x" | "background-position-y" => {
             let x = prop.ends_with('x');
@@ -3896,6 +4005,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-decoration-thickness" => {
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "direction" => to.direction = from.direction,
         "writing-mode" | "-webkit-writing-mode" => {
@@ -3988,7 +4098,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
         "content" => to.content = from.content.clone(),
-        "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
+        "counter-reset" => to.counter_reset = from.counter_reset.clone(),
+        "counter-set" => to.counter_set = from.counter_set.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
         "quotes" => {
             to.quotes = from.quotes.clone();
@@ -4113,12 +4224,47 @@ fn set_font_kerning(style: &mut ComputedStyle, kerning: Option<bool>) {
     style.font_features = if f == FontFeatureProps::default() { None } else { Some(std::rc::Rc::new(f)) };
 }
 
+/// The computed `zoom` of an element: the last valid declaration (`normal`,
+/// `0` and `0%` compute to 1).
+fn declared_zoom<'a>(decls: impl Iterator<Item = (&'a str, &'a [Token])>, parent: &ComputedStyle) -> f32 {
+    let mut zoom = 1.0;
+    for (name, value) in decls {
+        if name != "zoom" {
+            continue;
+        }
+        if let Some(w) = wide_keyword(value) {
+            zoom = if w == Wide::Inherit { parent.zoom } else { 1.0 };
+            continue;
+        }
+        let comps = values::components(value);
+        let [c] = comps.as_slice() else { continue };
+        if values::is_ident(c, "normal") {
+            zoom = 1.0;
+            continue;
+        }
+        if let Some(n) = zoom_number(c) {
+            zoom = if n == 0.0 { 1.0 } else { n };
+        }
+    }
+    zoom
+}
+
+/// A `<number [0,inf]> | <percentage [0,inf]>`, calculations included.
+pub fn zoom_number(c: &[Token]) -> Option<f32> {
+    let n = match c {
+        [Token::Number(n)] => *n,
+        [Token::Percentage(p)] => p / 100.0,
+        _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
+    };
+    (n >= 0.0 && n.is_finite()).then_some(n)
+}
+
 fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> Option<f32> {
     if let Some(w) = wide_keyword(value) {
         match w {
             Wide::Initial => {
-                style.font_size = 16.0;
-                return Some(16.0);
+                style.font_size = 16.0 * ctx.zoom;
+                return Some(16.0 * ctx.zoom);
             }
             _ => style.font_size = parent.computed_font_size(),
         }
@@ -4148,8 +4294,8 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
             }
             _ => return None,
         };
-        style.font_size = px;
-        return Some(px);
+        style.font_size = px * ctx.zoom;
+        return Some(px * ctx.zoom);
     }
     // Negative plain values are invalid (only calc() clamps).
     if matches!(comps[0], [Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
@@ -4271,9 +4417,9 @@ fn resolve_borders(style: &mut ComputedStyle) {
 fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
     if let Some(kw) = values::ident(c) {
         return match kw.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
+            "thin" => Some(1.0 * ctx.zoom),
+            "medium" => Some(3.0 * ctx.zoom),
+            "thick" => Some(5.0 * ctx.zoom),
             _ => None,
         };
     }
@@ -4925,6 +5071,8 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
         "min-block-size" => return Some(format!("min-{}", size(false))),
         "contain-intrinsic-inline-size" => return Some(format!("contain-intrinsic-{}", size(true))),
         "contain-intrinsic-block-size" => return Some(format!("contain-intrinsic-{}", size(false))),
+        "overscroll-behavior-inline" => return Some(if vertical { "overscroll-behavior-y" } else { "overscroll-behavior-x" }.into()),
+        "overscroll-behavior-block" => return Some(if vertical { "overscroll-behavior-x" } else { "overscroll-behavior-y" }.into()),
         "max-block-size" => return Some(format!("max-{}", size(false))),
         _ => {}
     }
@@ -5025,7 +5173,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     let name = mapped.as_deref().unwrap_or(name);
 
     if let Some(w) = wide_keyword(value) {
-        let initial = ComputedStyle::initial();
+        // (Initial lengths, `medium` borders for one, are zoomed too.)
+        let initial = if style.effective_zoom == 1.0 { ComputedStyle::initial() } else { ComputedStyle::initial().zoomed(style.effective_zoom) };
         let use_parent = match w {
             Wide::Inherit => true,
             Wide::Initial => false,
@@ -5033,12 +5182,14 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         };
         let from = if use_parent { parent } else { &initial };
         if name == "all" {
-            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { ComputedStyle::initial() };
+            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { initial.clone() };
+            let own_zoom = (style.zoom, style.effective_zoom);
             if w == Wide::Inherit {
                 fresh = parent.clone();
             }
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
+            (fresh.zoom, fresh.effective_zoom) = own_zoom;
             fresh.display_before_blockification = fresh.display;
             fresh.transform_specified = true;
             *style = fresh;
@@ -5517,6 +5668,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "center" | "-webkit-center" | "-moz-center" => TextAlign::Center,
                     "justify" | "justify-all" => TextAlign::Justify,
                     "match-parent" => match_parent(parent.text_align, parent.direction),
+                    // `th`: centred, unless the parent set something else
+                    // than `start` (HTML §15.3.8, `-internal-center`).
+                    "-internal-center" => if parent.text_align == TextAlign::Start { TextAlign::Center } else { parent.text_align },
                     _ => return,
                 };
                 style.text_align_last = match kw.as_str() {
@@ -5689,10 +5843,27 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                             if ty.is_some() {
                                 return;
                             }
-                            // Any other identifier names a counter style (decimal fallback).
-                            ty = Some(list_style_type(k).unwrap_or(ListStyleType::Decimal));
+                            // Any other identifier names a counter style.
+                            if !counter_style_name_ok(k) {
+                                return;
+                            }
+                            ty = Some(match list_style_type(k) {
+                                Some(t) => (t, None),
+                                None => {
+                                    let raw = match c {
+                                        [Token::Ident(raw)] => raw.as_str(),
+                                        _ => k,
+                                    };
+                                    (ListStyleType::Named, Some(std::rc::Rc::from(raw)))
+                                }
+                            });
                         }
                     }
+                } else if let [Token::String(text)] = c {
+                    if ty.is_some() {
+                        return;
+                    }
+                    ty = Some((ListStyleType::Str, Some(std::rc::Rc::from(text.as_str()))));
                 } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
                     return;
                 }
@@ -5704,7 +5875,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
             // `none` sets the type when an image is given, else the type
             // when another `none` or the type is missing.
-            style.list_style_type = ty.unwrap_or(if none_seen > 0 && (image.is_some() || none_seen > 1 || ty.is_none()) { ListStyleType::None } else { ListStyleType::Disc });
+            let (t, name) = ty.unwrap_or((if none_seen > 0 { ListStyleType::None } else { ListStyleType::Disc }, None));
+            style.set_list_style_type(t, name);
             style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
             style.list_style_image = image.map(std::rc::Rc::new);
         }
@@ -5716,11 +5888,28 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "list-style-type" => {
+            if comps.len() != 1 {
+                return;
+            }
             if let Some(kw) = values::ident(c0) {
-                // An identifier that names no known counter style falls back to decimal.
-                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Decimal);
-            } else if let [Token::String(_)] = c0 {
-                style.list_style_type = ListStyleType::Disc;
+                if !counter_style_name_ok(&kw) {
+                    return;
+                }
+                match list_style_type(&kw) {
+                    Some(t) => style.set_list_style_type(t, None),
+                    None => {
+                        let raw = match c0 {
+                            [Token::Ident(raw)] => raw.as_str(),
+                            _ => kw.as_str(),
+                        };
+                        style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(raw)));
+                    }
+                }
+            } else if let [Token::String(text)] = c0 {
+                style.set_list_style_type(ListStyleType::Str, Some(std::rc::Rc::from(text.as_str())));
+            } else if let Some((system, syms)) = props::content::parse_symbols(c0) {
+                // An anonymous style, named by its definition.
+                style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(format!("\0{system}\u{1}{}", syms.join("\u{1}")).as_str())));
             }
         }
         "list-style-position" => {
@@ -5927,13 +6116,26 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
     }
+    if let Some(valid) = keyword_only_valid(name, value) {
+        return Some(valid);
+    }
+    if props::keyword_props::handles(name) {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
+    }
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor") {
+        let comps = values::components(value);
+        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
+        let max = if name == "overscroll-behavior" { 2 } else { 1 };
+        return Some(!comps.is_empty() && comps.len() <= max && comps.iter().all(|c| values::ident(c).is_some_and(|k| words.contains(&k.as_str()))));
+    }
     if name == "all" {
         // Only the CSS-wide keywords (and `var()`, above) are values of `all`.
         return Some(false);
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
     }
     if props::gaps::property(name).is_some() {
@@ -5959,7 +6161,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size") {
         // [ auto? [ none | <length [0,∞]> ] ]{1,2} (one for the longhands).
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         let comps = values::components(value);
         let (mut i, mut n) = (0, 0);
         while i < comps.len() {
@@ -6036,6 +6238,45 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     None
 }
 
+/// Properties whose whole grammar is one keyword (or, for
+/// `text-combine-upright` and `border-spacing`, a small closed grammar):
+/// `Some(valid)` for them, `None` for any other property.
+fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
+    let keywords: &[&str] = match name {
+        "border-collapse" => &["collapse", "separate"],
+        "caption-side" => &["top", "bottom"],
+        "empty-cells" => &["show", "hide"],
+        "table-layout" => &["auto", "fixed"],
+        "direction" => &["ltr", "rtl"],
+        "unicode-bidi" => &["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"],
+        "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        // The legacy prefixed alias still accepts `horizontal-bt`.
+        "-webkit-writing-mode" => &["horizontal-tb", "horizontal-bt", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        "text-orientation" | "-webkit-text-orientation" => &["mixed", "upright", "sideways", "sideways-right"],
+        "text-combine-upright" | "-webkit-text-combine" => {
+            let comps = values::components(value);
+            return Some(match comps.as_slice() {
+                [c] => values::ident(c).is_some_and(|k| matches!(k.as_str(), "none" | "all" | "digits" | "horizontal")),
+                [a, b] => values::is_ident(a, "digits") && matches!(b, [Token::Number(n)] if n.fract() == 0.0 && (2.0..=4.0).contains(n)),
+                _ => false,
+            });
+        }
+        "border-spacing" => {
+            let comps = values::components(value);
+            let spacing = |c: &[Token]| match c {
+                [Token::Dimension(v, _)] => *v >= 0.0 && values::parse_length(c).is_some(),
+                [Token::Number(n)] => *n == 0.0,
+                [Token::Function(_), ..] => values::parse_length(c).is_some(),
+                _ => false,
+            };
+            return Some(matches!(comps.len(), 1 | 2) && comps.iter().all(|c| spacing(c)));
+        }
+        _ => return None,
+    };
+    let comps = values::components(value);
+    Some(matches!(comps.as_slice(), [c] if values::ident(c).is_some_and(|k| keywords.iter().any(|w| k.eq_ignore_ascii_case(w)))))
+}
+
 /// Record (or clear) the percentage part of letter (0) / word (1) spacing.
 fn set_spacing_pct(style: &mut ComputedStyle, i: usize, v: Option<(f32, f32)>) {
     let mut p = style.spacing_pct.unwrap_or([(0.0, 0.0); 2]);
@@ -6087,6 +6328,12 @@ fn overflow_of(c: &[Token]) -> Option<Overflow> {
     })
 }
 
+/// A `<counter-style-name>`: not `none` (handled by the caller) nor a
+/// CSS-wide keyword.
+fn counter_style_name_ok(k: &str) -> bool {
+    !["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w))
+}
+
 pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
     Some(match kw {
         "none" => ListStyleType::None,
@@ -6103,7 +6350,6 @@ pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
         "armenian" | "upper-armenian" => ListStyleType::Armenian,
         "lower-armenian" => ListStyleType::LowerArmenian,
         "georgian" => ListStyleType::Georgian,
-        "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
         _ => return None,
     })
 }
@@ -6436,6 +6682,22 @@ mod tests {
     }
 
     #[test]
+    fn display_inline_on_an_always_block_container_is_atomic() {
+        let (doc, t) = styled("<div><button>b</button><fieldset></fieldset><span>s</span></div>", "button, fieldset, span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "button").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
+    }
+
+    #[test]
+    fn child_of_display_contents_in_a_flex_container_is_blockified() {
+        let (doc, t) = styled("<div class=f><p class=c><span>x</span></p></div>", ".f { display: flex } .c { display: contents } span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Block);
+        let (doc, t) = styled("<div><p class=c><span>x</span></p></div>", ".c { display: contents } span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
+    }
+
+    #[test]
     fn font_inherit_does_not_override_a_more_specific_font_size() {
         let (doc, t) = styled(
             "<div class=x><p class=a>x</p></div>",
@@ -6559,6 +6821,11 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         }
         let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
         for d in r.decls.iter() {
+            // (`font-size` and `line-height` do not apply to highlights: they
+            // are the originating element's.)
+            if d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height") {
+                continue;
+            }
             let rank = match (r.is_ua, d.important) {
                 (true, false) => Rank::UaNormal,
                 (true, true) => Rank::UaImportant,

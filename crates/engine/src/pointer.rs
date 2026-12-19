@@ -7,7 +7,7 @@
 
 use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
-use rabbithole_script::{EventDetail, EventInit, HostEnv};
+use rabbithole_script::{buttons_mask, EventDetail, EventInit, HostEnv, NO_BUTTON};
 use rabbithole_style::{Display, Position, ReadingFlow, Visibility};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
@@ -43,6 +43,20 @@ struct SelectionPress {
 pub struct PointerState {
     /// Element under the pointer (target of the last move).
     pub hover: Option<NodeId>,
+    /// Elements that received `mouseenter`/`pointerenter` for the current
+    /// over target, innermost first.
+    enter_chain: Vec<NodeId>,
+    /// Last viewport position of the pointer, for hover refreshes after
+    /// the layout or tree changes under a still pointer.
+    last_pos: Option<(f32, f32)>,
+    /// What the last frame-driven refresh looked at: layout generation,
+    /// scroll offset and the over target's state. The next one only hit-tests
+    /// when it differs.
+    refresh_key: Option<(u64, u32, u32, bool, u64)>,
+    /// Bumped by every element scroll-offset change.
+    pub scroll_gen: u64,
+    /// Hit-tests done by frame-driven refreshes (idle frames do none).
+    pub frame_refreshes: u32,
     /// Element of the last press: keyboard scrolling starts there when
     /// nothing is focused (browsers' "scroll target").
     pub scroll_target: Option<NodeId>,
@@ -50,6 +64,10 @@ pub struct PointerState {
     pub(crate) sequential_focus_start: Option<NodeId>,
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
+    /// Bitmask of the buttons held down.
+    buttons: u8,
+    /// Keyboard modifiers at the last pointer or key input.
+    pub(crate) modifiers: Modifiers,
     /// Presses on an anonymous summary, whose events target its details host.
     details_summary_press: bool,
     summary_space_press: Option<NodeId>,
@@ -185,18 +203,29 @@ impl ScriptOutcome {
     }
 }
 
+rabbithole_tls::thread_local! {
+    /// Bitmask of the mouse buttons held down (`MouseEvent.buttons`).
+    static PRESSED_BUTTONS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn set_pressed_buttons(mask: u8) {
+    PRESSED_BUTTONS.with(|b| b.set(mask));
+}
+
 fn mouse(x: f32, y: f32, button: u8, m: Modifiers, bubbles: bool, cancelable: bool) -> EventInit {
     EventInit {
         bubbles,
         cancelable,
-        detail: Some(EventDetail::Mouse { x, y, button, ctrl: m.ctrl, shift: m.shift, alt: m.alt, meta: m.meta }),
+        detail: Some(EventDetail::Mouse { x, y, button, buttons: PRESSED_BUTTONS.with(|b| b.get()), ctrl: m.ctrl, shift: m.shift, alt: m.alt, meta: m.meta }),
     }
 }
 
+/// A click or auxclick with its consecutive-click count; 0 marks one that no
+/// pointing device made (keyboard activation).
 fn counted_mouse(x: f32, y: f32, button: u8, m: Modifiers, count: u8) -> EventInit {
-    if count <= 1 { return mouse(x, y, button, m, true, true); }
+    if count == 1 { return mouse(x, y, button, m, true, true); }
     EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::MouseClick {
-        x, y, button, ctrl: m.ctrl, shift: m.shift, alt: m.alt, meta: m.meta, count,
+        x, y, button, buttons: PRESSED_BUTTONS.with(|b| b.get()), ctrl: m.ctrl, shift: m.shift, alt: m.alt, meta: m.meta, count,
     }) }
 }
 
@@ -769,7 +798,7 @@ impl Engine {
         }
         if let Some(target) = previous {
             let target = if page.doc.is_connected(target) { target } else { Document::ROOT };
-            self.dispatch_into(page, out, target, "lostpointercapture", mouse(x, y, button, m, true, false));
+            self.dispatch_into(page, out, target, "lostpointercapture", mouse(x, y, NO_BUTTON, m, true, false));
             if !document.is_for(&page.doc) {
                 return;
             }
@@ -788,12 +817,12 @@ impl Engine {
                 page.pointer.capture = None;
                 return;
             }
-            self.dispatch_into(page, out, target, "gotpointercapture", mouse(x, y, button, m, true, false));
+            self.dispatch_into(page, out, target, "gotpointercapture", mouse(x, y, NO_BUTTON, m, true, false));
             if document.is_for(&page.doc) && !page.doc.is_connected(target) {
                 // The got listener has returned. Resolve the disconnected
                 // override before dispatching this input's next pointer event.
                 page.pointer.capture = None;
-                self.dispatch_into(page, out, Document::ROOT, "lostpointercapture", mouse(x, y, button, m, true, false));
+                self.dispatch_into(page, out, Document::ROOT, "lostpointercapture", mouse(x, y, NO_BUTTON, m, true, false));
             }
         }
     }
@@ -829,11 +858,18 @@ impl Engine {
             }
             return out;
         }
+        set_pressed_buttons(page.pointer.buttons);
+        page.pointer.modifiers = m;
         if page.pointer.down.is_some() && page.pointer.primary_press_at.is_some_and(|(px, py)| (x - px).hypot(y - py) > SELECTION_DRAG_DISTANCE) {
             page.pointer.dragged = true;
         }
         self.extend_pointer_selection(page, x, y, &mut out);
         let document = page.doc.weak_identity();
+        self.refresh_pointer_hover(page, &mut out, m, false);
+        if !document.is_for(&page.doc) {
+            return out;
+        }
+        page.pointer.last_pos = Some((x, y));
         self.update_pointer_capture(page, &mut out, (x, y), BUTTON_PRIMARY, m);
         if !document.is_for(&page.doc) {
             return out;
@@ -848,10 +884,18 @@ impl Engine {
             pointer_target(page, x, y)
         };
         self.update_pointer_hover(page, &mut out, target, x, y, m);
-        if let Some(t) = page.pointer.hover.filter(|_| document.is_for(&page.doc)) {
-            self.dispatch_into(page, &mut out, t, "pointermove", mouse(x, y, 0, m, true, true));
+        if let Some(hover) = page.pointer.hover.filter(|_| document.is_for(&page.doc)) {
+            // A boundary listener can have removed the over target: no
+            // pointermove then, but the compatibility mousemove still goes
+            // to what is under the pointer now.
+            if page.doc.is_connected(hover) {
+                self.dispatch_into(page, &mut out, hover, "pointermove", mouse(x, y, NO_BUTTON, m, true, true));
+            }
             if !page.pointer.suppress_mouse && document.is_for(&page.doc) {
-                self.dispatch_into(page, &mut out, t, "mousemove", mouse(x, y, 0, m, true, true));
+                // Likewise when a pointermove listener removed its target.
+                if let Some(t) = Some(hover).filter(|&t| page.doc.is_connected(t)).or_else(|| pointer_target(page, x, y)) {
+                    self.dispatch_into(page, &mut out, t, "mousemove", mouse(x, y, 0, m, true, true));
+                }
             }
         }
         out
@@ -862,6 +906,7 @@ impl Engine {
     pub fn pointer_leave(&self, page: &mut Page, m: Modifiers) -> ScriptOutcome {
         let mut out = ScriptOutcome::default();
         self.update_pointer_hover(page, &mut out, None, -1.0, -1.0, m);
+        page.pointer.last_pos = None;
         out
     }
 
@@ -900,35 +945,112 @@ impl Engine {
     }
 
     fn update_pointer_hover(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, x: f32, y: f32, m: Modifiers) {
+        self.update_pointer_hover_for(page, out, target, x, y, m, false);
+    }
+
+    /// `layout_only`: the pointer did not act, a layout or tree change moved
+    /// things under it. Re-appending the element it is over is then silent.
+    fn update_pointer_hover_for(&self, page: &mut Page, out: &mut ScriptOutcome, target: Option<NodeId>, x: f32, y: f32, m: Modifiers, layout_only: bool) {
         if page.pointer.touch_compat {
             self.silent_hover(page, out, target);
             return;
         }
-        let old = page.pointer.hover.filter(|&o| page.doc.is_connected(o));
-        if old != target {
-            let old_chain = old.map(|o| chain(&page.doc, o)).unwrap_or_default();
-            let new_chain = target.map(|t| chain(&page.doc, t)).unwrap_or_default();
-            if let Some(o) = old {
-                self.dispatch_into(page, out, o, "pointerout", mouse(x, y, 0, m, true, true));
-                self.dispatch_into(page, out, o, "mouseout", mouse(x, y, 0, m, true, true));
-                for &n in old_chain.iter().filter(|n| !new_chain.contains(n)) {
-                    self.dispatch_into(page, out, n, "pointerleave", mouse(x, y, 0, m, false, false));
-                    self.dispatch_into(page, out, n, "mouseleave", mouse(x, y, 0, m, false, false));
-                }
-            }
+        let hover = page.pointer.hover;
+        // The over target counts as gone when it was removed, even if it
+        // was inserted again: the pointer no longer is over what it entered.
+        let removed = hover.is_some_and(|h| !page.doc.is_connected(h) || page.doc.pointer_over_removed());
+        let old = hover.filter(|_| !removed);
+        let kept: Vec<NodeId> = std::mem::take(&mut page.pointer.enter_chain)
+            .into_iter()
+            .filter(|&n| page.doc.is_connected(n) && (old.is_some() || Some(n) != hover))
+            .collect();
+        let new_chain = target.map(|t| chain(&page.doc, t)).unwrap_or_default();
+        let settle = |page: &mut Page, chain: Vec<NodeId>| {
             page.pointer.hover = target;
-            if self.set_hover(page, target) {
-                out.relayout = true;
+            page.doc.set_pointer_over(target);
+            page.pointer.enter_chain = chain;
+        };
+        if hover.is_some() && hover == target {
+            // Still (or again) under the pointer: only entered ancestors it
+            // no longer has are corrected, or, after a real pointer event,
+            // a removed and re-inserted target is entered again.
+            let stale: Vec<NodeId> = kept.iter().copied().filter(|n| Some(*n) != target && !new_chain.contains(n)).collect();
+            if stale.is_empty() && !(removed && !layout_only) {
+                settle(page, new_chain);
+                return;
             }
-            if let Some(t) = target {
-                self.dispatch_into(page, out, t, "pointerover", mouse(x, y, 0, m, true, true));
-                self.dispatch_into(page, out, t, "mouseover", mouse(x, y, 0, m, true, true));
-                for &n in new_chain.iter().rev().filter(|n| !old_chain.contains(n)) {
-                    self.dispatch_into(page, out, n, "pointerenter", mouse(x, y, 0, m, false, false));
-                    self.dispatch_into(page, out, n, "mouseenter", mouse(x, y, 0, m, false, false));
-                }
+            for &n in &stale {
+                self.dispatch_into(page, out, n, "pointerleave", mouse(x, y, NO_BUTTON, m, false, false));
+                self.dispatch_into(page, out, n, "mouseleave", mouse(x, y, 0, m, false, false));
+            }
+            let t = target.unwrap();
+            let entered: Vec<NodeId> = kept.iter().copied().filter(|n| !stale.contains(n) && *n != t).collect();
+            settle(page, new_chain.clone());
+            self.dispatch_into(page, out, t, "pointerover", mouse(x, y, NO_BUTTON, m, true, true));
+            self.dispatch_into(page, out, t, "mouseover", mouse(x, y, 0, m, true, true));
+            for &n in new_chain.iter().rev().filter(|n| !entered.contains(n)) {
+                self.dispatch_into(page, out, n, "pointerenter", mouse(x, y, NO_BUTTON, m, false, false));
+                self.dispatch_into(page, out, n, "mouseenter", mouse(x, y, 0, m, false, false));
+            }
+            page.doc.set_pointer_over(page.pointer.hover);
+            return;
+        }
+        if hover.is_none() && target.is_none() {
+            return;
+        }
+        if let Some(o) = old {
+            self.dispatch_into(page, out, o, "pointerout", mouse(x, y, NO_BUTTON, m, true, true));
+            self.dispatch_into(page, out, o, "mouseout", mouse(x, y, 0, m, true, true));
+        }
+        for &n in kept.iter().filter(|n| !new_chain.contains(n)) {
+            self.dispatch_into(page, out, n, "pointerleave", mouse(x, y, NO_BUTTON, m, false, false));
+            self.dispatch_into(page, out, n, "mouseleave", mouse(x, y, 0, m, false, false));
+        }
+        let entered: Vec<NodeId> = kept.iter().copied().filter(|n| new_chain.contains(n)).collect();
+        settle(page, new_chain.clone());
+        if self.set_hover(page, target) {
+            out.relayout = true;
+        }
+        if let Some(t) = target {
+            self.dispatch_into(page, out, t, "pointerover", mouse(x, y, NO_BUTTON, m, true, true));
+            self.dispatch_into(page, out, t, "mouseover", mouse(x, y, 0, m, true, true));
+            for &n in new_chain.iter().rev().filter(|n| !entered.contains(n)) {
+                self.dispatch_into(page, out, n, "pointerenter", mouse(x, y, NO_BUTTON, m, false, false));
+                self.dispatch_into(page, out, n, "mouseenter", mouse(x, y, 0, m, false, false));
             }
         }
+        // A removal by a boundary listener is settled by what follows it.
+        page.doc.set_pointer_over(page.pointer.hover);
+    }
+
+    /// Fire the boundary events a layout or tree change under a still
+    /// pointer causes: the pointer is hit-tested again at its last position.
+    /// `layout_only`: no pointer input triggers it (a frame did), so
+    /// re-inserting the element it is over stays silent.
+    pub(crate) fn refresh_pointer_hover(&self, page: &mut Page, out: &mut ScriptOutcome, m: Modifiers, layout_only: bool) {
+        let Some((x, y)) = page.pointer.last_pos else { return };
+        if page.pointer.hover.is_none() {
+            return;
+        }
+        if page.pointer.tracks_capture(&page.doc) || page.pointer.frame_hover.is_some() || page.pointer.frame_press.is_some() {
+            return;
+        }
+        if layout_only {
+            let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
+            let key = (page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state, page.pointer.scroll_gen);
+            if page.pointer.refresh_key == Some(key) {
+                return;
+            }
+            page.pointer.frame_refreshes += 1;
+            let target = pointer_target(page, x, y);
+            self.update_pointer_hover_for(page, out, target, x, y, m, layout_only);
+            // Listeners may have changed the page: look again next frame.
+            let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
+            page.pointer.refresh_key = Some((page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state, page.pointer.scroll_gen));
+            return;
+        }
+        let target = pointer_target(page, x, y);
+        self.update_pointer_hover_for(page, out, target, x, y, m, layout_only);
     }
 
     /// A wheel turned (or a trackpad scrolled) by `(dx, dy)` CSS px over
@@ -1077,12 +1199,19 @@ impl Engine {
             return d;
         }
         let mut out = ScriptOutcome::default();
+        set_pressed_buttons(page.pointer.buttons);
+        page.pointer.modifiers = m;
+        let document = page.doc.weak_identity();
+        self.refresh_pointer_hover(page, &mut out, m, false);
+        if !document.is_for(&page.doc) {
+            return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
+        }
+        page.pointer.last_pos = Some((x, y));
         let Some(target) = pointer_target(page, x, y) else {
             page.pointer.down = None;
             page.pointer.pressed = false;
-            return PointerDown::default();
+            return PointerDown { outcome: out, ..PointerDown::default() };
         };
-        let document = page.doc.weak_identity();
         let summary = button == BUTTON_PRIMARY && page.hits_default_summary(target, x, y);
         page.pointer.scroll_target = Some(target);
         page.pointer.popover_press = page.doc.related_open_popover(target);
@@ -1091,6 +1220,8 @@ impl Engine {
         let mut prevented = false;
         page.pointer.pointer_modality = true;
         page.pointer.pressed = true;
+        page.pointer.buttons |= buttons_mask(button);
+        set_pressed_buttons(page.pointer.buttons);
         page.pointer.suppress_mouse = false;
         if page.pointer.touch_compat {
             let hover = Some(target);
@@ -1105,10 +1236,21 @@ impl Engine {
             page.pointer.suppress_mouse = true;
             prevented = true;
         }
-        if !document.is_for(&page.doc) || !page.doc.is_connected(target) {
+        if !document.is_for(&page.doc) {
             page.pointer.down = None;
             return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
+        // A pointerdown listener removed the target: the press continues on
+        // what is under the pointer now.
+        let target = if page.doc.is_connected(target) { target } else {
+            match pointer_target(page, x, y) {
+                Some(t) => t,
+                None => {
+                    page.pointer.down = None;
+                    return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
+                }
+            }
+        };
         if !page.pointer.suppress_mouse && !disabled && self.dispatch_into(page, &mut out, target, "mousedown", counted_mouse(x, y, button, m, count)) {
             prevented = true;
         }
@@ -1192,6 +1334,14 @@ impl Engine {
         let document = page.doc.weak_identity();
         let summary_press = std::mem::take(&mut page.pointer.details_summary_press);
         page.pointer.pressed = false;
+        page.pointer.modifiers = m;
+        page.pointer.buttons &= !buttons_mask(button);
+        set_pressed_buttons(page.pointer.buttons);
+        self.refresh_pointer_hover(page, &mut out, m, false);
+        if !document.is_for(&page.doc) {
+            return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+        }
+        page.pointer.last_pos = Some((x, y));
         let had_capture = page.pointer.tracks_capture(&page.doc);
         self.update_pointer_capture(page, &mut out, (x, y), button, m);
         if !document.is_for(&page.doc) {
@@ -1255,7 +1405,17 @@ impl Engine {
             if document.is_for(&page.doc) {
                 self.finish_pointer_capture(page, &mut out, (x, y), button, m);
             }
-            if !document.is_for(&page.doc) || !page.doc.is_connected(t) {
+            if !document.is_for(&page.doc) {
+                return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
+            }
+            if !page.doc.is_connected(t) {
+                // A pointerup listener removed the target: the compatibility
+                // event goes to what is under the pointer now.
+                if !suppress && !disabled {
+                    if let Some(now) = pointer_target(page, x, y) {
+                        self.dispatch_into(page, &mut out, now, "mouseup", counted_mouse(x, y, button, m, count));
+                    }
+                }
                 return PointerUp { target: None, clicked: None, action: ClickAction::None, outcome: out };
             }
             if !suppress && !disabled {
@@ -1299,7 +1459,7 @@ impl Engine {
                     self.dispatch_into(page, &mut out, c, "dblclick", counted_mouse(x, y, button, m, count));
                 }
             } else if button == BUTTON_AUXILIARY {
-                let prevented = self.dispatch_into(page, &mut out, c, "auxclick", mouse(x, y, button, m, true, true));
+                let prevented = self.dispatch_into(page, &mut out, c, "auxclick", counted_mouse(x, y, button, m, count));
                 if !prevented && out.navigation.is_none() {
                     if let Some(url) = page.link_of(c) {
                         action = ClickAction::Navigate { url, new_tab: true };
@@ -1428,7 +1588,7 @@ impl Engine {
     /// it was not cancelled. `at` = viewport coordinates of the pointer
     /// (None for synthetic clicks: the element's centre is used).
     pub fn click_element(&self, page: &mut Page, target: NodeId, at: Option<(f32, f32)>, m: Modifiers) -> (ClickAction, ScriptOutcome) {
-        self.click_element_depth(page, ClickTarget::Element(target), at, m, 0, 1, &mut false)
+        self.click_element_depth(page, ClickTarget::Element(target), at, m, 0, u8::from(at.is_some()), &mut false)
     }
 
     /// Run the same activation behaviour, with an explicit MouseEvent.detail.

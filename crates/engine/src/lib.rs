@@ -27,6 +27,7 @@ pub mod incremental;
 pub mod tiles;
 mod deadpage;
 pub mod keyscroll;
+mod snap;
 pub mod pointer;
 pub mod touch;
 pub mod reader;
@@ -1478,7 +1479,7 @@ impl Loader {
         for s in styles.styles.iter().flatten() {
             consider(s);
         }
-        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
+        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()).chain(styles.marker.iter().flatten()).chain(styles.first_letter.iter().flatten()).chain(styles.first_line.iter().flatten()) {
             consider(s);
         }
         // With deferral, only the first ones are fetched before layout; the
@@ -2210,6 +2211,13 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// Layout count and snap signatures at the last re-snap check.
+    pub(crate) snap_layouts: u64,
+    /// A re-snap is running (its own scrolls lay out again).
+    pub(crate) snapping: bool,
+    /// A `scrollBy` is in progress (snapping keeps its direction).
+    pub(crate) scroll_by: bool,
+    pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
@@ -2675,6 +2683,10 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            snap_layouts: 0,
+            snapping: false,
+            scroll_by: false,
+            snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,
@@ -3034,6 +3046,7 @@ impl Engine {
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
+        page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         // Anchored boxes follow their anchors through scrolling, which only a
         // new layout resolves.
         let anchored = page.styles.any_position_area
@@ -3082,7 +3095,10 @@ impl Engine {
         let area = scrolling_area(b);
         let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
         let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
-        if to == b.scroll_offset {
+        let current = b.scroll_offset;
+        let from = page.scroll_by.then_some(current);
+        let to = self.snap_position(page, Some(node), to, from);
+        if to == current {
             return false;
         }
         self.apply_scroll_offset(page, node, to);
@@ -3146,8 +3162,10 @@ impl Engine {
     /// Child frames changed since [`Engine::present`] are painted from
     /// their current content (slower than presenting first).
     pub fn render_scaled(&self, page: &Page, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32) {
+        // (A translucent background is painted by the display list over the
+        // white backdrop; filling it here too would apply it twice.)
         canvas.clear(Color::WHITE);
-        if page.background.a > 0 {
+        if page.background.a == 255 {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);
         }
@@ -3323,6 +3341,13 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             // Geometry properties set by CSS (the attributes are not mapped;
             // an initial value leaves the attribute).
             "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref()?.get(prop).filter(|v| Some(*v) != rabbithole_style::SvgGeometry::default().get(prop))? {
+                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
+                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
+                _ => None,
+            },
+            // `width` / `height` of shapes and images are CSS properties
+            // (SVG 2 §8); the root keeps its attributes.
+            "width" | "height" if node != n => match if prop == "width" { s.width } else { s.height } {
                 rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
                 rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
                 _ => None,

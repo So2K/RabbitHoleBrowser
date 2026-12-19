@@ -987,8 +987,11 @@ pub(crate) fn install(realm: &mut Realm) {
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
+    realm.define_method(o, "cssomCounterDescriptor", 2, crate::cssom::cssom_counter_descriptor);
+    realm.define_method(o, "cssomCounterName", 1, crate::cssom::cssom_counter_name);
     realm.define_method(o, "cssomPropertyRule", 2, crate::cssom::cssom_property_rule);
     realm.define_method(o, "cssomTypedValid", 2, crate::cssom::cssom_typed_valid);
+    realm.define_method(o, "pseudoRect", 2, crate::element::pseudo_rect);
     realm.define_method(o, "cssomRegisteredSyntax", 1, crate::cssom::cssom_registered_syntax);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);

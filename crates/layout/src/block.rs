@@ -9,6 +9,7 @@ use crate::LayoutContext;
 use rabbithole_gfx::{FontId, Rect};
 use rabbithole_style::{BoxSizing, Clear, ComputedStyle, Edges, ItemAlign, Length, Position};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 // `LayoutBox::control` values.
 pub(crate) const CONTROL_NONE: u8 = 1;
@@ -84,7 +85,7 @@ pub(crate) struct Layouter<'a> {
     pub forced_content_height: Option<f32>,
     /// The boxes being laid out are in-flow children of a block container
     /// (a `stretch` height then ignores their block-axis margins).
-    pub stretch_ignores_margins: bool,
+    pub stretch_ignores_margins: (bool, bool),
     /// Flex hook: the content-box (min, max) heights of the flex container
     /// whose contents are about to be laid out with an indefinite height
     /// (single-line cross-size clamping, column main size).
@@ -263,8 +264,8 @@ fn quirk_percent_inside(b: &LayoutBox) -> bool {
 /// The content height of a `stretch` box in a containing block of
 /// content height `cb_h`: its margin box fills it, except in block flow,
 /// where the block-axis margins are ignored for the sizing (CSS Sizing 4).
-fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: bool) -> f32 {
-    let m = if ignore_margins { 0.0 } else { style.margin.top.resolve_or_zero(0.0) + style.margin.bottom.resolve_or_zero(0.0) };
+fn stretch_height(style: &ComputedStyle, cb_h: f32, pb_v: f32, ignore_margins: (bool, bool)) -> f32 {
+    let m = if ignore_margins.0 { 0.0 } else { style.margin.top.resolve_or_zero(0.0) } + if ignore_margins.1 { 0.0 } else { style.margin.bottom.resolve_or_zero(0.0) };
     (cb_h - m - pb_v).max(0.0)
 }
 
@@ -374,7 +375,7 @@ fn overflow_aligned_start(imcb: (f32, f32), cb: (f32, f32), outer: f32, f: f32, 
 /// `band_h` is the box's border-box height when known before its layout:
 /// it must clear the floats beside all of it.
 #[allow(clippy::too_many_arguments)]
-fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut content_w): (f32, f32, f32), pb_h: f32, ml: f32, mr: f32, band_h: f32) -> (f32, f32, f32) {
+fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut content_w): (f32, f32, f32), pb_h: f32, _ml: f32, _mr: f32, band_h: f32) -> (f32, f32, f32) {
     let cbw = cb.width;
     let mut guard = 0;
     loop {
@@ -385,15 +386,43 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
         // The used margins of a sized box absorb the rest of the
         // containing block; next to floats only its own margins count.
         let (sml, smr) = (style.margin.left.resolve(cbw).unwrap_or(0.0), style.margin.right.resolve(cbw).unwrap_or(0.0));
-        let outer = content_w + pb_h + sml + smr;
-        if (style.width.is_auto() || rabbithole_style::is_stretch(style.width)) && (r - l - ml - mr > 0.0 || bfc.next_y(y).is_none()) {
+        // A negative margin on the side of a float cannot pull the border
+        // box over it: it counts as zero, and sets a lower bound on the
+        // border box (it cannot be narrower than the margin is negative)
+        // that must fit beside the float.
+        let (left_float, right_float) = (l > cb.x, r < cb.x + cb.width);
+        let eml = if left_float { sml.max(0.0) } else { sml };
+        let emr = if right_float { smr.max(0.0) } else { smr };
+        let bound = -((if left_float { sml.min(0.0) } else { 0.0 }) + (if right_float { smr.min(0.0) } else { 0.0 }));
+        // The border box sits at its margin from the containing block's
+        // edge, but not over a float: a margin that falls within the float's
+        // space is absorbed by it (the margin boxes may overlap).
+        let left_edge = if left_float { l.max(cb.x + eml) } else { cb.x + eml };
+        let right_edge = if right_float { r.min(cb.x + cb.width - emr) } else { cb.x + cb.width - emr };
+        let room = right_edge - left_edge;
+        let fits = room > 0.0 && room + 0.01 >= bound;
+        if (style.width.is_auto() || rabbithole_style::is_stretch(style.width)) && (fits || bfc.next_y(y).is_none()) {
             // (No room at all beside the floats: further down.)
-            content_w = (r - l - ml - mr - pb_h).max(0.0);
-            x = l + ml;
+            content_w = (room - pb_h).max(0.0);
+            x = left_edge;
             break;
-        } else if outer <= r - l + 0.01 {
+        }
+        let rtl = style.direction == rabbithole_style::Direction::Rtl;
+        let outer = content_w + pb_h;
+        let no_auto = !style.margin.left.is_auto() && !style.margin.right.is_auto();
+        if no_auto {
+            // (The margin at the inline end of a box that fits otherwise does
+            // not push it down.)
+            let start = if rtl { right_edge - outer } else { left_edge };
+            let end = start + outer;
+            let fit_right = if right_float { right_edge } else { cb.x + cb.width - smr.min(0.0) };
+            if start >= left_edge - 0.01 && end <= fit_right + 0.01 {
+                x = start;
+                break;
+            }
+        } else if outer + if rtl { smr } else { sml } <= r - l + 0.01 {
             // Auto margins share the space left beside the floats.
-            let free = r - l - outer;
+            let free = r - l - outer - sml - smr;
             x = match (style.margin.left.is_auto(), style.margin.right.is_auto()) {
                 (true, true) => l + free / 2.0,
                 (true, false) => l + free,
@@ -571,7 +600,7 @@ impl<'a> Layouter<'a> {
             ctx,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
-            stretch_ignores_margins: false,
+            stretch_ignores_margins: (false, false),
             flex_limits: None,
             forced_height_indefinite: false,
             ortho_scroller: None,
@@ -994,7 +1023,19 @@ impl<'a> Layouter<'a> {
             return false;
         }
         let s = &b.style;
-        zero_or_auto_height(s.height, cb_h) && zero_or_auto_height(s.min_height, cb_h)
+        // (A `stretch` size is zero when the margins fill the containing
+        // block; a zero `max-height` makes the used height zero.)
+        let stretch_zero = |none: bool| cb_h.map_or(none, |h| stretch_height(s, h, 0.0, self.stretch_ignores_margins) == 0.0);
+        let zero = |l: Length| if rabbithole_style::is_stretch(l) { stretch_zero(true) } else { zero_or_auto_height(l, cb_h) };
+        let max_zero = match s.max_height {
+            Length::Auto => false,
+            l if rabbithole_style::is_stretch(l) => stretch_zero(false),
+            Length::Px(v) => v == 0.0,
+            Length::Percent(p) => cb_h.is_some_and(|h| h * p == 0.0),
+            l @ (Length::Calc(..) | Length::Math(_)) => cb_h.is_some_and(|h| l.resolve_or_zero(h) == 0.0),
+            _ => false,
+        };
+        (zero(s.height) || max_zero) && zero(s.min_height)
             && !(s.border_width.top > 0.0 || s.border_width.bottom > 0.0)
             // (A percentage resolves against the containing block's width,
             // so it is zero when that is.)
@@ -1065,7 +1106,12 @@ impl<'a> Layouter<'a> {
             return content_h;
         }
         let forced_h = self.forced_content_height.take(); // grid/flex hook
-        let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite) && forced_h.is_some();
+        // (Only for contents that read percentages against it: a row flex or grid
+        // container needs its forced height as its own content height.)
+        let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite)
+            && forced_h.is_some()
+            && !(b.formatting == Formatting::Grid
+                || (b.formatting == Formatting::Flex && matches!(b.style.flex_direction, rabbithole_style::FlexDirection::Row | rabbithole_style::FlexDirection::RowReverse)));
         // Where the contents' origin is now (for reuse by translation): the
         // current content box (relative offsets included) minus the scroll
         // offset already applied to the contents. Reuse first translates
@@ -1079,6 +1125,15 @@ impl<'a> Layouter<'a> {
             self.resolve_collapsed_borders(b);
         }
         let style = b.style.clone();
+        // The table cell height box sizing quirk: in quirks mode a cell's
+        // `height` always includes its padding and border.
+        let hstyle = if self.quirks && b.kind == BoxKind::TableCell && style.box_sizing == BoxSizing::ContentBox {
+            let mut st = (*style).clone();
+            st.box_sizing = BoxSizing::BorderBox;
+            Rc::new(st)
+        } else {
+            style.clone()
+        };
         let cbw = cb.width;
         let pad = resolve_edges(&style.padding, cbw);
         let bw = style.border_width;
@@ -1093,7 +1148,7 @@ impl<'a> Layouter<'a> {
         if b.formatting == Formatting::Table && matches!(mode, WidthMode::Fill) && style.width.is_auto() {
             mode = WidthMode::ShrinkToFit;
         }
-        let (mut content_w, ml, mr, replaced_h) = if b.formatting == Formatting::TableWrapper {
+        let (mut content_w, ml, mr, mut replaced_h) = if b.formatting == Formatting::TableWrapper {
             // The wrapper is as wide as its table; auto margins center it.
             let avail = cbw - ml.unwrap_or(0.0) - mr.unwrap_or(0.0);
             let w = self.wrapped_table_width(b, avail, mode);
@@ -1150,7 +1205,7 @@ impl<'a> Layouter<'a> {
         // against them again once its height is known.
         let mut recheck_floats = false;
         if b.bfc_root && b.flow.is_in_flow() && (matches!(mode, WidthMode::Fill) || table) && !bfc.is_empty() {
-            let known_h = self.resolve_height(&style, cb.height, pb_v);
+            let known_h = self.resolve_height(&hstyle, cb.height, pb_v);
             recheck_floats = known_h.is_none() && forced_h.is_none() && !self.refitting;
             let band_h = known_h.map(|h| h + pb_v).or(self.float_band.take()).unwrap_or(1.0);
             if table {
@@ -1160,15 +1215,23 @@ impl<'a> Layouter<'a> {
             }
         }
 
+        // A replaced box stretched to the space beside floats keeps its
+        // ratio at the narrower width.
+        if b.kind == BoxKind::Image && rabbithole_style::is_stretch(style.width) && replaced_h.is_some() {
+            let (w2, h2) = self.replaced_size(b, Some(content_w + pb_h + ml + mr), cb.height, pb_h);
+            if (w2 - content_w).abs() < 0.5 {
+                replaced_h = Some(h2);
+            }
+        }
         b.rect = Rect::new(x, y, content_w + pb_h, 0.0);
         b.content_rect = Rect::new(x + bw.left + pad.left, y + bw.top + pad.top, content_w, 0.0);
 
         // A definite `height` is clamped by `min-height`/`max-height` before
         // the contents resolve percentages against it.
-        let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&style, cb.height, pb_v).map(|h| self.clamp_height(&style, h, cb.height, pb_v))); // grid/flex hook
+        let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&hstyle, cb.height, pb_v).map(|h| self.clamp_height(&hstyle, h, cb.height, pb_v))); // grid/flex hook
         // A `<textarea>` with an auto height is `rows` lines tall (2 by
         // default), whatever its value.
-        if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA {
+        if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA && !style.field_sizing_content() {
             explicit_h = self.textarea_height(b, &style);
         }
         // `aspect-ratio` with an auto height derives it from the width.
@@ -1389,6 +1452,16 @@ impl<'a> Layouter<'a> {
                 // stretched to it): the items' own cross sizes show the
                 // contents' extent.
                 b.children.iter().filter(|c| c.is_in_flow()).map(|c| c.rect.h + c.margin.top + c.margin.bottom).fold(content_h, f32::max)
+            } else if b.formatting == Formatting::Flex
+                && !style.writing_mode.is_vertical()
+                && matches!(style.flex_direction, rabbithole_style::FlexDirection::Column | rabbithole_style::FlexDirection::ColumnReverse)
+                && style.flex_wrap == rabbithole_style::FlexWrap::NoWrap
+            {
+                // A single column of items that cannot shrink below their
+                // contents: their stacked extent is the content minimum.
+                let items: Vec<&LayoutBox> = b.children.iter().filter(|c| c.is_in_flow()).collect();
+                let stacked = items.iter().map(|c| c.rect.h + c.margin.top + c.margin.bottom).sum::<f32>() + crate::flex::px_or_zero(style.row_gap) * items.len().saturating_sub(1) as f32;
+                content_h.max(stacked)
             } else {
                 content_h
             };
@@ -1434,7 +1507,12 @@ impl<'a> Layouter<'a> {
         if let Some(fill) = quirk_fill {
             h = h.max(fill);
         }
-        h = self.clamp_height(&style, h, cb.height, pb_v);
+        h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        if b.formatting == Formatting::Table && !b.table_tracks_collapsed {
+            // `max-height` cannot shrink a table under its contents
+            // (CSS Tables 3 §3.9.2).
+            h = h.max(content_h);
+        }
         b.rect.h = h + pb_v;
         b.content_rect.h = h;
         // An `<input>` shows its one line of text centered vertically in
@@ -1703,7 +1781,13 @@ impl<'a> Layouter<'a> {
     }
 
     fn layout_contents_inner(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc, top_collapsible: bool, bottom_collapsible: bool) -> f32 {
-        let saved = std::mem::replace(&mut self.stretch_ignores_margins, b.formatting == Formatting::Block);
+        // (Only the margins that would collapse through the container: it is
+        // neither a formatting context root nor padded or bordered on that
+        // side, CSSWG issue 11044.)
+        let ignore = b.formatting == Formatting::Block && !b.bfc_root;
+        let edge = |border: f32, padding: rabbithole_style::Length| border + padding.resolve_or_zero(cb.width) == 0.0;
+        let ignores = (ignore && edge(b.style.border_width.top, b.style.padding.top), ignore && edge(b.style.border_width.bottom, b.style.padding.bottom));
+        let saved = std::mem::replace(&mut self.stretch_ignores_margins, ignores);
         let h = self.layout_contents_dispatch(b, cb, bfc, top_collapsible, bottom_collapsible);
         self.stretch_ignores_margins = saved;
         h
@@ -2055,6 +2139,24 @@ impl<'a> Layouter<'a> {
                 Length::MaxContent => max,
                 _ => shrink_to_fit(min, max, avail),
             };
+            // A definite height transfers through `aspect-ratio` to an
+            // intrinsic width keyword too (Sizing 4 §4.1).
+            let w = match style.aspect_ratio.filter(|r| *r > 0.0) {
+                Some(ratio) if b.kind != BoxKind::Image && !style.height.is_intrinsic() => {
+                    let pad = resolve_edges(&style.padding, cbw);
+                    let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
+                    let to_w = |h: f32| if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((h + pb_v) * ratio - pb_h).max(0.0) } else { h * ratio };
+                    let (h_min, h_max) = self.height_limits(&style, cb_h, pb_v);
+                    match self.resolve_height(&style, cb_h, pb_v) {
+                        Some(h) => {
+                            let t = to_w(h.clamp(h_min, h_max));
+                            if style.min_width.is_auto() && !crate::flex::is_scroll_container(&style) { t.max(min) } else { t }
+                        }
+                        None => w,
+                    }
+                }
+                _ => w,
+            };
             specified = Some(self.clamp_width(&style, w, cbw, pb_h));
         } else if style.width.is_auto() && b.kind != BoxKind::Image {
             if let Some(ratio) = style.aspect_ratio.filter(|r| *r > 0.0) {
@@ -2230,6 +2332,15 @@ impl<'a> Layouter<'a> {
             if l <= cb.x && r >= cb.x + cb.width {
                 return (x, yy, content_w);
             }
+            // A margin on the side of a float cannot pull the border box
+            // over it (as for other formatting context roots); on the other
+            // sides it positions the box from the containing block's edge.
+            let (left_float, right_float) = (l > cb.x, r < cb.x + cb.width);
+            let eml = if left_float { sml.max(0.0) } else { sml };
+            let emr = if right_float { smr.max(0.0) } else { smr };
+            let left_edge = if left_float { l.max(cb.x + eml) } else { cb.x + eml };
+            let right_edge = if right_float { r.min(cb.x + cb.width - emr) } else { cb.x + cb.width - emr };
+            let room = (right_edge - left_edge).max(0.0);
             // Only an auto width depends on the space left (percentages
             // resolve against the containing block).
             let auto = if b.formatting == Formatting::TableWrapper {
@@ -2240,12 +2351,12 @@ impl<'a> Layouter<'a> {
             let w = if !auto {
                 content_w
             } else if b.formatting == Formatting::TableWrapper {
-                self.wrapped_table_width(b, (r - l - sml - smr).max(0.0), mode)
+                self.wrapped_table_width(b, room, mode)
             } else {
-                self.compute_width(b, r - l, cb.height, pb_h, Some(sml), Some(smr), mode).0
+                self.compute_width(b, room, cb.height, pb_h, Some(0.0), Some(0.0), mode).0
             };
-            if w + pb_h + sml + smr <= r - l + 0.01 {
-                return (l + sml, yy, w);
+            if left_edge + w + pb_h <= right_edge + 0.01 {
+                return (left_edge, yy, w);
             }
             match bfc.next_y(yy) {
                 Some(ny) => yy = ny,
@@ -2339,9 +2450,13 @@ impl<'a> Layouter<'a> {
         // `height` attributes (which also give the aspect ratio before the
         // image arrives, so loading causes no layout shift).
         // `object-view-box` makes the shown region the natural size.
+        // (`zoom` scales the natural size, and the size attributes.)
+        let zoom = style.effective_zoom;
+        let attr_size = (b.attr_size.0.map(|v| v * zoom), b.attr_size.1.map(|v| v * zoom));
         let natural = b.image.as_ref().filter(|i| !i.broken).map(|img| {
             let n = img.natural_size();
-            crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h))
+            let (w, h) = crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h));
+            (w * zoom, h * zoom)
         });
         let fallback = if let Some(text) = b.text.as_deref().filter(|_| b.image.is_none()) {
             let font = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
@@ -2351,7 +2466,7 @@ impl<'a> Layouter<'a> {
         } else {
             (0.0, 0.0)
         };
-        let (mut iw, mut ih) = natural.unwrap_or((b.attr_size.0.unwrap_or(fallback.0), b.attr_size.1.unwrap_or(fallback.1)));
+        let (mut iw, mut ih) = natural.unwrap_or((attr_size.0.unwrap_or(fallback.0), attr_size.1.unwrap_or(fallback.1)));
         // Size containment (CSS Sizing 4 §6): the natural size of the
         // contained axes is `contain-intrinsic-size` (0 for `none`), with
         // no natural aspect ratio.
@@ -2372,7 +2487,7 @@ impl<'a> Layouter<'a> {
         // is only a fallback size).
         // (A `<video>` without media has the same 300x150 fallback size.)
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
-        let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0))) };
+        let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
         let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
         // `auto <ratio>` prefers the natural ratio.
@@ -3002,7 +3117,7 @@ impl<'a> Layouter<'a> {
         }
         let mut bfc = Bfc::new();
         // (An absolutely positioned box's `stretch` height keeps its margins.)
-        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, false);
+        let saved_ignore = std::mem::replace(&mut self.stretch_ignores_margins, (false, false));
         self.layout_block(c, &inner_cb, cb.y, &mut bfc, mode);
         self.stretch_ignores_margins = saved_ignore;
         self.forced_content_height = None;
@@ -3260,6 +3375,7 @@ impl<'a> Layouter<'a> {
             .node
             .and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::Marker))
             .unwrap_or_else(|| b.style.clone());
+        let text: std::rc::Rc<str> = std::rc::Rc::from(self.expand_marker_tabs(&style, &text).as_str());
         let font = self.font_for(&style);
         let size = style.font_size;
         let width = self.measurer.width(font, size, &text);
@@ -3268,7 +3384,8 @@ impl<'a> Layouter<'a> {
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
-        let gap = size * 0.45;
+        // The default marker ends with a space of its own font.
+        let gap = if b.marker_raw { 0.0 } else { self.measurer.space_width(font, size) };
         // Next to the first line (which may have been pushed by a float).
         // (An indented first line carries its marker along.)
         let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };

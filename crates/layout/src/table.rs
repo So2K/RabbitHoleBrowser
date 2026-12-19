@@ -613,6 +613,9 @@ impl<'a> Layouter<'a> {
                 _ => {}
             }
         }
+        // What spanning cells ask of their columns' maximum widths (a
+        // declared column width does not cap it).
+        let mut span_max = vec![0.0f32; n];
         let mut order: Vec<usize> = (0..g.cells.len()).collect();
         order.sort_by_key(|&i| g.cells[i].colspan);
         for i in order {
@@ -621,7 +624,25 @@ impl<'a> Layouter<'a> {
             let ex = cell_extras(&cell.style);
             let width = cell.style.width;
             let border_box = cell.style.box_sizing == BoxSizing::BorderBox;
-            let (cmin, cmax) = self.intrinsic(cell);
+            // A cell's own width does not make its contents' minimum: the
+            // column may be narrower than the width, down to the contents.
+            let (cmin, cmax) = if matches!(width, Length::Px(_)) && !cell.wm_wrapper {
+                let (lo, hi) = self.intrinsic_contents(cell, None);
+                // (Still limited by the cell's own `max-width` / `min-width`.)
+                let adj = |v: f32| if border_box { (v - ex).max(0.0) } else { v };
+                let (mut lo, mut hi) = (lo, hi);
+                if let Length::Px(m) = cell.style.max_width {
+                    lo = lo.min(adj(m));
+                    hi = hi.min(adj(m));
+                }
+                if let Length::Px(n) = cell.style.min_width {
+                    lo = lo.max(adj(n));
+                    hi = hi.max(adj(n));
+                }
+                (lo, hi)
+            } else {
+                self.intrinsic(cell)
+            };
             let (mut cmin, mut cmax) = (cmin + ex, cmax + ex);
             // `max-width` / `min-width` limit a cell's fixed width.
             let width = match width {
@@ -659,6 +680,7 @@ impl<'a> Layouter<'a> {
             } else {
                 let gaps = (info.colspan - 1) as f32 * hs;
                 let range = s..e;
+                let declared = fixed.is_some();
                 let fixed = |c: usize| cols.fixed[c].is_some() && cols.pct[c].is_none();
                 let auto = |c: usize| cols.fixed[c].is_none() && cols.pct[c].is_none();
                 if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) {
@@ -673,12 +695,19 @@ impl<'a> Layouter<'a> {
                 }
                 if cmax > sum_max {
                     spread(&mut cols.max[s..e], &weights, cmax - sum_max);
+                    // Only a declared cell width does this; wide contents do not
+                    // widen columns that have a declared width.
+                    if declared {
+                        for c in s..e {
+                            span_max[c] = span_max[c].max(cols.max[c]);
+                        }
+                    }
                 }
             }
         }
         for c in 0..n {
             if let Some(f) = cols.fixed[c] {
-                cols.max[c] = f.max(cols.min[c]);
+                cols.max[c] = f.max(cols.min[c]).max(span_max[c]);
             }
             cols.max[c] = cols.max[c].max(cols.min[c]);
         }
@@ -791,7 +820,11 @@ impl<'a> Layouter<'a> {
 
     /// `table-layout: fixed` column widths (CSS 2.1 §17.5.2.1).
     fn fixed_columns(&mut self, table: &mut LayoutBox, g: &Grid, w: f32) -> Vec<f32> {
-        let mut widths: Vec<Option<f32>> = g.col_widths.iter().map(|l| l.resolve(w)).collect();
+        // (A `calc()` mixing a percentage in a fixed table's column or cell
+        // width counts as `auto`.)
+        let plain = |l: &Length| if matches!(l, Length::Calc(..) | Length::Math(_)) { None } else { l.resolve(w) };
+        let mut widths: Vec<Option<f32>> = g.col_widths.iter().map(plain).collect();
+        let mut percent: Vec<bool> = g.col_widths.iter().map(|l| matches!(l, Length::Percent(_))).collect();
         let mut border_floors = Vec::new();
         let rtl = table.style.direction == rabbithole_style::Direction::Rtl;
         // Only the first row participates in fixed column sizing.
@@ -809,12 +842,13 @@ impl<'a> Layouter<'a> {
                 }
             }
             let ex = cell_extras(&cell.style);
-            let Some(cw) = cell.style.width.resolve(w) else { continue };
+            let Some(cw) = plain(&cell.style.width) else { continue };
             let cw = if cell.style.box_sizing == BoxSizing::BorderBox { cw } else { cw + ex };
             let span = info.colspan as f32;
             for c in info.col..info.col + info.colspan {
                 if widths[c].is_none() {
                     widths[c] = Some(cw / span);
+                    percent[c] = matches!(cell.style.width, Length::Percent(_));
                 }
             }
         }
@@ -849,10 +883,21 @@ impl<'a> Layouter<'a> {
         }).collect();
         let total: f32 = out.iter().sum();
         if free == 0 && total < w && total > 0.0 {
-            // All columns sized: the extra goes to them proportionally.
-            let k = w / total;
-            for x in &mut out {
-                *x *= k;
+            // All columns sized: the extra goes to them proportionally,
+            // to the non-percentage ones when there are any.
+            let fixed: f32 = out.iter().zip(&percent).filter(|(_, p)| !**p).map(|(x, _)| *x).sum();
+            if fixed > 0.0 && fixed < total {
+                let k = (w - (total - fixed)) / fixed;
+                for (x, p) in out.iter_mut().zip(&percent) {
+                    if !*p {
+                        *x *= k;
+                    }
+                }
+            } else {
+                let k = w / total;
+                for x in &mut out {
+                    *x *= k;
+                }
             }
         }
         out

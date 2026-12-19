@@ -1130,6 +1130,29 @@ fn stretch_height_fills_the_containing_block() {
 }
 
 #[test]
+fn stretch_height_keeps_margins_that_do_not_collapse_through_the_container() {
+    let css = "#c { height: 200px } #a { height: stretch; margin: 10px 0 }";
+    // A bordered container, or a formatting context root: the margins count.
+    for container in ["#c { border: 1px solid }", "#c { display: flow-root }"] {
+        let fx = Fx::new("<div id=c><div id=a></div></div>", &format!("{css} {container}"));
+        let t = fx.layout();
+        assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
+    }
+}
+
+#[test]
+fn margins_collapse_through_a_box_whose_stretch_or_max_size_is_zero() {
+    // The used height is zero, so the margins collapse through: the second
+    // block sits 50px below the first, not 100px.
+    for style in ["height: stretch", "min-height: stretch", "height: 1px; max-height: stretch", "height: 1px; max-height: 0"] {
+        let css = format!("#c {{ height: 100px; border: 1px solid }} #a {{ margin: 50px 0; {style} }} #p, #q {{ height: 10px }}");
+        let fx = Fx::new("<div id=c><div id=p></div><div id=a></div><div id=q></div></div>", &css);
+        let t = fx.layout();
+        assert_near!(fx.by_id(&t, "q").rect.y - fx.by_id(&t, "p").rect.y - 10.0, 50.0);
+    }
+}
+
+#[test]
 fn grid_lanes_negative_margin_does_not_regress_the_running_position() {
     let fx = Fx::new(
         "<div id=g><div style='height:50px'></div><div style='height:50px'></div><div style='height:50px'></div><div id=a style='height:50px;margin-top:-100px'></div><div id=b style='height:50px'></div></div>",
@@ -1177,4 +1200,229 @@ fn flex_container_with_aspect_ratio_grows_to_its_items() {
     );
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
+}
+
+#[test]
+fn flex_column_wrap_items_are_fit_content_wide_and_stretch_to_their_line() {
+    // Two lines in a short column container: the auto-width item measures
+    // fit-content (30px) for line sizing, then takes the line's stretched size.
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b><div style='width:30px;height:5px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-direction: column; flex-wrap: wrap; width: 200px; height: 10px }
+         #a { width: 10px; height: 10px; flex: none } #b { height: 10px; flex: none }",
+    );
+    let t = fx.layout();
+    // Free space 160 is shared between the two lines (10 + 30 content).
+    assert_near!(fx.by_id(&t, "b").rect.x, 90.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 110.0);
+}
+
+#[test]
+fn flex_wrap_reverse_places_fixed_size_items_at_the_far_edge_of_a_stretched_line() {
+    let fx = Fx::new(
+        "<div id=c><div id=a></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-wrap: wrap-reverse; width: 200px; height: 100px }
+         #a { width: 20px; height: 10px; flex: none }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.y, 90.0);
+}
+
+fn border_box_image_size(item_css: &str) -> (f32, f32) {
+    let css = format!(
+        "body {{ margin: 0 }} #c {{ display: flex; width: 40px; height: 40px; align-items: flex-start }}
+         #a {{ box-sizing: border-box; padding: 1px 2px 3px 4px; min-width: 0; min-height: 0; {item_css} }}"
+    );
+    let fx = Fx::new("<div id=c><img id=a src=x></div>", &css);
+    let mut images = HashMap::new();
+    images.insert(fx.doc.element_by_id("a").unwrap(), std::sync::Arc::new(rabbithole_gfx::Image::new(16, 16, vec![200u8; 16 * 16 * 4])));
+    let bgs = HashMap::new();
+    let scrolls = HashMap::new();
+    let ctx = LayoutContext {
+        doc: &fx.doc,
+        styles: &fx.styles,
+        fonts: &fx.fonts,
+        images: &images,
+        background_images: &bgs,
+        scroll_offsets: &scrolls,
+        page_scroll: (0.0, 0.0),
+        viewport_width: 800.0,
+        viewport_height: 600.0,
+    };
+    let t = layout(&ctx);
+    let a = fx.by_id(&t, "a");
+    (a.rect.w, a.rect.h)
+}
+
+#[test]
+fn flex_border_box_image_keeps_its_border_box_sizes() {
+    // 1:1 image with 6px horizontal and 4px vertical padding.
+    let (w, h) = border_box_image_size("height: 30px");
+    assert_near!(w, 32.0);
+    assert_near!(h, 30.0);
+    let (w, h) = border_box_image_size("min-width: 34px");
+    assert_near!(w, 34.0);
+    assert_near!(h, 32.0);
+}
+
+#[test]
+fn flex_intrinsic_width_uses_the_flex_fraction_of_zero_basis_items() {
+    // Both items have a zero flex basis and equal grow factors: the
+    // container is as wide as twice the largest contribution.
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "body { margin: 0 } #c { display: inline-flex }
+         #a { width: 100px; flex: 1 1 0px; height: 10px } #b { width: 40px; flex: 1 1 0px; height: 10px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 200.0);
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 100.0);
+}
+
+#[test]
+fn flex_min_content_width_scales_fractions_by_small_grow_factors() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:100px'></div></div><div id=b><div style='width:100px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; width: min-content; height: 20px }
+         #a { flex: 0.1 1 200px; width: 500px } #b { flex: 0.1 0 100px; width: 200px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 330.0);
+    assert_near!(fx.by_id(&t, "a").rect.w, 203.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 103.0);
+}
+
+#[test]
+fn flex_wrap_reverse_puts_the_baseline_group_against_the_far_edge() {
+    let fx = Fx::new(
+        "<div id=c><div id=a></div><div id=b></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-wrap: wrap-reverse; align-items: baseline; width: 100px; height: 60px }
+         #a { width: 10px; height: 10px } #b { width: 10px; height: 30px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "b").rect.y, 30.0);
+    assert_near!(fx.by_id(&t, "a").rect.y, 50.0);
+}
+
+#[test]
+fn flex_scroll_container_baseline_stays_inside_its_border_box() {
+    let fx = Fx::new(
+        "<div id=c><div style='width:10px;height:100px'></div></div>",
+        "body { margin: 0 } #c { display: inline-flex; overflow: hidden; height: 40px; align-items: center }",
+    );
+    let t = fx.layout();
+    let c = fx.by_id(&t, "c");
+    let baseline = c.first_baseline().expect("baseline");
+    assert!(baseline >= c.rect.y - 0.01 && baseline <= c.rect.bottom() + 0.01, "{baseline} outside {:?}", c.rect);
+}
+
+#[test]
+fn flex_item_min_content_min_width_wins_over_a_smaller_max_width() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:100px;height:10px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; width: 200px } #a { min-width: min-content; max-width: 50px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 100.0);
+}
+
+#[test]
+fn flex_column_item_min_content_min_height_wins_over_a_smaller_max_height() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='height:30px'></div></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-direction: column; width: 100px } #a { min-height: min-content; max-height: 10px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.h, 30.0);
+}
+
+#[test]
+fn grid_safe_center_keeps_an_overflowing_item_at_the_start() {
+    let fx = Fx::new(
+        "<div id=g><div id=a></div></div><div id=h><div id=b></div></div>",
+        "body { margin: 0 } #g, #h { display: grid; grid-template-columns: 150px; grid-template-rows: 50px; justify-items: safe center; align-items: safe center }
+         #h { justify-items: unsafe center; align-items: center }
+         #a, #b { width: 180px; height: 80px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.x, 0.0);
+    assert_near!(fx.by_id(&t, "a").rect.y, 0.0);
+    assert_near!(fx.by_id(&t, "b").rect.x, -15.0);
+    assert_near!(fx.by_id(&t, "b").rect.y - fx.by_id(&t, "h").rect.y, -15.0);
+}
+
+#[test]
+fn flex_percent_height_in_a_nested_auto_height_column_container_is_auto() {
+    let fx = Fx::new(
+        "<div class=c><div class=c><div id=a></div><div id=b></div></div></div>",
+        "body { margin: 0 } .c { display: flex; flex-direction: column } #a { height: 100px; width: 100px } #b { height: 50% }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "b").rect.h, 0.0);
+}
+
+#[test]
+fn flex_intrinsic_width_of_zero_basis_non_growing_items_keeps_their_min_content() {
+    let fx = Fx::new(
+        "<div id=c><div id=a><div style='width:30px;height:10px'></div></div></div>",
+        "body { margin: 0 } #c { display: inline-flex } #a { flex: 0 1 0px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 30.0);
+}
+
+#[test]
+fn flex_column_container_with_aspect_ratio_grows_to_its_items() {
+    let fx = Fx::new(
+        "<div id=f><div style='width:100%;height:100px;flex:none'></div></div>",
+        "body { margin: 0 } #f { display: flex; flex-direction: column; width: 100px; aspect-ratio: 2 / 1 }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "f").rect.h, 100.0);
+}
+
+#[test]
+fn flex_container_keeps_no_break_spaces_as_anonymous_items() {
+    let fx = Fx::new(
+        "<div id=c><div id=a style='width:50px'></div>&nbsp;<div id=b style='width:50px'></div></div>",
+        "body { margin: 0 } #c { display: flex; width: 300px; justify-content: flex-end }",
+    );
+    let t = fx.layout();
+    let (a, b) = (fx.by_id(&t, "a"), fx.by_id(&t, "b"));
+    // The space between the two boxes is an item of its own.
+    assert!(b.rect.x - (a.rect.x + a.rect.w) > 1.0, "gap {}", b.rect.x - (a.rect.x + a.rect.w));
+    assert_near!(b.rect.x + b.rect.w, 300.0);
+}
+
+#[test]
+fn row_flex_item_of_an_indefinite_column_container_centers_in_its_minimum_height() {
+    let fx = Fx::new(
+        "<div class=c><div id=r><span id=s>hi</span></div></div>",
+        "body { margin: 0 } .c { display: flex; flex-direction: column } #r { display: flex; align-items: center; min-height: 100px; width: max-content } #s { height: 20px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "r").rect.h, 100.0);
+    assert_near!(fx.by_id(&t, "s").rect.y - fx.by_id(&t, "r").rect.y, 40.0);
+}
+
+#[test]
+fn grid_lanes_safe_center_keeps_an_overflowing_item_at_the_start() {
+    let fx = Fx::new(
+        "<div id=g><div id=a></div></div>",
+        "body { margin: 0 } #g { display: grid-lanes; grid-template-columns: 50px; width: 50px } #a { width: 80px; height: 10px; justify-self: safe end }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.x, 0.0);
+}
+
+#[test]
+fn flex_min_content_width_of_shrinking_items_is_the_sum_of_their_contributions() {
+    let fx = Fx::new(
+        "<div id=p><div id=c><div id=a></div><div id=b></div></div></div>",
+        "body { margin: 0 } #p { width: 0 } #c { display: flex; float: left; height: 10px }
+         #a { flex: 0 10 300px; width: 200px } #b { flex: 0 1 1000px; width: 500px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "c").rect.w, 700.0);
 }

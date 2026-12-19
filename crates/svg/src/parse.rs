@@ -502,8 +502,8 @@ impl<'a> Builder<'a> {
             "rect" => {
                 let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
                 let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
-                let w = length_or(self.attr(n, "width"), vw, 0.0);
-                let h = length_or(self.attr(n, "height"), vh, 0.0);
+                let w = length_or(self.geo(n, "width").as_deref(), vw, 0.0);
+                let h = length_or(self.geo(n, "height").as_deref(), vh, 0.0);
                 if w <= 0.0 || h <= 0.0 {
                     return None;
                 }
@@ -570,8 +570,8 @@ impl<'a> Builder<'a> {
                 let image = decode_data_url(&href)?;
                 let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
                 let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
-                let w = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.natural_width as f32);
-                let h = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.natural_height as f32);
+                let w = self.geo(n, "width").as_deref().and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.natural_width as f32);
+                let h = self.geo(n, "height").as_deref().and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.natural_height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }

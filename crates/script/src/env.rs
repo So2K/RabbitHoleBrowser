@@ -98,6 +98,11 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// Border box of the generated box of `::before` (else `::after`) of a
+    /// node, in document coordinates.
+    fn pseudo_rect(&mut self, _node: NodeId, _after: bool) -> Option<Rect> {
+        None
+    }
     /// Corrections to the layout position for offsetLeft and offsetTop.
     fn offset_adjustment(&mut self, _frame: Option<u64>, _node: NodeId, _parent: Option<NodeId>) -> (f32, f32) {
         (0.0, 0.0)
@@ -178,6 +183,15 @@ pub trait HostEnv {
         self.viewport()
     }
     fn scroll(&self) -> (f32, f32);
+    /// The scroll position after bringing layout up to date, with the
+    /// scroll anchoring adjustment it makes (what `scrollTop` and
+    /// `scrollY` report).
+    /// A relative scroll (`scrollBy`) is starting / ending: snapping keeps
+    /// its direction.
+    fn set_scroll_relative(&mut self, _by: bool) {}
+    fn scroll_settled(&mut self) -> (f32, f32) {
+        self.scroll()
+    }
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;

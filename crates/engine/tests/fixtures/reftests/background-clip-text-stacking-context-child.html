@@ -1,0 +1,5 @@
+<!DOCTYPE html><title>background-clip: text includes the text of stacking context children</title>
+<link rel="match" href="background-clip-text-stacking-context-child-ref.html">
+<meta name="fuzzy" content="maxDifference=0-130; totalPixels=0-1200">
+<style>body { margin: 0; font: 30px sans-serif } .t { background: green; background-clip: text; color: transparent }</style>
+<div class="t">Own<div style="transform: translateX(0)">Transformed</div><div style="position: relative">Positioned</div><div style="filter: opacity(1)">Filtered</div></div>

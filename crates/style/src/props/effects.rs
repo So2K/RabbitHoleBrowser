@@ -330,12 +330,18 @@ fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Opt
                 for (i, v) in m.iter_mut().enumerate() {
                     *v = num(i)?;
                 }
+                // (The translation is in px: zoomed.)
+                m[4] *= ctx.zoom;
+                m[5] *= ctx.zoom;
                 TransformOp::Matrix(m)
             }
             ("matrix3d", 16) => {
                 let mut m = [0.0; 16];
                 for (i, v) in m.iter_mut().enumerate() {
                     *v = num(i)?;
+                }
+                for t in &mut m[12..15] {
+                    *t *= ctx.zoom;
                 }
                 TransformOp::Matrix3d(Box::new(m))
             }
@@ -499,14 +505,16 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                             ostyle = Some(BorderStyle::Solid);
                             auto = true;
                         }
-                        "solid" | "inset" | "outset" | "groove" | "ridge" => ostyle = Some(BorderStyle::Solid),
+                        "solid" | "inset" | "outset" => ostyle = Some(BorderStyle::Solid),
+                        "groove" => ostyle = Some(BorderStyle::Groove),
+                        "ridge" => ostyle = Some(BorderStyle::Ridge),
                         "dashed" => ostyle = Some(BorderStyle::Dashed),
                         "dotted" => ostyle = Some(BorderStyle::Dotted),
                         "double" => ostyle = Some(BorderStyle::Double),
                         "invert" => col = Some(None),
-                        "thin" => width = Some(1.0),
-                        "medium" => width = Some(3.0),
-                        "thick" => width = Some(5.0),
+                        "thin" => width = Some(1.0 * ctx.zoom),
+                        "medium" => width = Some(3.0 * ctx.zoom),
+                        "thick" => width = Some(5.0 * ctx.zoom),
                         _ => {
                             if let Some(cc) = color(c, current) {
                                 col = Some(Some(cc));
@@ -527,19 +535,19 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             style.outline_auto = auto;
             // The width is kept with `none` (it inherits as specified;
             // painting checks the style).
-            style.outline_width = width.unwrap_or(3.0);
+            style.outline_width = snap_outline_width(width.unwrap_or(3.0));
             style.outline_color = col.unwrap_or(None);
         }
         "outline-width" => {
             let w = match values::ident(c0).as_deref() {
-                Some("thin") => Some(1.0),
-                Some("medium") => Some(3.0),
-                Some("thick") => Some(5.0),
+                Some("thin") => Some(1.0 * ctx.zoom),
+                Some("medium") => Some(3.0 * ctx.zoom),
+                Some("thick") => Some(5.0 * ctx.zoom),
                 Some(_) => None,
                 None => super::px(c0, ctx),
             };
             if let Some(w) = w {
-                style.outline_width = w;
+                style.outline_width = snap_outline_width(w);
             }
         }
         "outline-style" => {
@@ -547,7 +555,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.outline_auto = kw == "auto";
                 style.outline_style = match kw.as_str() {
                     "none" | "hidden" => BorderStyle::None,
-                    "auto" | "solid" | "inset" | "outset" | "groove" | "ridge" => BorderStyle::Solid,
+                    "auto" | "solid" | "inset" | "outset" => BorderStyle::Solid,
+                    "groove" => BorderStyle::Groove,
+                    "ridge" => BorderStyle::Ridge,
                     "dashed" => BorderStyle::Dashed,
                     "dotted" => BorderStyle::Dotted,
                     "double" => BorderStyle::Double,
@@ -582,7 +592,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.outline_offset = 0.0;
                 style.outline_offset_inset = true;
             } else if let Some(v) = super::px(c0, ctx) {
-                style.outline_offset = v;
+                style.outline_offset = snap_outline_offset(v);
                 style.outline_offset_inset = false;
             }
         }
@@ -885,6 +895,18 @@ pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
         "inline-end" => vec![logical(true, false), logical(false, false)],
         _ => return None,
     })
+}
+
+/// The computed `outline-width`: a width under 1px that is not zero rounds
+/// up to 1px, others round down (CSS Basic UI 4 §5.2).
+fn snap_outline_width(w: f32) -> f32 {
+    if w > 0.0 && w < 1.0 { 1.0 } else { w.floor() }
+}
+
+/// The computed `outline-offset` snaps its magnitude like `outline-width`
+/// and keeps its sign.
+fn snap_outline_offset(v: f32) -> f32 {
+    v.signum() * snap_outline_width(v.abs())
 }
 
 /// `contain`: `none | strict | content | [ [ size | inline-size ] || layout || style || paint ]`

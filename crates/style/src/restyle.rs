@@ -1302,14 +1302,6 @@ fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
     a.width == b.width && a.height == b.height && a.screen == b.screen && a.scripting == b.scripting
 }
 
-fn display_class(d: Display) -> u8 {
-    match d {
-        Display::Flex | Display::InlineFlex => 1,
-        Display::Grid | Display::InlineGrid => 2,
-        _ => 0,
-    }
-}
-
 /// Parent change bits passed down the walk.
 const P_ANY: u8 = 1;
 const P_INH: u8 = 2;
@@ -1447,6 +1439,17 @@ impl StyleEngine {
         // Shared styles depend on `@font-feature-values`.
         self.share.clear();
         tree.font_faces = collect_font_faces(author, &self.env, opts);
+        for sheet in author {
+            let mut rules = Vec::new();
+            sheet.counter_styles(&self.env, &mut rules);
+            for (name, decls) in rules {
+                if crate::counter_style::name_allowed(name) {
+                    if let Some(r) = crate::counter_style::parse_rule(name, decls) {
+                        tree.counter_styles.insert(name.to_string(), Rc::new(r));
+                    }
+                }
+            }
+        }
         tree.color_profiles = crate::color_profile::collect(author, &self.env, opts);
         self.color_profiles = Rc::new(tree.color_profiles.iter().cloned().collect());
         let mut fv: std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>> = std::collections::HashMap::new();
@@ -2105,7 +2108,7 @@ impl StyleEngine {
                         // rem units everywhere depend on it.
                         force = true;
                     }
-                    root_fs = out.style.font_size;
+                    root_fs = out.style.unzoomed_font_size();
                     tree.root_font_size = root_fs;
                 }
                 // Container queries by name (and style queries) of the whole
@@ -2121,7 +2124,7 @@ impl StyleEngine {
                             if !o.inherited_eq(&out.style) {
                                 child_change |= P_INH;
                             }
-                            if display_class(o.display) != display_class(out.style.display) {
+                            if o.display != out.style.display {
                                 child_change |= P_DISP;
                             }
                         }
@@ -2186,7 +2189,7 @@ impl StyleEngine {
                 if node == html {
                     // `rem` lengths of recomputed descendants resolve
                     // against the root element's (unchanged) font size.
-                    root_fs = style.font_size;
+                    root_fs = style.unzoomed_font_size();
                 }
                 (style, vars)
             };
@@ -2286,7 +2289,7 @@ impl StyleEngine {
         for &node in chain[..=i].iter().rev() {
             let o = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = o.style.font_size;
+                root_fs = o.style.unzoomed_font_size();
             }
             vars = o.vars;
             parent = o.style;
@@ -2342,7 +2345,7 @@ impl StyleEngine {
         for &node in &chain {
             let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = out.style.font_size;
+                root_fs = out.style.unzoomed_font_size();
             }
             let style = out.style;
             vars = out.vars;
@@ -2410,6 +2413,66 @@ impl StyleEngine {
     /// `::selection` styles of `elements` (see [`Self::highlight_styles`]).
     pub fn selection_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, elements: &[NodeId]) -> crate::highlight::SelectionStyles {
         self.highlight_styles(doc, opts, tree, elements, rabbithole_css::PseudoElement::Selection)
+    }
+
+    /// The computed style of `node`'s highlight pseudo-element `which`
+    /// (`getComputedStyle(node, "::selection")`), inheriting through the
+    /// highlight styles of its ancestors. `None` when no rule of the chain
+    /// styles it.
+    pub fn highlight_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
+        if !self.has_pseudo_rules(which) {
+            return None;
+        }
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let empty_vars: Rc<Vars> = Vars::empty();
+        let initial = Rc::new(ComputedStyle::initial());
+        let mut chain = Vec::new();
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if doc.element(n).is_some() {
+                chain.push(n);
+            }
+            cur = doc.flat_parent(n);
+        }
+        let mut raw: Option<Rc<(ComputedStyle, Vec<String>)>> = None;
+        let mut parent: Option<NodeId> = None;
+        for &n in chain.iter().rev() {
+            let base = match &raw {
+                Some(r) => &r.0,
+                None => parent.and_then(|p| tree.get(p)).map(|s| &**s).unwrap_or(&*initial),
+            };
+            // `font-size` and `line-height` come from the originating element,
+            // and an undeclared `color` is `currentcolor` of that element.
+            let mut base = base.clone();
+            if let Some(o) = tree.get(n) {
+                base.font_size = o.font_size;
+                base.line_height = o.line_height;
+                base.line_height_number = o.line_height_number;
+                if !raw.as_ref().is_some_and(|r| r.1.iter().any(|d| d == "color")) {
+                    base.color = o.color;
+                    base.color_components = o.color_components.clone();
+                }
+            }
+            let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
+            let own = crate::cascade::highlight_pseudo_style(doc, n, &base, &vars, tree.root_font_size, &cx, which).map(Rc::new);
+            raw = own.or(raw);
+            parent = Some(n);
+        }
+        let raw = raw?;
+        let mut out = raw.0.clone();
+        if let Some(o) = tree.get(node) {
+            out.font_size = o.font_size;
+            out.line_height = o.line_height;
+            out.line_height_number = o.line_height_number;
+            if !raw.1.iter().any(|d| d == "color") {
+                out.color = o.color;
+                out.color_components = o.color_components.clone();
+            }
+        }
+        Some(Rc::new(out))
     }
 
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)

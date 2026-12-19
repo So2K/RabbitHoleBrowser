@@ -35,6 +35,32 @@ fn text_align(a: TextAlign) -> &'static str {
     }
 }
 
+fn decoration_lines(s: &ComputedStyle) -> String {
+    let d = s.text_decoration;
+    match d.error {
+        1 => return "spelling-error".into(),
+        2 => return "grammar-error".into(),
+        _ => {}
+    }
+    let parts: Vec<&str> = [(d.underline, "underline"), (d.overline, "overline"), (d.line_through, "line-through"), (d.blink, "blink")]
+        .into_iter().filter(|p| p.0).map(|p| p.1).collect();
+    if parts.is_empty() { "none".into() } else { parts.join(" ") }
+}
+
+fn emphasis_style(s: &ComputedStyle) -> String {
+    use rabbithole_style::EmphasisStyle;
+    match &s.text_emphasis_style {
+        EmphasisStyle::None => "none".into(),
+        EmphasisStyle::Custom(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
+        EmphasisStyle::Shape { open, shape } => {
+            let vertical = matches!(s.writing_mode, rabbithole_style::WritingMode::VerticalRl | rabbithole_style::WritingMode::VerticalLr);
+            let shape = if *shape == 0 { if vertical { 5 } else { 2 } } else { *shape };
+            let name = ["", "dot", "circle", "double-circle", "triangle", "sesame"][usize::from(shape.min(5))];
+            if *open { format!("open {name}") } else { name.into() }
+        }
+    }
+}
+
 /// The computed value of `prop` when it is one of these properties.
 pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::{FlexWrap, ListStylePosition, Overscroll, TextOverflow, WritingMode};
@@ -84,6 +110,9 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             WritingMode::VerticalLr => "vertical-lr",
             WritingMode::SidewaysLr => "sideways-lr",
         }.into(),
+        "overflow-anchor" => if s.overflow_anchor_none { "none" } else { "auto" }.into(),
+        "overscroll-behavior-inline" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_y } else { s.overscroll_x }),
+        "overscroll-behavior-block" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_x } else { s.overscroll_y }),
         "overscroll-behavior-x" => overscroll(s.overscroll_x),
         "overscroll-behavior-y" => overscroll(s.overscroll_y),
         "overscroll-behavior" => {
@@ -95,6 +124,12 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
         "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
         "text-decoration-color" => color_css(s.text_decoration_color.unwrap_or(s.color)),
+        "outline" => format!(
+            "{} {} {}",
+            super::px(s.outline_width),
+            if s.outline_auto { "auto" } else { super::border_style_css(s.outline_style) },
+            color_css(s.outline_color.unwrap_or(s.color))
+        ),
         "outline-style" => if s.outline_auto { "auto".into() } else { super::border_style_css(s.outline_style).into() },
         "hyphens" => ["none", "manual", "auto"].get(usize::from(s.hyphens)).copied().unwrap_or("manual").into(),
         "text-justify" => ["auto", "none", "inter-word", "inter-character"].get(usize::from(s.text_justify)).copied().unwrap_or("auto").into(),
@@ -123,7 +158,50 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 .into_iter().filter(|p| p.0).map(|p| p.1).collect();
             if parts.is_empty() { "auto".into() } else { parts.join(" ") }
         }
+        "text-emphasis-position" if s.text_emphasis_auto => "auto".into(),
         "text-emphasis-position" => format!("{}{}", if s.text_emphasis_over { "over" } else { "under" }, if s.text_emphasis_right { "" } else { " left" }),
+        "text-emphasis-style" => emphasis_style(s),
+        "text-emphasis" => format!("{} {}", emphasis_style(s), color_css(s.text_emphasis_color.unwrap_or(s.color))),
+        "text-decoration-line" => decoration_lines(s),
+        "text-decoration" => {
+            let mut parts = Vec::new();
+            let lines = decoration_lines(s);
+            if lines != "none" {
+                parts.push(lines);
+            }
+            let style = kebab(s.text_decoration_style);
+            if style != "solid" {
+                parts.push(style);
+            }
+            if s.text_decoration_thickness_from_font {
+                parts.push("from-font".into());
+            } else if let Some(p) = s.text_decoration_thickness_pct {
+                parts.push(format!("{}%", super::fmt_num(p)));
+            } else if let Some(t) = s.text_decoration_thickness {
+                parts.push(super::px(t));
+            }
+            if let Some(c) = s.text_decoration_color {
+                parts.push(color_css(c));
+            }
+            if parts.is_empty() { "none".into() } else { parts.join(" ") }
+        }
+        "text-decoration-thickness" => if s.text_decoration_thickness_from_font {
+            "from-font".into()
+        } else if let Some(p) = s.text_decoration_thickness_pct {
+            format!("{}%", super::fmt_num(p))
+        } else {
+            s.text_decoration_thickness.map_or_else(|| "auto".into(), super::px)
+        },
+        "text-underline-offset" => match s.text_underline_offset {
+            rabbithole_style::UnderlineOffset::Auto => "auto".into(),
+            rabbithole_style::UnderlineOffset::Px(v) => super::px(v),
+            rabbithole_style::UnderlineOffset::Percent(p) => format!("{p}%"),
+        },
+        "text-decoration-inset" if s.text_decoration_inset_auto => "auto".into(),
+        "text-decoration-inset" => {
+            let (a, b) = (super::position_css(&s.text_decoration_inset.0), super::position_css(&s.text_decoration_inset.1));
+            if a == b { a } else { format!("{a} {b}") }
+        }
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
         "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
@@ -174,8 +252,17 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 if parts.is_empty() { "none".into() } else { parts.join(" ") }
             }
         }
-        "counter-reset" | "counter-increment" => {
-            let list = if prop == "counter-reset" { &s.counter_reset } else { &s.counter_increment };
+        "counter-reset" => {
+            if s.counter_reset.is_empty() { "none".into() } else {
+                s.counter_reset.iter().map(|c| match (c.reversed, c.value) {
+                    (true, None) => format!("reversed({})", c.name),
+                    (true, Some(v)) => format!("reversed({}) {v}", c.name),
+                    (false, v) => format!("{} {}", c.name, v.unwrap_or(0)),
+                }).collect::<Vec<_>>().join(" ")
+            }
+        }
+        "counter-increment" | "counter-set" => {
+            let list = if prop == "counter-set" { &s.counter_set } else { &s.counter_increment };
             if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ") }
         }
         _ => return None,

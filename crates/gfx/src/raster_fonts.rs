@@ -223,12 +223,15 @@ impl RasterFonts {
     fn fallback_run(&self, font: FontId, text: &str) -> ShapedRun {
         let face = self.face_entry(font.0);
         let upem = face.parsed.metrics.units_per_em();
-        let glyphs = text
-            .char_indices()
-            .map(|(byte, ch)| {
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let glyphs = chars
+            .iter()
+            .enumerate()
+            .map(|(k, &(byte, ch))| {
                 let glyph = face.parsed.metrics.lookup_glyph_index(ch);
                 let adv = face.parsed.metrics.metrics_indexed(glyph, upem).advance_width;
-                PlainGlyph { glyph, kern: None, adv, spaced: !crate::font::is_zero_width(ch), byte }
+                let ends_cluster = chars.get(k + 1).is_none_or(|n| !crate::font::is_combining(n.1));
+                PlainGlyph { glyph, kern: None, adv, spaced: !crate::font::is_zero_width(ch) && ends_cluster, byte }
             })
             .collect();
         ShapedRun { segs: vec![RunSeg::Plain { face: face.resolved, upem, glyphs }] }

@@ -88,7 +88,7 @@ pub struct IncrementalState {
     /// Layout is out of date.
     layout_dirty: bool,
     /// The display list is out of date.
-    dl_dirty: bool,
+    pub(crate) dl_dirty: bool,
     /// Rasterized inline `<svg>` roots: rasterized again when their
     /// content changes.
     pub(crate) inline_svgs: HashSet<NodeId>,
@@ -1097,6 +1097,12 @@ impl Engine {
     /// here): scroll by the distance the anchor moved unless a suppression
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
+    pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
+        if page.incr.layout_current() {
+            self.scroll_anchoring(page);
+        }
+    }
+
     fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
         let toggled = std::mem::take(&mut page.incr.abspos_toggled);
@@ -1173,6 +1179,7 @@ impl Engine {
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);
         self.scroll_anchoring(page);
+        self.resnap_after_layout(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }
@@ -1382,7 +1389,7 @@ impl Engine {
             let r = Rect::new(r.x.floor(), r.y.floor(), (r.right().ceil() - r.x.floor()).max(0.0), (r.bottom().ceil() - r.y.floor()).max(0.0));
             canvas.push_clip(r);
             canvas.fill_rect(r, rabbithole_gfx::Color::WHITE);
-            if page.background.a > 0 {
+            if page.background.a == 255 {
                 canvas.fill_rect(r, page.background);
             }
             canvas.pop_clip();
@@ -1446,10 +1453,11 @@ fn collect_containers(
     // `ch`, `ex` and `ic` come in em: container queries want px.
     let units = |s: &rabbithole_style::ComputedStyle| {
         let (ch, ex, ic) = rabbithole_style::values::font_units(s);
-        (ch * s.font_size, ex * s.font_size, ic * s.font_size, 0.7 * s.font_size, s.line_height_px())
+        let z = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
+        ((ch * s.font_size) / z, (ex * s.font_size) / z, (ic * s.font_size) / z, 0.7 * s.font_size / z, s.line_height_px() / z)
     };
     let (root_fs, root_units) = match root_style {
-        Some(s) => (s.font_size, units(s)),
+        Some(s) => (s.unzoomed_font_size(), units(s)),
         None => (16.0, (8.0, 8.0, 16.0, 11.2, 18.0)),
     };
     while let Some(b) = stack.pop() {
@@ -1472,6 +1480,10 @@ fn collect_containers(
                 if !s.container_size {
                     if s.writing_mode.is_vertical() { width = 0.0 } else { height = 0.0 }
                 }
+                // (Queries compare unzoomed lengths: the container's `zoom` is divided out.)
+                let zoom = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
+                width /= zoom;
+                height /= zoom;
                 let (ch, ex, ic, cap, lh) = units(s);
                 let scroll_state = s.container_scroll_state.then(|| {
                     use rabbithole_style::{Direction, WritingMode};
@@ -1500,7 +1512,7 @@ fn collect_containers(
                     both_axes: s.container_size,
                     vertical: s.writing_mode.is_vertical(),
                     names: s.container_names.as_deref().cloned().unwrap_or_default(),
-                    font_size: s.font_size,
+                    font_size: s.font_size / zoom,
                     no_size: !s.container_inline || table_like,
                     ex,
                     ch,
@@ -1527,6 +1539,34 @@ fn collect_containers(
 /// markers, form controls...).
 /// Whether `n` is an element of the SVG namespace (part of an inline
 /// `<svg>` drawing).
+/// An animation changed the style of `node`: when it is inside a rendered
+/// inline `<svg>`, draw that one again when the page is presented.
+pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) {
+    if page.incr.inline_svgs.is_empty() || !in_svg(&page.doc, node) {
+        return;
+    }
+    let mut top = None;
+    let mut cur = Some(node);
+    while let Some(c) = cur {
+        if page.doc.is_element(c, "svg") {
+            top = Some(c);
+        }
+        cur = page.doc.parent(c);
+    }
+    let Some(t) = top.filter(|t| page.incr.inline_svgs.contains(t)) else { return };
+    let Page { images, incr, .. } = page;
+    let Some(svg) = incr.svg_trees.get_mut(&t) else { return };
+    svg.tree = None;
+    match incr.pending_svgs.iter_mut().find(|p| p.node == t && images.get(&t).is_some_and(|i| Arc::ptr_eq(i, &p.placeholder))) {
+        Some(p) => p.tree = None,
+        None => {
+            if let Some(image) = images.get(&t) {
+                incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
+            }
+        }
+    }
+}
+
 fn in_svg(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
 }

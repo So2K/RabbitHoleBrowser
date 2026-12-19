@@ -15,8 +15,8 @@ const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area",
     "view-transition-name", "view-transition-class", "animation-timeline", "scroll-timeline", "scroll-timeline-name", "view-timeline", "view-timeline-name",
     "animation-range", "timeline-scope", "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
-    "field-sizing", "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "-webkit-box-reflect",
-    "zoom", "dynamic-range-limit", "container-name-x",
+    "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "-webkit-box-reflect",
+    "dynamic-range-limit", "container-name-x",
 ];
 
 /// Properties disabled in this implementation use the same feature

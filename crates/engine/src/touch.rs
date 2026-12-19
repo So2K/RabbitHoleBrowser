@@ -622,8 +622,8 @@ fn seq_point(id: u32, target: NodeId, x: f32, y: f32, down: bool) -> TouchPoint 
 /// `PointerEvent` of the touch pointer.
 pub(crate) fn touch_click_init(init: EventInit, pointer_id: i32) -> EventInit {
     let (x, y, button, mods, count) = match init.detail {
-        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }) => (x, y, button, (ctrl, shift, alt, meta), 1),
-        Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, count }) => (x, y, button, (ctrl, shift, alt, meta), count),
+        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta, .. }) => (x, y, button, (ctrl, shift, alt, meta), 1),
+        Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, count, .. }) => (x, y, button, (ctrl, shift, alt, meta), count),
         _ => return init,
     };
     EventInit {

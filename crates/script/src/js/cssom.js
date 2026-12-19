@@ -261,7 +261,7 @@
         appendDeclaration(out, name, value, false);
         return;
       }
-      if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
+      if (allowed && (important || !allowed.has(name) || (allowed !== counterDescriptors && !CSS.supports(name, value)) || (allowed === counterDescriptors && N.cssomCounterDescriptor(name, value) === null))) return;
       if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
@@ -312,6 +312,7 @@
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
+  const counterDescriptors = new Set(['system', 'negative', 'prefix', 'suffix', 'range', 'pad', 'fallback', 'symbols', 'additive-symbols', 'speak-as']);
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -325,7 +326,7 @@
         if (v) { v = N.cssomFontFaceDescriptor(p, v); if (v === null) return; }
         if (p === 'font-width') p = 'font-stretch';
       } else
-      if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
+      if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && allowed !== counterDescriptors && v && !CSS.supports(p,v)))) return;
       if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
@@ -682,6 +683,30 @@
 
   class CSSCounterStyleRule extends CSSRule {
     get name() { return this[S].condition; }
+    set name(v) {
+      const n = N.cssomCounterName(String(v));
+      if (n === null) return;
+      this[S].condition = n;
+      touch(this);
+    }
+  }
+  for (const [prop, css] of [['system', 'system'], ['symbols', 'symbols'], ['additiveSymbols', 'additive-symbols'], ['negative', 'negative'],
+      ['prefix', 'prefix'], ['suffix', 'suffix'], ['range', 'range'], ['pad', 'pad'], ['speakAs', 'speak-as'], ['fallback', 'fallback']]) {
+    Object.defineProperty(CSSCounterStyleRule.prototype, prop, {
+      enumerable: true, configurable: true,
+      get() { return this[S].style.getPropertyValue(css); },
+      set(value) {
+        const text = N.cssomCounterDescriptor(css, String(value));
+        if (text === null) return;
+        if (css === 'system') {
+          // The algorithm of a rule cannot change (only its parameters).
+          const kind = (t) => (/^\s*([a-z-]+)/i.exec(t) || [])[1];
+          const old = this[S].style.getPropertyValue('system');
+          if (old && kind(old) !== kind(text)) return;
+        }
+        this[S].style.setProperty(css, text);
+      }
+    });
   }
   tag(CSSCounterStyleRule, 'CSSCounterStyleRule');
   // ---- @font-feature-values
@@ -1144,7 +1169,7 @@
         }
         case 'counter-style':
           r = newRule(CSSCounterStyleRule, TYPES.COUNTER_STYLE_RULE, { condition: rest });
-          r[S].style = makeDecl(r, block);
+          r[S].style = makeDecl(r, block, counterDescriptors);
           r[S].text = () => `@counter-style ${r[S].condition} { ${r[S].style.cssText} }`;
           break;
         case 'font-feature-values': {
@@ -1347,7 +1372,7 @@
     constructor() { ILLEGAL(); }
     get type() { return 'text/css'; }
     get href() { return this[S].href; }
-    get ownerNode() { return this[S].owner; }
+    get ownerNode() { const o = this[S].owner; return o && !this[S].constructed && o.isConnected === false ? null : o; }
     get parentStyleSheet() { return null; }
     get title() { const o = this[S].owner; return o && o.getAttribute ? o.getAttribute('title') : null; }
     get media() { return this[S].mediaList || (this[S].mediaList = makeMediaList(this[S].media, () => { this[S].media = this[S].mediaList.mediaText; })); }
@@ -1373,15 +1398,15 @@
       return self;
     }
     get ownerRule() { return null; }
-    get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
+    get cssRules() { originClean(this); ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
     insertRule(text, index = 0) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
+      originClean(this); ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
     }
     deleteRule(index) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      ensureLoaded(this); deleteFrom(this, this[S].rules, index);
+      originClean(this); ensureLoaded(this); deleteFrom(this, this[S].rules, index);
     }
     addRule(selector = 'undefined', style = '', index) {
       ensureLoaded(this);
@@ -1426,6 +1451,20 @@
       return rs.ctext;
     }).join('\n');
   };
+
+  // A linked sheet from another origin (loaded without CORS) hides its
+  // rules from script.
+  function originClean(sheet) {
+    const st = sheet[S];
+    const owner = st.owner;
+    if (st.constructed || !owner || owner.localName !== 'link' || !st.href || owner.hasAttribute('crossorigin')) return;
+    let cross = false;
+    try {
+      const u = new g.URL(st.href, g.document.baseURI);
+      cross = u.protocol !== 'data:' && u.protocol !== 'blob:' && u.origin !== g.location.origin;
+    } catch (e) { return; }
+    if (cross) throw domError("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
+  }
 
   function ensureLoaded(sheet) {
     const st = sheet[S];
@@ -1664,6 +1703,53 @@
       configurable: true, enumerable: true,
     });
   }
+
+  // ---------------------------------------------------- CSSPseudoElement
+
+  // `Element.pseudo(type)` (CSS Pseudo-Elements 4 §9): a stable object per
+  // originating element and pseudo-element selector.
+  const PSEUDO_TYPES = ['::before', '::after', '::marker', '::backdrop', '::placeholder', '::file-selector-button', '::scroll-marker', '::scroll-marker-group'];
+  const SCROLL_BUTTON = /^::scroll-button\((\*|up|down|left|right|block-start|block-end|inline-start|inline-end|prev|next)\)$/;
+  const PSEUDO_MADE = Symbol('pseudoMade');
+  const pseudoCache = new WeakMap();
+  const PseudoBase = typeof g.EventTarget === 'function' ? g.EventTarget : Object;
+  const pseudoType = (t) => {
+    const lower = String(t).toLowerCase();
+    return PSEUDO_TYPES.includes(lower) || SCROLL_BUTTON.test(lower) ? lower : null;
+  };
+  function pseudoOf(parent, type) {
+    const t = pseudoType(type);
+    if (t === null) return null;
+    if (parent instanceof CSSPseudoElement && !(parent.type === '::before' || parent.type === '::after') ) return null;
+    if (parent instanceof CSSPseudoElement && t !== '::marker') return null;
+    let map = pseudoCache.get(parent);
+    if (!map) { map = new Map(); pseudoCache.set(parent, map); }
+    let p = map.get(t);
+    if (!p) { p = new CSSPseudoElement(PSEUDO_MADE, parent, t); map.set(t, p); }
+    return p;
+  }
+  class CSSPseudoElement extends PseudoBase {
+    constructor(token, parent, type) {
+      if (token !== PSEUDO_MADE) throw new TypeError('Illegal constructor');
+      super();
+      hidden(this, S, { parent, type });
+    }
+    get type() { return this[S].type; }
+    get parent() { return this[S].parent; }
+    get element() { let e = this[S].parent; while (e instanceof CSSPseudoElement) e = e[S].parent; return e; }
+    get selectorText() { return this[S].type; }
+    pseudo(type) { return pseudoOf(this, type); }
+    // The border box of a generated ::before / ::after box (none for text-only content).
+    getBoxQuads() {
+      const type = this[S].type;
+      if (type !== '::before' && type !== '::after') return [];
+      const r = N.pseudoRect(this.element, type === '::after');
+      return r ? [g.DOMQuad.fromRect(new g.DOMRect(r[0], r[1], r[2], r[3]))] : [];
+    }
+  }
+  tag(CSSPseudoElement, 'CSSPseudoElement');
+  define('CSSPseudoElement', CSSPseudoElement);
+  hidden(g.Element.prototype, 'pseudo', function pseudo(type) { return pseudoOf(this, type); });
 
   // CSSStyleDeclaration is iterable over its property names.
   if (g.CSSStyleDeclaration && !g.CSSStyleDeclaration.prototype[Symbol.iterator]) {

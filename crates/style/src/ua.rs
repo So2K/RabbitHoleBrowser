@@ -29,6 +29,8 @@ address { font-style: italic; }
 listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; tab-size: 8; }
 dd { margin-inline-start: 40px; }
 ol, ul, menu, dir { padding-inline-start: 40px; }
+ol, ul, menu, dir { counter-reset: list-item; }
+ol[reversed] { counter-reset: reversed(list-item); }
 ol { list-style-type: decimal; }
 ul, menu, dir { list-style-type: disc; }
 :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
@@ -88,7 +90,7 @@ tbody, tbody[hidden] { display: table-row-group; }
 tfoot, tfoot[hidden] { display: table-footer-group; }
 tr, tr[hidden] { display: table-row; }
 td, th { display: table-cell; padding: 1px; vertical-align: middle; }
-th { font-weight: bold; text-align: center; }
+th { font-weight: bold; text-align: -internal-center; }
 table[border]:not([border="0"]) td, table[border]:not([border="0"]) th { border: 1px solid #a0a0a0; }
 table[border]:not([border="0"]) { border: 1px solid #808080; }
 
@@ -182,6 +184,8 @@ html|*[popover]:not(:popover-open):not(html|dialog[open]) { display: none; }
 html|*:popover-open { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas; }
 html|dialog:popover-open { display: block; }
 ::backdrop { position: fixed; inset: 0; }
+:fullscreen, dialog:modal { interactivity: auto; }
+[inert] { interactivity: inert; }
 :popover-open::backdrop { pointer-events: none !important; background: transparent; }
 dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 :fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }

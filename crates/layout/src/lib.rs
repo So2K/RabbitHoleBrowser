@@ -137,7 +137,6 @@ pub fn object_has_script_document(doc: &rabbithole_dom::Document, n: rabbithole_
 }
 
 pub fn layout(ctx: &LayoutContext) -> LayoutTree {
-    build::reset_list_numbers();
     tree::layout_document(ctx)
 }
 
