@@ -5496,6 +5496,40 @@ fn resource_timing_buffer_is_bounded() {
     assert_eq!(out, ["2"]);
 }
 
+#[test]
+fn resource_timing_buffer_full_stops_when_a_callback_adds_more_entries() {
+    let (mut env, mut host) = setup("<!doctype html>");
+    for name in ["first", "overflow", "nested", "later"] {
+        env.fetches.insert(format!("https://example.test/{name}"), (200, "text/plain".into(), String::new()));
+    }
+    run(&mut env, &mut host, r#"
+        function loadResource(name) {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '/' + name, false);
+            xhr.send();
+        }
+        function report() {
+            console.log(calls, performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).join());
+        }
+        let calls = 0;
+        performance.setResourceTimingBufferSize(1);
+        performance.addEventListener('resourcetimingbufferfull', () => {
+            // Add an entry only once, keeping the test bounded even if
+            // the implementation incorrectly dispatches the event again.
+            if (++calls === 1) loadResource('nested');
+            else performance.setResourceTimingBufferSize(3);
+        });
+        loadResource('first');
+        loadResource('overflow');
+    "#);
+    host.run_timers(&mut env, 2000.0);
+    assert_eq!(run(&mut env, &mut host, "report()"), ["1 /first"]);
+    // The excess was dropped. A fresh overflow must still fire an event.
+    run(&mut env, &mut host, "loadResource('later')");
+    host.run_timers(&mut env, 2001.0);
+    assert_eq!(run(&mut env, &mut host, "report()"), ["2 /first,/later"]);
+}
+
 /// URLPattern.compareComponent and generate() (tentative, as Chromium):
 /// specificity order of parts, and URLs from named segment groups.
 #[test]
