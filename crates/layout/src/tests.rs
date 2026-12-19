@@ -1149,6 +1149,30 @@ fn opacity_layer_and_transform() {
 }
 
 #[test]
+fn polar_gradient_preserves_equal_hues_before_choosing_the_longer_arc() {
+    fn row(stops: &str, method: &str) -> Vec<u32> {
+        let html = format!("<body style='margin:0'><div style='height:16px;width:256px;background:linear-gradient(to right in oklch {method} hue,{stops})'></div></body>");
+        let fx = Fixture::new(&html, "");
+        let (images, bgs) = (HashMap::new(), HashMap::new());
+        let ctx = fx.ctx(&images, &bgs);
+        let list = build_display_list(&layout(&ctx), &ctx);
+        let mut canvas = Canvas::new(256, 16);
+        paint(&list, &mut canvas, &fx.fonts, 0., 0.);
+        canvas.data[1024..1280].to_vec()
+    }
+    let missing = "oklch(.2 .1 90), oklch(.5 .3 none), oklch(.8 .4 180)";
+    let explicit = "oklch(.2 .1 90), oklch(.5 .3 90) 50%, oklch(.5 .3 180) 50%, oklch(.8 .4 180)";
+    let expected = row(missing, "longer");
+    assert_ne!(expected, row(missing, "shorter"), "a full revolution must be visible");
+    let actual = row(explicit, "longer");
+    assert_eq!(actual.iter().zip(&expected).filter(|(a, b)| a != b).count(), 0);
+    // A genuinely different hue chooses the other direction, however small
+    // the positive angle. Do not paper over precision loss with an epsilon.
+    assert_ne!(row("oklch(.65 .15 90), oklch(.65 .15 90.00001)", "longer"),
+               row("oklch(.65 .15 90), oklch(.65 .15 90)", "longer"));
+}
+
+#[test]
 fn background_layers_and_gradient() {
     let html = "<div style='width:200px;height:100px;background:url(x.png) no-repeat center / cover, linear-gradient(red, blue)'>b</div>";
     let fx = Fixture::new(html, "");
