@@ -646,6 +646,8 @@ fn script_load_fetches_a_preload_none_video() {
     run(&mut env, &mut host, "v.load();");
     let out = pump(&mut env, &mut host, 10.0, "log.includes('canplay')", "log.join('+')");
     assert_eq!(out.trim_matches('\''), "canplay", "{out}");
+}
+
 /// Audible media keeps a hidden document at its normal timer rate; muted media does not.
 #[test]
 fn only_audible_media_exempts_a_hidden_document_from_throttling() {

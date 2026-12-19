@@ -188,7 +188,10 @@ const JS_APIS: &[(&str, &str)] = &[
 
 /// Is the document hidden: its tab is in the background, or it is unloading.
 pub(crate) fn document_hidden() -> bool {
-    media::page_hidden() || { let st = state().borrow(); st.hidden || st.unload_hidden }
+    if media::page_hidden() { return true; }
+    let state = state();
+    let st = state.borrow();
+    st.hidden || st.unload_hidden
 }
 
 /// Timers of a throttled (offscreen embedded) document run at most this often.
