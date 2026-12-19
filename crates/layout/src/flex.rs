@@ -1460,9 +1460,9 @@ impl<'a> Layouter<'a> {
         if row && balanced_count.is_none() && fractions.iter().any(|f| f.base.is_some()) {
             let g = gap * count.saturating_sub(1) as f32;
             max = flex_fraction_size(&fractions, true) + g;
-            if !wraps {
-                min = flex_fraction_size(&fractions, false) + g;
-            }
+            // (The min-content size stays the sum of the min-content
+            // contributions: a negative fraction would let one item's
+            // shrink room pad the others.)
         }
         (min, max)
     }

@@ -1371,3 +1371,24 @@ fn flex_container_keeps_no_break_spaces_as_anonymous_items() {
     assert!(b.rect.x - (a.rect.x + a.rect.w) > 1.0, "gap {}", b.rect.x - (a.rect.x + a.rect.w));
     assert_near!(b.rect.x + b.rect.w, 300.0);
 }
+
+#[test]
+fn row_flex_item_of_an_indefinite_column_container_centers_in_its_minimum_height() {
+    let fx = Fx::new(
+        "<div class=c><div id=r><span id=s>hi</span></div></div>",
+        "body { margin: 0 } .c { display: flex; flex-direction: column } #r { display: flex; align-items: center; min-height: 100px; width: max-content } #s { height: 20px }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "r").rect.h, 100.0);
+    assert_near!(fx.by_id(&t, "s").rect.y - fx.by_id(&t, "r").rect.y, 40.0);
+}
+
+#[test]
+fn grid_lanes_safe_center_keeps_an_overflowing_item_at_the_start() {
+    let fx = Fx::new(
+        "<div id=g><div id=a></div></div>",
+        "body { margin: 0 } #g { display: grid-lanes; grid-template-columns: 50px; width: 50px } #a { width: 80px; height: 10px; justify-self: safe end }",
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.x, 0.0);
+}

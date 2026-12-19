@@ -1065,7 +1065,12 @@ impl<'a> Layouter<'a> {
             return content_h;
         }
         let forced_h = self.forced_content_height.take(); // grid/flex hook
-        let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite) && forced_h.is_some();
+        // (Only for contents that read percentages against it: a row flex or grid
+        // container needs its forced height as its own content height.)
+        let forced_indefinite = std::mem::take(&mut self.forced_height_indefinite)
+            && forced_h.is_some()
+            && !(b.formatting == Formatting::Grid
+                || (b.formatting == Formatting::Flex && matches!(b.style.flex_direction, rabbithole_style::FlexDirection::Row | rabbithole_style::FlexDirection::RowReverse)));
         // Where the contents' origin is now (for reuse by translation): the
         // current content box (relative offsets included) minus the scroll
         // offset already applied to the contents. Reuse first translates

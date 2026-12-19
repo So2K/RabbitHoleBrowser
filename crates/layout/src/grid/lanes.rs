@@ -22,6 +22,8 @@ struct LaneItem {
     edges: ItemEdges,
     justify: ItemAlign,
     align: ItemAlign,
+    /// `safe` overflow alignment (justify, align).
+    safe: (bool, bool),
 }
 
 /// Is `b` laid out in row lanes (block axis = grid axis)?
@@ -450,6 +452,10 @@ impl<'a> Layouter<'a> {
                     } else {
                         justify_for_pass(cs.justify_self, cs.justify_self_flags, cs.direction == rabbithole_style::Direction::Rtl, mirror)
                     },
+                    safe: (
+                        match cs.justify_self { ItemAlign::Auto => style.justify_items_flags, _ => cs.justify_self_flags }.has(rabbithole_style::AlignFlags::SAFE),
+                        align.1.has(rabbithole_style::AlignFlags::SAFE),
+                    ),
                     // Row lanes can share last baselines along their grid axis.
                     align: if align_row_baselines { align.0 } else { last_baseline_as_end(align) },
                 }
@@ -480,6 +486,7 @@ impl<'a> Layouter<'a> {
             column_names: !rows&&it.fixed.is_some(),
             row_names: rows&&it.fixed.is_some(),
             parent_lanes_auto: it.fixed.is_none(),
+            safe: it.safe,
             safe: (false, false),
         }
     }
@@ -706,6 +713,7 @@ impl<'a> Layouter<'a> {
                     }
                     let mut margin = gi.edges.margin;
                     let free = aw - (child.rect.w + margin.left + margin.right);
+                    let free = if gi.safe.0 && free < 0.0 { 0.0 } else { free };
                     let dx = align_offset(gi.justify, gi.edges.auto.left, gi.edges.auto.right, free, &mut margin.left, &mut margin.right);
                     child.margin = margin;
                     (ax+dx+gi.edges.margin.left,child.rect.h+margin.top+margin.bottom)
@@ -851,6 +859,7 @@ impl<'a> Layouter<'a> {
                     this.forced_content_height = None;
                 }
                 let free=ah-(child.rect.h+margin.top+margin.bottom);
+                let free=if gi.safe.1 && free<0. {0.} else {free};
                 let dy=align_offset(gi.align,gi.edges.auto.top,gi.edges.auto.bottom,free,&mut margin.top,&mut margin.bottom);
                 child.margin=margin;
                 (ay+dy+gi.edges.margin.top,child.rect.w+margin.left+margin.right)
