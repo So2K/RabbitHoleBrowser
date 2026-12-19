@@ -9,6 +9,7 @@
   const N = g.__rhNative;
   const C = g.__rhClone;
   const info = N.workerInfo();
+  if (N.geometryForWorker) N.geometryForWorker();
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
   const tag = (K, name) => Object.defineProperty(K.prototype, Symbol.toStringTag, { value: name, configurable: true });

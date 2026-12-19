@@ -4243,9 +4243,95 @@ impl Page {
         if fixed { r.translate(self.page_scroll.0, self.page_scroll.1) } else { r }
     }
 
+    /// The bounds of `r` through the transforms of its ancestors when a 3D
+    /// transform is involved: transforms accumulate in a 3D rendering
+    /// context (`preserve-3d`), a parent's `perspective` applies to its
+    /// children, and a parent that is not `preserve-3d` flattens them.
+    /// `None` when every transform in the chain is 2D (or the chain has
+    /// sticky or viewport-fixed boxes, which the 2D path handles).
+    fn client_rect_3d(&self, node: NodeId, r: Rect) -> Option<Rect> {
+        use rabbithole_gfx::mat4;
+        let mut maybe_3d = false;
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let s = self.styles.get(n);
+            if let Some(s) = s {
+                if s.position == rabbithole_style::Position::Sticky || s.has_motion_path() {
+                    return None;
+                }
+                maybe_3d |= s.has_transform() && (s.transform3d.is_some() || !s.transform.iter().all(rabbithole_style::TransformOp::is_2d));
+            }
+            if self.doc.top_layer.contains(&n) {
+                return None;
+            }
+            cur = self.doc.flat_parent(n);
+        }
+        if !maybe_3d {
+            return None;
+        }
+        let apply = |m: &mat4::Mat4, p: [f64; 4]| -> [f64; 4] {
+            let row = |i: usize| m[i * 4] * p[0] + m[i * 4 + 1] * p[1] + m[i * 4 + 2] * p[2] + m[i * 4 + 3] * p[3];
+            [row(0), row(1), row(2), row(3)]
+        };
+        let divide = |p: [f64; 4]| -> [f64; 4] {
+            if p[3] != 0.0 && p[3] != 1.0 { [p[0] / p[3], p[1] / p[3], p[2] / p[3], 1.0] } else { p }
+        };
+        let (x0, y0, x1, y1) = (f64::from(r.x), f64::from(r.y), f64::from(r.x + r.w), f64::from(r.y + r.h));
+        let mut pts = [[x0, y0, 0.0, 1.0], [x1, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0], [x0, y1, 0.0, 1.0]];
+        let mut any_3d = false;
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let layout_box = self.layout.box_of(&self.doc, n);
+            if layout_box.is_some_and(|b| b.fixed) {
+                return None;
+            }
+            if let Some(m) = layout_box.and_then(|b| b.transform_matrix_3d()) {
+                any_3d |= !mat4::is_2d(&m);
+                for p in pts.iter_mut() {
+                    *p = apply(&m, *p);
+                }
+            }
+            if let Some(parent) = self.doc.flat_parent(n) {
+                if let Some(pb) = self.layout.box_of(&self.doc, parent) {
+                    if let Some(persp) = pb.child_perspective() {
+                        any_3d |= pts.iter().any(|p| p[2] != 0.0);
+                        for p in pts.iter_mut() {
+                            *p = divide(apply(&persp, *p));
+                        }
+                    }
+                    if !pb.style.preserves_3d() {
+                        for p in pts.iter_mut() {
+                            *p = divide(*p);
+                            p[2] = 0.0;
+                        }
+                    }
+                }
+            }
+            cur = self.doc.flat_parent(n);
+        }
+        if !any_3d {
+            return None;
+        }
+        let xy: Vec<(f64, f64)> = pts.iter().map(|p| { let p = divide(*p); (p[0], p[1]) }).collect();
+        if xy.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return None;
+        }
+        let min_x = xy.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_x = xy.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = xy.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = xy.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        // The f32 matrices leave trigonometric noise (99.9999924 for 100); snap to 1e-4.
+        let snap = |v: f64| (v * 1e4).round() / 1e4;
+        let (min_x, max_x, min_y, max_y) = (snap(min_x), snap(max_x), snap(min_y), snap(max_y));
+        Some(Rect::new(min_x as f32, min_y as f32, (max_x - min_x) as f32, (max_y - min_y) as f32))
+    }
+
     /// Keep viewport coordinates intact for fixed subframes, including
     /// non-interactive ones that have no entry in the hit-test list.
     fn client_fragment_placement(&self, node: NodeId, mut r: Rect) -> (Rect, bool) {
+        if let Some(rect) = self.client_rect_3d(node, r) {
+            return (rect, false);
+        }
         // Only nested sticky boxes allocate this list. Keep translations
         // separate so each CSS transform still acts at the right level.
         let mut sticky = Vec::new();

@@ -233,11 +233,12 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
 fn num_or_pct(c: &[Token]) -> Option<f32> {
     match c {
         [Token::Percentage(p)] => Some(p / 100.0),
+        [Token::Function(_), ..] => values::number(c).or_else(|| number_or_percentage(c)),
         _ => values::number(c),
     }
 }
 
-fn parse_transform(comps: &[&[Token]], ctx: &LengthContext) -> Option<Vec<TransformOp>> {
+fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Option<Vec<TransformOp>> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Some(Vec::new());
     }
@@ -305,7 +306,15 @@ fn parse_transform(comps: &[&[Token]], ctx: &LengthContext) -> Option<Vec<Transf
                 if values::is_ident(a, "none") {
                     TransformOp::Perspective(None)
                 } else {
-                    let d = zlen(0)?;
+                    // (`-webkit-perspective(<number>)`: unitless px, Compatibility §3.)
+                    let d = match zlen(0) {
+                        Some(d) => d,
+                        None if webkit => match a {
+                            [Token::Number(n)] => *n,
+                            _ => return None,
+                        },
+                        None => return None,
+                    };
                     if d < 0.0 {
                         return None;
                     }
@@ -411,6 +420,7 @@ fn parse_scale_prop(comps: &[&[Token]]) -> Option<Option<TransformOp>> {
 }
 
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
+    let original = name;
     let name = match name {
         "-webkit-border-radius" | "-moz-border-radius" => "border-radius",
         "-webkit-border-top-left-radius" | "-moz-border-radius-topleft" => "border-top-left-radius",
@@ -431,6 +441,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
     };
     let current = style.color;
     let c0 = comps[0];
+    let webkit = matches!(original, "-webkit-transform" | "-webkit-perspective");
     match name {
         "border-radius" => {
             // horizontal [/ vertical]
@@ -576,7 +587,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "transform" => {
-            if let Some(ops) = parse_transform(comps, ctx) {
+            if let Some(ops) = parse_transform(comps, ctx, webkit) {
                 style.transform = ops;
                 style.transform_specified = true;
             }
@@ -607,7 +618,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 if style.transform3d.is_some() {
                     style.transform3d_mut().perspective = None;
                 }
-            } else if let (Some(d), 1) = (super::px(c0, ctx), comps.len()) {
+            } else if let (Some(d), 1) = (super::px(c0, ctx).or_else(|| match c0 {
+                // (`-webkit-perspective: <number>` is in px.)
+                [Token::Number(n)] if webkit => Some(*n),
+                _ => None,
+            }), comps.len()) {
                 if d >= 0.0 {
                     style.transform3d_mut().perspective = Some(d);
                 }
