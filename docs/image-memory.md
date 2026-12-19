@@ -87,13 +87,28 @@ and reports their contribution separately as `detached_source_bytes`.
 Reinserting the element restores the image before layout, including for
 synchronous geometry reads. Reading its pixels into a canvas also works
 after eviction. Both operations use the original bytes without another
-request or load event. Elements created off the tree as preloads and
-images pinned by script pixel reads keep their current behavior.
+request or load event. If only a density view disappeared, a full decode
+in the cache can supply the pixels again. Reuse requires the same source
+object because the same URL can now refer to different bytes. Elements
+created off the tree as preloads and images pinned by script pixel reads
+keep their current behavior.
 
 ## Releasing cached pixels under pressure
 
 An explicit memory trim evicts unused images without the usual grace
-period. On Android and Linux the cache also asks the kernel to discard
+period. The browser first clears its previous display list for damage
+tracking, tile snapshots and retained layer runs. The next frame gets a
+fresh paint. An ordinary tab switch can still reuse the cached layers.
+The trim log records the time spent releasing the paint and image caches
+in `image_trim_us`.
+
+A completed background fetch holds a reference until the page receives
+the notification. A batch that combines cache hits and downloads keeps
+its hits alive while it waits for the remaining responses. This prevents
+a trim from turning a successful decode into a broken image. Explicitly
+clearing the cache still invalidates those entries.
+
+On Android and Linux the cache also asks the kernel to discard
 whole pages in RGBA buffers of at least 256 KiB immediately before
 freeing them. This requires sole ownership of both the image and its
 pixels. Tagged AArch64 pointers are left to the allocator. A live

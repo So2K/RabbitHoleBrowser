@@ -29,7 +29,11 @@ decoded pixels of a detached still image when it has a source to restore
 them from. Reattaching the element or drawing it to a canvas makes the
 pixels available again. Multiple densities of the same decoded image share
 its pixels and keep their own natural dimensions. A video painted into a
-page can use the decoder's current frame directly. See
+page can use the decoder's current frame directly.
+
+When memory runs low the browser releases old paint snapshots and
+unreferenced image buffers. Images that have finished downloading stay
+available while the page processes the load notification. See
 [image memory](docs/image-memory.md).
 
 On Android the GPU tile array starts at up to 24 MiB for a phone-sized
