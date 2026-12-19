@@ -1862,50 +1862,52 @@ fn combine_calc_size(a: &Length, b: &Length, t: Option<f32>) -> Option<Length> {
         return None;
     }
     let ((ba, ea), (bb, eb)) = (calc_size_parts(a)?, calc_size_parts(b)?);
-    // Length bases and nested calc-size()s fold into the expression (the
-    // basis' `size` substituted), so that only keyword bases must agree.
-    fn nodes(c: &Calc) -> usize {
+    // Bound the *expanded* expression before simplification, even when a
+    // linear expression would collapse to just one term at every level.
+    const MAX_NODES: usize = 4096;
+    fn nodes(c: &Calc, size_cost: usize) -> usize {
         match c {
-            Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => 1 + v.iter().map(nodes).sum::<usize>(),
-            Calc::Neg(x) | Calc::Inv(x) => 1 + nodes(x),
+            Calc::Key(k) if k == "size" => size_cost,
+            Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => {
+                v.iter().fold(1usize, |n, child| n.saturating_add(nodes(child, size_cost)))
+            }
+            Calc::Neg(x) | Calc::Inv(x) => 1usize.saturating_add(nodes(x, size_cost)),
             _ => 1,
         }
     }
-    fn flatten(basis: CalcSizeBasis, expr: Calc) -> Option<(CalcSizeBasis, Calc)> {
-        // (Kept linear and flat when possible: nested bases would multiply
-        // the `size` terms, and give up when they grow too much.)
-        let substitute = |expr: &Calc, size: &Calc| -> Option<Calc> {
-            let size = flat_linear(size).unwrap_or_else(|| size.clone());
-            fn refs(c: &Calc) -> usize {
-                match c {
-                    Calc::Key(k) if k == "size" => 1,
-                    Calc::Sum(v) | Calc::Prod(v) | Calc::Func(_, v) => v.iter().map(refs).sum(),
-                    Calc::Neg(x) | Calc::Inv(x) => refs(x),
-                    _ => 0,
-                }
+    fn flatten(basis: CalcSizeBasis, expr: Calc) -> Option<(CalcSizeBasis, Calc, usize)> {
+        let (basis, size, size_cost) = match basis {
+            // Only a percentage in the basis establishes a percentage
+            // basis. Computed percentages are already fractions times "%".
+            CalcSizeBasis::Length(l) if l.has_keywords() => {
+                let size = l.map_leaves(&|leaf| {
+                    matches!(leaf, Calc::Key(k) if k == "%").then(|| Calc::Key("size".into()))
+                });
+                (CalcSizeBasis::Length(Calc::Key("%".into())), size, nodes(&l, 1))
             }
-            if nodes(expr) + refs(expr) * nodes(&size) > 4096 {
-                return None;
+            CalcSizeBasis::Length(l) => {
+                let cost = nodes(&l, 1);
+                (CalcSizeBasis::Any, l, cost)
             }
-            let out = expr.map_leaves(&|leaf| matches!(leaf, Calc::Key(k) if k == "size").then(|| size.clone()));
-            let out = flat_linear(&out).unwrap_or(out);
-            (nodes(&out) <= 4096).then_some(out)
-        };
-        Some(match basis {
-            CalcSizeBasis::Length(l) => (CalcSizeBasis::Any, substitute(&expr, &l)?),
             CalcSizeBasis::Nested(n) => match *n {
-                rabbithole_style::MathNode::CalcSize(inner) => {
-                    let (ib, ie) = flatten(inner.0, inner.1)?;
-                    (ib, substitute(&expr, &ie)?)
-                }
-                other => (CalcSizeBasis::Nested(Box::new(other)), expr),
+                rabbithole_style::MathNode::CalcSize(inner) => flatten(inner.0, inner.1)?,
+                _ => return None,
             },
-            b => (b, expr),
-        })
+            b => {
+                let cost = nodes(&expr, 1);
+                return Some((b, expr, cost));
+            }
+        };
+        let expanded = nodes(&expr, size_cost);
+        if expanded > MAX_NODES {
+            return None;
+        }
+        let out = expr.map_leaves(&|leaf| matches!(leaf, Calc::Key(k) if k == "size").then(|| size.clone()));
+        let out = flat_linear(&out).unwrap_or(out);
+        Some((basis, out, expanded))
     }
-    let ((ba, ea), (bb, eb)) = (flatten(ba, ea)?, flatten(bb, eb)?);
-    // (Non-linear expressions of nested bases can grow exponentially.)
-    if nodes(&ea) + nodes(&eb) > 4096 {
+    let ((ba, ea, ca), (bb, eb, cb)) = (flatten(ba, ea)?, flatten(bb, eb)?);
+    if ca.saturating_add(cb) > MAX_NODES {
         return None;
     }
     // A soft keyword (no `interpolate-size: allow-keywords`) only

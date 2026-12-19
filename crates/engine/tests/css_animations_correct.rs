@@ -149,3 +149,37 @@ fn integer_interpolation_preserves_adjacent_stacking_levels() {
         "2147483645 -2147483644",
     ]);
 }
+
+#[test]
+fn calc_size_interpolation_preserves_percentage_bases_and_bounds_nested_substitution() {
+    let mut e = engine();
+    let mut page = load(
+        &mut e,
+        "<!doctype html><div style='height:400px'><div id=t><div style='height:80px'></div></div></div>
+        <script>
+        const t = document.getElementById('t');
+        function sample(from, to) {
+            const a = t.animate([{ height: from }, { height: to }], { duration: 1000, fill: 'both' });
+            a.pause();
+            const sizes = [250, 750].map(ms => {
+                a.currentTime = ms;
+                return getComputedStyle(t).height;
+            });
+            a.cancel();
+            console.log(sizes.join(','));
+        }
+        // An explicit percentage basis is incompatible with intrinsic sizing.
+        sample('calc-size(auto, size)', 'calc-size(50%, size)');
+        sample('calc-size(calc-size(calc(25% + 10px), size * 2), size)', 'calc-size(min-content, size)');
+        // Percentages inside the calculation have no such restriction.
+        sample('calc-size(auto, size)', 'calc-size(any, 50%)');
+        sample('calc-size(calc(25% + 10px), size * 2)', 'calc-size(50%, size)');
+        let nested = 'auto';
+        for (let i = 0; i < 20; i++) nested = 'calc-size(' + nested + ', size / 2 + size / 2)';
+        sample(nested, 'calc-size(auto, size * 3)');
+        </script>",
+    );
+    assert_eq!(logs(&mut page), vec![
+        "80px,200px", "220px,80px", "110px,170px", "215px,205px", "80px,240px"
+    ]);
+}
