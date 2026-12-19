@@ -489,7 +489,7 @@ pub(crate) struct StorageNotice {
 }
 
 #[derive(Debug, Default, Clone)]
-struct FrameEntry {
+pub(crate) struct FrameEntry {
     parent: Option<u64>,
     owner: Option<NodeId>,
     local_focus: Option<NodeId>,
@@ -510,6 +510,13 @@ struct FrameEntry {
     opener: Option<u64>,
     /// `window.close()` ran; the context is removed at the next mail run.
     closed: bool,
+}
+
+/// A document that left its frame and still has to unload.
+pub(crate) struct LeavingDocument {
+    page: Box<Page>,
+    entries: Vec<(u64, FrameEntry)>,
+    roots: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -761,6 +768,19 @@ impl FrameRegistry {
     pub fn named_child(&self, id: u64, name: &str) -> Option<u64> {
         self.entries.get(&id)?.children.iter().copied().find(|c| self.entries.get(c).is_some_and(|e| !e.aux && e.name.as_deref() == Some(name)))
     }
+    /// Copies of the registry entries of frame `id` and the frames below it.
+    fn snapshot_tree(&self, id: u64) -> Vec<(u64, FrameEntry)> {
+        let mut out = Vec::new();
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if let Some(entry) = self.entries.get(&id) {
+                pending.extend(entry.children.iter().copied());
+                out.push((id, entry.clone()));
+            }
+        }
+        out
+    }
+
     fn remove_tree(&mut self, id: u64) {
         if !self.focused.is_empty() {
             let root = self.focus_root(id);
@@ -1289,13 +1309,121 @@ impl Engine {
         }
     }
 
+    /// A document leaves its browsing context (its iframe was removed or it
+    /// is being replaced): fire `pagehide` and `unload` at it and at the
+    /// documents nested in it. Requests its handlers start with `keepalive`
+    /// outlive the document.
+    pub(crate) fn unload_document(&self, parent: &mut Page, child: &mut Page) {
+        let _ancestor = AncestorGuard::push(parent);
+        self.unload_tree(child);
+    }
+
+    /// Queue a document that left `page`'s frames for its `pagehide` and
+    /// `unload` (a document without scripts has nothing to run). `roots` are
+    /// the frames it took out of the registry: they are put back while the
+    /// handlers run, so these still see their frame tree.
+    fn queue_leaving(&self, page: &mut Page, mut child: Box<Page>, entries: Vec<(u64, FrameEntry)>, roots: Vec<u64>) {
+        // Only a document with something to run waits for its unload; the
+        // others are dropped (retired) at once.
+        fn has_unload_work(page: &Page) -> bool {
+            page.script.host.as_ref().is_some_and(|host| host.has_unload_work(&page.doc))
+                || !page.script.leaving.is_empty()
+                || page.frames.children.iter().any(|c| c.page.as_deref().is_some_and(has_unload_work))
+        }
+        fn retire_tree(page: &mut Page) {
+            // An ancestor's handler may itself remove this document.
+            // Reuse its original storage in that case, so existing wrappers
+            // still see mutations from both rounds of handlers.
+            page.unload_arena = match page.unload_arena.take() {
+                Some(crate::UnloadArena::Running(arena)) => {
+                    arena.swap_for_unload(&mut page.doc);
+                    Some(crate::UnloadArena::Queued(arena))
+                }
+                Some(queued) => Some(queued),
+                None => page.retire_document().map(crate::UnloadArena::Queued),
+            };
+            for child in page.frames.children.iter_mut().filter_map(|c| c.page.as_deref_mut()) {
+                retire_tree(child);
+            }
+        }
+        if has_unload_work(&child) {
+            retire_tree(&mut child);
+            page.script.leaving.push(LeavingDocument { page: child, entries, roots });
+        }
+    }
+
+    /// `pagehide` and `unload` of the documents that left `page`'s frames,
+    /// queued while one of its scripts was still running.
+    pub(crate) fn unload_leaving_documents(&self, page: &mut Page) {
+        fn resume_tree(page: &mut Page) {
+            if let Some(crate::UnloadArena::Queued(arena)) = page.unload_arena.take() {
+                arena.swap_for_unload(&mut page.doc);
+                page.unload_arena = Some(crate::UnloadArena::Running(arena));
+            }
+            for child in page.frames.children.iter_mut().filter_map(|c| c.page.as_deref_mut()) {
+                resume_tree(child);
+            }
+        }
+        for mut leaving in std::mem::take(&mut page.script.leaving) {
+            resume_tree(&mut leaving.page);
+            {
+                let mut registry = self.frames.borrow_mut();
+                for (id, entry) in leaving.entries {
+                    registry.entries.insert(id, entry);
+                }
+            }
+            self.unload_document(page, &mut leaving.page);
+            let mut registry = self.frames.borrow_mut();
+            for id in leaving.roots {
+                registry.remove_tree(id);
+            }
+        }
+    }
+
+    /// A top-level document is being left (navigation, close): `pagehide`
+    /// and `unload` at it and then at the documents of its frames.
+    pub fn unload_page(&self, page: &mut Page) {
+        if !page.script.leaving.is_empty() && page.has_scripts() {
+            self.unload_leaving_documents(page);
+        }
+        if page.has_scripts() {
+            for event in ["pagehide", "unload"] {
+                let _ = self.dispatch_window_event(page, event);
+            }
+        }
+        for i in 0..page.frames.children.len() {
+            self.with_child(page, i, |child| self.unload_tree(child));
+        }
+    }
+
+    fn unload_tree(&self, page: &mut Page) {
+        let _detached = DetachedFrameGuard::push(page);
+        if !page.script.leaving.is_empty() && page.has_scripts() {
+            self.unload_leaving_documents(page);
+        }
+        if page.has_scripts() {
+            for event in ["pagehide", "unload"] {
+                let _ = self.dispatch_window_event(page, event);
+            }
+        }
+        for i in 0..page.frames.children.len() {
+            self.with_child(page, i, |child| self.unload_tree(child));
+        }
+    }
+
     pub(crate) fn retire_detached_frames(&self, page: &mut Page) {
         for node in page.doc.take_detached_frame_owners() {
             let Some(index) = Self::child_index(page, node) else { continue };
-            let frame = page.frames.children.remove(index);
+            let mut frame = page.frames.children.remove(index);
             {
                 let mut registry = self.frames.borrow_mut();
+                let entries = registry.snapshot_tree(frame.id);
                 registry.remove_tree(frame.id);
+                drop(registry);
+                if let Some(child) = frame.page.take() {
+                    self.queue_leaving(page, child, entries, vec![frame.id]);
+                }
+                let mut registry = self.frames.borrow_mut();
                 if let Some(owner) = registry.entries.get_mut(&page.frame_id) {
                     owner.children.retain(|&id| id != frame.id);
                 }
@@ -1368,19 +1496,27 @@ impl Engine {
         let lazy_base = if scan.uses_fallback_base { page.frames.lazy_history_base.as_deref().cloned() } else { None };
         let iframes = scan.nodes.clone();
         let sources = scan.sources.clone();
-        let mut reg = self.frames.borrow_mut();
-        // Removed iframes drop their browsing context.
-        let before = page.frames.children.len();
-        page.frames.children.retain(|c| {
-            let keep = c.popup || iframes.contains(&c.node);
-            if !keep {
-                page.doc.untrack_frame_owner(c.node);
-                if c.remote.is_some() && c.image.is_some() { page.images.remove(&c.node); }
-                reg.remove_tree(c.id);
+        // Removed iframes unload and drop their browsing context.
+        let mut gone = Vec::new();
+        let mut k = 0;
+        while k < page.frames.children.len() {
+            if page.frames.children[k].popup || iframes.contains(&page.frames.children[k].node) {
+                k += 1;
+            } else {
+                gone.push(page.frames.children.remove(k));
             }
-            keep
-        });
-        let mut changed = before != page.frames.children.len();
+        }
+        let mut changed = !gone.is_empty();
+        for mut c in gone {
+            page.doc.untrack_frame_owner(c.node);
+            if c.remote.is_some() && c.image.is_some() { page.images.remove(&c.node); }
+            let entries = self.frames.borrow().snapshot_tree(c.id);
+            self.frames.borrow_mut().remove_tree(c.id);
+            if let Some(child) = c.page.take() {
+                self.queue_leaving(page, child, entries, vec![c.id]);
+            }
+        }
+        let mut reg = self.frames.borrow_mut();
         for (&node, source) in iframes.iter().zip(sources) {
             match page.frames.children.iter_mut().find(|c| c.node == node) {
                 Some(c) if c.same_source(&source, page.doc.attr(node, "src"))
@@ -2352,14 +2488,22 @@ impl Engine {
         // A mature response commits the document before its first parser
         // script. While that script calls back into its parent, lookups
         // reach this Page through DETACHED instead of the previous Page.
+        let was_initial = page.frames.children[i].initial_document;
         if let Some(old) = page.frames.children[i].page.take() {
+            let roots: Vec<u64> = old.frames.children.iter().map(|d| d.id).collect();
+            let mut entries = Vec::new();
             let mut reg = self.frames.borrow_mut();
-            for descendant in &old.frames.children {
-                reg.remove_tree(descendant.id);
+            for &descendant in &roots {
+                entries.extend(reg.snapshot_tree(descendant));
+                reg.remove_tree(descendant);
             }
             drop(reg);
             if let Some(host) = page.script.host.as_mut() {
                 host.forget_frame_document(id);
+            }
+            if !was_initial {
+                // The old document unloads once no script of this page runs.
+                self.queue_leaving(page, old, entries, roots);
             }
         }
         {

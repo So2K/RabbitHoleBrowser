@@ -51,6 +51,10 @@ impl Default for DialogPolicy {
 pub struct ScriptState {
     pub(crate) service_worker_client: Option<rabbithole_script::ServiceWorkerClient>,
     pub host: Option<ScriptHost>,
+    /// Documents that left this page's frames (iframe removed or replaced)
+    /// and still owe their `pagehide` and `unload`: run once no script of
+    /// this page is on the stack.
+    pub(crate) leaving: Vec<crate::frames::LeavingDocument>,
     frame_task_scope: OnceCell<Rc<()>>,
     /// The agent of `host`'s realm, also while the host runs (taken out of
     /// `host`): same-origin frames created meanwhile join it.
@@ -1479,6 +1483,13 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
         self.scriptable_frame_page(id).map(|page| &mut page.doc)
     }
+    fn unloading_frame_document(&mut self, id: u64, arena: &rabbithole_script::AuxiliaryDocument) -> Option<&mut Document> {
+        let page = if id == self.page.frame_id { &mut *self.page } else { crate::frames::detached_page(id)? };
+        match &page.unload_arena {
+            Some(crate::UnloadArena::Running(current)) if current == arena => Some(&mut page.doc),
+            _ => None,
+        }
+    }
     fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
         if self.engine.shared_frame_agents { return None; }
         let page = if id == self.page.frame_id { &mut *self.page } else { self.scriptable_frame_page(id)? };
@@ -1637,6 +1648,23 @@ impl HostEnv for EngineEnv<'_> {
         }
         let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
         Some((parent.frame_id, node))
+    }
+    fn deferred_fetch_pool(&self) -> (u64, usize) {
+        use rabbithole_script::{DEFERRED_MINIMAL_QUOTA, DEFERRED_TOP_LEVEL_QUOTA};
+        let own = crate::frames::page_origin(self.page);
+        // Documents same-origin with the top-level one share its quota.
+        match crate::frames::ancestors().last() {
+            None => (self.page.frame_id, DEFERRED_TOP_LEVEL_QUOTA),
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            Some(&top) => {
+                let top = unsafe { &*top };
+                if !self.engine.has_remote_parent() && !self.page.frame_origin_sandboxed && crate::frames::page_origin(top) == own && own != "null" {
+                    (top.frame_id, DEFERRED_TOP_LEVEL_QUOTA)
+                } else {
+                    (self.page.frame_id, DEFERRED_MINIMAL_QUOTA)
+                }
+            }
+        }
     }
     fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
         use crate::permissions_policy::{container_allows, header_allows};
@@ -2410,7 +2438,7 @@ impl Engine {
         let records: Vec<_> = events.into_iter().map(|e| rabbithole_script::ResourceTiming {
             name: e.request_url.to_string(),
             url: e.url.to_string(),
-            initiator_type: match e.dest {
+            initiator_type: if e.beacon { "beacon" } else { match e.dest {
                 rabbithole_net::Destination::Image => "img",
                 rabbithole_net::Destination::Style => "link",
                 rabbithole_net::Destination::Script => "script",
@@ -2420,7 +2448,7 @@ impl Engine {
                 rabbithole_net::Destination::Audio => "audio",
                 rabbithole_net::Destination::Video => "video",
                 _ => "other",
-            },
+            } },
             start_ms: ms(e.started),
             response_ms: ms(e.response_at),
             status: e.status,
@@ -3072,6 +3100,9 @@ impl Engine {
     /// side effects.
     pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {
         let mut out = ScriptOutcome { default_prevented, ..Default::default() };
+        if !page.script.leaving.is_empty() && page.script.host.is_some() {
+            self.unload_leaving_documents(page);
+        }
         if page.frame_depth != 0 || !page.frames.children.is_empty() {
             self.sync_page_focus(page);
         }

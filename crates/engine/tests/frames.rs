@@ -2625,3 +2625,130 @@ fn navigator_languages_follow_the_accept_language_setting() {
     let mut page = load(&mut engine, "<!doctype html><p>x</p>");
     assert_eq!(eval(&engine, &mut page, "navigator.language + '|' + navigator.languages.join(',')"), "es-ES|es-ES,es,en");
 }
+
+/// Removing an iframe unloads its document: `pagehide` then `unload` run,
+/// also for the documents nested in it, once the removing script is done.
+/// (The handlers report with keepalive requests, which outlive the frame.)
+#[test]
+fn removing_an_iframe_fires_pagehide_and_unload() {
+    for shared in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let report = |name: &str| format!("fetch('/event/{name}', {{ keepalive: true }});");
+        let inner = format!("<script>addEventListener('unload', () => {{ {} }});</script>", report("inner-unload"));
+        let outer = format!(
+            "<script>addEventListener('pagehide', e => {{ {} }}); addEventListener('unload', () => {{ {} }});</script><iframe srcdoc=\"{}\"></iframe>",
+            report("pagehide"), report("unload"), inner.replace('"', "&quot;"));
+        let html = format!("<!doctype html><iframe id=subject srcdoc=\"{}\"></iframe>", outer.replace('"', "&quot;"));
+        let mut page = engine.load_html(&html, url, Viewport { width: 800.0, height: 600.0 });
+        settle(&engine, &mut page);
+        assert!(recorder.paths().is_empty(), "shared realms {shared}");
+        eval(&engine, &mut page, "document.getElementById('subject').remove()");
+        settle(&engine, &mut page);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut paths = recorder.paths();
+        paths.sort();
+        assert_eq!(paths, ["/event/inner-unload", "/event/pagehide", "/event/unload"], "shared realms {shared}");
+    }
+}
+
+/// A keepalive request started from an `unload` handler is not abandoned
+/// with the document.
+#[test]
+fn keepalive_request_from_unload_outlives_its_frame() {
+    let recorder = record_frame_requests();
+    let mut engine = engine();
+    engine.shared_frame_agents = false;
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let html = "<!doctype html><iframe id=subject srcdoc=\"<script>addEventListener('unload', () => { fetch('/beacon-target', { keepalive: true }); });</script>\"></iframe>";
+    let mut page = engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 });
+    settle(&engine, &mut page);
+    eval(&engine, &mut page, "document.getElementById('subject').remove()");
+    settle(&engine, &mut page);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(recorder.paths(), ["/beacon-target"]);
+}
+
+/// Removing a frame must retire its DOM at once, even though its pagehide
+/// and unload callbacks are still waiting for the removing script to finish.
+#[test]
+fn retained_frame_document_survives_queued_unload() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <iframe srcdoc="<p id=subject>old</p>
+                <script>
+                addEventListener('pagehide', () => document.getElementById('subject').textContent += '-hidden');
+                addEventListener('unload', () => document.getElementById('subject').textContent += '-unloaded');
+                </script>"></iframe>"#);
+        let at_removal = eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const proxy = frame.contentWindow, old = proxy.document;
+            const subject = old.getElementById('subject');
+            frame.remove();
+            subject.textContent += '-retained';
+            [proxy.closed, proxy.document === old, old.defaultView === null,
+                old.getElementById('subject') === subject, subject.textContent].join('|')
+        "#);
+        assert_eq!(at_removal, "true|true|true|true|old-retained", "shared realms {shared}");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "proxy.document.getElementById('subject').textContent"),
+            "old-retained-hidden-unloaded", "shared realms {shared}");
+    }
+}
+
+#[test]
+fn parent_reads_a_retained_node_during_the_childs_unload() {
+    for shared in [true, false] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <iframe srcdoc="<p id=subject>old</p>
+                <script>
+                addEventListener('unload', () => {
+                    document.getElementById('subject').textContent = 'updated';
+                    parent.inspectRetained();
+                });
+                </script>"></iframe>"#);
+        eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const old = frame.contentDocument, subject = old.getElementById('subject');
+            let during;
+            window.inspectRetained = () => { during = subject.textContent; };
+            frame.remove();
+        "#);
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "[during, subject.textContent].join('|')"),
+            "updated|updated", "shared realms {shared}");
+    }
+}
+
+#[test]
+fn nested_removal_during_pagehide_keeps_the_inner_document() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let inner = r#"<p id=subject>before</p><script>
+            addEventListener('unload', () => document.getElementById('subject').textContent += '-after');
+        </script>"#;
+        let outer = format!(r#"<iframe srcdoc="{}"></iframe><script>
+            addEventListener('pagehide', () => document.querySelector('iframe').remove());
+        </script>"#, escape_attr(inner));
+        let mut page = load(&mut engine, &format!(r#"<iframe srcdoc="{}"></iframe>"#, escape_attr(&outer)));
+        let retained = eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const inner = frame.contentDocument.querySelector('iframe').contentDocument;
+            const subject = inner.getElementById('subject');
+            frame.remove();
+            subject.textContent += '-during';
+            subject.textContent
+        "#);
+        assert_eq!(retained, "before-during", "shared realms {shared}");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "subject.textContent"),
+            "before-during-after", "shared realms {shared}");
+    }
+}

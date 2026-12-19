@@ -262,6 +262,7 @@ mod tests {
         }]);
         old.retire_frame_document();
         frame.retire(&mut old, "https://example.test/old".into(), "https://example.test/".into());
+        drop(frame);
         let RetainedArena::Bridged { _frame: retired } = &retentions.0[0].arena else { unreachable!() };
         assert!(retired.retired().is_some());
         let id = retired.local_doc();

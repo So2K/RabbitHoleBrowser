@@ -11,6 +11,9 @@ pub use agent::Agent;
 mod aria;
 mod compression;
 mod cssom;
+mod deferred;
+pub const DEFERRED_TOP_LEVEL_QUOTA: usize = deferred::TOP_LEVEL_QUOTA;
+pub const DEFERRED_MINIMAL_QUOTA: usize = deferred::MINIMAL_QUOTA;
 /// The computed value of `prop` in `style`, as `getComputedStyle` would
 /// serialize it without a layout box.
 pub fn computed_style_value(style: &rabbithole_style::ComputedStyle, prop: &str) -> String {
@@ -562,11 +565,11 @@ impl ScriptHost {
     /// away) while other realms of the agent may still hold its nodes:
     /// keep it for them, outside any browsing context. No-op for a realm
     /// alone in its agent.
-    pub fn retire_document(&mut self, mut doc: Document) {
+    pub fn retire_document(&mut self, mut doc: Document) -> Option<AuxiliaryDocument> {
         if !self.shares_agent() {
-            return;
+            return None;
         }
-        let Some(table) = agent::table_mut(self.agent.realm_mut()) else { return };
+        let table = agent::table_mut(self.agent.realm_mut())?;
         let identity = doc.live_point_identity();
         let document = AuxiliaryDocument::from(doc);
         if let Some(e) = table.entries.get_mut(self.index as usize).and_then(Option::as_mut) {
@@ -576,6 +579,7 @@ impl ScriptHost {
         for entry in table.entries.iter().flatten() {
             entry.template_frames.borrow_mut().retire(&identity, &document);
         }
+        Some(document)
     }
 
     /// Is this host's realm sharing its agent with other realms?
@@ -709,6 +713,7 @@ impl ScriptHost {
             resource_timing_hook: None,
             long_task_hook: None,
             resource_timing_wanted: true,
+            deferred_flush_hook: None,
             console_marks: HashMap::default(),
             console_counts: HashMap::default(),
             pending_script_events: Vec::new(),
@@ -816,6 +821,12 @@ impl ScriptHost {
                         eprintln!("[rabbithole] service_worker.js failed: {}", realm.error_to_string(&e));
                     }
                 }
+            }
+            // The paint tracker listens for pagehide in every document.
+            // These setup listeners alone do not require a page to stay
+            // alive when its frame is removed.
+            for listener in host.state.borrow_mut().listeners.values_mut().flatten() {
+                listener.builtin = true;
             }
             let _ = realm.eval("delete globalThis.__rhNative; delete globalThis.__rhClone; delete globalThis.__rhSW", "rabbithole:cleanup");
         }
@@ -1199,11 +1210,40 @@ impl ScriptHost {
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
         let result = self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true));
+        if event_type == "unload" {
+            // The document is discarded: its deferred fetches (fetchLater)
+            // go out now, whatever the page did with its listeners.
+            self.flush_deferred_fetches(env);
+        }
         if event_type == "pagehide" && !media::page_hidden() && !std::mem::replace(&mut self.state.borrow_mut().unload_hidden, true) {
             // Unloading a visible document hides it (after pagehide, before unload).
             self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true));
         }
         result
+    }
+
+    /// Would unloading run a page callback or a pending deferred fetch?
+    pub fn has_unload_work(&self, doc: &Document) -> bool {
+        let st = self.state.borrow();
+        let listens = |key, types: &[&str]| st.listeners.get(&key).is_some_and(|list| {
+            list.iter().any(|listener| !listener.builtin && !listener.removed.get() && types.contains(&listener.ty.as_str()))
+        });
+        st.deferred_flush_hook.is_some()
+            || listens(TargetKey::Window, &["pagehide", "unload", "visibilitychange"])
+            || listens(TargetKey::Node(NodeRef::main(Document::ROOT)), &["visibilitychange"])
+            || doc.body().is_some_and(|node| doc.attr(node, "onpagehide").is_some() || doc.attr(node, "onunload").is_some())
+    }
+
+    fn flush_deferred_fetches(&mut self, env: &mut dyn HostEnv) {
+        let Some(hook) = self.state.borrow_mut().deferred_flush_hook.take() else { return };
+        self.enter(env, |realm| {
+            realm.begin_task();
+            if let Err(error) = realm.call(hook, Value::Undefined, &[]) {
+                let text = realm.error_to_string(&error);
+                host::log("error", &format!("Uncaught {text} (deferred fetches)"));
+            }
+            realm.run_jobs();
+        });
     }
 
     /// Activate a details disclosure through the normal attribute mutation path.
@@ -1927,7 +1967,10 @@ impl Drop for ScriptHost {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }
-        for pending in &self.state.borrow().pending_fetches { if let Some(token) = &pending.cancellation { token.set(true); } }
+        for pending in &mut self.state.borrow_mut().pending_fetches {
+            if let Some(token) = &pending.cancellation { token.set(true); }
+            pending.detach_for_unload();
+        }
         drop(self.state.borrow_mut().indexed_db.take());
         service_worker::drop_context(&self.state.borrow().service_worker);
     }

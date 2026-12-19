@@ -51,7 +51,14 @@
   // sendBeacon() is implemented natively: give it the Web IDL receiver check.
   if (NavProto && isWindow && typeof NavProto.sendBeacon === 'function') {
     const sendBeacon = NavProto.sendBeacon;
-    op(NavProto, 'sendBeacon', 1, function (...args) { return sendBeacon.apply(this, args); }, navBrand);
+    op(NavProto, 'sendBeacon', 1, function (...args) {
+      // A beacon is a keepalive request, and a keepalive request cannot have a stream body.
+      const data = args[1];
+      if (data && typeof data === 'object' && g.ReadableStream && data instanceof g.ReadableStream) {
+        throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': keepalive requests cannot have a ReadableStream body.");
+      }
+      return sendBeacon.apply(this, args);
+    }, navBrand);
   }
 
   // ------------------------------------------------------------------ console
@@ -969,6 +976,7 @@
   // ---------------------------------------------------------------- Wake Lock
   if (NavProto && isWindow && secure) {
     const sentinels = new Set();
+    const hidden = () => { if (g.document.visibilityState !== 'visible') for (const s of Array.from(sentinels)) releaseSentinel(s); };
     class WakeLockSentinel extends g.EventTarget {
       constructor() { super(); ILLEGAL(); }
     }
@@ -978,6 +986,7 @@
       if (s[S].released) return;
       s[S].released = true;
       sentinels.delete(s);
+      if (!sentinels.size) g.document.removeEventListener('visibilitychange', hidden);
       s.dispatchEvent(new g.Event('release'));
     };
     op(WakeLockSentinel.prototype, 'release', 0, function () { releaseSentinel(this); return Promise.resolve(); }, (o) => o !== null && typeof o === 'object' && S in o && 'released' in o[S], true);
@@ -993,6 +1002,8 @@
       const state = N.permissionOverride('screen-wake-lock') || 'denied';
       if (state !== 'granted') return Promise.reject(domError('Wake Lock permission request denied.', 'NotAllowedError'));
       const s = make(WakeLockSentinel, { released: false, type });
+      // Only a live lock requires a visibilitychange callback on unload.
+      if (!sentinels.size) g.document.addEventListener('visibilitychange', hidden);
       sentinels.add(s);
       return Promise.resolve(s);
     }, (o) => o !== null && typeof o === 'object' && S in o && o[S].wakeLock === true, true);
@@ -1001,7 +1012,5 @@
     define('WakeLockSentinel', WakeLockSentinel);
     const wakeLock = make(WakeLock, { wakeLock: true });
     getter(NavProto, 'wakeLock', function () { return wakeLock; }, navBrand);
-    // Locks do not survive the document being hidden.
-    g.document.addEventListener('visibilitychange', () => { if (g.document.visibilityState !== 'visible') for (const s of Array.from(sentinels)) releaseSentinel(s); });
   }
 })();

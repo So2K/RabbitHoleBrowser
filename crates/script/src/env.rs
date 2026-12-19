@@ -406,6 +406,12 @@ pub trait HostEnv {
     fn has_browsing_context(&self) -> bool {
         true
     }
+    /// The quota pool this document's fetchLater() requests count against
+    /// (the id of the top-level frame when this document is same-origin with
+    /// it, else this document's own frame id) and the pool's total quota.
+    fn deferred_fetch_pool(&self) -> (u64, usize) {
+        (self.frame_id(), crate::deferred::TOP_LEVEL_QUOTA)
+    }
     /// Parent frame of frame `id` (None for a top-level window).
     fn frame_parent(&self, _id: u64) -> Option<u64> {
         None
@@ -449,6 +455,12 @@ pub trait HostEnv {
     /// The document of frame `id`, when this document may script it (same
     /// origin); scripts here then read and change it directly.
     fn frame_document(&mut self, _id: u64) -> Option<&mut Document> {
+        None
+    }
+    /// The retired DOM while its own unloading script is on the stack.
+    /// The arena distinguishes the previous document from a replacement
+    /// that has already committed in the same frame.
+    fn unloading_frame_document(&mut self, _id: u64, _arena: &crate::AuxiliaryDocument) -> Option<&mut Document> {
         None
     }
     /// One incarnation of a same-origin frame's document for bridged nodes.

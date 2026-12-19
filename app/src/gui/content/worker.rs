@@ -1456,7 +1456,14 @@ impl Worker {
                 let (tab_id, epoch) = (self.tab_id, self.epoch);
                 loader::spawn_download(self.engine.loader.clone(), req, self.download_prefs(), move |d| sink(tab_id, epoch, FromContent::Download(d)));
             }
-            ToContent::Shutdown => self.quit = true,
+            ToContent::Shutdown => {
+                // Closing the tab unloads its document: pagehide/unload
+                // handlers and fetchLater() requests get their turn.
+                if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
+                    self.engine.unload_page(page);
+                }
+                self.quit = true;
+            }
             ToContent::Crash => panic!("deliberate content thread crash"),
             #[cfg(test)]
             ToContent::RepaintEveryScroll => self.legacy_scroll = true,
@@ -1622,9 +1629,8 @@ impl Worker {
         // Tell the old page it is going away.
         if let Some(page) = self.page.as_mut() {
             if page.has_scripts() {
-                for ev in ["beforeunload", "pagehide", "unload"] {
-                    let _ = self.engine.dispatch_window_event(page, ev);
-                }
+                let _ = self.engine.dispatch_window_event(page, "beforeunload");
+                self.engine.unload_page(page);
             }
         }
         self.generation += 1;

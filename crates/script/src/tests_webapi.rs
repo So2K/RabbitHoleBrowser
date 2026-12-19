@@ -4419,6 +4419,23 @@ fn send_beacon_checks_scheme_and_quota() {
     assert_eq!(out, "'true|false|true|true'");
 }
 
+/// A beacon is a keepalive request: a stream body is a TypeError, and a
+/// secure document cannot beacon to an insecure URL (loopback excepted).
+#[test]
+fn send_beacon_refuses_stream_bodies_and_mixed_content() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const r = [];
+        try { navigator.sendBeacon('https://example.test/b', new ReadableStream()); r.push('no-throw'); } catch (e) { r.push(e.name); }
+        r.push(navigator.sendBeacon('http://example.test/b', 'x'));
+        r.push(navigator.sendBeacon('http://localhost/b', 'x'));
+        window.result = r.join('|');
+        "#,
+    );
+    assert_eq!(out, "'TypeError|false|true'");
+}
+
 /// The URL components of `<a>` are settable (HTMLHyperlinkElementUtils):
 /// video blocks strip a flag from `a.hash` before decorating the link.
 #[test]
@@ -6564,4 +6581,69 @@ fn typed_om_color_values() {
         "#,
     );
     assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
+}
+
+/// `fetchLater()` validates its URL, counts requests against the quota of
+/// the document, frees the quota when a request is aborted, and sends what
+/// is still pending when the document unloads.
+#[test]
+fn fetch_later_validates_counts_quota_and_sends_on_unload() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const r = [];
+        const kind = (f) => { try { f(); return 'no-throw'; } catch (e) { return e.name; } };
+        r.push(typeof fetchLater, typeof FetchLaterResult);
+        r.push(kind(() => fetchLater()), kind(() => fetchLater('http://example.test/')), kind(() => fetchLater('ftp://example.test/')));
+        r.push(kind(() => fetchLater('http://localhost/x')), kind(() => fetchLater('/ok', { activateAfter: -1 })));
+        const c = new AbortController();
+        c.abort();
+        r.push(kind(() => fetchLater('/ok', { signal: c.signal })));
+        const url = 'https://example.test/q';
+        const body = (n) => 'x'.repeat(n);
+        const first = fetchLater(url, { method: 'POST', body: body(40000), referrer: '' });
+        let error;
+        try { fetchLater(url, { method: 'POST', body: body(40000), referrer: '' }); } catch (e) { error = e; }
+        r.push(error.name, error instanceof QuotaExceededError, error.requested > 40000, error.quota < 25600);
+        // Another request origin has a quota of its own.
+        fetchLater('https://other.test/q', { method: 'POST', body: body(40000), referrer: '' });
+        r.push(first.activated);
+        window.first = first;
+        console.log(r.join(','));
+    "#);
+    assert_eq!(out, ["function,function,TypeError,TypeError,TypeError,no-throw,RangeError,AbortError,QuotaExceededError,true,true,true,false"]);
+    host.dispatch_window_event(&mut env, "unload");
+    let out = run(&mut env, &mut host, "console.log(first.activated)");
+    assert_eq!(out, ["true"]);
+}
+
+/// A signal that aborts a deferred request frees its quota and keeps it
+/// from being sent; `fetchLater()` does not exist in workers or insecure
+/// contexts.
+#[test]
+fn fetch_later_abort_frees_quota() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const c = new AbortController();
+        const url = 'https://example.test/q';
+        const big = fetchLater(url, { method: 'POST', body: 'x'.repeat(60000), referrer: '', signal: c.signal });
+        let blocked = false;
+        try { fetchLater(url, { method: 'POST', body: 'x'.repeat(60000), referrer: '' }); } catch (e) { blocked = e.name; }
+        c.abort();
+        const again = fetchLater(url, { method: 'POST', body: 'x'.repeat(60000), referrer: '', activateAfter: 0 });
+        window.again = again;
+        console.log(blocked, big.activated);
+    "#);
+    assert_eq!(out, ["QuotaExceededError false"]);
+    host.run_timers(&mut env, 10_000.0);
+    host.run_jobs(&mut env);
+    let out = run(&mut env, &mut host, "console.log(again.activated)");
+    assert_eq!(out, ["true"]);
+}
+
+/// `document.location = url` forwards to `location.href`.
+#[test]
+fn document_location_setter_forwards_to_href() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    let out = run(&mut env, &mut host, "document.location = '#next'; console.log(location.hash, document.location.href === location.href);");
+    assert_eq!(out, ["#next true"]);
 }
