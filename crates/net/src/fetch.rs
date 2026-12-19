@@ -398,6 +398,10 @@ pub struct Request {
     /// No userinfo, path beyond '/', query or fragment may be stored here.
     /// Legacy callers derive the initiator from `referer` when this is absent.
     pub initiator: Option<Url>,
+    /// The requesting document has an opaque origin (a sandbox without
+    /// allow-same-origin): `Origin: null`, never same-origin, cross-site
+    /// for cookies and Fetch Metadata.
+    pub opaque_client: bool,
     /// Prior manual navigation hops; None preserves legacy fetch behavior.
     pub navigation_redirect: Option<NavigationRedirectContext>,
     /// Follow redirects (default true). `false` returns 3xx responses as
@@ -444,6 +448,7 @@ impl Request {
             headers: Vec::new(),
             referer: None,
             initiator: None,
+            opaque_client: false,
             navigation_redirect: None,
             follow_redirects: true,
             dest: Destination::Document,
@@ -1898,7 +1903,10 @@ impl Fetcher {
         let api = req.mode.is_some_and(|m| m != RequestMode::Navigate) && !cors_disabled();
         let mode = req.mode.unwrap_or(RequestMode::Navigate);
         let client_origin: Option<Url> = req.initiator.as_ref().or(req.referer.as_ref()).cloned().filter(|r| r.is_http());
-        let origin_str = client_origin.as_ref().map(|o| o.origin());
+        // An opaque client is its own origin: serialized "null", unequal to every URL's.
+        let opaque_client = req.opaque_client.then(|| Url::parse_absolute("https://opaque-origin.invalid/").expect("sentinel URL"));
+        let client_origin = if opaque_client.is_some() { client_origin.or_else(|| opaque_client.clone()) } else { client_origin };
+        let origin_str = if opaque_client.is_some() { Some("null".to_string()) } else { client_origin.as_ref().map(|o| o.origin()) };
         let priority = req.effective_priority();
         let incremental = req.dest == Destination::Image || req.dest.is_navigation();
         let mut method = if api { req.method.clone() } else { req.method.to_ascii_uppercase() };
@@ -1910,11 +1918,12 @@ impl Fetcher {
         let mut referrer_source = req.referer.clone();
         let mut url_list = vec![url.clone()];
         let mut tainting = ResponseType::Basic;
-        let mut tainted_origin = false;
-        let mut site = fetch_site(req.initiator.as_ref().or(req.referer.as_ref()), &url);
+        let mut tainted_origin = req.opaque_client;
+        let site_client = opaque_client.as_ref().or(req.initiator.as_ref()).or(req.referer.as_ref());
+        let mut site = fetch_site(site_client, &url);
         if let Some(context) = &req.navigation_redirect { site = worse_site(context.site, site); }
         let top_level = req.dest == Destination::Document && req.mode.is_none_or(|m| m == RequestMode::Navigate);
-        let mut cookie_ctx = CookieContext::new(req.initiator.as_ref().or(req.referer.as_ref()), &url, top_level, &method);
+        let mut cookie_ctx = CookieContext::new(site_client, &url, top_level, &method);
         if let Some(context) = &req.navigation_redirect { cookie_ctx.same_site_chain &= context.same_site_chain; }
         let mut author_headers: Vec<_> = req.headers.iter().filter(|(name, value)| {
             crate::headers::valid_wire_header(name, value.as_bytes())
