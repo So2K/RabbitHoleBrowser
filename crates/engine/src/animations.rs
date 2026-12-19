@@ -2906,7 +2906,22 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             }
         }
         // (Two percentages stay a percentage; anything else mixes as lengths.)
-        (Val::Thick(Some(x), false, px), Val::Thick(Some(y), false, py)) => Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false, px.zip(*py).map(|(p, q)| lerp(p, q, t))),
+        (Val::Thick(Some(x), false, px), Val::Thick(Some(y), false, py)) => {
+            // (A zero length beside a percentage counts as 0%; a length and
+            // a percentage otherwise keep each endpoint as written and mix
+            // as lengths in between.)
+            let pct = match (px, py) {
+                (Some(p), Some(q)) => Some(lerp(*p, *q, t)),
+                (Some(p), None) if *y == 0.0 => Some(lerp(*p, 0.0, t)),
+                (None, Some(q)) if *x == 0.0 => Some(lerp(0.0, *q, t)),
+                _ => None,
+            };
+            if pct.is_none() && (px.is_some() || py.is_some()) && (t <= 0.0 || t >= 1.0) {
+                if t <= 0.0 { a.clone() } else { b.clone() }
+            } else {
+                Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false, pct)
+            }
+        }
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
@@ -4753,6 +4768,10 @@ mod tests {
         assert_eq!(s.text_decoration_thickness_pct, Some(70.0));
         set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(16.0), false, Some(100.0)), &Val::Thick(Some(32.0), false, None), 0.5));
         assert_eq!(s.text_decoration_thickness_pct, None);
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(16.0), false, Some(100.0)), &Val::Thick(Some(0.0), false, None), 0.5));
+        assert_eq!(s.text_decoration_thickness_pct, Some(50.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(16.0), false, None), &Val::Thick(Some(32.0), false, Some(200.0)), 1.0));
+        assert_eq!(s.text_decoration_thickness_pct, Some(200.0));
         set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Px(16.0), 16.0), &Val::Uo(U::Percent(0.0), 16.0), 0.3));
         assert_eq!(s.text_underline_offset, U::Px(11.2));
         let mut declared = Vec::new();
