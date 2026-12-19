@@ -1200,6 +1200,29 @@ impl ScriptHost {
         });
     }
 
+    /// Recheck after an animation step, unless it only moved a subtree
+    /// outside every observer. Read current flat parents so reparenting and
+    /// slot assignment between frames do not leave a stale ancestor list.
+    pub fn invalidate_animated_box(&mut self, doc: &Document, node: NodeId, local_transform: impl FnOnce() -> bool) {
+        let mut st = self.state.borrow_mut();
+        let r = &mut st.render;
+        if !r.active || r.dirty {
+            return;
+        }
+        let affected = |&target: &NodeId| {
+            if target >= doc.node_count() {
+                return true;
+            }
+            let mut cur = Some(target);
+            while let Some(n) = cur {
+                if n == node { return true; }
+                cur = doc.flat_parent(n);
+            }
+            false
+        };
+        r.dirty = r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected));
+    }
+
     /// Something that observers depend on changed outside of scripts
     /// (e.g. an inner scroll container scrolled): run the "update the
     /// rendering" hook (IntersectionObserver / ResizeObserver) soon.

@@ -2528,10 +2528,6 @@ impl Engine {
         // animation frame callbacks, as in "update the rendering").
         if self.advance_css_animations(page) {
             images_changed = true;
-            // Animated styles move boxes (and what is anchored to them): observers measure again.
-            if let Some(host) = page.script.host.as_mut() {
-                host.invalidate_rendering();
-            }
         }
         let anim_out = self.dispatch_animation_events(page);
         let scroll_anim_out = self.advance_scroll_animations(page);
