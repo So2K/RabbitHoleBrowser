@@ -130,6 +130,27 @@ fn secondary_contextmenu_uses_the_child_target_and_cancellation() {
     "#), "0:true,15,20,2");
 }
 
+/// Scripts keep pristine copies of the natives from a hidden same-origin
+/// iframe and call them on the page's window; a frame's `EventTarget`
+/// methods accept the parent's window as their receiver.
+#[test]
+fn frame_event_target_methods_accept_the_parents_window() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, r#"<!doctype html><iframe id=child srcdoc="<p>x</p>"></iframe>"#);
+    let result = eval(&engine, &mut page, r#"
+        const proto = document.getElementById('child').contentWindow.EventTarget.prototype;
+        const seen = [];
+        const handler = (e) => seen.push(e.type);
+        proto.addEventListener.call(window, 'pristine', handler);
+        proto.dispatchEvent.call(window, new Event('pristine'));
+        window.dispatchEvent(new Event('pristine'));
+        proto.removeEventListener.call(window, 'pristine', handler);
+        window.dispatchEvent(new Event('pristine'));
+        seen.join(',')
+    "#);
+    assert_eq!(result, "pristine,pristine");
+}
+
 #[test]
 fn bridged_client_geometry_uses_the_iframe_viewport_and_scroll() {
     let mut engine = engine();
@@ -2577,4 +2598,14 @@ fn host_exit_leaves_fullscreen_in_the_frame_and_its_parent() {
     assert_eq!(eval(&e, child(&mut page, 0), "String(document.fullscreenElement)"), "null");
     assert_eq!(eval(&e, child(&mut page, 0), "String(window.changes)"), "2", "fullscreenchange fires on exit");
     assert!(!page.exit_fullscreen_all());
+}
+
+/// `navigator.language(s)` report the `Accept-Language` the requests carry,
+/// so markup a server picked by that header agrees with what scripts see.
+#[test]
+fn navigator_languages_follow_the_accept_language_setting() {
+    let mut engine = engine();
+    engine.loader.fetcher.accept_language = "es-ES,es;q=0.9,en;q=0.8".into();
+    let mut page = load(&mut engine, "<!doctype html><p>x</p>");
+    assert_eq!(eval(&engine, &mut page, "navigator.language + '|' + navigator.languages.join(',')"), "es-ES|es-ES,es,en");
 }

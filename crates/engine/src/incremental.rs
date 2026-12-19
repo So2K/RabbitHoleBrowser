@@ -715,7 +715,14 @@ impl Engine {
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
-                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()))));
+                    let asks = |s: &rabbithole_style::ComputedStyle| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()));
+                    // Generated content (icon fonts reached through `::before` or
+                    // `::after`) asks for its family like an element does.
+                    let pseudo_asks = |c: &rabbithole_style::StyleChange| {
+                        c.pseudo_changed
+                            && [&page.styles.before, &page.styles.after].iter().any(|list| list.get(c.node).and_then(|s| s.as_ref()).is_some_and(|s| asks(s)))
+                    };
+                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| asks(s)) || pseudo_asks(c));
                 }
                 for c in &out.changes {
                     if c.old.as_ref().is_none_or(|s| s.display.is_none()) {
