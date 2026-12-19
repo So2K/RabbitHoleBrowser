@@ -1209,6 +1209,17 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let declaration = self.consume_until(true, false);
+                    // `result:` with nothing after it is a valid empty result.
+                    let bare: Vec<&Token> = declaration.iter().filter(|t| **t != Token::Whitespace).collect();
+                    if let [Token::Ident(n), Token::Colon] = bare.as_slice() {
+                        if n.eq_ignore_ascii_case("result") {
+                            body.push(FunctionStatement::Descriptor(Declaration { name: "result".into(), value: vec![Token::Whitespace], important: false }));
+                            if self.peek() == Some(&Token::Semicolon) {
+                                self.pos += 1;
+                            }
+                            continue;
+                        }
+                    }
                     body.extend(self.subparser(declaration).parse_declarations().into_iter().filter(|d| {
                         !d.important && (d.name == "result" || d.name.starts_with("--"))
                     }).map(FunctionStatement::Descriptor));

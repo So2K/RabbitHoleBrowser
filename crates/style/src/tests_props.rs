@@ -286,6 +286,9 @@ fn invalid_list_style_and_weight_are_dropped() {
     let s = one("list-style: none none");
     assert_eq!(s.list_style_type, ListStyleType::None);
     assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
+    // A counter style name the engine does not know falls back to decimal, in any case.
+    assert_eq!(one("list-style-type: Custom-Style").list_style_type, ListStyleType::Decimal);
+    assert_eq!(one("list-style-type: custom-style").list_style_type, ListStyleType::Decimal);
     assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
     assert_eq!(one("font-weight: 1000").font_weight, 1000);
     assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
@@ -1746,6 +1749,8 @@ fn text_wrap_longhands_and_white_space_pairs() {
     assert_eq!(s.white_space, WhiteSpace::Pre);
     let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
     assert_eq!(s.white_space, WhiteSpace::Pre);
+    assert_eq!(one("white-space-collapse: discard").white_space, WhiteSpace::Normal);
+    assert_eq!(one("white-space-collapse: preserve-spaces").white_space, WhiteSpace::PreWrap);
     let s = one("white-space: pre; text-wrap-mode: wrap");
     assert_eq!(s.white_space, WhiteSpace::PreWrap);
     let s = one("white-space: wrap");
@@ -1776,6 +1781,10 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(t("flex inline").display, Display::InlineFlex);
     assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
     assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    // An inline flow-root list item is atomic: it computes to an inline-block box
+    // and still serializes as written.
+    assert_eq!(t("inline flow-root list-item").display, Display::InlineBlock);
+    assert_eq!(t("inline flow-root list-item").display_text, Some((Display::InlineBlock, "inline flow-root list-item")));
     assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
     assert_eq!(t("run-in flex").display, Display::Flex);
     // Invalid combinations leave the UA value (block).
@@ -1785,6 +1794,9 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("block math")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("math block")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("inline math")).as_deref(), Some("inline"));
 }
 
 #[test]

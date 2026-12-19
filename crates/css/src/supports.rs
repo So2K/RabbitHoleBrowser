@@ -160,6 +160,8 @@ impl<'a> Cond<'a> {
                     "font-format" => single_ident(inner).is_some_and(|f| matches!(f.as_str(), "woff" | "woff2" | "truetype" | "opentype" | "collection")),
                     "font-tech" => single_ident(inner).is_some_and(|f| font_tech_supported(&f)),
                     "at-rule" => at_rule_supported(inner),
+                    // Named features the engine implements (CSS Conditional 5).
+                    "named-feature" => single_ident(trim(inner)).is_some_and(|f| f == "anchor-position-follows-transforms"),
                     _ => false,
                 })
             }
@@ -348,6 +350,10 @@ mod tests {
         assert!(!ok("selector(div, div)"));
         assert!(!ok("selector(:is(:foo, .a))"));
         assert!(ok("selector(:is(.a))"));
+        assert!(ok("named-feature(anchor-position-follows-transforms)"));
+        assert!(ok("named-feature( anchor-position-follows-transforms )"));
+        assert!(!ok("named-feature(  foo   anchor-position-follows-transforms  )"));
+        assert!(!ok("named-feature(unknown-feature)"));
         assert!(ok("font-format(opentype)"));
         assert!(!ok("font-format(truetype opentype)"));
         assert!(!ok("font-format(\"woff\")"));

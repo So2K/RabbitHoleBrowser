@@ -594,9 +594,10 @@ impl WhiteSpace {
     /// pair.
     pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
         match (collapse, nowrap) {
-            (0, false) => WhiteSpace::Normal,
-            (0, true) => WhiteSpace::Nowrap,
-            (1, false) => WhiteSpace::PreWrap,
+            (0 | 4, false) => WhiteSpace::Normal,
+            (0 | 4, true) => WhiteSpace::Nowrap,
+            // `discard` lays out as collapse and `preserve-spaces` as preserve.
+            (1 | 5, false) => WhiteSpace::PreWrap,
             (2, false) => WhiteSpace::PreLine,
             (3, false) => WhiteSpace::BreakSpaces,
             (2, true) => WhiteSpace::PreLineNowrap,

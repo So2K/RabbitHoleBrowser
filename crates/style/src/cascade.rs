@@ -4330,6 +4330,12 @@ pub fn display_specified(tokens: &[Token]) -> Option<String> {
             return Some(k);
         }
     }
+    // `block math` computes to a plain block but stays a two-keyword value
+    // when serialized as specified (it has no single-keyword form).
+    if spec.text.is_none() && spec.display == Display::Block && comps.len() == 2
+        && comps.iter().any(|c| values::ident(c).as_deref() == Some("math")) {
+        return Some("block math".to_string());
+    }
     Some(spec.text.unwrap_or_else(|| spec.display.keyword()).to_string())
 }
 
@@ -4428,7 +4434,11 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     let inner = inner.unwrap_or(Inner::Flow);
     let (display, text): (Display, Option<&'static str>) = if item {
         let root = inner == Inner::FlowRoot;
-        (Display::ListItem, match (outer, root) {
+        // An inline-level flow-root list item is an atomic inline: the engine
+        // lays it out as an inline-block (it has no inline list-item box), so
+        // `::first-letter` and line layout do not reach into it.
+        let kind = if outer == Outer::Inline && root { Display::InlineBlock } else { Display::ListItem };
+        (kind, match (outer, root) {
             (Outer::Block, false) => None,
             (Outer::Block, true) => Some("flow-root list-item"),
             (Outer::Inline, false) => Some("inline list-item"),
@@ -5675,7 +5685,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         }
         "list-style-type" => {
             if let Some(kw) = values::ident(c0) {
-                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Disc);
+                // An identifier that names no known counter style falls back to decimal.
+                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Decimal);
             } else if let [Token::String(_)] = c0 {
                 style.list_style_type = ListStyleType::Disc;
             }
