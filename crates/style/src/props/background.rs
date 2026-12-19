@@ -545,7 +545,14 @@ fn parse_size(comps: &[&[Token]], ctx: &LengthContext) -> Option<BackgroundSize>
         if values::is_ident(c, "auto") {
             Some(Length::Auto)
         } else {
-            super::len_no_auto(c, ctx)
+            // (Negative sizes are invalid; a calc() that goes negative clamps to 0.)
+            let calc = c.iter().any(|t| matches!(t, Token::Function(_)));
+            let l = super::len_no_auto(c, ctx)?;
+            match l {
+                Length::Px(v) if v < 0.0 => calc.then_some(Length::Px(0.0)),
+                Length::Percent(v) if v < 0.0 => calc.then_some(Length::Percent(0.0)),
+                l => Some(l),
+            }
         }
     };
     match comps.len() {
@@ -904,7 +911,7 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
         style.background_color_components = saved_components;
         style.background_image = saved_image;
     }
-    if matches!(bg_name, "background" | "background-image") {
+    if bg_name != "background-origin" {
         // New layers are positioned against the border box, unless the
         // shorthand named a box.
         let named_box = bg_name == "background" && kept.iter().any(|c| parse_box(c).is_some());
@@ -1245,7 +1252,21 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
             // The image list defines the number of layers.
             let n = images.len();
+            let old = style.background_layers.len();
             style.background_layers.truncate(n);
+            if old > 0 && n > old {
+                // New layers take the other properties the lists already
+                // set, repeated over the layers (order-independent lists).
+                for i in old..n {
+                    let mut layer = style.background_layers[i % old].clone();
+                    layer.image = BackgroundImage::None;
+                    // (A clip list shorter than the image list leaves the
+                    // later layers at the default box.)
+                    let d = BackgroundLayer::default();
+                    (layer.clip, layer.clip_text, layer.clip_border_area) = (d.clip, d.clip_text, d.clip_border_area);
+                    style.background_layers.push(layer);
+                }
+            }
             ensure_layers(style, n);
             for (layer, img) in style.background_layers.iter_mut().zip(images) {
                 layer.image = img;

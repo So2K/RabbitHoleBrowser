@@ -1704,6 +1704,46 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn layer_lists_do_not_depend_on_the_order_of_their_declarations() {
+    // A value set before the image list reaches every layer of it.
+    let s = one("background-position: 10px 0; background-repeat: no-repeat; background-image: url(a.png), url(b.png), url(c.png)");
+    assert_eq!(s.background_layers.len(), 3);
+    assert!(s.background_layers.iter().all(|l| l.position.0 == Length::Px(10.0)));
+    assert!(s.background_layers.iter().all(|l| l.repeat == (BackgroundRepeat::NoRepeat, BackgroundRepeat::NoRepeat)));
+    // A clip list set before the image list does not spread over its later layers.
+    let s = one("background-clip: padding-box; background-image: url(a.png), url(b.png)");
+    assert_eq!(s.background_layers[0].clip, BoxArea::PaddingBox);
+    assert_eq!(s.background_layers[1].clip, BoxArea::BorderBox);
+    // Mask modes and operators set first reach every layer of the image list.
+    let s = one("mask-mode: luminance; mask-composite: intersect; mask-image: url(a.png), url(b.png)");
+    assert_eq!(s.mask_layers.len(), 2);
+    assert!(s.mask_layers.iter().all(|l| l.mask_mode == 2 && l.mask_composite == 2));
+}
+
+#[test]
+fn inherit_on_one_background_longhand_keeps_the_other_layer_properties() {
+    let (doc, t) = styled(
+        "<div id=p><div id=c>x</div></div>",
+        "#p { background-size: 20px 20px } #c { background-image: url(a.png); background-size: inherit }",
+    );
+    let c = doc.element_by_id("c").unwrap();
+    let s = t.get(c).unwrap();
+    assert_eq!(s.background_layers.len(), 1);
+    assert_eq!(s.background_layers[0].image, BackgroundImage::Url("a.png".into()));
+    assert_eq!(s.background_layers[0].size, BackgroundSize::Explicit(Length::Px(20.0), Length::Px(20.0)));
+}
+
+#[test]
+fn negative_background_sizes_are_invalid() {
+    let s = one("background-image: url(a.png); background-size: -5px -5px");
+    assert_eq!(s.background_layers[0].size, BackgroundSize::Auto);
+    let s = one("background-image: url(a.png); background-size: calc(10px - 20px) 5%");
+    assert_eq!(s.background_layers[0].size, BackgroundSize::Explicit(Length::Px(0.0), Length::Percent(5.0)));
+    let s = one("background-image: url(a.png); background-size: 10px 5%");
+    assert_eq!(s.background_layers[0].size, BackgroundSize::Explicit(Length::Px(10.0), Length::Percent(5.0)));
+}
+
+#[test]
 fn scroll_keyword_properties_validate_their_values() {
     use crate::cascade::supports_declaration;
     let ok = |n: &str, v: &str| supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
