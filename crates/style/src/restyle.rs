@@ -1302,14 +1302,6 @@ fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
     a.width == b.width && a.height == b.height && a.screen == b.screen && a.scripting == b.scripting
 }
 
-fn display_class(d: Display) -> u8 {
-    match d {
-        Display::Flex | Display::InlineFlex => 1,
-        Display::Grid | Display::InlineGrid => 2,
-        _ => 0,
-    }
-}
-
 /// Parent change bits passed down the walk.
 const P_ANY: u8 = 1;
 const P_INH: u8 = 2;
@@ -2132,7 +2124,7 @@ impl StyleEngine {
                             if !o.inherited_eq(&out.style) {
                                 child_change |= P_INH;
                             }
-                            if display_class(o.display) != display_class(out.style.display) {
+                            if o.display != out.style.display {
                                 child_change |= P_DISP;
                             }
                         }

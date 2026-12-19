@@ -650,7 +650,26 @@ impl LayoutBox {
     pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
         let table_part = self.formatting == Formatting::TableRow
             || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
-        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) { inherited } else { self.content_rect }
+        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) {
+            return inherited;
+        }
+        let mut cb = self.content_rect;
+        if self.scroll_container && self.scroll_height > 0.0 {
+            // A scroll container's scrollable overflow is part of the area
+            // its sticky children can reach (contents are already shifted by
+            // the scroll offset here).
+            // (Only the in-flow contents: positioned boxes elsewhere do not
+            // stretch the area a sticky box may move in.)
+            let (mut bottom, mut right) = (cb.bottom(), cb.right());
+            for c in self.children.iter().filter(|c| c.is_in_flow()) {
+                let m = c.margin_rect();
+                bottom = bottom.max(m.bottom());
+                right = right.max(m.right());
+            }
+            cb.h = bottom - cb.y;
+            cb.w = right - cb.x;
+        }
+        cb
     }
 
     /// The margin box a sticky box keeps within its containing block:

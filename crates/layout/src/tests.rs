@@ -2831,6 +2831,128 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
 }
 
 #[test]
+fn intrinsic_width_keyword_takes_a_definite_height_through_aspect_ratio() {
+    let html = "<div id=a style='height:50px;width:min-content;aspect-ratio:2/1'></div><div id=b style='height:50px;width:max-content;aspect-ratio:2/1'></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!((divs[0].rect.w - 100.0).abs() < 0.01, "min-content width {}", divs[0].rect.w);
+    assert!((divs[1].rect.w - 100.0).abs() < 0.01, "max-content width {}", divs[1].rect.w);
+}
+
+#[test]
+fn float_shrinks_to_a_max_width_min_content_child() {
+    let html = "<div style='width:100px'><div id=f style='float:right'><div id=c style='max-width:min-content;width:600px'><span style='display:inline-block;width:100px;height:10px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let f = divs[1];
+    assert!((f.rect.w - 100.0).abs() < 0.01, "float width {}", f.rect.w);
+}
+
+#[test]
+fn bfc_with_negative_margin_too_wide_for_the_space_beside_a_float_goes_below() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:-17px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let n = divs[2];
+    assert!(n.rect.y >= 8.0 - 0.01, "pushed below the float: y {}", n.rect.y);
+    assert!((n.rect.w - 47.0).abs() < 0.01, "full width {}", n.rect.w);
+}
+
+#[test]
+fn bfc_with_a_small_margin_next_to_a_float_starts_at_the_float() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:5px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    // The margin falls within the float's space, which absorbs it.
+    assert!(n.rect.y < 0.01 && (n.rect.x - 14.0).abs() < 0.01 && (n.rect.w - 16.0).abs() < 0.01, "{:?}", n.rect);
+}
+
+#[test]
+fn bfc_far_side_margin_does_not_push_it_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:50px;height:100px'></div><div id=n style='overflow:hidden;margin-right:1px;width:50px;height:100px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    assert!(n.rect.y < 0.01 && (n.rect.x - 50.0).abs() < 0.01, "{:?}", n.rect);
+}
+
+#[test]
+fn unbreakable_word_wider_than_the_block_still_moves_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:40px;height:30px'></div><span id=w>Supercalifragilisticexpialidocious</span></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let d = fx.find(&t, "div")[0];
+    let first = d.lines.first().expect("a line");
+    assert!(first.rect.y >= 30.0 - 0.01, "line y {}", first.rect.y);
+}
+
+#[test]
+fn floats_behind_a_deferred_float_keep_source_order() {
+    let html = "<div style='width:100px;font-size:5px'>H<div id=a style='float:left;width:100px;height:100px'></div><div id=b style='float:left;width:30px;height:30px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!(divs[2].rect.y >= divs[1].rect.bottom() - 0.01, "b at {} a bottom {}", divs[2].rect.y, divs[1].rect.bottom());
+}
+
+#[test]
+fn sticky_in_a_scroller_may_use_the_scrollable_overflow_below_its_container() {
+    let fx = Fixture::new(
+        "<section><header></header><article></article></section>",
+        "body{margin:0} section{overflow:auto;width:200px;height:200px}
+         article{height:200px} header{position:sticky;top:200px;width:50px;height:50px}",
+    );
+    let list = fx.display_list();
+    let patch = list.sticky[0];
+    let port = patch.port.expect("a scroller port");
+    let (_, dy) = patch.offset(port);
+    assert!((dy - 200.0).abs() < 0.01, "sticky displacement {dy}");
+}
+
+#[test]
+fn min_width_fit_content_length_contributes_its_clamped_size() {
+    let html = "<div id=o style='width:min-content'><div style='width:50px;min-width:fit-content(100px)'><span style='display:inline-block;width:60px;height:10px'></span> <span style='display:inline-block;width:60px;height:10px'></span></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let o = fx.find(&t, "div")[0];
+    assert!((o.rect.w - 100.0).abs() < 0.01, "outer width {}", o.rect.w);
+}
+
+#[test]
+fn stretched_replaced_box_beside_a_float_keeps_its_ratio() {
+    let html = "<div style='width:200px'><div style='float:left;width:100px;height:100px'></div><canvas id=i width=1 height=1 style='display:block;width:stretch'></canvas></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let i = fx.find(&t, "canvas")[0];
+    assert!((i.rect.w - 100.0).abs() < 0.01 && (i.rect.h - 100.0).abs() < 0.01, "{:?}", i.rect);
+}
+
+#[test]
+fn float_around_a_max_content_width_child_is_as_wide_as_the_child() {
+    let html = "<div style='width:20px'><div id=f style='float:left'><div style='width:max-content'><span style='display:inline-block;width:60px;height:5px'></span> <span style='display:inline-block;width:60px;height:5px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let f = fx.find(&t, "div")[1];
+    assert!(f.rect.w >= 120.0 && f.rect.w < 135.0, "float width {}", f.rect.w);
+}
+
+#[test]
+#[ignore = "known bug: abspos static x after a centred inline-block is not yet fixed"]
+fn absolute_after_a_centered_inline_block_keeps_the_inline_static_position() {
+    for tag in ["b", "video"] {
+        let html = format!("<div id=o style='position:relative;width:400px;text-align:center'><i style='display:inline-block;width:100px;height:20px'></i><{tag} style='position:absolute;width:50px;height:20px'></{tag}></div>");
+        let fx = Fixture::new(&html, "body{margin:0}");
+        let t = fx.layout();
+        let a = fx.find(&t, tag)[0];
+        assert!((a.rect.x - 250.0).abs() < 0.5, "{tag}: x {}", a.rect.x);
+    }
+}
+
+#[test]
 fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
     let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
     let last_line = |wrap: &str, width: u32| {
@@ -2872,4 +2994,28 @@ fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
     assert_eq!(lis[0].marker_text.as_deref(), Some("x"));
     assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
     assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
+}
+
+#[test]
+fn bfc_with_a_negative_margin_fits_beside_a_float_at_the_containing_block_edge() {
+    let css = ".wrapper{width:50px;margin-left:50px} .float{float:right;clear:right;width:25px;height:50px} .bfc{overflow:hidden;height:50px;margin-left:-50px}";
+    let html = "<div class=wrapper><div class=float></div><div class=bfc></div><div class=float></div><div class=bfc style='width:75px'></div></div>";
+    let fx = Fixture::new(html, &format!("body{{margin:0}}{css}"));
+    let t = fx.layout();
+    let w = fx.find(&t, "div")[0];
+    assert!((w.rect.h - 100.0).abs() < 0.5, "wrapper height {}", w.rect.h);
+    let bfcs = fx.find(&t, "div");
+    assert!((bfcs[4].rect.y - 50.0).abs() < 0.5 && bfcs[4].rect.x.abs() < 0.5, "{}", t.dump());
+}
+
+#[test]
+fn flex_and_table_with_a_negative_margin_sit_beside_a_float_alike() {
+    let css = "*{margin:0} .float{width:200px;float:left} .n{margin-left:-200px;width:200px}";
+    for extra in ["display:flex", "display:table;table-layout:fixed"] {
+        let html = format!("<div class=float>float</div><div class=n id=n style='{extra}'><div>xxx</div></div>");
+        let fx = Fixture::new(&html, css);
+        let t = fx.layout();
+        let n = fx.find(&t, "div")[1];
+        assert!((n.rect.x - 200.0).abs() < 0.5 && n.rect.y.abs() < 0.5, "{extra}: {}", t.dump());
+    }
 }

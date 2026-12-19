@@ -1130,6 +1130,17 @@ fn stretch_height_fills_the_containing_block() {
 }
 
 #[test]
+fn stretch_height_keeps_margins_that_do_not_collapse_through_the_container() {
+    let css = "#c { height: 200px } #a { height: stretch; margin: 10px 0 }";
+    // A bordered container, or a formatting context root: the margins count.
+    for container in ["#c { border: 1px solid }", "#c { display: flow-root }"] {
+        let fx = Fx::new("<div id=c><div id=a></div></div>", &format!("{css} {container}"));
+        let t = fx.layout();
+        assert_near!(fx.by_id(&t, "a").rect.h, 180.0);
+    }
+}
+
+#[test]
 fn grid_lanes_negative_margin_does_not_regress_the_running_position() {
     let fx = Fx::new(
         "<div id=g><div style='height:50px'></div><div style='height:50px'></div><div style='height:50px'></div><div id=a style='height:50px;margin-top:-100px'></div><div id=b style='height:50px'></div></div>",

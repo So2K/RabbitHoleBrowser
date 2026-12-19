@@ -1671,10 +1671,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             // Nothing on a line shortened by floats yet and the word does
             // not fit beside them: the line moves down past them
-            // (CSS 2.1 §9.5).
+            // (CSS 2.1 §9.5), even when it overflows the full width too.
             // (Only on the first line: later ones keep their place, as in
             // browsers.)
-            if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && width <= self.content_w + 0.01 && self.cur.right - self.cur.left < self.content_w - 0.01 {
+            if self.lines.is_empty() && !is_tail && wraps && policy != BreakPolicy::Anywhere && !self.cur.has_content && self.cur.frags.is_empty() && self.cur.right - self.cur.left < self.content_w - 0.01 {
                 if let Some(ny) = self.bfc.next_y(self.cur.y) {
                     let (l, r) = self.bfc.inline_available(ny, self.strut_h().max(1.0), self.content_x, self.content_w);
                     self.cur.y = ny;
@@ -1977,6 +1977,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     fn place_float(&mut self, c: usize) {
         let y = self.cur.y;
+        // A float behind one that waits for the next line waits too: floats
+        // keep their source order (CSS 2.1 §9.5.1 rule 5).
+        if !self.pending_floats.is_empty() {
+            self.pending_floats.push(c);
+            return;
+        }
         if self.cur.has_content {
             // A float met in the middle of a line goes at the top of that
             // line when it fits beside the line's content (CSS 2.1 §9.5.1);

@@ -2121,11 +2121,20 @@ fn apply_declarations(
         }
     }
 
+    // An element whose box is always a block container makes an atomic
+    // inline for `display: inline` (CSS Display §2.5).
+    if !pseudo && style.display == Display::Inline && matches!(doc.tag(node), Some("button" | "fieldset" | "textarea")) {
+        style.display = Display::InlineBlock;
+    }
+
     // Blockification (CSS Display §2.7): the root, out-of-flow and floated
     // boxes, and the children of flex/grid containers (flex/grid items,
     // including their ::before/::after).
     style.display_before_blockification = style.display;
-    let in_flex_or_grid = !is_root && matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+    // (A child of a `display: contents` element is an item of the flex or
+    // grid container that element sits in.)
+    style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
+    let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
         style.display = match style.display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
@@ -6526,6 +6535,22 @@ mod tests {
         assert_eq!(span.color, Color::rgb(0, 0, 255));
         assert_eq!(span.display, Display::Block);
         assert_eq!(span.display_before_blockification, Display::Inline);
+    }
+
+    #[test]
+    fn display_inline_on_an_always_block_container_is_atomic() {
+        let (doc, t) = styled("<div><button>b</button><fieldset></fieldset><span>s</span></div>", "button, fieldset, span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "button").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
+    }
+
+    #[test]
+    fn child_of_display_contents_in_a_flex_container_is_blockified() {
+        let (doc, t) = styled("<div class=f><p class=c><span>x</span></p></div>", ".f { display: flex } .c { display: contents } span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Block);
+        let (doc, t) = styled("<div><p class=c><span>x</span></p></div>", ".c { display: contents } span { display: inline }");
+        assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
     }
 
     #[test]
