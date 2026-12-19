@@ -728,6 +728,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     "preserve" => 1,
                     "preserve-breaks" => 2,
                     "break-spaces" => 3,
+                    // Kept as their own computed values, laid out as the nearest
+                    // supported behaviour (see `WhiteSpace::from_parts`).
+                    "discard" => 4,
+                    "preserve-spaces" => 5,
                     _ => return true,
                 };
                 style.set_white_space_parts(Some(collapse), None);

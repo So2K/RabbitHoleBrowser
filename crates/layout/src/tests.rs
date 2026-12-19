@@ -443,6 +443,20 @@ fn scrollable_overflow_ends_at_the_margin_of_a_descendant_in_the_same_formatting
 }
 
 #[test]
+fn turned_flex_items_overflowing_towards_the_far_origin_side_are_cut() {
+    // The scroll origin is at the right edge (reversed in a vertical, rtl
+    // flex container): what overflows to the right is not scrollable.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:80px;height:80px;writing-mode:vertical-lr;direction:rtl;flex-direction:column-reverse} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    let area = crate::scrolling_area(scroller);
+    assert_eq!(scroller.scroll_width.max(area.0), area.0, "{}", tree.dump());
+}
+
+#[test]
 fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
     let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
     let tree = fx.layout();

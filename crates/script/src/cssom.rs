@@ -965,7 +965,7 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -1032,6 +1032,7 @@ fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                     return None;
                 }
             }
+            "discard" | "preserve-spaces" if collapse.is_none() && name == "white-space-collapse" => collapse = Some(word.as_str()),
             "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if collapse.is_none() && matches!(name, "white-space" | "white-space-collapse") => {
                 collapse = Some(word.as_str())
             }
@@ -1135,6 +1136,14 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        // CSS Layout API: `layout(<ident>)` is kept as written (it computes as
+        // the default display; `layout()` and extra arguments are invalid).
+        let significant: Vec<&Token> = tokens.iter().filter(|t| **t != Token::Whitespace).collect();
+        if let [Token::Function(f), Token::Ident(n), Token::CloseParen] = significant.as_slice() {
+            if f.eq_ignore_ascii_case("layout") {
+                return Some(format!("layout({n})"));
+            }
         }
         return rabbithole_style::cascade::display_specified(tokens);
     }
@@ -1276,6 +1285,32 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             });
         }
         return Some(out.join(" "));
+    }
+    if matches!(name, "contain" | "content-visibility")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        if name == "contain" {
+            return rabbithole_style::props::effects::contain_specified(tokens);
+        }
+        return match parts.as_slice() {
+            [c] => rabbithole_style::values::ident(c).filter(|k| matches!(k.as_str(), "visible" | "auto" | "hidden")),
+            _ => None,
+        };
+    }
+    if matches!(name, "container" | "container-name" | "container-type")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        return rabbithole_style::props::misc::container_specified(name, tokens);
     }
     if matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
@@ -2515,6 +2550,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         "display" => computed_display(s),
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
+        "content-visibility" => if s.content_visibility_hidden { "hidden" } else if s.content_visibility_auto { "auto" } else { "visible" }.into(),
+        "container-type" => rabbithole_style::props::misc::container_type_css(s.container_size, s.container_inline, s.container_scroll_state),
+        "container-name" => rabbithole_style::props::misc::container_names_css(s.container_names.as_deref()),
+        "container" => {
+            let name = rabbithole_style::props::misc::container_names_css(s.container_names.as_deref());
+            let ty = rabbithole_style::props::misc::container_type_css(s.container_size, s.container_inline, s.container_scroll_state);
+            if ty == "normal" { name } else { format!("{name} / {ty}") }
+        }
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
         "table-layout" => if s.table_layout_fixed { "fixed" } else { "auto" }.into(),
@@ -2636,6 +2679,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
         }
         "line-height" => s.line_height.map(px).unwrap_or_else(|| "normal".into()),
+        "width" if s.box_sizing == rabbithole_style::BoxSizing::BorderBox => px(r.w),
+        "height" if s.box_sizing == rabbithole_style::BoxSizing::BorderBox => px(r.h),
         "width" => px(r.w - s.border_width.left - s.border_width.right - s.padding.left.resolve_or_zero(cb.w) - s.padding.right.resolve_or_zero(cb.w)),
         "height" => px(r.h - s.border_width.top - s.border_width.bottom - s.padding.top.resolve_or_zero(cb.w) - s.padding.bottom.resolve_or_zero(cb.w)),
         "margin-top" => length_css(&s.margin.top, cb.w),
@@ -3714,6 +3759,16 @@ pub(crate) fn media_list_native(realm: &mut Realm, _: Value, args: &[Value]) -> 
     let text = arg_str(realm, args, 0)?;
     let q = rabbithole_css::parse_media_query(&text);
     let items: Vec<Value> = q.serialize_each().iter().map(|s| Value::str(s)).collect();
+    Ok(realm.new_array_value(items))
+}
+
+/// `containerParse(prelude)`: the `[name, query]` pairs of a valid
+/// `@container` prelude in canonical text, or null when it is invalid.
+pub(crate) fn container_parse_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    let Some(q) = rabbithole_css::container::parse(&rabbithole_css::Tokenizer::tokenize(&text)) else { return Ok(Value::Null) };
+    let unknown = q.has_unknown();
+    let items: Vec<Value> = q.conditions().iter().map(|(n, c)| realm.new_array_value(vec![Value::str(n), Value::str(c), Value::Bool(unknown)])).collect();
     Ok(realm.new_array_value(items))
 }
 

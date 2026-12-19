@@ -138,7 +138,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 (true, style) => format!("nowrap {style}"),
             }
         }
-        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
+        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces", "discard", "preserve-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;

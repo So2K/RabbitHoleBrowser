@@ -1701,7 +1701,7 @@ fn e_scroll_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
 }
 
 /// A layout length as the double the author wrote (not its f32 neighbour).
-fn exact(v: f32) -> f64 {
+pub(crate) fn exact(v: f32) -> f64 {
     format!("{v}").parse().unwrap_or(v as f64)
 }
 
