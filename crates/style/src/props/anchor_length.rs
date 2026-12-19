@@ -133,7 +133,7 @@ fn has_query(tokens: &[Token]) -> bool {
 pub fn specified(name: &str, tokens: &[Token], serialize: &impl Fn(&[Token]) -> String) -> Option<Option<String>> {
     if name.starts_with("--") || !has_query(tokens) || tokens.iter().any(|t| matches!(t,Token::Function(f) if
         f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) { return None; }
-    let ctx = LengthContext {font_size:16.,root_font_size:16.,viewport_w:800.,viewport_h:600.,ch:0.5,ex:0.5,ic:1.,lh:19.2};
+    let ctx = LengthContext { zoom: 1.0,font_size:16.,root_font_size:16.,viewport_w:800.,viewport_h:600.,ch:0.5,ex:0.5,ic:1.,lh:19.2};
     fn component(c: &[Token], inset: bool, ctx: &LengthContext, serialize: &impl Fn(&[Token])->String) -> Option<String> {
         if !is_function(c) {
             if has_query(c) {

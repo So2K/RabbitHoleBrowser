@@ -106,7 +106,7 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
             }
             "ray" => {
                 // Angle, size (not the default), contain, then the position.
-                let ctx = rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 };
+                let ctx = rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 };
                 if rabbithole_style::props::motion::Ray::parse(&args, &ctx).is_none() { return tokens_to_css(tokens); }
                 let mut angle = None;
                 let mut size = None;
@@ -146,6 +146,17 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
                 if let Some(p) = at { out.push(format!("at {p}")); }
                 out.join(" ")
             }
+            "path" => {
+                // One path string: its data in the canonical form.
+                if let [[Token::String(text)]] = args.as_slice() {
+                    if let Some(data) = normalize_path_data(text) {
+                        value = Some(format!("path(\"{data}\")"));
+                        continue;
+                    }
+                }
+                value = Some(tokens_to_css(comp));
+                continue;
+            }
             _ => { value = Some(tokens_to_css(comp)); continue; }
         };
         value = Some(format!("{name}({inner})"));
@@ -155,6 +166,79 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
         (Some(s), _) | (None,Some(s)) => s,
         _ => tokens_to_css(tokens),
     }
+}
+
+/// SVG path data as the serialization of `path()`: commands as written
+/// (`z` as `Z`), numbers in their shortest form, single spaces. None when
+/// the data does not scan.
+fn normalize_path_data(data: &str) -> Option<String> {
+    let b = data.as_bytes();
+    let mut i = 0;
+    let mut out: Vec<String> = Vec::new();
+    let mut cmd: Option<u8> = None;
+    let mut index = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() || c == b',' {
+            i += 1;
+        } else if c.is_ascii_alphabetic() {
+            if !b"MmLlHhVvCcSsQqTtAaZz".contains(&c) {
+                return None;
+            }
+            cmd = Some(c);
+            index = 0;
+            out.push(if c == b'z' { "Z".into() } else { (c as char).to_string() });
+            i += 1;
+        } else {
+            let command = cmd?;
+            if matches!(command, b'Z' | b'z') {
+                return None;
+            }
+            if matches!(command, b'A' | b'a') && matches!(index % 7, 3 | 4) {
+                // Arc flags are a single digit and need no separator.
+                if c != b'0' && c != b'1' {
+                    return None;
+                }
+                out.push((c as char).to_string());
+                i += 1;
+            } else {
+                let start = i;
+                if matches!(b[i], b'+' | b'-') {
+                    i += 1;
+                }
+                let digits = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b'.' {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i == digits || (i == digits + 1 && b[digits] == b'.') {
+                    return None;
+                }
+                if i < b.len() && matches!(b[i], b'e' | b'E') {
+                    let mut j = i + 1;
+                    if j < b.len() && matches!(b[j], b'+' | b'-') {
+                        j += 1;
+                    }
+                    let exp = j;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > exp {
+                        i = j;
+                    }
+                }
+                let n: f64 = data[start..i].parse().ok()?;
+                out.push(rabbithole_style::color_calc::fmt_number(n));
+            }
+            index += 1;
+        }
+    }
+    (!out.is_empty()).then(|| out.join(" "))
 }
 
 fn pair(x: &Length, y: &Length) -> String { format!("{} {}", length(x), length(y)) }

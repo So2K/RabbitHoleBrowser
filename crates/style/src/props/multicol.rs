@@ -87,9 +87,9 @@ pub fn rule_style_css(v: u8) -> &'static str {
 fn rule_width(c: &[Token], ctx: &ApplyCtx) -> Option<f32> {
     if let Some(kw) = values::ident(c) {
         return match kw.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
+            "thin" => Some(1.0 * ctx.zoom),
+            "medium" => Some(3.0 * ctx.zoom),
+            "thick" => Some(5.0 * ctx.zoom),
             _ => None,
         };
     }

@@ -145,6 +145,15 @@ pub trait HostEnv {
         self.viewport()
     }
     fn scroll(&self) -> (f32, f32);
+    /// The scroll position after bringing layout up to date, with the
+    /// scroll anchoring adjustment it makes (what `scrollTop` and
+    /// `scrollY` report).
+    /// A relative scroll (`scrollBy`) is starting / ending: snapping keeps
+    /// its direction.
+    fn set_scroll_relative(&mut self, _by: bool) {}
+    fn scroll_settled(&mut self) -> (f32, f32) {
+        self.scroll()
+    }
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).
     fn fetch(&mut self, req: Request) -> Result<Response, String>;
@@ -265,6 +274,13 @@ pub trait HostEnv {
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;
     fn user_agent(&self) -> String;
+    /// The `Accept-Language` value the page's requests carry; the source of
+    /// `navigator.language` and `navigator.languages`, which must agree
+    /// with what the server was told (pages hydrate server markup chosen
+    /// by that header against what these report).
+    fn accept_language(&self) -> String {
+        "en-US,en;q=0.9".to_string()
+    }
     fn title_changed(&mut self, title: &str);
     /// Monotonic milliseconds (for `performance.now()` and timers).
     fn now_ms(&self) -> f64;

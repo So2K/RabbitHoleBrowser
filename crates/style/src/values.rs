@@ -26,6 +26,10 @@ pub struct LengthContext {
     pub ic: f32,
     /// The element's computed line height in px (`lh` unit).
     pub lh: f32,
+    /// The element's effective `zoom`: absolute and viewport lengths are
+    /// multiplied by it (`font_size`, `lh` and `root_font_size` aside: the
+    /// first two are already zoomed, the root's font size is unzoomed).
+    pub zoom: f32,
 }
 
 rabbithole_tls::thread_local! {
@@ -45,8 +49,19 @@ rabbithole_tls::thread_local! {
     /// The units of the element being styled, for math functions
     /// evaluated while parsing (`sign(1em - 10px)`).
     static CALC_CONTEXT: std::cell::Cell<LengthContext> = const { std::cell::Cell::new(LengthContext {
-        font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2,
+        font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2, zoom: 1.0,
     }) };
+}
+
+rabbithole_tls::thread_local! {
+    /// The element being styled has a vertical `writing-mode`: `vi` and
+    /// `vb` (and their small / large / dynamic forms) swap axes.
+    static VERTICAL_WRITING_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record the writing-mode axis the inline and block viewport units follow.
+pub fn set_vertical_writing_mode(vertical: bool) {
+    VERTICAL_WRITING_MODE.with(|c| c.set(vertical));
 }
 
 /// Set the units math functions resolve against while styling an element.
@@ -75,6 +90,16 @@ pub fn math(c: &[Token], want: crate::color_calc::Ty) -> Option<f64> {
         return None;
     }
     node.eval(&|_| None, &calc_relative_px)
+}
+
+/// The percentage a calculation resolves to (`calc(sign(1rem - 1px) * 10%)`).
+pub fn calc_percentage(c: &[Token]) -> Option<f64> {
+    let node = crate::color_calc::parse_tree(c)?;
+    if node.ty_with(crate::color_calc::Ty::PERCENT)? != crate::color_calc::Ty::PERCENT {
+        return None;
+    }
+    let (px, pct) = linear_percentage(&node)?;
+    (px == 0.0).then_some(pct)
 }
 
 /// A calculation as `px + pct%` when its percentages are only summed and
@@ -382,13 +407,13 @@ impl Lin {
     }
     /// Px value of all non-percentage terms.
     fn px_part(&self, ctx: &LengthContext) -> f32 {
-        self.px
-            + self.em * ctx.font_size
+        (self.px
             + self.rem * ctx.root_font_size
             + self.vw * ctx.viewport_w / 100.0
             + self.vh * ctx.viewport_h / 100.0
             + self.vmin * ctx.viewport_w.min(ctx.viewport_h) / 100.0
-            + self.vmax * ctx.viewport_w.max(ctx.viewport_h) / 100.0
+            + self.vmax * ctx.viewport_w.max(ctx.viewport_h) / 100.0) * ctx.zoom
+            + self.em * ctx.font_size
             + self.ch * ctx.font_size * ctx.ch
             + self.ex * ctx.font_size * ctx.ex
             + self.ic * ctx.font_size * ctx.ic
@@ -707,14 +732,14 @@ impl LengthValue {
     /// percentage-free argument.
     pub fn resolve(&self, ctx: &LengthContext) -> Length {
         match self {
-            LengthValue::Px(v) => Length::Px(*v),
+            LengthValue::Px(v) => Length::Px(v * ctx.zoom),
             LengthValue::Em(v) => Length::Px(v * ctx.font_size),
-            LengthValue::Rem(v) => Length::Px(v * ctx.root_font_size),
+            LengthValue::Rem(v) => Length::Px(v * ctx.root_font_size * ctx.zoom),
             LengthValue::Percent(p) => Length::Percent(*p),
-            LengthValue::Vw(v) => Length::Px(v * ctx.viewport_w / 100.0),
-            LengthValue::Vh(v) => Length::Px(v * ctx.viewport_h / 100.0),
-            LengthValue::Vmin(v) => Length::Px(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0),
-            LengthValue::Vmax(v) => Length::Px(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0),
+            LengthValue::Vw(v) => Length::Px(v * ctx.viewport_w / 100.0 * ctx.zoom),
+            LengthValue::Vh(v) => Length::Px(v * ctx.viewport_h / 100.0 * ctx.zoom),
+            LengthValue::Vmin(v) => Length::Px(v * ctx.viewport_w.min(ctx.viewport_h) / 100.0 * ctx.zoom),
+            LengthValue::Vmax(v) => Length::Px(v * ctx.viewport_w.max(ctx.viewport_h) / 100.0 * ctx.zoom),
             LengthValue::Ch(v) => Length::Px(v * ctx.font_size * ctx.ch),
             LengthValue::Ex(v) => Length::Px(v * ctx.font_size * ctx.ex),
             LengthValue::Ic(v) => Length::Px(v * ctx.font_size * ctx.ic),
@@ -1089,9 +1114,9 @@ fn dimension(v: f32, unit: &str) -> Option<LengthValue> {
         "rem" => LengthValue::Rem(v),
         "vw" | "svw" | "lvw" | "dvw" => LengthValue::Vw(v),
         "vh" | "svh" | "lvh" | "dvh" => LengthValue::Vh(v),
-        // (The inline and block axes as in horizontal writing modes.)
-        "vi" | "svi" | "lvi" | "dvi" => LengthValue::Vw(v),
-        "vb" | "svb" | "lvb" | "dvb" => LengthValue::Vh(v),
+        // (The element's own inline and block axes.)
+        "vi" | "svi" | "lvi" | "dvi" => if VERTICAL_WRITING_MODE.with(|c| c.get()) { LengthValue::Vh(v) } else { LengthValue::Vw(v) },
+        "vb" | "svb" | "lvb" | "dvb" => if VERTICAL_WRITING_MODE.with(|c| c.get()) { LengthValue::Vw(v) } else { LengthValue::Vh(v) },
         "vmin" | "svmin" | "lvmin" | "dvmin" => LengthValue::Vmin(v),
         "vmax" | "svmax" | "lvmax" | "dvmax" => LengthValue::Vmax(v),
         "ch" => LengthValue::Ch(v),
@@ -1315,17 +1340,19 @@ fn eval_math_fn(c: &[Token]) -> Option<Lin> {
         }
         ("sign", [a]) => {
             let a = eval_sum(a)?;
-            let v = if a.is_number { a.num } else { lin_terms(&a).iter().copied().find(|v| *v != 0.0).unwrap_or(0.0) };
-            Some(number_lin(if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }))
+            let terms = lin_terms(&a);
+            let v = if a.is_number { a.num } else { terms.iter().copied().find(|v| *v != 0.0).or_else(|| terms.iter().copied().find(|v| v.is_sign_negative()).or(Some(0.0))).unwrap_or(0.0) };
+            // (Zeros keep their sign and NaN stays NaN.)
+            Some(number_lin(if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { v }))
         }
         ("sin", [a]) => Some(number_lin(angle_arg(a)?.sin())),
         ("cos", [a]) => Some(number_lin(angle_arg(a)?.cos())),
         ("tan", [a]) => Some(number_lin(angle_arg(a)?.tan())),
-        ("pow", [a, b]) => Some(number_lin(num(a)?.powf(num(b)?))),
+        ("pow", [a, b]) => Some(number_lin(crate::color_calc::css_pow(num(a)? as f64, num(b)? as f64) as f32)),
         ("sqrt", [a]) => Some(number_lin(num(a)?.sqrt())),
         ("exp", [a]) => Some(number_lin(num(a)?.exp())),
         ("log", [a]) => Some(number_lin(num(a)?.ln())),
-        ("log", [a, b]) => Some(number_lin(num(a)?.ln() / num(b)?.ln())),
+        ("log", [a, b]) => Some(number_lin(crate::color_calc::css_log(num(a)? as f64, num(b)? as f64) as f32)),
         ("hypot", list) if !list.is_empty() => {
             let mut acc = eval_sum(&list[0])?;
             acc = same_kind(acc, acc, |x, _| x * x)?;
@@ -1602,7 +1629,7 @@ mod tests {
     use rabbithole_css::Tokenizer;
 
     fn ctx() -> LengthContext {
-        LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 1000.0, viewport_h: 500.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 }
+        LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 1000.0, viewport_h: 500.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 }
     }
 
     fn len(s: &str) -> Length {

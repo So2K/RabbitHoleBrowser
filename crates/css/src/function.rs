@@ -107,6 +107,28 @@ pub fn unbrace(tokens: &[Token]) -> &[Token] {
 pub fn valid_calls(value: &[Token]) -> bool {
     value.iter().enumerate().all(|(index, token)| {
         let Token::Function(name) = token else { return true };
+        if name.eq_ignore_ascii_case("var") {
+            // var( <name> [, <declaration-value>?]? ): the name is not empty and
+            // is not followed by a block of its own.
+            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return true };
+            let inner = trim(inner);
+            let mut top = Nesting::default();
+            let mut cut = inner.len();
+            for (i, t) in inner.iter().enumerate() {
+                if *t == Token::Comma && top.is_empty() { cut = i; break; }
+                top.feed(t);
+            }
+            let head: &[Token] = &inner[..cut];
+            let head = trim(head);
+            let mut nesting = Nesting::default();
+            let mut blocks = 0;
+            for t in head {
+                if nesting.is_empty() && *t == Token::OpenBrace { blocks += 1; }
+                nesting.feed(t);
+            }
+            let empty_block = matches!(head, [Token::OpenBrace, rest @ ..] if matches!(trim(&rest[..rest.len().saturating_sub(1)]), []));
+            return !head.is_empty() && !empty_block && (blocks == 0 || (blocks == 1 && head.first() == Some(&Token::OpenBrace) && head.last() == Some(&Token::CloseBrace)));
+        }
         if !name.starts_with("--") { return true; }
         if name.len() == 2 { return false; }
         let Some((inner, _)) = function_contents(&value[index + 1..]) else { return false };
