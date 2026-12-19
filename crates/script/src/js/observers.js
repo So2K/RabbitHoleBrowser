@@ -588,7 +588,7 @@
       if (!isElement(target)) throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
       const box = (options && options.box) || 'content-box';
       if (!['content-box', 'border-box', 'device-pixel-content-box'].includes(box)) throw new TypeError(`Failed to execute 'observe' on 'ResizeObserver': The provided value '${box}' is not a valid enum value of type ResizeObserverBoxOptions.`);
-      this[S].targets.set(target, { box, last: null });
+      this[S].targets.set(target, { box, inline: null, block: null });
       ros.add(this);
       updateActive();
       N.requestRenderUpdate();
@@ -602,24 +602,26 @@
   }
   tag(ResizeObserver, 'ResizeObserver');
 
-  const NOBOX = { bw: 0, bh: 0, cw: 0, ch: 0, pl: 0, pt: 0, vertical: false };
+  // Slot order shared with N.resizeBox. The two sizes and the content
+  // offset are in physical CSS axes, before transforms.
+  const BW = 0, BH = 1, CW = 2, CH = 3, PL = 4, PT = 5, VERTICAL = 6;
+  const NOBOX = [0, 0, 0, 0, 0, 0, 0];
+  const replacedInline = /^(img|video|canvas|iframe|embed|object|input|select|textarea|button|svg|audio|meter|progress)$/i;
+  const resizePx = (el, name) => parseFloat(N.computedValue(el, name)) || 0;
 
-  // Layout (untransformed) boxes of an element: border box and content box
-  // sizes plus the content box offset in the padding box, in physical
-  // pixels. Elements without a box, and non-replaced inlines, are 0x0.
-  function boxesOf(el) {
+  function boxesOf(el, scratch) {
     if (!el.isConnected) return NOBOX;
-    const cs = g.getComputedStyle(el);
-    const svgPart = el.namespaceURI === 'http://www.w3.org/2000/svg' && el.localName !== 'svg';
-    if (svgPart) {
-      // SVG elements without a CSS box: the bounding box of the geometry
-      // (elements that are never rendered have none).
-      if (cs.display === 'none' || typeof el.getBBox !== 'function') return NOBOX;
-      let bb;
-      try { bb = el.getBBox(); } catch (e) { return NOBOX; }
-      return { bw: bb.width, bh: bb.height, cw: bb.width, ch: bb.height, pl: 0, pt: 0, vertical: false };
+    if (N.resizeBox(el, scratch)) return scratch;
+    // Special cases use the full CSSOM value resolver, without exposing
+    // a live CSSStyleDeclaration to script for each observation.
+    const display = N.computedValue(el, 'display');
+    if (display === 'none') return NOBOX;
+    if (el.namespaceURI === 'http://www.w3.org/2000/svg' && el.localName !== 'svg') {
+      if (typeof el.getBBox !== 'function') return NOBOX;
+      const bb = el.getBBox();
+      return [bb.width, bb.height, bb.width, bb.height, 0, 0, 0];
     }
-    if (cs.display === 'none' || cs.display === 'contents') return NOBOX;
+    if (display === 'contents' || (display === 'inline' && !replacedInline.test(el.localName))) return NOBOX;
     let sz = N.layoutSize(el);
     if (!sz) {
       // Inline-level boxes (an <img>) have no block box: their painted size.
@@ -627,13 +629,11 @@
       const r = el.getBoundingClientRect();
       sz = [r.width, r.height];
     }
-    const replaced = /^(img|video|canvas|iframe|embed|object|input|select|textarea|button|svg|audio|meter|progress)$/i.test(el.localName);
-    if (cs.display === 'inline' && !replaced) return NOBOX;
-    const px = (v) => parseFloat(v) || 0;
-    const pl = px(cs.paddingLeft), pt = px(cs.paddingTop), pr = px(cs.paddingRight), pb = px(cs.paddingBottom);
-    const bl = px(cs.borderLeftWidth), bt = px(cs.borderTopWidth), br = px(cs.borderRightWidth), bb2 = px(cs.borderBottomWidth);
-    const cw = Math.max(0, sz[0] - pl - pr - bl - br), ch = Math.max(0, sz[1] - pt - pb - bt - bb2);
-    return { bw: sz[0], bh: sz[1], cw, ch, pl, pt, vertical: /^(vertical|sideways)/.test(cs.writingMode || '') };
+    const pl = resizePx(el, 'padding-left'), pt = resizePx(el, 'padding-top');
+    const pr = resizePx(el, 'padding-right'), pb = resizePx(el, 'padding-bottom');
+    const cw = Math.max(0, sz[0] - pl - pr - resizePx(el, 'border-left-width') - resizePx(el, 'border-right-width'));
+    const ch = Math.max(0, sz[1] - pt - pb - resizePx(el, 'border-top-width') - resizePx(el, 'border-bottom-width'));
+    return [sz[0], sz[1], cw, ch, pl, pt, /^(vertical|sideways)/.test(N.computedValue(el, 'writing-mode'))];
   }
 
   // Depth of a node in the flat tree (shadow roots count through their
@@ -648,43 +648,55 @@
     return d;
   }
 
+  function resizeEntry(target, b, dpr) {
+    const e = Object.create(ResizeObserverEntry.prototype);
+    const logical = (w, h) => (b[VERTICAL] ? roSize(h, w) : roSize(w, h));
+    hidden(e, S, {
+      target,
+      contentRect: rect(b[PL], b[PT], b[CW], b[CH]),
+      border: Object.freeze([logical(b[BW], b[BH])]),
+      content: Object.freeze([logical(b[CW], b[CH])]),
+      device: Object.freeze([logical(Math.round(b[CW] * dpr), Math.round(b[CH] * dpr))]),
+    });
+    return e;
+  }
+
   // Gather and broadcast the observations deeper than `shallowest` (-1:
   // all of them; Resize Observer §3.4.3-3.4.5). Returns the shallowest depth
   // delivered (Infinity when nothing was) and whether a change at or above
   // `shallowest` was left for the next rendering update.
   function checkResizes(shallowest) {
     let delivered = Infinity, skipped = false;
+    // Keep scratch local to this round for reentrancy. Only the immutable
+    // snapshots in resizeEntry escape to callbacks.
+    const scratch = new Float64Array(7);
+    let entries;
+    // forEach visits the live map without allocating [target, rec] pairs.
+    function gather(rec, target) {
+      // A failure measuring one element must not stop other notifications.
+      let b;
+      try { b = boxesOf(target, scratch); } catch (e) { b = NOBOX; }
+      const dpr = g.devicePixelRatio || 1;
+      const border = rec.box === 'border-box', device = rec.box === 'device-pixel-content-box';
+      const w = border ? b[BW] : device ? Math.round(b[CW] * dpr) : b[CW];
+      const h = border ? b[BH] : device ? Math.round(b[CH] * dpr) : b[CH];
+      // Compare logical sizes. A writing mode change that only swaps
+      // axes is no resize. Even a 0x0 target is delivered once.
+      const inline = b[VERTICAL] ? h : w, block = b[VERTICAL] ? w : h;
+      if (rec.inline === inline && rec.block === block) return;
+      const depth = depthOf(target);
+      if (depth <= shallowest) { skipped = true; return; }
+      rec.inline = inline;
+      rec.block = block;
+      if (!entries) entries = [];
+      entries.push(resizeEntry(target, b, dpr));
+      delivered = Math.min(delivered, depth);
+    }
     for (const ro of Array.from(ros)) {
       const st = ro[S];
-      const entries = [];
-      for (const [target, rec] of st.targets) {
-        // One unmeasurable target must not stop the others' (and the
-        // other observers') notifications.
-        let b;
-        try { b = boxesOf(target); } catch (e) { b = NOBOX; }
-        const dpr = g.devicePixelRatio || 1;
-        // Sizes are compared as (inline, block): a writing mode change that
-        // only swaps the axes is no resize.
-        const phys = rec.box === 'border-box' ? [b.bw, b.bh] : rec.box === 'device-pixel-content-box' ? [Math.round(b.cw * dpr), Math.round(b.ch * dpr)] : [b.cw, b.ch];
-        const size = b.vertical ? [phys[1], phys[0]] : phys;
-        // Nothing was reported yet, so even a 0x0 target is delivered once.
-        if (rec.last && rec.last[0] === size[0] && rec.last[1] === size[1]) continue;
-        const depth = depthOf(target);
-        if (depth <= shallowest) { skipped = true; continue; }
-        rec.last = size;
-        const e = Object.create(ResizeObserverEntry.prototype);
-        const logical = (w, h) => (b.vertical ? roSize(h, w) : roSize(w, h));
-        hidden(e, S, {
-          target,
-          contentRect: rect(b.pl, b.pt, b.cw, b.ch),
-          border: Object.freeze([logical(b.bw, b.bh)]),
-          content: Object.freeze([logical(b.cw, b.ch)]),
-          device: Object.freeze([logical(Math.round(b.cw * dpr), Math.round(b.ch * dpr))]),
-        });
-        entries.push(e);
-        delivered = Math.min(delivered, depth);
-      }
-      if (entries.length) {
+      entries = null;
+      st.targets.forEach(gather);
+      if (entries) {
         try { st.callback.call(ro, entries, ro); } catch (e) { reportError(e, st.callback); }
       }
     }
