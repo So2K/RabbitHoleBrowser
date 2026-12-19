@@ -529,3 +529,49 @@ fn a_packet_decoded_across_seek_cannot_advance_the_audio_clock() {
     assert!(!player.status().seeking);
     assert!(pushed);
 }
+
+#[test]
+fn the_copy_path_skips_an_unread_picture_from_before_a_seek() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let player = Player { shared: shared.clone() };
+    {
+        let mut v = shared.video.lock().unwrap();
+        v.serial = 1;
+        v.frame = Some(VideoFrame { pts: 4.0, width: 1, height: 1, rgba: Arc::new(vec![0; 4]), timing: None });
+    }
+    player.seek(0.0);
+    assert!(player.video_reader().current().is_none());
+    assert!(player.video_frame(0).is_none());
+}
+
+#[test]
+fn the_old_end_of_playback_does_not_stop_a_new_seek() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let player = Player { shared: shared.clone() };
+    player.play();
+    player.seek(1.0);
+    // The old audio queue was drained just before the seek.
+    end_playback(&shared, 5.0);
+    assert!(!player.status().ended);
+    assert!(shared.ctl().playing);
+    assert_eq!(shared.ctl().wall_time, 1.0);
+}
+
+#[test]
+fn an_old_file_read_cannot_signal_end_of_input_after_a_seek() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let player = Player { shared: shared.clone() };
+    let old = shared.seek_gen.load(Ordering::SeqCst);
+    player.seek(0.0);
+    finish_file_input(&shared, old, true);
+    assert!(!shared.sink.drained());
+    assert!(player.status().seeking);
+    assert_eq!(player.status().seek_serial, 0);
+    finish_file_input(&shared, shared.seek_gen.load(Ordering::SeqCst), true);
+    assert!(shared.sink.drained());
+    assert!(!player.status().seeking);
+    assert_eq!(player.status().seek_serial, 1);
+}

@@ -394,7 +394,7 @@ impl Player {
     /// (new serial, frame).
     pub fn video_frame(&self, serial: u64) -> Option<(u64, VideoFrame)> {
         let mut v = self.shared.video.lock().unwrap_or_else(|e| e.into_inner());
-        if v.serial == serial {
+        if v.serial == serial || v.generation != self.shared.seek_gen.load(Ordering::Acquire) {
             return None;
         }
         v.unread = false;
@@ -673,7 +673,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             video_end_sent = false;
             pushed_since_seek = false;
             if decoder.is_none() {
-                finish_seek(shared);
+                finish_file_input(shared, gen, false);
             }
         }
         if eof && !video_end_sent {
@@ -756,10 +756,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             Ok(None) => {
                 eof = true;
                 dirty = true;
-                shared.sink.set_eos(true);
-                if shared.status().seeking {
-                    finish_seek(shared);
-                }
+                finish_file_input(shared, gen, true);
             }
             Err(symphonia::core::errors::Error::ResetRequired) => {
                 if let Some(a) = audio.and_then(|t| t.codec_params.as_ref()?.audio()) {
@@ -787,10 +784,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     eof = true;
                     dirty = true;
-                    shared.sink.set_eos(true);
-                    if shared.status().seeking {
-                        finish_seek(shared);
-                    }
+                    finish_file_input(shared, gen, true);
                     continue;
                 }
                 if let Some(err) = src.error() {
@@ -798,7 +792,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                     return;
                 }
                 eof = true;
-                shared.sink.set_eos(true);
+                finish_file_input(shared, gen, true);
             }
             Err(e) => {
                 failures += 1;
@@ -826,6 +820,21 @@ fn reopen(shared: &Shared, format: Box<dyn FormatReader>, hint: &Hint) -> Option
     }
 }
 
+// A seek can interrupt both a blocking read and a demuxer seek. A stale
+// completion must not mark the new audio queue as drained or end its seek.
+fn finish_file_input(shared: &Shared, gen: u64, eof: bool) {
+    let _control = shared.ctl();
+    if shared.seek_gen.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    if eof {
+        shared.sink.set_eos(true);
+    }
+    if shared.status().seeking {
+        finish_seek(shared);
+    }
+}
+
 fn finish_seek(shared: &Shared) {
     let mut st = shared.status();
     st.seeking = false;
@@ -834,12 +843,13 @@ fn finish_seek(shared: &Shared) {
 
 fn end_playback(shared: &Shared, duration: f64) {
     let end = if duration.is_finite() { duration } else { shared.time() };
-    {
-        let mut c = shared.ctl();
-        c.playing = false;
-        c.wall_time = end;
-        c.wall_at = Instant::now();
+    let mut c = shared.ctl();
+    if c.seek.is_some() {
+        return;
     }
+    c.playing = false;
+    c.wall_time = end;
+    c.wall_at = Instant::now();
     shared.sink.set_playing(false);
     shared.status().ended = true;
 }
