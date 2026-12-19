@@ -18,9 +18,30 @@ pub struct RenderState {
     pub last_run: f64,
     pub last_scroll: (f32, f32),
     pub last_viewport: (f32, f32),
-    /// Targets and explicit roots, without retaining their JS wrappers.
+    /// Refresh the index from the live wrappers on the next delivery.
+    targets_changed: bool,
+    /// Sorted targets and explicit roots, without retaining JS wrappers.
     /// None means the whole page can matter (visibility or foreign nodes).
     pub transform_targets: Option<Vec<rabbithole_dom::NodeId>>,
+}
+
+impl RenderState {
+    /// Adoption repoints an existing wrapper to a different arena slot.
+    /// Drop the old index immediately, even for an out-and-back move in
+    /// the same task. Foreign targets can also become local again.
+    pub(crate) fn node_adopted(&mut self, from: NodeRef) {
+        if !self.active || self.targets_changed {
+            return;
+        }
+        if let Some(targets) = &self.transform_targets {
+            if from.doc != 0 || targets.binary_search(&from.node).is_err() {
+                return;
+            }
+        }
+        self.transform_targets = None;
+        self.targets_changed = true;
+        self.dirty = true;
+    }
 }
 
 fn next_close_sequence(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
@@ -44,7 +65,7 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
         return false;
     }
     let (scroll, viewport) = with_env(|env| (env.scroll(), env.viewport()));
-    {
+    let targets_changed = {
         let st = state();
         let mut st = st.borrow_mut();
         let r = &mut st.render;
@@ -56,8 +77,9 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
         r.last_run = now;
         r.last_scroll = scroll;
         r.last_viewport = viewport;
-    }
-    call_logged(realm, &hook, Value::Undefined, &[], "update the rendering");
+        std::mem::take(&mut r.targets_changed)
+    };
+    call_logged(realm, &hook, Value::Undefined, &[Value::Bool(targets_changed)], "update the rendering");
     true
 }
 
@@ -293,6 +315,7 @@ fn set_render_observers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRe
     let st = state();
     let mut st = st.borrow_mut();
     st.render.active = on;
+    st.render.targets_changed = on;
     st.render.transform_targets = None;
     Ok(Value::Undefined)
 }
@@ -303,7 +326,11 @@ fn set_render_targets(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     let targets = arg(args, 0).as_object().and_then(|id| realm.obj(id).array_elements()).and_then(|values| {
         values.iter().map(|value| node_of(realm, value).filter(|n| n.doc == 0).map(|n| n.node)).collect::<Option<Vec<_>>>()
     });
-    state().borrow_mut().render.transform_targets = targets.filter(|v| !v.is_empty());
+    state().borrow_mut().render.transform_targets = targets.filter(|v| !v.is_empty()).map(|mut ids| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    });
     Ok(Value::Undefined)
 }
 

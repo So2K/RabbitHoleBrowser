@@ -631,6 +631,7 @@ pub(crate) fn repoint_shared(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], re
         for (index, doc, state) in &source_realms {
             let from_e = NodeRef { doc: *doc, node: from.node };
             let Ok(mut st) = state.try_borrow_mut() else { continue };
+            st.render.node_adopted(from_e);
             if let Some(obj) = st.wrappers.remove(&from_e) {
                 wrapper = Some((*index, obj));
             }
