@@ -17,13 +17,10 @@
   const rect = (x, y, w, h) => new g.DOMRectReadOnly(x, y, w, h);
   const isElement = (v) => N.nodeKind(v) === 1 || v instanceof g.Element;
 
-  // Build the native index once per registration batch. Replacing a
-  // registration during a callback invalidates it until the next update.
-  let targetsChanged = false;
-  function updateActive() {
-    targetsChanged = true;
-    N.setRenderObservers(ios.size + ros.size > 0);
-  }
+  function updateActive() { N.setRenderObservers(ios.size + ros.size > 0); }
+
+  // Registration changes and cross-document adoptions invalidate the
+  // native index. Rebuild once per batch from the current wrappers.
   function recordTargets() {
     const targets = [];
     for (const io of ios) {
@@ -810,11 +807,8 @@
   }
 
   // The host calls this during "update the rendering".
-  N.setRenderHook(function () {
-    if (targetsChanged) {
-      targetsChanged = false;
-      recordTargets();
-    }
+  N.setRenderHook(function (targetsChanged) {
+    if (targetsChanged) recordTargets();
     const t = now();
     if (ros.size) deliverResizes();
     if (ios.size) checkIntersections(t);

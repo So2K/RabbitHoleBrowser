@@ -546,6 +546,7 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
     }
     let mut moved_roots = Vec::new();
     for &(from, to) in moves {
+        st.render.node_adopted(from);
         let move_roots = is_bridged_doc(from.doc) || is_bridged_doc(to.doc);
         let mut moved_handlers = Vec::new();
         let wrapper = st.wrappers.remove(&from);

@@ -91,3 +91,56 @@ fn visibility_observations_keep_checking_for_unrelated_occluders() {
     step(&mut e, &mut p, 1);
     assert_ne!(e.eval_in_page(&mut p, "checks"), before);
 }
+
+#[test]
+fn round_trip_adoption_keeps_the_observation_on_the_new_box() {
+    for document in ["document.implementation.createHTMLDocument('aux')", "document.body.appendChild(document.createElement('iframe')).contentDocument"] {
+        let (mut e, mut p) = open("");
+        let setup = format!(r#"
+            var other = {document};
+            other.adoptNode(target);
+            moving.appendChild(target);
+            target === document.getElementById('outside') && target.isConnected
+        "#);
+        assert_eq!(e.eval_in_page(&mut p, &setup), "true", "{document}");
+        step(&mut e, &mut p, 1);
+        assert_eq!(e.eval_in_page(&mut p, "log.join()"), "'outside=true'");
+        step(&mut e, &mut p, 30);
+        assert_eq!(e.eval_in_page(&mut p, "target.getBoundingClientRect().left > innerWidth"), "true");
+        assert_eq!(e.eval_in_page(&mut p, "log.join()"), "'outside=true,outside=false'", "{document}");
+
+        // Returning outside the animated subtree restores the skip.
+        e.eval_in_page(&mut p, "document.body.appendChild(target)");
+        step(&mut e, &mut p, 1);
+        let before = e.eval_in_page(&mut p, "checks");
+        step(&mut e, &mut p, 1);
+        assert_eq!(e.eval_in_page(&mut p, "checks"), before, "{document}");
+    }
+}
+
+#[test]
+fn an_adopted_explicit_root_also_updates_the_transform_index() {
+    // Keep the observed target outside this root so its own ancestor
+    // chain cannot mask a stale root ID.
+    let (mut e, mut p) = open(r#"
+        var scope = document.body.appendChild(document.createElement('div'));
+        var scoped = new IntersectionObserver(() => {}, {root: scope});
+        scoped.observe(target);
+    "#);
+    let setup = r#"
+        var aux = document.implementation.createHTMLDocument('aux');
+        aux.adoptNode(scope);
+        moving.appendChild(scope);
+        scoped.root === scope && scope.isConnected
+    "#;
+    assert_eq!(e.eval_in_page(&mut p, setup), "true");
+    step(&mut e, &mut p, 1);
+    let before = e.eval_in_page(&mut p, "checks");
+    step(&mut e, &mut p, 1);
+    assert_ne!(e.eval_in_page(&mut p, "checks"), before);
+    e.eval_in_page(&mut p, "scoped.disconnect()");
+    step(&mut e, &mut p, 1);
+    let after = e.eval_in_page(&mut p, "checks");
+    step(&mut e, &mut p, 1);
+    assert_eq!(e.eval_in_page(&mut p, "checks"), after);
+}
