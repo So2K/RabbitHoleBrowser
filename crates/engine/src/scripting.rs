@@ -854,7 +854,9 @@ impl HostEnv for EngineEnv<'_> {
         if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
             self.page.script.dom_dirty = true;
         }
-        if self.page.script.dom_dirty {
+        // A CSS animation can damage layout without a DOM mutation.
+        // Geometry reads in this frame must already see its new boxes.
+        if self.page.script.dom_dirty || !self.page.incr.layout_current() {
             self.page.script.dom_dirty = false;
             let t = std::time::Instant::now();
             // Style + layout only; the display list waits for paint.
