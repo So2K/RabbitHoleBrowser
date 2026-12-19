@@ -204,6 +204,8 @@ pub enum Rule {
     /// is a dashed ident (`device-cmyk` is not supported).
     ColorProfile { name: String, declarations: Vec<Declaration> },
     PositionTry { name: String, declarations: Vec<Declaration> },
+    /// `@counter-style name { descriptors }`.
+    CounterStyle { name: String, declarations: Vec<Declaration> },
     /// `@property --name { syntax; inherits; initial-value }` (CSS
     /// Properties and Values API), descriptors not yet validated.
     Property { name: String, declarations: Vec<Declaration>, layer: Option<std::sync::Arc<str>> },
@@ -383,6 +385,22 @@ impl Stylesheet {
                     Rule::PositionTry { name, declarations } => out.push((name,declarations)),
                     Rule::Media { query, rules } if query.evaluate(env) => collect(rules,env,out),
                     Rule::Supports { matches: true, rules } => collect(rules,env,out),
+                    _ => {}
+                }
+            }
+        }
+        collect(&self.rules, env, out);
+    }
+
+    /// `@counter-style` rules in source order (inside active conditional
+    /// groups too).
+    pub fn counter_styles<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+        fn collect<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+            for r in rules {
+                match r {
+                    Rule::CounterStyle { name, declarations } => out.push((name, declarations)),
+                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
+                    Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
                 }
             }
@@ -874,6 +892,13 @@ impl<'a> Parser<'a> {
                                         rules.push(Rule::PositionTry { name: name.to_string(), declarations });
                                     }
                                 }
+                                "counter-style" if parent.is_none() => {
+                                    let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                                    if let [Token::Ident(name)] = names.as_slice() {
+                                        let declarations = self.subparser(inner).parse_declarations();
+                                        rules.push(Rule::CounterStyle { name: name.clone(), declarations });
+                                    }
+                                }
                                 "property" if parent.is_none() => {
                                     let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
                                     if let [Token::Ident(name)] = names.as_slice() {
@@ -1209,6 +1234,17 @@ impl<'a> Parser<'a> {
                 }
                 Some(_) => {
                     let declaration = self.consume_until(true, false);
+                    // `result:` with nothing after it is a valid empty result.
+                    let bare: Vec<&Token> = declaration.iter().filter(|t| **t != Token::Whitespace).collect();
+                    if let [Token::Ident(n), Token::Colon] = bare.as_slice() {
+                        if n.eq_ignore_ascii_case("result") {
+                            body.push(FunctionStatement::Descriptor(Declaration { name: "result".into(), value: vec![Token::Whitespace], important: false }));
+                            if self.peek() == Some(&Token::Semicolon) {
+                                self.pos += 1;
+                            }
+                            continue;
+                        }
+                    }
                     body.extend(self.subparser(declaration).parse_declarations().into_iter().filter(|d| {
                         !d.important && (d.name == "result" || d.name.starts_with("--"))
                     }).map(FunctionStatement::Descriptor));
@@ -1291,8 +1327,23 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
         Token::Function(f) if f.eq_ignore_ascii_case("url") => match prelude.get(1)? {
             Token::String(s) => {
                 // `url("x")`: skip the closing parenthesis too.
-                let close = prelude[2..].iter().position(|t| *t == Token::CloseParen)?;
-                (s.clone(), 2 + close + 1)
+                // (Request modifiers such as `cross-origin(anonymous)` nest their own parentheses.)
+                let mut depth = 1;
+                let mut end = None;
+                for (i, t) in prelude.iter().enumerate().skip(2) {
+                    match t {
+                        Token::Function(_) | Token::OpenParen => depth += 1,
+                        Token::CloseParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (s.clone(), end?)
             }
             _ => return None,
         },
@@ -1418,6 +1469,8 @@ mod tests {
         assert_eq!(imports("@import url(a.css) layer supports(display: block);"), [(Some(String::new()), true)]);
         // An invalid layer() is read as a (never matching) media query.
         assert_eq!(imports("@import url(a.css) layer(a b);"), [(None, true)]);
+        // Request modifiers nest their own parentheses inside url().
+        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), true)]);
     }
 
     #[test]
@@ -1611,6 +1664,15 @@ mod tests {
         let d = parse_declaration_list("color: red; width:10px");
         assert_eq!(d.len(), 2);
         assert_eq!(d[1].value, vec![Token::Dimension(10.0, "px".into())]);
+    }
+
+    #[test]
+    fn reduced_motion_preference_defaults_to_no_preference() {
+        let env = MediaEnv { width: 700.0, height: 800.0, screen: true, scripting: true };
+        assert!(parse_media_query("(prefers-reduced-motion: no-preference)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion: reduce)").evaluate(&env));
+        assert!(!parse_media_query("(prefers-reduced-motion)").evaluate(&env));
+        assert!(parse_media_query("not (prefers-reduced-motion)").evaluate(&env));
     }
 
     #[test]

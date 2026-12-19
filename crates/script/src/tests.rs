@@ -1146,6 +1146,18 @@ fn geometry_match_media_and_scroll() {
 }
 
 #[test]
+fn fractional_scroll_offset_reads_the_same_everywhere() {
+    let (mut env, mut host) = setup("<!DOCTYPE html><html><body></body></html>");
+    env.scroll = (0.0, 75.416664);
+    let out = run(
+        &mut env,
+        &mut host,
+        "console.log([scrollY, pageYOffset, document.documentElement.scrollTop, document.scrollingElement.scrollTop].join(' '));",
+    );
+    assert_eq!(out[0], "75.416664 75.416664 75.416664 75.416664");
+}
+
+#[test]
 fn errors_are_logged_not_fatal() {
     let (mut env, mut host) = setup("<div id='d'></div>");
     assert!(host.run_script(&mut env, "null.x", "bad.js", false).is_err());

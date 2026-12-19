@@ -16,6 +16,7 @@ pub mod keyword_props;
 pub mod misc;
 pub mod motion;
 pub mod multicol;
+pub mod palette_mix;
 pub mod text;
 
 use crate::computed::*;

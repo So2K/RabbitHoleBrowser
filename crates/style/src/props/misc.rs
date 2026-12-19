@@ -355,16 +355,67 @@ pub fn take_containers_seen() -> bool {
     CONTAINERS_SEEN.with(|c| c.replace(false))
 }
 
-/// `container-type`: (size container, query container); `normal` is
-/// neither. `scroll-state` queries are not supported.
-fn container_type(comps: &[&[Token]]) -> Option<(bool, bool)> {
-    match comps {
-        [c] if values::is_ident(c, "normal") => Some((false, false)),
-        [c] if values::is_ident(c, "size") => Some((true, true)),
-        [c] if values::is_ident(c, "inline-size") => Some((false, true)),
-        [c] if values::is_ident(c, "scroll-state") => Some((false, false)),
-        _ => None,
+/// `container-type`: `normal | [ [ size | inline-size ] || scroll-state ]`
+/// as (size container, inline-size query container, scroll-state container).
+pub fn container_type(comps: &[&[Token]]) -> Option<(bool, bool, bool)> {
+    container_type_anchored(comps).map(|(s, i, c, _)| (s, i, c))
+}
+
+/// `container-type` including the `anchored` keyword (it has no layout effect
+/// here; only the specified text keeps it).
+pub fn container_type_anchored(comps: &[&[Token]]) -> Option<(bool, bool, bool, bool)> {
+    let (mut size, mut inline, mut scroll, mut anchored) = (false, false, false, false);
+    let mut seen_axis = false;
+    for (i, c) in comps.iter().enumerate() {
+        if values::is_ident(c, "normal") {
+            return (comps.len() == 1).then_some((false, false, false, false));
+        } else if values::is_ident(c, "size") || values::is_ident(c, "inline-size") {
+            if seen_axis {
+                return None;
+            }
+            seen_axis = true;
+            size = values::is_ident(c, "size");
+            inline = true;
+        } else if values::is_ident(c, "scroll-state") {
+            if scroll {
+                return None;
+            }
+            scroll = true;
+        } else if values::is_ident(c, "anchored") {
+            if anchored {
+                return None;
+            }
+            anchored = true;
+        } else {
+            return None;
+        }
+        if i >= 3 {
+            return None;
+        }
     }
+    (!comps.is_empty()).then_some((size, inline, scroll, anchored))
+}
+
+/// The canonical text of a `container-type` value.
+pub fn container_type_css(size: bool, inline: bool, scroll: bool) -> String {
+    container_type_anchored_css(size, inline, scroll, false)
+}
+
+/// As `container_type_css`, with the specified `anchored` keyword.
+pub fn container_type_anchored_css(size: bool, inline: bool, scroll: bool, anchored: bool) -> String {
+    let mut parts = Vec::new();
+    if size {
+        parts.push("size");
+    } else if inline {
+        parts.push("inline-size");
+    }
+    if scroll {
+        parts.push("scroll-state");
+    }
+    if anchored {
+        parts.push("anchored");
+    }
+    if parts.is_empty() { "normal".into() } else { parts.join(" ") }
 }
 
 /// `container-name`: `none` or identifiers.
@@ -377,7 +428,7 @@ fn container_names(comps: &[&[Token]]) -> Option<Option<std::rc::Rc<Vec<String>>
     let mut names = Vec::new();
     for c in comps {
         let n = values::ident(c)?;
-        if matches!(n.as_str(), "none" | "and" | "or" | "not" | "initial" | "inherit" | "unset" | "default") {
+        if matches!(n.as_str(), "none" | "and" | "or" | "not" | "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default") {
             return None;
         }
         match c {
@@ -386,6 +437,42 @@ fn container_names(comps: &[&[Token]]) -> Option<Option<std::rc::Rc<Vec<String>>
         }
     }
     (!names.is_empty()).then(|| Some(std::rc::Rc::new(names)))
+}
+
+/// The canonical text of a `container-name` value.
+pub fn container_names_css(names: Option<&Vec<String>>) -> String {
+    match names {
+        Some(n) if !n.is_empty() => n.iter().map(|n| crate::props::grid_css::ident_css(n)).collect::<Vec<_>>().join(" "),
+        _ => "none".into(),
+    }
+}
+
+/// The canonical specified text of `container-name`, `container-type` or
+/// the `container` shorthand; `None` when the value is invalid.
+pub fn container_specified(name: &str, tokens: &[Token]) -> Option<String> {
+    let comps = values::components(tokens);
+    match name {
+        "container-type" => container_type_anchored(&comps).map(|(s, i, c, a)| container_type_anchored_css(s, i, c, a)),
+        "container-name" => container_names(&comps).map(|n| container_names_css(n.as_deref())),
+        "container" => {
+            let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
+            let (names, ty) = match slash {
+                Some(i) => (&comps[..i], Some(&comps[i + 1..])),
+                None => (&comps[..], None),
+            };
+            let names = container_names(names)?;
+            let mut out = container_names_css(names.as_deref());
+            if let Some(ty) = ty {
+                let (s, i, c, a) = container_type_anchored(ty)?;
+                if s || i || c || a {
+                    out.push_str(" / ");
+                    out.push_str(&container_type_anchored_css(s, i, c, a));
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
@@ -519,8 +606,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "content-visibility" => {
-            if let Some(kw) = values::ident(c0) {
+            if let Some(kw) = values::ident(c0).filter(|k| comps.len() == 1 && matches!(k.as_str(), "visible" | "auto" | "hidden")) {
                 style.content_visibility_hidden = kw == "hidden";
+                style.content_visibility_auto = kw == "auto";
                 if kw == "hidden" {
                     style.cv_contain |= (!style.contain_paint as u8) | ((!style.contain_layout as u8) << 1) | ((!style.contain_size as u8) << 2);
                     style.contain_paint = true;
@@ -755,25 +843,15 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 style.inset.bottom = b;
             }
         }
-        "zoom" => {
-            // Treat a zoom factor as a font-size multiplier (approximation).
-            let f = match c0 {
-                [Token::Number(n)] => Some(*n),
-                [Token::Percentage(p)] => Some(p / 100.0),
-                _ => None,
-            };
-            if let Some(f) = f {
-                if f > 0.0 && f != 1.0 {
-                    style.font_size *= f;
-                }
-            }
-        }
+        // (`zoom` is computed with the font size, ahead of every length.)
+        "zoom" => {}
         // Only the size containment of size containers matters to layout.
         "container-type" => {
-            if let Some((size, inline)) = container_type(comps) {
+            if let Some((size, inline, scroll)) = container_type(comps) {
                 style.container_size = size;
                 style.container_inline = inline;
-                note_container(inline);
+                style.container_scroll_state = scroll;
+                note_container(inline || scroll);
             }
         }
         "margin-trim" => {
@@ -812,11 +890,12 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 Some(i) => (&comps[..i], Some(&comps[i + 1..])),
                 None => (comps, None),
             };
-            let (Some(names), Some((size, inline))) = (container_names(names), ty.map_or(Some((false, false)), container_type)) else { return true };
+            let (Some(names), Some((size, inline, scroll))) = (container_names(names), ty.map_or(Some((false, false, false)), container_type)) else { return true };
             style.container_names = names;
             style.container_size = size;
             style.container_inline = inline;
-            note_container(inline);
+            style.container_scroll_state = scroll;
+            note_container(inline || scroll);
         }
         "caret-color" => match comps {
             [c] if values::is_ident(c, "auto") => {
@@ -972,6 +1051,12 @@ fn apply_scroll_edges(name: &str, comps: &[&[Token]], style: &mut ComputedStyle,
 /// `font-palette`: `normal` (`Some(None)`), `light`, `dark` or a
 /// `<dashed-ident>`.
 pub fn font_palette(comps: &[&[Token]]) -> Option<Option<String>> {
+    if let [c @ [Token::Function(f), ..]] = comps {
+        if f.eq_ignore_ascii_case("palette-mix") {
+            let mix = super::palette_mix::PaletteMix::parse(c)?;
+            return Some(Some(mix.serialize(true, &|t| calc_text(t))));
+        }
+    }
     let [[Token::Ident(k)]] = comps else { return None };
     let l = k.to_ascii_lowercase();
     match l.as_str() {
@@ -1031,4 +1116,25 @@ pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
         [Token::Function(_), ..] => values::number(c),
         _ => None,
     }
+}
+
+/// A calculation's source text.
+fn calc_text(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        match t {
+            Token::Function(f) => { out.push_str(f); out.push('('); }
+            Token::Ident(s) => out.push_str(s),
+            Token::Number(n) => out.push_str(&crate::color_calc::fmt_number(*n as f64)),
+            Token::Percentage(n) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push('%'); }
+            Token::Dimension(n, u) => { out.push_str(&crate::color_calc::fmt_number(*n as f64)); out.push_str(u); }
+            Token::Whitespace => out.push(' '),
+            Token::Comma => out.push(','),
+            Token::OpenParen => out.push('('),
+            Token::CloseParen => out.push(')'),
+            Token::Delim(c) => out.push(*c),
+            _ => {}
+        }
+    }
+    out
 }

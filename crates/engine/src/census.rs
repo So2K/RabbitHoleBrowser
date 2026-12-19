@@ -217,7 +217,7 @@ fn count_rules(rules: &[Rule], c: &mut PageCensus) {
                 c.sheet_bytes += b;
             }
             Rule::Media { rules, .. } | Rule::Supports { rules, .. } => count_rules(rules, c),
-            Rule::FontFace(d) | Rule::ColorProfile { declarations: d, .. } | Rule::PositionTry { declarations: d, .. } | Rule::Property { declarations: d, .. } => decls(d, c),
+            Rule::FontFace(d) | Rule::ColorProfile { declarations: d, .. } | Rule::PositionTry { declarations: d, .. } | Rule::CounterStyle { declarations: d, .. } | Rule::Property { declarations: d, .. } => decls(d, c),
             Rule::Keyframes { frames, .. } => {
                 for f in frames {
                     c.sheet_bytes += f.offsets.capacity() * 4;

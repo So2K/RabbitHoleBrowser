@@ -2772,6 +2772,25 @@ fn web_crypto_digest_hmac_aes_pbkdf2() {
     );
 }
 
+/// Presenting a dirty canvas happens in a microtask. A canvas that is no
+/// longer a node of a live document (its frame went away) must be treated
+/// as disconnected there, never turn the job into an uncaught error.
+#[test]
+fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=4 height=4></canvas></body></html>",
+        r#"
+        const dead = document.createElement('canvas');
+        Object.defineProperty(dead, 'isConnected', { get() { throw new TypeError('Illegal invocation: isConnected called on a non-Node'); } });
+        dead.getContext('2d').fillRect(0, 0, 1, 1);
+        const live = document.getElementById('c');
+        live.getContext('2d').fillRect(0, 0, 1, 1);
+        Promise.resolve().then(() => 0).then(() => 0).then(() => console.log('done', live.getContext('2d').getImageData(0, 0, 1, 1).data[3]));
+        "#,
+    );
+    assert_eq!(out, ["done 255"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(
@@ -5585,10 +5604,42 @@ fn font_face_src_tech_parsing_and_supports() {
     assert_eq!(
         out,
         vec![
-            "url(a.ttf) tech(color-colrv0, variations)",
+            "url(\"a.ttf\") tech(color-colrv0, variations)",
             r#"["","","",""]"#,
-            "url(a.ttf) format(woff2) tech(variations)",
+            "url(\"a.ttf\") format(woff2) tech(variations)",
             "true true true false",
+        ]
+    );
+}
+
+#[test]
+fn url_request_modifiers_in_font_face_and_import_and_random_in_scale() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body><div id=d></div></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url("a.ttf" referrer-policy(no-referrer) cross-origin(anonymous))'));
+        console.log(JSON.stringify([src('url("a.ttf" cross-origin(anonymous) cross-origin(anonymous))'), src('url("a.ttf" foobar(baz))')]));
+        sheet.insertRule('@import url("b.css" referrer-policy(no-referrer) cross-origin(anonymous));', 0);
+        console.log(sheet.cssRules.length, sheet.cssRules[0].cssText);
+        const d = document.getElementById('d');
+        d.style.scale = 'random(--foo, 0.5, 2.5)';
+        console.log(d.style.scale);
+        console.log(['-moz-perspective', '-moz-backface-visibility', '-moz-transform-style', '-moz-perspective-origin'].map((p) => p in d.style).join());
+        d.style.containerType = 'size anchored';
+        console.log(d.style.containerType);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(\"a.ttf\" cross-origin(anonymous) referrer-policy(no-referrer))",
+            r#"["",""]"#,
+            "1 @import url(\"b.css\" cross-origin(anonymous) referrer-policy(no-referrer));",
+            "random(--foo, 0.5, 2.5)",
+            "false,false,false,false",
+            "size anchored",
         ]
     );
 }
@@ -5619,4 +5670,229 @@ fn canvas_font_kerning_none_changes_measure() {
         "#,
     );
     assert_eq!(out, vec!["none true"]);
+}
+
+#[test]
+fn dommatrix_follows_the_geometry_spec() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const out = [];
+        const threw = (f, C) => { try { f(); return false; } catch (e) { return e instanceof C || e.name; } };
+        const m2 = new DOMMatrix().translate(10, 20).scale(2);
+        out.push(m2.is2D, String(m2), String(m2.inverse()), m2.inverse().is2D);
+        out.push(DOMMatrix.fromMatrix({ is2D: false }).toString());
+        out.push(threw(() => DOMMatrix.fromMatrix({ a: 1, m11: 2 }), TypeError));
+        out.push(threw(() => DOMMatrix.fromMatrix({ m13: 1, is2D: true }), TypeError));
+        out.push(DOMMatrix.fromMatrix({ m33: 2 }).is2D);
+        out.push(threw(() => String(new DOMMatrix([1, 0, 0, 1, 0, NaN])), DOMException));
+        const m = new DOMMatrix();
+        m.m13 = 0; m.m33 = 1;
+        out.push(m.is2D);
+        m.m33 = 5;
+        out.push(m.is2D);
+        out.push(new DOMMatrix().rotate(0, 0, 90).is2D, new DOMMatrix().rotate(90, 0, 0).is2D, new DOMMatrix().rotateFromVector(1, 0).is2D);
+        out.push(new DOMMatrix(new DOMMatrix([1, 0, 0, 1, 5, 6])).e);
+        out.push(threw(() => new DOMMatrix(null), DOMException));
+        out.push(Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'm11').get.name);
+        out.push(DOMMatrixReadOnly.prototype.multiply.length, DOMMatrixReadOnly.prototype.skewX.length);
+        out.push(threw(() => DOMMatrixReadOnly.prototype.toJSON.call({}), TypeError));
+        out.push(Object.getOwnPropertyNames(DOMMatrix).includes('fromMatrix'), Object.getOwnPropertyNames(DOMPoint).includes('fromPoint'));
+        out.push(threw(() => new DOMQuad(1), TypeError), new DOMQuad(null, undefined, {}, {}).p1.x);
+        window.result = out.join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'true|matrix(2, 0, 0, 2, 10, 20)|matrix(0.5, 0, 0, 0.5, -5, -10)|true|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)|true|true|false|true|true|false|true|false|true|5|true|get m11|0|0|true|true|true|true|0'"
+    );
+}
+
+#[test]
+fn geometry_objects_survive_structured_clone() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const p = structuredClone(new DOMPoint(1, -0, Infinity, NaN));
+        const r = structuredClone(DOMRectReadOnly.fromRect({ x: 1, y: 2, width: 3, height: 4 }));
+        const mo = new DOMMatrix([1, 2, 3, 4, 5, 6]);
+        mo.foo = 'bar';
+        const m = structuredClone(mo);
+        const q = structuredClone(new DOMQuad({ x: 1 }, { y: 2 }, {}, {}));
+        let listError = '';
+        try { structuredClone(document.body.getClientRects()); } catch (e) { listError = e.name; }
+        let brand = '';
+        try { DOMPoint.prototype.matrixTransform.call(null); } catch (e) { brand = e.name; }
+        window.result = [Object.prototype.toString.call(p), p.x, Object.is(p.y, -0), p.z, p.w, Object.prototype.toString.call(r), r.right,
+          Object.prototype.toString.call(m), m.e, m.is2D, 'foo' in m, Object.prototype.toString.call(q), q.p1.x, q.p2.y, listError, brand].join('|');
+        "#,
+    );
+    assert_eq!(out, "'[object DOMPoint]|1|true|Infinity|NaN|[object DOMRectReadOnly]|4|[object DOMMatrix]|5|true|false|[object DOMQuad]|1|2|DataCloneError|TypeError'");
+}
+
+#[test]
+fn transform_properties_validate_and_serialize_canonically() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (p, v) => { e.style.cssText = ''; e.style[p] = v; return e.style[p]; };
+        window.result = [
+          set('transform', 'scale(250%, 1)'), set('transform', 'scaleX(7)'), set('transform', 'rotate(0) skew(90deg, 0)'),
+          set('transform', 'matrix(1, 2)'), set('transform', 'none scale(2)'), set('transform', 'perspective(1000)'),
+          set('scale', '100% 100% 1'), set('scale', '100 200 1'), set('translate', '100px 0px 0px'), set('translate', '0'),
+          set('rotate', '400grad y'), set('rotate', '0 0 -1 400grad'), set('rotate', '45deg x y'),
+          set('transform-origin', 'top'), set('transform-origin', 'bottom right 7px'), set('transform-origin', 'right left'),
+          set('perspective-origin', 'bottom 10% right 20%'), set('perspective-origin', 'auto'),
+          set('perspective', '1000'), set('perspective', '10px'), set('transform-box', 'margin-box'), set('backface-visibility', 'auto'),
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'scale(2.5, 1)|scalex(7)|rotate(0deg) skew(90deg)||||1|100 200|100px|0px|y 400grad|-400grad||center top|right bottom 7px||right 20% bottom 10%|||10px||'"
+    );
+}
+
+#[test]
+fn offset_shorthand_expands_and_serializes() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (v) => { e.style.cssText = ''; e.style.offset = v; return e.style.offset + '#' + [e.style.offsetPosition, e.style.offsetPath, e.style.offsetDistance, e.style.offsetRotate, e.style.offsetAnchor].join(','); };
+        window.result = [
+          set('left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom'),
+          set('top right / top left'),
+          set('path("M 0 0 H 2") reverse 50%'),
+          set('100px none auto 90deg'),
+          set('path("m 0 0 h 100") 100px 200px'),
+          set('30deg'),
+          set("path('m 1 2   v 3.00 z')"),
+          getComputedStyle(e).offsetDistance,
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto|#,,,,|#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
+    );
+}
+
+#[test]
+fn cssom_sheet_api_arguments_identity_and_detach() {
+    let out = logs_of(
+        "<html><head><style id=s>#a { color: red } @media all { #b { color: blue } }</style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        let threw = [];
+        try { sheet.insertRule(); } catch (e) { threw.push(e.name); }
+        try { sheet.deleteRule(); } catch (e) { threw.push(e.name); }
+        console.log(threw.join(','), sheet.cssRules.length, sheet.cssRules === sheet.cssRules, sheet.rules === sheet.cssRules);
+        sheet.addRule();
+        console.log(sheet.cssRules[2].cssText);
+        const old = sheet.cssRules[0], oldMedia = sheet.cssRules[1];
+        const c = new CSSStyleSheet();
+        c.replaceSync('.x { color: red } @media all { .y { color: blue } }');
+        const x = c.cssRules[0], m = c.cssRules[1];
+        c.replaceSync('');
+        console.log(x.parentStyleSheet === null, m.parentStyleSheet === null, m.cssRules[0].parentStyleSheet === null);
+        sheet.deleteRule(0);
+        console.log(old.parentStyleSheet === null, oldMedia.parentStyleSheet === sheet);
+        console.log(CSS.escape('-'), CSS.escape('-0a'), CSS.escape('0a'), CSS.escape('a b'));
+        try { CSS.escape(); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["TypeError,TypeError 2 true true", "undefined { }", "true true true", "true true", "\\- -\\30 a \\30 a a\\ b", "TypeError"]);
+}
+
+#[test]
+fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
+    let out = logs_of(
+        "<html><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        const cases = [
+          'overflow-x: scroll; overflow-y: hidden;',
+          'overflow-x: scroll; overflow-y: scroll;',
+          'outline-width: 2px; outline-style: dotted; outline-color: blue;',
+          'list-style-type: circle; list-style-position: inside; list-style-image: none;',
+          'list-style-type: lower-alpha;',
+        ];
+        for (const c of cases) { d.style.cssText = c; console.log(d.style.cssText); }
+        d.style.cssText = 'overflow-x: scroll; overflow-y: hidden;';
+        console.log(d.style.getPropertyValue('overflow'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "overflow: scroll hidden;",
+            "overflow: scroll;",
+            "outline: 2px dotted blue;",
+            "list-style: inside circle;",
+            "list-style-type: lower-alpha;",
+            "scroll hidden",
+        ]
+    );
+}
+
+#[test]
+fn computed_style_is_read_only() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const cs = getComputedStyle(document.body);
+        const names = [];
+        for (const f of [() => { cs.color = 'blue'; }, () => cs.setProperty('color', 'blue'), () => cs.removeProperty('color')]) {
+          try { f(); names.push('none'); } catch (e) { names.push(e.name); }
+        }
+        console.log(names.join(','), cs.parentRule);
+        "#,
+    );
+    assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
+}
+
+#[test]
+fn style_declarations_are_iterable_and_page_rules_serialize() {
+    let out = logs_of(
+        "<html><head><style id=s>@page :left { } @font-face { }</style></head><body><div id=t style='color: red; width: 5px'></div></body></html>",
+        r#"
+        const names = [...document.getElementById('t').style];
+        const cs = [...getComputedStyle(document.body)].length > 10;
+        const sheet = document.getElementById('s').sheet;
+        console.log(names.join(','), cs, sheet.cssRules[0].cssText, sheet.cssRules[1].cssText);
+        const page = sheet.cssRules[0];
+        page.selectorText = 'named:First';
+        console.log(page.selectorText);
+        page.selectorText = 'named :first';
+        console.log(page.selectorText);
+        const rule = (sel) => { sheet.insertRule(sel + ' { }', 0); const r = sheet.cssRules[0]; return r.selectorText; };
+        console.log(rule('a:after'), rule('p:first-line'));
+        document.adoptedStyleSheets = [];
+        try { document.adoptedStyleSheets.push(sheet); console.log('pushed'); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
+}
+
+#[test]
+fn typed_om_color_values() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const c = new CSSRGB(0.5, CSS.number(73), CSS.percent(91));
+        console.log(c.r.value, c.r.unit, c.g.unit, c.alpha.value, c.alpha.unit, c instanceof CSSColorValue, c.constructor.name);
+        let err = [];
+        for (const f of [() => new CSSRGB(CSS.deg(1), 0, 0), () => new CSSHSL(CSS.deg(0), CSS.number(1), 0), () => new CSSLab(CSS.px(1), 0, 0)]) {
+          try { f(); err.push('none'); } catch (e) { err.push(e.name); }
+        }
+        console.log(err.join(','));
+        const h = new CSSHSL(180, 0.5, 0.5);
+        console.log(h.h.value, h.h.unit, h.s.value);
+        const p = CSSColorValue.parse('hsl(195, 100%, 50%)');
+        console.log(p.constructor.name, p.h.value, p.h.unit, p.s.value);
+        "#,
+    );
+    assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
 }

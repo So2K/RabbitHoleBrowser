@@ -559,7 +559,8 @@ impl Loc<'_> {
         let twelve = self.us()
             || matches!(self.region, "IN" | "PK" | "BD" | "EG" | "SA" | "TW" | "KR")
             || matches!(self.lang, "ar" | "hi" | "bn" | "ko" | "ur" | "fil" | "mr" | "ta" | "te" | "kn" | "ml" | "gu" | "pa" | "ne")
-            || (self.lang == "en" && matches!(self.region, "CA" | "AU" | "NZ"));
+            || (self.lang == "en" && matches!(self.region, "CA" | "AU" | "NZ"))
+            || (self.lang == "es" && self.region == "US");
         if twelve {
             Hc::H12
         } else {

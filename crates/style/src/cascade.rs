@@ -916,6 +916,8 @@ struct ShareKey {
     slot: Option<PseudoElement>,
     presentational: usize,
     style_attr: usize,
+    /// What `cq*` units resolve against (bits of the width and height).
+    cq: (u32, u32),
     /// Matched rules: (index identity, rule) pairs.
     rules: Vec<(usize, u32)>,
 }
@@ -966,7 +968,9 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
     fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
         let s = self.styles.get(n)?.as_ref()?;
-        Some((s.container_size || s.container_inline, s.display == Display::Inline))
+        let table_like = matches!(s.display, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
+        // (Tables and their parts are containers that cannot be queried.)
+        Some((s.container_size || s.container_inline, table_like || matches!(s.display, Display::Inline | Display::None | Display::Contents)))
     }
 
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
@@ -976,6 +980,11 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
         Self::same_query_value(a, b)
+    }
+
+    fn substitute(&self, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+        let vars = self.vars.get(n)?.as_ref()?;
+        substitute_vars(value, vars, 0)
     }
 }
 
@@ -1137,7 +1146,9 @@ pub(crate) fn compute_element<'a>(
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
     let share = if need_attrs || scoped_rules { None } else { share };
+    let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
+        cq: (cq_w.to_bits(), cq_h.to_bits()),
         parent: Rc::as_ptr(parent) as usize,
         vars: Rc::as_ptr(parent_vars) as usize,
         root_fs: root_font_size.to_bits(),
@@ -1157,7 +1168,6 @@ pub(crate) fn compute_element<'a>(
             return out;
         }
     }
-    let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     crate::values::set_container_unit_basis(cq_w, cq_h);
     let out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
     if let (Some(cache), Some(k)) = (share, key) {
@@ -1346,7 +1356,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
 fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
     let (ch, ex, ic) = crate::values::font_units(style);
-    let ctx = LengthContext { font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
+    let ctx = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
     crate::values::set_calc_context(ctx);
     let previous_color = crate::values::current_color();
     crate::values::set_current_color(Some(style.color));
@@ -1566,7 +1576,7 @@ fn cascade_matched(
     let vars = if pending.is_empty() {
         vars
     } else {
-        compute_registered(vars, &pending, &style, if is_root { style.font_size } else { root_font_size }, env)
+        compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
@@ -1594,7 +1604,12 @@ fn cascade_matched(
         if decls.is_empty() {
             continue;
         }
-        let root_fs = if is_root { out.style.font_size } else { root_font_size };
+        let root_fs = if is_root { out.style.unzoomed_font_size() } else { root_font_size };
+        // (The element itself is the container its pseudo-elements query.)
+        if !opts.state.containers.is_empty() {
+            let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, opts.state, env);
+            crate::values::set_container_unit_basis(w, h);
+        }
         let vars = custom_properties(&decls, &out.vars, None, functions.as_ref(), true);
         if !Rc::ptr_eq(&vars, &out.vars) {
             out.pseudo_vars.push((which, vars.clone()));
@@ -1792,16 +1807,6 @@ fn apply_declarations(
     pseudo: bool,
     functions: Option<&FunctionSite>,
 ) -> ComputedStyle {
-    let mut style = ComputedStyle::inherit_from(parent);
-    style.author_widget_style = local.iter().any(|m| {
-        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
-    });
-    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
-        // The last declaration of the size decides who sets it.
-        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
-        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
-    }
-
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
     let mut resolved: Vec<(&Matched, std::borrow::Cow<[Token]>)> = Vec::with_capacity(local.len());
@@ -1833,6 +1838,26 @@ fn apply_declarations(
         }
     }
 
+    // `zoom`: an element that changes the effective zoom inherits the
+    // parent's lengths in its own (unzoomed) terms.
+    let own_zoom = declared_zoom(resolved.iter().map(|(m, v)| (m.decl.name.as_str(), &**v)), parent);
+    let zoomed_parent;
+    let parent = if own_zoom != 1.0 {
+        zoomed_parent = parent.zoomed(own_zoom);
+        &zoomed_parent
+    } else {
+        parent
+    };
+    let mut style = ComputedStyle::inherit_from(parent);
+    style.zoom = own_zoom;
+    style.author_widget_style = local.iter().any(|m| {
+        !matches!(m.rank, Rank::UaNormal | Rank::UaImportant) && disables_native_appearance(&m.decl.name)
+    });
+    if !pseudo && matches!(doc.tag(node), Some("input" | "textarea")) {
+        // The last declaration of the size decides who sets it.
+        let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
+        style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+    }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
     let uses_lh = resolved.iter().any(|(_, value)| value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
@@ -1848,6 +1873,7 @@ fn apply_declarations(
         ex: pex,
         ic: pic,
         lh: if uses_lh { parent.line_height_px() } else { 0.0 },
+        zoom: style.effective_zoom,
     };
     // (Whether a font size is declared, and the size of an absolute
     // keyword: both depend on the final family, see below.)
@@ -1935,13 +1961,14 @@ fn apply_declarations(
     // Pass 2: everything else.
     let len = LengthContext {
         font_size: style.font_size,
-        root_font_size: if is_root { style.font_size } else { root_font_size },
+        root_font_size: if is_root { style.unzoomed_font_size() } else { root_font_size },
         viewport_w: env.width,
         viewport_h: env.height,
         ch,
         ex,
         ic,
         lh,
+        zoom: style.effective_zoom,
     };
     // `color` first: `currentcolor` in every other property (borders,
     // backgrounds, shadows...) is the element's final color, whatever the
@@ -2223,7 +2250,7 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
     let (ch, ex, ic) = crate::values::font_units(base);
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let len = LengthContext { font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
+    let len = LengthContext { zoom: base.effective_zoom, font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
     let keep = |_: &str, raw: &str| Some(raw.to_string());
     let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &keep };
     crate::values::set_calc_context(len);
@@ -2233,8 +2260,13 @@ pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declara
         }
         if d.name == "font-size" {
             let (pch, pex, pic) = crate::values::font_units(parent);
-            let pctx = LengthContext { font_size: parent.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
+            let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
+            let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
             apply_font_size(&d.value, &mut style, parent, &pctx);
+            continue;
+        }
+        if d.name == "zoom" {
+            style.zoom = declared_zoom(std::iter::once((d.name.as_str(), d.value.as_slice())), parent);
             continue;
         }
         apply_property(&d.name, &d.value, &mut style, parent, &ctx);
@@ -3477,6 +3509,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_family = from.font_family;
             to.font_monospace_only = from.font_monospace_only;
             to.font_family_list = from.font_family_list.clone();
+            copy_font_generics(to, from);
             to.font_size = from.font_size;
             to.font_size_keyword = from.font_size_keyword;
             set_font_kerning(to, from.font_features.as_ref().and_then(|f| f.kerning));
@@ -3491,6 +3524,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_family = from.font_family;
             to.font_monospace_only = from.font_monospace_only;
             to.font_family_list = from.font_family_list.clone();
+            copy_font_generics(to, from);
         }
         "font-size" => {
             to.font_size = from.font_size;
@@ -3615,12 +3649,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
         "vertical-align" => to.vertical_align = from.vertical_align,
         "list-style" => {
-            to.list_style_type = from.list_style_type;
+            to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
             to.list_style_image = from.list_style_image.clone();
         }
         "list-style-image" => to.list_style_image = from.list_style_image.clone(),
-        "list-style-type" => to.list_style_type = from.list_style_type,
+        "list-style-type" => to.set_list_style_type(from.list_style_type, from.list_style_name().cloned()),
         "list-style-position" => to.list_style_position = from.list_style_position,
         "overflow" => {
             to.overflow_x = from.overflow_x;
@@ -3892,7 +3926,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.tab_size = from.tab_size;
             to.tab_size_length = from.tab_size_length;
         }
-        "content-visibility" => to.content_visibility_hidden = from.content_visibility_hidden,
+        "content-visibility" => {
+            to.content_visibility_hidden = from.content_visibility_hidden;
+            to.content_visibility_auto = from.content_visibility_auto;
+        }
         "overflow-anchor" => to.overflow_anchor_none = from.overflow_anchor_none,
         "overscroll-behavior" => {
             to.overscroll_x = from.overscroll_x;
@@ -3906,6 +3943,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             if prop != "container-name" {
                 to.container_size = from.container_size;
                 to.container_inline = from.container_inline;
+                to.container_scroll_state = from.container_scroll_state;
             }
             if prop != "container-type" {
                 to.container_names = from.container_names.clone();
@@ -3967,7 +4005,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
         "content" => to.content = from.content.clone(),
-        "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
+        "counter-reset" => to.counter_reset = from.counter_reset.clone(),
+        "counter-set" => to.counter_set = from.counter_set.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
         "quotes" => {
             to.quotes = from.quotes.clone();
@@ -4092,12 +4131,47 @@ fn set_font_kerning(style: &mut ComputedStyle, kerning: Option<bool>) {
     style.font_features = if f == FontFeatureProps::default() { None } else { Some(std::rc::Rc::new(f)) };
 }
 
+/// The computed `zoom` of an element: the last valid declaration (`normal`,
+/// `0` and `0%` compute to 1).
+fn declared_zoom<'a>(decls: impl Iterator<Item = (&'a str, &'a [Token])>, parent: &ComputedStyle) -> f32 {
+    let mut zoom = 1.0;
+    for (name, value) in decls {
+        if name != "zoom" {
+            continue;
+        }
+        if let Some(w) = wide_keyword(value) {
+            zoom = if w == Wide::Inherit { parent.zoom } else { 1.0 };
+            continue;
+        }
+        let comps = values::components(value);
+        let [c] = comps.as_slice() else { continue };
+        if values::is_ident(c, "normal") {
+            zoom = 1.0;
+            continue;
+        }
+        if let Some(n) = zoom_number(c) {
+            zoom = if n == 0.0 { 1.0 } else { n };
+        }
+    }
+    zoom
+}
+
+/// A `<number [0,inf]> | <percentage [0,inf]>`, calculations included.
+pub fn zoom_number(c: &[Token]) -> Option<f32> {
+    let n = match c {
+        [Token::Number(n)] => *n,
+        [Token::Percentage(p)] => p / 100.0,
+        _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
+    };
+    (n >= 0.0 && n.is_finite()).then_some(n)
+}
+
 fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> Option<f32> {
     if let Some(w) = wide_keyword(value) {
         match w {
             Wide::Initial => {
-                style.font_size = 16.0;
-                return Some(16.0);
+                style.font_size = 16.0 * ctx.zoom;
+                return Some(16.0 * ctx.zoom);
             }
             _ => style.font_size = parent.computed_font_size(),
         }
@@ -4127,8 +4201,8 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
             }
             _ => return None,
         };
-        style.font_size = px;
-        return Some(px);
+        style.font_size = px * ctx.zoom;
+        return Some(px * ctx.zoom);
     }
     // Negative plain values are invalid (only calc() clamps).
     if matches!(comps[0], [Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
@@ -4250,9 +4324,9 @@ fn resolve_borders(style: &mut ComputedStyle) {
 fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
     if let Some(kw) = values::ident(c) {
         return match kw.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
+            "thin" => Some(1.0 * ctx.zoom),
+            "medium" => Some(3.0 * ctx.zoom),
+            "thick" => Some(5.0 * ctx.zoom),
             _ => None,
         };
     }
@@ -4310,6 +4384,12 @@ pub fn display_specified(tokens: &[Token]) -> Option<String> {
         if k != "flow" {
             return Some(k);
         }
+    }
+    // `block math` computes to a plain block but stays a two-keyword value
+    // when serialized as specified (it has no single-keyword form).
+    if spec.text.is_none() && spec.display == Display::Block && comps.len() == 2
+        && comps.iter().any(|c| values::ident(c).as_deref() == Some("math")) {
+        return Some("block math".to_string());
     }
     Some(spec.text.unwrap_or_else(|| spec.display.keyword()).to_string())
 }
@@ -4409,7 +4489,11 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     let inner = inner.unwrap_or(Inner::Flow);
     let (display, text): (Display, Option<&'static str>) = if item {
         let root = inner == Inner::FlowRoot;
-        (Display::ListItem, match (outer, root) {
+        // An inline-level flow-root list item is an atomic inline: the engine
+        // lays it out as an inline-block (it has no inline list-item box), so
+        // `::first-letter` and line layout do not reach into it.
+        let kind = if outer == Outer::Inline && root { Display::InlineBlock } else { Display::ListItem };
+        (kind, match (outer, root) {
             (Outer::Block, false) => None,
             (Outer::Block, true) => Some("flow-root list-item"),
             (Outer::Inline, false) => Some("inline list-item"),
@@ -4511,12 +4595,16 @@ fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
                 400
             } else if parent.font_weight < 550 {
                 700
-            } else {
+            } else if parent.font_weight < 900 {
                 900
+            } else {
+                parent.font_weight
             }
         }
         "lighter" => {
-            if parent.font_weight < 550 {
+            if parent.font_weight < 100 {
+                parent.font_weight
+            } else if parent.font_weight < 550 {
                 100
             } else if parent.font_weight < 750 {
                 400
@@ -4626,6 +4714,13 @@ pub fn resolve_font_shorthand(value: &[Token], parent: &ComputedStyle, context: 
 
 /// Validate the family production before any shorthand field is applied.
 /// Numeric components after a zero size are not another size or weight.
+fn copy_font_generics(to: &mut ComputedStyle, from: &ComputedStyle) {
+    let generics = from.rare.as_ref().and_then(|r| r.more.as_ref()).and_then(|m| m.font_generics.clone());
+    if generics.is_some() || to.rare.as_ref().is_some_and(|r| r.font_generics().is_some()) {
+        to.rare_mut().set_more(|m| m.font_generics = generics);
+    }
+}
+
 fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
     let mut families = Vec::new();
     for family in values::split_commas(components) {
@@ -4697,6 +4792,20 @@ fn is_size_component(c: &[Token]) -> bool {
 
 fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
     let comps = values::components(value);
+    // A system font (`caption`, `menu`, ...): 13.33px in the UI family.
+    if let [c] = comps.as_slice() {
+        if values::ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
+            return Some(FontShorthand {
+                style: None,
+                small_caps: false,
+                weight: None,
+                stretch: None,
+                size: Some(vec![Token::Dimension(40.0 / 3.0, "px".to_string())]),
+                line_height: None,
+                family: vec![Token::Ident("system-ui".to_string())],
+            });
+        }
+    }
     let mut out = FontShorthand { style: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
     let mut i = 0;
     while i < comps.len() {
@@ -4969,7 +5078,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     let name = mapped.as_deref().unwrap_or(name);
 
     if let Some(w) = wide_keyword(value) {
-        let initial = ComputedStyle::initial();
+        // (Initial lengths, `medium` borders for one, are zoomed too.)
+        let initial = if style.effective_zoom == 1.0 { ComputedStyle::initial() } else { ComputedStyle::initial().zoomed(style.effective_zoom) };
         let use_parent = match w {
             Wide::Inherit => true,
             Wide::Initial => false,
@@ -4977,12 +5087,14 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         };
         let from = if use_parent { parent } else { &initial };
         if name == "all" {
-            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { ComputedStyle::initial() };
+            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { initial.clone() };
+            let own_zoom = (style.zoom, style.effective_zoom);
             if w == Wide::Inherit {
                 fresh = parent.clone();
             }
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
+            (fresh.zoom, fresh.effective_zoom) = own_zoom;
             fresh.display_before_blockification = fresh.display;
             fresh.transform_specified = true;
             *style = fresh;
@@ -5408,11 +5520,16 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                         style.font_family = fam;
                     }
                     style.font_monospace_only = props::text::monospace_only(&fam_comps);
-                    style.font_family_list = props::text::family_names(&fam_comps);
+                    props::text::set_family_list(style, &fam_comps);
                 }
                 style.font_variant_small_caps = f.small_caps;
-                // The shorthand resets font-kerning to its initial value.
-                set_font_kerning(style, None);
+                // The shorthand resets the other font longhands it cannot
+                // express to their initial values.
+                style.font_features = None;
+                style.font_size_adjust = None;
+                style.font_variation_settings.clear();
+                props::keyword_props::reset("font-optical-sizing", style);
+                props::keyword_props::reset("font-variant-emoji", style);
             }
         }
         "line-height" => {
@@ -5628,10 +5745,27 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                             if ty.is_some() {
                                 return;
                             }
-                            // Any other identifier names a counter style (decimal fallback).
-                            ty = Some(list_style_type(k).unwrap_or(ListStyleType::Decimal));
+                            // Any other identifier names a counter style.
+                            if !counter_style_name_ok(k) {
+                                return;
+                            }
+                            ty = Some(match list_style_type(k) {
+                                Some(t) => (t, None),
+                                None => {
+                                    let raw = match c {
+                                        [Token::Ident(raw)] => raw.as_str(),
+                                        _ => k,
+                                    };
+                                    (ListStyleType::Named, Some(std::rc::Rc::from(raw)))
+                                }
+                            });
                         }
                     }
+                } else if let [Token::String(text)] = c {
+                    if ty.is_some() {
+                        return;
+                    }
+                    ty = Some((ListStyleType::Str, Some(std::rc::Rc::from(text.as_str()))));
                 } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
                     return;
                 }
@@ -5643,7 +5777,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
             // `none` sets the type when an image is given, else the type
             // when another `none` or the type is missing.
-            style.list_style_type = ty.unwrap_or(if none_seen > 0 && (image.is_some() || none_seen > 1 || ty.is_none()) { ListStyleType::None } else { ListStyleType::Disc });
+            let (t, name) = ty.unwrap_or((if none_seen > 0 { ListStyleType::None } else { ListStyleType::Disc }, None));
+            style.set_list_style_type(t, name);
             style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
             style.list_style_image = image.map(std::rc::Rc::new);
         }
@@ -5655,10 +5790,28 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "list-style-type" => {
+            if comps.len() != 1 {
+                return;
+            }
             if let Some(kw) = values::ident(c0) {
-                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Disc);
-            } else if let [Token::String(_)] = c0 {
-                style.list_style_type = ListStyleType::Disc;
+                if !counter_style_name_ok(&kw) {
+                    return;
+                }
+                match list_style_type(&kw) {
+                    Some(t) => style.set_list_style_type(t, None),
+                    None => {
+                        let raw = match c0 {
+                            [Token::Ident(raw)] => raw.as_str(),
+                            _ => kw.as_str(),
+                        };
+                        style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(raw)));
+                    }
+                }
+            } else if let [Token::String(text)] = c0 {
+                style.set_list_style_type(ListStyleType::Str, Some(std::rc::Rc::from(text.as_str())));
+            } else if let Some((system, syms)) = props::content::parse_symbols(c0) {
+                // An anonymous style, named by its definition.
+                style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(format!("\0{system}\u{1}{}", syms.join("\u{1}")).as_str())));
             }
         }
         "list-style-position" => {
@@ -5871,11 +6024,20 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
     }
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
+    }
+    if name == "contain" {
+        return Some(props::effects::contain_specified(value).is_some());
+    }
+    if name == "content-visibility" {
+        return Some(matches!(values::components(value).as_slice(), [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "visible" | "auto" | "hidden"))));
+    }
+    if matches!(name, "container" | "container-name" | "container-type") {
+        return Some(props::misc::container_specified(name, value).is_some());
     }
     if name == "display" {
         return Some(display_specified(value).is_some());
@@ -5885,7 +6047,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "contain-intrinsic-size" | "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-inline-size" | "contain-intrinsic-block-size") {
         // [ auto? [ none | <length [0,∞]> ] ]{1,2} (one for the longhands).
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         let comps = values::components(value);
         let (mut i, mut n) = (0, 0);
         while i < comps.len() {
@@ -6013,6 +6175,12 @@ fn overflow_of(c: &[Token]) -> Option<Overflow> {
     })
 }
 
+/// A `<counter-style-name>`: not `none` (handled by the caller) nor a
+/// CSS-wide keyword.
+fn counter_style_name_ok(k: &str) -> bool {
+    !["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w))
+}
+
 pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
     Some(match kw {
         "none" => ListStyleType::None,
@@ -6029,7 +6197,6 @@ pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
         "armenian" | "upper-armenian" => ListStyleType::Armenian,
         "lower-armenian" => ListStyleType::LowerArmenian,
         "georgian" => ListStyleType::Georgian,
-        "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
         _ => return None,
     })
 }
@@ -6135,6 +6302,34 @@ mod tests {
         assert_eq!(p.margin.left, Length::Px(20.0));
         let span = style_of(&doc, &t, "span");
         assert_eq!(span.font_size, 48.0);
+    }
+
+    #[test]
+    fn offset_shorthand_sets_every_longhand() {
+        let (doc, t) = styled("<p>x</p><div>y</div>", "p { offset: left bottom path('M 0 0 H 10') 25% reverse 30deg / right top } div { offset-distance: 9px; offset: none }");
+        let m = style_of(&doc, &t, "p").motion();
+        assert!(m.path.is_some());
+        assert_eq!(m.distance, Length::Percent(25.0));
+        assert!(m.rotate.follows_path);
+        assert_eq!(m.rotate.degrees, 210.0);
+        assert!(matches!(m.position, crate::props::motion::OffsetPosition::Coordinates(..)));
+        assert!(matches!(m.anchor, crate::props::motion::OffsetPosition::Coordinates(..)));
+        // The shorthand resets what it omits.
+        let d = style_of(&doc, &t, "div").motion();
+        assert!(d.path.is_none());
+        assert_eq!(d.distance, Length::Px(0.0));
+    }
+
+    #[test]
+    fn scale_takes_math_and_webkit_perspective_is_unitless() {
+        let (doc, t) = styled("<p>x</p><div>y</div>", "p { scale: calc(200%) 3; -webkit-perspective: 500 } div { perspective: 500; -webkit-transform: perspective(300) }");
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.transform3d.as_ref().and_then(|t| t.scale.clone()), Some(TransformOp::Scale3d(2.0, 3.0, 1.0)));
+        assert_eq!(p.perspective(), Some(500.0));
+        let d = style_of(&doc, &t, "div");
+        // (Unitless perspective is only for the prefixed forms.)
+        assert_eq!(d.perspective(), None);
+        assert_eq!(d.transform, vec![TransformOp::Perspective(Some(300.0))]);
     }
 
     #[test]
@@ -6249,6 +6444,23 @@ mod tests {
         assert_eq!(p.width, Length::Px(3.0));
         assert_eq!(p.height, Length::Px(10.0));
         assert_eq!(p.margin.left, Length::Px(4.0));
+    }
+
+    #[test]
+    fn self_referencing_custom_property_takes_the_fallback() {
+        let (doc, t) = styled(
+            "<p>x</p><div>y</div><span>z</span>",
+            "p { --size: var(--size, 3px); width: var(--size, 7px); height: calc(var(--size, 1px) + 4px) } \
+             div { --a: var(--b); --b: var(--a); width: var(--a, 9px) } \
+             span { --a: var(--b); --b: var(--a); --c: var(--a, 5px); width: var(--c); height: var(--a) }",
+        );
+        let p = style_of(&doc, &t, "p");
+        assert_eq!(p.width, Length::Px(7.0));
+        assert_eq!(p.height, Length::Px(5.0));
+        assert_eq!(style_of(&doc, &t, "div").width, Length::Px(9.0));
+        let span = style_of(&doc, &t, "span");
+        assert_eq!(span.width, Length::Px(5.0));
+        assert_eq!(span.height, Length::Auto);
     }
 
     #[test]

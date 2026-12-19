@@ -89,6 +89,9 @@ pub fn property_expect(name: &str, components: usize) -> Expect {
         | "animation-iteration-count" | "-webkit-line-clamp" | "math-depth" => Number,
         "rotate" if components == 1 => Angle,
         "font-style" => Angle,
+        "font-size-adjust" | "font-variation-settings" => Number,
+        "font-stretch" | "font-width" | "ascent-override" | "descent-override" | "line-gap-override" | "size-adjust" | "superscript-position-override"
+        | "subscript-position-override" | "superscript-size-override" | "subscript-size-override" => Percentage,
         "transition-delay" | "transition-duration" | "animation-delay" | "animation-duration" => Time,
         "image-resolution" => Resolution,
         _ => Any,
@@ -276,7 +279,7 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
 /// `url("..." <request-modifier>*)`: each of `cross-origin()`,
 /// `integrity()` and `referrer-policy()` at most once, valid, and
 /// serialized in that order.
-fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
+pub fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
     let Some(Token::Function(name)) = block.first() else { return None };
     let inner = match block {
         [_, inner @ .., Token::CloseParen] => inner,

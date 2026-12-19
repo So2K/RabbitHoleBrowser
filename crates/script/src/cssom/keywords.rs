@@ -138,7 +138,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 (true, style) => format!("nowrap {style}"),
             }
         }
-        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
+        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces", "discard", "preserve-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;
@@ -174,8 +174,17 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 if parts.is_empty() { "none".into() } else { parts.join(" ") }
             }
         }
-        "counter-reset" | "counter-increment" => {
-            let list = if prop == "counter-reset" { &s.counter_reset } else { &s.counter_increment };
+        "counter-reset" => {
+            if s.counter_reset.is_empty() { "none".into() } else {
+                s.counter_reset.iter().map(|c| match (c.reversed, c.value) {
+                    (true, None) => format!("reversed({})", c.name),
+                    (true, Some(v)) => format!("reversed({}) {v}", c.name),
+                    (false, v) => format!("{} {}", c.name, v.unwrap_or(0)),
+                }).collect::<Vec<_>>().join(" ")
+            }
+        }
+        "counter-increment" | "counter-set" => {
+            let list = if prop == "counter-set" { &s.counter_set } else { &s.counter_increment };
             if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ") }
         }
         _ => return None,

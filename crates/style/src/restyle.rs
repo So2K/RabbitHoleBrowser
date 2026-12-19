@@ -1447,6 +1447,17 @@ impl StyleEngine {
         // Shared styles depend on `@font-feature-values`.
         self.share.clear();
         tree.font_faces = collect_font_faces(author, &self.env, opts);
+        for sheet in author {
+            let mut rules = Vec::new();
+            sheet.counter_styles(&self.env, &mut rules);
+            for (name, decls) in rules {
+                if crate::counter_style::name_allowed(name) {
+                    if let Some(r) = crate::counter_style::parse_rule(name, decls) {
+                        tree.counter_styles.insert(name.to_string(), Rc::new(r));
+                    }
+                }
+            }
+        }
         tree.color_profiles = crate::color_profile::collect(author, &self.env, opts);
         self.color_profiles = Rc::new(tree.color_profiles.iter().cloned().collect());
         let mut fv: std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>> = std::collections::HashMap::new();
@@ -2105,8 +2116,13 @@ impl StyleEngine {
                         // rem units everywhere depend on it.
                         force = true;
                     }
-                    root_fs = out.style.font_size;
+                    root_fs = out.style.unzoomed_font_size();
                     tree.root_font_size = root_fs;
+                }
+                // Container queries by name (and style queries) of the whole
+                // subtree select among the ancestors' names.
+                if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
                 }
                 let style = match &old {
                     Some(o) if Rc::ptr_eq(o, &out.style) || **o == *out.style => o.clone(),
@@ -2181,7 +2197,7 @@ impl StyleEngine {
                 if node == html {
                     // `rem` lengths of recomputed descendants resolve
                     // against the root element's (unchanged) font size.
-                    root_fs = style.font_size;
+                    root_fs = style.unzoomed_font_size();
                 }
                 (style, vars)
             };
@@ -2281,7 +2297,7 @@ impl StyleEngine {
         for &node in chain[..=i].iter().rev() {
             let o = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = o.style.font_size;
+                root_fs = o.style.unzoomed_font_size();
             }
             vars = o.vars;
             parent = o.style;
@@ -2337,7 +2353,7 @@ impl StyleEngine {
         for &node in &chain {
             let out = compute_element(doc, node, &parent, &vars, root_fs, &cx, &mut decls, None, &mut candidates, &mut matched, None);
             if node == html {
-                root_fs = out.style.font_size;
+                root_fs = out.style.unzoomed_font_size();
             }
             let style = out.style;
             vars = out.vars;

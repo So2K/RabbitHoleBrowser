@@ -351,7 +351,7 @@ mod tests {
             assert!(node.wm_wrapper,"measure the anonymous wrapper, not its logical inner");
         }
         let original=node.style.clone();
-        let item=super::super::GridItem{idx:0,area:super::super::Area{row:(0,1),col:(0,1)},edges:ItemEdges::new(&node.style,800.),justify,align:ItemAlign::FlexStart,column_names:true,row_names:true,parent_lanes_auto:false};
+        let item=super::super::GridItem{idx:0,area:super::super::Area{row:(0,1),col:(0,1)},edges:ItemEdges::new(&node.style,800.),justify,align:ItemAlign::FlexStart,column_names:true,row_names:true,parent_lanes_auto:false,safe:(false,false)};
         let mut layouter=Layouter::new(&ctx);
         let measured=layouter.estimate_item(node,&item,space,GridAxis::Rows,OperationKind::Layout,800.);
         assert!(Rc::ptr_eq(&node.style,&original));assert!(node.intrinsic_cache.is_none());

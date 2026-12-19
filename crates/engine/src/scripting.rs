@@ -1214,6 +1214,9 @@ impl HostEnv for EngineEnv<'_> {
     fn user_agent(&self) -> String {
         self.engine.loader.fetcher.user_agent.clone()
     }
+    fn accept_language(&self) -> String {
+        self.engine.loader.fetcher.accept_language.clone()
+    }
     fn title_changed(&mut self, title: &str) {
         self.page.title = title.to_string();
     }
@@ -2268,6 +2271,10 @@ impl Engine {
         // animation frame callbacks, as in "update the rendering").
         if self.advance_css_animations(page) {
             images_changed = true;
+            // Animated styles move boxes (and what is anchored to them): observers measure again.
+            if let Some(host) = page.script.host.as_mut() {
+                host.invalidate_rendering();
+            }
         }
         let anim_out = self.dispatch_animation_events(page);
         let scroll_anim_out = self.advance_scroll_animations(page);
