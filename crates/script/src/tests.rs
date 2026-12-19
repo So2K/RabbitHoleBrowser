@@ -646,6 +646,23 @@ fn class_list_style_and_attributes() {
 }
 
 #[test]
+fn box_decoration_break_is_supported_and_serialized() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        d.style.boxDecorationBreak = 'clone';
+        console.log(CSS.supports('box-decoration-break', 'clone'), CSS.supports('-webkit-box-decoration-break', 'slice'));
+        console.log(d.style.getPropertyValue('box-decoration-break'), d.style.cssText);
+    "#,
+    );
+    assert_eq!(out[0], "true true");
+    assert!(out[1].starts_with("clone box-decoration-break: clone"), "{}", out[1]);
+}
+
+#[test]
 fn events_bubbling_capture_and_default() {
     let (mut env, mut host) = setup(r#"<div id="outer"><div id="inner"><button id="btn" onclick="window.inlineRan = (window.inlineRan||0)+1">x</button></div></div>"#);
     let out = run(
@@ -1074,6 +1091,32 @@ fn document_ready_order_and_write() {
 }
 
 #[test]
+fn media_list_and_match_media_serialize_queries() {
+    let (mut env, mut host) = setup("<html>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        console.log(matchMedia(' ( color  ), all,').media, '|', matchMedia('(aspect-ratio: 1/3)').media, '|', matchMedia('(color').media);
+        console.log(matchMedia('(min-width: 1px), not all and (min-width: 1px)').matches, matchMedia('(overflow-block: ?), not all and (overflow-block: ?)').matches);
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@media not and { a { color: red } } @media (width>=1px) { a { color: red } }');
+        console.log(sheet.cssRules[0].conditionText, '|', sheet.cssRules[1].conditionText);
+        const m = sheet.cssRules[1].media;
+        m.mediaText = 'print,  (min-width:0px)';
+        console.log(m.mediaText, m.length, m[1]);
+        m.appendMedium('screen'); m.deleteMedium('PRINT');
+        console.log(m.mediaText);
+    "#,
+    );
+    assert_eq!(out[0], "(color), all, not all | (aspect-ratio: 1 / 3) | (color)");
+    assert_eq!(out[1], "true false");
+    assert_eq!(out[2], "not all | (width >= 1px)");
+    assert_eq!(out[3], "print, (min-width: 0px) 2 (min-width: 0px)");
+    assert_eq!(out[4], "(min-width: 0px), screen");
+}
+
+#[test]
 fn geometry_match_media_and_scroll() {
     let (mut env, mut host) = setup(r#"<div id="d"></div><html>"#);
     let d = find(&env, "div");
@@ -1089,7 +1132,7 @@ fn geometry_match_media_and_scroll() {
         console.log(window.innerWidth, innerHeight, scrollY, matchMedia('(max-width: 1200px)').matches, matchMedia('(min-width: 1200px)').matches);
         d.scrollIntoView();
         console.log(window.scrollY);
-        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.documentElement.clientWidth);
+        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.body.clientWidth);
         window.scrollBy({ top: 8 }); console.log(pageYOffset);
     "#,
     );
@@ -2808,4 +2851,45 @@ fn script_async_flag_and_attribute() {
 fn failed_ordered_script_does_not_block_the_next() {
     let out = dynamic_script_run("s.async = false;", [(1, true), (0, false)]);
     assert_eq!(out, ["b run", "a error", "b load"]);
+}
+
+#[test]
+fn overflow_shorthand_and_scroll_properties_validate_and_serialize() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        d.style.overflowX = 'auto'; d.style.overflowY = 'hidden';
+        console.log(d.style.overflow);
+        d.style.overflow = 'scroll visible';
+        console.log(d.style.overflow, d.style.overflowX, d.style.overflowY, d.getAttribute('style'));
+        d.style.overflow = 'none';
+        console.log(d.style.overflow);
+        d.style.overflow = 'hidden hidden';
+        console.log(d.style.overflow);
+        d.style.scrollbarGutter = 'both-edges stable';
+        console.log(d.style.scrollbarGutter);
+        d.style.scrollbarGutter = 'auto stable';
+        console.log(d.style.scrollbarGutter);
+        for (const v of ['10px content-box', 'padding-box', 'border-box 0px', '-5px border-box', 'margin-box', '50px 50px', 'calc(100% - 5px)']) {
+          d.style.overflowClipMargin = ''; d.style.overflowClipMargin = v;
+          console.log(JSON.stringify(v), JSON.stringify(d.style.overflowClipMargin));
+        }
+    "#,
+    );
+    assert_eq!(out[0], "auto hidden");
+    assert_eq!(out[1], "scroll visible scroll visible overflow: scroll visible;");
+    assert_eq!(out[2], "scroll visible");
+    assert_eq!(out[3], "hidden");
+    assert_eq!(out[4], "stable both-edges");
+    assert_eq!(out[5], "stable both-edges");
+    assert_eq!(out[6], "\"10px content-box\" \"content-box 10px\"");
+    assert_eq!(out[7], "\"padding-box\" \"0px\"");
+    assert_eq!(out[8], "\"border-box 0px\" \"border-box\"");
+    assert_eq!(out[9], "\"-5px border-box\" \"border-box -5px\"");
+    assert_eq!(out[10], "\"margin-box\" \"\"");
+    assert_eq!(out[11], "\"50px 50px\" \"\"");
+    assert_eq!(out[12], "\"calc(100% - 5px)\" \"\"");
 }

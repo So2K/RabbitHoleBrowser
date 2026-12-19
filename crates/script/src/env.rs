@@ -138,6 +138,12 @@ pub trait HostEnv {
         None
     }
     fn viewport(&self) -> (f32, f32);
+    /// The viewport, after bringing a frame's size up to date with its
+    /// owner's layout (a script reading it must see a resize its owner just
+    /// made).
+    fn fresh_viewport(&mut self) -> (f32, f32) {
+        self.viewport()
+    }
     fn scroll(&self) -> (f32, f32);
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).
@@ -259,6 +265,13 @@ pub trait HostEnv {
     fn confirm(&mut self, msg: &str) -> bool;
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String>;
     fn user_agent(&self) -> String;
+    /// The `Accept-Language` value the page's requests carry; the source of
+    /// `navigator.language` and `navigator.languages`, which must agree
+    /// with what the server was told (pages hydrate server markup chosen
+    /// by that header against what these report).
+    fn accept_language(&self) -> String {
+        "en-US,en;q=0.9".to_string()
+    }
     fn title_changed(&mut self, title: &str);
     /// Monotonic milliseconds (for `performance.now()` and timers).
     fn now_ms(&self) -> f64;

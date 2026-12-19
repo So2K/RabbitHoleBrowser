@@ -1,0 +1,12 @@
+<!doctype html>
+<title>will-change naming a stacking context property creates one</title>
+<link rel="match" href="will-change-stacking-context-ref.html">
+<style>
+body { margin: 0; }
+div { width: 100px; height: 100px; }
+.wc { background: red; }
+.wc > i { display: block; position: relative; z-index: -1; height: 100px; background: green; }
+</style>
+<div class="wc" style="will-change: translate"><i></i></div>
+<div class="wc" style="display: flex; will-change: position"><i style="width: 100px"></i></div>
+<div style="display: flex"><div class="wc" style="will-change: z-index"><i></i></div></div>

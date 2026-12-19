@@ -2772,6 +2772,25 @@ fn web_crypto_digest_hmac_aes_pbkdf2() {
     );
 }
 
+/// Presenting a dirty canvas happens in a microtask. A canvas that is no
+/// longer a node of a live document (its frame went away) must be treated
+/// as disconnected there, never turn the job into an uncaught error.
+#[test]
+fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=4 height=4></canvas></body></html>",
+        r#"
+        const dead = document.createElement('canvas');
+        Object.defineProperty(dead, 'isConnected', { get() { throw new TypeError('Illegal invocation: isConnected called on a non-Node'); } });
+        dead.getContext('2d').fillRect(0, 0, 1, 1);
+        const live = document.getElementById('c');
+        live.getContext('2d').fillRect(0, 0, 1, 1);
+        Promise.resolve().then(() => 0).then(() => 0).then(() => console.log('done', live.getContext('2d').getImageData(0, 0, 1, 1).data[3]));
+        "#,
+    );
+    assert_eq!(out, ["done 255"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(
@@ -5433,4 +5452,308 @@ fn style_sheet_list_reads_do_not_rescan_the_document() {
         console.log(sum > 0, readScans <= 1, unrelated, n, related, m);
     "#);
     assert_eq!(out, vec!["true true 0 2 1 6"]);
+}
+
+#[test]
+fn document_prerendering_and_was_discarded() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const d = Object.getOwnPropertyDescriptor(Document.prototype, 'prerendering');
+        console.log(document.prerendering, document.wasDiscarded, typeof d.get, d.enumerable, 'onprerenderingchange' in document, document.onprerenderingchange);
+        let n = 0;
+        document.onprerenderingchange = () => n++;
+        document.dispatchEvent(new Event('prerenderingchange'));
+        console.log(n);
+        "#,
+    );
+    assert_eq!(out, vec!["false false function true true null", "1"]);
+}
+
+#[test]
+fn event_timing_interfaces() {
+    let out = logs_of(
+        "<html><body><button id=b>x</button></body></html>",
+        r#"
+        const types = PerformanceObserver.supportedEntryTypes;
+        console.log(types.includes('event'), types.includes('first-input'), types.indexOf('first-input') > types.indexOf('event'));
+        const ec = performance.eventCounts;
+        console.log(ec instanceof EventCounts, ec.size, ec.get('click'), ec.has('keydown'), ec.has('mousemove'), [...ec.keys()].length === ec.size, Object.prototype.toString.call(ec));
+        console.log(typeof PerformanceEventTiming, PerformanceEventTiming.prototype instanceof PerformanceEntry, performance.interactionCount);
+        try { new PerformanceEventTiming(); } catch (e) { console.log(e.constructor.name); }
+        try { new EventCounts(); } catch (e) { console.log(e.constructor.name); }
+        const seen = [];
+        new PerformanceObserver((l) => { for (const e of l.getEntries()) seen.push(e.entryType + ':' + e.name); }).observe({ type: 'event', durationThreshold: 0 });
+        document.getElementById('b').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        console.log('untrusted', performance.eventCounts.get('click'), seen.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true true",
+            "true 36 0 true false true [object EventCounts]",
+            "function true 0",
+            "TypeError",
+            "TypeError",
+            "untrusted 0 0",
+        ]
+    );
+}
+
+#[test]
+fn event_timing_counts_trusted_events() {
+    use crate::tests::find;
+    let (mut env, mut host) = setup("<button>go</button>");
+    let button = find(&env, "button");
+    run(
+        &mut env,
+        &mut host,
+        "globalThis.fi = []; globalThis.ev = [];
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) fi.push(e.entryType + ':' + e.name + ':' + e.interactionId + ':' + (e.target ? e.target.localName : 'null') + ':' + e.cancelable); }).observe({ type: 'first-input' });
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) ev.push(e.name); }).observe({ type: 'event', durationThreshold: 16 });",
+    );
+    host.dispatch_event(&mut env, button, "click", crate::EventInit::simple(true, true));
+    for t in [500.0, 1000.0, 1500.0, 2000.0, 3000.0] {
+        env.now = t;
+        host.run_timers(&mut env, t);
+        host.run_jobs(&mut env);
+    }
+    let out = run(&mut env, &mut host, "console.log(performance.eventCounts.get('click')); console.log(fi.join()); console.log(ev.join()); console.log(performance.getEntriesByType('first-input').length, performance.getEntriesByType('event').length)");
+    assert_eq!(out[0], "1");
+    assert_eq!(out[1], "first-input:click:0:button:true");
+    // The mock clock jumps between the event and its frame: the long
+    // duration reaches the observer.
+    assert_eq!(out[2], "click", "{out:?}");
+    assert_eq!(out[3], "1 0");
+}
+
+#[test]
+fn media_session_api() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const ms = navigator.mediaSession;
+        console.log(ms instanceof MediaSession, ms === navigator.mediaSession, ms.metadata, ms.playbackState);
+        const md = new MediaMetadata({ title: 't', artist: 'a', album: 'b', artwork: [{ src: 'cover.png', sizes: '64x64', type: 'image/png' }] });
+        ms.metadata = md;
+        console.log(ms.metadata === md, md.title, md.artwork.length, md.artwork[0].src.endsWith('/cover.png'), Object.isFrozen(md.artwork), MediaMetadata.length, md.chapterInfo.length);
+        ms.playbackState = 'playing'; ms.playbackState = 'bogus';
+        console.log(ms.playbackState);
+        const thrown = (f) => { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } };
+        console.log(thrown(() => ms.setActionHandler('play', () => {})), thrown(() => ms.setActionHandler('nope', null)), thrown(() => ms.setActionHandler('pause', 5)), thrown(() => ms.metadata = {}));
+        console.log(thrown(() => ms.setPositionState({ duration: 10, position: 2, playbackRate: 1.5 })), thrown(() => ms.setPositionState({ duration: -1 })), thrown(() => ms.setPositionState({ duration: 10, position: 11 })), thrown(() => ms.setPositionState({ duration: 10, playbackRate: 0 })), thrown(() => ms.setPositionState({ position: 1 })), thrown(() => ms.setPositionState()), thrown(() => ms.setPositionState(null)));
+        console.log(thrown(() => new MediaMetadata({ artwork: [{}] })), thrown(() => new MediaMetadata('x')), MediaSession.prototype.setActionHandler.length, MediaSession.prototype.setPositionState.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true null none",
+            "true t 1 true true 0 0",
+            "playing",
+            "ok TypeError TypeError TypeError",
+            "ok TypeError TypeError TypeError TypeError ok ok",
+            "TypeError TypeError 2 0",
+        ]
+    );
+}
+
+#[test]
+fn request_init_priority_is_accepted_but_not_exposed() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const r = new Request('/x', { priority: 'high' });
+        console.log('priority' in r);
+        try { new Request('/x', { priority: 'urgent' }); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["false", "TypeError"]);
+}
+
+#[test]
+fn canvas_filter_validation() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const set = (v) => { ctx.filter = v; return ctx.filter; };
+        console.log(ctx.filter, set('blur(5px)'), set('BLUR( 2px )  brightness(150%)'), set('nonsense'), set('blur(5)'), set('drop-shadow(2px 3px 4px red)'), set('none'));
+        const oc = new OffscreenCanvas(4, 4).getContext('2d');
+        oc.filter = 'grayscale(1)';
+        console.log(oc.filter);
+        "#,
+    );
+    assert_eq!(out, vec!["none blur(5px) blur(2px) brightness(150%) blur(2px) brightness(150%) blur(2px) brightness(150%) drop-shadow(2px 3px 4px red) none", "grayscale(1)"]);
+}
+
+#[test]
+fn font_face_src_tech_parsing_and_supports() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url(a.ttf) tech(color-COLRv0, Variations)'));
+        console.log(JSON.stringify([src('url(a.ttf) tech()'), src('url(a.ttf) tech("variations")'), src('url(a.ttf) tech(bogus)'), src('url(a.ttf) tech(variations) format(woff)')]));
+        console.log(src('url(a.ttf) format(woff2) tech(variations), url(b.ttf) tech(bogus)'));
+        console.log(CSS.supports('font-tech(variations)'), CSS.supports('font-tech(palettes)'), CSS.supports('font-tech(features-opentype)'), CSS.supports('font-tech(bogus)'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(a.ttf) tech(color-colrv0, variations)",
+            r#"["","","",""]"#,
+            "url(a.ttf) format(woff2) tech(variations)",
+            "true true true false",
+        ]
+    );
+}
+
+#[test]
+fn mouse_event_page_and_offset_follow_client_for_untrusted_events() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const e = new PointerEvent('pointerdown', { clientX: 0.25, clientY: 1.5, screenX: 3.75 });
+        console.log(e.pageX, e.pageY, e.offsetX, e.offsetY, e.screenX, UIEvent.length, MouseEvent.length, PointerEvent.length, KeyboardEvent.length);
+        "#,
+    );
+    assert_eq!(out, vec!["0.25 1.5 0.25 1.5 3.75 1 1 1 1"]);
+}
+
+#[test]
+fn canvas_font_kerning_none_changes_measure() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.font = '40px sans-serif';
+        const normal = ctx.measureText('AVAVAV To').width;
+        ctx.fontKerning = 'none';
+        const none = ctx.measureText('AVAVAV To').width;
+        console.log(ctx.fontKerning, none >= normal);
+        "#,
+    );
+    assert_eq!(out, vec!["none true"]);
+}
+
+#[test]
+fn cssom_sheet_api_arguments_identity_and_detach() {
+    let out = logs_of(
+        "<html><head><style id=s>#a { color: red } @media all { #b { color: blue } }</style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        let threw = [];
+        try { sheet.insertRule(); } catch (e) { threw.push(e.name); }
+        try { sheet.deleteRule(); } catch (e) { threw.push(e.name); }
+        console.log(threw.join(','), sheet.cssRules.length, sheet.cssRules === sheet.cssRules, sheet.rules === sheet.cssRules);
+        sheet.addRule();
+        console.log(sheet.cssRules[2].cssText);
+        const old = sheet.cssRules[0], oldMedia = sheet.cssRules[1];
+        const c = new CSSStyleSheet();
+        c.replaceSync('.x { color: red } @media all { .y { color: blue } }');
+        const x = c.cssRules[0], m = c.cssRules[1];
+        c.replaceSync('');
+        console.log(x.parentStyleSheet === null, m.parentStyleSheet === null, m.cssRules[0].parentStyleSheet === null);
+        sheet.deleteRule(0);
+        console.log(old.parentStyleSheet === null, oldMedia.parentStyleSheet === sheet);
+        console.log(CSS.escape('-'), CSS.escape('-0a'), CSS.escape('0a'), CSS.escape('a b'));
+        try { CSS.escape(); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["TypeError,TypeError 2 true true", "undefined { }", "true true true", "true true", "\\- -\\30 a \\30 a a\\ b", "TypeError"]);
+}
+
+#[test]
+fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
+    let out = logs_of(
+        "<html><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        const cases = [
+          'overflow-x: scroll; overflow-y: hidden;',
+          'overflow-x: scroll; overflow-y: scroll;',
+          'outline-width: 2px; outline-style: dotted; outline-color: blue;',
+          'list-style-type: circle; list-style-position: inside; list-style-image: none;',
+          'list-style-type: lower-alpha;',
+        ];
+        for (const c of cases) { d.style.cssText = c; console.log(d.style.cssText); }
+        d.style.cssText = 'overflow-x: scroll; overflow-y: hidden;';
+        console.log(d.style.getPropertyValue('overflow'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "overflow: scroll hidden;",
+            "overflow: scroll;",
+            "outline: 2px dotted blue;",
+            "list-style: inside circle;",
+            "list-style-type: lower-alpha;",
+            "scroll hidden",
+        ]
+    );
+}
+
+#[test]
+fn computed_style_is_read_only() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const cs = getComputedStyle(document.body);
+        const names = [];
+        for (const f of [() => { cs.color = 'blue'; }, () => cs.setProperty('color', 'blue'), () => cs.removeProperty('color')]) {
+          try { f(); names.push('none'); } catch (e) { names.push(e.name); }
+        }
+        console.log(names.join(','), cs.parentRule);
+        "#,
+    );
+    assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
+}
+
+#[test]
+fn style_declarations_are_iterable_and_page_rules_serialize() {
+    let out = logs_of(
+        "<html><head><style id=s>@page :left { } @font-face { }</style></head><body><div id=t style='color: red; width: 5px'></div></body></html>",
+        r#"
+        const names = [...document.getElementById('t').style];
+        const cs = [...getComputedStyle(document.body)].length > 10;
+        const sheet = document.getElementById('s').sheet;
+        console.log(names.join(','), cs, sheet.cssRules[0].cssText, sheet.cssRules[1].cssText);
+        const page = sheet.cssRules[0];
+        page.selectorText = 'named:First';
+        console.log(page.selectorText);
+        page.selectorText = 'named :first';
+        console.log(page.selectorText);
+        const rule = (sel) => { sheet.insertRule(sel + ' { }', 0); const r = sheet.cssRules[0]; return r.selectorText; };
+        console.log(rule('a:after'), rule('p:first-line'));
+        document.adoptedStyleSheets = [];
+        try { document.adoptedStyleSheets.push(sheet); console.log('pushed'); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
+}
+
+#[test]
+fn typed_om_color_values() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const c = new CSSRGB(0.5, CSS.number(73), CSS.percent(91));
+        console.log(c.r.value, c.r.unit, c.g.unit, c.alpha.value, c.alpha.unit, c instanceof CSSColorValue, c.constructor.name);
+        let err = [];
+        for (const f of [() => new CSSRGB(CSS.deg(1), 0, 0), () => new CSSHSL(CSS.deg(0), CSS.number(1), 0), () => new CSSLab(CSS.px(1), 0, 0)]) {
+          try { f(); err.push('none'); } catch (e) { err.push(e.name); }
+        }
+        console.log(err.join(','));
+        const h = new CSSHSL(180, 0.5, 0.5);
+        console.log(h.h.value, h.h.unit, h.s.value);
+        const p = CSSColorValue.parse('hsl(195, 100%, 50%)');
+        console.log(p.constructor.name, p.h.value, p.h.unit, p.s.value);
+        "#,
+    );
+    assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
 }

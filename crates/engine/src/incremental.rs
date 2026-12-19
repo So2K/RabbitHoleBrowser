@@ -13,7 +13,7 @@
 //! `RH_VERIFY_INCREMENTAL=1` recomputes everything from scratch after each
 //! incremental step and panics on any difference.
 
-use crate::{canvas_background, media_env, rasterize_inline_svgs, resolve_url, sheet_has_dynamic_rules, stylesheet_signature, Engine, Page};
+use crate::{canvas_background, page_media_env, rasterize_inline_svgs, resolve_url, sheet_has_dynamic_rules, stylesheet_signature, Engine, Page};
 use rabbithole_dom::{Document, Mutation, MutationLog, NodeId};
 use rabbithole_layout::{LayoutContext, LayoutDamage};
 use rabbithole_style::{StyleEngine, StyleOptions};
@@ -442,7 +442,7 @@ impl Engine {
         }
         // (The dynamic state may differ from the last flush: a recomputed
         // part of the chain is matched against the current one.)
-        if !se.env_matches(&media_env(page.viewport, self.scripting)) || se.has_pending(&page.doc) {
+        if !se.env_matches(&page_media_env(page, self.scripting)) || se.has_pending(&page.doc) {
             return None;
         }
         // Entries scanned by an earlier call since the last flush are not
@@ -627,7 +627,7 @@ impl Engine {
             }
             self.queue_link_events(page);
         }
-        let env = media_env(page.viewport, self.scripting);
+        let env = page_media_env(page, self.scripting);
         if (sheets_changed || page.incr.style.is_none()) && self.load_color_profiles(page, &env) {
             if page.incr.style.is_some() {
                 page.incr.stats.engine_drops_color += 1;
@@ -715,7 +715,14 @@ impl Engine {
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
-                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()))));
+                    let asks = |s: &rabbithole_style::ComputedStyle| s.font_family_list.iter().any(|f| unloaded.contains(&f.trim_matches('"').to_ascii_lowercase()));
+                    // Generated content (icon fonts reached through `::before` or
+                    // `::after`) asks for its family like an element does.
+                    let pseudo_asks = |c: &rabbithole_style::StyleChange| {
+                        c.pseudo_changed
+                            && [&page.styles.before, &page.styles.after].iter().any(|list| list.get(c.node).and_then(|s| s.as_ref()).is_some_and(|s| asks(s)))
+                    };
+                    incr.uses_unloaded_family |= out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| asks(s)) || pseudo_asks(c));
                 }
                 for c in &out.changes {
                     if c.old.as_ref().is_none_or(|s| s.display.is_none()) {
@@ -1690,7 +1697,7 @@ impl Engine {
     /// display list with a from-scratch computation. Flushes first.
     pub fn check_incremental(&self, page: &mut Page) -> Result<(), String> {
         self.flush_display_list(page);
-        let env = media_env(page.viewport, self.scripting);
+        let env = page_media_env(page, self.scripting);
         let base_str = page.base_url.to_string();
         let opts = StyleOptions {
             state: &page.state,

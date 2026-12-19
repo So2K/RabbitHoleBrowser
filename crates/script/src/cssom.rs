@@ -21,9 +21,49 @@ mod shapes;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, false)
+}
+
+/// Whether two adjacent tokens would read back as different tokens when
+/// written without anything between them (CSS Syntax 3 §9.2).
+fn needs_comment(a: &Token, b: &Token) -> bool {
+    use Token::*;
+    let name_like = |t: &Token| matches!(t, Ident(_) | Function(_) | Url(_) | BadUrl);
+    let digits = |t: &Token| matches!(t, Number(_) | Percentage(_) | Dimension(..));
+    match a {
+        Ident(_) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc | OpenParen),
+        AtKeyword(_) | Hash(_) | HashUnrestricted(_) | Dimension(..) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc),
+        Number(_) => name_like(b) || digits(b) || matches!(b, Delim('%')),
+        Delim('#') => name_like(b) || digits(b) || matches!(b, Delim('-')),
+        Delim('-') => name_like(b) || digits(b) || matches!(b, Delim('-')),
+        Delim('.') | Delim('+') => digits(b),
+        Delim('@') => name_like(b) || matches!(b, Delim('-')),
+        Delim('/') => matches!(b, Delim('*')),
+        _ => false,
+    }
+}
+
+/// A custom property's tokens: adjacent tokens that would merge keep a
+/// comment between them, and a `url()` stays unquoted when it can.
+pub(crate) fn custom_tokens_to_css(tokens: &[Token]) -> String {
+    serialize_tokens(tokens, true)
+}
+
+fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
+    if custom && !tokens.is_empty() && tokens.iter().all(|t| *t == Token::Whitespace) {
+        return " ".to_string();
+    }
     let mut out = String::new();
-    for t in tokens {
+    for (i, t) in tokens.iter().enumerate() {
+        if custom && i > 0 && needs_comment(&tokens[i - 1], t) {
+            out.push_str("/**/");
+        }
         match t {
+            Token::Url(u) if custom && !u.is_empty() && !u.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '(' | ')' | '\\')) => {
+                out.push_str("url(");
+                out.push_str(u);
+                out.push(')');
+            }
             Token::Ident(s) => out.push_str(s),
             Token::Function(f) => {
                 out.push_str(f);
@@ -93,7 +133,10 @@ fn canonical_property_name(name: String) -> String {
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),
         "grid-column-gap" => "column-gap".into(),
-        _ => name,
+        _ => match rabbithole_css::legacy_alias(&name) {
+            Some(standard) => standard.into(),
+            None => name,
+        },
     }
 }
 
@@ -150,8 +193,24 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
         "gap" => Some(["row-gap","column-gap"]),
         "contain-intrinsic-size" => Some(["contain-intrinsic-width","contain-intrinsic-height"]),
         "position-try" => Some(["position-try-order","position-try-fallbacks"]),
+        "overflow" => Some(["overflow-x","overflow-y"]),
         _ => None,
     }
+}
+
+/// Shorthands that serialize from a fixed list of longhands, with the
+/// initial value of each (None: always written).
+fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
+    Some(match name {
+        "overflow" => &[("overflow-x", None), ("overflow-y", None)],
+        "outline" => &[("outline-width", Some("medium")), ("outline-style", Some("none")), ("outline-color", Some("currentcolor"))],
+        "list-style" => &[("list-style-position", Some("outside")), ("list-style-image", Some("none")), ("list-style-type", Some("disc"))],
+        _ => return None,
+    })
+}
+
+fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
+    ["overflow", "outline", "list-style"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -314,6 +373,9 @@ fn border_side_css(parts: [&str; 3]) -> String {
 
 fn css_wide(value: &str) -> bool { matches!(value,"inherit" | "initial" | "unset" | "revert" | "revert-layer" | "revert-rule") }
 
+/// A value of `overflow-x` / `overflow-y` (`overlay` is a legacy alias of `auto`).
+fn overflow_keyword(k: &str) -> bool { matches!(k, "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay") }
+
 fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     let [align,justify] = paired_longhands(name)?;
     if css_wide(value) { return Some([(align,value.into()),(justify,value.into())]); }
@@ -323,6 +385,11 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
         let (width, rest) = intrinsic_size_value(&parts)?;
         let height = match rest { [] => width.clone(), _ => match intrinsic_size_value(rest)? { (h, []) => h, _ => return None } };
         return Some([(align,width),(justify,height)]);
+    }
+    if name == "overflow" {
+        let valid = |c: &[Token]| rabbithole_style::values::ident(c).filter(|k| overflow_keyword(k));
+        let (x, y) = match parts.as_slice() { [a] => (valid(*a)?, valid(*a)?), [a, b] => (valid(*a)?, valid(*b)?), _ => return None };
+        return Some([(align,x),(justify,y)]);
     }
     if name == "gap" {
         let row = gap_specified(parts.first()?)?;
@@ -447,6 +514,30 @@ impl DeclList {
         gaps::shorthand(prop, &|l| self.direct(l).map(|(v,_)| v.to_string())).map(|v| (v,important))
     }
 
+    /// A simple shorthand (overflow, outline, list-style) from its longhands.
+    fn simple_shorthand(&self, prop: &str) -> Option<(String,bool)> {
+        let longhands = simple_longhands(prop)?;
+        let values: Vec<(&str,bool)> = longhands.iter().map(|(l,_)| self.direct(l)).collect::<Option<_>>()?;
+        let important = values[0].1;
+        if values.iter().any(|(_,imp)| *imp != important) { return None; }
+        if values.iter().any(|(v,_)| css_wide(v) || v.contains("var(")) {
+            let first = values[0].0;
+            return (css_wide(first) && values.iter().all(|(v,_)| *v == first)).then(|| (first.to_string(), important));
+        }
+        let text = if prop == "overflow" {
+            if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
+        } else {
+            let mut parts: Vec<&str> = Vec::new();
+            for ((v,_),(_,initial)) in values.iter().zip(longhands) {
+                if initial.is_some_and(|i| i.eq_ignore_ascii_case(v)) { continue; }
+                parts.push(v);
+            }
+            if parts.is_empty() { parts.push(values[1 - usize::from(prop == "list-style")].0); }
+            parts.join(" ")
+        };
+        Some((text, important))
+    }
+
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
@@ -498,6 +589,9 @@ impl DeclList {
             return shorthand;
         }
         if let Some(shorthand) = self.gap_shorthand(prop) {
+            return shorthand;
+        }
+        if let Some(shorthand) = self.simple_shorthand(prop) {
             return shorthand;
         }
         if let Some([a,b]) = paired_longhands(prop) {
@@ -562,6 +656,17 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            if let Some(shorthand) = simple_shorthand_of(property) {
+                if let Some((v,_)) = self.simple_shorthand(shorthand).filter(|(_,imp)| imp == important) {
+                    done.extend(simple_longhands(shorthand).unwrap_or(&[]).iter().map(|(n,_)| *n));
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str(shorthand);
+                    out.push_str(": "); out.push_str(&v);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    continue;
+                }
+            }
             if let Some(shorthand) = box_shorthand_of(property) {
                 if let Some((v,_)) = self.box_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                     done.extend(box_longhands(shorthand).unwrap_or(&[]).iter().copied());
@@ -578,6 +683,7 @@ impl DeclList {
             if let Some((next,other,priority)) = items.peek() {
                 let shorthand = match (property,next.as_str()) {
                     ("position-try-order","position-try-fallbacks") => Some("position-try"),
+                    ("overflow-x","overflow-y") => Some("overflow"),
                     ("align-items","justify-items") => Some("place-items"),
                     ("align-self","justify-self") => Some("place-self"),
                     ("align-content","justify-content") => Some("place-content"),
@@ -604,9 +710,11 @@ impl DeclList {
         let grid = rabbithole_style::props::grid_css::longhands(prop);
         let sides = box_longhands(prop);
         let border = border_sides(prop);
+        let simple = simple_longhands(prop);
         let gap = if gaps::handles(prop) { rabbithole_style::props::gaps::longhands(prop) } else { None };
         self.items.retain(|(k,_,_)| k != prop && !gap.as_ref().is_some_and(|l| l.contains(&k.as_str())) && !longhands.is_some_and(|pair| pair.contains(&k.as_str()))
             && !grid.is_some_and(|l| l.contains(&k.as_str())) && !sides.is_some_and(|l| l.contains(&k.as_str()))
+            && !simple.is_some_and(|l| l.iter().any(|(n,_)| *n == k.as_str()))
             && !border.as_ref().is_some_and(|b| b.iter().any(|s| s.contains(&k.as_str()))));
     }
 }
@@ -735,7 +843,11 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    font_props::handles(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+    wrap_property(name)
+        || font_props::handles(name)
+        || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
+        || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
+        || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -777,7 +889,125 @@ fn gap_specified(tokens: &[Token]) -> Option<String> {
     specified_value("row-gap", c)
 }
 
+/// The `white-space` / `text-wrap` families (CSS Text 4): validated and
+/// serialized canonically (the shorthands drop initial parts).
+fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    let parts = rabbithole_style::values::components(tokens);
+    let mut words = Vec::new();
+    for part in &parts {
+        words.push(rabbithole_style::values::ident(part)?.to_ascii_lowercase());
+    }
+    if let [word] = words.as_slice() {
+        if css_wide(word) {
+            return Some(word.clone());
+        }
+    }
+    if name == "white-space" && matches!(words.as_slice(), [w] if matches!(w.as_str(), "normal" | "pre" | "pre-wrap" | "pre-line")) {
+        return Some(words[0].clone());
+    }
+    let (mut collapse, mut nowrap, mut style) = (None, None, None);
+    let mut trim = [false; 3];
+    for word in &words {
+        match word.as_str() {
+            "discard-before" | "discard-after" | "discard-inner" if name == "white-space" => {
+                let i = ["discard-before", "discard-after", "discard-inner"].iter().position(|t| t == word)?;
+                if std::mem::replace(&mut trim[i], true) {
+                    return None;
+                }
+            }
+            "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if collapse.is_none() && matches!(name, "white-space" | "white-space-collapse") => {
+                collapse = Some(word.as_str())
+            }
+            "wrap" | "nowrap" if nowrap.is_none() && matches!(name, "white-space" | "text-wrap-mode" | "text-wrap") => nowrap = Some(word == "nowrap"),
+            "auto" | "balance" | "stable" | "pretty" if style.is_none() && matches!(name, "text-wrap" | "text-wrap-style") => style = Some(word.as_str()),
+            _ => return None,
+        }
+    }
+    let single = words.len() == 1;
+    Some(match name {
+        "white-space-collapse" | "text-wrap-mode" | "text-wrap-style" => {
+            if !single {
+                return None;
+            }
+            words[0].clone()
+        }
+        "text-wrap" => match (nowrap.unwrap_or(false), style.unwrap_or("auto")) {
+            (false, "auto") => "wrap".to_string(),
+            (true, "auto") => "nowrap".to_string(),
+            (false, style) => style.to_string(),
+            (true, style) => format!("nowrap {style}"),
+        },
+        _ => {
+            if words.is_empty() {
+                return None;
+            }
+            let trimmed: Vec<&str> = ["discard-before", "discard-after", "discard-inner"].iter().zip(trim).filter(|(_, on)| *on).map(|(t, _)| *t).collect();
+            if !trimmed.is_empty() {
+                // With trimming the longhand keywords are used, initial parts omitted.
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(c) = collapse.filter(|c| *c != "collapse") {
+                    parts.push(c);
+                }
+                if nowrap == Some(true) {
+                    parts.push("nowrap");
+                }
+                parts.extend(trimmed);
+                return Some(parts.join(" "));
+            }
+            let base = match (collapse.unwrap_or("collapse"), nowrap.unwrap_or(false)) {
+                ("collapse", false) => "normal",
+                ("collapse", true) => "nowrap",
+                ("preserve", true) => "pre",
+                ("preserve", false) => "pre-wrap",
+                ("preserve-breaks", false) => "pre-line",
+                ("break-spaces", false) => "break-spaces",
+                ("preserve-breaks", true) => "preserve-breaks nowrap",
+                _ => "break-spaces nowrap",
+            };
+            base.to_string()
+        }
+    })
+}
+
+fn wrap_property(name: &str) -> bool {
+    matches!(name, "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" | "text-wrap-style")
+}
+
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if wrap_property(name) && !tokens.iter().any(|t| matches!(t, Token::Function(_))) {
+        return wrap_specified_value(name, tokens);
+    }
+    if name.starts_with("--") {
+        return Some(custom_tokens_to_css(tokens));
+    }
+    if matches!(name, "reading-flow" | "reading-order") && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        return Some(tokens_to_css(tokens));
+    }
+    if matches!(name, "animation-timing-function" | "transition-timing-function" | "-webkit-animation-timing-function" | "-webkit-transition-timing-function")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if let Some(text) = rabbithole_style::props::misc::timing_list_specified(tokens) {
+            return Some(text);
+        }
+        // Tree-counting functions resolve per element: kept as written.
+        let counting = tokens.iter().any(|t| matches!(t, Token::Function(f) if f.starts_with("sibling-")));
+        return counting.then(|| tokens_to_css(tokens));
+    }
+    if name == "display" && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        return rabbithole_style::cascade::display_specified(tokens);
+    }
     if matches!(name, "contain-intrinsic-width" | "contain-intrinsic-height" | "contain-intrinsic-block-size" | "contain-intrinsic-inline-size") {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -787,6 +1017,62 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "row-gap" | "column-gap") && rabbithole_style::values::components(tokens).len() != 1 {
         return None;
+    }
+    if matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
+        && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+    {
+        use rabbithole_style::values::ident;
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = ident(c).filter(|k| css_wide(k)) {
+                return Some(k);
+            }
+        }
+        match name {
+            "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" => {
+                let max = if name == "overflow" { 2 } else { 1 };
+                if parts.is_empty() || parts.len() > max {
+                    return None;
+                }
+                let words: Vec<String> = parts.iter().map(|c| ident(c).filter(|k| overflow_keyword(k))).collect::<Option<_>>()?;
+                return Some(if words.len() == 2 && words[0] != words[1] { words.join(" ") } else { words[0].clone() });
+            }
+            "scrollbar-gutter" => return rabbithole_style::props::keyword_props::specified(name, &parts),
+            _ => {
+                // <visual-box> || <length> (padding-box and a zero length are the defaults).
+                let (mut area, mut len): (Option<String>, Option<String>) = (None, None);
+                if parts.is_empty() || parts.len() > 2 {
+                    return None;
+                }
+                for c in &parts {
+                    if let Some(k) = ident(c).filter(|k| matches!(k.as_str(), "content-box" | "padding-box" | "border-box")) {
+                        if area.replace(k).is_some() {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let text = match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                        Some(Some(v)) => v,
+                        Some(None) => return None,
+                        None => match c {
+                            [Token::Number(n)] if *n == 0.0 => "0px".to_string(),
+                            [Token::Dimension(..)] => tokens_to_css(c),
+                            _ => return None,
+                        },
+                    };
+                    if len.replace(text).is_some() {
+                        return None;
+                    }
+                }
+                let zero = len.as_deref().is_none_or(|l| l == "0px");
+                return Some(match (area.as_deref().filter(|a| *a != "padding-box"), len) {
+                    (None, l) => l.unwrap_or_else(|| "0px".into()),
+                    (Some(a), _) if zero => a.to_string(),
+                    (Some(a), Some(l)) => format!("{a} {l}"),
+                    (Some(a), None) => a.to_string(),
+                });
+            }
+        }
     }
     if matches!(name, "row-gap" | "column-gap") {
         if let [c] = rabbithole_style::values::components(tokens).as_slice() {
@@ -997,6 +1283,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 let [c] = parts.as_slice() else { return None };
                 return if rabbithole_style::values::is_ident(c,"auto") { Some("auto".into()) } else { rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned) };
             }
+            if name == "position-visibility" { return rabbithole_style::props::anchor::PositionVisibility::parse(&parts).map(|v| v.css().into()); }
             if name == "position-try" { return rabbithole_style::props::anchor::TryOrder::shorthand(&parts).map(|(order,list)| order.shorthand_css(&list,false)); }
             if name == "position-try-order" {
                 let [part] = parts.as_slice() else { return None };
@@ -1047,6 +1334,17 @@ pub(crate) fn cssom_serialize_selector(realm: &mut Realm, _: Value, args: &[Valu
     let nested = realm.to_boolean(&arg(args, 2));
     let selector = if nested { rabbithole_css::selector::serialize_nested_selectors(&selector) } else { selector };
     Ok(Value::str(&rabbithole_css::selector::canonical_nth(&selector)))
+}
+
+/// `cssomScope(prelude, nested)`: `[start, end]` selector texts of a valid
+/// `@scope` prelude (`null` for an omitted one), or `null` when invalid.
+pub(crate) fn cssom_scope(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let tokens = rabbithole_css::Tokenizer::tokenize(&arg_str(realm, args, 0)?);
+    let nested = realm.to_boolean(&arg(args, 1));
+    let Some((start, end)) = rabbithole_css::scope_prelude_parts(&tokens, nested) else { return Ok(Value::Null) };
+    let text = |part: Option<Vec<Token>>| part.map_or(Value::Null, |t| Value::str(tokens_to_css(&t).trim()));
+    let items = vec![text(start), text(end)];
+    Ok(realm.new_array_value(items))
 }
 
 pub(crate) fn cssom_keyframe_selector(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -1304,9 +1602,68 @@ pub(crate) fn cssom_font_face_descriptor(realm: &mut Realm, _: Value, args: &[Va
     Ok(font_props::font_face_descriptor(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
 
+/// A `unicode-range` value (`<urange>#`, CSS Syntax 3 §8) in the canonical
+/// `U+start-end` form, or None when it is not valid. The micro-syntax is
+/// matched on the source text: comments vanish between its tokens.
+fn unicode_range_specified(value: &str) -> Option<String> {
+    let mut text = String::new();
+    let mut rest = value;
+    while let Some(i) = rest.find("/*") {
+        text.push_str(&rest[..i]);
+        rest = match rest[i + 2..].find("*/") { Some(e) => &rest[i + 2 + e + 2..], None => "" };
+    }
+    text.push_str(rest);
+    let mut out = Vec::new();
+    for item in text.split(',') {
+        let item = item.trim();
+        let body = item.strip_prefix("u+").or_else(|| item.strip_prefix("U+"))?;
+        let hex = |s: &str| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let (start, end) = if let Some((a, b)) = body.split_once('-') {
+            if !hex(a) || !hex(b) { return None; }
+            (u32::from_str_radix(a, 16).ok()?, u32::from_str_radix(b, 16).ok()?)
+        } else if body.contains('?') {
+            let digits = body.trim_end_matches('?');
+            let wild = body.len() - digits.len();
+            if body.len() > 6 || (!digits.is_empty() && !hex(digits)) { return None; }
+            let base = if digits.is_empty() { 0 } else { u32::from_str_radix(digits, 16).ok()? };
+            let span = 16u32.pow(wild as u32);
+            (base * span, base * span + span - 1)
+        } else {
+            if !hex(body) { return None; }
+            let v = u32::from_str_radix(body, 16).ok()?;
+            (v, v)
+        };
+        if start > end || end > 0x10FFFF { return None; }
+        out.push(if start == end { format!("U+{start:X}") } else { format!("U+{start:X}-{end:X}") });
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// A value made only of numbers, dimensions, percentages and plain
+/// keywords, with its numbers written canonically (`1.0` is `1`, `.1` is
+/// `0.1`); None when there is nothing to change or it is not that simple.
+fn canonical_plain_numbers(name: &str, value: &str) -> Option<String> {
+    if name.starts_with("--") || !value.contains('.') || value.contains(['\\', '"', '\'', '(', '/', '#', ',']) {
+        return None;
+    }
+    let tokens = rabbithole_css::Tokenizer::tokenize(value);
+    let plain = tokens.iter().all(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_) | Token::Whitespace | Token::Comma | Token::Ident(_)));
+    if !plain || !tokens.iter().any(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_))) {
+        return None;
+    }
+    let text = tokens_to_css(&tokens);
+    (text != value.trim()).then_some(text)
+}
+
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
+    if !checked_property(&name) {
+        if let Some(text) = canonical_plain_numbers(&name, &value) { return Ok(Value::str(&text)); }
+    }
+    if name == "unicode-range" {
+        return Ok(unicode_range_specified(&value).map_or(Value::Null, |s| Value::str(&s)));
+    }
     if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) && !gradient_value(&name, &value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
@@ -1371,7 +1728,10 @@ fn key_of(realm: &mut Realm, args: &[Value]) -> Option<String> {
 
 fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = style_target(realm, args)?;
-    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    let Some(key) = key_of(realm, args) else {
+        let key = realm.to_property_key(arg(args, 1))?;
+        return realm.get(arg(args, 0), key);
+    };
     let target = arg(args, 0);
     match key.as_str() {
         // The serialized declarations (not the attribute's source text).
@@ -1421,7 +1781,16 @@ fn might_use_custom_function(value: &str) -> bool {
 
 fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let value = value.trim();
+    if prop == "all" && !value.is_empty() && rabbithole_style::cascade::supports_declaration("all", &rabbithole_css::Tokenizer::tokenize(value)) == Some(false) {
+        return;
+    }
     let serialized;
+    if prop == "unicode-range" && !value.is_empty() && unicode_range_specified(value).is_none() { return; }
+    let numbers;
+    let value = match checked_property(prop).then_some(None).unwrap_or_else(|| canonical_plain_numbers(prop, value)) {
+        Some(text) => { numbers = text; numbers.as_str() }
+        None => value,
+    };
     let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value) || gradient_value(prop, value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
@@ -1646,28 +2015,22 @@ fn padding_css(s: &ComputedStyle, used: Option<[f32; 4]>) -> String {
 }
 
 fn display_css(d: Display) -> &'static str {
-    match d {
-        Display::None => "none",
-        Display::Block => "block",
-        Display::Inline => "inline",
-        Display::InlineBlock => "inline-block",
-        Display::ListItem => "list-item",
-        Display::Flex => "flex",
-        Display::InlineFlex => "inline-flex",
-        Display::Grid => "grid",
-        Display::InlineGrid => "inline-grid",
-        Display::Table => "table",
-        Display::InlineTable => "inline-table",
-        Display::TableRow => "table-row",
-        Display::TableRowGroup => "table-row-group",
-        Display::TableHeaderGroup => "table-header-group",
-        Display::TableFooterGroup => "table-footer-group",
-        Display::TableCell => "table-cell",
-        Display::TableCaption => "table-caption",
-        Display::TableColumn => "table-column",
-        Display::TableColumnGroup => "table-column-group",
-        Display::FlowRoot => "flow-root",
-        Display::Contents => "contents",
+    d.keyword()
+}
+
+/// The computed `display`: the canonical keywords recorded for the box
+/// kind it still is.
+fn computed_display(s: &ComputedStyle) -> String {
+    match (s.webkit_box, s.display) {
+        (true, Display::Flex) => return "-webkit-box".to_string(),
+        (true, Display::InlineFlex) => return "-webkit-inline-box".to_string(),
+        _ => {}
+    }
+    match s.display_text {
+        Some((d, text)) if d == s.display => text.to_string(),
+        _ if s.grid_lanes && s.display == Display::Grid => "grid-lanes".to_string(),
+        _ if s.grid_lanes && s.display == Display::InlineGrid => "inline-grid-lanes".to_string(),
+        _ => display_css(s.display).to_string(),
     }
 }
 
@@ -2050,7 +2413,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let get = |l: &str| Some(computed_from_style(s, l, r, cb));
             rabbithole_style::props::grid_css::shorthand(prop, &get).unwrap_or_default()
         }
-        "display" => display_css(s.display).to_string(),
+        "display" => computed_display(s),
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
         "reading-flow" => s.reading_flow.keyword().to_string(),
         "reading-order" => s.reading_order.to_string(),
@@ -2128,6 +2491,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         "position-try" => s.position_try_order.shorthand_css(s.position_try_fallbacks.as_deref().unwrap_or_default(),true),
         "position-try-order" => s.position_try_order.css().into(),
+        "position-visibility" => s.position_visibility.css().into(),
         "position-try-fallbacks" => rabbithole_style::props::anchor::TryOption::list_css(s.position_try_fallbacks.as_deref().unwrap_or_default(),true),
         "position-area" => s.position_area.to_css(true),
         "anchor-scope" => s.anchor_scope.to_css(),
@@ -2194,7 +2558,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "right" => length_css(&s.inset.right, cb.w),
         "bottom" => length_css(&s.inset.bottom, cb.h),
         "z-index" => s.z_index.map(|z| z.to_string()).unwrap_or_else(|| "auto".into()),
-        "overflow" | "overflow-x" | "overflow-y" => {
+        "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" => {
             let word = |o: rabbithole_style::Overflow| match o {
                 rabbithole_style::Overflow::Visible => "visible",
                 rabbithole_style::Overflow::Hidden => "hidden",
@@ -2202,11 +2566,19 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 rabbithole_style::Overflow::Auto => "auto",
                 rabbithole_style::Overflow::Clip => "clip",
             };
+            // A visible axis next to a scrolling or hidden one computes to auto.
+            use rabbithole_style::Overflow as O;
+            let (mut ox, mut oy) = (s.overflow_x, s.overflow_y);
+            let fix = |o: O, other: O| if o == O::Visible && matches!(other, O::Hidden | O::Scroll | O::Auto) { O::Auto } else { o };
+            (ox, oy) = (fix(ox, oy), fix(oy, ox));
+            let vertical = s.writing_mode.is_vertical();
             match prop {
-                "overflow-y" => word(s.overflow_y).to_string(),
-                "overflow-x" => word(s.overflow_x).to_string(),
-                _ if s.overflow_x == s.overflow_y => word(s.overflow_x).to_string(),
-                _ => format!("{} {}", word(s.overflow_x), word(s.overflow_y)),
+                "overflow-block" => word(if vertical { ox } else { oy }).to_string(),
+                "overflow-inline" => word(if vertical { oy } else { ox }).to_string(),
+                "overflow-y" => word(oy).to_string(),
+                "overflow-x" => word(ox).to_string(),
+                _ if ox == oy => word(ox).to_string(),
+                _ => format!("{} {}", word(ox), word(oy)),
             }
         }
         "list-style-type" => {
@@ -2228,13 +2600,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             rabbithole_style::TextAlign::Justify => "justify",
         }
         .to_string(),
-        "white-space" => match s.white_space {
-            rabbithole_style::WhiteSpace::Normal => "normal",
-            rabbithole_style::WhiteSpace::Nowrap => "nowrap",
-            rabbithole_style::WhiteSpace::Pre => "pre",
-            rabbithole_style::WhiteSpace::PreWrap => "pre-wrap",
-            rabbithole_style::WhiteSpace::BreakSpaces => "break-spaces",
-            rabbithole_style::WhiteSpace::PreLine => "pre-line",
+        "white-space" => match (s.ws_collapse, s.ws_nowrap) {
+            (0, false) => "normal",
+            (0, true) => "nowrap",
+            (1, true) => "pre",
+            (1, false) => "pre-wrap",
+            (2, false) => "pre-line",
+            (3, false) => "break-spaces",
+            (2, true) => "preserve-breaks nowrap",
+            _ => "break-spaces nowrap",
         }
         .to_string(),
         "box-sizing" => if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
@@ -2676,7 +3050,7 @@ fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property
                 None
             }
         });
-        return Ok(Value::str(&tokens.as_deref().map(tokens_to_css).unwrap_or_default()));
+        return Ok(Value::str(&tokens.as_deref().map(custom_tokens_to_css).unwrap_or_default()));
     }
     let value = match pseudo.filter(|_| node.doc == 0) {
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
@@ -2717,7 +3091,14 @@ pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 
 fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let reference = computed_reference(realm, &arg(args, 0))?;
-    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    let Some(key) = key_of(realm, args) else {
+        // A symbol (`Symbol.iterator`): whatever the declaration's prototype has.
+        let key = realm.to_property_key(arg(args, 1))?;
+        return realm.get(arg(args, 0), key);
+    };
+    if key == "parentRule" {
+        return Ok(Value::Null);
+    }
     match key.as_str() {
         "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
             return realm.get_str(arg(args, 0), &key);
@@ -2736,7 +3117,22 @@ fn cs_has(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(Value::Bool(key_of(realm, args).is_some_and(|k| rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&k)))))
 }
 
-fn cs_set(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+fn cs_read_only(realm: &mut Realm) -> Value {
+    crate::misc::dom_exception(realm, "NoModificationAllowedError", "These styles are computed, and therefore read-only.")
+}
+
+/// `setProperty` / `removeProperty` on a computed style: always read-only.
+fn cs_set(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    Err(cs_read_only(realm))
+}
+
+/// The proxy `set` trap: CSS properties are read-only, anything else is ignored.
+fn cs_set_trap(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(key) = key_of(realm, args) {
+        if key == "cssText" || rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&key)) {
+            return Err(cs_read_only(realm));
+        }
+    }
     Ok(Value::Bool(false))
 }
 
@@ -2748,6 +3144,420 @@ fn cs_get_property_value(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
 
 fn cs_empty(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::str(""))
+}
+
+/// The longhand properties a computed style lists (`length`, `item()`,
+/// iteration), in alphabetical order, restricted to those the cascade knows.
+const COMPUTED_LONGHANDS: &[&str] = &[
+    "accent-color",
+    "align-content",
+    "align-items",
+    "align-self",
+    "alignment-baseline",
+    "anchor-name",
+    "anchor-scope",
+    "animation-composition",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-range-end",
+    "animation-range-start",
+    "animation-timeline",
+    "animation-timing-function",
+    "appearance",
+    "aspect-ratio",
+    "backdrop-filter",
+    "backface-visibility",
+    "background-attachment",
+    "background-blend-mode",
+    "background-clip",
+    "background-color",
+    "background-image",
+    "background-origin",
+    "background-position-x",
+    "background-position-y",
+    "background-repeat",
+    "background-size",
+    "baseline-shift",
+    "baseline-source",
+    "block-size",
+    "border-block-end-color",
+    "border-block-end-style",
+    "border-block-end-width",
+    "border-block-start-color",
+    "border-block-start-style",
+    "border-block-start-width",
+    "border-bottom-color",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-collapse",
+    "border-end-end-radius",
+    "border-end-start-radius",
+    "border-image-outset",
+    "border-image-repeat",
+    "border-image-slice",
+    "border-image-source",
+    "border-image-width",
+    "border-inline-end-color",
+    "border-inline-end-style",
+    "border-inline-end-width",
+    "border-inline-start-color",
+    "border-inline-start-style",
+    "border-inline-start-width",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-spacing",
+    "border-start-end-radius",
+    "border-start-start-radius",
+    "border-top-color",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-top-style",
+    "border-top-width",
+    "bottom",
+    "box-decoration-break",
+    "box-shadow",
+    "box-sizing",
+    "break-after",
+    "break-before",
+    "break-inside",
+    "buffered-rendering",
+    "caption-side",
+    "caret-color",
+    "clear",
+    "clip",
+    "clip-path",
+    "clip-rule",
+    "color",
+    "color-interpolation",
+    "color-interpolation-filters",
+    "color-scheme",
+    "column-count",
+    "column-fill",
+    "column-gap",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
+    "column-span",
+    "column-width",
+    "contain",
+    "contain-intrinsic-block-size",
+    "contain-intrinsic-height",
+    "contain-intrinsic-inline-size",
+    "contain-intrinsic-width",
+    "container-name",
+    "container-type",
+    "content",
+    "content-visibility",
+    "counter-increment",
+    "counter-reset",
+    "counter-set",
+    "cursor",
+    "cx",
+    "cy",
+    "d",
+    "direction",
+    "display",
+    "dominant-baseline",
+    "dynamic-range-limit",
+    "empty-cells",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "filter",
+    "flex-basis",
+    "flex-direction",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "flood-color",
+    "flood-opacity",
+    "font-family",
+    "font-feature-settings",
+    "font-kerning",
+    "font-language-override",
+    "font-optical-sizing",
+    "font-palette",
+    "font-size",
+    "font-size-adjust",
+    "font-stretch",
+    "font-style",
+    "font-synthesis-position",
+    "font-synthesis-small-caps",
+    "font-synthesis-style",
+    "font-synthesis-weight",
+    "font-variant-alternates",
+    "font-variant-caps",
+    "font-variant-east-asian",
+    "font-variant-emoji",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
+    "font-variation-settings",
+    "font-weight",
+    "forced-color-adjust",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-auto-rows",
+    "grid-column-end",
+    "grid-column-start",
+    "grid-row-end",
+    "grid-row-start",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "hyphenate-character",
+    "hyphenate-limit-chars",
+    "hyphens",
+    "image-orientation",
+    "image-rendering",
+    "initial-letter",
+    "inline-size",
+    "inset-block-end",
+    "inset-block-start",
+    "inset-inline-end",
+    "inset-inline-start",
+    "interpolate-size",
+    "isolation",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
+    "letter-spacing",
+    "lighting-color",
+    "line-break",
+    "line-height",
+    "list-style-image",
+    "list-style-position",
+    "list-style-type",
+    "margin-block-end",
+    "margin-block-start",
+    "margin-bottom",
+    "margin-inline-end",
+    "margin-inline-start",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask-clip",
+    "mask-composite",
+    "mask-image",
+    "mask-mode",
+    "mask-origin",
+    "mask-position-x",
+    "mask-position-y",
+    "mask-repeat",
+    "mask-size",
+    "mask-type",
+    "math-depth",
+    "math-shift",
+    "math-style",
+    "max-block-size",
+    "max-height",
+    "max-inline-size",
+    "max-width",
+    "min-block-size",
+    "min-height",
+    "min-inline-size",
+    "min-width",
+    "mix-blend-mode",
+    "object-fit",
+    "object-position",
+    "object-view-box",
+    "offset-anchor",
+    "offset-distance",
+    "offset-path",
+    "offset-position",
+    "offset-rotate",
+    "opacity",
+    "order",
+    "orphans",
+    "outline-color",
+    "outline-offset",
+    "outline-style",
+    "outline-width",
+    "overflow-anchor",
+    "overflow-block",
+    "overflow-clip-margin",
+    "overflow-inline",
+    "overflow-wrap",
+    "overflow-x",
+    "overflow-y",
+    "overscroll-behavior-block",
+    "overscroll-behavior-inline",
+    "overscroll-behavior-x",
+    "overscroll-behavior-y",
+    "padding-block-end",
+    "padding-block-start",
+    "padding-bottom",
+    "padding-inline-end",
+    "padding-inline-start",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "page",
+    "paint-order",
+    "perspective",
+    "perspective-origin",
+    "pointer-events",
+    "position",
+    "position-anchor",
+    "position-area",
+    "position-try-fallbacks",
+    "position-try-order",
+    "position-visibility",
+    "quotes",
+    "r",
+    "right",
+    "rotate",
+    "row-gap",
+    "ruby-align",
+    "ruby-position",
+    "rx",
+    "ry",
+    "scale",
+    "scroll-behavior",
+    "scroll-margin-block-end",
+    "scroll-margin-block-start",
+    "scroll-margin-bottom",
+    "scroll-margin-inline-end",
+    "scroll-margin-inline-start",
+    "scroll-margin-left",
+    "scroll-margin-right",
+    "scroll-margin-top",
+    "scroll-padding-block-end",
+    "scroll-padding-block-start",
+    "scroll-padding-bottom",
+    "scroll-padding-inline-end",
+    "scroll-padding-inline-start",
+    "scroll-padding-left",
+    "scroll-padding-right",
+    "scroll-padding-top",
+    "scroll-snap-align",
+    "scroll-snap-stop",
+    "scroll-snap-type",
+    "scroll-timeline-axis",
+    "scroll-timeline-name",
+    "scrollbar-color",
+    "scrollbar-gutter",
+    "scrollbar-width",
+    "shape-image-threshold",
+    "shape-margin",
+    "shape-outside",
+    "shape-rendering",
+    "speak",
+    "stop-color",
+    "stop-opacity",
+    "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "stroke-width",
+    "tab-size",
+    "table-layout",
+    "text-align",
+    "text-align-last",
+    "text-anchor",
+    "text-autospace",
+    "text-box-edge",
+    "text-box-trim",
+    "text-combine-upright",
+    "text-decoration-color",
+    "text-decoration-line",
+    "text-decoration-skip-ink",
+    "text-decoration-style",
+    "text-decoration-thickness",
+    "text-emphasis-color",
+    "text-emphasis-position",
+    "text-emphasis-style",
+    "text-indent",
+    "text-justify",
+    "text-orientation",
+    "text-overflow",
+    "text-rendering",
+    "text-shadow",
+    "text-size-adjust",
+    "text-spacing-trim",
+    "text-transform",
+    "text-underline-offset",
+    "text-underline-position",
+    "text-wrap-mode",
+    "text-wrap-style",
+    "timeline-scope",
+    "top",
+    "touch-action",
+    "transform",
+    "transform-box",
+    "transform-origin",
+    "transform-style",
+    "transition-behavior",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+    "translate",
+    "unicode-bidi",
+    "user-select",
+    "vector-effect",
+    "vertical-align",
+    "view-timeline-axis",
+    "view-timeline-inset",
+    "view-timeline-name",
+    "view-transition-class",
+    "view-transition-name",
+    "visibility",
+    "white-space-collapse",
+    "widows",
+    "width",
+    "will-change",
+    "word-break",
+    "word-spacing",
+    "writing-mode",
+    "x",
+    "y",
+    "z-index",
+    "zoom",
+];
+
+fn computed_longhands() -> Vec<&'static str> {
+    rabbithole_tls::thread_local! {
+        static LIST: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+    }
+    LIST.with(|list| list.borrow_mut().get_or_insert_with(|| COMPUTED_LONGHANDS.iter().copied().filter(|n| rabbithole_style::cascade::recognizes_property(n)).collect()).clone())
+}
+
+fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    // An element without a computed style (detached, outside the flat tree,
+    // not rendered) lists nothing.
+    let reference = computed_reference(realm, &this)?;
+    let display = read_computed_value(realm, reference, "display")?;
+    let rendered = realm.to_rust_string(display)?;
+    Ok(Value::Number(if rendered.is_empty() { 0.0 } else { computed_longhands().len() as f64 }))
+}
+
+fn cs_item(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let i = realm.to_number(arg(args, 0))?;
+    if i < 0.0 || i.is_nan() {
+        return Ok(Value::str(""));
+    }
+    Ok(Value::str(computed_longhands().get(i as usize).copied().unwrap_or("")))
 }
 
 fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -2774,26 +3584,48 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             _ => None,
         }
     };
+    // A pseudo-element argument this engine does not know has no style.
+    let pseudo_invalid = pseudo.is_none() && !matches!(arg(args, 1).v(), V::Null | V::Undefined) && !arg_str(realm, args, 1)?.is_empty();
     realm.set_host_data(target, Box::new(HeldComputedReference { node: crate::host::HeldNode::new(n), pseudo }));
     realm.set_class_name(target, "CSSStyleDeclaration");
     realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
     realm.define_method(target, "getPropertyPriority", 1, cs_empty);
     realm.define_method(target, "setProperty", 2, cs_set);
-    realm.define_method(target, "removeProperty", 1, cs_empty);
-    realm.define_method(target, "item", 1, cs_empty);
-    realm.define_property(target, "length", Value::Number(0.0), 0);
+    realm.define_method(target, "removeProperty", 1, cs_set);
+    if pseudo_invalid {
+        realm.define_method(target, "item", 1, cs_empty);
+        realm.define_property(target, "length", Value::Number(0.0), 0);
+    } else {
+        realm.define_method(target, "item", 1, cs_item);
+        realm.define_accessor(target, "length", Some(cs_length), None, 0);
+    }
     realm.define_property(target, "cssText", Value::str(""), 0);
     let _ = cs_zero;
-    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set), ("has", cs_has)]))
+    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
 }
 
 // ---------------------------------------------------------------- matchMedia
+
+/// `mediaList(text)`: the serialized queries of a media query list (an
+/// empty array for an empty list).
+pub(crate) fn media_list_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    let q = rabbithole_css::parse_media_query(&text);
+    let items: Vec<Value> = q.serialize_each().iter().map(|s| Value::str(s)).collect();
+    Ok(realm.new_array_value(items))
+}
+
+/// `mediaSerialize(text)`: the serialization of a media query list.
+pub(crate) fn media_serialize_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let text = arg_str(realm, args, 0)?;
+    Ok(Value::str(&rabbithole_css::parse_media_query(&text).serialize()))
+}
 
 fn mql_matches(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let media = realm.get_str(this, "media")?;
     let media = realm.to_rust_string(media)?;
     let q = rabbithole_css::parse_media_query(&media);
-    let (w, h) = with_env(|env| env.viewport());
+    let (w, h) = with_env(|env| env.fresh_viewport());
     Ok(Value::Bool(q.evaluate(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true })))
 }
 
@@ -2805,7 +3637,8 @@ fn match_media(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let media = arg_str(realm, args, 0)?;
     let p = proto("MediaQueryList");
     let o = realm.new_object_with_proto(Some(p));
-    realm.define_property(o, "media", Value::str(media.trim()), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    let media = rabbithole_css::parse_media_query(&media).serialize();
+    realm.define_property(o, "media", Value::str(&media), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     realm.define_accessor(o, "matches", Some(mql_matches), None, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     realm.define_property(o, "onchange", Value::Null, rabbithole_js::ALL);
     Ok(Value::Object(o))
@@ -2966,25 +3799,35 @@ fn push_escaped_ident(out: &mut String, name: &str) {
 }
 
 fn css_escape(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'escape' on 'CSS': 1 argument required, but only 0 present."));
+    }
     let s = arg_str(realm, args, 0)?;
+    Ok(Value::str(&escape_css_identifier(&s)))
+}
+
+/// CSS.escape: serialize an identifier (CSSOM "serialize an identifier").
+fn escape_css_identifier(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
+    for (i, &c) in chars.iter().enumerate() {
         if c == '\0' {
             out.push('\u{fffd}');
-        } else if c.is_ascii_control() {
+        } else if c.is_ascii_control()
+            || (i == 0 && c.is_ascii_digit())
+            || (i == 1 && c.is_ascii_digit() && chars[0] == '-')
+        {
             out.push_str(&format!("\\{:x} ", c as u32));
+        } else if i == 0 && c == '-' && chars.len() == 1 {
+            out.push_str("\\-");
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
-            if i == 0 && c.is_ascii_digit() {
-                out.push_str(&format!("\\{:x} ", c as u32));
-            } else {
-                out.push(c);
-            }
+            out.push(c);
         } else {
             out.push('\\');
             out.push(c);
         }
     }
-    Ok(Value::str(&out))
+    out
 }
 
 pub(crate) fn install(realm: &mut Realm) {

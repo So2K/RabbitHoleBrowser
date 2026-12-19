@@ -135,7 +135,7 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set(['display', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
     'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope']);
@@ -205,6 +205,23 @@
     }
     return out.join(' ');
   }
+  // A custom property value that ends in the middle of a token: an escape
+  // at the end of the input is U+FFFD (or nothing inside a string), and an
+  // open string or url() is closed (CSS Syntax 3 §4).
+  function closeAtEof(value) {
+    let quote = '', paren = 0, i = 0;
+    const n = value.length;
+    for (; i < n; i++) {
+      const c = value[i];
+      if (c === '\\') { if (i + 1 >= n) break; i++; continue; }
+      if (quote) { if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') paren++;
+      else if (c === ')' && paren) paren--;
+    }
+    if (i < n) value = value.slice(0, i) + (quote ? '' : '\ufffd');
+    return value + quote + ')'.repeat(paren);
+  }
   function parseDecls(text, allowed, validate = false, kind = null) {
     if (allowed === functionDescriptors) {
       const byName = new Map();
@@ -227,6 +244,7 @@
       const m = /!\s*important\s*$/i.exec(value);
       if (m) { important = true; value = value.slice(0, m.index).trim(); }
       if (!name.startsWith('--')) name = name.toLowerCase();
+      else value = closeAtEof(value);
       if (kind === 'palette') {
         if (important) return;
         value = paletteDescriptor(name, value);
@@ -245,7 +263,7 @@
       }
       if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
       if (validate && !CSS.supports(name, value)) return;
-      if (checkedProperties.has(name) || typedValue(value)) {
+      if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
         if (value === null) return;
       }
@@ -271,6 +289,25 @@
 
   const kebab = (p) => p === 'cssFloat' ? 'float' : p.startsWith('--') ? p : p.replace(/^(webkit)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
 
+  // @font-face `src`: a comma list of url()/local() sources, each with
+  // optional format(<string>|<ident>) then tech(<ident>#) components. A
+  // source that does not parse is dropped; with none left the descriptor is.
+  // tech() keywords serialize in lower case.
+  const FONT_TECH = new Set(['features-opentype', 'features-aat', 'features-graphite', 'color-colrv0', 'color-colrv1', 'color-svg', 'color-sbix', 'color-cbdt', 'variations', 'palettes', 'incremental']);
+  function splitTop(text, sep) {
+    const out = [];
+    let depth = 0, quote = '', start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')') depth--;
+      else if (depth === 0 && (sep === ',' ? c === ',' : /\s/.test(c))) { out.push(text.slice(start, i)); start = i + 1; }
+    }
+    out.push(text.slice(start));
+    return out.map((x) => x.trim()).filter((x) => x !== '');
+  }
   // ------------------------------------------------ CSSStyleDeclaration
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
@@ -289,7 +326,7 @@
         if (p === 'font-width') p = 'font-stretch';
       } else
       if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
-      if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v))) {
+      if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
@@ -300,6 +337,7 @@
         const same = st.decls.filter(([k]) => k === name);
         if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
       }
+      if (fix && v !== '') { const fixed = fix([[p, v, !!imp]]); if (!fixed.length) return; v = fixed[0][1]; }
       st.decls = dropDeclaration(st.decls,p);
       if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
       changed();
@@ -367,12 +405,12 @@
   class MediaList {
     constructor() { ILLEGAL(); }
     get mediaText() { return this[S].list.join(', '); }
-    set mediaText(v) { this[S].list = String(v).split(',').map((s) => s.trim()).filter(Boolean); this[S].changed(); }
+    set mediaText(v) { this[S].list = N.mediaList(String(v)); this[S].changed(); }
     get length() { return this[S].list.length; }
     item(i) { return this[S].list[i] ?? null; }
-    appendMedium(m) { m = String(m).trim(); if (!this[S].list.includes(m)) { this[S].list.push(m); this[S].changed(); } }
+    appendMedium(m) { m = N.mediaSerialize(String(m)); if (!this[S].list.includes(m)) { this[S].list.push(m); this[S].changed(); } }
     deleteMedium(m) {
-      const i = this[S].list.indexOf(String(m).trim());
+      const i = this[S].list.indexOf(N.mediaSerialize(String(m)));
       if (i < 0) throw domError("Failed to execute 'deleteMedium' on 'MediaList': Failed to delete '" + m + "'.", 'NotFoundError');
       this[S].list.splice(i, 1); this[S].changed();
     }
@@ -382,7 +420,7 @@
   tag(MediaList, 'MediaList');
   function makeMediaList(text, changed) {
     const m = Object.create(MediaList.prototype);
-    hidden(m, S, { list: String(text || '').split(',').map((s) => s.trim()).filter(Boolean), changed: changed || (() => {}) });
+    hidden(m, S, { list: N.mediaList(String(text || '')), changed: changed || (() => {}) });
     return new Proxy(m, { get(t, k) { return isDigits(k) ? t.item(+k) : Reflect.get(t, k, t); } });
   }
 
@@ -426,6 +464,9 @@
   }
   tag(CSSRule, 'CSSRule');
 
+  // A declaration block with its braces; an empty one is `{ }`.
+  const braced = (body) => (body ? `{ ${body} }` : '{ }');
+
   function touch(rule) {
     let r = rule;
     while (r && r[S].parentRule) r = r[S].parentRule;
@@ -466,11 +507,18 @@
     get selectorText() {
       const selector = this[S].selector;
       const nested = !!styleAncestor(this[S].parentRule, true);
-      if (!nested && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
-      return N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
+      const legacy = /:(?:before|after|first-line|first-letter)\b/i.test(selector);
+      if (!nested && !legacy && !/[\s*|]/.test(selector) && !/:nth-/i.test(selector)) return selector;
+      let out = N.cssomSerializeSelector(selector, selector.includes('|') || selector.includes('*') ? selectorNamespaces(this) : '', nested);
+      // The legacy single-colon pseudo-elements serialize with two colons,
+      // and an attribute in "no namespace" drops its empty prefix.
+      if (legacy) out = out.replace(/(^|[^:\\]):(before|after|first-line|first-letter)\b/gi, (m, a, b) => `${a}::${b.toLowerCase()}`);
+      if (out.includes('[|')) out = out.replace(/\[\|(?!=)/g, '[');
+      return out;
     }
     set selectorText(v) {
-      const selector = `${v}`.trim();
+      // (Input preprocessing: NUL and lone surrogates become U+FFFD.)
+      const selector = `${v}`.replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]|\0/g, (m) => m.length === 2 ? m : '\ufffd').trim();
       const namespaces = selector.includes('|') ? selectorNamespaces(this) : '';
       if (!N.cssomValidSelector(selector, !!styleAncestor(this[S].parentRule, true), namespaces)) return;
       this[S].selector = selector;
@@ -479,14 +527,14 @@
     get style() { return this[S].style; }
     set style(v) { this[S].style.cssText = v; }
     get styleMap() { return null; }
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     insertRule(text, index = 0) { return insertInto(this, this[S].children, text, index); }
     deleteRule(index) { deleteFrom(this, this[S].children, index); }
   }
   tag(CSSStyleRule, 'CSSStyleRule');
 
   class CSSGroupingRule extends CSSRule {
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     insertRule(text, index = 0) { return insertInto(this, this[S].children, text, index); }
     deleteRule(index) { deleteFrom(this, this[S].children, index); }
   }
@@ -517,15 +565,22 @@
   class CSSLayerStatementRule extends CSSRule { get nameList() { return Object.freeze(this[S].condition.split(',').map((s) => s.trim()).filter(Boolean)); } }
   tag(CSSLayerStatementRule, 'CSSLayerStatementRule');
   class CSSScopeRule extends CSSGroupingRule {
-    get start() { const m = /^\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
-    get end() { const m = /to\s*\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
+    get start() { return this[S].scopeParts ? this[S].scopeParts[0] : null; }
+    get end() { return this[S].scopeParts ? this[S].scopeParts[1] : null; }
   }
   tag(CSSScopeRule, 'CSSScopeRule');
   class CSSStartingStyleRule extends CSSGroupingRule {}
   tag(CSSStartingStyleRule, 'CSSStartingStyleRule');
   class CSSPageRule extends CSSGroupingRule {
     get selectorText() { return this[S].selector; }
-    set selectorText(v) { this[S].selector = String(v).trim(); touch(this); }
+    set selectorText(v) {
+      const text = String(v).trim();
+      // <ident>? followed by page pseudo-classes, no whitespace in between.
+      const m = /^((?:[-\w\u0080-\uffff]|\\.)*)((?::(?:first|left|right|blank))*)$/i.exec(text);
+      if (!m || /^[0-9]/.test(m[1])) return;
+      this[S].selector = m[1] + m[2].toLowerCase();
+      touch(this);
+    }
     get style() { return this[S].style; }
   }
   tag(CSSPageRule, 'CSSPageRule');
@@ -571,11 +626,11 @@
   }
   tag(CSSFontFaceRule, 'CSSFontFaceRule');
   class CSSImportRule extends CSSRule {
-    get href() { const m = /^(?:url\(\s*)?["']?([^"')\s]+)["']?\s*\)?/.exec(this[S].condition); return m ? m[1] : ''; }
-    get media() { return makeMediaList(this[S].condition.replace(/^(?:url\([^)]*\)|"[^"]*"|'[^']*')\s*/, '').replace(/(layer|supports)\([^)]*\)\s*/g, '')); }
+    get href() { return this[S].import.href; }
+    get media() { const st = this[S]; return st.mediaList || (st.mediaList = makeMediaList(st.import.media, () => { st.import.media = st.mediaList.mediaText; touch(this); })); }
     get styleSheet() { return null; }
-    get layerName() { const m = /layer(?:\(([^)]*)\))?/.exec(this[S].condition); return m ? (m[1] || '').trim() : null; }
-    get supportsText() { const m = /supports\(([^)]*)\)/.exec(this[S].condition); return m ? m[1].trim() : null; }
+    get layerName() { return this[S].import.layer; }
+    get supportsText() { return this[S].import.supports; }
   }
   tag(CSSImportRule, 'CSSImportRule');
   class CSSNamespaceRule extends CSSRule {
@@ -598,7 +653,7 @@
   class CSSKeyframesRule extends CSSRule {
     get name() { return this[S].condition; }
     set name(v) { this[S].condition = String(v).trim(); touch(this); }
-    get cssRules() { return makeRuleList(() => this[S].children); }
+    get cssRules() { return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].children)); }
     get length() { return this[S].children.length; }
     appendRule(text) {
       if (this[S]?.type !== TYPES.KEYFRAMES_RULE) throw new TypeError('Illegal invocation');
@@ -905,6 +960,55 @@
   const nonNestedRules = new Set(['charset', 'import', 'namespace', 'font-face', 'keyframes', '-webkit-keyframes', '-moz-keyframes', 'page', 'position-try', 'property', 'counter-style', 'font-feature-values', 'font-palette-values', 'function']);
   const inFunctionBody = (rule) => !!rule && (rule instanceof CSSFunctionRule || rule[S].inFunction);
 
+  // ---- @layer names and @import preludes
+
+  const identSource = '(?:--|-?(?:[A-Za-z_\\u0080-\\uffff]|\\\\[^\\n]))(?:[\\w\\u0080-\\uffff-]|\\\\[^\\n])*';
+  const layerNameRe = new RegExp('^' + identSource + '(?:\\.' + identSource + ')*$');
+  const parseLayerName = (text) => { text = text.trim(); return layerNameRe.test(text) ? text : null; };
+  // `a, b.c` -> ['a', 'b.c']; null when invalid.
+  function parseLayerStatement(text) {
+    const names = text.split(',').map(parseLayerName);
+    return names.every((n) => n !== null) ? names : null;
+  }
+
+  // The index of the parenthesis closing the one at `open` (strings skipped).
+  function matchParen(text, open) {
+    let depth = 0, quote = '';
+    for (let i = open; i < text.length; i++) {
+      const c = text[i];
+      if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth++;
+      else if (c === ')' && --depth === 0) return i;
+    }
+    return -1;
+  }
+
+  // `url("x") layer(a) supports(display: grid) screen` -> its parts, or null.
+  function parseImportPrelude(text) {
+    const m = /^(?:url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"')]*))\s*\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/i.exec(text);
+    if (!m) return null;
+    const href = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]).replace(/\\(.)/g, '$1');
+    let rest = text.slice(m[0].length).trim();
+    let layer = null, supports = null;
+    let lm = /^layer(?![\w(-])/i.exec(rest);
+    if (lm) { layer = ''; rest = rest.slice(lm[0].length).trim(); }
+    else if (/^layer\(/i.test(rest)) {
+      const close = matchParen(rest, 5);
+      const name = close < 0 ? null : parseLayerName(rest.slice(6, close));
+      if (name !== null) { layer = name; rest = rest.slice(close + 1).trim(); }
+    }
+    if (/^supports\(/i.test(rest)) {
+      const close = matchParen(rest, 8);
+      if (close >= 0) { supports = rest.slice(9, close).trim(); rest = rest.slice(close + 1).trim(); }
+    }
+    return { href, layer, supports, media: rest };
+  }
+  const importText = (i) => '@import url("' + i.href.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ') + '")'
+    + (i.layer === null ? '' : i.layer === '' ? ' layer' : ` layer(${i.layer})`)
+    + (i.supports === null ? '' : ` supports(${i.supports})`)
+    + (i.media ? ' ' + i.media : '') + ';';
+
   // Build a rule object from a split chunk.
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
@@ -925,7 +1029,7 @@
       if (insideStyle && (block === null || !nestedGroups.has(name))) return null;
       if (inFunction && (block === null || !functionGroups.has(name))) return null;
       const group = (C, type, kw) => {
-        const rr = newRule(C, type, { ...context, condition: rest });
+        const rr = newRule(C, type, { ...context, condition: kw === 'media' ? N.mediaSerialize(rest) : rest });
         rr[S].children = insideStyle || inFunction || inScopedBlock(rr) ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
         rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
@@ -934,8 +1038,21 @@
         case 'media': r = group(CSSMediaRule, TYPES.MEDIA_RULE, 'media'); break;
         case 'supports': r = group(CSSSupportsRule, TYPES.SUPPORTS_RULE, 'supports'); break;
         case 'container': r = group(CSSContainerRule, 0, 'container'); break;
-        case 'layer': r = group(CSSLayerBlockRule, 0, 'layer'); break;
-        case 'scope': r = group(CSSScopeRule, 0, 'scope'); break;
+        case 'layer': {
+          const name = rest === '' ? '' : parseLayerName(rest);
+          if (name === null) return null;
+          r = group(CSSLayerBlockRule, 0, 'layer');
+          r[S].condition = name;
+          break;
+        }
+        case 'scope': {
+          const parts = N.cssomScope(rest, insideStyle || inScopedBlock(parent));
+          if (!parts) return null;
+          r = group(CSSScopeRule, 0, 'scope');
+          r[S].scopeParts = parts;
+          r[S].condition = (parts[0] === null ? '' : `(${parts[0]})`) + (parts[1] === null ? '' : `${parts[0] === null ? '' : ' '}to (${parts[1]})`);
+          break;
+        }
         case 'starting-style': r = group(CSSStartingStyleRule, 0, 'starting-style'); break;
         case 'document': case '-moz-document': r = group(CSSGroupingRule, 0, name); break;
         case 'function': {
@@ -973,12 +1090,12 @@
         case 'font-face':
           r = newRule(CSSFontFaceRule, TYPES.FONT_FACE_RULE, {});
           r[S].style = makeDecl(r, block, undefined, null, 'face');
-          r[S].text = () => `@font-face { ${r[S].style.cssText} }`;
+          r[S].text = () => `@font-face ${braced(r[S].style.cssText)}`;
           break;
         case 'page': {
           r = newRule(CSSPageRule, TYPES.PAGE_RULE, { selector: rest });
           r[S].style = makeDecl(r, block);
-          r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}{ ${r[S].style.cssText} }`;
+          r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}${braced(r[S].style.cssText)}`;
           break;
         }
         case 'property': {
@@ -1020,10 +1137,13 @@
           };
           break;
         }
-        case 'import;':
-          r = newRule(CSSImportRule, TYPES.IMPORT_RULE, { condition: rest });
-          r[S].text = () => `@import ${r[S].condition};`;
+        case 'import;': {
+          const info = parseImportPrelude(rest);
+          if (!info) return null;
+          r = newRule(CSSImportRule, TYPES.IMPORT_RULE, { condition: rest, import: info });
+          r[S].text = () => importText(r[S].import);
           break;
+        }
         case 'namespace;':
           {
             const namespace = N.cssomNamespace(rest);
@@ -1032,10 +1152,13 @@
           }
           r[S].text = () => `@namespace ${r[S].condition};`;
           break;
-        case 'layer;':
-          r = newRule(CSSLayerStatementRule, 0, { condition: rest });
+        case 'layer;': {
+          const names = parseLayerStatement(rest);
+          if (!names || insideStyle) return null;
+          r = newRule(CSSLayerStatementRule, 0, { condition: names.join(', ') });
           r[S].text = () => `@layer ${r[S].condition};`;
           break;
+        }
         case 'charset;':
           return null;
         default:
@@ -1151,6 +1274,13 @@
       if (rule instanceof CSSStyleRule && !insideStyle && !N.cssomValidSelector(rule[S].selector, false, rule[S].selector.includes('|') ? selectorNamespaces(rule) : '', true)) rule = null;
     }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
+    if (owner instanceof CSSStyleSheet) {
+      // @import (and @charset, @layer statements) lead a sheet: nothing
+      // else may precede an @import.
+      const leading = (r) => r instanceof CSSImportRule || r instanceof CSSLayerStatementRule;
+      if (rule instanceof CSSImportRule && list.slice(0, index).some((r) => !leading(r))) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+      if (!leading(rule) && list.slice(index).some((r) => r instanceof CSSImportRule)) throw domError("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to insert the rule.", 'HierarchyRequestError');
+    }
     if (owner instanceof CSSStyleSheet && rule instanceof CSSImportRule && owner[S].constructed) throw domError("Can't insert @import rules into a constructed stylesheet.", 'SyntaxError');
     list.splice(index, 0, rule);
     if (rule instanceof CSSNamespaceRule && sheet) sheet[S].nsEpoch = (sheet[S].nsEpoch || 0) + 1;
@@ -1158,10 +1288,21 @@
     return index;
   }
 
+  // A rule that left its sheet no longer has a parent sheet (nor do its
+  // nested rules).
+  function detachRule(rule, nested) {
+    const st = rule[S];
+    if (!st) return;
+    st.sheet = null;
+    if (!nested) st.parentRule = null;
+    if (Array.isArray(st.children)) for (const c of st.children) detachRule(c, true);
+  }
+
   function deleteFrom(owner, list, index) {
     index = Number(index) >>> 0;
     if (index >= list.length) throw domError(`Failed to execute 'deleteRule': The index provided (${index}) is larger than the maximum index (${list.length - 1}).`, 'IndexSizeError');
     const [gone] = list.splice(index, 1);
+    if (gone) detachRule(gone);
     if (gone instanceof CSSNamespaceRule && owner instanceof CSSStyleSheet) owner[S].nsEpoch = (owner[S].nsEpoch || 0) + 1;
     if (owner instanceof CSSStyleSheet) sheetChanged(owner); else touch(owner);
   }
@@ -1198,11 +1339,17 @@
       return self;
     }
     get ownerRule() { return null; }
-    get cssRules() { ensureLoaded(this); return makeRuleList(() => this[S].rules); }
+    get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
-    insertRule(text, index = 0) { ensureLoaded(this); return insertInto(this, this[S].rules, text, index); }
-    deleteRule(index) { ensureLoaded(this); deleteFrom(this, this[S].rules, index); }
-    addRule(selector = 'undefined', style = 'undefined', index) {
+    insertRule(text, index = 0) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
+      ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
+    }
+    deleteRule(index) {
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
+      ensureLoaded(this); deleteFrom(this, this[S].rules, index);
+    }
+    addRule(selector = 'undefined', style = '', index) {
       ensureLoaded(this);
       if (index === undefined) index = this[S].rules.length;
       insertInto(this, this[S].rules, `${selector} { ${style} }`, index);
@@ -1217,8 +1364,14 @@
       if (!this[S].constructed) throw domError("Failed to execute 'replaceSync' on 'CSSStyleSheet': Can't call replaceSync on non-constructed CSSStyleSheets.", 'NotAllowedError');
       // @import rules are ignored in constructed sheets.
       // Parsed lazily (cssRules / insertRule); the style engine gets the text.
+      for (const old of this[S].rules) detachRule(old);
       this[S].rules = [];
-      this[S].source = String(text);
+      text = String(text);
+      if (/@import/i.test(text)) {
+        text = splitRules(text).filter((c) => !/^@import\b/i.test(c.prelude.trim()))
+          .map((c) => (c.block === null ? `${c.prelude};` : `${c.prelude} { ${c.block} }`)).join('\n');
+      }
+      this[S].source = text;
       this[S].loaded = false;
       sheetChanged(this);
     }
@@ -1444,6 +1597,7 @@
     return new Proxy(rec, {
       set(t, k, v) {
         if (isDigits(k) && !(v instanceof CSSStyleSheet)) throw new TypeError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Failed to convert value to 'CSSStyleSheet'.");
+        if (isDigits(k) && !v[S].constructed) throw domError("Failed to set an indexed property on 'ObservableArray<CSSStyleSheet>': Can't adopt non-constructed stylesheets.", 'NotAllowedError');
         const old = t[k];
         t[k] = v;
         if (old instanceof CSSStyleSheet && !t.includes(old)) old[S].adopters.delete(target);
@@ -1474,6 +1628,13 @@
       get() { return adoptedArray(this); },
       set(v) { setAdopted(this, v); },
       configurable: true, enumerable: true,
+    });
+  }
+
+  // CSSStyleDeclaration is iterable over its property names.
+  if (g.CSSStyleDeclaration && !g.CSSStyleDeclaration.prototype[Symbol.iterator]) {
+    hidden(g.CSSStyleDeclaration.prototype, Symbol.iterator, function* values() {
+      for (let i = 0; i < this.length; i++) yield this.item(i);
     });
   }
 

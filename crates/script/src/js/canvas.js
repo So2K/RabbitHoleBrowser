@@ -553,9 +553,15 @@
     pendingFlush.add(s);
     if (!flushQueued) { flushQueued = true; queueMicrotask(flushCanvases); }
   }
+  // A canvas whose document is gone (its frame was removed or navigated
+  // away) is no longer a node of any live document: it is not connected,
+  // and presenting it is skipped instead of throwing from a microtask.
+  function ownerConnected(owner) {
+    try { return owner.isConnected; } catch (e) { return false; }
+  }
   function flushCanvases() {
     flushQueued = false;
-    for (const s of pendingFlush) if (s.owner.isConnected) {
+    for (const s of pendingFlush) if (ownerConnected(s.owner)) {
       N.canvasPresent(s.id, s.owner, s.colorSpace);
       if (s.mode === 'webgl') N.webglSurfacePresented(s);
     }
@@ -735,7 +741,7 @@
     measureText(text) {
       const sp = spacingPx(this[S].state);
       resolveDirection(this);
-      const r = N.canvasMeasureText(String(text), this[S].state.font, sp[0], sp[1]);
+      const r = N.canvasMeasureText(String(text), this[S].state.font, sp[0], sp[1], this[S].state.fontKerning === 'none' ? 1 : 0);
       const tm = Object.create(TextMetrics.prototype);
       const align = alignOffset(this[S].state, r.width);
       const base = baselineOffset(this[S].state.textBaseline, r);
@@ -787,6 +793,47 @@
     if (!m || !Number.isFinite(+m[1])) return null;
     return String(+m[1]) + m[2].toLowerCase();
   }
+  // ctx.filter: a CSS <filter-value-list> ('none' or functions and url()
+  // references). Validated and stored in canonical spacing; an invalid
+  // value is ignored. The list is not applied to drawing yet.
+  const F_NUM = '[+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+  const F_LEN = '(?:[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?(?:px|em|rem|ex|rex|ch|rch|ic|ric|cap|rcap|lh|rlh|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax)|0)';
+  const F_ARGS = {
+    blur: new RegExp('^(?:[+]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?(?:px|em|rem|ex|rex|ch|rch|ic|ric|cap|rcap|lh|rlh|cm|mm|q|in|pt|pc|vw|vh|vi|vb|vmin|vmax)|[+]?0(?:\\.0*)?)?$', 'i'),
+    amount: new RegExp('^(?:' + F_NUM + '%?)?$', 'i'),
+    hue: /^(?:[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?(?:deg|grad|rad|turn)|[+-]?0(?:\.0*)?)?$/i,
+  };
+  const F_AMOUNT = new Set(['brightness', 'contrast', 'grayscale', 'invert', 'opacity', 'saturate', 'sepia']);
+  const F_TOKEN = /\s*(?:([a-zA-Z-]+)\(((?:[^()]|\([^()]*\))*)\)|(\S+))\s*/y;
+  function parseFilter(text) {
+    const src = String(text).trim();
+    if (src.toLowerCase() === 'none') return 'none';
+    if (src === '') return null;
+    const parts = [];
+    F_TOKEN.lastIndex = 0;
+    let pos = 0;
+    while (pos < src.length) {
+      F_TOKEN.lastIndex = pos;
+      const m = F_TOKEN.exec(src);
+      if (!m || m[3] !== undefined) return null;
+      pos = F_TOKEN.lastIndex;
+      const name = m[1].toLowerCase(), args = m[2].trim().replace(/\s+/g, ' ');
+      if (name === 'blur') { if (!F_ARGS.blur.test(args)) return null; }
+      else if (F_AMOUNT.has(name)) { if (!F_ARGS.amount.test(args)) return null; }
+      else if (name === 'hue-rotate') { if (!F_ARGS.hue.test(args)) return null; }
+      else if (name === 'drop-shadow') {
+        const toks = args.replace(/\([^()]*\)/g, (x) => x.replace(/ /g, '')).split(' ').filter(Boolean);
+        const lens = toks.filter((t) => new RegExp('^' + F_LEN + '$', 'i').test(t));
+        const rest = toks.filter((t) => !new RegExp('^' + F_LEN + '$', 'i').test(t));
+        if (lens.length < 2 || lens.length > 3 || rest.length > 1 || toks.indexOf(lens[0]) > 2) return null;
+        if (rest.length && !(g.CSS && g.CSS.supports && g.CSS.supports('color', rest[0]))) return null;
+      }
+      else if (name === 'url') { if (!/^(?:"[^"]*"|'[^']*'|[^"'\s]*)$/.test(args)) return null; }
+      else return null;
+      parts.push(name + '(' + args + ')');
+    }
+    return parts.join(' ');
+  }
   const NO_SPACING = [0, 0];
   const FONT_PX = /(\d*\.?\d+(?:e[+-]?\d+)?)px/;
   function spacingPx(st) {
@@ -833,7 +880,7 @@
     const st = ctx[S].state, sf = surf(ctx);
     resolveDirection(ctx);
     const sp = spacingPx(st);
-    const r = N.canvasMeasureText(text, st.font, sp[0], sp[1]);
+    const r = N.canvasMeasureText(text, st.font, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
     let m = st.m;
     if (maxWidth !== undefined && r.width > maxWidth && maxWidth > 0) {
       // Condense horizontally to fit.
@@ -842,7 +889,7 @@
     }
     const tx = x - alignOffset(st, r.width), ty = y + baselineOffset(st.textBaseline, r);
     const paint = stroke ? paintOf(st.strokeStyle, st.stroke) : paintOf(st.fillStyle, st.fill);
-    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1]);
+    N.canvasFillText(sf.id, text, tx, ty, st.font, paint, F64(m), params(ctx), stroke ? st.lineWidth : 0, sp[0], sp[1], st.fontKerning === 'none' ? 1 : 0);
     markDirty(sf);
   }
   // Serialized fonts by source text; false: the size is relative.
@@ -861,6 +908,7 @@
         if (k === 'lineDashOffset' || k === 'shadowOffsetX' || k === 'shadowOffsetY') { v = +v; if (isFinite(v)) st[k] = v; return; }
         if (k === 'imageSmoothingEnabled') { st[k] = !!v; return; }
         if (k === 'shadowColor') { const e = contextColor(this, v); if (e) { st[k] = e[0]; st.shadow = e[1]; } return; }
+        if (k === 'filter') { const f = parseFilter(v); if (f !== null) st[k] = f; return; }
         if (k === 'letterSpacing' || k === 'wordSpacing') { const p = parseSpacing(v); if (p !== null) st[k] = p; return; }
         if (k === 'font') {
           // Stored as the serialized computed font: relative sizes resolve

@@ -959,6 +959,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomRegisteredSyntax", 1, crate::cssom::cssom_registered_syntax);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);
+    realm.define_method(o, "cssomScope", 2, crate::cssom::cssom_scope);
     realm.define_method(o, "cssomKeyframeSelector", 1, crate::cssom::cssom_keyframe_selector);
     realm.define_method(o, "cssomNamespace", 1, crate::cssom::cssom_namespace);
     realm.define_method(o, "cssomValidSelector", 3, crate::cssom::cssom_valid_selector);
@@ -986,6 +987,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingDocumentIdentity", 2, editing_document_identity);
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
+    realm.define_method(o, "mediaList", 1, crate::cssom::media_list_native);
+    realm.define_method(o, "mediaSerialize", 1, crate::cssom::media_serialize_native);
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
     realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);

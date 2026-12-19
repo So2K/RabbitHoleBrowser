@@ -679,8 +679,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             style.text_autospace = !kws.iter().any(|k| k == "no-autospace");
         }
         "text-wrap-style" => match values::ident(c0).as_deref() {
-            Some("balance") => style.text_wrap_balance = true,
-            Some("auto" | "stable" | "pretty") => style.text_wrap_balance = false,
+            Some("auto") => style.text_wrap_style = 0,
+            Some("balance") => style.text_wrap_style = 1,
+            Some("stable") => style.text_wrap_style = 2,
+            Some("pretty") => style.text_wrap_style = 3,
             _ => return true,
         },
         "font-synthesis" => {
@@ -740,19 +742,14 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         },
         "white-space-collapse" => {
             if let Some(kw) = values::ident(c0) {
-                style.white_space = match kw.as_str() {
-                    "collapse" => {
-                        if style.white_space == WhiteSpace::Nowrap {
-                            WhiteSpace::Nowrap
-                        } else {
-                            WhiteSpace::Normal
-                        }
-                    }
-                    "preserve" => WhiteSpace::PreWrap,
-                    "break-spaces" => WhiteSpace::BreakSpaces,
-                    "preserve-breaks" => WhiteSpace::PreLine,
+                let collapse = match kw.as_str() {
+                    "collapse" => 0,
+                    "preserve" => 1,
+                    "preserve-breaks" => 2,
+                    "break-spaces" => 3,
                     _ => return true,
                 };
+                style.set_white_space_parts(Some(collapse), None);
             }
         }
         "hyphens" => {

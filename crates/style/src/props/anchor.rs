@@ -121,6 +121,23 @@ mod tests {
             assert_eq!(value.to_css(true),computed);
         }
     }
+
+    #[test]
+    fn position_visibility_takes_always_or_a_set_of_keywords() {
+        let parse = |s| PositionVisibility::parse(&components(&Tokenizer::tokenize(s)));
+        for bad in ["","none","always no-overflow","no-overflow no-overflow","anchors-visible,no-overflow","1px"] {
+            assert!(parse(bad).is_none(),"{bad}");
+        }
+        for (text,css) in [
+            ("always","always"),("anchors-visible","anchors-visible"),("no-overflow","no-overflow"),
+            ("no-overflow anchors-visible","anchors-visible no-overflow"),
+            ("anchors-valid no-overflow anchors-visible","anchors-valid anchors-visible no-overflow"),
+        ] {
+            assert_eq!(parse(text).expect(text).css(),css);
+        }
+        assert_eq!(PositionVisibility::default().css(),"anchors-visible");
+    }
+
 }
 
 /// One physical axis in the nine-cell position-area grid.
@@ -240,6 +257,49 @@ impl TryOrder {
     pub fn shorthand_css(self, options: &[TryOption], computed: bool) -> String {
         let list = TryOption::list_css(options,computed);
         if self == Self::Normal { list } else { format!("{} {list}",self.css()) }
+    }
+}
+
+/// `position-visibility`: `always`, or a combination of `anchors-visible`
+/// (hide the box while its default anchor is clipped away or hidden) and
+/// `no-overflow` (hide it while it overflows its inset-modified containing
+/// block). The initial value is `anchors-visible`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PositionVisibility { pub anchors_visible: bool, pub no_overflow: bool, pub anchors_valid: bool }
+
+impl Default for PositionVisibility {
+    fn default() -> Self { Self { anchors_visible: true, no_overflow: false, anchors_valid: false } }
+}
+
+impl PositionVisibility {
+    pub const ALWAYS: Self = Self { anchors_visible: false, no_overflow: false, anchors_valid: false };
+
+    pub fn parse(parts: &[&[Token]]) -> Option<Self> {
+        let mut result = Self::ALWAYS;
+        let mut always = false;
+        let mut seen = 0;
+        for part in parts {
+            let word = crate::values::ident(part)?;
+            match word.as_str() {
+                "always" => always = true,
+                "anchors-visible" if !result.anchors_visible => result.anchors_visible = true,
+                "anchors-valid" | "anchor-valid" if !result.anchors_valid => result.anchors_valid = true,
+                "no-overflow" if !result.no_overflow => result.no_overflow = true,
+                _ => return None,
+            }
+            seen += 1;
+        }
+        if always { return (seen == 1).then_some(Self::ALWAYS); }
+        (seen > 0).then_some(result)
+    }
+
+    pub fn css(self) -> &'static str {
+        match (self.anchors_valid,self.anchors_visible,self.no_overflow) {
+            (false,false,false) => "always", (false,true,false) => "anchors-visible",
+            (false,false,true) => "no-overflow", (false,true,true) => "anchors-visible no-overflow",
+            (true,false,false) => "anchors-valid", (true,true,false) => "anchors-valid anchors-visible",
+            (true,false,true) => "anchors-valid no-overflow", (true,true,true) => "anchors-valid anchors-visible no-overflow",
+        }
     }
 }
 

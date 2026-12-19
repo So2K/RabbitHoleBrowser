@@ -90,6 +90,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             let (x, y) = (overscroll(s.overscroll_x), overscroll(s.overscroll_y));
             if x == y { x } else { format!("{x} {y}") }
         }
+        "box-decoration-break" | "-webkit-box-decoration-break" => if s.box_decoration_clone { "clone" } else { "slice" }.into(),
         "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
         "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
@@ -126,7 +127,18 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
         "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
-        "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
+        "text-wrap-style" => ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto").into(),
+        "text-wrap-mode" => if s.ws_nowrap { "nowrap" } else { "wrap" }.into(),
+        "text-wrap" => {
+            let style = ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto");
+            match (s.ws_nowrap, style) {
+                (false, "auto") => "wrap".into(),
+                (true, "auto") => "nowrap".into(),
+                (false, style) => style.into(),
+                (true, style) => format!("nowrap {style}"),
+            }
+        }
+        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;

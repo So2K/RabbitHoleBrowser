@@ -567,6 +567,32 @@ fn stacking_context_detection() {
 }
 
 #[test]
+fn will_change_creates_contexts_and_containing_blocks() {
+    for name in ["translate", "rotate", "scale", "perspective", "transform-style", "view-transition-name", "position", "clip-path", "mask", "mix-blend-mode", "opacity", "contain"] {
+        assert!(one(&format!("will-change: {name}")).is_stacking_context(), "{name}");
+    }
+    assert!(!one("will-change: height").is_stacking_context());
+    assert!(!one("will-change: scroll-position, contents").is_stacking_context());
+    for name in ["filter", "backdrop-filter", "transform", "perspective", "contain", "translate"] {
+        assert!(one(&format!("will-change: {name}")).establishes_fixed_containing_block(), "{name}");
+    }
+    assert!(!one("will-change: opacity").establishes_fixed_containing_block());
+    // `position` contains absolute boxes only.
+    let s = one("will-change: position");
+    assert!(!s.establishes_fixed_containing_block() && s.establishes_abs_containing_block());
+    assert!(one("will-change: opacity, filter").establishes_fixed_containing_block());
+    // z-index needs a positioned box or a flex or grid item.
+    assert!(!one("will-change: z-index").is_stacking_context());
+    assert!(one("position: relative; will-change: z-index").is_stacking_context());
+    let (doc, t) = styled("<div><p>x</p></div>", "div { display: flex } p { will-change: z-index }");
+    assert!(style_of(&doc, &t, "p").is_stacking_context());
+    // The root's filter belongs to the viewport.
+    let (doc, t) = styled("<p>x</p>", "html { will-change: filter }");
+    let root = doc.find_element("html").unwrap();
+    assert!(!t.get(root).unwrap().establishes_fixed_containing_block());
+}
+
+#[test]
 fn wikipedia_grid_template_shorthand_and_areas() {
     let html = r#"<div class="inner"><div class="notice">n</div><div class="content">c</div></div>"#;
     let css = ".inner{display:grid;column-gap:24px;grid-template:min-content 1fr min-content / 12.25rem minmax(0,1fr);grid-template-areas:'siteNotice siteNotice' 'columnStart pageContent' 'footer footer'} .content{grid-area:pageContent} .notice{grid-area:siteNotice}";
@@ -1141,7 +1167,7 @@ fn supports_declaration_validation() {
         ("contain", "paint"), ("content-visibility", "auto"), ("container-type", "inline-size"), ("will-change", "transform"),
         ("touch-action", "none"), ("user-select", "none"), ("-webkit-user-select", "none"), ("appearance", "none"),
         ("scroll-behavior", "smooth"), ("overscroll-behavior", "contain"), ("accent-color", "red"), ("color-scheme", "dark"),
-        ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
+        ("box-decoration-break", "clone"), ("-webkit-box-decoration-break", "slice"), ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
         ("overflow-wrap", "anywhere"), ("text-wrap", "balance"), ("tab-size", "4"), ("caret-color", "red"), ("cursor", "pointer"),
         ("outline", "none"), ("outline-offset", "2px"), ("list-style", "none"), ("counter-reset", "x"), ("content", "'x'"),
         ("quotes", "none"), ("vertical-align", "middle"), ("z-index", "auto"), ("overflow", "clip"), ("visibility", "visible"),
@@ -1175,6 +1201,29 @@ fn gradients_of_css4_colors_default_to_oklab() {
     let oklab = crate::ColorInterp { space: crate::InterpSpace::Oklab, hue: crate::HueMethod::Shorter };
     assert_eq!(interp("background-image: linear-gradient(red, oklch(50% 0.1 30))"), (oklab, true));
     assert_eq!(interp("background-image: linear-gradient(in srgb, red, color(srgb 0 0 1))").0, crate::ColorInterp::default());
+}
+
+#[test]
+fn nested_layers_rank_below_the_rules_of_their_parent() {
+    let green = rabbithole_gfx::Color::rgb(0, 128, 0);
+    let bg = |css: &str| {
+        let (doc, t) = styled("<p>x</p>", css);
+        style_of(&doc, &t, "p").background_color
+    };
+    // The outer layer's own rules beat a later nested layer.
+    assert_eq!(bg("@layer { p { background-color: green } @layer { p { background-color: red } } }"), green);
+    assert_eq!(bg("@layer { @layer { p { background-color: red } } p { background-color: green } }"), green);
+    // An earlier-declared layer loses to a later one, whatever the nesting.
+    assert_eq!(bg("@layer a.b { p { background-color: red } } @layer a { p { background-color: green } }"), green);
+    assert_eq!(bg("@layer a { p { background-color: red } } @layer b.c { p { background-color: green } }"), green);
+    // Invalid layer names drop the rule.
+    assert_eq!(bg("@layer 123 { p { background-color: red } } p { background-color: green }"), green);
+}
+
+#[test]
+fn registered_properties_follow_layer_precedence() {
+    let (doc, t) = styled("<p>x</p>", "@property --x { syntax: '<color>'; inherits: false; initial-value: green } @layer a { @property --x { syntax: '<color>'; inherits: false; initial-value: red } } p { background-color: var(--x) }");
+    assert_eq!(style_of(&doc, &t, "p").background_color, rabbithole_gfx::Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -1495,6 +1544,19 @@ fn incremental_restyle_resolves_rem_against_unchanged_root_font_size() {
 }
 
 #[test]
+fn box_decoration_break_parses_both_spellings() {
+    assert!(one("box-decoration-break: clone").box_decoration_clone);
+    assert!(one("-webkit-box-decoration-break: clone").box_decoration_clone);
+    assert!(!one("box-decoration-break: slice").box_decoration_clone);
+    assert!(!one("box-decoration-break: clone; box-decoration-break: bogus; box-decoration-break: slice").box_decoration_clone);
+    assert!(one("box-decoration-break: clone; box-decoration-break: bogus").box_decoration_clone);
+    // Not inherited.
+    let (doc, tree) = styled("<div><p>x</p></div>", "div {box-decoration-break: clone}");
+    assert!(style_of(&doc, &tree, "div").box_decoration_clone);
+    assert!(!style_of(&doc, &tree, "p").box_decoration_clone);
+}
+
+#[test]
 fn overflow_anchor_is_a_reset_property() {
     let (doc, tree) = styled("<div><p>x</p></div><section>y</section>", "div {overflow-anchor: none} section {overflow-anchor: none; overflow-anchor: bogus}");
     assert!(style_of(&doc, &tree, "div").overflow_anchor_none);
@@ -1663,4 +1725,110 @@ fn palette_mix_serializes_normalized_percentages() {
     assert_eq!(css("palette-mix(in srgb, dark 100%)", false).as_deref(), Some("palette-mix(in srgb, dark)"));
     assert_eq!(css("palette-mix(in oklab, dark -10%, light)", false), None);
     assert_eq!(css("palette-mix(in oklab dark, light)", false), None);
+}
+
+#[test]
+fn legacy_webkit_aliases_cascade_as_the_standard_property() {
+    let s = one("-webkit-padding-before: 3px; -webkit-padding-end: 4px; -webkit-margin-start: 5px; -webkit-margin-after: 6px");
+    assert_eq!(s.padding.top, Length::Px(3.0));
+    assert_eq!(s.padding.right, Length::Px(4.0));
+    assert_eq!(s.margin.left, Length::Px(5.0));
+    assert_eq!(s.margin.bottom, Length::Px(6.0));
+    let s = one("-webkit-border-before: 2px solid red; -webkit-border-start-width: 7px; -webkit-border-start-style: dashed");
+    assert_eq!(s.border_width.top, 2.0);
+    assert_eq!(s.border_width.left, 7.0);
+    assert_eq!(s.border_style.left, BorderStyle::Dashed);
+    let s = one("display: flex; -webkit-flex-direction: column; -webkit-column-gap: 9px; -webkit-logical-width: 30px; -webkit-max-logical-height: 40px");
+    assert_eq!(s.flex_direction, FlexDirection::Column);
+    assert_eq!(s.column_gap, Length::Px(9.0));
+    assert_eq!(s.width, Length::Px(30.0));
+    assert_eq!(s.max_height, Length::Px(40.0));
+}
+
+#[test]
+fn text_wrap_longhands_and_white_space_pairs() {
+    let s = one("text-wrap: pretty");
+    assert_eq!(s.text_wrap_style, 3);
+    assert!(!s.ws_nowrap);
+    let s = one("text-wrap: nowrap balance");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap, s.white_space), (1, true, WhiteSpace::Nowrap));
+    // The shorthand resets what it does not name.
+    let s = one("text-wrap-style: stable; text-wrap-mode: nowrap; text-wrap: wrap");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap), (0, false));
+    let s = one("text-wrap: bogus");
+    assert_eq!(s.text_wrap_style, 0);
+    // The collapse and wrap axes are independent, whatever the order.
+    let s = one("text-wrap-mode: nowrap; white-space-collapse: preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: pre; text-wrap-mode: wrap");
+    assert_eq!(s.white_space, WhiteSpace::PreWrap);
+    let s = one("white-space: wrap");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    let s = one("white-space: preserve nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: nowrap preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: break-spaces");
+    assert_eq!((s.ws_collapse, s.ws_nowrap), (3, false));
+    let s = one("white-space: collapse");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    // Invalid pairs are ignored.
+    let s = one("white-space: pre; white-space: preserve preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: pre; white-space: normal nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let (doc, t) = styled("<div style='white-space: pre-line'><span>x</span></div>", "span { white-space-collapse: inherit } div { text-wrap-mode: nowrap }");
+    let span = doc.find_element("span").unwrap();
+    assert_eq!(t.get(span).unwrap().ws_collapse, 2);
+}
+
+#[test]
+fn display_multi_keyword_values_compute_canonically() {
+    let t = |v: &str| one(&format!("display: {v}"));
+    assert_eq!(t("block flow").display, Display::Block);
+    assert_eq!(t("inline flow-root").display, Display::InlineBlock);
+    assert_eq!(t("flex inline").display, Display::InlineFlex);
+    assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
+    assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
+    assert_eq!(t("run-in flex").display, Display::Flex);
+    // Invalid combinations leave the UA value (block).
+    assert_eq!(t("grid inline-grid").display, Display::Block);
+    assert_eq!(t("flex list-item").display, Display::Block);
+    assert_eq!(t("block block").display, Display::Block);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+}
+
+#[test]
+fn easing_functions_have_canonical_text() {
+    let spec = |v: &str| crate::props::misc::timing_list_specified(&rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(spec("steps(2, end)").as_deref(), Some("steps(2)"));
+    assert_eq!(spec("step-start").as_deref(), Some("steps(1, start)"));
+    assert_eq!(spec("steps(0, end)"), None);
+    assert_eq!(spec("steps(1, jump-none)"), None);
+    assert_eq!(spec("cubic-bezier(0.5, 0.1, 1.1, 0.9)"), None);
+    assert_eq!(spec("linear(0% 0, 100% 1)").as_deref(), Some("linear(0 0%, 1 100%)"));
+    assert_eq!(spec("linear(0)"), None);
+    assert_eq!(spec("linear(0%, 100%)"), None);
+    let s = one("animation-timing-function: linear(-10 -10%, -5 -5%, 0, 5, 10)");
+    assert_eq!(s.animations[0].timing, "linear(-10 -10%, -5 -5%, 0 30%, 5 65%, 10 100%)");
+}
+
+#[test]
+fn custom_property_cycles_spare_the_variables_that_only_reach_them() {
+    let (doc, t) = styled(
+        "<div>x</div>",
+        "div { --x: var(--y, valid); --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--c, cycle); --c: var(--a, cycle); \
+         width: 30px; width: var(--q) }",
+    );
+    let s = style_of(&doc, &t, "div");
+    // `--a` is in a cycle, so `--y` takes its fallback.
+    let (doc, t) = styled("<div>x</div>", "div { --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--a, cycle); width: var(--y) }");
+    assert_eq!(style_of(&doc, &t, "div").width, Length::Px(7.0));
+    // A declaration invalid at computed-value time computes as unset, not as the earlier one.
+    assert_eq!(s.width, Length::Auto);
 }
