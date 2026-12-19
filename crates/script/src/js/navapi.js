@@ -976,6 +976,7 @@
   // ---------------------------------------------------------------- Wake Lock
   if (NavProto && isWindow && secure) {
     const sentinels = new Set();
+    const hidden = () => { if (g.document.visibilityState !== 'visible') for (const s of Array.from(sentinels)) releaseSentinel(s); };
     class WakeLockSentinel extends g.EventTarget {
       constructor() { super(); ILLEGAL(); }
     }
@@ -985,6 +986,7 @@
       if (s[S].released) return;
       s[S].released = true;
       sentinels.delete(s);
+      if (!sentinels.size) g.document.removeEventListener('visibilitychange', hidden);
       s.dispatchEvent(new g.Event('release'));
     };
     op(WakeLockSentinel.prototype, 'release', 0, function () { releaseSentinel(this); return Promise.resolve(); }, (o) => o !== null && typeof o === 'object' && S in o && 'released' in o[S], true);
@@ -1000,6 +1002,8 @@
       const state = N.permissionOverride('screen-wake-lock') || 'denied';
       if (state !== 'granted') return Promise.reject(domError('Wake Lock permission request denied.', 'NotAllowedError'));
       const s = make(WakeLockSentinel, { released: false, type });
+      // Only a live lock requires a visibilitychange callback on unload.
+      if (!sentinels.size) g.document.addEventListener('visibilitychange', hidden);
       sentinels.add(s);
       return Promise.resolve(s);
     }, (o) => o !== null && typeof o === 'object' && S in o && o[S].wakeLock === true, true);
@@ -1008,7 +1012,5 @@
     define('WakeLockSentinel', WakeLockSentinel);
     const wakeLock = make(WakeLock, { wakeLock: true });
     getter(NavProto, 'wakeLock', function () { return wakeLock; }, navBrand);
-    // Locks do not survive the document being hidden.
-    g.document.addEventListener('visibilitychange', () => { if (g.document.visibilityState !== 'visible') for (const s of Array.from(sentinels)) releaseSentinel(s); });
   }
 })();

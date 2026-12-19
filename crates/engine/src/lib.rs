@@ -2231,6 +2231,8 @@ pub struct Page {
     pub frame_depth: u32,
     /// Created only if another realm accesses this frame's DOM.
     frame_document_handle: Option<rabbithole_script::FrameDocument>,
+    /// A frame retired while waiting to run pagehide and unload.
+    unload_arena: Option<UnloadArena>,
     /// `window.name` from the hosting iframe's `name` attribute.
     pub frame_name: Option<String>,
     /// Inherited origin (about:blank / srcdoc frames).
@@ -2260,13 +2262,23 @@ pub struct Page {
     pub(crate) csp_style_reported: HashSet<(NodeId, u64)>,
 }
 
-impl Drop for Page {
-    fn drop(&mut self) {
+enum UnloadArena {
+    Queued(rabbithole_script::AuxiliaryDocument),
+    Running(rabbithole_script::AuxiliaryDocument),
+}
+
+impl Page {
+    /// Retire the document when it leaves its frame, even when unloading
+    /// scripts must wait for the caller to finish. Retained wrappers can
+    /// immediately use the old DOM, including nodes adopted by the caller.
+    fn retire_document(&mut self) -> Option<rabbithole_script::AuxiliaryDocument> {
         if self.frame_depth != 0 {
             self.doc.retire_frame_document();
         }
-        if let Some(handle) = self.frame_document_handle.take() {
-            handle.retire(&mut self.doc, self.url.to_string(), self.base_url.to_string());
+        // Keep this handle while handlers run so wrappers created during
+        // unload share the same arena as previously retained wrappers.
+        if let Some(handle) = &self.frame_document_handle {
+            return handle.retire(&mut self.doc, self.url.to_string(), self.base_url.to_string());
         }
         // Same-origin frames share an agent: other realms may still hold
         // this document's nodes. Its realm keeps the document for them.
@@ -2275,7 +2287,18 @@ impl Drop for Page {
             if self.doc.fallback_base.is_none() && self.url.scheme == "about" {
                 self.doc.fallback_base = Some(self.base_url.to_string());
             }
-            host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
+            return host.retire_document(std::mem::replace(&mut self.doc, Document::new()));
+        }
+        None
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        match self.unload_arena.take() {
+            Some(UnloadArena::Running(arena)) => arena.swap_for_unload(&mut self.doc),
+            Some(UnloadArena::Queued(_)) => {}
+            None => { self.retire_document(); }
         }
         // The passive parts (nodes, styles, layout, display list) are freed
         // later in slices when the embedder asked for it.
@@ -2689,6 +2712,7 @@ impl Engine {
             frame_id: frame.as_ref().map(|f| f.id).unwrap_or_else(frames::new_frame_id),
             frame_depth: frame.as_ref().map(|f| f.depth).unwrap_or(0),
             frame_document_handle: None,
+            unload_arena: None,
             frame_name: frame.as_ref().and_then(|f| f.name.clone()),
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),

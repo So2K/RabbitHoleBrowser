@@ -531,11 +531,11 @@ impl ScriptHost {
     /// away) while other realms of the agent may still hold its nodes:
     /// keep it for them, outside any browsing context. No-op for a realm
     /// alone in its agent.
-    pub fn retire_document(&mut self, mut doc: Document) {
+    pub fn retire_document(&mut self, mut doc: Document) -> Option<AuxiliaryDocument> {
         if !self.shares_agent() {
-            return;
+            return None;
         }
-        let Some(table) = agent::table_mut(self.agent.realm_mut()) else { return };
+        let table = agent::table_mut(self.agent.realm_mut())?;
         let identity = doc.live_point_identity();
         let document = AuxiliaryDocument::from(doc);
         if let Some(e) = table.entries.get_mut(self.index as usize).and_then(Option::as_mut) {
@@ -545,6 +545,7 @@ impl ScriptHost {
         for entry in table.entries.iter().flatten() {
             entry.template_frames.borrow_mut().retire(&identity, &document);
         }
+        Some(document)
     }
 
     /// Is this host's realm sharing its agent with other realms?
@@ -779,6 +780,12 @@ impl ScriptHost {
                         eprintln!("[rabbithole] service_worker.js failed: {}", realm.error_to_string(&e));
                     }
                 }
+            }
+            // The paint tracker listens for pagehide in every document.
+            // These setup listeners alone do not require a page to stay
+            // alive when its frame is removed.
+            for listener in host.state.borrow_mut().listeners.values_mut().flatten() {
+                listener.builtin = true;
             }
             let _ = realm.eval("delete globalThis.__rhNative; delete globalThis.__rhClone; delete globalThis.__rhSW", "rabbithole:cleanup");
         }
@@ -1174,12 +1181,16 @@ impl ScriptHost {
         result
     }
 
-    /// Does this document have anything to run when it unloads: a
-    /// `pagehide`/`unload` listener or handler, or fetchLater() requests?
-    pub fn has_unload_work(&self) -> bool {
+    /// Would unloading run a page callback or a pending deferred fetch?
+    pub fn has_unload_work(&self, doc: &Document) -> bool {
         let st = self.state.borrow();
+        let listens = |key, types: &[&str]| st.listeners.get(&key).is_some_and(|list| {
+            list.iter().any(|listener| !listener.builtin && !listener.removed.get() && types.contains(&listener.ty.as_str()))
+        });
         st.deferred_flush_hook.is_some()
-            || st.listeners.get(&host::TargetKey::Window).is_some_and(|list| list.iter().any(|l| matches!(l.ty.as_str(), "pagehide" | "unload")))
+            || listens(TargetKey::Window, &["pagehide", "unload", "visibilitychange"])
+            || listens(TargetKey::Node(NodeRef::main(Document::ROOT)), &["visibilitychange"])
+            || doc.body().is_some_and(|node| doc.attr(node, "onpagehide").is_some() || doc.attr(node, "onunload").is_some())
     }
 
     fn flush_deferred_fetches(&mut self, env: &mut dyn HostEnv) {

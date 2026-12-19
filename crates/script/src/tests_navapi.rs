@@ -254,3 +254,17 @@ fn unloading_a_document_fires_pagehide_then_visibilitychange_then_unload() {
     }
     assert_eq!(out, ["pagehide true false visible", "visibilitychange true hidden", "unload hidden"]);
 }
+
+#[test]
+fn only_page_listeners_and_actual_unload_work_hold_a_removed_document() {
+    let (mut env, mut host) = setup("<html><body></body></html>");
+    assert!(!host.has_unload_work(&env.doc));
+    run(&mut env, &mut host, "const f = () => {}; addEventListener('pagehide', f);");
+    assert!(host.has_unload_work(&env.doc));
+    run(&mut env, &mut host, "removeEventListener('pagehide', f);");
+    assert!(!host.has_unload_work(&env.doc));
+    run(&mut env, &mut host, "document.addEventListener('visibilitychange', f);");
+    assert!(host.has_unload_work(&env.doc));
+    let (env, host) = setup("<body onunload='void 0'></body>");
+    assert!(host.has_unload_work(&env.doc));
+}

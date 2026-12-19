@@ -1442,6 +1442,13 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_document(&mut self, id: u64) -> Option<&mut Document> {
         self.scriptable_frame_page(id).map(|page| &mut page.doc)
     }
+    fn unloading_frame_document(&mut self, id: u64, arena: &rabbithole_script::AuxiliaryDocument) -> Option<&mut Document> {
+        let page = if id == self.page.frame_id { &mut *self.page } else { crate::frames::detached_page(id)? };
+        match &page.unload_arena {
+            Some(crate::UnloadArena::Running(current)) if current == arena => Some(&mut page.doc),
+            _ => None,
+        }
+    }
     fn frame_document_handle(&mut self, id: u64) -> Option<rabbithole_script::FrameDocument> {
         if self.engine.shared_frame_agents { return None; }
         let page = if id == self.page.frame_id { &mut *self.page } else { self.scriptable_frame_page(id)? };

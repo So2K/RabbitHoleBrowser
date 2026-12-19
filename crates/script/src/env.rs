@@ -427,6 +427,12 @@ pub trait HostEnv {
     fn frame_document(&mut self, _id: u64) -> Option<&mut Document> {
         None
     }
+    /// The retired DOM while its own unloading script is on the stack.
+    /// The arena distinguishes the previous document from a replacement
+    /// that has already committed in the same frame.
+    fn unloading_frame_document(&mut self, _id: u64, _arena: &crate::AuxiliaryDocument) -> Option<&mut Document> {
+        None
+    }
     /// One incarnation of a same-origin frame's document for bridged nodes.
     fn frame_document_handle(&mut self, _id: u64) -> Option<crate::FrameDocument> {
         None

@@ -306,7 +306,11 @@ pub(crate) fn callback_inactive(realm: &mut Realm, v: &Value) -> bool {
 pub(crate) fn realm_fully_active(realm: &Realm, index: u16) -> bool {
     let Some(e) = table(realm).and_then(|t| t.entries.get(index as usize)).and_then(Option::as_ref) else { return true };
     if !e.attached {
-        return false;
+        // A retired realm can run its own pagehide/unload while the engine
+        // has put its exact document back on the stack. A replacement page
+        // with the same frame id must never activate the old realm.
+        return e.serial == active().serial && crate::env::env_on_stack(e.serial)
+            && crate::env::with_env(|env| env.has_browsing_context());
     }
     let frame = e.frame;
     if frame == active().frame {

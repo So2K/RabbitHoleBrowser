@@ -48,6 +48,8 @@ pub struct Listener {
     /// Placeholder for the `onX` IDL handler, inserted where it was first
     /// assigned so ordering follows the spec.
     pub is_handler: bool,
+    /// Installed by the embedded Web APIs before page scripts run.
+    pub builtin: bool,
 }
 
 /// A pending timer (`setTimeout` / `setInterval`).
@@ -405,7 +407,7 @@ impl FrameDocument {
 
     /// Retain the arena only if another owner, such as a JavaScript node
     /// wrapper or range, can still use it.
-    pub fn retire(self, document: &mut Document, url: String, base: String) {
+    pub fn retire(&self, document: &mut Document, url: String, base: String) -> Option<AuxiliaryDocument> {
         if Rc::strong_count(&self.0) > 1 {
             document.url = Some(url);
             if document.fallback_base.is_none() {
@@ -414,6 +416,7 @@ impl FrameDocument {
             *self.0.retired.borrow_mut() = Some(std::mem::replace(document, Document::new()).into());
             FRAME_RETIREMENTS.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         }
+        self.retired()
     }
 
     pub(crate) fn lookup(doc: u32) -> Option<Self> {
@@ -536,6 +539,12 @@ impl AuxiliaryDocument {
         }
     }
 
+    /// Lend the retired arena back to its page for the duration of unload,
+    /// or return it afterwards. Existing wrappers keep the same arena.
+    pub fn swap_for_unload(&self, document: &mut Document) {
+        std::mem::swap(document, &mut self.borrow_retired());
+    }
+
     pub(crate) fn borrow_retired(&self) -> std::cell::RefMut<'_, Document> {
         match &self.0 {
             AuxiliaryDocumentStorage::Detached(doc) => doc.borrow_mut(),
@@ -636,7 +645,15 @@ pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
     }
     if let Some(arena) = FrameDocument::lookup(doc) {
         if let Some(retired) = arena.retired() {
-            return retired.write(f);
+            if retired.read(|document| arena.0.identity.is_for_live_points(document)) {
+                return retired.write(f);
+            }
+            // A callback into the parent can use a retained wrapper while
+            // the old page has its arena on loan for unload.
+            return with_env(|env| match env.unloading_frame_document(arena.0.frame, &retired) {
+                Some(doc) => f(doc),
+                None => retired.write(f),
+            });
         }
         return with_env(|env| {
             if let Some(current) = env.frame_document(arena.0.frame).filter(|d| arena.0.identity.is_for_live_points(d)) {
@@ -659,8 +676,10 @@ pub(crate) fn with_doc<R>(doc: u32, f: impl FnOnce(&mut Document) -> R) -> R {
 
 /// Read nodes while an event or collection already borrows the host state.
 pub(crate) fn with_doc_in_state<R>(st: &HostState, doc: u32, f: impl FnOnce(&Document) -> R) -> R {
-    if let Some(retired) = FrameDocument::lookup(doc).and_then(|arena| arena.retired()) {
-        return retired.read(f);
+    if let Some(arena) = FrameDocument::lookup(doc) {
+        if let Some(retired) = arena.retired().filter(|d| d.read(|d| arena.0.identity.is_for_live_points(d))) {
+            return retired.read(f);
+        }
     }
     if doc == 0 || doc & FRAME_DOC != 0 {
         return with_doc(doc, |document| f(document));

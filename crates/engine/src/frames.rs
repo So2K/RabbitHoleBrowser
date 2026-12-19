@@ -1322,15 +1322,32 @@ impl Engine {
     /// `unload` (a document without scripts has nothing to run). `roots` are
     /// the frames it took out of the registry: they are put back while the
     /// handlers run, so these still see their frame tree.
-    fn queue_leaving(&self, page: &mut Page, child: Box<Page>, entries: Vec<(u64, FrameEntry)>, roots: Vec<u64>) {
+    fn queue_leaving(&self, page: &mut Page, mut child: Box<Page>, entries: Vec<(u64, FrameEntry)>, roots: Vec<u64>) {
         // Only a document with something to run waits for its unload; the
         // others are dropped (retired) at once.
         fn has_unload_work(page: &Page) -> bool {
-            page.script.host.as_ref().is_some_and(|host| host.has_unload_work())
+            page.script.host.as_ref().is_some_and(|host| host.has_unload_work(&page.doc))
                 || !page.script.leaving.is_empty()
                 || page.frames.children.iter().any(|c| c.page.as_deref().is_some_and(has_unload_work))
         }
+        fn retire_tree(page: &mut Page) {
+            // An ancestor's handler may itself remove this document.
+            // Reuse its original storage in that case, so existing wrappers
+            // still see mutations from both rounds of handlers.
+            page.unload_arena = match page.unload_arena.take() {
+                Some(crate::UnloadArena::Running(arena)) => {
+                    arena.swap_for_unload(&mut page.doc);
+                    Some(crate::UnloadArena::Queued(arena))
+                }
+                Some(queued) => Some(queued),
+                None => page.retire_document().map(crate::UnloadArena::Queued),
+            };
+            for child in page.frames.children.iter_mut().filter_map(|c| c.page.as_deref_mut()) {
+                retire_tree(child);
+            }
+        }
         if has_unload_work(&child) {
+            retire_tree(&mut child);
             page.script.leaving.push(LeavingDocument { page: child, entries, roots });
         }
     }
@@ -1338,7 +1355,17 @@ impl Engine {
     /// `pagehide` and `unload` of the documents that left `page`'s frames,
     /// queued while one of its scripts was still running.
     pub(crate) fn unload_leaving_documents(&self, page: &mut Page) {
+        fn resume_tree(page: &mut Page) {
+            if let Some(crate::UnloadArena::Queued(arena)) = page.unload_arena.take() {
+                arena.swap_for_unload(&mut page.doc);
+                page.unload_arena = Some(crate::UnloadArena::Running(arena));
+            }
+            for child in page.frames.children.iter_mut().filter_map(|c| c.page.as_deref_mut()) {
+                resume_tree(child);
+            }
+        }
         for mut leaving in std::mem::take(&mut page.script.leaving) {
+            resume_tree(&mut leaving.page);
             {
                 let mut registry = self.frames.borrow_mut();
                 for (id, entry) in leaving.entries {

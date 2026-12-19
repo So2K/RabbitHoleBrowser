@@ -2670,3 +2670,85 @@ fn keepalive_request_from_unload_outlives_its_frame() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(recorder.paths(), ["/beacon-target"]);
 }
+
+/// Removing a frame must retire its DOM at once, even though its pagehide
+/// and unload callbacks are still waiting for the removing script to finish.
+#[test]
+fn retained_frame_document_survives_queued_unload() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <iframe srcdoc="<p id=subject>old</p>
+                <script>
+                addEventListener('pagehide', () => document.getElementById('subject').textContent += '-hidden');
+                addEventListener('unload', () => document.getElementById('subject').textContent += '-unloaded');
+                </script>"></iframe>"#);
+        let at_removal = eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const proxy = frame.contentWindow, old = proxy.document;
+            const subject = old.getElementById('subject');
+            frame.remove();
+            subject.textContent += '-retained';
+            [proxy.closed, proxy.document === old, old.defaultView === null,
+                old.getElementById('subject') === subject, subject.textContent].join('|')
+        "#);
+        assert_eq!(at_removal, "true|true|true|true|old-retained", "shared realms {shared}");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "proxy.document.getElementById('subject').textContent"),
+            "old-retained-hidden-unloaded", "shared realms {shared}");
+    }
+}
+
+#[test]
+fn parent_reads_a_retained_node_during_the_childs_unload() {
+    for shared in [true, false] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let mut page = load(&mut engine, r#"<!doctype html>
+            <iframe srcdoc="<p id=subject>old</p>
+                <script>
+                addEventListener('unload', () => {
+                    document.getElementById('subject').textContent = 'updated';
+                    parent.inspectRetained();
+                });
+                </script>"></iframe>"#);
+        eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const old = frame.contentDocument, subject = old.getElementById('subject');
+            let during;
+            window.inspectRetained = () => { during = subject.textContent; };
+            frame.remove();
+        "#);
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "[during, subject.textContent].join('|')"),
+            "updated|updated", "shared realms {shared}");
+    }
+}
+
+#[test]
+fn nested_removal_during_pagehide_keeps_the_inner_document() {
+    for shared in [false, true] {
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let inner = r#"<p id=subject>before</p><script>
+            addEventListener('unload', () => document.getElementById('subject').textContent += '-after');
+        </script>"#;
+        let outer = format!(r#"<iframe srcdoc="{}"></iframe><script>
+            addEventListener('pagehide', () => document.querySelector('iframe').remove());
+        </script>"#, escape_attr(inner));
+        let mut page = load(&mut engine, &format!(r#"<iframe srcdoc="{}"></iframe>"#, escape_attr(&outer)));
+        let retained = eval(&engine, &mut page, r#"
+            const frame = document.querySelector('iframe');
+            const inner = frame.contentDocument.querySelector('iframe').contentDocument;
+            const subject = inner.getElementById('subject');
+            frame.remove();
+            subject.textContent += '-during';
+            subject.textContent
+        "#);
+        assert_eq!(retained, "before-during", "shared realms {shared}");
+        settle(&engine, &mut page);
+        assert_eq!(eval(&engine, &mut page, "subject.textContent"),
+            "before-during-after", "shared realms {shared}");
+    }
+}

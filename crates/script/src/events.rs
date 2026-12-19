@@ -1101,7 +1101,7 @@ pub(crate) fn add_listener(realm: &mut Realm, key: TargetKey, ty: &str, cb: Valu
         if list.iter().any(|l| l.ty == ty && l.capture == capture && realm.strict_equals(&l.callback, &cb)) {
             return;
         }
-        list.push(Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false });
+        list.push(Listener { ty: ty.to_string(), callback: cb.clone(), capture, once, passive, signal, removed: Rc::new(std::cell::Cell::new(false)), is_handler: false, builtin: false });
         *st.listener_counts.entry((key, ty.to_string())).or_insert(0) += 1;
     }
     root_listener(realm, key, &cb);
@@ -2193,7 +2193,7 @@ fn handler_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             let mut st = st.borrow_mut();
             let list = st.listeners.entry(key).or_default();
             if !list.iter().any(|l| l.is_handler && l.ty == spec.ty) {
-                list.push(Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true });
+                list.push(Listener { ty: spec.ty.to_string(), callback: Value::Null, capture: false, once: false, passive: false, signal: None, removed: Rc::new(std::cell::Cell::new(false)), is_handler: true, builtin: false });
                 *st.listener_counts.entry((key, spec.ty.to_string())).or_insert(0) += 1;
             }
         }
