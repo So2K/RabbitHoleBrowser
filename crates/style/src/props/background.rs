@@ -315,8 +315,38 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
     }
 }
 
+/// Bound nested functions *before* recursing, including functions that
+/// may first be parsed as colors in a cross-fade. Short values skip the scan.
+fn fits_image_depth(c: &[Token], mut depth: usize) -> bool {
+    const MAX_DEPTH: usize = 64;
+    if c.len() + depth <= MAX_DEPTH {
+        return true;
+    }
+    for token in c {
+        match token {
+            Token::Function(_) | Token::OpenParen => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return false;
+                }
+            }
+            Token::CloseParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Parse a `<bg-image>` component, resolving image choices for this element.
 pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
+    if !fits_image_depth(c, 0) {
+        return None;
+    }
+    parse_image_value(c, current, ctx)
+}
+
+// The outer image has already passed the depth check.
+fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if values::is_ident(c, "none") {
         return Some(BackgroundImage::None);
     }
@@ -335,7 +365,7 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
             let args = super::fn_args(c);
             let [light, dark] = args.as_slice() else { return None };
             let ([light], [dark]) = (light.as_slice(), dark.as_slice()) else { return None };
-            let (light, dark) = (parse_image(light, current, ctx)?, parse_image(dark, current, ctx)?);
+            let (light, dark) = (parse_image_value(light, current, ctx)?, parse_image_value(dark, current, ctx)?);
             return Some(if crate::values::scheme_dark() { dark } else { light });
         }
         if f == "image" {
@@ -372,8 +402,8 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
                 [Token::Number(n)] => *n * 100.0,
                 _ => return None,
             }.clamp(0.0, 100.0);
-            let from = parse_image(from, current, ctx)?;
-            let to = parse_image(to, current, ctx)?;
+            let from = parse_image_value(from, current, ctx)?;
+            let to = parse_image_value(to, current, ctx)?;
             return Some(BackgroundImage::CrossFade(vec![(from, Some(100.0 - pct)), (to, Some(pct))]));
         }
         if f == "cross-fade" {
@@ -403,7 +433,7 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
                     } else if image.is_none() {
                         image = Some(match color(t, current) {
                             Some(col) => BackgroundImage::Solid(col, crate::ComputedColor::parse(t)),
-                            None => parse_image(t, current, ctx).filter(|i| *i != BackgroundImage::None)?,
+                            None => parse_image_value(t, current, ctx).filter(|i| *i != BackgroundImage::None)?,
                         });
                     } else {
                         return None;
@@ -463,14 +493,15 @@ fn image_set_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
         if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set"))) {
         return None;
     }
-    parse_image(c, current, ctx)
+    parse_image_value(c, current, ctx)
 }
 
 /// Validate an image option for CSSOM without resolving its URLs or
 /// replacing its specified value with the current color scheme's choice.
 pub fn valid_image_set_image(c: &[Token]) -> bool {
     let ctx = ApplyCtx { len: values::calc_context(), pseudo: false, base: None, document_base: "", resolve: &|_, _| None };
-    image_set_image(c, Color::BLACK, &ctx).is_some()
+    // The option is already inside one image-set() function.
+    fits_image_depth(c, 1) && image_set_image(c, Color::BLACK, &ctx).is_some()
 }
 
 /// `image-set()` options have an optional resolution (`<number>x`, `dppx`,
