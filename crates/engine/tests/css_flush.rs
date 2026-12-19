@@ -6,10 +6,15 @@ use rabbithole_engine::net::Url;
 use rabbithole_engine::{Engine, Page, Viewport};
 
 fn load(html: &str) -> (Engine, Page) {
+    load_at(html, "https://example.test/")
+}
+
+/// Load with `base` as the page URL (same-origin sheets from a local server).
+fn load_at(html: &str, base: &str) -> (Engine, Page) {
     let mut e = Engine::new_bundled_fonts_only();
     e.scripting = true;
     e.loader.load_scripts = true;
-    let page = e.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let page = e.load_html(html, Url::parse(base).unwrap(), Viewport { width: 800.0, height: 600.0 });
     (e, page)
 }
 
@@ -203,7 +208,7 @@ fn serve(routes: Vec<(&'static str, u64, u16, &'static str)>) -> u16 {
 #[test]
 fn re_enabling_a_link_sheet_that_was_never_read_brings_its_rules_back() {
     let port = serve(vec![("/l.css", 0, 200, "#p { margin-left: 7px }")]);
-    let (e, mut page) = load(&format!("<!doctype html><link id=l rel=stylesheet href=\"http://127.0.0.1:{port}/l.css\"><p id=p>x</p>"));
+    let (e, mut page) = load_at(&format!("<!doctype html><link id=l rel=stylesheet href=\"http://127.0.0.1:{port}/l.css\"><p id=p>x</p>"), &format!("http://127.0.0.1:{port}/"));
     let r = eval(
         &e,
         &mut page,

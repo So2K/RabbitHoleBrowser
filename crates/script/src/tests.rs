@@ -683,7 +683,7 @@ fn events_bubbling_capture_and_default() {
     );
     assert_eq!(out, vec!["ready"]);
     let btn = find(&env, "button");
-    let r = host.dispatch_event(&mut env, btn, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 1.0, y: 2.0, button: 0, ctrl: false, shift: false, alt: false, meta: false }) });
+    let r = host.dispatch_event(&mut env, btn, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x: 1.0, y: 2.0, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false }) });
     assert!(r.default_prevented);
     assert!(r.handled);
     let order = run(&mut env, &mut host, "console.log(order.join(','), window.inlineRan)");
@@ -1132,7 +1132,7 @@ fn geometry_match_media_and_scroll() {
         console.log(window.innerWidth, innerHeight, scrollY, matchMedia('(max-width: 1200px)').matches, matchMedia('(min-width: 1200px)').matches);
         d.scrollIntoView();
         console.log(window.scrollY);
-        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.documentElement.clientWidth);
+        window.scrollTo(0, 42); console.log(scrollY, document.compatMode, document.documentElement.scrollTop, document.body.scrollTop, document.body.clientWidth);
         window.scrollBy({ top: 8 }); console.log(pageYOffset);
     "#,
     );
@@ -1143,6 +1143,18 @@ fn geometry_match_media_and_scroll() {
     // document's scroll position (CSSOM View scrollingElement).
     assert_eq!(out[3], "42 BackCompat 0 42 1000");
     assert_eq!(out[4], "50");
+}
+
+#[test]
+fn fractional_scroll_offset_reads_the_same_everywhere() {
+    let (mut env, mut host) = setup("<!DOCTYPE html><html><body></body></html>");
+    env.scroll = (0.0, 75.416664);
+    let out = run(
+        &mut env,
+        &mut host,
+        "console.log([scrollY, pageYOffset, document.documentElement.scrollTop, document.scrollingElement.scrollTop].join(' '));",
+    );
+    assert_eq!(out[0], "75.416664 75.416664 75.416664 75.416664");
 }
 
 #[test]
@@ -2851,4 +2863,45 @@ fn script_async_flag_and_attribute() {
 fn failed_ordered_script_does_not_block_the_next() {
     let out = dynamic_script_run("s.async = false;", [(1, true), (0, false)]);
     assert_eq!(out, ["b run", "a error", "b load"]);
+}
+
+#[test]
+fn overflow_shorthand_and_scroll_properties_validate_and_serialize() {
+    let (mut env, mut host) = setup(r#"<div id="d"></div>"#);
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const d = document.getElementById('d');
+        d.style.overflowX = 'auto'; d.style.overflowY = 'hidden';
+        console.log(d.style.overflow);
+        d.style.overflow = 'scroll visible';
+        console.log(d.style.overflow, d.style.overflowX, d.style.overflowY, d.getAttribute('style'));
+        d.style.overflow = 'none';
+        console.log(d.style.overflow);
+        d.style.overflow = 'hidden hidden';
+        console.log(d.style.overflow);
+        d.style.scrollbarGutter = 'both-edges stable';
+        console.log(d.style.scrollbarGutter);
+        d.style.scrollbarGutter = 'auto stable';
+        console.log(d.style.scrollbarGutter);
+        for (const v of ['10px content-box', 'padding-box', 'border-box 0px', '-5px border-box', 'margin-box', '50px 50px', 'calc(100% - 5px)']) {
+          d.style.overflowClipMargin = ''; d.style.overflowClipMargin = v;
+          console.log(JSON.stringify(v), JSON.stringify(d.style.overflowClipMargin));
+        }
+    "#,
+    );
+    assert_eq!(out[0], "auto hidden");
+    assert_eq!(out[1], "scroll visible scroll visible overflow: scroll visible;");
+    assert_eq!(out[2], "scroll visible");
+    assert_eq!(out[3], "hidden");
+    assert_eq!(out[4], "stable both-edges");
+    assert_eq!(out[5], "stable both-edges");
+    assert_eq!(out[6], "\"10px content-box\" \"content-box 10px\"");
+    assert_eq!(out[7], "\"padding-box\" \"0px\"");
+    assert_eq!(out[8], "\"border-box 0px\" \"border-box\"");
+    assert_eq!(out[9], "\"-5px border-box\" \"border-box -5px\"");
+    assert_eq!(out[10], "\"margin-box\" \"\"");
+    assert_eq!(out[11], "\"50px 50px\" \"\"");
+    assert_eq!(out[12], "\"calc(100% - 5px)\" \"\"");
 }

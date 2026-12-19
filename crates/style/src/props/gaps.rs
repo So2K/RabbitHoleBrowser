@@ -173,9 +173,9 @@ pub fn repeat_count(c: &[Token]) -> Option<u32> {
 pub fn width(c: &[Token], ctx: &ApplyCtx) -> Option<f32> {
     if let Some(kw) = values::ident(c) {
         return match kw.as_str() {
-            "thin" => Some(1.0),
-            "medium" => Some(3.0),
-            "thick" => Some(5.0),
+            "thin" => Some(1.0 * ctx.zoom),
+            "medium" => Some(3.0 * ctx.zoom),
+            "thick" => Some(5.0 * ctx.zoom),
             _ => None,
         };
     }
@@ -235,7 +235,7 @@ pub fn rule_parts<'a>(comps: &[&'a [Token]]) -> Option<[Option<&'a [Token]>; 3]>
 
 fn probe_ctx() -> ApplyCtx<'static> {
     ApplyCtx {
-        len: values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 },
+        len: values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 },
         pseudo: false,
         base: None,
         document_base: "",

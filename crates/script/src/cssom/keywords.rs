@@ -84,6 +84,9 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             WritingMode::VerticalLr => "vertical-lr",
             WritingMode::SidewaysLr => "sideways-lr",
         }.into(),
+        "overflow-anchor" => if s.overflow_anchor_none { "none" } else { "auto" }.into(),
+        "overscroll-behavior-inline" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_y } else { s.overscroll_x }),
+        "overscroll-behavior-block" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_x } else { s.overscroll_y }),
         "overscroll-behavior-x" => overscroll(s.overscroll_x),
         "overscroll-behavior-y" => overscroll(s.overscroll_y),
         "overscroll-behavior" => {
@@ -127,7 +130,18 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
         "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
-        "text-wrap-style" => if s.text_wrap_balance { "balance" } else { "auto" }.into(),
+        "text-wrap-style" => ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto").into(),
+        "text-wrap-mode" => if s.ws_nowrap { "nowrap" } else { "wrap" }.into(),
+        "text-wrap" => {
+            let style = ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto");
+            match (s.ws_nowrap, style) {
+                (false, "auto") => "wrap".into(),
+                (true, "auto") => "nowrap".into(),
+                (false, style) => style.into(),
+                (true, style) => format!("nowrap {style}"),
+            }
+        }
+        "white-space-collapse" => ["collapse", "preserve", "preserve-breaks", "break-spaces", "discard", "preserve-spaces"].get(usize::from(s.ws_collapse)).copied().unwrap_or("collapse").into(),
         "accent-color" => s.accent_color.map_or_else(|| "auto".into(), color_css),
         "overflow-clip-margin" => {
             let (area, offset) = s.overflow_clip_margin;
@@ -163,8 +177,17 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 if parts.is_empty() { "none".into() } else { parts.join(" ") }
             }
         }
-        "counter-reset" | "counter-increment" => {
-            let list = if prop == "counter-reset" { &s.counter_reset } else { &s.counter_increment };
+        "counter-reset" => {
+            if s.counter_reset.is_empty() { "none".into() } else {
+                s.counter_reset.iter().map(|c| match (c.reversed, c.value) {
+                    (true, None) => format!("reversed({})", c.name),
+                    (true, Some(v)) => format!("reversed({}) {v}", c.name),
+                    (false, v) => format!("{} {}", c.name, v.unwrap_or(0)),
+                }).collect::<Vec<_>>().join(" ")
+            }
+        }
+        "counter-increment" | "counter-set" => {
+            let list = if prop == "counter-set" { &s.counter_set } else { &s.counter_increment };
             if list.is_empty() { "none".into() } else { list.iter().map(|(n, v)| format!("{n} {v}")).collect::<Vec<_>>().join(" ") }
         }
         _ => return None,

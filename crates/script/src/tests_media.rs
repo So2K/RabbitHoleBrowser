@@ -550,7 +550,7 @@ fn hidden_tab_parks_a_muted_video_and_resumes_it_with_the_page_still_playing() {
 
 fn click_at(env: &mut MockEnv, host: &mut ScriptHost, node: rabbithole_dom::NodeId, x: f32, y: f32) -> crate::DispatchResult {
     use crate::{EventDetail, EventInit};
-    host.dispatch_event(env, node, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x, y, button: 0, ctrl: false, shift: false, alt: false, meta: false }) })
+    host.dispatch_event(env, node, "click", EventInit { bubbles: true, cancelable: true, detail: Some(EventDetail::Mouse { x, y, button: 0, buttons: 0, ctrl: false, shift: false, alt: false, meta: false }) })
 }
 
 /// A blocked autoplay video inside a link, the click-through structure of a
@@ -624,4 +624,26 @@ fn a_page_button_over_the_video_gets_the_click_and_may_start_the_video() {
     let _ = click_at(&mut env, &mut host, over, 200.0, 150.0);
     let out = pump(&mut env, &mut host, 30.0, "!v.paused", "[v.paused, log.join('+')].join('|')");
     assert_eq!(out.trim_matches('\''), "false|page-button", "{out}");
+}
+
+#[test]
+fn script_load_fetches_a_preload_none_video() {
+    // Pages call `load()` and wait for `canplay` before they play; only the
+    // automatic load of `preload=none` stays suspended.
+    null_audio();
+    let (mut env, mut host) = setup("<html><body><video id=v preload=none muted></video></body></html>");
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        window.log = [];
+        const v = document.getElementById('v');
+        window.v = v;
+        v.addEventListener('canplay', () => log.push('canplay'));
+        v.src = URL.createObjectURL(new Blob([wav(1, 8000)], {{ type: 'audio/wav' }}));
+        "#
+    ));
+    let out = pump(&mut env, &mut host, 0.5, "false", "[v.networkState, v.readyState, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "1|0|", "{out}");
+    run(&mut env, &mut host, "v.load();");
+    let out = pump(&mut env, &mut host, 10.0, "log.includes('canplay')", "log.join('+')");
+    assert_eq!(out.trim_matches('\''), "canplay", "{out}");
 }

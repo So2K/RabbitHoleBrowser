@@ -1409,7 +1409,7 @@ fn add(a: Length, b: Length) -> Length {
 /// cascade keeps loosely (`None`: not one of them). CSS-wide keywords and
 /// substitution functions are the caller's.
 pub fn mask_value_valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
-    let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
     let layers = || values::split_commas(comps);
     let keywords = |k: &[&str]| layers().iter().all(|l| matches!(l.as_slice(), [c] if values::ident(c).is_some_and(|v| k.contains(&v.as_str()))));
     const BOXES: &[&str] = &["border-box", "padding-box", "content-box", "fill-box", "stroke-box", "view-box"];

@@ -63,6 +63,8 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "font-optical-sizing", true, "auto";
+    33 "scrollbar-color", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -76,7 +78,7 @@ fn canonical(name: &str) -> &str {
 
 /// Is `name` one of these properties?
 pub fn handles(name: &str) -> bool {
-    index(canonical(name)).is_some()
+    name == "text-box" || index(canonical(name)).is_some()
 }
 
 /// Is `name` one of these properties, and inherited?
@@ -120,6 +122,26 @@ fn custom_ident(c: &[Token]) -> Option<String> {
     }
 }
 
+/// A color as its computed text (`currentcolor` stays as written when the
+/// current color is not known).
+fn color_text(c: &[Token]) -> Option<String> {
+    let c = match values::parse_color_component(c)? {
+        values::ColorValue::Color(c) => c,
+        v @ values::ColorValue::CurrentColor => match values::resolve_current(v) {
+            Some(c) => c,
+            None => return Some("currentcolor".into()),
+        },
+    };
+    Some(if c.a == 255 {
+        format!("rgb({}, {}, {})", c.r, c.g, c.b)
+    } else {
+        let alpha = f32::from(c.a) / 255.0;
+        let short = (alpha * 100.0).round() / 100.0;
+        let a = if (short * 255.0).round() as u8 == c.a { short } else { (alpha * 1000.0).round() / 1000.0 };
+        format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, a)
+    })
+}
+
 fn number(c: &[Token]) -> Option<f32> {
     values::number(c)
 }
@@ -150,6 +172,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
+        "font-optical-sizing" => single(comps, &["auto", "none"])?,
         "hanging-punctuation" => match comps {
             [c] if values::is_ident(c, "none") => "none".into(),
             _ => some_of(comps, &[&["first"], &["force-end", "allow-end"], &["last"]])?,
@@ -189,12 +212,12 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             }
             _ => return None,
         },
-        "scroll-snap-stop" => single(comps, &["normal", "always"])?,
+        "scroll-snap-stop" => single(comps, &["normal", "always", "before"])?,
         "scroll-snap-type" => match comps {
             [a] if values::is_ident(a, "none") => "none".into(),
-            [a] => one_of(a, &["x", "y", "block", "inline", "both"])?,
+            [a] => one_of(a, &["x", "y", "block", "inline", "both", "pair"])?,
             [a, b] => {
-                let axis = one_of(a, &["x", "y", "block", "inline", "both"])?;
+                let axis = one_of(a, &["x", "y", "block", "inline", "both", "pair"])?;
                 match one_of(b, &["mandatory", "proximity"])?.as_str() {
                     "proximity" => axis,
                     s => format!("{axis} {s}"),
@@ -206,6 +229,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             [a] if values::is_ident(a, "auto") => "auto".into(),
             [a] if values::is_ident(a, "stable") => "stable".into(),
             [a, b] if (values::is_ident(a, "stable") && values::is_ident(b, "both-edges")) || (values::is_ident(b, "stable") && values::is_ident(a, "both-edges")) => "stable both-edges".into(),
+            _ => return None,
+        },
+        "scrollbar-color" => match comps {
+            [a] if values::is_ident(a, "auto") => "auto".into(),
+            [a, b] => format!("{} {}", color_text(a)?, color_text(b)?),
             _ => return None,
         },
         "scrollbar-width" => single(comps, &["auto", "thin", "none"])?,
@@ -273,9 +301,33 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
     }
 }
 
+/// The canonical specified value of `name`, or `None` when invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
+    let name = canonical(name);
+    if name == "scrollbar-color" {
+        // A named color keeps its name when specified; the computed value is rgb().
+        if let [a, b] = comps {
+            let keep = |c: &[Token]| values::ident(c).filter(|k| !k.eq_ignore_ascii_case("currentcolor") && !values::is_ident(c, "auto") && matches!(values::parse_color_component(c), Some(values::ColorValue::Color(_)))).map(|k| k.to_ascii_lowercase());
+            parse(name, comps, &|_| None)?;
+            return Some(format!("{} {}", keep(a).map_or_else(|| color_text(a), Some)?, keep(b).map_or_else(|| color_text(b), Some)?));
+        }
+    }
+    parse(name, comps, &|_| None)
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
+    if name == "text-box" {
+        // `normal | [ <'text-box-trim'> || <'text-box-edge'> ]`
+        let (trim, edge) = match text_box(comps, px) {
+            Some(v) => v,
+            None => return true,
+        };
+        store(style, 23, Some(Rc::from(edge)));
+        store(style, 24, Some(Rc::from(trim)));
+        return true;
+    }
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
     if let Some(v) = parse(name, comps, px) {
@@ -284,9 +336,52 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     true
 }
 
+/// Are the declared components a valid value of `name`? `None` for other
+/// properties.
+pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<bool> {
+    let name = canonical(name);
+    index(name)?;
+    Some(parse(name, comps, px).is_some())
+}
+
+/// The longhands of the `text-box` shorthand: (trim, edge).
+fn text_box(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<(String, String)> {
+    if let [c] = comps {
+        if values::is_ident(c, "normal") {
+            return Some(("none".into(), "auto".into()));
+        }
+    }
+    let mut trim = None;
+    let mut edge: Vec<&[Token]> = Vec::new();
+    for c in comps {
+        if let Some(k) = values::ident(c).filter(|k| ["none", "trim-start", "trim-end", "trim-both"].contains(&k.as_str())) {
+            if trim.is_some() {
+                return None;
+            }
+            trim = Some(k);
+        } else {
+            edge.push(c);
+        }
+    }
+    let edge = if edge.is_empty() { "auto".to_string() } else { parse("text-box-edge", &edge, px)? };
+    Some((trim.unwrap_or_else(|| "trim-both".into()), edge))
+}
+
+/// Reset `name` to its initial value (the `font` shorthand resets some).
+pub fn reset(name: &str, style: &mut ComputedStyle) {
+    if let Some(i) = index(canonical(name)) {
+        store(style, i, None);
+    }
+}
+
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
 /// Returns false for other properties.
 pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) -> bool {
+    if name == "text-box" {
+        copy("text-box-trim", from, to);
+        copy("text-box-edge", from, to);
+        return true;
+    }
     let Some(i) = index(canonical(name)) else { return false };
     let inherited = PROPS[i as usize].inherited;
     let v = list(from, inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| v.clone());

@@ -1,0 +1,11 @@
+<!doctype html>
+<title>An absolute with auto insets after a centred inline-block keeps the centred inline position</title>
+<link rel="match" href="absolute-static-after-centered-inline-block-ref.html">
+<style>
+body { margin: 0; }
+#box { position: relative; width: 400px; text-align: center; font-size: 0; line-height: 0; }
+i { display: inline-block; width: 100px; height: 20px; background: blue; }
+b, video { position: absolute; width: 50px; height: 20px; background: green; }
+</style>
+<div id="box"><i></i><b></b></div>
+<div id="box"><i></i><video></video></div>

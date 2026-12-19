@@ -657,7 +657,9 @@
   });
   acc(ME, 'srcObject', function () { return st(this).srcObject || null; }, function (v) { const s = st(this); s.srcObject = v || null; loadAlgorithm(this); });
   method(ME, 'canPlayType', function (type) { return N.mediaCanPlayType(String(type)); });
-  method(ME, 'load', function () { const s = st(this); s.forceLoad = false; loadAlgorithm(this); });
+  // A script's own `load()` fetches even with `preload=none` (pages wait for
+  // `canplay` after calling it); only the automatic loads stay suspended.
+  method(ME, 'load', function () { const s = st(this); s.forceLoad = this.localName === 'video' && autoplayPermitted(this, s); loadAlgorithm(this); });
   method(ME, 'play', function () {
     const el = this;
     const s = st(el);
