@@ -3528,6 +3528,14 @@ pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
     content_bounds_scoped(b, true, true, true, MarginArea::Exact)
 }
 
+/// The areas a transformed child contributes to CSSOM scrolling bounds
+/// and layout's scroll extent. Transforms establish a containing block
+/// for absolute and fixed descendants. The two walks account for the
+/// margins of deeper boxes differently.
+pub(crate) fn transformed_overflow(b: &LayoutBox) -> Rect {
+    content_bounds(b).union(&content_bounds_scoped(b, true, true, false, MarginArea::Exact))
+}
+
 /// Is `c` in flow, or an out-of-flow box whose containing block is inside
 /// the scroll container being measured (`abs_in`: some box between them
 /// contains absolutely positioned boxes; `fixed_in`: fixed ones)?
