@@ -251,3 +251,47 @@ fn a_box_with_height_supplies_a_break_before_its_next_sibling() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "next"), Rect::new(110.0, 0.0, 100.0, 20.0));
 }
+
+#[test]
+fn an_exact_column_end_neither_creates_a_fragment_nor_skips_a_column() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:10px; width:210px; height:200px; column-fill:auto">
+        <div id=first style="height:200px"></div><div id=next style="break-before:column; height:20px"></div>
+        </div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "first").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "first"), Rect::new(0.0, 0.0, 100.0, 200.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(110.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn nested_column_overflow_moves_positioned_boxes_without_growing_the_inner_box() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:150px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:0; column-fill:auto; position:relative">
+            <div style="position:relative; height:300px">
+                <div id=tall style="position:absolute; top:0; width:50px; height:600px"></div>
+            </div>
+            <div id=direct style="position:absolute; top:150px; left:0; width:100px; height:20px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "inner").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "inner"), Rect::new(0.0, 0.0, 100.0, 150.0));
+    assert_eq!(fx.rect(&tree, "direct"), Rect::new(100.0, 0.0, 100.0, 20.0));
+    assert_eq!(fx.pieces(&tree, "tall"), [
+        Rect::new(0.0, 0.0, 50.0, 150.0),
+        Rect::new(50.0, 0.0, 50.0, 150.0),
+        Rect::new(100.0, 0.0, 50.0, 150.0),
+        Rect::new(150.0, 0.0, 50.0, 150.0),
+    ]);
+}
+
+#[test]
+fn the_inner_column_container_can_position_a_box_past_its_last_row() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:150px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:0; column-fill:auto; position:relative">
+            <div id=direct style="position:absolute; top:160px; left:0; width:100px; height:20px"></div>
+            <div style="height:300px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "inner").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "direct"), Rect::new(100.0, 10.0, 100.0, 20.0));
+}
