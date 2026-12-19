@@ -155,6 +155,7 @@ enum Prop {
     TabSize,
     TextUnderlineOffset,
     TextDecorationThickness,
+    TextDecorationInset,
     ObjectPosition,
     TransformOrigin,
     PerspectiveOrigin,
@@ -602,6 +603,7 @@ const ALL: &[Prop] = &[
     Prop::TabSize,
     Prop::TextUnderlineOffset,
     Prop::TextDecorationThickness,
+    Prop::TextDecorationInset,
     Prop::ObjectPosition,
     Prop::TransformOrigin,
     Prop::PerspectiveOrigin,
@@ -744,6 +746,7 @@ impl Prop {
             Prop::TabSize => "tab-size",
             Prop::TextUnderlineOffset => "text-underline-offset",
             Prop::TextDecorationThickness => "text-decoration-thickness",
+            Prop::TextDecorationInset => "text-decoration-inset",
             Prop::ObjectPosition => "object-position",
             Prop::TransformOrigin => "transform-origin",
             Prop::PerspectiveOrigin => "perspective-origin",
@@ -942,6 +945,9 @@ enum Val {
     Uo(rabbithole_style::UnderlineOffset, f32),
     /// `text-decoration-thickness`: a length, or `auto` / `from-font` (`None`, flag).
     Thick(Option<f32>, bool),
+    /// `text-decoration-inset` (start, end) and whether it is `auto` (the pair
+    /// then holds the length `auto` stands for).
+    Ins((Length, Length), bool),
     /// A position (`object-position`, `transform-origin` without its z,
     /// `perspective-origin`).
     Pair((Length, Length)),
@@ -1303,6 +1309,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         TabSize => Val::Tab(s.tab_size, s.tab_size_length),
         TextUnderlineOffset => Val::Uo(s.text_underline_offset, s.font_size),
         TextDecorationThickness => Val::Thick(s.text_decoration_thickness, s.text_decoration_thickness_from_font),
+        TextDecorationInset => Val::Ins(s.text_decoration_inset, s.text_decoration_inset_auto),
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
         PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
@@ -1612,6 +1619,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineColor, Val::C(c)) => s.outline_color = Some(*c),
         (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
         (TextUnderlineOffset, Val::Uo(v, _)) => s.text_underline_offset = *v,
+        (TextDecorationInset, Val::Ins(p, auto)) => (s.text_decoration_inset, s.text_decoration_inset_auto) = (*p, *auto),
         (TextDecorationThickness, Val::Thick(v, f)) => (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f),
         (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
         (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
@@ -2875,6 +2883,9 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
         (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
+        // (`auto` against `auto` stays `auto`; against a length it is the length it computes to.)
+        (Val::Ins(_, true), Val::Ins(_, true)) => a.clone(),
+        (Val::Ins(x, _), Val::Ins(y, _)) => lerp_pair(x, y, t).map(|p| Val::Ins(p, false)).unwrap_or_else(discrete),
         (Val::Uo(x, fx), Val::Uo(y, fy)) => {
             use rabbithole_style::UnderlineOffset as U;
             // (A length and a percentage mix as pixels, the percentage of 1em.)
@@ -4336,6 +4347,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Ins(a, _), Val::Ins(b, _)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
+            (Some(x), Some(y)) => Val::Ins((x, y), false),
+            _ => v.clone(),
+        },
         (Val::Uo(rabbithole_style::UnderlineOffset::Px(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Px(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Px(a + b), *f),
         (Val::Uo(rabbithole_style::UnderlineOffset::Percent(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Percent(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Percent(a + b), *f),
         (Val::Thick(Some(a), false), Val::Thick(Some(b), false)) => Val::Thick(Some(a + b), false),
@@ -4493,6 +4508,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Ins(x, _), Val::Ins(y, _)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Uo(rabbithole_style::UnderlineOffset::Auto, _), _) | (_, Val::Uo(rabbithole_style::UnderlineOffset::Auto, _)) => false,
         (Val::Uo(..), Val::Uo(..)) => true,
         (Val::Thick(Some(_), false), Val::Thick(Some(_), false)) => true,
@@ -4731,6 +4747,21 @@ mod tests {
         let mut declared = Vec::new();
         props_declared("text-underline-offset", &mut declared);
         assert_eq!(declared, vec![Prop::TextUnderlineOffset]);
+    }
+
+    #[test]
+    fn text_decoration_inset_interpolates_auto_as_its_length() {
+        let two = (Length::Px(2.0), Length::Px(2.0));
+        let to = (Length::Px(10.0), Length::Px(-20.0));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::TextDecorationInset, &interpolate(&Val::Ins(two, true), &Val::Ins(to, false), 0.0));
+        assert!(!s.text_decoration_inset_auto);
+        assert_eq!(s.text_decoration_inset, two);
+        set(&mut s, Prop::TextDecorationInset, &interpolate(&Val::Ins((Length::ZERO, Length::ZERO), false), &Val::Ins(to, false), 0.5));
+        assert_eq!(s.text_decoration_inset, (Length::Px(5.0), Length::Px(-10.0)));
+        set(&mut s, Prop::TextDecorationInset, &interpolate(&Val::Ins(two, true), &Val::Ins(two, true), 0.5));
+        assert!(s.text_decoration_inset_auto);
+        assert!(interpolable(&Val::Ins(two, true), &Val::Ins(to, false)));
     }
 
     #[test]
