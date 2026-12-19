@@ -1083,3 +1083,90 @@ fn the_margin_at_the_bottom_of_a_flow_root_stops_at_the_column_edge() {
         }
     }
 }
+
+#[test]
+fn a_forced_negative_margin_stays_in_the_new_column() {
+    let fx = Fx::new(r#"<div style="columns:5; width:500px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:150px"></div>
+            <div id=b style="height:350px; margin-top:-50px; break-before:column">
+                <div id=c style="height:20px"></div>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "b"), [
+        Rect::new(200.0, -50.0, 100.0, 150.0),
+        Rect::new(300.0, 0.0, 100.0, 100.0),
+        Rect::new(400.0, 0.0, 100.0, 100.0),
+    ]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, -50.0, 100.0, 20.0));
+}
+
+#[test]
+fn a_forced_box_can_overflow_entirely_above_the_column() {
+    let fx = Fx::new(r#"<div style="columns:5; width:500px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:150px"></div>
+            <div id=b style="height:100px; margin-top:-150px; break-before:column"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(200.0, -150.0, 100.0, 100.0));
+}
+
+#[test]
+fn negative_outer_sizes_still_advance_successive_forced_breaks() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div id=a style="width:100px; height:100px; margin-top:-100px; break-before:column"></div>
+            <div id=b style="width:100px; height:100px; margin-top:-100px; break-before:column"></div>
+            <div id=c style="width:100px; height:100px; margin-top:-100px; break-before:column"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    for (id, x) in [("a", 0.0), ("b", 100.0), ("c", 200.0)] {
+        assert_eq!(fx.rect(&tree, id), Rect::new(x, -100.0, 100.0, 100.0));
+    }
+}
+
+#[test]
+fn the_negative_margin_does_not_move_an_outside_positioned_origin() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column; position:relative">
+            <div style="height:150px"></div>
+            <div id=b style="height:100px; margin-top:-50px; break-before:column">
+                <div id=c style="position:absolute; top:10px; height:20px; width:20px"></div>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(200.0, -50.0, 100.0, 100.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(0.0, 10.0, 20.0, 20.0));
+}
+
+#[test]
+fn an_unbreakable_piece_in_a_negative_margin_box_fits_its_actual_column() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:150px"></div>
+            <div id=b style="margin-top:-50px; break-before:column">
+                <div id=c style="height:80px; break-inside:avoid"></div>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(200.0, -50.0, 100.0, 80.0), "{}",tree.dump());
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, -50.0, 100.0, 80.0));
+}
+
+#[test]
+fn negative_margins_after_a_forced_break_carry_whole_tracks_too() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:150px"></div>
+        <div id=g style="display:grid-lanes; grid:20px 20px / none; margin-top:-50px; break-before:column">
+            <div id=a style="width:20px; grid-row:1"></div>
+            <div id=b style="width:20px; grid-row:2"></div>
+            <div id=c style="width:20px; grid-row:1"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "g"), Rect::new(200., -50., 100., 40.), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(200., -50., 20., 20.));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(200., -30., 20., 20.));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(220., -50., 20., 20.));
+}
