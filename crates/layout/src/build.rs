@@ -808,6 +808,9 @@ impl<'a> Builder<'a> {
             || matches!(kind, BoxKind::InlineBlock | BoxKind::TableCell | BoxKind::Table)
             || (!overflow_propagated && (style.overflow_x.clips() || style.overflow_y.clips()))
             || matches!(style.display, Display::FlowRoot | Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
+            // A block fieldset establishes its own formatting context
+            // even without padding or a border (HTML §15.3.12).
+            || (tag == "fieldset" && style.display == Display::Block)
             // A block container with `align-content` other than normal
             // is an independent formatting context (CSS Align §5.4).
             || (style.align_content != rabbithole_style::ContentDistribution::Stretch && style.display.is_block_level())

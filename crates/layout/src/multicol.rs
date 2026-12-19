@@ -2253,7 +2253,7 @@ impl Layouter<'_> {
         let max_h = self.clamp_height(&style, f32::INFINITY, None, pb_v);
         let avail_h = cb.height.or(max_h.is_finite().then_some(max_h));
         let content_y = b.content_rect.y;
-        // A fieldset's rendered legend is not in its columns (HTML §15.3.13:
+        // A fieldset's rendered legend is not in its columns (HTML §15.3.12:
         // the multi-column layout applies to its anonymous content box).
         if let Some(legend) = self.rendered_legend(b) {
             if !b.children[legend].style.column_span_all {

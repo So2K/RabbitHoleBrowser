@@ -1170,3 +1170,48 @@ fn negative_margins_after_a_forced_break_carry_whole_tracks_too() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(200., -30., 20., 20.));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(220., -50., 20., 20.));
 }
+
+#[test]
+fn a_borderless_block_fieldset_keeps_the_last_margin_in_its_own_flow() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <fieldset id=b style="padding:0; border:0; margin:0">
+            <div id=a style="height:70px; margin-bottom:50px"></div>
+        </fieldset>
+        <div id=c style="height:40px; break-before:column"></div>
+    </div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(0., 0., 100., 100.), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100., 0., 100., 40.));
+}
+
+#[test]
+fn a_block_fieldset_encloses_its_floats_without_changing_the_computed_display() {
+    for tag in ["div", "fieldset"] {
+        let fx = Fx::new(&format!(r#"<div style="width:160px">
+            <{tag} id=b style="padding:0; margin:0; border:none; display:block">
+                <div style="float:left; height:40px; width:25px"></div>
+            </{tag}>
+            <div id=c style="height:10px"></div>
+        </div>"#));
+        let tree = fx.layout();
+        let h = if tag == "fieldset" { 40. } else { 0. };
+        assert_eq!(fx.find(&tree, "b").style.display, rabbithole_style::Display::Block);
+        assert_eq!(fx.rect(&tree, "b").h, h, "{}", tree.dump());
+        assert_eq!(fx.rect(&tree, "c").y, h);
+    }
+}
+
+#[test]
+fn a_boxless_or_flex_fieldset_keeps_its_child_layout() {
+    for display in ["contents", "flex"] {
+        let fx = Fx::new(&format!(r#"<div style="width:160px">
+            <fieldset style="border:0; margin:0; padding:0; display:{display}">
+                <div style="width:25px; height:40px"></div>
+                <div id=b style="width:25px; height:30px"></div>
+            </fieldset>
+        </div>"#));
+        let tree = fx.layout();
+        let (x, y) = if display == "flex" { (25., 0.) } else { (0., 40.) };
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(x, y, 25., 30.), "{display}\n{}", tree.dump());
+    }
+}
