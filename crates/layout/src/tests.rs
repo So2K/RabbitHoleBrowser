@@ -537,6 +537,21 @@ fn list_marker() {
 }
 
 #[test]
+fn outside_bullets_align_but_an_explicit_marker_keeps_its_own_spacing() {
+    let html = "<ul><li>a</li><li class=c>b</li><li class=s>c</li><li class=m>d</li></ul>";
+    let fx = Fixture::new(html, "ul{padding-left:40px} li{display:list-item;font:16px/24px 'DejaVu Sans'} .c{list-style-type:circle}.s{list-style-type:square}.m::marker{content:'•'}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    for li in &lis[..3] {
+        let marker = li.marker.as_ref().unwrap();
+        let center = marker.x + marker.width / 2.0;
+        assert!((li.content_rect.x - center - 14.5).abs() < 0.01);
+    }
+    let custom = lis[3].marker.as_ref().unwrap();
+    assert!((custom.x + custom.width - lis[3].content_rect.x).abs() < 0.01);
+}
+
+#[test]
 fn hit_test_link() {
     let html = "<p>Go <a href='x'>here</a> now</p>";
     let fx = Fixture::new(html, "");
