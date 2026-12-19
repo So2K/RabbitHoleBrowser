@@ -161,7 +161,7 @@ impl Tri {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static DEVICE_SIZE: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
