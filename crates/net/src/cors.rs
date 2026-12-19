@@ -340,15 +340,23 @@ pub(crate) fn unsafe_header_names<'a>(headers: impl Iterator<Item = (&'a str, &'
 /// must match the request origin (`*` only without credentials), and
 /// `Access-Control-Allow-Credentials: true` is needed with credentials.
 pub fn cors_check(resp_headers: &[(String, String)], origin: &str, include_credentials: bool) -> Result<(), String> {
-    let get = |n: &str| resp_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.trim_matches([' ', '\t']));
+    // Repeated header lines combine, so two `Access-Control-Allow-Origin`
+    // lines are a list (never equal to one origin).
+    let combined = |n: &str| -> Option<String> {
+        let mut values = resp_headers.iter().filter(|(k, _)| k == n).map(|(_, v)| v.trim_matches([' ', '\t']));
+        let first = values.next()?;
+        Some(values.fold(first.to_string(), |acc, v| format!("{acc}, {v}")))
+    };
+    let get = |n: &str| combined(n);
     let acao = get("access-control-allow-origin").ok_or_else(|| "No 'Access-Control-Allow-Origin' header is present on the requested resource".to_string())?;
+    let acao = acao.as_str();
     if acao == "*" && !include_credentials {
         return Ok(());
     }
     if acao != origin {
         return Err(format!("The 'Access-Control-Allow-Origin' header has a value '{acao}' that is not equal to the supplied origin '{origin}'"));
     }
-    if include_credentials && get("access-control-allow-credentials") != Some("true") {
+    if include_credentials && get("access-control-allow-credentials").as_deref() != Some("true") {
         return Err("The value of the 'Access-Control-Allow-Credentials' header in the response is not 'true' while the request's credentials mode is 'include'".into());
     }
     Ok(())
@@ -392,8 +400,21 @@ pub fn check_preflight(status: u16, resp_headers: &[(String, String)], origin: &
     }
     cors_check(resp_headers, origin, credentials)?;
     let get = |n: &str| resp_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.as_str());
-    let methods = split_list(get("access-control-allow-methods"));
-    let headers = split_list(get("access-control-allow-headers"));
+    // Every element of both lists must be a token, or the response is invalid.
+    let list = |name: &str| -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for (_, value) in resp_headers.iter().filter(|(k, _)| k == name) {
+            for item in split_list(Some(value)) {
+                if !item.bytes().all(is_token_byte) {
+                    return Err(format!("Invalid value '{item}' in the {name} header of the preflight response"));
+                }
+                out.push(item);
+            }
+        }
+        Ok(out)
+    };
+    let methods = list("access-control-allow-methods")?;
+    let headers = list("access-control-allow-headers")?;
     let max_age = get("access-control-max-age").and_then(|v| v.trim_matches([' ', '\t']).parse::<u64>().ok()).unwrap_or(5).min(7200);
     let r = PreflightResult {
         any_method: methods.iter().any(|m| m == "*"),
@@ -572,6 +593,11 @@ mod tests {
         assert!(filter_cors_headers(&h, false).iter().any(|(k, _)| k == "x-pub"));
         let h = hv(&[("x-pub", "2"), ("access-control-expose-headers", "x-pub, no no")]);
         assert!(!filter_cors_headers(&h, false).iter().any(|(k, _)| k == "x-pub"));
+        // Several Access-Control-Allow-Origin lines are a list, never a match.
+        assert!(cors_check(&hv(&[("access-control-allow-origin", "*"), ("access-control-allow-origin", "https://a.com")]), o, false).is_err());
+        // A preflight list with a non-token element is invalid.
+        let bad = hv(&[("access-control-allow-origin", "*"), ("access-control-allow-headers", "x-a,Bad value")]);
+        assert!(check_preflight(200, &bad, o, false, "GET", &["x-a".into()]).is_err());
     }
 }
 

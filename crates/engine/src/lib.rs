@@ -14,6 +14,7 @@ pub mod consent;
 mod cosmetic;
 pub mod diff;
 mod editing;
+mod permissions_policy;
 pub mod forms;
 pub mod frames;
 pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
@@ -587,7 +588,9 @@ pub(crate) fn page_csp(page: &Page) -> Vec<rabbithole_net::csp::Policy> {
 pub(crate) fn page_csp_ordered(page: &Page) -> (Vec<rabbithole_net::csp::Policy>, usize, Option<NodeId>) {
     use rabbithole_net::csp::parse_header;
     // An about:srcdoc document's 'self' is its creator's URL.
-    let self_url = page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base);
+    // About:blank documents in frames get theirs too (their base URL).
+    let blank_base = (page.url.scheme == "about" && page.url.path == "blank" && page.base_url.is_http()).then_some(&page.base_url);
+    let self_url = page.srcdoc.as_ref().map_or(blank_base.unwrap_or(&page.url), |s| &s.fallback_base);
     let mut out: Vec<rabbithole_net::csp::Policy> = page.csp_headers.iter().flat_map(|(value, report_only)| parse_header(value, self_url, *report_only)).collect();
     let header_len = out.len();
     let mut first_meta = None;
@@ -640,6 +643,8 @@ pub struct LoadedPage {
     pub(crate) style_refusals: Vec<StyleRefusal>,
     /// The response's `X-Frame-Options` header values joined with ", ".
     pub x_frame_options: Option<String>,
+    /// The response's `Permissions-Policy` header values joined with ", ".
+    pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
 }
@@ -831,6 +836,8 @@ impl Loader {
         page.status = resp.status;
         page.referrer_policy = rabbithole_net::ReferrerPolicy::from_headers(&resp.headers);
         (page.csp_headers, page.x_frame_options) = frames::embedding_headers(&resp.headers);
+        let policies: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("permissions-policy")).map(|(_, v)| v.as_str()).collect();
+        page.permissions_policy = (!policies.is_empty()).then(|| policies.join(", "));
         let endpoints: Vec<&str> = resp.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("reporting-endpoints")).map(|(_, v)| v.as_str()).collect();
         if !endpoints.is_empty() {
             page.reporting_endpoints = rabbithole_net::reporting::parse_reporting_endpoints(&endpoints.join(", "), &page.url).into_iter().map(|(n, u)| (n, u.to_string())).collect();
@@ -1000,6 +1007,7 @@ impl Loader {
             csp_headers: Vec::new(),
             style_refusals,
             x_frame_options: None,
+            permissions_policy: None,
             reporting_endpoints: Vec::new(),
         }
     }
@@ -2007,6 +2015,10 @@ pub struct Engine {
     pub auto_lazy_frames: bool,
     /// Share JavaScript agents for accessible frames in the same page.
     pub shared_frame_agents: bool,
+    /// Keep `window.open()` popups in this engine as auxiliary browsing
+    /// contexts of the opening page (same-origin scripting, `opener`,
+    /// named targets) instead of handing the URL to the embedder.
+    pub aux_windows: bool,
     /// Echo `console.*` output and script errors to stderr.
     pub console_to_stderr: bool,
     /// Origin-scoped `localStorage` shared by all pages (and by engines on
@@ -2074,6 +2086,8 @@ pub struct Page {
     /// Content Security Policy header values of the document's response
     /// (`true`: report-only).
     pub csp_headers: Vec<(String, bool)>,
+    /// The `Permissions-Policy` header of the document's response.
+    pub permissions_policy: Option<String>,
     /// The response's `Reporting-Endpoints` (name, absolute URL).
     pub reporting_endpoints: Vec<(String, String)>,
     /// Document-local web-font aliases/fallback over the Engine's shared store.
@@ -2218,6 +2232,7 @@ impl Engine {
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
+            aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -2244,6 +2259,7 @@ impl Engine {
             loader: Loader::new(),
             scripting: true,
             shared_frame_agents: shared_frame_agents_enabled(),
+            aux_windows: false,
             console_to_stderr: std::env::var("RH_JS_LOG").is_ok(),
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
@@ -2540,12 +2556,25 @@ impl Engine {
         let has_dynamic_rules = loaded.sheets.iter().any(sheet_has_dynamic_rules);
         let mut frame = self.frame_context.borrow_mut().take();
         let inherited_policy = frame.as_mut().and_then(|f| f.inherited_policy.take());
+        // Documents with a local scheme inherit their creator's policies,
+        // ahead of any of their own.
+        let local_scheme = loaded.url.scheme == "blob" || loaded.url.scheme == "data" || (loaded.url.scheme == "about" && matches!(loaded.url.path.as_str(), "blank" | "srcdoc"));
+        if local_scheme {
+            if let Some(f) = frame.as_mut() {
+                let mut headers = std::mem::take(&mut f.inherited_csp);
+                if !headers.is_empty() {
+                    headers.append(&mut loaded.csp_headers);
+                    loaded.csp_headers = headers;
+                }
+            }
+        }
         let referrer_policy = document_referrer_policy(&loaded.doc).or(loaded.referrer_policy).unwrap_or_default();
         let style_refusals = std::mem::take(&mut loaded.style_refusals);
         let mut page = Page {
             live: LivePage::new(),
             referrer_policy,
             csp_headers: loaded.csp_headers,
+            permissions_policy: loaded.permissions_policy,
             reporting_endpoints: loaded.reporting_endpoints,
             fonts,
             url: loaded.url,
@@ -2675,6 +2704,12 @@ impl Engine {
                     page.doc.csp_blocked_style_attrs.insert(n);
                 }
                 page.csp_style_violations.push((n, "style-src-attr", None, value));
+            }
+            // Inline event handler attributes are checked (and reported) as
+            // the parser creates them; the script side finds which fail.
+            let handlers: Vec<NodeId> = page.doc.descendants(Document::ROOT).filter(|&n| page.doc.element(n).is_some_and(|el| el.attrs.iter().any(|(name, _)| name.starts_with("on") && name.len() > 2))).collect();
+            for n in handlers {
+                page.csp_style_violations.push((n, "script-src-attr", None, String::new()));
             }
         }
         if !refusals.is_empty() {
@@ -3703,7 +3738,7 @@ impl Page {
         self.script.declarative_refresh_document = Some(self.doc.weak_identity());
         Some(PendingNavigation {
             reload_srcdoc: false,
-            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy),
+            request: Request::get(target).with_referer(self.url.clone()).with_referrer_policy(self.referrer_policy).with_user_activation(false),
             replace: true,
         })
     }

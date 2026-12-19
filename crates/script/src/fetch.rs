@@ -2014,6 +2014,10 @@ pub(crate) struct PendingFetch {
     pub promise: Option<ObjectId>,
     pub cancellation: Option<std::rc::Rc<crate::service_worker::FetchCancellation>>,
     keepalive: Option<KeepaliveReservation>,
+    /// The request's integrity metadata (empty when there is none).
+    integrity: String,
+    /// Redirect targets found in violation of connect-src, to report.
+    csp_guard: Option<crate::csp::RedirectGuard>,
     /// Abandons the network request if this entry is dropped before its
     /// response head arrived (abort, document teardown).
     _abort: Option<AbortOnDrop>,
@@ -2129,14 +2133,21 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
                 Err(std::sync::mpsc::TryRecvError::Empty) => { i += 1; continue; }
             };
             let request = st.pending_fetches.remove(i);
-            return Some((request.sink, result, timed_out, request.keepalive));
+            return Some((request.sink, result, timed_out, request.keepalive, request.integrity, request.csp_guard));
         }
         None
     };
     let started = std::time::Instant::now();
     let mut any = false;
-    while let Some((sink, r, timed_out, keepalive)) = next_ready(realm) {
+    while let Some((sink, r, timed_out, keepalive, integrity, csp_guard)) = next_ready(realm) {
         any = true;
+        // Redirects a policy refused or reported are reported now.
+        if let Some(guard) = csp_guard {
+            for target in guard.take() {
+                crate::csp::blocks(realm, "connect-src", &target, true, None);
+            }
+        }
+        let r = r.and_then(|reply| check_integrity(reply, &integrity));
         match sink {
             FetchSink::Promise(resolve, reject, url) => {
                 if debug_fetch() {
@@ -2178,6 +2189,44 @@ pub(crate) fn run_ready_fetches(realm: &mut Realm) -> bool {
     run_fetch_read_jobs(realm, started) || any
 }
 
+/// The connect-src check of each redirect target (documents only: a worker's
+/// violations are reported from its own checks).
+fn connect_src_redirect_check() -> Option<(rabbithole_net::RedirectCheck, crate::csp::RedirectGuard)> {
+    if state().borrow().worker_info.is_some() {
+        return None;
+    }
+    crate::csp::redirect_check(crate::csp::RedirectKind::Url("connect-src"))
+}
+
+/// Fetch's integrity check: with integrity metadata the whole body is read
+/// and compared first; an opaque response, or a mismatch, is a network error.
+fn check_integrity(mut reply: FetchReply, integrity: &str) -> Result<FetchReply, String> {
+    if integrity.trim().is_empty() {
+        return Ok(reply);
+    }
+    if reply.response_type == "opaque" || reply.response.status == 0 {
+        if let FetchReplyBody::Opaque(transport) | FetchReplyBody::Network(Some(transport)) = reply.body {
+            transport.cancel();
+        }
+        return Err("integrity check on an opaque response".into());
+    }
+    if let FetchReplyBody::Network(reader) = &mut reply.body {
+        let mut bytes = Vec::new();
+        if let Some(reader) = reader.take() {
+            loop {
+                match reader.read().recv() {
+                    Ok(Ok(chunk)) if chunk.is_empty() => break,
+                    Ok(Ok(chunk)) => bytes.extend_from_slice(&chunk),
+                    _ => return Err("the body could not be read".into()),
+                }
+            }
+        }
+        reply.response.body = bytes;
+        reply.body = FetchReplyBody::Buffered;
+    }
+    if crate::webcrypto::integrity_matches(integrity, &reply.response.body) { Ok(reply) } else { Err("integrity check failed".into()) }
+}
+
 /// Perform a request through the environment synchronously.
 pub(crate) fn do_fetch(url: &str, method: &str, headers: &[(String, String)], body: &[u8]) -> Result<rabbithole_net::Response, String> {
     if url.starts_with("blob:") {
@@ -2216,7 +2265,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
     };
     let (p, resolve, reject) = realm.new_promise();
     for id in [p, resolve, reject] { realm.native_root(Value::Object(id)); }
-    let request = (|| -> JsResult<(Request, bool)> {
+    let request = (|| -> JsResult<(Request, bool, String)> {
         let mut req = if let Some(source) = navigation.as_ref().filter(|_| !overridden) { source.clone() } else { build_request(&url, &method, Vec::new(), body.as_deref()).map_err(|e| realm.throw_type_error(&e))? };
         // Dangling markup mitigation: a network error.
         if let V::String(s) = input.v() {
@@ -2261,7 +2310,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let text = realm.to_rust_string(policy)?;
             if !text.is_empty() { req.referrer_policy = rabbithole_net::cors::ReferrerPolicy::parse(&text).filter(|policy| policy.as_str() == text).ok_or_else(|| realm.throw_type_error("Invalid fetch referrer policy"))?; }
         }
-        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|client| client.origin() != req.url.origin()) {
+        if req.mode == Some(rabbithole_net::RequestMode::SameOrigin) && req.url.scheme != "data" && req.initiator.as_ref().or(req.referer.as_ref()).is_some_and(|client| client.origin() != req.url.origin()) {
             return Err(realm.throw_type_error("Cross-origin fetch is forbidden in same-origin mode"));
         }
         let no_cors = req.mode == Some(rabbithole_net::RequestMode::NoCors);
@@ -2288,9 +2337,11 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             }
         }
         let keepalive = request_init_member(realm, &init, &input, "keepalive")?;
-        Ok((req, realm.to_boolean(&keepalive)))
+        let integrity = request_init_member(realm, &init, &input, "integrity")?;
+        let integrity = if integrity.is_undefined() { String::new() } else { realm.to_rust_string(integrity)? };
+        Ok((req, realm.to_boolean(&keepalive), integrity))
     })();
-    let (request, keepalive) = match request {
+    let (request, keepalive, integrity) = match request {
         Ok(req) => req,
         Err(e) => { realm.call(Value::Object(reject), Value::Undefined, &[e])?; return Ok(Value::Object(p)); }
     };
@@ -2320,6 +2371,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             return Ok(Value::Object(p));
         }
     };
+    let mut csp_guard = None;
     if !url.starts_with("blob:") {
         let interception = crate::service_worker::intercept_fetch(&request);
         let (rx, cancellation, abort) = if let Some((rx, token)) = interception {
@@ -2329,6 +2381,12 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             let token = rabbithole_net::CancelToken::new();
             let mut net_request = request.clone();
             net_request.cancel = Some(token.clone());
+            if navigation.is_none() {
+                if let Some((check, g)) = connect_src_redirect_check() {
+                    net_request.redirect_check = Some(check);
+                    csp_guard = Some(g);
+                }
+            }
             let rx = with_env(|env| {
                 (!buffered).then(|| env.fetch_background_stream(net_request.clone())).flatten().map(FetchReceiver::Stream)
                     .or_else(|| env.fetch_background(net_request.clone()).map(FetchReceiver::Network))
@@ -2342,7 +2400,7 @@ fn fetch_fn(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> 
             if debug_fetch() {
                 eprintln!("[fetch-js] > {} {} body={}B headers=[{}]", request.method, url.chars().take(160).collect::<String>(), request.body.as_ref().map_or(0, |b| b.data.len()), request.headers.iter().map(|(n, v)| if n.eq_ignore_ascii_case("content-encoding") || n.eq_ignore_ascii_case("content-type") { format!("{n}={}", String::from_utf8_lossy(v.as_bytes())) } else { n.clone() }).collect::<Vec<_>>().join(","));
             }
-            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, _abort: abort });
+            state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Promise(resolve, reject, url.clone()), promise: Some(p), cancellation, keepalive, integrity, csp_guard, _abort: abort });
             return Ok(Value::Object(p));
         }
     }
@@ -3310,9 +3368,9 @@ pub(crate) struct XhrData {
     pub response_url: String,
     pub ready_state: u8,
     pub sent: bool,
-    /// A body-bearing send is in its initial loadstart dispatch, before
-    /// the request or any upload progress has been handed to the network.
-    upload_before_dispatch: bool,
+    /// Size of the request body of an asynchronous send whose upload has not
+    /// completed yet (the upload events still owed).
+    upload_total: Option<u64>,
     window_realm: Option<u16>,
     generation: u64,
     sent_at: std::time::Instant,
@@ -3350,7 +3408,7 @@ fn xhr_ctor(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
             response_url: String::new(),
             ready_state: 0,
             sent: false,
-            upload_before_dispatch: false,
+            upload_total: None,
             window_realm,
             generation: 0,
             sent_at: std::time::Instant::now(),
@@ -3401,11 +3459,21 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         return Err(crate::misc::dom_exception(realm, "SecurityError", "Forbidden HTTP method"));
     }
     let method = normalize_http_method(&method);
-    let url = match resolve_url(&url) {
-        Some(u) => u.to_string(),
+    let mut parsed = match resolve_url(&url) {
+        Some(u) => u,
         None => return Err(crate::misc::dom_exception(realm, "SyntaxError", &format!("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL '{url}'"))),
     };
     let is_async = args.get(2).map(|v| realm.to_boolean(v)).unwrap_or(true);
+    // The user and password arguments replace those of the URL.
+    for (index, is_user) in [(3, true), (4, false)] {
+        if let Some(value) = args.get(index).filter(|v| !v.is_nullish()) {
+            let text = realm.to_rust_string(value.clone())?;
+            if parsed.is_http() {
+                if is_user { parsed.set_username(&text) } else { parsed.set_password(&text) }
+            }
+        }
+    }
+    let url = parsed.to_string();
     let window = state().borrow().worker_info.is_none();
     let changed = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
@@ -3419,7 +3487,7 @@ fn xhr_open(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         d.is_async = is_async;
         d.headers.clear();
         d.sent = false;
-        d.upload_before_dispatch = false;
+        d.upload_total = None;
         d.ready_state = 1;
         changed
     };
@@ -3500,15 +3568,18 @@ fn xhr_end(realm: &mut Realm, o: ObjectId, generation: u64, event: &str, loaded:
     let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
     xhr.ready_state = 4;
     xhr.sent = false;
-    let early_upload_abort = std::mem::take(&mut xhr.upload_before_dispatch) && event == "abort";
+    // An upload that never completed ends with the request's own outcome.
+    let unfinished_upload = xhr.upload_total.take().filter(|_| event != "load");
     fire_xhr_event(realm, o, "readystatechange");
-    if early_upload_abort && xhr_generation(realm, o, generation) {
-        let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
-        if let Some(upload) = upload {
-            realm.native_root(Value::Object(upload));
-            fire_xhr_progress(realm, upload, "abort", 0, None);
-            if xhr_generation(realm, o, generation) {
-                fire_xhr_progress(realm, upload, "loadend", 0, None);
+    if unfinished_upload.is_some() {
+        if xhr_generation(realm, o, generation) {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                fire_xhr_progress(realm, upload, event, 0, None);
+                if xhr_generation(realm, o, generation) {
+                    fire_xhr_progress(realm, upload, "loadend", 0, None);
+                }
             }
         }
     }
@@ -3542,6 +3613,19 @@ fn xhr_complete(realm: &mut Realm, o: ObjectId, generation: u64, result: Result<
         response.body.clear();
     }
     if is_async {
+        if let Some(upload_total) = xhr.upload_total.take() {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                for event in ["progress", "load", "loadend"] {
+                    fire_xhr_progress(realm, upload, event, upload_total as usize, Some(upload_total));
+                    if !xhr_generation(realm, o, generation) {
+                        return;
+                    }
+                }
+            }
+        }
+        let xhr = realm.host_data_mut::<XhrData>(o).unwrap();
         xhr.ready_state = 2;
         fire_xhr_event(realm, o, "readystatechange");
         if !xhr_generation(realm, o, generation) {
@@ -3615,6 +3699,8 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     };
     let utf8_body = document.is_some() || value.is_string();
     let started = std::time::Instant::now();
+    // Upload events fire only when the upload object has listeners at send().
+    let upload_listened = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object()).is_some_and(crate::events::has_any_listener);
     let (is_async, generation) = {
         let d = realm.host_data_mut::<XhrData>(o).unwrap();
         if d.ready_state != 1 || d.sent {
@@ -3635,7 +3721,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             }
         }
         d.sent = true;
-        d.upload_before_dispatch = d.is_async && body.is_some();
+        d.upload_total = body.as_ref().filter(|_| d.is_async && upload_listened).map(|b| b.len() as u64);
         d.sent_at = started;
         (d.is_async, d.generation)
     };
@@ -3651,11 +3737,25 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         if !xhr_generation(realm, o, generation) {
             return Ok(Value::Undefined);
         }
-        realm.host_data_mut::<XhrData>(o).unwrap().upload_before_dispatch = false;
+        if let Some(total) = realm.host_data::<XhrData>(o).and_then(|d| d.upload_total) {
+            let upload = realm.obj(o).props.get(&slot_key("upload")).and_then(|property| property.value.as_object());
+            if let Some(upload) = upload {
+                realm.native_root(Value::Object(upload));
+                fire_xhr_progress(realm, upload, "loadstart", 0, Some(total));
+                if !xhr_generation(realm, o, generation) {
+                    return Ok(Value::Undefined);
+                }
+            }
+        }
         if let Ok(request) = &request {
             let token = rabbithole_net::CancelToken::new();
             let mut request = request.clone();
             request.cancel = Some(token.clone());
+            let mut xhr_guard = None;
+            if let Some((check, g)) = connect_src_redirect_check() {
+                request.redirect_check = Some(check);
+                xhr_guard = Some(g);
+            }
             let request = &request;
             let background = with_env(|env| {
                 env.fetch_background_xhr(request.clone()).map(FetchReceiver::Xhr)
@@ -3663,7 +3763,7 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
             });
             if let Some(rx) = background {
                 crate::host::root_value(realm, &Value::Object(o));
-                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, _abort: Some(AbortOnDrop(token)) });
+                state().borrow_mut().pending_fetches.push(PendingFetch { rx, sink: FetchSink::Xhr(o, generation), promise: None, cancellation: None, keepalive: None, integrity: String::new(), csp_guard: xhr_guard, _abort: Some(AbortOnDrop(token)) });
                 return Ok(Value::Undefined);
             }
         }
@@ -3672,7 +3772,20 @@ fn xhr_send(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
         crate::window::add_timer(realm, Value::Object(callback), 0.0, Vec::new(), false);
         return Ok(Value::Undefined);
     }
+    let mut sync_guard = None;
+    let request = request.map(|mut request| {
+        if let Some((check, g)) = connect_src_redirect_check() {
+            request.redirect_check = Some(check);
+            sync_guard = Some(g);
+        }
+        request
+    });
     let response = request.and_then(xhr_perform);
+    if let Some(guard) = sync_guard {
+        for target in guard.take() {
+            crate::csp::blocks(realm, "connect-src", &target, true, None);
+        }
+    }
     let failed = response.is_err();
     xhr_complete(realm, o, generation, response, "error");
     if failed {

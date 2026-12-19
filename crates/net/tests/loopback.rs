@@ -131,6 +131,24 @@ fn fetcher() -> Fetcher {
 // ---------------------------------------------------------------- tests
 
 #[test]
+fn a_basic_challenge_is_answered_with_the_credentials_of_the_url() {
+    let server = serve(Arc::new(|request| match request.header("authorization") {
+        Some(value) => (200, hv(&[("cache-control", "no-store")]), value.as_bytes().to_vec()),
+        None => (401, hv(&[("www-authenticate", "Basic realm=\"test\""), ("cache-control", "no-store")]), b"no".to_vec()),
+    }));
+    let fetcher = fetcher();
+    let url = Url::parse_absolute(&format!("http://user:p%40ss@127.0.0.1:{}/x", server.port)).unwrap();
+    let response = fetcher.fetch(&url).unwrap();
+    assert_eq!(response.status, 200);
+    // base64("user:p@ss")
+    assert_eq!(String::from_utf8_lossy(&response.body), "Basic dXNlcjpwQHNz");
+    assert_eq!(server.requests().len(), 2);
+    // Without credentials in the URL the 401 stays.
+    let plain = fetcher.fetch(&server.url("/y")).unwrap();
+    assert_eq!(plain.status, 401);
+}
+
+#[test]
 fn small_unread_fetch_bodies_release_http1_slots() {
     let server = serve(Arc::new(|request| {
         (200, hv(&[("cache-control", "no-store")]), request.path.as_bytes().to_vec())
@@ -788,6 +806,28 @@ fn event_source_stream_and_reconnect() {
     // Wrong MIME type: error without reconnection.
     let es = EventSource::connect(&f, &srv.url("/bad"), false, Some(&page), None).unwrap();
     assert!(matches!(es.next_event(t), Some(SseEvent::Error { reconnecting: false, .. })));
+}
+
+#[test]
+fn cross_origin_event_source_needs_no_preflight() {
+    let page_server = serve(Arc::new(|_r: &Req| (200, vec![], vec![])));
+    let page = page_server.url("/page");
+    let allow = page_server.origin();
+    let srv = serve(Arc::new(move |req: &Req| {
+        if req.method == "OPTIONS" {
+            return (204, hv(&[("access-control-allow-origin", &allow), ("access-control-allow-credentials", "true")]), vec![]);
+        }
+        (200, hv(&[("content-type", "text/event-stream"), ("access-control-allow-origin", &allow), ("access-control-allow-credentials", "true")]), b"data: x\n\n".to_vec())
+    }));
+    let f = fetcher();
+    let es = EventSource::connect(&f, &srv.url("/events"), true, Some(&page), None).unwrap();
+    let t = Duration::from_secs(5);
+    assert_eq!(es.next_event(t), Some(SseEvent::Open));
+    assert!(matches!(es.next_event(t), Some(SseEvent::Message { ref data, .. }) if data == "x"));
+    es.close();
+    let reqs = srv.requests();
+    assert!(reqs.iter().all(|r| r.method == "GET"), "no preflight expected: {reqs:?}");
+    assert_eq!(reqs[0].header("cache-control"), Some("no-cache"));
 }
 
 // ------------------------------------------------------------ h2 server

@@ -70,6 +70,8 @@ mod serialization;
 mod shadow;
 mod templates;
 mod window;
+mod navapi;
+pub use navapi::set_permission_override;
 mod csp;
 mod reporting;
 mod windows;
@@ -87,6 +89,8 @@ pub use service_worker::{ServiceWorkerRegistry, ServiceWorkerScope, ServiceWorke
 mod tests;
 #[cfg(test)]
 mod tests_webapi;
+#[cfg(test)]
+mod tests_navapi;
 #[cfg(test)]
 mod tests_worker_nested_ports;
 #[cfg(test)]
@@ -116,7 +120,8 @@ mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
 
-pub use env::{FormSubmissionValue, HostEnv};
+pub use env::{AuxWindowOpen, FormSubmissionValue, HostEnv};
+pub use windows::PopupGeometry;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 pub use rabbithole_js as js;
@@ -165,6 +170,7 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:html.js", include_str!("js/html.js")),
     ("rabbithole:observers.js", include_str!("js/observers.js")),
     ("rabbithole:platform.js", include_str!("js/platform.js")),
+    ("rabbithole:navapi.js", include_str!("js/navapi.js")),
     ("rabbithole:editing.js", include_str!("js/editing.js")),
     ("rabbithole:crypto.js", include_str!("js/crypto.js")),
     ("rabbithole:lazy.js", include_str!("js/lazy.js")),
@@ -177,6 +183,11 @@ const JS_APIS: &[(&str, &str)] = &[
     ("rabbithole:observable.js", include_str!("js/observable.js")),
     ("rabbithole:webidl.js", include_str!("js/webidl.js")),
 ];
+
+/// Is the document hidden: its tab is in the background, or it is unloading.
+pub(crate) fn document_hidden() -> bool {
+    media::page_hidden() || state().borrow().unload_hidden
+}
 
 /// Timers of a throttled (offscreen embedded) document run at most this often.
 const THROTTLED_TIMER_BATCH_MS: f64 = 1000.0;
@@ -549,6 +560,7 @@ impl ScriptHost {
         };
         let serial = agent::next_serial();
         crate::csp::forget_nonces(agent.realm_ptr(), index);
+        crate::csp::forget_realm_verdicts(agent.realm_ptr());
         let frame = env.frame_id();
         let realm = agent.realm_mut();
         // Set up the new realm as the running one (the agent may be running
@@ -601,6 +613,8 @@ impl ScriptHost {
             timer_gate: 0.0,
             grace_until: 0.0,
             last_tick: 0.0,
+            last_hidden: media::page_hidden(),
+            unload_hidden: false,
             dirty: false,
             ready_state,
             loading: ready_state == "loading",
@@ -905,6 +919,7 @@ impl ScriptHost {
         st.listeners.retain(|k, _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.listener_counts.retain(|(k, _), _| !matches!(k, TargetKey::Node(n) if n.doc == doc));
         st.inline_handlers.retain(|(n, _), _| n.doc != doc);
+        crate::csp::forget_handler_verdicts(doc);
     }
 
     /// The document already finished loading (a realm created after the
@@ -1108,7 +1123,12 @@ impl ScriptHost {
             // ('scroll', ...)` must see it too.
             return self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), event_type, EventInit::simple(true, false), true));
         }
-        self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true))
+        let result = self.enter(env, |realm| events::dispatch(realm, TargetKey::Window, event_type, EventInit::simple(false, false), true));
+        if event_type == "pagehide" && !media::page_hidden() && !std::mem::replace(&mut self.state.borrow_mut().unload_hidden, true) {
+            // Unloading a visible document hides it (after pagehide, before unload).
+            self.enter(env, |realm| events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true));
+        }
+        result
     }
 
     /// Activate a details disclosure through the normal attribute mutation path.
@@ -1265,7 +1285,14 @@ impl ScriptHost {
             let slice_end = realm.wall_deadline().map(|deadline| deadline.min(slice_end)).unwrap_or(slice_end);
             state().borrow_mut().last_tick = now_ms;
             realm.begin_task();
-            let mut ran = node::run_ready_script_fetches(realm);
+            // The embedder showed or hid the tab: document.hidden changed.
+            let hidden = media::page_hidden();
+            let visibility_changed = std::mem::replace(&mut state().borrow_mut().last_hidden, hidden) != hidden;
+            if visibility_changed {
+                events::dispatch(realm, TargetKey::Node(NodeRef::main(Document::ROOT)), "visibilitychange", EventInit::simple(true, false), true);
+            }
+            let mut ran = visibility_changed;
+            ran |= node::run_ready_script_fetches(realm);
             ran |= fetch::run_ready_fetches(realm);
             ran |= indexed_db::deliver_notices(realm);
             // Timers due, in order of due time then id. Fetch completions
@@ -1443,7 +1470,7 @@ impl ScriptHost {
             let r = r + st.time_origin;
             due = Some(due.map(|d| d.min(r)).unwrap_or(r));
         }
-        if !st.workers.ops.is_empty() {
+        if !st.workers.ops.is_empty() || st.last_hidden != media::page_hidden() {
             due = Some(st.last_tick);
         }
         if st.indexed_db.as_ref().is_some_and(indexed_db::Binding::has_work) {
@@ -1601,6 +1628,14 @@ impl ScriptHost {
         })
     }
 
+    /// Content Security Policy for a `javascript:` URL navigation started
+    /// by element `node` (a click on a link): reports violations; returns
+    /// whether it must not run.
+    pub fn csp_blocks_javascript_url(&mut self, env: &mut dyn HostEnv, node: NodeId, url: &str) -> bool {
+        let n = NodeRef { doc: 0, node };
+        self.enter(env, |realm| crate::csp::blocks_javascript_url(realm, n, url))
+    }
+
     /// Report the Content Security Policy violations of a request for
     /// `url` made by element `node` (`effective`: its effective directive,
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
@@ -1616,6 +1651,10 @@ impl ScriptHost {
     pub fn csp_report_style(&mut self, env: &mut dyn HostEnv, node: NodeId, effective: &str, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
+            None if effective == "script-src-attr" => {
+                crate::csp::check_handler_attributes(realm, n);
+                false
+            }
             Some(url) => crate::csp::blocks_style_link(realm, n, url),
             None => crate::csp::blocks_inline_style(realm, n, effective, source),
         })

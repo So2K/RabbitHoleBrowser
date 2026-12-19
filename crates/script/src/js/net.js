@@ -601,6 +601,8 @@
       if (u.protocol !== 'ws:' && u.protocol !== 'wss:') throw domError(`Failed to construct 'WebSocket': The URL's scheme must be either 'http', 'https', 'ws', or 'wss'. '${u.protocol}' is not allowed.`, 'SyntaxError');
       // (An empty fragment counts: `hash` is then empty, `href` ends in '#'.)
       if (u.href.includes('#')) throw domError("Failed to construct 'WebSocket': The URL contains a fragment identifier ('" + u.hash + "'). Fragment identifiers are not allowed in WebSocket URLs.", 'SyntaxError');
+      // The argument is a protocol string, a sequence, or a WebSocketInit dictionary.
+      if (protocols !== null && typeof protocols === 'object' && typeof protocols[Symbol.iterator] !== 'function') protocols = protocols.protocols === undefined ? [] : protocols.protocols;
       const list = typeof protocols === 'string' ? [protocols] : Array.from(protocols, String);
       if (new Set(list.map(p => p.toLowerCase())).size !== list.length) throw domError("Failed to construct 'WebSocket': The subprotocol is duplicated.", 'SyntaxError');
       for (const p of list) if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(p)) throw domError(`Failed to construct 'WebSocket': The subprotocol '${p}' is invalid.`, 'SyntaxError');
@@ -690,6 +692,8 @@
   N.installHandlers(EventSource.prototype, ['open', 'message', 'error']);
 
   // Events from native connections: hook(obj, type, ...args).
+  // Events the browser fires on a socket are trusted.
+  const fireTrusted = (obj, ev) => N.dispatchIdbEvent(obj, ev);
   function socketEvent(obj, type, a, b, c, d) {
     const st = obj[S];
     if (obj instanceof WebSocket) {
@@ -697,22 +701,22 @@
         case 'open':
           if (st.state !== 0) return;
           st.state = 1; st.protocol = a || ''; st.extensions = b || '';
-          obj.dispatchEvent(new Event('open'));
+          fireTrusted(obj, new Event('open'));
           return;
         case 'message':
         case 'binary': {
           if (st.state !== 1) return;
           const data = type === 'message' ? a : st.binaryType === 'arraybuffer' ? a : new g.Blob([a]);
-          obj.dispatchEvent(new g.MessageEvent('message', { data, origin: new URL(st.url).origin }));
+          fireTrusted(obj, new g.MessageEvent('message', { data, origin: new URL(st.url).origin }));
           return;
         }
         case 'error':
           if (st.state === 3) return;
-          obj.dispatchEvent(new Event('error'));
+          fireTrusted(obj, new Event('error'));
           return;
         case 'close':
           st.state = 3; st.id = null;
-          obj.dispatchEvent(new g.CloseEvent('close', { wasClean: !!c, code: a, reason: b || '' }));
+          fireTrusted(obj, new g.CloseEvent('close', { wasClean: !!c, code: a, reason: b || '' }));
           return;
       }
       return;
@@ -722,17 +726,17 @@
       switch (type) {
         case 'open':
           st.state = 1;
-          obj.dispatchEvent(new Event('open'));
+          fireTrusted(obj, new Event('open'));
           return;
         case 'sse':
           st.lastId = c;
-          obj.dispatchEvent(new g.MessageEvent(a || 'message', { data: b, origin: d || new URL(st.url).origin, lastEventId: c }));
+          fireTrusted(obj, new g.MessageEvent(a || 'message', { data: b, origin: d || new URL(st.url).origin, lastEventId: c }));
           return;
         case 'error':
           // b: the client reconnects by itself.
           st.state = b ? 0 : 2;
           if (!b) st.id = null;
-          obj.dispatchEvent(new Event('error'));
+          fireTrusted(obj, new Event('error'));
           return;
       }
     }

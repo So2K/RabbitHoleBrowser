@@ -7,7 +7,7 @@
 
 use crate::env::with_env;
 use crate::host::{arg, root_value, state};
-use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value};
+use rabbithole_js::{JsResult, ObjectId, PropertyKey, Realm, Root, Value, V};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -312,7 +312,12 @@ pub(crate) fn install(realm: &mut Realm) {
     let info = realm.new_native_function("info", 3, native_info);
     let encode_blob = realm.new_native_function("serializeBlob", 1, crate::fetch::serialize_blob);
     let decode_blob = realm.new_native_function("deserializeBlob", 4, crate::fetch::deserialize_blob);
-    let args = [Value::Object(post), Value::Object(info), Value::str(&namespace), Value::Object(encode_blob), Value::Object(decode_blob)];
+    let encode_bytes = realm.new_native_function("serializeBytes", 1, serialize_bytes);
+    let decode_bytes = realm.new_native_function("deserializeBytes", 1, deserialize_bytes);
+    let args = [
+        Value::Object(post), Value::Object(info), Value::str(&namespace), Value::Object(encode_blob), Value::Object(decode_blob),
+        Value::Object(encode_bytes), Value::Object(decode_bytes),
+    ];
     match realm.call(factory, Value::Undefined, &args) {
         Ok(api) if api.is_object() => {
             let id = api.as_object().unwrap();
@@ -487,7 +492,7 @@ pub(crate) fn named_child_target(name: &str) -> Option<u64> {
     if name.is_empty() || name.starts_with('_') {
         return None;
     }
-    with_env(|env| env.frame_named_child(env.frame_id(), name))
+    with_env(|env| env.frame_named_target(name))
 }
 
 /// `postMessage` from the running realm to frame `args[0]` (message,
@@ -627,6 +632,18 @@ fn reply_value(realm: &mut Realm, id: u64, r: Option<crate::FrameReply>) -> JsRe
 }
 
 /// `post(targetId, serializedData, targetOrigin)`.
+/// Base64 of an ArrayBuffer's bytes: far smaller and faster to parse than a JSON array of numbers.
+fn serialize_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let bytes = crate::fetch::buffer_source_bytes(realm, &args.first().cloned().unwrap_or(Value::Undefined), "Failed to serialize an ArrayBuffer")?;
+    Ok(Value::str(&rabbithole_net::transport::base64_encode(&bytes)))
+}
+
+fn deserialize_bytes(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::String(encoded)) = args.first().map(Value::v) else { return Err(realm.throw_type_error("Invalid serialized ArrayBuffer")); };
+    let Some(bytes) = rabbithole_net::base64_decode(&encoded.to_rust_string()) else { return Err(realm.throw_type_error("Invalid serialized ArrayBuffer bytes")); };
+    Ok(crate::fetch::make_array_buffer(realm, bytes))
+}
+
 fn native_post(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let Some(target) = to_id(realm, arg(args, 0))? else { return Ok(Value::Undefined) };
     let data = realm.to_rust_string(arg(args, 1))?;
@@ -677,6 +694,21 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             }
             Some(cur)
         })),
+        "isAux" => Value::Bool(with_env(|env| env.frame_is_aux(id))),
+        "opener" => id_value(with_env(|env| env.frame_opener(id))),
+        "close" => {
+            with_env(|env| env.close_aux_window(id));
+            Value::Undefined
+        }
+        "setName" => {
+            let name = realm.to_rust_string(arg(args, 2))?;
+            with_env(|env| env.set_aux_window_name(id, &name));
+            Value::Undefined
+        }
+        "disown" => {
+            with_env(|env| env.disown_aux_window(id));
+            Value::Undefined
+        }
         "length" => Value::Number(with_env(|env| env.frame_children(id)).len() as f64),
         "child" => {
             let i = realm.to_number(arg(args, 2))?;

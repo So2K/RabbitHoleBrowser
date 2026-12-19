@@ -3,7 +3,7 @@
 // `event.source`), cross-realm `postMessage` with structured cloning.
 // Evaluated once per realm; `post(targetId, data, targetOrigin)` and
 // `info(id, what, index)` are natives implemented by the engine.
-(function (post, info, bridgeNamespace, encodeBlob, decodeBlob) {
+(function (post, info, bridgeNamespace, encodeBlob, decodeBlob, encodeBytes, decodeBytes) {
   'use strict';
   if (typeof bridgeNamespace !== 'string' || !bridgeNamespace) throw new TypeError('Missing frame bridge namespace');
   const SELF = info(-1, 'self', 0);
@@ -55,6 +55,7 @@
   // `windows` (scripting calls into another same-origin realm only, never
   // postMessage/structuredClone): WindowProxies cross by reference as
   // { t: 'win', f: frame id } instead of failing with DataCloneError.
+  const HOLE = { t: 'h' };
   function serialize(value, ports, offscreen, windows) {
     const pendingCanvases = [];
     const seen = new Map();
@@ -99,13 +100,29 @@
       if (blob !== null) return { t: 'blob', id, v: blob };
       const tag = Object.prototype.toString.call(v).slice(8, -1);
       switch (tag) {
-        case 'Array': return { t: 'a', id, v: Array.prototype.map.call(v, enc), l: v.length };
+        case 'Array': {
+          // Holes stay holes; other own enumerable properties are copied too.
+          const length = v.length;
+          const items = new Array(length);
+          let present = 0;
+          for (let i = 0; i < length; i++) {
+            if (Object.prototype.hasOwnProperty.call(v, i)) { put(items, i, enc(v[i])); present++; } else put(items, i, HOLE);
+          }
+          const keys = Object.keys(v);
+          if (keys.length === present) return { t: 'a', id, v: items, l: length };
+          const extra = [];
+          for (const k of keys) if (String(k >>> 0) !== k || (k >>> 0) >= length) append(extra, [k, enc(v[k])]);
+          return { t: 'a', id, v: items, l: length, p: extra };
+        }
         case 'Date': return { t: 'd', id, v: v.getTime() };
         case 'RegExp': return { t: 'r', id, s: v.source, f: v.flags };
-        case 'Boolean': case 'Number': case 'String': return { t: 'w', id, k: tag, v: enc(v.valueOf()) };
+        case 'Boolean': case 'Number': case 'String': case 'BigInt': return { t: 'w', id, k: tag, v: enc(v.valueOf()) };
         case 'Map': { const e = []; v.forEach((val, key) => append(e, [enc(key), enc(val)])); return { t: 'm', id, v: e }; }
         case 'Set': { const e = []; v.forEach((val) => append(e, enc(val))); return { t: 's', id, v: e }; }
-        case 'ArrayBuffer': return { t: 'ab', id, v: Array.from(new Uint8Array(v)) };
+        case 'ArrayBuffer': {
+          if (bufferDetached.call(v)) throw cloneError('ArrayBuffer');
+          return { t: 'ab', id, s: encodeBytes(v) };
+        }
         case 'Error': return { t: 'e', id, n: String(v.name), m: String(v.message) };
       }
       if (typeof ArrayBuffer === 'function' && ArrayBuffer.isView && ArrayBuffer.isView(v)) {
@@ -123,6 +140,7 @@
         return { t: 'port', id, i: ports.get(v) };
       }
       if (typeof Node === 'function' && v instanceof Node) throw cloneError(tag);
+      if ((typeof EventTarget === 'function' && v instanceof EventTarget) || (typeof Event === 'function' && v instanceof Event) || (typeof MessageChannel === 'function' && v instanceof MessageChannel)) throw cloneError(tag);
       const props = [];
       for (const k of Object.keys(v)) append(props, [k, enc(v[k])]);
       return { t: 'o', id, v: props };
@@ -146,7 +164,7 @@
             if (!Array.isArray(x.v) || x.l !== x.v.length) throw cloneError('Array');
             break;
           case 'ab':
-            if (!Array.isArray(x.v)) throw cloneError('ArrayBuffer');
+            if (!Array.isArray(x.v) && typeof x.s !== 'string') throw cloneError('ArrayBuffer');
             break;
           case 'o': case 'm': case 's':
             if (!Array.isArray(x.v)) throw cloneError('Collection');
@@ -166,7 +184,8 @@
         case 'canvas': out = codec.receiveCanvas(x.size); break;
         case 'a':
           out = new Array(x.l || 0); objs.set(x.id, out);
-          x.v.forEach((e, i) => { put(out, i, dec(e)); });
+          x.v.forEach((e, i) => { if (!(e && e.t === 'h')) put(out, i, dec(e)); });
+          if (x.p) for (const [k, e] of x.p) put(out, k, dec(e));
           return out;
         case 'd': out = new Date(x.v); break;
         case 'r': out = new RegExp(x.s, x.f); break;
@@ -174,7 +193,7 @@
         case 'm': out = new Map(); objs.set(x.id, out); for (const [k, v] of x.v) out.set(dec(k), dec(v)); return out;
         case 's': out = new Set(); objs.set(x.id, out); for (const v of x.v) out.add(dec(v)); return out;
         case 'blob': out = decodeBlob(x.v[0], x.v[1], x.v[2], x.v[3]); break;
-        case 'ab': out = new Uint8Array(x.v).buffer; break;
+        case 'ab': out = typeof x.s === 'string' ? decodeBytes(x.s) : new Uint8Array(x.v).buffer; break;
         case 'ck': out = codec.cryptoKey ? codec.cryptoKey.decode(x.v) : undefined; break;
         case 'pl': { const p = codec.platform.find((q) => q.kind === x.k); out = p ? p.decode(x.v) : undefined; break; }
         case 'ta': {
@@ -201,6 +220,14 @@
   }
 
   // ---- WindowProxy for another frame
+  // The properties of a cross-origin Window (HTML §7.2.3.3); any other
+  // access throws a SecurityError.
+  const CROSS_ORIGIN_WINDOW_KEYS = new Set(['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage']);
+  function crossOriginError(key) {
+    const name = typeof key === 'symbol' ? key.toString() : String(key);
+    const msg = "Blocked a frame from accessing a cross-origin frame (property '" + name + "').";
+    return typeof DOMException === 'function' ? new DOMException(msg, 'SecurityError') : new TypeError(msg);
+  }
   function targetOriginOf(arg) {
     if (arg && typeof arg === 'object') return arg.targetOrigin === undefined ? '/' : String(arg.targetOrigin);
     return arg === undefined ? '/' : String(arg);
@@ -292,7 +319,7 @@
     }
     const target = {
       postMessage(message, targetOrigin, transfer) { postToFrame(id, message, targetOrigin, transfer); },
-      focus() {}, blur() {}, close() {},
+      focus() {}, blur() {}, close() { info(id, 'close', 0); },
       get screenX() { const live = sharedWindow(); return live ? live.screenX : sameOrigin(id) ? foreignValue(id, 'screenX') : 0; },
       get screenY() { const live = sharedWindow(); return live ? live.screenY : sameOrigin(id) ? foreignValue(id, 'screenY') : 0; },
       addEventListener(...args) { return sharedWindow()?.addEventListener(...args); },
@@ -303,7 +330,15 @@
       get frames() { return p; },
       get parent() { return windowFor(info(id, 'parent', 0)); },
       get top() { return windowFor(info(id, 'top', 0)); },
-      get opener() { return null; },
+      get opener() {
+        const live = sharedWindow();
+        if (live) {
+          const value = live.opener;
+          return value !== null && typeof value === 'object' ? info(id, 'observeWindow', value) : value;
+        }
+        const o = info(id, 'opener', 0);
+        return o < 0 ? null : windowFor(o);
+      },
       get length() { return info(id, 'length', 0); },
       get closed() { return info(id, 'closed', 0); },
       get location() { return sharedWindow()?.location ?? location; },
@@ -321,6 +356,15 @@
     let abortSignal;
     p = new Proxy(target, {
       get(t, key) {
+        // (A discarded context keeps answering as the last document did.)
+        if (!CROSS_ORIGIN_WINDOW_KEYS.has(key) && !sameOrigin(id) && !info(id, 'closed', 0)) {
+          if (key === 'then' || key === Symbol.toStringTag || key === Symbol.hasInstance || key === Symbol.isConcatSpreadable) return undefined;
+          if (!(typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key)) {
+            // Named frames (`parent.frames['name']`) are not cross-origin properties
+            // either, but an existing named child stays reachable below.
+            if (typeof key === 'symbol' || info(id, 'named', key) < 0) throw crossOriginError(key);
+          }
+        }
         if (typeof key === 'string' && key !== '' && String(Number(key) >>> 0) === key) {
           const child = info(id, 'child', Number(key));
           return child < 0 ? undefined : windowFor(child);
@@ -508,6 +552,33 @@
     replaceableOwn('frames', () => g);
   }
   replaceableOwn('length', own.length);
+  // Test automation: the frame id of the popup that is the top-level
+  // context of `w`, or -1.
+  defineData(g, '__rhAuxRoot', { __proto__: null, value(w) {
+    const t = w.top;
+    const id = t === g ? SELF : ids.get(t);
+    return id !== undefined && id >= 0 && info(id, 'isAux', 0) ? id : -1;
+  }, writable: true, enumerable: false, configurable: true });
+  // An auxiliary browsing context (a popup opened by window.open) is its
+  // own top-level context: it reports its opener and can close itself.
+  if (info(SELF, 'isAux', 0)) {
+    const closeSelf = { close() { info(SELF, 'close', 0); } }.close;
+    defineData(g, 'close', { __proto__: null, value: closeSelf, writable: true, enumerable: true, configurable: true });
+    defineData(g, 'closed', { get() { return info(SELF, 'closed', 0); }, set: undefined, configurable: true, enumerable: true });
+    defineData(g, 'name', {
+      get() { return info(SELF, 'name', 0) ?? ''; },
+      set(value) { info(SELF, 'setName', String(value)); },
+      configurable: true, enumerable: true,
+    });
+    defineData(g, 'opener', {
+      get() { const o = info(SELF, 'opener', 0); return o < 0 ? null : windowFor(o); },
+      set(value) {
+        if (value === null) info(SELF, 'disown', 0);
+        defineData(g, 'opener', { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+      },
+      configurable: true, enumerable: true,
+    });
+  }
   for (let i = 0; i < 16; i++) {
     Object.defineProperty(g, String(i), {
       get() { const c = info(SELF, 'child', i); return c < 0 ? undefined : windowFor(c); },
@@ -538,6 +609,32 @@
   }
   const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false, platform: [] };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
+  // Serializable geometry platform objects.
+  {
+    const MATRIX = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
+    const geometry = [
+      ['DOMMatrix', MATRIX], ['DOMMatrixReadOnly', MATRIX],
+      ['DOMPoint', ['x', 'y', 'z', 'w']], ['DOMPointReadOnly', ['x', 'y', 'z', 'w']],
+      ['DOMRect', ['x', 'y', 'width', 'height']], ['DOMRectReadOnly', ['x', 'y', 'width', 'height']],
+    ];
+    for (const [kind, fields] of geometry) {
+      const matrix = fields === MATRIX;
+      codec.platform.push({
+        kind,
+        encode: (v) => {
+          const C = g[kind];
+          if (typeof C !== 'function' || !(v instanceof C)) return null;
+          const r = fields.map((f) => v[f]);
+          return matrix ? { is2D: v.is2D, v: r } : { v: r };
+        },
+        decode: (r) => {
+          const C = g[kind];
+          if (!matrix) return new C(...r.v);
+          return new C(r.is2D ? [r.v[0], r.v[1], r.v[4], r.v[5], r.v[12], r.v[13]] : r.v);
+        },
+      });
+    }
+  }
 
   // structuredClone with the same algorithm as postMessage.
   Object.defineProperty(g, 'structuredClone', {

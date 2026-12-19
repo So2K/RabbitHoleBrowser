@@ -950,6 +950,11 @@ pub(crate) fn has_event_listener(realm: &mut Realm, _this: Value, args: &[Value]
     Ok(Value::Bool(st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty))))
 }
 
+/// Whether `target` has any listener or event handler at all.
+pub(crate) fn has_any_listener(target: ObjectId) -> bool {
+    state().borrow().listeners.get(&TargetKey::Object(target)).is_some_and(|list| !list.is_empty())
+}
+
 /// Resolve `this` of an EventTarget method to a key.
 pub(crate) fn target_key(realm: &Realm, this: &Value) -> Option<TargetKey> {
     match this.v() {
@@ -1488,6 +1493,7 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             "input" | "beforeinput" => "InputEvent",
             "scroll" | "resize" | "load" | "unload" | "abort" | "error" | "select" => "UIEvent",
             "popstate" => "PopStateEvent",
+            "pageshow" | "pagehide" => "PageTransitionEvent",
             "hashchange" => "HashChangeEvent",
             "message" => "MessageEvent",
             _ => "Event",
@@ -2044,6 +2050,12 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
+    if crate::csp::blocks_inline_handler(realm, n, &attr, &body) {
+        // Blocked handlers stay uncompiled (and unreported again) until
+        // the attribute changes.
+        state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
+        return None;
+    }
     let src = if window_error {
         format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
     } else {
@@ -2465,6 +2477,52 @@ pub(crate) fn activate_button_command(realm: &mut Realm, source: NodeRef) -> boo
     true
 }
 
+/// The `target` of the first `<base>` element with one: the default
+/// browsing context name of links and forms.
+fn base_target(doc: &Document) -> Option<String> {
+    doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "base") && doc.attr(n, "target").is_some()).and_then(|n| doc.attr(n, "target")).map(str::to_owned)
+}
+
+/// Navigate the browsing context a link's `target` selects (HTML "rules for
+/// choosing a navigable"): the current one, a frame ancestor, a named frame
+/// or popup, or a new popup when the embedder keeps them.
+fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
+    let name = target.unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty() || lower == "_self" {
+        crate::window::navigate_to(realm, url, false);
+        return;
+    }
+    if lower == "_parent" || lower == "_top" {
+        let own = with_env(|env| env.frame_id());
+        let mut id = own;
+        for _ in 0..32 {
+            let Some(parent) = with_env(|env| env.frame_parent(id)) else { break };
+            id = parent;
+            if lower == "_parent" { break; }
+        }
+        if id == own { crate::window::navigate_to(realm, url, false); } else { with_env(|env| env.navigate_frame(id, &url.to_string())); }
+        return;
+    }
+    if lower != "_blank" && !noopener {
+        if let Some(id) = crate::frames::named_child_target(&name) {
+            with_env(|env| env.navigate_frame(id, &url.to_string()));
+            return;
+        }
+    }
+    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
+    if with_env(|env| env.open_aux_window(request)).is_some() {
+        return;
+    }
+    // The embedder keeps no popups: stay in this context (an embedder
+    // handles user clicks on `_blank` links itself).
+    if let Some(id) = (!noopener).then(|| crate::frames::named_child_target(&name)).flatten() {
+        with_env(|env| env.navigate_frame(id, &url.to_string()));
+    } else {
+        crate::window::navigate_to(realm, url, false);
+    }
+}
+
 /// After the dispatch: the activation behavior, or (canceled) the
 /// legacy-canceled-activation behavior.
 fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target: Option<NodeRef>) {
@@ -2520,19 +2578,28 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let (href, target) = with_doc(0, |doc| {
+            let (href, target, noopener, noreferrer) = with_doc(0, |doc| {
                 let href = link_href(doc, n.node).map(str::to_owned);
-                let noopener = doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("noopener") || token.eq_ignore_ascii_case("noreferrer")));
-                let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };
-                (href, target)
+                let rel = |token: &str| doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
+                let target = doc.attr(n.node, "target").map(str::to_owned).or_else(|| base_target(doc));
+                let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+                // A `_blank` link opens without an opener unless `rel=opener` asks for one.
+                let noreferrer = rel("noreferrer");
+                let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
+                (href, target, noopener, noreferrer)
             });
-            if let Some(url) = href.and_then(|href| resolve_url(&href)) {
-                if let Some(id) = target.as_deref().and_then(crate::frames::named_child_target) {
-                    with_env(|env| env.navigate_frame(id, &url.to_string()));
-                } else {
-                    crate::window::navigate_to(realm, url, false);
+            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
+                // A javascript: URL runs in the page, unless a policy refuses it.
+                if !crate::csp::blocks_javascript_url(realm, n, href) && target.is_none() {
+                    let code = rabbithole_net::url::percent_decode(&href[11..]);
+                    if let Err(e) = realm.eval(&code, "javascript-url") {
+                        report_error(realm, &e, "javascript-url");
+                    }
                 }
+                return;
+            }
+            if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                follow_hyperlink(realm, url, target, noopener, noreferrer);
             }
         }
         Activation::Summary => {

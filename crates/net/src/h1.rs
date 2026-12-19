@@ -140,7 +140,9 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed in response head"));
             }
             total += n;
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+            // Stray CRLFs between responses are skipped; a bare LF, or any other
+            // leading whitespace, is not part of a valid status line.
+            if line != b"\r\n" {
                 break;
             }
         }
@@ -151,7 +153,17 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
         if !version.starts_with("HTTP/") {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line:.80}")));
         }
-        let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
+        // `HTTP/1.x`, one SP, a status code of one to three digits and then
+        // SP (and the reason phrase) or the end of the line.
+        let version_ok = version.len() == 8 && version.starts_with("HTTP/") && version.as_bytes()[5].is_ascii_digit() && version.as_bytes()[6] == b'.' && version.as_bytes()[7].is_ascii_digit();
+        if !version_ok {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad status line: {status_line:.80}")));
+        }
+        let code = parts.next().unwrap_or("");
+        if code.is_empty() || code.len() > 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad status code"));
+        }
+        let status: u16 = code.parse().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad status code"))?;
         let reason = parts.next().unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
         loop {
@@ -173,18 +185,27 @@ pub(crate) fn read_head_byte_strings(io: &mut BufReader<Stream>) -> io::Result<O
                 break;
             }
             if matches!(line[0], b' ' | b'\t') {
-                // Obsolete line folding still preserves each value octet.
-                if let Some(last) = headers.last_mut() {
-                    last.1.push(' ');
-                    last.1.push_str(&crate::headers::byte_string(trim_ows(line)));
-                }
+                // Obsolete line folding still preserves each value octet; with
+                // no header to continue, the line is invalid.
+                let Some(last) = headers.last_mut() else {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "response header line starts with whitespace"));
+                };
+                last.1.push(' ');
+                last.1.push_str(&crate::headers::byte_string(trim_ows(line)));
                 continue;
             }
-            if let Some(colon) = line.iter().position(|&byte| byte == b':') {
-                let name = String::from_utf8_lossy(trim_ows(&line[..colon])).to_ascii_lowercase();
-                let value = crate::headers::byte_string(trim_ows(&line[colon + 1..]));
-                headers.push((name, value));
+            // Every other line is `name: value` with a token as the name.
+            let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "response header line without a colon"));
+            };
+            let name = &line[..colon];
+            let token = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+            if name.is_empty() || !name.iter().all(token) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid response header name"));
             }
+            let name = String::from_utf8_lossy(name).to_ascii_lowercase();
+            let value = crate::headers::byte_string(trim_ows(&line[colon + 1..]));
+            headers.push((name, value));
         }
         if (100..200).contains(&status) && status != 101 {
             continue;
@@ -453,5 +474,33 @@ mod tests {
         assert!(check_head_line(b"HTTP/1.1 200 OK\r\r\n").is_err());
         assert!(check_head_line(b"X: a\rb\r\n").is_err());
         assert!(check_head_line(b"X: a\0b\r\n").is_err());
+    }
+
+    fn head_result(response: &'static [u8]) -> io::Result<Option<Head>> {
+        let port = serve_once(response);
+        let c = crate::transport::connect("http", "127.0.0.1", port, crate::transport::Alpn::Http1, std::time::Duration::from_secs(5)).unwrap();
+        let mut conn = H1Conn::new(c.stream, false);
+        let url = Url::parse_absolute(&format!("http://127.0.0.1:{port}/x")).unwrap();
+        write_request(&mut conn, "GET", &url, &[], None, None).unwrap();
+        read_head(&mut conn.io)
+    }
+
+    #[test]
+    fn malformed_heads_are_network_errors() {
+        for bad in [
+            &b"\nHTTP/1.1 200 OK\r\nA: b\r\n\r\n"[..],
+            b"HTTP/1.1 1000 BOO\nA: b\n\n",
+            b"HTTP/1.1 0200 BOO\nA: b\n\n",
+            b"HTTP/1.1 200\tOK\r\nA: b\r\n\r\n",
+            b"HTTP/1.1  200 OK\r\nA: b\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nA\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nA : b\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\n A: b\r\n\r\n",
+        ] {
+            assert!(head_result(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
+        }
+        let head = head_result(b"HTTP/1.1 77 HI\r\nA: b\r\n c\r\n\r\n").unwrap().unwrap();
+        assert_eq!((head.status, head.reason.as_str()), (77, "HI"));
+        assert_eq!(head.get("a"), Some("b c"));
     }
 }

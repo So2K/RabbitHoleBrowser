@@ -204,7 +204,10 @@
     ProgressEvent: [1, { lengthComputable: false, loaded: 0, total: 0 }],
     CloseEvent: [1, { wasClean: false, code: 0, reason: '' }],
     SecurityPolicyViolationEvent: [1, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 }],
+    IDBVersionChangeEvent: [1, { oldVersion: 0, newVersion: null }],
   };
+  // unsigned long long (IDBVersionChangeEvent versions), up to 2^53 - 1 here.
+  const unsignedLongLong = (v) => { const n = Math.trunc(Number(v)); return Number.isFinite(n) && n >= 0 ? n : 0; };
   // double (ProgressEvent.loaded/total): finite numbers only.
   const finiteDouble = (v) => { const n = Number(v); if (!Number.isFinite(n)) throw new TypeError('The provided double value is non-finite.'); return n; };
   const NULLABLE_STRINGS = new Set(['key', 'oldValue', 'newValue']);
@@ -222,6 +225,7 @@
             if (k === 'ports') slot[k] = Object.freeze(Array.from(v));
             else if (NULLABLE_STRINGS.has(k)) slot[k] = v === null ? null : String(v);
             else if (name === 'ProgressEvent' && k !== 'lengthComputable') slot[k] = finiteDouble(v);
+            else if (name === 'IDBVersionChangeEvent') slot[k] = v === null && k === 'newVersion' ? null : unsignedLongLong(v);
             else slot[k] = convert(d, v);
           }
           Object.defineProperty(this, SLOT, { value: slot });
@@ -271,7 +275,6 @@
     ['GamepadEvent', g.Event, { gamepad: null }],
     ['MediaQueryListEvent', g.Event, { media: '', matches: false }],
     ['FontFaceSetLoadEvent', g.Event, { fontfaces: () => Object.freeze([]) }],
-    ['IDBVersionChangeEvent', g.Event, { oldVersion: 0, newVersion: null }],
     ['TaskPriorityChangeEvent', g.Event, { previousPriority: 'user-visible' }],
     ['ContentVisibilityAutoStateChangeEvent', g.Event, { skipped: false }],
   ];

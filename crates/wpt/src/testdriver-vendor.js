@@ -13,12 +13,15 @@
   self.__rhTestDriverRealm = realm;
   function contextPath(win) {
     const path = [];
+    // A popup is its own top-level context; its frame id roots the path.
+    const aux = typeof self.__rhAuxRoot === "function" ? self.__rhAuxRoot(win) : -1;
+    if (aux >= 0) path.push({ aux });
     while (win !== win.top) {
       const parent = win.parent;
       let i = 0;
       while (i < parent.length && parent.frames[i] !== win) ++i;
       if (i === parent.length) throw new Error("Browsing context was removed");
-      path.unshift(i);
+      path.splice(aux >= 0 ? 1 : 0, 0, i);
       win = parent;
     }
     return path;
@@ -80,6 +83,21 @@
   };
   internal.get_named_cookie = function (name, context) {
     return request("get_named_cookie", { name: String(name) }, context || self);
+  };
+  // The user's decision for a permission (descriptor.name) in this profile.
+  internal.set_permission = function (params, context) {
+    return request("set_permission", { name: String(params.descriptor && params.descriptor.name), state: String(params.state) }, context || self);
+  };
+  // The browser window is minimized (the page becomes hidden) or restored.
+  internal.minimize_window = function (context) {
+    return request("window_state", { hidden: true }, context || self).then(() => ({ x: 0, y: 0, width: 800, height: 600, state: "minimized" }));
+  };
+  internal.restore_window = function (context) {
+    return request("window_state", { hidden: false }, context || self).then(() => ({ x: 0, y: 0, width: 800, height: 600, state: "normal" }));
+  };
+  // Resizing the window shows it again (restoring a minimized one).
+  internal.set_window_rect = function (rect, context) {
+    return request("window_state", { hidden: false }, context || self).then(() => undefined);
   };
   internal.click = async function (element, coords) {
     const c = coords || inViewCenter(element);

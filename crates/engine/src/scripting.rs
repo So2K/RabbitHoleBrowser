@@ -5,7 +5,7 @@ use crate::frames::FrameNavigation;
 use crate::{Engine, Loader, Page, ScriptSource};
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::Rect;
-use rabbithole_net::{FetchError, Request, Response, Url};
+use rabbithole_net::{FetchError, ReferrerPolicy, Request, Response, Url};
 use rabbithole_script::{DispatchResult, EventDetail, EventInit, HostEnv, ScriptHost};
 use rabbithole_style::ComputedStyle;
 use std::cell::{OnceCell, RefCell};
@@ -62,6 +62,8 @@ pub struct ScriptState {
     /// DOM changed by scripts since the last style/layout.
     pub dom_dirty: bool,
     pub pending_navigation: Option<PendingNavigation>,
+    /// Transient user activation of this document lasts until then.
+    pub(crate) user_activation_until: Option<std::time::Instant>,
     pub(crate) meta_refresh_dirty: bool,
     pub(crate) declarative_refresh_document: Option<rabbithole_dom::DocumentWeak>,
     pub new_windows: Vec<Url>,
@@ -518,8 +520,9 @@ impl EngineEnv<'_> {
     fn navigate_form_request(&mut self, form: NodeId, submitter: Option<NodeId>, request: Option<Request>) {
         let Some(request) = request else { return };
         let doc = &self.page.doc;
-        let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target"));
-        if let Some(name) = target.filter(|name| !name.is_empty() && !name.starts_with('_')) {
+        let target = submitter.and_then(|node| doc.attr(node, "formtarget")).or_else(|| doc.attr(form, "target")).filter(|name| !name.is_empty()).map(str::to_owned);
+        let rel = doc.attr(form, "rel").unwrap_or("").to_owned();
+        if let Some(name) = target.as_deref().filter(|name| !name.starts_with('_')) {
             let child = doc.descendants(Document::ROOT).find(|&node| {
                 matches!(doc.tag(node), Some("iframe" | "frame")) && doc.attr(node, "name") == Some(name)
             });
@@ -527,6 +530,38 @@ impl EngineEnv<'_> {
                 if self.ensure_frame(node).is_some() {
                     self.engine.load_frame_request(self.page, node, request);
                 }
+                return;
+            }
+            let aux = self.engine.frames.borrow().named_aux(name);
+            if let Some(id) = aux {
+                self.load_aux_request(id, request);
+                return;
+            }
+        }
+        // `_parent` and `_top`: a frame ancestor (a popup is its own top).
+        if let Some(lower) = target.as_deref().map(str::to_ascii_lowercase).filter(|t| t == "_parent" || t == "_top") {
+            let own = self.page.frame_id;
+            let mut id = own;
+            for _ in 0..32 {
+                let Some(parent) = self.frame_parent(id) else { break };
+                id = parent;
+                if lower == "_parent" { break; }
+            }
+            if id != own {
+                self.load_aux_request(id, request);
+                return;
+            }
+        }
+        // A new popup: `_blank`, or a name nothing answers to. Without
+        // `rel=opener`, `_blank` forms open with no opener.
+        let blank = target.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("_blank"));
+        let fresh = blank || target.as_deref().is_some_and(|name| !name.starts_with('_'));
+        if fresh && self.engine.aux_windows && !self.engine.has_remote_parent() {
+            let has = |token: &str| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token));
+            let noopener = has("noopener") || has("noreferrer") || (blank && !has("opener"));
+            let name = if blank { "" } else { target.as_deref().unwrap_or("") };
+            if let Some(id) = self.engine.create_aux_frame(self.page, name, (!noopener).then_some(self.page.frame_id), &Default::default()) {
+                self.load_aux_request(id, request);
                 return;
             }
         }
@@ -818,6 +853,10 @@ impl HostEnv for EngineEnv<'_> {
         clipboard.text = text;
         clipboard.html = html;
     }
+    fn read_edit_clipboard(&mut self) -> Option<(String, Option<String>)> {
+        let clipboard = self.engine.edit_clipboard.borrow();
+        Some((clipboard.text.clone(), clipboard.html.clone()))
+    }
     fn author_white_space(&mut self, frame: Option<u64>, node: NodeId) -> bool {
         let read = |page: &Page| {
             let se = page.incr.style_engine()?;
@@ -1034,9 +1073,12 @@ impl HostEnv for EngineEnv<'_> {
     fn font_context(&mut self) -> Option<std::rc::Rc<rabbithole_gfx::FontContext>> {
         Some(self.page.fonts.clone())
     }
+    fn set_user_activation(&mut self, remaining_ms: f64) {
+        self.page.script.user_activation_until = (remaining_ms > 0.0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms as u64));
+    }
     fn navigate(&mut self, url: Url, replace: bool) {
         self.page.script.pending_navigation = Some(PendingNavigation {
-            request: Request::get(url).with_referer(self.page.url.clone()).with_referrer_policy(self.page.referrer_policy),
+            request: Request::get(url).with_referer(self.page.navigation_source_url()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
             replace,
             reload_srcdoc: false,
         });
@@ -1223,16 +1265,19 @@ impl HostEnv for EngineEnv<'_> {
         // SAFETY: see `frames::ancestor_page`; only read here.
         let parent = unsafe { &*parent };
         match parent.frames.children.iter().find(|c| c.id == self.page.frame_id) {
-            Some(c) => parent.doc.is_connected(c.node),
+            Some(c) => c.attached(&parent.doc),
             None => true,
         }
     }
     fn frame_parent(&self, id: u64) -> Option<u64> {
-        self.engine.frames.borrow().parent(id).or_else(|| self.engine.remote_parent_id(id))
+        let registry = self.engine.frames.borrow();
+        // An auxiliary context is top-level for scripts.
+        if registry.is_aux(id) { return None; }
+        registry.parent(id).or_else(|| self.engine.remote_parent_id(id))
     }
     fn frame_children(&self, id: u64) -> Vec<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().map(|c| c.id).collect();
+            return self.page.frames.children.iter().filter(|c| !c.popup).map(|c| c.id).collect();
         }
         self.engine.frames.borrow().children(id)
     }
@@ -1245,7 +1290,7 @@ impl HostEnv for EngineEnv<'_> {
     fn frame_fully_active(&self, id: u64) -> bool {
         fn active_in(page: &Page, id: u64) -> Option<bool> {
             for c in &page.frames.children {
-                let connected = page.doc.is_connected(c.node);
+                let connected = c.attached(&page.doc);
                 if c.id == id {
                     return Some(connected);
                 }
@@ -1266,7 +1311,7 @@ impl HostEnv for EngineEnv<'_> {
                 return Some(page);
             }
             page.frames.children.iter()
-                .filter(|c| page.doc.is_connected(c.node))
+                .filter(|c| c.attached(&page.doc))
                 .filter_map(|c| c.page.as_deref())
                 .find_map(|p| active_frame(p, id))
         }
@@ -1279,7 +1324,7 @@ impl HostEnv for EngineEnv<'_> {
         for ancestor in crate::frames::ancestors() {
             // SAFETY: live until the running child is restored to its slot.
             let ancestor = unsafe { &*ancestor };
-            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && ancestor.doc.is_connected(c.node)) {
+            if !ancestor.frames.children.iter().any(|c| c.id == branch.frame_id && c.attached(&ancestor.doc)) {
                 owner = None;
             }
             owner = owner.or_else(|| active_frame(ancestor, id));
@@ -1300,6 +1345,10 @@ impl HostEnv for EngineEnv<'_> {
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);
+            } else if self.engine.frames.borrow().is_aux(id) {
+                let policy = self.page.referrer_policy;
+                let referrer = Some(self.page.location_url());
+                self.navigate_aux(id, u, referrer, policy);
             } else {
                 self.queue_frame_navigation(id, FrameNavigation::Navigate(u));
             }
@@ -1426,16 +1475,54 @@ impl HostEnv for EngineEnv<'_> {
         self.page.frame_name.clone()
     }
     fn frame_name_of(&self, id: u64) -> Option<String> {
-        if let Some(c) = self.page.frames.children.iter().find(|c| c.id == id) {
+        if let Some(c) = self.page.frames.children.iter().find(|c| c.id == id && !c.popup) {
             return self.page.doc.attr(c.node, "name").map(|s| s.to_string());
         }
         self.engine.frames.borrow().name(id)
     }
     fn frame_named_child(&self, id: u64, name: &str) -> Option<u64> {
         if id == self.page.frame_id {
-            return self.page.frames.children.iter().find(|c| self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
+            return self.page.frames.children.iter().find(|c| !c.popup && self.page.doc.attr(c.node, "name") == Some(name)).map(|c| c.id);
         }
         self.engine.frames.borrow().named_child(id, name)
+    }
+    fn frame_named_target(&self, name: &str) -> Option<u64> {
+        let own = self.page.frame_id;
+        self.frame_named_child(own, name).or_else(|| self.engine.frames.borrow().named_aux(name))
+    }
+    fn open_aux_window(&mut self, request: rabbithole_script::AuxWindowOpen) -> Option<u64> {
+        if !self.engine.aux_windows || self.engine.has_remote_parent() { return None; }
+        let name = if request.name.eq_ignore_ascii_case("_blank") { String::new() } else { request.name.clone() };
+        let opener = (!request.noopener).then_some(self.page.frame_id);
+        let id = self.engine.create_aux_frame(self.page, &name, opener, &request.geometry)?;
+        if let Some(url) = request.url {
+            let (referrer, policy) = if request.noreferrer { (None, ReferrerPolicy::NoReferrer) } else { (Some(self.page.location_url()), self.page.referrer_policy) };
+            self.navigate_aux(id, url, referrer, policy);
+        }
+        Some(id)
+    }
+    fn window_bars_visible(&self) -> bool {
+        self.engine.frames.borrow().window_bars_visible(self.page.frame_id)
+    }
+    fn window_screen_position(&self) -> (i32, i32) {
+        self.engine.frames.borrow().window_screen_position(self.page.frame_id)
+    }
+    fn frame_is_aux(&self, id: u64) -> bool {
+        self.engine.frames.borrow().is_aux(id)
+    }
+    fn frame_opener(&self, id: u64) -> Option<u64> {
+        self.engine.frames.borrow().opener(id)
+    }
+    fn close_aux_window(&mut self, id: u64) {
+        if self.engine.frames.borrow_mut().close_aux(id) {
+            crate::frames::set_mail_pending();
+        }
+    }
+    fn set_aux_window_name(&mut self, id: u64, name: &str) {
+        self.engine.frames.borrow_mut().set_aux_name(id, name);
+    }
+    fn disown_aux_window(&mut self, id: u64) {
+        self.engine.frames.borrow_mut().disown_aux(id);
     }
     fn frame_element(&mut self) -> Option<(u64, NodeId)> {
         // The parent is the nearest page on the ancestor stack.
@@ -1447,6 +1534,53 @@ impl HostEnv for EngineEnv<'_> {
         }
         let node = parent.frames.children.iter().find(|c| c.id == self.page.frame_id)?.node;
         Some((parent.frame_id, node))
+    }
+    fn permissions_policy_allows(&mut self, feature: &str, default_self: bool) -> bool {
+        use crate::permissions_policy::{container_allows, header_allows};
+        if self.engine.has_remote_parent() { return true; }
+        let own = crate::frames::page_origin(self.page);
+        // The document's own header, then for each container up the tree its
+        // `allow` attribute and the parent's header (for the child's origin).
+        let mut ok = header_allows(self.page.permissions_policy.as_deref(), feature, &own, &own, default_self);
+        let mut child: *const Page = self.page;
+        for parent in crate::frames::ancestors() {
+            // SAFETY: live while this frame runs (see `frames::ancestor_page`).
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let Some(node) = parent.frames.children.iter().find(|c| c.id == page.frame_id).map(|c| c.node) else { return false };
+            let (parent_origin, child_origin) = (crate::frames::page_origin(parent), crate::frames::page_origin(page));
+            ok = ok
+                && header_allows(parent.permissions_policy.as_deref(), feature, &child_origin, &parent_origin, default_self)
+                && container_allows(parent.doc.attr(node, "allow").as_deref(), feature, &parent_origin, &child_origin, default_self);
+            if !ok { return false; }
+            child = parent;
+        }
+        ok
+    }
+    fn frame_visible_in_top(&mut self) -> Option<[f32; 8]> {
+        let parents = crate::frames::ancestors();
+        if parents.is_empty() {
+            return None;
+        }
+        let own = self.page.viewport;
+        let mut vis = (0.0f32, 0.0f32, own.width, own.height);
+        let mut org = (0.0f32, 0.0f32);
+        let (mut top_w, mut top_h) = (own.width, own.height);
+        let mut child: *const Page = self.page;
+        for parent in parents {
+            // SAFETY: ancestors are live for the duration of the child's call.
+            let (parent, page) = unsafe { (&*parent, &*child) };
+            let node = parent.frames.children.iter().find(|c| c.id == page.frame_id)?.node;
+            let r = parent.frame_content_rect(node)?;
+            let (sx, sy) = parent.page_scroll;
+            let (cx, cy) = (r.x - sx, r.y - sy);
+            vis = (vis.0 + cx, vis.1 + cy, vis.2 + cx, vis.3 + cy);
+            org = (org.0 + cx, org.1 + cy);
+            vis = (vis.0.max(0.0), vis.1.max(0.0), vis.2.min(parent.viewport.width), vis.3.min(parent.viewport.height));
+            top_w = parent.viewport.width;
+            top_h = parent.viewport.height;
+            child = parent;
+        }
+        Some([vis.0 - org.0, vis.1 - org.1, vis.2 - org.0, vis.3 - org.1, org.0, org.1, top_w, top_h])
     }
     fn fullscreen_allowed(&mut self) -> bool {
         if self.engine.has_remote_parent() { return false; }
@@ -1670,7 +1804,7 @@ impl HostEnv for EngineEnv<'_> {
         while let Some(parent) = registry.parent(frame) {
             let Some(owner) = registry.frame_owner(frame) else { return false };
             let Some(page) = crate::frames::ancestor_page(parent) else { return false };
-            if !page.doc.is_connected(owner) || !page.frames.children.iter().any(|child| child.id == frame && child.node == owner) {
+            if !page.frames.children.iter().any(|child| child.id == frame && child.node == owner && child.attached(&page.doc)) {
                 return false;
             }
             frame = parent;
@@ -2735,6 +2869,28 @@ impl Engine {
         (out, outcome)
     }
 
+    /// Content Security Policy for a `javascript:` link `node` of `page`:
+    /// reports violations; whether the navigation must not run.
+    pub fn csp_blocks_javascript_url(&self, page: &mut Page, node: NodeId, url: &str) -> bool {
+        if crate::page_csp(page).is_empty() {
+            return false;
+        }
+        let Some(mut host) = page.script.host.take() else {
+            let h = self.new_script_host(page);
+            page.script.host = Some(h);
+            return self.csp_blocks_javascript_url(page, node, url);
+        };
+        let blocked = {
+            let mut env = EngineEnv { engine: self, page };
+            host.csp_blocks_javascript_url(&mut env, node, url)
+        };
+        page.script.host = Some(host);
+        if blocked {
+            let _ = self.settle(page, false);
+        }
+        blocked
+    }
+
     /// After script activity: restyle if the DOM changed and collect
     /// side effects.
     pub(crate) fn settle(&self, page: &mut Page, default_prevented: bool) -> ScriptOutcome {
@@ -2800,6 +2956,23 @@ impl Page {
 
     /// The document's current URL: where scripts moved it (`pushState`,
     /// fragment navigations), else the URL it was loaded from.
+    /// The URL navigations started by this document send as their referrer:
+    /// its own, except that an `about:` document (a popup or frame that has
+    /// not navigated) stands for the document that created it.
+    /// Whether this document has transient user activation now.
+    pub(crate) fn user_activation_active(&self) -> bool {
+        // Without a script host nothing tracks gestures: the page's own
+        // navigations are the user's.
+        self.script.host.is_none() || self.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now())
+    }
+
+    pub(crate) fn navigation_source_url(&self) -> Url {
+        match &self.srcdoc {
+            Some(srcdoc) if !self.url.is_http() && srcdoc.fallback_base.is_http() => srcdoc.fallback_base.clone(),
+            _ => self.url.clone(),
+        }
+    }
+
     pub fn location_url(&self) -> Url {
         self.script.host.as_ref().and_then(|h| h.location_override()).and_then(|u| Url::parse(&u)).unwrap_or_else(|| self.url.clone())
     }

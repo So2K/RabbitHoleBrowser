@@ -411,7 +411,14 @@ fn perform_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Result<
 /// Resolve a WebDriver frame index path against the live frame tree.
 fn context_id(engine: &Engine, root: u64, path: &Value) -> Option<u64> {
     let frames = engine.frames.borrow();
-    path.as_array()?.iter().try_fold(root, |id, index| {
+    let steps = path.as_array()?;
+    // A popup (auxiliary context) is the root of its own tree: the path
+    // starts with `{"aux": frame id}`.
+    let (root, steps) = match steps.first().and_then(|first| first.get("aux")) {
+        Some(aux) => (aux.as_u64().filter(|&id| frames.exists(id))?, &steps[1..]),
+        None => (root, &steps[..]),
+    };
+    steps.iter().try_fold(root, |id, index| {
         frames.children(id).get(usize::try_from(index.as_u64()?).ok()?).copied()
     })
 }
@@ -432,6 +439,9 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
     let mut engine = Engine::new_bundled_fonts_only();
     // Pages load their @font-face fonts, as in a browser.
     engine.loader.load_fonts = true;
+    // `window.open()` creates popups as browsing contexts of the test page
+    // (the runner has no tabs), so tests can script and close them.
+    engine.aux_windows = true;
     // A cookie store for this test only (each test runs in its own child).
     engine.loader.fetcher.cookies = Some(Arc::new(Mutex::new(rabbithole_engine::net::CookieJar::new())));
     // Like the reference browsers' WPT setups (and the reftest runner),
@@ -483,6 +493,19 @@ pub fn run_child(url: &str, timeout: Duration, verbose: bool) -> i32 {
                 }
                 if let Some(result) = cookie_test_driver(&engine, child, &req) {
                     return result;
+                }
+                if req["action"].as_str() == Some("window_state") {
+                    rabbithole_engine::script::set_page_hidden(req["hidden"].as_bool().unwrap_or(false));
+                    // The visibilitychange events run before the request completes.
+                    let _ = engine.tick(child);
+                    return Ok(Value::Null);
+                }
+                if req["action"].as_str() == Some("set_permission") {
+                    let name = req["name"].as_str().unwrap_or("");
+                    rabbithole_engine::script::set_permission_override(name, req["state"].as_str().unwrap_or(""));
+                    let notify = format!("self.__rhPermissionChanged && self.__rhPermissionChanged({}); 0", Value::from(name));
+                    engine.eval_in_page(child, &notify);
+                    return Ok(Value::Null);
                 }
                 perform_test_driver(&engine, child, &req).map(|()| Value::Null)
             })).unwrap_or_else(|| Err("Target browsing context was removed".to_owned()));
