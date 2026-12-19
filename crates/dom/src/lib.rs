@@ -498,6 +498,8 @@ pub struct Document {
     /// top layer when they leave fullscreen).
     fullscreen_modal: std::collections::HashSet<NodeId>,
     pending_pointer_capture: Option<NodeId>,
+    pointer_over: Option<NodeId>,
+    pointer_over_removed: bool,
     close_order: HashMap<NodeId, u64>,
     next_close_sequence: u64,
     open_popovers: HashMap<NodeId, OpenPopover>,
@@ -631,6 +633,8 @@ impl Document {
             fullscreen: Vec::new(),
             fullscreen_modal: Default::default(),
             pending_pointer_capture: None,
+            pointer_over: None,
+            pointer_over_removed: false,
             close_order: HashMap::new(),
             next_close_sequence: 0,
             open_popovers: HashMap::new(),
@@ -1326,6 +1330,18 @@ impl Document {
         self.pending_pointer_capture = target.filter(|&target| self.is_connected(target));
     }
 
+    /// The element the mouse pointer is over, for noticing its removal.
+    pub fn set_pointer_over(&mut self, target: Option<NodeId>) {
+        self.pointer_over = target;
+        self.pointer_over_removed = false;
+    }
+
+    /// Was the element under the pointer (or an ancestor) removed since
+    /// `set_pointer_over`, even if it was inserted again?
+    pub fn pointer_over_removed(&self) -> bool {
+        self.pointer_over_removed
+    }
+
     /// Detach `child` from its parent (it stays allocated; `parent` becomes
     /// None). No-op for the document node.
     pub fn detach(&mut self, child: NodeId) {
@@ -1350,6 +1366,11 @@ impl Document {
                 });
                 self.frame_owners = Some(owners);
             }
+        }
+        if !moving && !self.pointer_over_removed && self.pointer_over.is_some_and(|over| {
+            self.is_shadow_including_inclusive_ancestor(child, over)
+        }) {
+            self.pointer_over_removed = true;
         }
         if !moving && self.pending_pointer_capture.is_some_and(|target| {
             self.is_shadow_including_inclusive_ancestor(child, target)

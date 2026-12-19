@@ -169,6 +169,7 @@ fn combine_upright(b: &mut LayoutBox, cache: &mut Cache, mode: WritingMode) {
                     // One line: white space collapses (or not) as usual.
                     st.white_space = match style.white_space {
                         rabbithole_style::WhiteSpace::Normal | rabbithole_style::WhiteSpace::PreLine => rabbithole_style::WhiteSpace::Nowrap,
+                        rabbithole_style::WhiteSpace::BreakSpacesNowrap => rabbithole_style::WhiteSpace::Pre,
                         rabbithole_style::WhiteSpace::PreWrap | rabbithole_style::WhiteSpace::BreakSpaces => rabbithole_style::WhiteSpace::Pre,
                         ws => ws,
                     };

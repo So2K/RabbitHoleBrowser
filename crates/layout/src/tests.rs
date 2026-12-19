@@ -127,6 +127,20 @@ fn replaced_boxes_use_their_outer_display_when_joining_lines() {
 }
 
 #[test]
+fn zoom_scales_box_lengths_and_replaced_sizes() {
+    let fx = Fixture::new(
+        "<div id=a></div><div id=b></div><img width=20 height=10 style='zoom:3'>",
+        "body{margin:0}div{width:50px;height:10px;padding:2px}#b{zoom:2}img{display:block}",
+    );
+    let tree = fx.layout();
+    let divs = fx.find(&tree, "div");
+    assert_eq!((divs[0].rect.w, divs[0].rect.h), (54.0, 14.0));
+    assert_eq!((divs[1].rect.w, divs[1].rect.h), (108.0, 28.0));
+    let img = &fx.find(&tree, "img")[0];
+    assert_eq!((img.rect.w, img.rect.h), (60.0, 30.0));
+}
+
+#[test]
 fn unloaded_images_preserve_css_and_attribute_dimensions() {
     let fx = Fixture::new(
         "<img width=80 height=30 alt='Attribute size'><img width=80 height=30 style='width:44px;height:22px' alt='CSS wins'><img width=80 height=40 style='width:60px;height:auto' alt='Attribute ratio'>",
@@ -405,6 +419,65 @@ fn overflow_clip_propagates_visible_axis_scrollable_overflow() {
 }
 
 #[test]
+fn scrollable_overflow_counts_child_margins_but_not_nested_ones() {
+    // A flex item's margin counts once: the margin of the box inside it
+    // does not add to the scroll container's overflow again.
+    let fx = Fixture::new(
+        "<div id=s><div id=a><div id=b></div></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:200px} #a{height:20px;margin:20px 10px;min-width:20px} #b{height:20px;margin:20px 10px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.rect.h, scroller.scroll_height), (60.0, 60.0));
+    // A negative margin never shrinks the border box's contribution.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{overflow:hidden;width:80px;height:80px;display:flow-root} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_width, scroller.scroll_height), (200.0, 200.0));
+}
+
+#[test]
+fn scrollable_overflow_ends_at_the_margin_of_a_descendant_in_the_same_formatting_context() {
+    let mut fx = Fixture::new(
+        "<div id=s><div id=r><div id=f></div><p></div></div>",
+        "html,body{margin:0} #s{font-size:100px;overflow:hidden;height:200px} div{height:200px} #r>p{height:1px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!(scroller.scroll_height, 401.0, "{}", tree.dump());
+    // (Also once scrolled: the measure is repeated with the contents moved.)
+    let node = scroller.node.unwrap();
+    fx.scrolls.insert(node, (0.0, 200.0));
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_height, scroller.scroll_offset.1), (401.0, 200.0), "{}", tree.dump());
+}
+
+#[test]
+fn turned_flex_items_overflowing_towards_the_far_origin_side_are_cut() {
+    // The scroll origin is at the right edge (reversed in a vertical, rtl
+    // flex container): what overflows to the right is not scrollable.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:80px;height:80px;writing-mode:vertical-lr;direction:rtl;flex-direction:column-reverse} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    let area = crate::scrolling_area(scroller);
+    assert_eq!(scroller.scroll_width.max(area.0), area.0, "{}", tree.dump());
+}
+
+#[test]
+fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
+    let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
+    let tree = fx.layout();
+    assert!(tree.width >= 9000.0, "width={}", tree.width);
+}
+
+#[test]
 fn table_columns_align() {
     let html = "<table><tr><td>a</td><td>bbbbbbbbbb</td></tr><tr><td>cccccc</td><td>d</td></tr></table>";
     let fx = Fixture::new(html, "td{padding:2px}");
@@ -615,6 +688,43 @@ fn counters_number_items() {
     assert!(text_of(lis[0]).starts_with("1. "), "{:?}", text_of(lis[0]));
     assert!(text_of(lis[1]).starts_with("2. "), "{:?}", text_of(lis[1]));
     assert!(text_of(lis[2]).starts_with("3. "), "{:?}", text_of(lis[2]));
+}
+
+#[test]
+fn nested_counter_reset_is_not_inherited_by_siblings() {
+    let html = "<div id=t><span></span><span style='counter-reset:c 98'></span><span></span></div>";
+    let fx = Fixture::new(html, "#t{counter-reset:c} span{counter-increment:c} span::before{content:counter(c) ' '}");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    assert_eq!(text_of(d).trim_end(), "1 99 2", "{}", text_of(d));
+}
+
+#[test]
+fn reversed_counters_count_down_from_the_list_length() {
+    let html = "<ol reversed><li>a<li value=6>b<li>c</ol><ol reversed start=10><li><li></ol>";
+    let fx = Fixture::new(html, "li{list-style:none} li::before{content:counter(list-item) ' '}");
+    let t = fx.layout();
+    let lis: Vec<String> = fx.find(&t, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(lis.join(","), "7 a,6 b,5 c,10,9", "{lis:?}");
+}
+
+#[test]
+fn counter_set_runs_after_increment() {
+    let html = "<p style='counter-set:n 6;counter-increment:n 2'></p>";
+    let fx = Fixture::new(html, "p::before{content:counter(n)}");
+    let t = fx.layout();
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "6");
+}
+
+#[test]
+fn counter_styles_format_markers_and_counters() {
+    let html = "<ol><li>a<li>b</ol>";
+    let fx = Fixture::new(html, "@counter-style dots { system: cyclic; symbols: '*' '+'; suffix: ':'; } li{list-style-type:dots} li::before{content:counter(list-item, upper-roman)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("*:"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("+:"));
+    assert_eq!(text_of(lis[1]), "IIb");
 }
 
 #[test]
@@ -2718,4 +2828,48 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         // Something was drawn.
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
     }
+}
+
+#[test]
+fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
+    let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let last_line = |wrap: &str, width: u32| {
+        let fx = Fixture::new(&format!("<div style='width:{width}px;text-wrap:{wrap}'>{words}</div>"), "");
+        let tree = fx.layout();
+        let div = &fx.find(&tree, "div")[0];
+        let lines: Vec<String> = div
+            .lines
+            .iter()
+            .map(|l| l.fragments.iter().filter_map(|f| match &f.kind { FragmentKind::Text { text, .. } => Some(text.to_string()), _ => None }).collect::<String>())
+            .collect();
+        assert_eq!(lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), words);
+        (lines.len(), lines.last().cloned().unwrap_or_default())
+    };
+    let mut lifted = false;
+    for width in (150..420).step_by(6) {
+        let (plain_lines, plain_last) = last_line("wrap", width);
+        if plain_lines < 2 || plain_last.trim().contains(' ') {
+            continue;
+        }
+        let (pretty_lines, pretty_last) = last_line("pretty", width);
+        assert_eq!(pretty_lines, plain_lines, "width {width}");
+        // (Only a word of at most a third of the width counts as an orphan.)
+        lifted |= pretty_last.trim().contains(' ');
+    }
+    assert!(lifted, "no width produced a lone last word");
+    // The other values keep the plain layout.
+    for width in (150..420).step_by(6) {
+        assert_eq!(last_line("wrap", width), last_line("stable", width));
+    }
+}
+
+#[test]
+fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
+    let html = "<ol><li>a<li>b</ol><p style='counter-increment:n calc(1 + 2)'></p>";
+    let fx = Fixture::new(html, "li{list-style-type:symbols(cyclic 'x' 'y')} p::before{content:counter(n)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("x"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
 }

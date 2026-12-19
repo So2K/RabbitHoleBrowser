@@ -1405,14 +1405,23 @@ pub(crate) fn rect_list(realm: &mut Realm, rects: Vec<Value>) -> JsResult<Value>
     }
 }
 
+/// The effective `zoom` of an element: the CSSOM View lengths of an element
+/// (offset*, client*, scroll*) are in its own unzoomed pixels.
+fn element_zoom(n: NodeRef) -> f32 {
+    if n.doc != 0 {
+        return 1.0;
+    }
+    with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
+}
+
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number(node_rect(n).w.round() as f64))
+    Ok(Value::Number((node_rect(n).w / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number(node_rect(n).h.round() as f64))
+    Ok(Value::Number((node_rect(n).h / element_zoom(n)).round() as f64))
 }
 
 /// Report the offset parent in a tree scope reachable from the original
@@ -1530,7 +1539,7 @@ fn e_offset_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number(offset_position(n).1.round() as f64))
+    Ok(Value::Number((offset_position(n).1 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1538,7 +1547,7 @@ fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
     if is_body(n) {
         return Ok(Value::Number(0.0));
     }
-    Ok(Value::Number(offset_position(n).0.round() as f64))
+    Ok(Value::Number((offset_position(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1561,14 +1570,37 @@ fn client_size(n: NodeRef) -> (f32, f32) {
     ((r.w - bw).max(0.0), (r.h - bh).max(0.0))
 }
 
-fn is_root_scroller(n: NodeRef) -> bool {
-    n.doc == 0 && with_doc(0, |doc| doc.is_element(n.node, "html") || doc.is_element(n.node, "body"))
+/// `document.scrollingElement` (CSSOM View): `<html>` in standards mode; in
+/// quirks mode `<body>`, unless that is potentially scrollable (it and the
+/// root both have an overflow other than `visible`: its own overflow is then
+/// not the viewport's), when there is none.
+pub(crate) fn scrolling_element(d: u32) -> Option<NodeId> {
+    let (root, body, quirks) = with_doc(d, |doc| (doc.child_elements(Document::ROOT).next(), doc.body(), doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks));
+    if !quirks {
+        return root;
+    }
+    let body = body?;
+    if d == 0 {
+        let scrolls = |id: NodeId| with_env(|env| env.computed_style(id)).is_some_and(|s| {
+            let open = |o: rabbithole_style::Overflow| matches!(o, rabbithole_style::Overflow::Visible | rabbithole_style::Overflow::Clip);
+            !open(s.overflow_x) || !open(s.overflow_y)
+        });
+        if root.is_some_and(scrolls) && scrolls(body) {
+            return None;
+        }
+    }
+    Some(body)
 }
 
 /// The element whose `scrollTop`/`scrollLeft` are the document's scroll
-/// position (CSSOM View `scrollingElement`): `<html>` in standards mode,
-/// `<body>` in quirks mode.
+/// position (CSSOM View `scrollingElement`).
 fn is_document_scroller(n: NodeRef) -> bool {
+    n.doc == 0 && scrolling_element(0) == Some(n.node)
+}
+
+/// Does `clientWidth` / `clientHeight` of `n` report the viewport (CSSOM
+/// View: the root element, or the body in quirks mode)?
+fn is_viewport_client(n: NodeRef) -> bool {
     n.doc == 0
         && with_doc(0, |doc| {
             if doc.quirks_mode == rabbithole_dom::QuirksMode::Quirks {
@@ -1581,22 +1613,42 @@ fn is_document_scroller(n: NodeRef) -> bool {
 
 fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientWidth")?;
-    if is_root_scroller(n) {
+    if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
     }
-    Ok(Value::Number(client_size(n).0.round() as f64))
+    Ok(Value::Number((client_size(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientHeight")?;
-    if is_root_scroller(n) {
+    if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
     }
-    Ok(Value::Number(client_size(n).1.round() as f64))
+    Ok(Value::Number((client_size(n).1 / element_zoom(n)).round() as f64))
 }
 
-fn e_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(0.0))
+/// `clientLeft` / `clientTop`: the width of the left / top border (zero for
+/// boxes that generate none, inline boxes and the document's scrolling element).
+fn client_border(realm: &mut Realm, this: &Value, name: &str, top: bool) -> JsResult<Value> {
+    let n = this_node(realm, this, name)?;
+    if n.doc != 0 || is_document_scroller(n) {
+        return Ok(Value::Number(0.0));
+    }
+    let width = with_env(|env| {
+        env.computed_style(n.node)
+            .filter(|s| !matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::None | rabbithole_style::Display::Contents))
+            .map(|s| if top { s.border_width.top } else { s.border_width.left })
+            .unwrap_or(0.0)
+    });
+    Ok(Value::Number(width.floor() as f64))
+}
+
+fn e_client_top(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    client_border(realm, &this, "clientTop", true)
+}
+
+fn e_client_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    client_border(realm, &this, "clientLeft", false)
 }
 
 /// Scroll size of an element: the document's for `<html>` (infinite
@@ -1604,7 +1656,7 @@ fn e_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 /// scrollable overflow for scroll containers, else the padding box.
 fn scroll_size(n: NodeRef) -> (f32, f32) {
     if n.doc == 0 {
-        let is_html = with_doc(0, |doc| doc.is_element(n.node, "html"));
+        let is_html = is_document_scroller(n);
         let size = with_env(|env| if is_html { env.document_scroll_size() } else { env.element_scroll(n.node).map(|(_, s)| s) });
         if let Some(s) = size {
             return s;
@@ -1649,21 +1701,26 @@ fn set_element_scroll(realm: &mut Realm, this: &Value, n: NodeRef, x: Option<f64
 
 fn e_scroll_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollWidth")?;
-    Ok(Value::Number(scroll_size(n).0.round() as f64))
+    Ok(Value::Number((scroll_size(n).0 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
 }
 
 fn e_scroll_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollHeight")?;
-    Ok(Value::Number(scroll_size(n).1.round() as f64))
+    Ok(Value::Number((scroll_size(n).1 / if is_document_scroller(n) { 1.0 } else { element_zoom(n) }).round() as f64))
+}
+
+/// A layout length as the double the author wrote (not its f32 neighbour).
+pub(crate) fn exact(v: f32) -> f64 {
+    format!("{v}").parse().unwrap_or(v as f64)
 }
 
 fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(with_env(|env| env.scroll_settled().1) as f64));
+        return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().1))));
     }
     if let Some((_, y)) = element_scroll_offset(n) {
-        return Ok(Value::Number(y as f64));
+        return Ok(Value::Number((y / element_zoom(n)) as f64));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollTop");
@@ -1680,17 +1737,17 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
         });
         return Ok(Value::Undefined);
     }
-    set_element_scroll(realm, &this, n, None, Some(v));
+    set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
     Ok(Value::Undefined)
 }
 
 fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(with_env(|env| env.scroll_settled().0) as f64));
+        return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().0))));
     }
     if let Some((x, _)) = element_scroll_offset(n) {
-        return Ok(Value::Number(x as f64));
+        return Ok(Value::Number((x / element_zoom(n)) as f64));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollLeft");
@@ -1707,7 +1764,7 @@ fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
         });
         return Ok(Value::Undefined);
     }
-    set_element_scroll(realm, &this, n, Some(v), None);
+    set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
     Ok(Value::Undefined)
 }
 
@@ -1857,13 +1914,14 @@ fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Opti
 fn e_scroll_to(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTo")?;
     let (x, y) = scroll_args(realm, args)?;
-    if is_root_scroller(n) {
+    if is_document_scroller(n) {
         with_env(|env| {
             let (cx, cy) = env.scroll();
             env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
         });
     } else {
-        set_element_scroll(realm, &this, n, x, y);
+        let z = f64::from(element_zoom(n));
+        set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
     }
     Ok(Value::Undefined)
 }
@@ -1871,7 +1929,7 @@ fn e_scroll_to(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
 fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollBy")?;
     let (x, y) = scroll_args(realm, args)?;
-    if is_root_scroller(n) {
+    if is_document_scroller(n) {
         with_env(|env| {
             let (cx, cy) = env.scroll();
             env.set_scroll_relative(true);
@@ -1879,8 +1937,9 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
             env.set_scroll_relative(false);
         });
     } else if let Some((cx, cy)) = element_scroll_offset(n) {
+        let z = f64::from(element_zoom(n));
         with_env(|env| env.set_scroll_relative(true));
-        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0)), Some(cy as f64 + y.unwrap_or(0.0)));
+        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
         with_env(|env| env.set_scroll_relative(false));
     }
     Ok(Value::Undefined)
@@ -3765,8 +3824,8 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "outerHTML", e_outer_html_get, Some(e_outer_html_set));
     acc(realm, "clientWidth", e_client_width, None);
     acc(realm, "clientHeight", e_client_height, None);
-    acc(realm, "clientTop", e_zero, None);
-    acc(realm, "clientLeft", e_zero, None);
+    acc(realm, "clientTop", e_client_top, None);
+    acc(realm, "clientLeft", e_client_left, None);
     acc(realm, "scrollWidth", e_scroll_width, None);
     acc(realm, "scrollHeight", e_scroll_height, None);
     acc(realm, "scrollTop", e_scroll_top_get, Some(e_scroll_top_set));
