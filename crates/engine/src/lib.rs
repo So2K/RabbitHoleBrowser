@@ -1568,6 +1568,7 @@ impl Loader {
     /// cannot evict an image before the caller takes its reference.
     fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
         let mut to_fetch: Vec<Url> = Vec::new();
+        let mut hits = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             // Make room first: the images this call adds must stay until
@@ -1581,6 +1582,11 @@ impl Loader {
             }
             if to_fetch.is_empty() {
                 return caches;
+            }
+            // A mixed batch still needs its hits while the lock is released
+            // for the misses. Never reinsert them after an explicit clear.
+            if to_fetch.len() < urls.len() {
+                hits.extend(urls.iter().filter_map(|u| caches.images.get(&u.to_string())?.clone()));
             }
         }
         let mut fetcher = self.fetcher.clone();
@@ -1639,6 +1645,7 @@ impl Loader {
             results.into_inner().unwrap()
         };
         let mut caches = self.caches.lock().unwrap();
+        drop(hits);
         for (k, img) in decoded {
             if img.is_none() {
                 let doc_type = jobs.iter().find(|(u, _)| u.to_string() == k).and_then(|(_, r)| r.as_ref()).map(|r| {

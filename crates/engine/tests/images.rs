@@ -501,6 +501,54 @@ mod image_preload {
         assert_eq!(engine.loader.trim_image_cache(true), 20 * 10 * 4);
     }
 
+    // A loader clone can prepare a page while the embedder trims its caches.
+    // The second URL blocks after the loader has found the first in the cache.
+    fn mixed_prefetch(html: &'static str, clear: bool) -> rabbithole_engine::LoadedPage {
+        let broker = Arc::new(Broker::default());
+        let (started, request) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        *broker.gate.lock().unwrap() = Some((started, gate));
+        let mut loader = rabbithole_engine::Loader::new();
+        loader.fetcher.network_broker = Some(broker.clone());
+        let owner = Url::parse_absolute(OWNER).unwrap();
+        let warm = loader.load_html("<img src='/warm.png'>", owner.clone(), VP);
+        assert_eq!(warm.images.len(), 1);
+        drop(warm);
+        let background = loader.clone();
+        let load = std::thread::spawn(move || background.load_html(html, owner, VP));
+        request.recv_timeout(Duration::from_secs(5)).unwrap();
+        if clear {
+            loader.clear_image_cache();
+        } else {
+            loader.trim_image_cache(true);
+        }
+        release.send(()).unwrap();
+        let page = load.join().unwrap();
+        assert_eq!(broker.requests.lock().unwrap().len(), 2);
+        page
+    }
+
+    #[test]
+    fn mixed_prefetch_preserves_image_hits_during_trim() {
+        let page = mixed_prefetch("<img srcset='/warm.png 2x'><img src='/hold.png'>", false);
+        assert_eq!(page.images.len(), 2);
+        assert_eq!(page.images[0].1.natural_width, 10);
+        assert_eq!(page.images[1].1.natural_width, 20);
+    }
+
+    #[test]
+    fn mixed_prefetch_preserves_css_hits_during_trim() {
+        let page = mixed_prefetch("<div style='background-image:url(/warm.png),url(/hold.png)'></div>", false);
+        assert_eq!(page.background_images.len(), 2);
+    }
+
+    #[test]
+    fn mixed_prefetch_does_not_restore_explicitly_invalidated_hits() {
+        let page = mixed_prefetch("<img src='/warm.png'><img src='/hold.png'>", true);
+        assert_eq!(page.images.len(), 1);
+        assert_eq!(page.doc.attr(page.images[0].0, "src"), Some("/hold.png"));
+    }
+
     #[test]
     fn preload_reports_csp_broker_and_decode_failures_without_fake_loads() {
         let broker = Arc::new(Broker::default());
