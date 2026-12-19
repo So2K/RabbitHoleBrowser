@@ -179,6 +179,27 @@ fn side_by_side_flex_items_stay_whole() {
 }
 
 #[test]
+fn flex_and_grid_containers_that_cannot_be_split_cleanly_stay_whole() {
+    let cases = [
+        // fixed block size
+        r#"<div id=f style="display:flex; flex-direction:column; height:150px"><div style="height:60px"></div><div style="height:80px"></div></div>"#,
+        // an item that is a multicol container
+        r#"<div id=f style="display:grid"><div style="columns:2; height:60px"></div><div style="height:80px"></div></div>"#,
+        // a forced break at the start propagates to the container
+        r#"<div id=f style="display:flex; flex-direction:column"><div><div style="height:60px; break-before:column"></div></div><div style="height:80px"></div></div>"#,
+        // a bottom margin sticking out of the container
+        r#"<div id=f style="display:flex; flex-direction:column"><div style="height:60px"></div><div style="height:80px; margin-bottom:50px"></div></div>"#,
+        // grid lanes
+        r#"<div id=f style="display:grid-lanes; grid-template-columns:50px"><div style="height:60px"></div><div style="height:80px"></div></div>"#,
+    ];
+    for c in cases {
+        let fx = Fx::new(&format!(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">{c}</div>"#));
+        let tree = fx.layout();
+        assert!(fx.pieces(&tree, "f").is_empty(), "{c}\n{}", tree.dump());
+    }
+}
+
+#[test]
 fn table_rows_of_one_cell_break_across_columns() {
     let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
         <table id=t style="border-spacing:0; width:100%"><tr><td id=c1 style="padding:0"><div style="height:70px"></div></td></tr>

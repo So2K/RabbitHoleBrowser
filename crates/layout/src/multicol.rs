@@ -148,7 +148,34 @@ fn fragmentable_box(c: &LayoutBox) -> bool {
 /// block children. Items placed side by side are parallel flows, which
 /// are not fragmented (the container stays monolithic).
 fn stacked_items(c: &LayoutBox) -> bool {
-    matches!(c.formatting, Formatting::Flex | Formatting::Grid) && stacked_children(c)
+    matches!(c.formatting, Formatting::Flex | Formatting::Grid)
+        && !c.style.grid_lanes
+        // (A fixed block size is not grown or cut at a break, and an item that
+        // is itself a multicol container breaks into rows: both are left whole.)
+        && c.style.height.is_auto()
+        && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
+        && !starts_with_forced_break(c)
+        && !ends_with_margin(c)
+        && stacked_children(c)
+}
+
+/// Does the first in-flow descendant chain of `c` start with a forced
+/// break (which would propagate to the container)?
+fn starts_with_forced_break(c: &LayoutBox) -> bool {
+    let mut cur = c;
+    while let Some(first) = child_order(cur).into_iter().map(|i| &cur.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped) {
+        if mc::is_forced_break(first.style.break_before) {
+            return true;
+        }
+        cur = first;
+    }
+    false
+}
+
+/// Does the last in-flow item end with a bottom margin that sticks out of
+/// the container (it would have to be truncated at a break)?
+fn ends_with_margin(c: &LayoutBox) -> bool {
+    child_order(c).into_iter().map(|i| &c.children[i]).rev().find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|i| i.margin_rect().bottom() > i.rect.bottom() + EPS)
 }
 
 /// The order in which the children of `b` are met down the flow: document
