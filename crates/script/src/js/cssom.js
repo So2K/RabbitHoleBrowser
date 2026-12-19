@@ -337,7 +337,6 @@
         const same = st.decls.filter(([k]) => k === name);
         if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
       }
-      if (fix && v !== '') { const fixed = fix([[p, v, !!imp]]); if (!fixed.length) return; v = fixed[0][1]; }
       st.decls = dropDeclaration(st.decls,p);
       if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
       changed();
@@ -459,6 +458,7 @@
     get parentStyleSheet() { return this[S].sheet || null; }
   }
   for (const [k, v] of Object.entries(TYPES)) {
+    if (v === 0) continue;
     Object.defineProperty(CSSRule, k, { value: v, enumerable: true });
     Object.defineProperty(CSSRule.prototype, k, { value: v, enumerable: true });
   }

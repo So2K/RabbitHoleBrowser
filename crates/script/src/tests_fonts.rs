@@ -138,3 +138,21 @@ fn font_face_api_validates_descriptors_and_sources() {
     assert_eq!(out[3], "true get weight");
     assert_eq!(out[4], "bad DOMException:SyntaxError|local NetworkError|var SyntaxError|wide true:SyntaxError");
 }
+
+#[test]
+fn generic_family_oblique_angle_and_large_percentages_round_trip() {
+    let out = logs(
+        r#"
+        const e = document.getElementById('t');
+        const sheet = new CSSStyleSheet();
+        sheet.insertRule('@font-face { font-family: a; src: local(x); ascent-override: 100000000000% }');
+        e.style.fontStyle = 'oblique 14deg';
+        console.log(e.style.fontStyle, sheet.cssRules[0].style.getPropertyValue('ascent-override'), CSSRule.FONT_PALETTE_VALUES_RULE);
+        let err = '';
+        document.fonts.load('25px generic(kai)').catch((x) => { err = x.name; });
+        Promise.resolve().then(() => Promise.resolve()).then(() => console.log('generic:' + err));
+        "#,
+    );
+    assert_eq!(out[0], "oblique 14deg 100000000000% undefined");
+    assert_eq!(out[1], "generic:");
+}

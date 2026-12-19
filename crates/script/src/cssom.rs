@@ -116,7 +116,7 @@ fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
 }
 
 fn fmt_num(n: f32) -> String {
-    if n.fract() == 0.0 && n.abs() < 1e15 {
+    if n.fract() == 0.0 && n.abs() < 1e7 {
         format!("{}", n as i64)
     } else {
         let s = format!("{n}");

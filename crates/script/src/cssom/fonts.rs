@@ -224,6 +224,7 @@ pub(super) fn specified_family(parts: &[&[rabbithole_css::Token]]) -> Option<Str
         match item.as_slice() {
             [] => return None,
             [[Token::String(s)]] => out.push(family_name_css(s)),
+            [[Token::Function(f), Token::Ident(n), Token::CloseParen]] if f.eq_ignore_ascii_case("generic") => out.push(format!("generic({n})")),
             words => {
                 let mut names = Vec::new();
                 for w in words {
@@ -282,6 +283,7 @@ pub(super) fn shorthand_families(parts: &[&[rabbithole_css::Token]]) -> Option<V
     for item in rabbithole_style::values::split_commas(&parts[i..]) {
         match item.as_slice() {
             [[Token::String(s)]] => out.push(s.clone()),
+            [[Token::Function(f), Token::Ident(n), Token::CloseParen]] if f.eq_ignore_ascii_case("generic") => out.push(format!("generic({n})")),
             words => out.push(words.iter().filter_map(|w| if let [Token::Ident(n)] = w { Some(n.as_str()) } else { None }).collect::<Vec<_>>().join(" ")),
         }
     }

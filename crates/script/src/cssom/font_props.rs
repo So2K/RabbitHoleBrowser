@@ -297,7 +297,7 @@ fn style(parts: &[&[Token]]) -> Option<String> {
                 if !(-90.0..=90.0).contains(&d) {
                     return None;
                 }
-                Some(if d == 14.0 && matches!(a, [Token::Dimension(_, u)] if u.eq_ignore_ascii_case("deg")) { "oblique".to_string() } else { format!("oblique {}", tokens_to_css(a)) })
+                Some(format!("oblique {}", tokens_to_css(a)))
             }
             _ => None,
         },
