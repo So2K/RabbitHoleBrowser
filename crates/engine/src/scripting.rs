@@ -1354,7 +1354,7 @@ impl HostEnv for EngineEnv<'_> {
         if self.engine.is_remote_ancestor(id) { return; }
         // A sandbox without allow-top-navigation cannot navigate the top-level page.
         if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
-            && id != self.page.frame_id && self.frame_parent(id).is_none() { return; }
+            && id != self.page.frame_id && self.frame_parent(id).is_none() && !self.engine.frames.borrow().is_aux(id) { return; }
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);
