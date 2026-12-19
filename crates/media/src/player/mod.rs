@@ -249,8 +249,17 @@ impl Shared {
         drop(st);
         // A terminal decoder error must also stop the demuxer and any
         // queued audio. Wake a blocked read without holding the status lock.
+        self.stop_playback();
+    }
+
+    fn stop_playback(&self) {
+        // Serialize terminal shutdown with play and clock startup so a
+        // decoder finishing a pending picture cannot restart the sink.
+        let mut c = self.ctl();
+        c.playing = false;
         self.stop.store(true, Ordering::SeqCst);
         self.sink.set_playing(false);
+        drop(c);
         self.wake();
     }
 
@@ -338,7 +347,11 @@ impl Player {
         let mut st = self.shared.status().clone();
         st.time = if st.duration.is_finite() { time.min(st.duration).max(0.0) } else { time.max(0.0) };
         if st.seeking {
-            st.time = self.shared.ctl().seek.unwrap_or(st.time);
+            let c = self.shared.ctl();
+            st.time = c.seek.unwrap_or(st.time);
+            if c.file_video != FileVideo::Independent {
+                st.ready = st.ready.min(1);
+            }
         }
         st
     }
@@ -363,6 +376,9 @@ impl Player {
 
     pub fn play(&self) {
         let mut c = self.shared.ctl();
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return;
+        }
         if !c.playing {
             c.playing = true;
             c.wall_at = Instant::now();
@@ -433,7 +449,7 @@ impl Player {
     /// (new serial, frame).
     pub fn video_frame(&self, serial: u64) -> Option<(u64, VideoFrame)> {
         let mut v = self.shared.video.lock().unwrap_or_else(|e| e.into_inner());
-        if v.serial == serial || v.generation != self.shared.seek_gen.load(Ordering::Acquire) {
+        if self.shared.stop.load(Ordering::Acquire) || v.serial == serial || v.generation != self.shared.seek_gen.load(Ordering::Acquire) {
             return None;
         }
         v.unread = false;
@@ -454,9 +470,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.sink.set_playing(false);
-        self.shared.wake();
+        self.shared.stop_playback();
     }
 }
 
@@ -916,11 +930,12 @@ fn update_file_status(shared: &Shared, src: &RangedSource, duration: f64, eof: b
             st.buffered = crate::mse::merge(r, 0.0);
         }
     }
-    if st.seeking {
-        st.ready = st.ready.min(1).max(1);
-        return;
-    }
-    st.ready = if !has_audio {
+    // A paused video can leave the file reader blocked on a full packet
+    // channel. Preserve the readiness the decoder will expose when it
+    // completes the seek, even if the reader cannot update it again.
+    st.ready = if st.seeking && !st.has_video {
+        1
+    } else if !has_audio {
         4
     } else if eof || complete && buffered_audio > 0.2 || buffered_audio >= 1.0 {
         4

@@ -778,3 +778,39 @@ fn buffered_av1_picture_is_presented_while_the_next_packet_is_decoding() {
     run_video(&shared, rx, None, Box::new(decoder), ("av1".into(), Vec::new()));
     assert!(observed.load(Ordering::SeqCst));
 }
+
+#[test]
+fn paused_seek_restores_readiness_even_if_the_file_reader_is_backpressured() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Ready;
+    shared.status().has_video = true;
+    let src = RangedSource::from_bytes(vec![0; 1024], "video/mp4");
+    p.seek(2.26);
+    shared.ctl().seek.take();
+    let gen = shared.seek_gen.load(Ordering::SeqCst);
+    finish_file_input(&shared, gen, false);
+    update_file_status(&shared, &src, 11.25, false);
+    assert!(p.status().seeking);
+    assert_eq!(p.status().ready, 1);
+    // The compressed packet channel fills before the decoder catches up.
+    // Once paused on the target it will not request another packet.
+    shared.start_file_clock(gen);
+    let status = p.status();
+    assert!(!status.seeking);
+    assert_eq!(status.ready, 4);
+}
+
+#[test]
+fn a_terminal_file_failure_prevents_restarting_the_sink() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Waiting;
+    p.play();
+    shared.fail(ERR_DECODE, "test failure".into());
+    shared.start_file_clock(0);
+    p.play();
+    assert!(!shared.ctl().playing);
+}
