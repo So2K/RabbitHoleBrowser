@@ -3623,6 +3623,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.text_decoration_style = from.text_decoration_style;
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "text-underline-offset" => to.text_underline_offset = from.text_underline_offset,
         "text-emphasis" => {
@@ -4004,6 +4005,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-decoration-thickness" => {
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "direction" => to.direction = from.direction,
         "writing-mode" | "-webkit-writing-mode" => {
@@ -6244,7 +6246,9 @@ fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
         "table-layout" => &["auto", "fixed"],
         "direction" => &["ltr", "rtl"],
         "unicode-bidi" => &["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"],
-        "writing-mode" | "-webkit-writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        // The legacy prefixed alias still accepts `horizontal-bt`.
+        "-webkit-writing-mode" => &["horizontal-tb", "horizontal-bt", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
         "text-orientation" | "-webkit-text-orientation" => &["mixed", "upright", "sideways", "sideways-right"],
         "text-combine-upright" | "-webkit-text-combine" => {
             let comps = values::components(value);

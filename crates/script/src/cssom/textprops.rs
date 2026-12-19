@@ -28,6 +28,20 @@ fn keyword(parts: &[&[Token]], set: &[&str]) -> Option<String> {
     set.contains(&k.as_str()).then_some(k)
 }
 
+/// `normal | break-word | anywhere | break-spaces`, or `break-spaces` with
+/// one of the overflow keywords (either order; kept in a canonical order).
+fn overflow_wrap(parts: &[&[Token]]) -> Option<String> {
+    match parts {
+        [_] => keyword(parts, &["normal", "break-word", "anywhere", "break-spaces"]),
+        [a, b] => {
+            let (a, b) = (values::ident(a)?, values::ident(b)?);
+            let (overflow, spaces) = if b == "break-spaces" { (a, b) } else { (b, a) };
+            (spaces == "break-spaces" && matches!(overflow.as_str(), "break-word" | "anywhere" | "break-overflow")).then(|| format!("{overflow} {spaces}"))
+        }
+        _ => None,
+    }
+}
+
 /// A `<length>` (unitless zero allowed) or a percentage, as text.
 fn length(c: &[Token], percent: bool, negative: bool) -> Option<String> {
     match c {
@@ -57,7 +71,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
     Some(match name {
         "text-transform" => text_transform(&parts),
         "word-break" => keyword(&parts, &["normal", "break-all", "keep-all", "break-word", "manual", "auto-phrase"]),
-        "overflow-wrap" | "word-wrap" => keyword(&parts, &["normal", "break-word", "anywhere"]),
+        "overflow-wrap" | "word-wrap" => overflow_wrap(&parts),
         "line-break" => keyword(&parts, &["auto", "loose", "normal", "strict", "anywhere"]),
         "hyphens" => keyword(&parts, &["none", "manual", "auto"]),
         "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]),
@@ -185,6 +199,9 @@ mod tests {
     #[test]
     fn keyword_and_length_validation() {
         assert_eq!(spec("hanging-punctuation", "last first"), Some(Some("last first".into())));
+        assert_eq!(spec("overflow-wrap", "break-spaces"), Some(Some("break-spaces".into())));
+        assert_eq!(spec("word-wrap", "break-spaces break-word"), Some(Some("break-word break-spaces".into())));
+        assert_eq!(spec("overflow-wrap", "break-word anywhere"), Some(None));
         assert_eq!(spec("word-break", "auto"), Some(None));
         assert_eq!(spec("word-break", "break-all keep-all"), Some(None));
         assert_eq!(spec("hyphens", "auto auto"), Some(None));

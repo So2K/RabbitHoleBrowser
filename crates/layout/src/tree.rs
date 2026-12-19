@@ -1518,6 +1518,26 @@ impl LayoutTree {
         Some((b,physical_rect(coordinates,b.rect)))
     }
 
+    /// The border box of the generated box of `pseudo` (`::before` or
+    /// `::after`) of `node`, in document coordinates. Generated content
+    /// that makes no box of its own (plain inline text) has none.
+    pub fn pseudo_box_rect(&self, node: NodeId, pseudo: PseudoElement) -> Option<Rect> {
+        fn walk(b: &LayoutBox, coordinates: Option<Matrix>, node: NodeId, pseudo: PseudoElement) -> Option<Rect> {
+            let inner = b.child_coordinates(coordinates);
+            for child in &b.children {
+                let c = if child.is_top_layer_root() { None } else { inner };
+                if child.node == Some(node) && child.pseudo == Some(pseudo) {
+                    return Some(physical_rect(c, child.rect));
+                }
+                if let Some(r) = walk(child, c, node, pseudo) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        walk(&self.root, None, node, pseudo)
+    }
+
     /// The border boxes of the fragments of `node`'s box when it is broken
     /// across columns, in document coordinates (`None` when unbroken).
     pub fn fragment_rects(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Vec<Rect>> {

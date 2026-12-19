@@ -1029,11 +1029,21 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 (c, background::inner_radii(padding_radii(), &pad))
             }
         };
-        let grow = |r: f32| if r > 0.0 { (r + margin).max(0.0) } else { 0.0 };
+        // (CSS Box 4 §6.1: a radius under the margin grows by less than the
+        // margin, so the corner keeps a curved shape.)
+        let grow = |r: f32| match r {
+            r if r <= 0.0 => 0.0,
+            r if margin > 0.0 && r < margin => r + margin * (1.0 + (r / margin - 1.0).powi(3)),
+            r => (r + margin).max(0.0),
+        };
         // (A negative margin shrinks the clip, down to nothing.)
+        let before = rect;
         let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
         let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
-        (rect, radii.map(|(h, v)| (grow(h), grow(v))))
+        // (A fully rounded edge, a circle or a pill, stays fully rounded.)
+        let full = |r: f32, len: f32| len > 0.0 && r >= len / 2.0 - 0.01;
+        let grown = radii.map(|(h, v)| if full(h, before.w) && full(v, before.h) { (rect.w / 2.0, rect.h / 2.0) } else { (grow(h), grow(v)) });
+        (rect, grown)
     }
 
     fn push_clip(&mut self, b: &LayoutBox) -> Option<u32> {
