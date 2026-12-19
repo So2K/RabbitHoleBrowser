@@ -72,3 +72,26 @@ fn loading_div_keeps_unicode_chunks_nested_scripts_microtasks_and_single_load() 
     assert_eq!(page.doc.parent(page.doc.element_by_id("outside").unwrap()),page.doc.body());
     assert!(page.take_console().iter().all(|(level,_)|level!="error"));
 }
+
+#[test]
+fn an_inline_script_can_share_its_text_until_an_edit() {
+    let source = format!("/*{}*/function remember(){{return 'initial'}}", "word".repeat(18000));
+    let (engine, mut page) = load(&format!("<script id=source>{source}</script>"));
+    let script = page.doc.element_by_id("source").unwrap();
+    let original = page.doc.first_child(script).unwrap();
+    let held = rabbithole_script::js::srcshare::share(&source);
+    let text = page.doc.text(original).unwrap();
+    assert_eq!(text, source);
+    if std::env::var_os("RH_NO_SHARED_SOURCE").is_none() {
+        assert_eq!(text.as_ptr(), held.as_ptr());
+    }
+    let outcome = engine.eval_in_page(&mut page, r#"
+        const s = document.getElementById('source');
+        const copy = s.cloneNode(true);
+        s.firstChild.replaceData(0, s.firstChild.length, 'edited');
+        [s.text, copy.text.length, remember()].join('|')
+    "#);
+    assert_eq!(outcome.trim_matches('\''), format!("edited|{}|initial", source.len()));
+    assert_eq!(page.doc.text(original), Some("edited"));
+    assert_eq!(held.as_ref(), source);
+}

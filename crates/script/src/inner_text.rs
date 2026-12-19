@@ -43,7 +43,7 @@ enum Kind {
 
 fn node_info(doc: &Document, id: NodeId) -> Node {
     let kind = match &doc.node(id).data {
-        NodeData::Text(t) => Kind::Text(t.clone()),
+        NodeData::Text(t) => Kind::Text(t.to_string()),
         NodeData::Element(e) => Kind::Element { tag: e.tag.clone(), ns: e.ns.clone() },
         _ => Kind::Other,
     };
@@ -328,7 +328,7 @@ fn preceding_in_word(c: &Collector, n: NodeId) -> bool {
         match c.doc.read(|d| d.prev_sibling(cur)) {
             Some(p) => {
                 let (text, element) = c.doc.read(|d| match &d.node(p).data {
-                    NodeData::Text(t) => (Some(t.clone()), false),
+                    NodeData::Text(t) => (Some(t.to_string()), false),
                     NodeData::Element(_) => (Some(d.text_content(p)), true),
                     _ => (None, false),
                 });

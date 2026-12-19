@@ -467,6 +467,12 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
 impl Heap {
     /// Walk every live object once (see the module comment).
     pub fn census(&self) -> HeapCensus {
+        self.census_with_sources(&mut HashSet::new())
+    }
+
+    /// Count a source allocation just once when the caller visits several
+    /// heaps or the DOM retains that same source as text.
+    pub fn census_with_sources(&self, sources: &mut HashSet<usize>) -> HeapCensus {
         let mut c = HeapCensus {
             table_len: self.objects.len(),
             table_capacity: self.objects.capacity(),
@@ -487,7 +493,7 @@ impl Heap {
             ..Default::default()
         };
         let mut st = Strings::default();
-        let mut sh = Shared::default();
+        let mut sh = Shared { srcs: std::mem::take(sources), ..Default::default() };
         let mut kinds: HashMap<&'static str, CB> = HashMap::new();
         let total_live = self.objects.iter().filter(|o| o.is_some()).count();
         let marks = [total_live / 2, total_live * 9 / 10, total_live * 99 / 100, total_live.saturating_sub(1)];
@@ -693,6 +699,7 @@ impl Heap {
         }
         c.thread_bytes = crate::alloc::thread_bytes_in_use();
         c.process_bytes = crate::alloc::process_bytes_in_use();
+        *sources = sh.srcs;
         c
     }
 }
@@ -700,6 +707,19 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use crate::realm::Realm;
+
+    #[test]
+    fn a_script_source_already_counted_in_the_dom_is_not_charged_twice() {
+        let mut realm = Realm::new();
+        let text = format!("/*{}*/function keepSource() {{return 17}}", "test".repeat(18000));
+        let Some(source) = crate::srcshare::share_large(&text) else { return };
+        realm.eval(&text, "shared.js").unwrap();
+        let standalone = realm.heap_census();
+        let mut sources = std::collections::HashSet::from([source.as_ptr() as usize]);
+        let together = realm.heap.census_with_sources(&mut sources);
+        assert_eq!(standalone.code_source_bytes, together.code_source_bytes + text.len());
+        assert_eq!(standalone.code_bytes, together.code_bytes + text.len());
+    }
 
     #[test]
     fn census_counts_are_sane() {

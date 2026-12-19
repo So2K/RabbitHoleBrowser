@@ -2247,6 +2247,11 @@ impl Engine {
         if !script.failed {
             if script.node != Document::ROOT {
                 host.note_script_nonce(&name, script.node, &env.page.doc);
+                if script.url.is_none() {
+                    if let Some(text) = rabbithole_script::js::srcshare::share_large(&script.source) {
+                        env.page.doc.share_script_text(script.node, text);
+                    }
+                }
             }
             if script.is_module && script.url.is_some() {
                 let _ = host.run_external_module(env, &script.source, &name);

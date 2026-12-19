@@ -41,8 +41,14 @@ fn hash(text: &str) -> u64 {
 /// `text` as a shared allocation: the one other callers got for the same
 /// text while they still hold it, else a new one.
 pub fn share(text: &str) -> Arc<str> {
+    share_large(text).unwrap_or_else(|| Arc::from(text))
+}
+
+/// Obtain shared storage only when sharing is enabled and worthwhile.
+/// Owners of an existing string need not copy it for shorter scripts.
+pub fn share_large(text: &str) -> Option<Arc<str>> {
     if text.len() < MIN_LEN || !enabled() {
-        return Arc::from(text);
+        return None;
     }
     let key = (text.len(), hash(text));
     let mut t = table().lock().unwrap_or_else(|e| e.into_inner());
@@ -55,13 +61,13 @@ pub fn share(text: &str) -> Arc<str> {
     for w in slot.iter() {
         if let Some(a) = w.upgrade() {
             if &*a == text {
-                return a;
+                return Some(a);
             }
         }
     }
     let a: Arc<str> = Arc::from(text);
     slot.push(Arc::downgrade(&a));
-    a
+    Some(a)
 }
 
 /// Forget the texts nobody holds any more. A dead entry's allocation

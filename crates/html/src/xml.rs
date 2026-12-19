@@ -180,7 +180,7 @@ impl<'a> Parser<'a> {
             let Some(end) = self.src[self.pos..].find("-->") else { return self.err("unterminated comment") };
             let c = self.src[self.pos..self.pos + end].to_string();
             self.pos += end + 3;
-            let n = self.doc.create(NodeData::Comment(c));
+            let n = self.doc.create(NodeData::Comment(c.into()));
             self.doc.append_child(parent, n);
             return Ok(true);
         }

@@ -81,12 +81,15 @@ pub enum ControlDirection {
     Backward,
 }
 
+mod char_data;
+pub use char_data::CharacterData;
+
 #[derive(Debug, Clone)]
 pub enum NodeData {
     Document,
     Element(ElementData),
-    Text(String),
-    Comment(String),
+    Text(CharacterData),
+    Comment(CharacterData),
     /// A `<!DOCTYPE>` node (a child of the document).
     Doctype(DoctypeData),
 }
@@ -980,19 +983,19 @@ impl Document {
     }
 
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        self.create(NodeData::Text(text.to_string()))
+        self.create(NodeData::Text(text.into()))
     }
 
     /// A CDATA section node (a text node flagged as CDATA).
     pub fn create_cdata(&mut self, text: &str) -> NodeId {
-        let n = self.create(NodeData::Text(text.to_string()));
+        let n = self.create(NodeData::Text(text.into()));
         self.cdata.insert(n);
         n
     }
 
     /// A processing instruction node (a comment node with a target).
     pub fn create_pi(&mut self, target: &str, data: &str) -> NodeId {
-        let n = self.create(NodeData::Comment(data.to_string()));
+        let n = self.create(NodeData::Comment(data.into()));
         self.pi_targets.insert(n, target.to_string());
         n
     }
@@ -1823,13 +1826,13 @@ impl Document {
     /// [`Document::import_subtree`] from a document that is dropped
     /// afterwards: node data is moved out of `other` instead of copied.
     pub fn import_subtree_taking(&mut self, other: &mut Document, root: NodeId) -> NodeId {
-        let copy = self.create(NodeData::Comment(String::new()));
+        let copy = self.create(NodeData::Comment(String::new().into()));
         self.copy_attr_namespaces_from(Some(other), root, copy);
         self.copy_node_kind(Some(other), root, copy);
         if let Some(is) = other.custom_element_is.remove(&root) {
             self.custom_element_is.insert(copy, is);
         }
-        self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new()));
+        self.nodes[copy].data = std::mem::replace(&mut other.nodes[root].data, NodeData::Comment(String::new().into()));
         self.note_created_disclosure(copy);
         self.copy_parsed_details_toggle(other, root, copy);
         if self.lookup.active() {

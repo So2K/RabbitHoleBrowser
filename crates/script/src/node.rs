@@ -2797,7 +2797,7 @@ fn text_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
 
 fn comment_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let s = arg_str_opt(realm, args, 0)?.unwrap_or_default();
-    let node = with_doc(0, |doc| doc.create(NodeData::Comment(s)));
+    let node = with_doc(0, |doc| doc.create(NodeData::Comment(s.into())));
     Ok(wrap_main(realm, node))
 }
 

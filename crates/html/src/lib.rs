@@ -1273,7 +1273,7 @@ impl TreeBuilder {
         let doc = self.document_for_mut(place.0);
         let n = match pi_target {
             Some(t) => doc.create_pi(&t, &c),
-            None => doc.create(NodeData::Comment(c)),
+            None => doc.create(NodeData::Comment(c.into())),
         };
         let n = self.parser_node_from_scope(place.0, n);
         self.note_created(n);
