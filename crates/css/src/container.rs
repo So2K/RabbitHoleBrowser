@@ -503,8 +503,8 @@ fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
     }
     match toks {
         [Token::Dimension(v, u)] => Some(Value::Dim(*v, u.to_ascii_lowercase())),
-        [Token::Number(v)] => Some(Value::Dim(*v, String::new())),
-        [Token::Number(a), Token::Delim('/'), Token::Number(b)] if *b != 0.0 => Some(Value::Ratio(a / b)),
+        [Token::Number(v)] => Some(Value::Dim(*v as f32, String::new())),
+        [Token::Number(a), Token::Delim('/'), Token::Number(b)] if *b != 0.0 => Some(Value::Ratio((a / b) as f32)),
         [Token::Ident(s)] => Some(Value::Ident(s.to_ascii_lowercase())),
         [Token::Function(name), ..] if is_math_function(name) => {
             let mut pos = 0;

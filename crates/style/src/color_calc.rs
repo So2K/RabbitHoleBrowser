@@ -209,7 +209,7 @@ fn ident_constant(k: &str) -> Option<f64> {
     })
 }
 
-/// A token's number as the decimal it was written as (tokens hold
+/// A dimension or percentage as the decimal it was written as (these hold
 /// `f32`s: `34.1` must not become `34.099998`).
 fn wide(n: f32) -> f64 {
     if n.fract() == 0.0 || !n.is_finite() {
@@ -220,7 +220,7 @@ fn wide(n: f32) -> f64 {
 
 fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
     match c {
-        [Token::Number(n)] if !top => Some(Calc::Num(wide(*n))),
+        [Token::Number(n)] if !top => Some(Calc::Num(*n)),
         [Token::Percentage(n)] if !top => Some(Calc::Pct(wide(*n))),
         [Token::Dimension(n, u)] if !top => {
             let u = u.to_ascii_lowercase();

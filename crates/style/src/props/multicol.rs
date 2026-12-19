@@ -125,9 +125,9 @@ fn column_count(c: &[Token]) -> Option<Option<u32>> {
         return Some(None);
     }
     let n = match c {
-        [Token::Number(n)] => *n,
+        [Token::Number(n)] => *n as f32,
         [Token::Function(_), ..] => super::math_value(c, &|t| match t {
-            Token::Number(n) => Some(*n),
+            Token::Number(n) => Some(*n as f32),
             _ => None,
         })?,
         _ => return None,
@@ -142,7 +142,7 @@ fn column_count(c: &[Token]) -> Option<Option<u32>> {
 /// `orphans` / `widows`: a positive integer.
 fn positive_integer(c: &[Token]) -> Option<u16> {
     match c {
-        [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => Some(n.min(u16::MAX as f32) as u16),
+        [Token::Number(n)] if n.fract() == 0.0 && *n >= 1.0 => Some(n.min(u16::MAX as f64) as u16),
         [Token::Function(_), ..] => {
             // (A calculated integer rounds to the nearest; values below
             // the range clamp to 1.)

@@ -677,7 +677,7 @@ fn expr_unit(comps: &[&[Token]], i: &mut usize, query: AnchorParser) -> Option<E
     let c = *comps.get(*i)?;
     *i += 1;
     match c {
-        [Token::Number(n)] => Some(Expr::Leaf(Lin { num: *n, is_number: true, ..Lin::default() })),
+        [Token::Number(n)] => Some(Expr::Leaf(Lin { num: *n as f32, is_number: true, ..Lin::default() })),
         [Token::OpenParen, ..] => sum_with(&components(strip_function(c)), query),
         [Token::Delim('-')] => Some(Expr::Scale(Box::new(expr_unit(comps, i, query)?), -1.0)),
         [Token::Function(f), ..] => match f.to_ascii_lowercase().as_str() {
@@ -868,12 +868,18 @@ pub fn is_ident(c: &[Token], name: &str) -> bool {
 }
 
 pub fn number(c: &[Token]) -> Option<f32> {
+    number_f64(c).map(|n| n as f32)
+}
+
+/// Preserve unitless precision for integer properties and for substitution
+/// back into CSS tokens, where rounding to layout precision can lose bits.
+pub(crate) fn number_f64(c: &[Token]) -> Option<f64> {
     if let [Token::Function(f), ..] = c {
         if crate::color_calc::is_math_function(f) {
             if let Some(v) = math(c, crate::color_calc::Ty::NUMBER) {
                 // (NaN at the top of a calculation computes to 0;
                 // properties clamp infinities to their ranges.)
-                return Some(if v.is_nan() { 0.0 } else { v as f32 });
+                return Some(if v.is_nan() { 0.0 } else { v });
             }
         }
     }
@@ -883,13 +889,22 @@ pub fn number(c: &[Token]) -> Option<f32> {
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("calc") => {
             let comps = components(strip_function(c));
             match comps.as_slice() {
-                [[Token::Ident(k)]] if k.eq_ignore_ascii_case("infinity") => Some(f32::INFINITY),
-                [[Token::Ident(k)]] if k.eq_ignore_ascii_case("-infinity") => Some(f32::NEG_INFINITY),
-                _ => eval_sum(&comps).filter(|l| l.is_number).map(|l| l.num),
+                [[Token::Ident(k)]] if k.eq_ignore_ascii_case("infinity") => Some(f64::INFINITY),
+                [[Token::Ident(k)]] if k.eq_ignore_ascii_case("-infinity") => Some(f64::NEG_INFINITY),
+                _ => eval_sum(&comps).filter(|l| l.is_number).map(|l| f64::from(l.num)),
             }
         }
-        [Token::Function(f), ..] if is_math_fn(f) => eval_math_fn(c).filter(|l| l.is_number).map(|l| l.num),
+        [Token::Function(f), ..] if is_math_fn(f) => eval_math_fn(c).filter(|l| l.is_number).map(|l| f64::from(l.num)),
         _ => None,
+    }
+}
+
+/// Negative literal values can be invalid even where calculations clamp.
+pub(crate) fn negative_literal(c: &[Token]) -> bool {
+    match c {
+        [Token::Number(n)] => *n < 0.0,
+        [Token::Dimension(n, _) | Token::Percentage(n)] => *n < 0.0,
+        _ => false,
     }
 }
 
@@ -998,7 +1013,7 @@ fn parse_length_terms(c: &[Token], allow_unitless: bool) -> Option<LengthValue> 
         [Token::Percentage(p)] => Some(LengthValue::Percent(*p)),
         [Token::Number(n)] => {
             if *n == 0.0 || allow_unitless {
-                Some(LengthValue::Px(*n))
+                Some(LengthValue::Px(*n as f32))
             } else {
                 None
             }
@@ -1371,7 +1386,7 @@ fn eval_unit(comps: &[&[Token]], i: &mut usize) -> Option<Lin> {
     let c = *comps.get(*i)?;
     *i += 1;
     match c {
-        [Token::Number(n)] => Some(Lin { num: *n, is_number: true, ..Lin::default() }),
+        [Token::Number(n)] => Some(Lin { num: *n as f32, is_number: true, ..Lin::default() }),
         [Token::Function(f), ..] if is_math_fn(f) => eval_math_fn(c),
         // Numeric constants (CSS Values 4 §10.7.1).
         [Token::Ident(k)] => {
@@ -1510,7 +1525,7 @@ pub fn hex_color(h: &str) -> Option<Color> {
 
 fn channel(c: &[Token]) -> Option<f32> {
     match c {
-        [Token::Number(n)] => Some(*n),
+        [Token::Number(n)] => Some(*n as f32),
         [Token::Percentage(p)] => Some(p * 255.0 / 100.0),
         [Token::Ident(s)] if s.eq_ignore_ascii_case("none") => Some(0.0),
         _ => None,
@@ -1520,7 +1535,7 @@ fn channel(c: &[Token]) -> Option<f32> {
 fn alpha_value(c: Option<&[Token]>) -> Option<f32> {
     match c {
         None => Some(1.0),
-        Some([Token::Number(n)]) => Some(*n),
+        Some([Token::Number(n)]) => Some(*n as f32),
         Some([Token::Percentage(p)]) => Some(p / 100.0),
         Some([Token::Ident(s)]) if s.eq_ignore_ascii_case("none") => Some(0.0),
         _ => None,
@@ -1546,7 +1561,7 @@ fn parse_hsl(c: &[Token]) -> Option<Color> {
     // is invalid); bare numbers belong to the modern syntax (CSS Color 4).
     let legacy = components(strip_function(c)).iter().any(|comp| matches!(comp, [Token::Comma]));
     let h = match vals[0] {
-        [Token::Number(n)] => *n,
+        [Token::Number(n)] => *n as f32,
         [Token::Dimension(n, u)] => match u.as_str() {
             "deg" => *n,
             "rad" => n.to_degrees(),
@@ -1560,7 +1575,7 @@ fn parse_hsl(c: &[Token]) -> Option<Color> {
     let pct = |c: &[Token]| -> Option<f32> {
         match c {
             [Token::Percentage(p)] => Some(p / 100.0),
-            [Token::Number(n)] if !legacy => Some(n / 100.0),
+            [Token::Number(n)] if !legacy => Some(*n as f32 / 100.0),
             [Token::Ident(s)] if s.eq_ignore_ascii_case("none") => Some(0.0),
             _ => None,
         }

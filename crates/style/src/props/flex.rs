@@ -197,7 +197,7 @@ fn flex_basis(c: &[Token], ctx: &ApplyCtx) -> Option<(Length, bool)> {
     // The flex-basis grammar excludes negative literal lengths/percentages.
     // Inspect the tokens, not the resolved Length: math functions may produce
     // a negative result that is instead clamped when determining the used size.
-    if matches!(c, [Token::Dimension(n, _)] | [Token::Percentage(n)] | [Token::Number(n)] if *n < 0.0) {
+    if values::negative_literal(c) {
         return None;
     }
     if let Some(kw) = values::ident(c) {
@@ -218,7 +218,7 @@ fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
         return Some(Length::ZERO);
     }
     // `<length-percentage [0,∞]>`: negative values are invalid.
-    if matches!(c, [Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)] if *v < 0.0) {
+    if values::negative_literal(c) {
         return None;
     }
     // A calculation is clamped to the range instead.

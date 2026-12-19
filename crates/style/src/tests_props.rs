@@ -2434,3 +2434,43 @@ fn doubling_var_chain_is_invalid() {
     let (doc, t) = styled("<p>x</p>", &css);
     assert_eq!(style_of(&doc, &t, "p").computed_font_size(), 20.0);
 }
+
+#[test]
+fn z_index_preserves_adjacent_integers_and_clamps_at_computed_time() {
+    for level in [i32::MIN + 1, -2147483645, -16777217, 16777217, 2147483644, 2147483645, i32::MAX] {
+        assert_eq!(one(&format!("z-index: {level}")).z_index, Some(level));
+        assert_eq!(one(&format!("--level: {level}; z-index: var(--level)")).z_index, Some(level));
+    }
+    assert_eq!(one("z-index: 2147483648").z_index, Some(i32::MAX));
+    assert_eq!(one("z-index: -2147483649").z_index, Some(i32::MIN));
+    assert_eq!(one("z-index: 42; z-index: 2147483644.5").z_index, Some(42));
+    assert_eq!(one("z-index: 2147483645 !important; z-index: 2147483644").z_index, Some(2147483645));
+}
+
+#[test]
+fn z_index_rounds_calculations_before_clamping() {
+    for (expression, expected) in [
+        ("calc(2147483644 + 1)", 2147483645),
+        ("calc(-2147483645 + 0.5)", -2147483644),
+        ("calc(2147483645 - 2147483644)", 1),
+        ("calc(2147483648 - 3)", 2147483645),
+        ("calc(2147483647 + 7)", i32::MAX),
+        ("calc(-2147483648 - 7)", i32::MIN),
+        ("max(-2147483645, -2147483644)", -2147483644),
+        ("calc(1.5)", 2),
+        ("calc(-1.5)", -1),
+    ] {
+        assert_eq!(one(&format!("z-index: {expression}")).z_index, Some(expected), "{expression}");
+    }
+}
+
+#[test]
+fn z_index_keeps_integer_precision_through_typed_substitutions() {
+    let (doc, tree) = styled(
+        "<div></div>",
+        "@property --base { syntax: '<integer>'; inherits: false; initial-value: 0 }\
+         @function --next(--x <integer>) returns <integer> { result: calc(var(--x) + 1); }\
+         div { --base: 2147483644; z-index: --next(var(--base)); }",
+    );
+    assert_eq!(style_of(&doc, &tree, "div").z_index, Some(2147483645));
+}

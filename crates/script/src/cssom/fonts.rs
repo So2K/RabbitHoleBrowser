@@ -387,7 +387,8 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
             Some("normal") => true,
             Some(_) => false,
             None => match lh {
-                [Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)] => *v >= 0.0,
+                [Token::Dimension(v, _) | Token::Percentage(v)] => *v >= 0.0,
+                [Token::Number(v)] => *v >= 0.0,
                 _ => math(lh),
             },
         };

@@ -197,14 +197,14 @@ fn settings(parts: &[&[Token]], variation: bool) -> Option<String> {
         let rest = &item[1..];
         let value = match rest {
             [] if !variation => String::new(),
-            [[Token::Number(n)]] if variation => format!(" {}", num(*n)),
+            [[Token::Number(n)]] if variation => format!(" {}", num(*n as f32)),
             [c] if variation && math(c) => format!(" {}", math_value("font-variation-settings", c)?),
             [c] if variation && matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) => format!(" {}", tokens_to_css(c)),
             [[Token::Number(n)]] if !variation => {
                 if n.fract() != 0.0 || *n < 0.0 {
                     return None;
                 }
-                if *n == 1.0 { String::new() } else { format!(" {}", num(*n)) }
+                if *n == 1.0 { String::new() } else { format!(" {}", num(*n as f32)) }
             }
             [c] if !variation => match ident(c)?.as_str() {
                 "on" => String::new(),
@@ -384,7 +384,7 @@ fn math_value(name: &str, c: &[Token]) -> Option<String> {
 /// are not range checked), serialized.
 fn bound(name: &str, c: &[Token], percent: bool, lo: f32, hi: f32) -> Option<String> {
     match c {
-        [Token::Number(n)] if !percent => (*n >= lo && *n <= hi).then(|| tokens_to_css(c)),
+        [Token::Number(n)] if !percent => (*n >= f64::from(lo) && *n <= f64::from(hi)).then(|| tokens_to_css(c)),
         [Token::Percentage(n)] if percent => (*n >= lo && *n <= hi).then(|| tokens_to_css(c)),
         _ if math(c) => math_value(name, c),
         _ => None,

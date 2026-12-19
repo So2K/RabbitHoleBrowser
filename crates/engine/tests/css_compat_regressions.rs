@@ -89,3 +89,25 @@ fn outline_offset_computes_snapped() {
     let js = "const s = getComputedStyle(document.getElementById('d')); s.outlineOffset + ' ' + s.outlineWidth";
     assert_eq!(eval(&e, &mut page, js), "1px 1px");
 }
+
+#[test]
+fn z_index_preserves_large_integers_through_serialization() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = r#"
+        const t = document.getElementById('t');
+        t.style.cssText = 'z-index: 2147483644;';
+        const results = [t.style.cssText, getComputedStyle(t).zIndex];
+        t.style.zIndex = '-2147483645';
+        results.push(t.style.zIndex, getComputedStyle(t).zIndex);
+        t.style.setProperty('--level', '2147483645');
+        t.style.zIndex = 'var(--level)';
+        results.push(t.style.getPropertyValue('--level'), getComputedStyle(t).zIndex);
+        t.style.zIndex = 'calc(2147483644 + 1)';
+        results.push(t.style.zIndex, getComputedStyle(t).zIndex);
+        results.join('|')
+    "#;
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "z-index: 2147483644;|2147483644|-2147483645|-2147483645|2147483645|2147483645|calc(2147483645)|2147483645",
+    );
+}

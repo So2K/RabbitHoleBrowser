@@ -93,7 +93,8 @@ fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
                 out.push_str(u);
                 out.push_str("\")");
             }
-            Token::Number(n) => out.push_str(&fmt_num(*n)),
+            Token::Number(n) if *n == 0.0 => out.push('0'),
+            Token::Number(n) => out.push_str(&n.to_string()),
             Token::Percentage(n) => {
                 out.push_str(&fmt_num(*n));
                 out.push('%');
@@ -1744,7 +1745,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if *n != 0.0 { return None; }
         }
         let gap = matches!(name, "column-gap" | "row-gap");
-        if let [[Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)]] = parts.as_slice() {
+        if let [[Token::Dimension(v, _) | Token::Percentage(v)]] = parts.as_slice() {
             if gap && *v < 0.0 { return None; }
         }
     }

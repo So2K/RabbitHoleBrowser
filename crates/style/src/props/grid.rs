@@ -166,7 +166,7 @@ fn subgrid_names(cur: &mut Cur) -> Option<Vec<SubgridLineNames>> {
                 if call.last() != Some(&Token::CloseParen) { return None; }
                 let mut args = Cur::new(&call[1..call.len()-1]);
                 let count = match args.bump()? {
-                    Token::Number(n) if n.is_finite() && *n >= 1. && n.fract() == 0. && *n < u32::MAX as f32 => Some(*n as u32),
+                    Token::Number(n) if n.is_finite() && *n >= 1. && n.fract() == 0. && *n <= u32::MAX as f64 => Some(*n as u32),
                     Token::Ident(name) if name.eq_ignore_ascii_case("auto-fill") && !auto_fill => {
                         auto_fill = true;
                         None
@@ -326,7 +326,7 @@ fn parse_grid_line(comps: &[&[Token]]) -> Option<GridLine> {
                 _ => return None,
             }
         } else if let [Token::Number(n)] = c {
-            if num.is_some() || !n.is_finite() || n.fract() != 0. || *n == 0. || *n < i32::MIN as f32 || *n >= i32::MAX as f32 {
+            if num.is_some() || !n.is_finite() || n.fract() != 0. || *n == 0. || *n < i32::MIN as f64 || *n > i32::MAX as f64 {
                 return None;
             }
             num = Some(*n as i32);

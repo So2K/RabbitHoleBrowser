@@ -399,7 +399,7 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
             let ([from], [to], [amount]) = (from.as_slice(), to.as_slice(), amount.as_slice()) else { return None };
             let pct = match amount {
                 [Token::Percentage(p)] => *p,
-                [Token::Number(n)] => *n * 100.0,
+                [Token::Number(n)] => *n as f32 * 100.0,
                 _ => return None,
             }.clamp(0.0, 100.0);
             let from = parse_image_value(from, current, ctx)?;
@@ -1024,7 +1024,7 @@ fn parse_bi_slice(comps: &[&[Token]]) -> Option<([Length; 4], bool)> {
             continue;
         }
         match c {
-            [Token::Number(n)] if *n >= 0.0 => vals.push(Length::Px(*n)),
+            [Token::Number(n)] if *n >= 0.0 => vals.push(Length::Px(*n as f32)),
             [Token::Percentage(p)] if *p >= 0.0 => vals.push(Length::Percent(*p)),
             _ => return None,
         }
@@ -1042,7 +1042,7 @@ fn parse_bi_widths(comps: &[&[Token]], ctx: &LengthContext, outset: bool) -> Opt
             if *n < 0.0 {
                 return None;
             }
-            BorderImageWidth::Number(*n)
+            BorderImageWidth::Number(*n as f32)
         } else {
             let l = super::len_no_auto(c, ctx)?;
             if outset && matches!(l, Length::Percent(_)) {

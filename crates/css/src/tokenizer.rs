@@ -11,7 +11,9 @@ pub enum Token {
     HashUnrestricted(String),
     String(String),
     Url(String),
-    Number(f32),
+    /// Unitless numbers include integers. Keep adjacent stacking levels
+    /// distinct across the entire signed 32-bit range, also inside calc().
+    Number(f64),
     Percentage(f32),
     Dimension(f32, String),
     Whitespace,
@@ -172,7 +174,7 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    fn consume_number(&mut self) -> f32 {
+    fn consume_number(&mut self) -> &'a str {
         let start = self.pos;
         if matches!(self.peek(0), Some(b'+') | Some(b'-')) {
             self.pos += 1;
@@ -200,7 +202,7 @@ impl<'a> Tokenizer<'a> {
                 self.pos = save;
             }
         }
-        self.src[start..self.pos].parse().unwrap_or(0.0)
+        &self.src[start..self.pos]
     }
 
     fn consume_string(&mut self, quote: u8) -> Token {
@@ -364,12 +366,12 @@ impl<'a> Tokenizer<'a> {
                 let n = self.consume_number();
                 if self.peek(0) == Some(b'%') {
                     self.pos += 1;
-                    Token::Percentage(n)
+                    Token::Percentage(n.parse().unwrap_or(0.0))
                 } else if self.would_start_ident(0) {
                     let unit = self.consume_name().to_ascii_lowercase();
-                    Token::Dimension(n, unit)
+                    Token::Dimension(n.parse().unwrap_or(0.0), unit)
                 } else {
-                    Token::Number(n)
+                    Token::Number(n.parse().unwrap_or(0.0))
                 }
             }
             _ if self.would_start_ident(0) => {
@@ -403,6 +405,16 @@ impl<'a> Tokenizer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unitless_numbers_preserve_adjacent_large_integers() {
+        let tokens = Tokenizer::tokenize("2147483644 -2147483645 2147483648");
+        assert_eq!(tokens, [
+            Token::Number(2147483644.0), Token::Whitespace,
+            Token::Number(-2147483645.0), Token::Whitespace,
+            Token::Number(2147483648.0),
+        ]);
+    }
+
     #[test]
     fn hash_tokens_distinguish_identifier_starts() {
         let toks = Tokenizer::tokenize("#a #1a #-1a #-\\31 a #-a");

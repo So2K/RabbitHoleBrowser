@@ -122,7 +122,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
             };
             let min = if pos == "jump-none" { 2 } else { 1 };
             let steps = match n {
-                [Token::Number(v)] if v.fract() == 0.0 && *v >= min as f32 => *v as i64,
+                [Token::Number(v)] if v.fract() == 0.0 && *v >= min as f64 => *v as i64,
                 [Token::Function(_), ..] => ((easing_number(n)? + 0.5).floor() as i64).max(min),
                 _ => return None,
             };
@@ -1007,7 +1007,7 @@ pub fn scroll_edge(padding: bool, c: &[Token], ctx: &ApplyCtx) -> Option<Length>
         if values::is_ident(c, "auto") {
             return Some(Length::Auto);
         }
-        if matches!(c, [Token::Dimension(v, _) | Token::Percentage(v) | Token::Number(v)] if *v < 0.0) {
+        if values::negative_literal(c) {
             return None;
         }
         return match super::len_no_auto(c, ctx)? {
@@ -1119,17 +1119,17 @@ pub fn hyphenate_limit_lines(comps: &[&[Token]]) -> Option<Option<u32>> {
     }
     let n = match c {
         [Token::Number(n)] if n.fract() == 0.0 => *n,
-        [Token::Function(_), ..] => values::number(c)?.round(),
+        [Token::Function(_), ..] => values::number_f64(c)?.round(),
         _ => return None,
     };
-    (n >= 0.0).then(|| Some(n.min(u32::MAX as f32) as u32))
+    (n >= 0.0).then(|| Some(n.min(u32::MAX as f64) as u32))
 }
 
 /// `shape-image-threshold`: a number or percentage (unclamped).
 pub fn shape_image_threshold(comps: &[&[Token]]) -> Option<f32> {
     let [c] = comps else { return None };
     match c {
-        [Token::Number(n)] => Some(*n),
+        [Token::Number(n)] => Some(*n as f32),
         [Token::Percentage(p)] => Some(*p / 100.0),
         [Token::Function(_), ..] => values::number(c),
         _ => None,

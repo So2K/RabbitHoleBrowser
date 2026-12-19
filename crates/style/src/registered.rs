@@ -297,7 +297,7 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
             }
         },
         "number" | "integer" => {
-            let n = values::number(c)?;
+            let n = values::number_f64(c)?;
             vec![Token::Number(if name == "integer" { (n + 0.5).floor() } else { n })]
         }
         "angle" => vec![Token::Dimension(crate::props::angle(c)?.to_degrees(), "deg".into())],

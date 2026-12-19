@@ -3,7 +3,7 @@
 
 use super::{substitute_value, MatchCtx, Matched, ScopeIndex, StyledSoFar, Vars};
 use crate::ComputedStyle;
-use crate::values::{number, parse_color_component, parse_length, LengthValue, Lin};
+use crate::values::{number_f64, parse_color_component, parse_length, LengthValue, Lin};
 use rabbithole_css::container::{self, StyleSource};
 use rabbithole_css::function::{arguments, function_contents, split_at_first, split_on, trim, unbrace, wide_keyword, Syntax};
 use rabbithole_css::{FunctionRule, FunctionStatement, MatchState, MediaEnv, Token};
@@ -618,7 +618,7 @@ fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
     match kind {
         Some("color") => { parse_color_component(tokens)?; }
         Some("number" | "integer") => {
-            let n = number(tokens)?;
+            let n = number_f64(tokens)?;
             value = vec![Token::Number(if kind == Some("integer") { (n + 0.5).floor() } else { n })];
         }
         Some("angle") => {

@@ -163,7 +163,7 @@ fn parse_repeat<'a, T>(c: &'a [Token], item: &impl Fn(&[&'a [Token]]) -> Option<
 pub fn repeat_count(c: &[Token]) -> Option<u32> {
     let n = match c {
         [Token::Number(n)] if n.fract() == 0.0 => *n,
-        [Token::Function(_), ..] => values::number(c)?.round(),
+        [Token::Function(_), ..] => values::number_f64(c)?.round(),
         _ => return None,
     };
     (n >= 1.0).then(|| n.min(100_000.0) as u32)

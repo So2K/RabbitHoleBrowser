@@ -266,7 +266,7 @@ impl Calc<'_> {
         match tok {
             Token::Number(v) => {
                 self.pos += 1;
-                Some((*v, false))
+                Some((*v as f32, false))
             }
             Token::Dimension(v, unit) => {
                 self.pos += 1;
@@ -454,7 +454,7 @@ fn eval_feature(t: &[Token], vp: Viewport, dpr: f32) -> Option<bool> {
         }
         "-webkit-device-pixel-ratio" | "device-pixel-ratio" => {
             let [[Token::Number(r)]] = value else { return None };
-            Some(compare(prefix, dpr, *r))
+            Some(compare(prefix, dpr, *r as f32))
         }
         b if DISCRETE.contains(&b) && prefix.is_none() => {
             let [[Token::Ident(v)]] = value else { return None };
@@ -467,7 +467,7 @@ fn eval_feature(t: &[Token], vp: Viewport, dpr: f32) -> Option<bool> {
         "color" | "color-index" | "monochrome" => {
             let [[Token::Number(n)]] = value else { return None };
             let actual = if base == "color" { 8.0 } else { 0.0 };
-            Some(compare(prefix, actual, *n))
+            Some(compare(prefix, actual, *n as f32))
         }
         _ => None,
     }
@@ -507,8 +507,8 @@ fn resolution(v: &[Token]) -> Option<f32> {
 
 fn parse_ratio(v: &[&[Token]]) -> Option<f32> {
     match v {
-        [[Token::Number(a)]] => Some(*a),
-        [[Token::Number(a)], [Token::Delim('/')], [Token::Number(b)]] if *b != 0.0 => Some(a / b),
+        [[Token::Number(a)]] => Some(*a as f32),
+        [[Token::Number(a)], [Token::Delim('/')], [Token::Number(b)]] if *b != 0.0 => Some((a / b) as f32),
         _ => None,
     }
 }

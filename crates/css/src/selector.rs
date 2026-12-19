@@ -1331,14 +1331,14 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
     let mut t: &[Token] = toks;
     while let [Token::Whitespace, rest @ ..] = t { t = rest; }
     while let [rest @ .., Token::Whitespace] = t { t = rest; }
-    let int = |n: f32| (n.is_finite() && n.fract() == 0.0 && n.abs() <= i32::MAX as f32).then_some(n as i32);
+    let int = |n: f64| (n.is_finite() && n.fract() == 0.0 && n.abs() <= i32::MAX as f64).then_some(n as i32);
     let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().ok()).flatten();
     // The `A` part and what follows the `n` in the same token.
     let (a, rest, after): (i32, String, &[Token]) = match t {
         [Token::Ident(k)] if k.eq_ignore_ascii_case("odd") => return Some((2, 1)),
         [Token::Ident(k)] if k.eq_ignore_ascii_case("even") => return Some((2, 0)),
         [Token::Number(n)] => return Some((0, int(*n)?)),
-        [Token::Dimension(n, u), after @ ..] if u.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => (int(*n)?, u[1..].to_ascii_lowercase(), after),
+        [Token::Dimension(n, u), after @ ..] if u.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => (int(f64::from(*n))?, u[1..].to_ascii_lowercase(), after),
         [Token::Delim('+'), Token::Ident(k), after @ ..] | [Token::Ident(k), after @ ..] if k.as_bytes().first().is_some_and(|c| c.eq_ignore_ascii_case(&b'n')) => {
             if matches!(t.first(), Some(Token::Delim('+'))) && k.starts_with('-') { return None; }
             (1, k[1..].to_ascii_lowercase(), after)

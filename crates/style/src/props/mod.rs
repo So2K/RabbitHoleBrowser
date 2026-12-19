@@ -151,7 +151,7 @@ pub fn math_value(c: &[Token], leaf: &dyn Fn(&Token) -> Option<f32>) -> Option<f
         let c = *comps.get(*i)?;
         *i += 1;
         match c {
-            [Token::Number(n)] => Some(V::Num(*n)),
+            [Token::Number(n)] => Some(V::Num(*n as f32)),
             [Token::Ident(k)] => match k.to_ascii_lowercase().as_str() {
                 "infinity" => Some(V::Num(f32::INFINITY)),
                 "-infinity" => Some(V::Num(f32::NEG_INFINITY)),

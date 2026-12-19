@@ -256,7 +256,7 @@ fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
     let font = s.computed_font_size();
     let len = |c: &[rabbithole_css::Token]| -> Option<Length> {
         if let [rabbithole_css::Token::Number(n)] = c {
-            return Some(Length::Px(*n));
+            return Some(Length::Px(*n as f32));
         }
         match values::parse_length(c)? {
             values::LengthValue::Px(v) => Some(Length::Px(v)),
@@ -269,8 +269,8 @@ fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
         (SvgKind::Length, [c]) => len(c).map(SvgVal::Len),
         (SvgKind::List, [c]) if values::is_ident(c, "none") => Some(SvgVal::List(Vec::new())),
         (SvgKind::List, list) => list.iter().filter(|c| !matches!(c, [rabbithole_css::Token::Comma])).map(|c| len(c)).collect::<Option<Vec<_>>>().map(SvgVal::List),
-        (SvgKind::Number, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(*n)),
-        (SvgKind::Opacity, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(n.clamp(0.0, 1.0))),
+        (SvgKind::Number, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num(*n as f32)),
+        (SvgKind::Opacity, [[rabbithole_css::Token::Number(n)]]) => Some(SvgVal::Num((*n as f32).clamp(0.0, 1.0))),
         (SvgKind::Opacity, [[rabbithole_css::Token::Percentage(p)]]) => Some(SvgVal::Num((p / 100.0).clamp(0.0, 1.0))),
         (SvgKind::Paint, [c]) => rabbithole_style::color_model::Spec::parse(c)
             .and_then(|spec| spec.resolve(Some(&rabbithole_style::color_model::Abs::from_gfx(s.color))))

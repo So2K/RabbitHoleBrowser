@@ -2711,7 +2711,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
             candidate.filter(|tokens| attr_type_matches(&syntax, tokens)).or_else(|| use_fallback(fallback))
         }
         Kind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
-            [Token::Number(n)] => Some(vec![if unit == "%" { Token::Percentage(*n) } else { Token::Dimension(*n, unit) }]),
+            [Token::Number(n)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }
@@ -2809,7 +2809,7 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 let rest = value[i + 1..].iter().position(|t| *t != Token::Whitespace).map(|p| i + 1 + p);
                 let close = rest.filter(|&p| value[p] == Token::CloseParen)?;
                 let (index, count) = TREE_POS.with(|p| p.get());
-                out.push(Token::Number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f32));
+                out.push(Token::Number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f64));
                 i = close + 1;
             }
             Token::Function(f) if f.eq_ignore_ascii_case("attr") && attrs_active() => {
@@ -4299,7 +4299,7 @@ fn declared_zoom<'a>(decls: impl Iterator<Item = (&'a str, &'a [Token])>, parent
 /// A `<number [0,inf]> | <percentage [0,inf]>`, calculations included.
 pub fn zoom_number(c: &[Token]) -> Option<f32> {
     let n = match c {
-        [Token::Number(n)] => *n,
+        [Token::Number(n)] => *n as f32,
         [Token::Percentage(p)] => p / 100.0,
         _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
     };
@@ -4470,8 +4470,7 @@ fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
             _ => None,
         };
     }
-    let negative_literal = matches!(c, [Token::Dimension(n, _)] | [Token::Number(n)] if *n < 0.0);
-    if negative_literal {
+    if values::negative_literal(c) {
         return None;
     }
     match values::parse_length(c)?.resolve(ctx) {
@@ -4486,7 +4485,7 @@ fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
 /// Not a negative number, length or percentage literal (properties such as
 /// padding reject them).
 fn non_negative(c: &[Token]) -> bool {
-    !matches!(c, [Token::Dimension(n, _)] | [Token::Number(n)] | [Token::Percentage(n)] if *n < 0.0)
+    !values::negative_literal(c)
 }
 
 fn border_style(c: &[Token]) -> Option<BorderStyle> {
@@ -4761,7 +4760,7 @@ fn line_height_of(c: &[Token], font_size: f32, ctx: &LengthContext) -> Option<Op
         return Some(None);
     }
     // Negative plain values are invalid (only calc() clamps).
-    if matches!(c, [Token::Number(n) | Token::Percentage(n) | Token::Dimension(n, _)] if *n < 0.0) {
+    if values::negative_literal(c) {
         return None;
     }
     if let Some(n) = values::number(c) {
@@ -6008,12 +6007,14 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "z-index" => {
             if values::is_ident(c0, "auto") {
                 style.z_index = None;
-            } else if let Some(n) = values::number(c0).filter(|n| n.fract() == 0.0) {
-                style.z_index = Some(n as i32);
-            } else if let (Some(n), [Token::Function(_), ..]) = (values::number(c0), c0) {
-                // (A calculated integer rounds to the nearest; infinities
-                // clamp to the integer range.)
-                style.z_index = Some((n + 0.5).floor().clamp(i32::MIN as f32, i32::MAX as f32) as i32);
+            } else if let [Token::Number(n)] = c0 {
+                if n.fract() == 0.0 {
+                    style.z_index = Some(*n as i32);
+                }
+            } else if let Some(n) = values::number_f64(c0) {
+                // Calculations round ties towards positive infinity. The
+                // conversion saturates only after the whole expression.
+                style.z_index = Some((n + 0.5).floor() as i32);
             }
         }
         "cursor" => {
