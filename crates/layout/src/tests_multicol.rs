@@ -171,18 +171,46 @@ fn a_one_column_grid_is_broken_between_its_rows() {
 }
 
 #[test]
-fn side_by_side_flex_items_stay_whole() {
+fn side_by_side_flex_items_end_in_their_own_columns() {
     let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
         <div id=f style="display:flex"><div id=a style="height:150px; width:20px"></div><div id=b style="height:50px; width:20px"></div></div></div>"#);
     let tree = fx.layout();
-    assert!(fx.pieces(&tree, "f").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, 50.0)]);
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(0.0, 0.0, 20.0, 100.0), Rect::new(100.0, 0.0, 20.0, 50.0)]);
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(20.0, 0.0, 20.0, 50.0));
+    assert!(fx.pieces(&tree, "b").is_empty());
+}
+
+#[test]
+fn fixed_height_flex_rows_keep_their_height_across_columns() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div id=f style="display:flex; height:150px"><div id=a style="height:140px"></div></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(100.0, 0.0, 100.0, 50.0)]);
+    let a = fx.pieces(&tree, "a");
+    assert_eq!(a.len(), 2);
+    assert!(close(a[0].h, 100.0) && close(a[1].h, 40.0));
+}
+
+#[test]
+fn wrapped_flex_columns_fragment_without_reordering_their_items() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:10px; width:210px; height:100px; column-fill:auto">
+        <div style="display:flex; flex-flow:column wrap; height:180px">
+            <div id=a style="width:50px; height:110px"></div><div id=b style="width:50px; height:70px"></div>
+            <div id=c style="width:50px; height:60px"></div><div id=d style="width:50px; height:120px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(0.0, 0.0, 50.0, 100.0), Rect::new(110.0, 0.0, 50.0, 10.0)]);
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 10.0, 50.0, 70.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(50.0, 0.0, 50.0, 60.0));
+    assert_eq!(fx.pieces(&tree, "d"), [Rect::new(50.0, 60.0, 50.0, 40.0), Rect::new(160.0, 0.0, 50.0, 80.0)]);
 }
 
 #[test]
 fn flex_and_grid_containers_that_cannot_be_split_cleanly_stay_whole() {
     let cases = [
-        // a row flex container of a fixed block size
-        r#"<div id=f style="display:flex; height:150px"><div style="height:140px"></div></div>"#,
+        // a flex container with size containment
+        r#"<div id=f style="display:flex; height:150px; contain:size"><div style="height:140px"></div></div>"#,
         // an item that is a multicol container
         r#"<div id=f style="display:grid"><div style="columns:2; height:60px"></div><div style="height:80px"></div></div>"#,
         // a forced break at the start propagates to the container
@@ -213,4 +241,57 @@ fn table_rows_of_several_cells_stay_whole() {
         <table id=t style="border-spacing:0; width:100%"><tr><td style="padding:0"><div style="height:70px"></div></td><td style="padding:0"><div id=d style="height:60px"></div></td></tr></table></div>"#);
     let tree = fx.layout();
     assert!(fx.pieces(&tree, "t").is_empty(), "{}", tree.dump());
+}
+
+#[test]
+fn a_box_with_height_supplies_a_break_before_its_next_sibling() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:10px; width:210px; height:200px; column-fill:auto">
+        <div style="height:70px"></div><div id=next style="break-before:column; height:20px"></div>
+        </div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(110.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn an_exact_column_end_neither_creates_a_fragment_nor_skips_a_column() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:10px; width:210px; height:200px; column-fill:auto">
+        <div id=first style="height:200px"></div><div id=next style="break-before:column; height:20px"></div>
+        </div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "first").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "first"), Rect::new(0.0, 0.0, 100.0, 200.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(110.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn nested_column_overflow_moves_positioned_boxes_without_growing_the_inner_box() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:150px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:0; column-fill:auto; position:relative">
+            <div style="position:relative; height:300px">
+                <div id=tall style="position:absolute; top:0; width:50px; height:600px"></div>
+            </div>
+            <div id=direct style="position:absolute; top:150px; left:0; width:100px; height:20px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "inner").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "inner"), Rect::new(0.0, 0.0, 100.0, 150.0));
+    assert_eq!(fx.rect(&tree, "direct"), Rect::new(100.0, 0.0, 100.0, 20.0));
+    assert_eq!(fx.pieces(&tree, "tall"), [
+        Rect::new(0.0, 0.0, 50.0, 150.0),
+        Rect::new(50.0, 0.0, 50.0, 150.0),
+        Rect::new(100.0, 0.0, 50.0, 150.0),
+        Rect::new(150.0, 0.0, 50.0, 150.0),
+    ]);
+}
+
+#[test]
+fn the_inner_column_container_can_position_a_box_past_its_last_row() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:150px; column-fill:auto">
+        <div id=inner style="columns:2; column-gap:0; column-fill:auto; position:relative">
+            <div id=direct style="position:absolute; top:160px; left:0; width:100px; height:20px"></div>
+            <div style="height:300px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "inner").is_empty(), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "direct"), Rect::new(100.0, 10.0, 100.0, 20.0));
 }

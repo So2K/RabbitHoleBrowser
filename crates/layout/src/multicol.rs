@@ -132,26 +132,58 @@ pub(crate) fn breaks_inside(c: &LayoutBox) -> bool {
 
 /// A block container whose contents can break across columns.
 fn fragmentable_box(c: &LayoutBox) -> bool {
-    (matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock) && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c)) || table_part(c))
-        // (Scroll containers are monolithic; `overflow: clip` boxes are
-        // not, CSS Overflow 3 §3.1.)
-        && !(c.clips && [c.style.overflow_x, c.style.overflow_y].iter().any(|o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)))
+    can_fragment(c)
+        && ((matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+            && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c) || sliceable_flex(c)))
+            || table_part(c))
+}
+
+fn can_fragment(c: &LayoutBox) -> bool {
+    // Scroll containers are monolithic. Overflow: clip is not (CSS Overflow 3 §3.1).
+    !(c.clips && [c.style.overflow_x, c.style.overflow_y].iter().any(|o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)))
         && !c.wm_wrapper
         && !c.style.multicol
-        // (Size containment makes a box monolithic, CSS Contain 2 §3.)
+        // Size containment makes a box monolithic (CSS Contain 2 §3).
         && !c.style.contain_size
+}
+
+/// When there is no internal breakpoint that could move an item, each
+/// parallel flow can be sliced at the same column boundaries. Its items
+/// keep their flex positions, even if they end in different columns.
+fn sliceable_flex(c: &LayoutBox) -> bool {
+    fn sliceable(item: &LayoutBox, flex_item: bool) -> bool {
+        if item.clamped || item.flow == Flow::Absolute {
+            return true;
+        }
+        let s = &item.style;
+        item.flow == Flow::InFlow
+            // A trailing flex margin can need truncation at a break.
+            && (!flex_item || item.margin.bottom <= EPS)
+            && matches!(item.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+            && matches!(item.formatting, Formatting::Block | Formatting::Inline | Formatting::Flex)
+            && can_fragment(item)
+            && item.lines.is_empty()
+            && (item.content_rect.h > EPS || item.rect.h <= EPS)
+            && !mc::is_forced_break(s.break_before)
+            && !mc::is_forced_break(s.break_after)
+            && !mc::avoids_column_break(s.break_before)
+            && !mc::avoids_column_break(s.break_after)
+            && !mc::avoids_column_break(s.break_inside)
+            && item.children.iter().all(|child| sliceable(child, item.formatting == Formatting::Flex))
+    }
+
+    c.formatting == Formatting::Flex && c.children.iter().all(|item| sliceable(item, true))
 }
 
 /// A flex or grid container whose in-flow items follow each other down
 /// the flow in document order (a column flex container, a one-column
 /// grid, a row of single-item lines): the items break across columns like
-/// block children. Items placed side by side are parallel flows, which
-/// are not fragmented (the container stays monolithic).
+/// block children. Items placed side by side have parallel flows and
+/// cannot share the same break decisions.
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
-        // (A row flex container of a fixed block size is not grown or cut at a
-        // break, and an item that is itself a multicol container breaks into
-        // rows: both are left whole.)
+        // A fixed-size flex row cannot grow at a break. A nested multicol
+        // item has its own row breaks.
         && (c.style.height.is_auto() || c.formatting == Formatting::Grid || column_flex_within(c))
         && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
         && !starts_with_forced_break(c)
@@ -525,6 +557,13 @@ impl Geometry {
             0
         }
     }
+    /// A block end on a column boundary belongs to the preceding
+    /// column. Subtracting a fixed epsilon before `col` is insufficient
+    /// for tall columns, where its relative rounding tolerance is larger.
+    fn end_column(&self, t: f32) -> usize {
+        let k = self.col(t);
+        if k != 0 && t <= self.start(k) + EPS { k - 1 } else { k }
+    }
     /// The height of column `k`.
     fn height(&self, k: usize) -> f32 {
         match self.first {
@@ -659,7 +698,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 let avoid_inside = avoid_inside || solid;
                 if force_at == i || (forced && placed) {
                     if t > g.y0 + EPS {
-                        let k = g.col(t - EPS);
+                        let k = g.end_column(t);
                         let target = g.start(k + 1) + if force_at == i { 0.0 } else { mt.max(0.0) };
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
@@ -705,7 +744,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 let k = g.col(t);
                 if force_at == i || (forced && placed) {
                     if t > g.y0 + EPS {
-                        let k = g.col(t - EPS);
+                        let k = g.end_column(t);
                         let target = g.start(k + 1) + if force_at == i { 0.0 } else { mt.max(0.0) };
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
@@ -759,7 +798,10 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             // (A container's own extent uses columns too.)
             let bt = bottom + off;
             if bt > g.y0 + EPS {
-                used = used.max(g.col(bt - EPS) + 1);
+                // In-flow blocks with a definite size occupy space even
+                // without line boxes. A forced break after one must fire.
+                placed = true;
+                used = used.max(g.end_column(bt) + 1);
             }
         }
         i += 1;
@@ -948,7 +990,11 @@ impl Mover<'_> {
             return;
         }
         let start = c.rect.y + self.off;
-        if self.lock.is_none() && fragmentable_box(c) && self.g.col(start) != self.g.col((c.rect.bottom() + self.off - EPS).max(start)) {
+        // A relayout can turn a fragmented positioned box into a single
+        // piece. Rebuild its geometry to clear the old fragments too.
+        if self.lock.is_none() && fragmentable_box(c)
+            && (c.col_pieces.is_some() || self.g.col(start) < self.g.end_column(c.rect.bottom() + self.off))
+        {
             let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
             let mut sub = Mover { struts: &[], sets: &[], spans: &[], i: 0, off: self.off, g: self.g, positioned: 1, first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
             sub.contents(c);
@@ -1106,9 +1152,16 @@ impl Mover<'_> {
             }
             shifts.push((top, top + h, self.shift(top)));
         }
+        let last_offset = self.off;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
         let shift_at = |y: f32| -> (f32, f32) {
+            // Positioned descendants beyond the in-flow rows follow the
+            // enclosing columns without extending the inner box.
+            if self.lock.is_none() && shifts.last().is_some_and(|r| y >= r.1 - EPS) {
+                let k = self.g.col(y + last_offset);
+                return (self.g.dx(k), last_offset + self.g.dy(k));
+            }
             shifts.iter().rev().find(|r| y >= r.0 - EPS).or(shifts.first()).map_or((0.0, self.off), |r| r.2)
         };
         move_rows(c, &shift_at);
@@ -1148,7 +1201,8 @@ impl Mover<'_> {
             if hi < lo || (hi == lo && !(start == end && start >= s.g.y0 && start <= s.flow_end)) {
                 continue;
             }
-            let (k0, k1) = (s.g.col(lo), s.g.col((hi - EPS).max(lo)).max(s.g.col(lo)));
+            let k0 = s.g.col(lo);
+            let k1 = s.g.end_column(hi).max(k0);
             for k in k0..=k1 {
                 let plo = if k == k0 { lo } else { s.g.start(k) };
                 let phi = if k == k1 { hi } else { s.g.end(k) };
@@ -1274,6 +1328,16 @@ fn move_rows(b: &mut LayoutBox, shift_at: &dyn Fn(f32) -> (f32, f32)) {
             }
         }
     }
+}
+
+/// A positioned box whose containing block belongs to these columns
+/// can overflow into later rows even when all in-flow content fits.
+fn has_positioned_fragments(b: &LayoutBox, positioned: bool) -> bool {
+    let positioned = positioned || crate::block::contains_positioned(&b.style);
+    b.children.iter().any(|c| {
+        (positioned && c.flow == Flow::Absolute && !c.fixed && c.style.position != rabbithole_style::Position::Fixed)
+            || (c.col_pieces.is_some() && has_positioned_fragments(c, positioned))
+    })
 }
 
 /// A laid out column set (a row of columns): its top, column height, and
@@ -1499,7 +1563,9 @@ impl Layouter<'_> {
         // More rows than enclosing columns left: not broken, what does not
         // fit overflows the enclosing column as a whole.
         let too_many = first_row.is_some() && row_list.len() > columns_left;
-        b.col_rows = (first_row.is_some() && !too_many && (row_list.len() > 1 || restart)).then(|| Box::new(ColRows { rows: row_list, break_before: restart, room: first_row.unwrap_or(0.0) }));
+        b.col_rows = first_row
+            .filter(|_| !too_many && (row_list.len() > 1 || restart || (!row_list.is_empty() && has_positioned_fragments(b, false))))
+            .map(|room| Box::new(ColRows { rows: row_list, break_before: restart, room }));
         ((end - content_y).max(0.0), misplaced, empty_first, too_many)
     }
 }
