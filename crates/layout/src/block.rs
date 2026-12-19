@@ -3634,7 +3634,10 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         if style.writing_mode.is_vertical() && reversed && matches!(style.display, Display::Flex | Display::InlineFlex) {
             let main_vertical = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
             let (from_right, from_bottom) = scroll_origin_far_sides(style);
-            (from_right && !main_vertical, from_bottom && main_vertical)
+            // (A turned container's extent is measured in its logical axes: width is the physical height.)
+            let turned = style.writing_mode.is_vertical();
+            let (r, b) = (from_right && !main_vertical, from_bottom && main_vertical);
+            if turned { (b, r) } else { (r, b) }
         } else {
             (false, false)
         }
