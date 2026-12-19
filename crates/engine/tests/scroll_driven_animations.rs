@@ -202,3 +202,18 @@ fn a_range_change_while_scrolled_is_picked_up() {
     assert_ne!(cover, exit, "the new range changes the progress: {cover} vs {exit}");
     assert!(exit.contains("39.99") || exit.contains("40"), "{exit}");
 }
+
+const MARGINS: &str = "<!doctype html><style>body{margin:0}\
+    #scroller{overflow:hidden;width:300px;height:200px}\
+    #target{margin:800px 10px;width:100px;height:100px}</style>\
+    <div id=scroller><div id=target></div></div>";
+
+#[test]
+fn a_scroller_reaches_the_block_end_margin_of_its_last_child() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = true;
+    engine.loader.load_scripts = true;
+    let mut page = load(&mut engine, MARGINS);
+    // 800 + 100 + 800 of content.
+    assert_eq!(engine.eval_in_page(&mut page, "document.getElementById('scroller').scrollHeight"), "1700");
+}
