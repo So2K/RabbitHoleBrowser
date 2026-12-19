@@ -72,6 +72,7 @@
       state.entered = true;
       g.Event.prototype.stopImmediatePropagation.call(this);
       const response = Promise.resolve(value).then(r => {
+        if (N.fetchBodyUnusable(r)) throw new TypeError('Response body is already used or locked');
         N.swFetchResponse(event.fetchId, r);
         state.resolve();
       }, e => { throw e; }).catch(error => {

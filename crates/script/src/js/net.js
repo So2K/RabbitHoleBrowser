@@ -204,10 +204,11 @@
     const stream = bodyStream(value);
     return bodyUsed(value) || !!stream?.locked;
   }
+  hidden(N, 'fetchBodyUnusable', bodyUnusable);
   function liveBodyState(response) {
     let state = liveBodies.get(response);
     if (!state) {
-      state = { controller: null, closed: false, aborted: false, reason: undefined, detach: null };
+      state = { controller: null, closed: false, aborted: false, reason: undefined, detach: null, signal: null };
       liveBodies.set(response, state);
     }
     return state;
@@ -216,6 +217,7 @@
     state.closed = true;
     state.detach?.();
     state.detach = null;
+    state.signal = null;
     bodyFinalizers.unregister(state);
     N.cancelFetchBody(response);
   }
@@ -237,6 +239,7 @@
     const state = liveBodyState(response);
     const { abort, detach } = bodyAbortCallbacks(new WeakRef(response), signal);
     state.detach = detach;
+    state.signal = signal;
     bodyFinalizers.register(response, detach, state);
     signal.addEventListener('abort', abort, { once: true });
     if (signal.aborted) abort();
@@ -380,9 +383,24 @@
     if (typeof origClone === 'function') {
       hidden(NativeResponse.prototype, 'clone', function clone() {
         if (bodyUnusable(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used or locked");
-        const sb = streamBodies.get(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
-        if (!sb) return origClone.call(this);
         const c = origClone.call(this);
+        if (N.hasNetworkFetchBody(c)) {
+          // A service worker's network branches stay native so either can
+          // be passed to respondWith. Lock any previously exposed stream.
+          const previous = bodies.get(this);
+          if (previous) {
+            acquireBodyReader(previous);
+            bodies.delete(this);
+          }
+          const state = liveBodies.get(this);
+          if (state) {
+            state.controller = null;
+            if (state.signal) followBodyAbort(c, state.signal);
+          }
+          return c;
+        }
+        const sb = streamBodies.get(this) ?? (N.hasNetworkFetchBody(this) ? this.body : undefined);
+        if (!sb) return c;
         const [a, b] = cloneBody(sb);
         streamBodies.set(this, a);
         streamBodies.set(c, b);

@@ -857,7 +857,7 @@ pub(crate) struct BodyData {
 
 struct NetworkBody {
     reader: Option<rabbithole_net::fetch::ApiBodyStream>,
-    keepalive: Option<KeepaliveReservation>,
+    keepalive: Option<std::rc::Rc<KeepaliveReservation>>,
     // PendingFetchRead roots the completion's resolving functions and
     // clears this reference before those roots are released.
     opaque_completion: Option<ObjectId>,
@@ -1518,6 +1518,8 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
         return realm.type_error("Response body is already used");
     }
     let bytes = body.present.then(|| body.bytes.clone());
+    let split = body.present && body.network.is_some() && crate::service_worker::is_worker(&state().borrow().service_worker);
+    let source = this.as_object().unwrap();
     let url = realm.get_str(this.clone(), "url")?;
     let status = realm.get_str(this.clone(), "status")?;
     let st = realm.get_str(this.clone(), "statusText")?;
@@ -1534,6 +1536,19 @@ fn response_clone(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value
     let id = clone.as_object().unwrap();
     set_slot(realm, id, "redirected", redirected);
     set_owner_header_guard(realm, &clone, guard)?;
+    if split {
+        // respondWith can transfer either side to a different realm.
+        // Cloning only the empty buffered payload would lose the body.
+        let network = realm.host_data_mut::<BodyData>(source).unwrap().network.as_mut().unwrap();
+        if let Some(reader) = network.reader.take() {
+            let (original, branch) = reader.tee();
+            network.reader = Some(original);
+            let keepalive = network.keepalive.clone();
+            realm.host_data_mut::<BodyData>(id).unwrap().network = Some(NetworkBody {
+                reader: Some(branch), keepalive, opaque_completion: None,
+            });
+        }
+    }
     Ok(clone)
 }
 
@@ -2110,7 +2125,7 @@ fn reply_object(realm: &mut Realm, reply: FetchReply, keepalive: Option<Keepaliv
         realm.host_data_mut::<BodyData>(o).unwrap().intercepted = reply.intercepted;
         realm.host_data_mut::<BodyData>(o).unwrap().network = reader.map(|reader| NetworkBody {
             reader: Some(reader),
-            keepalive,
+            keepalive: keepalive.map(std::rc::Rc::new),
             opaque_completion,
         });
     }
