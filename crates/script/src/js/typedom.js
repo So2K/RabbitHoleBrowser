@@ -1306,7 +1306,7 @@
         // declared value.)
         // (currentcolor stays a keyword for the SVG color properties, which
         // getComputedStyle resolves.)
-        read: (p) => (['stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || g.getComputedStyle(el).getPropertyValue(p) || el.style.getPropertyValue(p),
+        read: (p) => (['stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || N.computedValue(el, p, true) || el.style.getPropertyValue(p),
         names: () => {
           const cs = g.getComputedStyle(el);
           const names = [];

@@ -933,6 +933,16 @@ impl Calc {
         }
     }
 
+    /// One standalone component such as the basis of calc-size(). Unlike
+    /// a calc-sum argument, an arithmetic expression needs its wrapper.
+    pub(crate) fn to_css_component(&self) -> String {
+        match self {
+            Self::Pct(n) | Self::Dim(n, _) | Self::Num(n) if n.is_finite() => self.to_css_bare(),
+            Self::Key(_) => self.to_css_bare(),
+            _ => self.to_css(),
+        }
+    }
+
     /// Serialize a simplified tree as an argument of a function (no
     /// `calc()` around a single value).
     pub fn to_css_bare(&self) -> String {

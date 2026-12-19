@@ -270,19 +270,7 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
             CalcSizeSpec::Keyword("auto") if name.starts_with("max-") => return None,
             CalcSizeSpec::Keyword("content") if name != "flex-basis" => return None,
             CalcSizeSpec::Keyword(k) => k.to_string(),
-            CalcSizeSpec::Length(l) => {
-                // (A sum or product needs its `calc()`: a bare one is not a basis.)
-                let bare = l.clone().simplify_in(false).to_css_bare();
-                let single_function = bare.find('(').is_some_and(|i| {
-                    let mut depth = 0;
-                    let close = bare[i..].char_indices().find_map(|(k, c)| {
-                        depth += (c == '(') as i32 - (c == ')') as i32;
-                        (depth == 0).then_some(i + k)
-                    });
-                    i > 0 && bare[..i].chars().all(|c| c.is_ascii_alphabetic() || c == '-') && close == Some(bare.len() - 1)
-                });
-                if bare.contains(' ') && !single_function { format!("calc({bare})") } else { bare }
-            }
+            CalcSizeSpec::Length(l) => l.clone().simplify_in(false).to_css_component(),
             CalcSizeSpec::Nested(e) => match &**e {
                 crate::values::Expr::CalcSize(inner) => css(&inner.0, &inner.1, name)?,
                 _ => return None,

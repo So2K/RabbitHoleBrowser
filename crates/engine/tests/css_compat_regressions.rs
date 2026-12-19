@@ -210,3 +210,58 @@ fn stylesheet_integer_declarations_use_the_same_validation_as_inline_style() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "4|2|4|7|3|item 0|11");
 }
+
+#[test]
+fn typed_box_lengths_are_computed_before_layout_resolution() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      #parent { width:400px; height:200px }
+      #box { position:relative; width:var(--size); --size:50%; left:10%; margin-left:12.5%; padding-top:5%; }
+    </style><div id=parent><div id=box></div></div>"#);
+    let js = r#"
+      const box = document.getElementById('box'), map = box.computedStyleMap(), resolved = getComputedStyle(box);
+      const values = ['width','height','inline-size','left','margin-left','padding-block-start'].map(p => String(map.get(p)));
+      values.push(map.get('width').unit, map.get('height').constructor.name, resolved.width, resolved.left, resolved.marginLeft, resolved.paddingTop);
+      box.style.setProperty('--size','25%');
+      document.getElementById('parent').style.width = '200px';
+      values.push(map.get('width'), resolved.width, map.get('margin-inline-start'), resolved.marginLeft);
+      values.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "50%|auto|50%|10%|12.5%|5%|percent|CSSKeywordValue|200px|40px|50px|20px|25%|50px|12.5%|25px");
+}
+
+#[test]
+fn typed_box_lengths_follow_logical_axes_and_zoom() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      #box { writing-mode:vertical-rl; direction:rtl; zoom:2; height:60%; width:12px;
+        margin-bottom:12.5%; padding-left:6.25%; min-height:20%; max-width:none; }
+    </style><div id=box></div>"#);
+    let js = r#"
+      const box = document.getElementById('box'), map = box.computedStyleMap();
+      const out = ['inline-size','block-size','min-inline-size','max-block-size','margin-inline-start','padding-block-end'].map(p => String(map.get(p)));
+      box.style.writingMode = 'horizontal-tb';
+      box.style.marginLeft = 'calc(25% - 3px)';
+      const mixed = map.get('margin-left');
+      out.push(map.get('inline-size'), map.get('block-size'), mixed.constructor.name, mixed.values[0], mixed.values[1]);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "60%|12px|20%|none|12.5%|6.25%|12px|60%|CSSMathSum|25%|-3px");
+}
+
+#[test]
+fn typed_box_calculations_keep_percentages_and_intrinsic_bases() {
+    let (e, mut page) = load("<!doctype html><div id=box></div>");
+    let js = r#"
+      const box = document.getElementById('box'), map = box.computedStyleMap();
+      box.style.fontSize = '10px';
+      const out = ['calc-size(any, 10% + 2em)', 'calc-size(calc-size(1in, size * 2), size)',
+        'calc-size(calc(10px + 25%), min(5px, 1em))'].map(text => {
+        box.style.width = text;
+        return String(map.get('width'));
+      });
+      box.style.display = 'grid';
+      box.style.gridTemplateColumns = 'repeat(2, 1fr)';
+      out.push(map.get('grid-template-columns'));
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "calc-size(any, 10% + 20px)|calc-size(calc-size(96px, 2 * size), size)|calc-size(calc(25% + 10px), 5px)|repeat(2, 1fr)");
+}
