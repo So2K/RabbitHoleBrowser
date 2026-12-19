@@ -28,7 +28,7 @@ fn preserve_3d_accumulates_and_flat_parents_flatten() {
     // The two rotations cancel inside one rendering context.
     assert!((width(&engine, &mut page, "direct") - 200.0).abs() < 0.5);
     // An intermediate element ends the context: the flattened child is rotated again.
-    assert!((width(&engine, &mut page, "nested") - 100.0).abs() < 0.5, "{}", width(&engine, &mut page, "nested"));
+    assert_eq!(width(&engine, &mut page, "nested"), 100.0, "{}", width(&engine, &mut page, "nested"));
     // The parent's perspective applies to its child, not to a grandchild.
     assert!((width(&engine, &mut page, "persp") - 161.0).abs() < 1.5, "{}", width(&engine, &mut page, "persp"));
     assert!((width(&engine, &mut page, "grand") - 141.42).abs() < 0.5);

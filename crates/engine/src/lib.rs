@@ -4320,6 +4320,9 @@ impl Page {
         let max_x = xy.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
         let min_y = xy.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
         let max_y = xy.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        // The f32 matrices leave trigonometric noise (99.9999924 for 100); snap to 1e-4.
+        let snap = |v: f64| (v * 1e4).round() / 1e4;
+        let (min_x, max_x, min_y, max_y) = (snap(min_x), snap(max_x), snap(min_y), snap(max_y));
         Some(Rect::new(min_x as f32, min_y as f32, (max_x - min_x) as f32, (max_y - min_y) as f32))
     }
 
