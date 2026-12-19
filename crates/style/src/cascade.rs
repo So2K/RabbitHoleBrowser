@@ -1857,6 +1857,9 @@ fn apply_declarations(
         // The last declaration of the size decides who sets it.
         let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
         style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+        // (Bits 4 and 8: sized by a presentational hint, `size` / `cols` / `rows`.)
+        let hint_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| m.rank == Rank::AuthorNormal && m.order == 0 && m.decl.name != "all");
+        style.ua_default_size |= (hint_sets(&["width", "inline-size"]) as u8) << 2 | (hint_sets(&["height", "block-size"]) as u8) << 3;
     }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
@@ -1979,6 +1982,15 @@ fn apply_declarations(
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
     crate::values::set_calc_context(len);
+    // (`AccentColorText` in `color` needs the accent first.)
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     for (matched, value) in &resolved {
         let name = matched.decl.name.as_str();
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
@@ -6742,6 +6754,11 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         }
         let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
         for d in r.decls.iter() {
+            // (`font-size` and `line-height` do not apply to highlights: they
+            // are the originating element's.)
+            if d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height") {
+                continue;
+            }
             let rank = match (r.is_ua, d.important) {
                 (true, false) => Rank::UaNormal,
                 (true, true) => Rank::UaImportant,

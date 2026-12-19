@@ -153,6 +153,8 @@ enum Prop {
     MaskImage,
     OutlineColor,
     TabSize,
+    TextUnderlineOffset,
+    TextDecorationThickness,
     ObjectPosition,
     TransformOrigin,
     PerspectiveOrigin,
@@ -597,6 +599,8 @@ const ALL: &[Prop] = &[
     Prop::MaskImage,
     Prop::OutlineColor,
     Prop::TabSize,
+    Prop::TextUnderlineOffset,
+    Prop::TextDecorationThickness,
     Prop::ObjectPosition,
     Prop::TransformOrigin,
     Prop::PerspectiveOrigin,
@@ -737,6 +741,8 @@ impl Prop {
             Prop::MaskImage => "mask-image",
             Prop::OutlineColor => "outline-color",
             Prop::TabSize => "tab-size",
+            Prop::TextUnderlineOffset => "text-underline-offset",
+            Prop::TextDecorationThickness => "text-decoration-thickness",
             Prop::ObjectPosition => "object-position",
             Prop::TransformOrigin => "transform-origin",
             Prop::PerspectiveOrigin => "perspective-origin",
@@ -931,6 +937,10 @@ enum Val {
     Discrete(DiscreteValue),
     /// `tab-size`: a number of spaces, or a length (px) when `true`.
     Tab(f32, bool),
+    /// `text-underline-offset`.
+    Uo(rabbithole_style::UnderlineOffset),
+    /// `text-decoration-thickness`: a length, or `auto` / `from-font` (`None`, flag).
+    Thick(Option<f32>, bool),
     /// A position (`object-position`, `transform-origin` without its z,
     /// `perspective-origin`).
     Pair((Length, Length)),
@@ -1290,6 +1300,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
         OutlineColor => Val::C(s.outline_color.unwrap_or(s.color)),
         TabSize => Val::Tab(s.tab_size, s.tab_size_length),
+        TextUnderlineOffset => Val::Uo(s.text_underline_offset),
+        TextDecorationThickness => Val::Thick(s.text_decoration_thickness, s.text_decoration_thickness_from_font),
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
         PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
@@ -1598,6 +1610,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
         (OutlineColor, Val::C(c)) => s.outline_color = Some(*c),
         (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
+        (TextUnderlineOffset, Val::Uo(v)) => s.text_underline_offset = *v,
+        (TextDecorationThickness, Val::Thick(v, f)) => (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f),
         (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
         (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
         (TransformOrigin, Val::Origin(p, z)) => {
@@ -2860,6 +2874,15 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
         (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
+        (Val::Uo(x), Val::Uo(y)) => {
+            use rabbithole_style::UnderlineOffset as U;
+            match (x, y) {
+                (U::Px(p), U::Px(q)) => Val::Uo(U::Px(lerp(*p, *q, t))),
+                (U::Percent(p), U::Percent(q)) => Val::Uo(U::Percent(lerp(*p, *q, t))),
+                _ => discrete(),
+            }
+        }
+        (Val::Thick(Some(x), false), Val::Thick(Some(y), false)) => Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
@@ -4304,6 +4327,9 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Uo(rabbithole_style::UnderlineOffset::Px(a)), Val::Uo(rabbithole_style::UnderlineOffset::Px(b))) => Val::Uo(rabbithole_style::UnderlineOffset::Px(a + b)),
+        (Val::Uo(rabbithole_style::UnderlineOffset::Percent(a)), Val::Uo(rabbithole_style::UnderlineOffset::Percent(b))) => Val::Uo(rabbithole_style::UnderlineOffset::Percent(a + b)),
+        (Val::Thick(Some(a), false), Val::Thick(Some(b), false)) => Val::Thick(Some(a + b), false),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
         (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match resolve_sum(add_values(&Val::C(*a), &Val::C(*b))) {
             Val::C(c) => Val::OptColor(Some(c)),
@@ -4458,6 +4484,9 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Uo(rabbithole_style::UnderlineOffset::Px(_)), Val::Uo(rabbithole_style::UnderlineOffset::Px(_)))
+        | (Val::Uo(rabbithole_style::UnderlineOffset::Percent(_)), Val::Uo(rabbithole_style::UnderlineOffset::Percent(_)))
+        | (Val::Thick(Some(_), false), Val::Thick(Some(_), false)) => true,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::OptColor(Some(_)), Val::OptColor(Some(_))) => true,
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,

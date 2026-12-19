@@ -876,10 +876,10 @@ impl<'a> Builder<'a> {
                 // The box sizes to its text: the width and height the UA
                 // sheet (or `size`/`cols`/`rows`) gave are dropped.
                 let mut s = (**style).clone();
-                if tag == "select" || s.ua_default_size & 1 != 0 {
+                if tag == "select" || s.ua_default_size & 5 != 0 {
                     s.width = rabbithole_style::Length::Auto;
                 }
-                if s.ua_default_size & 2 != 0 {
+                if s.ua_default_size & 10 != 0 {
                     s.height = rabbithole_style::Length::Auto;
                 }
                 self.pending.borrow_mut().last_mut().expect("prepared box").layout.style = Rc::new(s);

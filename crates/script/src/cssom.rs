@@ -852,7 +852,7 @@ fn specified_color(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(k) = ident(c) {
         if css_wide(&k)
             || (k == "auto" && matches!(name, "caret-color" | "accent-color"))
-            || (k == "auto" && name == "outline-color")
+            || (matches!(k.as_str(), "auto" | "invert") && name == "outline-color")
             || parse_color_component(c).is_some() {
             return Some(k);
         }

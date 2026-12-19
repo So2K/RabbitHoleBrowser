@@ -2444,12 +2444,35 @@ impl StyleEngine {
                 Some(r) => &r.0,
                 None => parent.and_then(|p| tree.get(p)).map(|s| &**s).unwrap_or(&*initial),
             };
+            // `font-size` and `line-height` come from the originating element,
+            // and an undeclared `color` is `currentcolor` of that element.
+            let mut base = base.clone();
+            if let Some(o) = tree.get(n) {
+                base.font_size = o.font_size;
+                base.line_height = o.line_height;
+                base.line_height_number = o.line_height_number;
+                if !raw.as_ref().is_some_and(|r| r.1.iter().any(|d| d == "color")) {
+                    base.color = o.color;
+                    base.color_components = o.color_components.clone();
+                }
+            }
             let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
-            let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which).map(Rc::new);
+            let own = crate::cascade::highlight_pseudo_style(doc, n, &base, &vars, tree.root_font_size, &cx, which).map(Rc::new);
             raw = own.or(raw);
             parent = Some(n);
         }
-        raw.map(|r| Rc::new(r.0.clone()))
+        let raw = raw?;
+        let mut out = raw.0.clone();
+        if let Some(o) = tree.get(node) {
+            out.font_size = o.font_size;
+            out.line_height = o.line_height;
+            out.line_height_number = o.line_height_number;
+            if !raw.1.iter().any(|d| d == "color") {
+                out.color = o.color;
+                out.color_components = o.color_components.clone();
+            }
+        }
+        Some(Rc::new(out))
     }
 
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)
