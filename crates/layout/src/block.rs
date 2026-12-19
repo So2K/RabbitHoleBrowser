@@ -3521,7 +3521,6 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
 /// inline start, mirrored for `*-reverse` flex containers). Returns the
 /// (width, height) — `scrollWidth` / `scrollHeight`.
 pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
-    use rabbithole_style::{Direction, Display, FlexDirection, WritingMode};
     let p = b.padding_rect();
     // Contents of a scrolled box are translated by -scroll_offset.
     let (ox, oy) = b.scroll_offset;
@@ -3570,9 +3569,19 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
     }
     walk(b, &mut u, ox, oy, b.style.multicol, false, false);
     let s = &b.style;
+    let (from_right, from_bottom) = scroll_origin_far_sides(s);
+    let w = if from_right { p.x + p.w - u.0 } else { u.2 - p.x };
+    let h = if from_bottom { p.y + p.h - u.1 } else { u.3 - p.y };
+    (w.max(p.w), h.max(p.h))
+}
+
+
+/// Where the scroll origin of a scroll container is: (the right edge, the
+/// bottom edge), from its direction, writing mode and flex direction.
+fn scroll_origin_far_sides(s: &rabbithole_style::ComputedStyle) -> (bool, bool) {
+    use rabbithole_style::{Direction, Display, FlexDirection, WritingMode};
     let vertical = matches!(s.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysLr);
     let rtl = s.direction == Direction::Rtl;
-    // Where the scroll origin is: the right edge / the bottom edge.
     let mut from_right = (!vertical && rtl) || s.writing_mode == WritingMode::VerticalRl;
     let mut from_bottom = vertical && rtl;
     if matches!(s.display, Display::Flex | Display::InlineFlex) {
@@ -3586,11 +3595,8 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
             }
         }
     }
-    let w = if from_right { p.x + p.w - u.0 } else { u.2 - p.x };
-    let h = if from_bottom { p.y + p.h - u.1 } else { u.3 - p.y };
-    (w.max(p.w), h.max(p.h))
+    (from_right, from_bottom)
 }
-
 
 /// Grow the recorded scroll size of a scroll container to its CSSOM
 /// scrolling area when `offset` reaches past it (computed only then).
@@ -3620,6 +3626,22 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     // geometry here would be whatever an earlier layout left).
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
+    // A reversed flex container turned by its writing mode starts its scrolling at the far side
+    // of its main axis: what its items overflow beyond that side is cut.
+    let (cut_right, cut_bottom) = {
+        use rabbithole_style::{Display, FlexDirection};
+        let reversed = matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        if style.writing_mode.is_vertical() && reversed && matches!(style.display, Display::Flex | Display::InlineFlex) {
+            let main_vertical = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+            let (from_right, from_bottom) = scroll_origin_far_sides(style);
+            // (A turned container's extent is measured in its logical axes: width is the physical height.)
+            let turned = style.writing_mode.is_vertical();
+            let (r, b) = (from_right && !main_vertical, from_bottom && main_vertical);
+            if turned { (b, r) } else { (r, b) }
+        } else {
+            (false, false)
+        }
+    };
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         let r = content_bounds_scoped(c, abs_in, fixed_in, false, MarginArea::of_items(style, MarginArea::Union));
         // An empty box adds no overflow (as in `content_bounds`), nor do
@@ -3628,8 +3650,15 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         if empty || r.w <= 0.0 && r.h <= 0.0 || c.style.has_transform() && (r.w <= 0.0 || r.h <= 0.0) {
             continue;
         }
-        max_r = max_r.max(r.right() + sx);
-        max_b = max_b.max(r.bottom() + sy);
+        // Items laid out turned count with their border boxes, whichever side
+        // they overflow; the scrolling origin is where the overflow is cut
+        // (the sides it starts at are measured by `scrolling_area`).
+        if !(cut_right && r.right() + sx > pr.right()) {
+            max_r = max_r.max(r.right() + sx);
+        }
+        if !(cut_bottom && r.bottom() + sy > pr.bottom()) {
+            max_b = max_b.max(r.bottom() + sy);
+        }
     }
     for line in &b.lines {
         for f in &line.fragments {

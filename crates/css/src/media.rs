@@ -120,6 +120,8 @@ pub enum MediaValue {
     Ident(String),
     /// The result of a math function, serialized as `calc(<value><unit>)`.
     Folded(Box<MediaValue>),
+    /// A math function over viewport-relative lengths: folded when matched.
+    Math(Vec<Token>),
 }
 
 /// Result of evaluating a condition.
@@ -320,7 +322,7 @@ fn math_function(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "calc" | "min" | "max" | "clamp" | "abs" | "sign" | "-webkit-calc")
 }
 
-fn math_unit(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
+fn math_unit(t: &[&Token], pos: &mut usize, env: Option<&MediaEnv>) -> Option<Quantity> {
     match *t.get(*pos)? {
         Token::Number(v) => {
             *pos += 1;
@@ -328,7 +330,11 @@ fn math_unit(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
         }
         Token::Dimension(v, u) => {
             *pos += 1;
-            if let Some(px) = fixed_length_px(f64::from(*v), u) {
+            let px = match env {
+                Some(env) if is_viewport_unit(u) => length_px(f64::from(*v), u, env),
+                _ => fixed_length_px(f64::from(*v), u),
+            };
+            if let Some(px) = px {
                 Some((px, Kind::Len))
             } else {
                 resolution_dppx(f64::from(*v), u).map(|r| (r, Kind::Res))
@@ -344,17 +350,17 @@ fn math_unit(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
         }
         Token::OpenParen => {
             *pos += 1;
-            let r = math_sum(t, pos)?;
+            let r = math_sum(t, pos, env)?;
             (matches!(t.get(*pos), Some(Token::CloseParen))).then(|| *pos += 1)?;
             Some(r)
         }
         Token::Function(f) => {
             let f = f.to_ascii_lowercase();
             *pos += 1;
-            let mut args = vec![math_sum(t, pos)?];
+            let mut args = vec![math_sum(t, pos, env)?];
             while matches!(t.get(*pos), Some(Token::Comma)) {
                 *pos += 1;
-                args.push(math_sum(t, pos)?);
+                args.push(math_sum(t, pos, env)?);
             }
             (matches!(t.get(*pos), Some(Token::CloseParen))).then(|| *pos += 1)?;
             let kind = args[0].1;
@@ -378,11 +384,11 @@ fn math_unit(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
     }
 }
 
-fn math_sum(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
-    let mut acc = math_product(t, pos)?;
+fn math_sum(t: &[&Token], pos: &mut usize, env: Option<&MediaEnv>) -> Option<Quantity> {
+    let mut acc = math_product(t, pos, env)?;
     while let Some(Token::Delim(op @ ('+' | '-'))) = t.get(*pos).map(|t| *t) {
         *pos += 1;
-        let r = math_product(t, pos)?;
+        let r = math_product(t, pos, env)?;
         if r.1 != acc.1 {
             return None;
         }
@@ -391,11 +397,11 @@ fn math_sum(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
     Some(acc)
 }
 
-fn math_product(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
-    let mut acc = math_unit(t, pos)?;
+fn math_product(t: &[&Token], pos: &mut usize, env: Option<&MediaEnv>) -> Option<Quantity> {
+    let mut acc = math_unit(t, pos, env)?;
     while let Some(Token::Delim(op @ ('*' | '/'))) = t.get(*pos).map(|t| *t) {
         *pos += 1;
-        let r = math_unit(t, pos)?;
+        let r = math_unit(t, pos, env)?;
         acc = match *op {
             '*' if acc.1 == Kind::Num => (acc.0 * r.0, r.1),
             '*' if r.1 == Kind::Num => (acc.0 * r.0, acc.1),
@@ -407,12 +413,12 @@ fn math_product(t: &[&Token], pos: &mut usize) -> Option<Quantity> {
 }
 
 /// A whole token run that is one math function: its folded value.
-fn fold_math(toks: &[&Token]) -> Option<Quantity> {
+fn fold_math(toks: &[&Token], env: Option<&MediaEnv>) -> Option<Quantity> {
     if !matches!(toks.first(), Some(Token::Function(f)) if math_function(f)) {
         return None;
     }
     let mut pos = 0;
-    let q = math_unit(toks, &mut pos)?;
+    let q = math_unit(toks, &mut pos, env)?;
     (pos == toks.len()).then_some(q)
 }
 
@@ -439,6 +445,7 @@ impl MediaValue {
             MediaValue::Resolution(r, t) if t.is_empty() => format!("{}dppx", fmt_num(*r)),
             MediaValue::Resolution(_, t) => t.clone(),
             MediaValue::Ident(s) => s.clone(),
+            MediaValue::Math(toks) => serialize_tokens(toks),
             MediaValue::Folded(inner) => match &**inner {
                 MediaValue::Length(v, _) => format!("calc({}px)", fmt_num(*v)),
                 other => format!("calc({})", other.text()),
@@ -768,8 +775,15 @@ impl MediaFeature {
 }
 
 fn compare_value(actual: &Actual, v: &MediaValue, env: &MediaEnv) -> Option<std::cmp::Ordering> {
+    let evaluated;
     let v = match v {
         MediaValue::Folded(inner) => &**inner,
+        MediaValue::Math(toks) => {
+            let refs: Vec<&Token> = toks.iter().collect();
+            let (px, _) = fold_math(&refs, Some(env))?;
+            evaluated = MediaValue::Length(px, "px".into());
+            &evaluated
+        }
         other => other,
     };
     let cmp = |a: f64, b: f64| a.partial_cmp(&b);
@@ -1160,8 +1174,13 @@ fn parse_value(info: &FeatureInfo, toks: &[&Token]) -> Option<MediaValue> {
             }
             [Token::Number(v)] if *v == 0.0 => Some(MediaValue::Length(0.0, "px".into())),
             _ => {
-                let (v, k) = fold_math(toks)?;
-                (k == Kind::Len).then(|| MediaValue::Folded(Box::new(MediaValue::Length(v, "px".into()))))
+                if let Some((v, k)) = fold_math(toks, None) {
+                    return (k == Kind::Len).then(|| MediaValue::Folded(Box::new(MediaValue::Length(v, "px".into()))));
+                }
+                // Relative to the viewport: valid when it folds with some size, evaluated when matched.
+                let probe = MediaEnv { width: 0.0, height: 0.0, screen: true, scripting: true };
+                let (_, k) = fold_math(toks, Some(&probe))?;
+                (k == Kind::Len).then(|| MediaValue::Math(toks.iter().map(|t| (*t).clone()).collect()))
             }
         },
         Class::Resolution => match toks {
@@ -1173,7 +1192,7 @@ fn parse_value(info: &FeatureInfo, toks: &[&Token]) -> Option<MediaValue> {
                 Some(MediaValue::Resolution(r, format!("{}{}", fmt_num(f64::from(*v)), u.to_ascii_lowercase())))
             }
             _ => {
-                let (v, k) = fold_math(toks)?;
+                let (v, k) = fold_math(toks, None)?;
                 (k == Kind::Res).then(|| MediaValue::Folded(Box::new(MediaValue::Resolution(v.max(0.0), String::new()))))
             }
         },
@@ -1187,14 +1206,14 @@ fn parse_value(info: &FeatureInfo, toks: &[&Token]) -> Option<MediaValue> {
             }
             [Token::Number(_)] => None,
             _ => {
-                let (v, k) = fold_math(toks)?;
+                let (v, k) = fold_math(toks, None)?;
                 (k == Kind::Num && v.fract() == 0.0 && (info.range || v == 0.0 || v == 1.0)).then(|| MediaValue::Number(v))
             }
         },
         Class::Number => match toks {
             [Token::Number(v)] => Some(MediaValue::Number(f64::from(*v))),
             _ => {
-                let (v, k) = fold_math(toks)?;
+                let (v, k) = fold_math(toks, None)?;
                 (k == Kind::Num).then(|| MediaValue::Folded(Box::new(MediaValue::Number(v))))
             }
         },
@@ -1218,7 +1237,7 @@ fn parse_ratio(toks: &[&Token]) -> Option<MediaValue> {
             [Token::Number(v)] if *v >= 0.0 => Some(f64::from(*v)),
             [Token::Number(_)] => None,
             _ => {
-                let (v, k) = fold_math(t)?;
+                let (v, k) = fold_math(t, None)?;
                 (k == Kind::Num).then_some(v.max(0.0))
             }
         }
@@ -1318,6 +1337,13 @@ mod tests {
         for e in ["aspect-ratio: -1/1", "aspect-ratio: 1 invalid", "resolution: -3dpi", "overflow-block: optional-paged", "display-mode: none", "dynamic-range: 10px", "prefers-color-scheme: no-preference", "inverted-colors: no-preference"] {
             assert!(!known(e), "{e}");
         }
+    }
+
+    #[test]
+    fn math_over_viewport_units_is_evaluated_when_matched() {
+        assert!(m("(width: calc(50vw + 400px))") && !m("(width: calc(50vw + 401px))"));
+        assert!(m("(height: calc(50vh + 300px))") && m("(min-height: calc(100vh - 5em))") && m("(min-width: calc(100vw - 1px))") && m("(width: calc(100vw))"));
+        assert!(!m("(width: calc(1vw + 1))"));
     }
 
     #[test]

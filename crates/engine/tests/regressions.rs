@@ -2109,6 +2109,30 @@ fn a_fixed_target_tracks_an_anchor_in_the_scrolling_document() {
 }
 
 #[test]
+fn scroll_compensation_applies_per_axis_only_to_anchors_sharing_the_scroller() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}.s{position:relative;width:200px;height:200px;overflow:scroll}.sp{width:500px;height:500px}.k{position:absolute;top:100px;left:100px;width:10px;height:10px}#d{anchor-name:--d}#g{anchor-name:--g}#t{position:fixed;position-anchor:--d;top:anchor(--g top);left:anchor(--g left);width:10px;height:10px;position-visibility:always}</style><div id=o class=s><div id=n class=s><div class=sp></div><div id=d class=k></div></div><div class=sp></div><div id=g class=k></div></div><div id=t></div>");
+    let at = |e: &_, page: &mut _, ox: &str, oy: &str| eval(e, page, &format!("(() => {{ n.style.overflowX='{ox}'; n.style.overflowY='{oy}'; o.scrollTo(0,0); o.scrollTo(50,50); const r = t.getBoundingClientRect(); return [r.left, r.top].join(','); }})()"));
+    assert_eq!(at(&e, &mut page, "scroll", "scroll"), "100,100");
+    assert_eq!(at(&e, &mut page, "clip", "scroll"), "50,100");
+    assert_eq!(at(&e, &mut page, "scroll", "clip"), "100,50");
+}
+
+#[test]
+fn resize_observers_see_boxes_resized_by_a_running_animation() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{width:200px;height:20px;scale:1}#t{position:absolute;position-anchor:--a;width:100px;height:10px}#a{anchor-name:--a}@keyframes g{from{width:200px}to{width:20px}}</style><div id=a></div><div id=t></div>");
+    eval(&e, &mut page, "window.log = []; new ResizeObserver(es => log.push(Math.round(es[0].contentRect.width))).observe(a); a.style.animation = 'g 400ms linear'; 0");
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        e.tick(&mut page);
+        e.update_rendering(&mut page);
+    }
+    let seen = eval(&e, &mut page, "log.length");
+    assert!(seen.parse::<u32>().unwrap() > 2, "{seen}");
+}
+
+#[test]
 fn a_box_too_big_for_its_position_area_stays_inside_the_initial_containing_block() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<style>body{margin:0}#a{position:absolute;left:100px;top:300px;width:40px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:left center;width:300px;height:10px}</style><div id=a></div><div id=t></div>");

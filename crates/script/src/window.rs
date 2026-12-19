@@ -882,11 +882,11 @@ fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Val
 }
 
 fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().0) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().0))))
 }
 
 fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().1) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().1))))
 }
 
 fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
