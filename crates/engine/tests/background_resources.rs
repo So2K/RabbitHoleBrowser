@@ -347,6 +347,137 @@ fn nested_css_fade_fetches_only_selected_images_and_paints_their_blend() {
     assert_eq!(canvas.data[5 * 80 + 5], 0xbf0040); // 75% red, 25% blue
 }
 
+fn css_image_page(origin: &str, html: &str) -> (Engine, Page) {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let page = engine.load_html(html, Url::parse(origin).unwrap(), Viewport { width: 320.0, height: 240.0 });
+    (engine, page)
+}
+
+#[test]
+fn replacing_and_removing_a_background_unpins_its_pixels() {
+    let mut routes = Routes::new();
+    for i in 0..8 {
+        route(&mut routes, &format!("/{i}.png"), "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    }
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = css_image_page(&origin, "<!doctype html><div style='width:32px;height:20px'></div>");
+    let node = page.doc.find_element("div").unwrap();
+    for i in 0..8 {
+        page.doc.set_attr(node, "style", Some(&format!("width:32px;height:20px;background-image:url({i}.png)")));
+        engine.restyle(&mut page);
+        run_until(&engine, &mut page, |p| p.images_in_flight() == 0);
+        assert!(page.background_images.contains_key(&format!("{origin}/{i}.png")));
+        assert_eq!(page.background_images.len(), 1);
+    }
+    engine.loader.trim_image_cache(true);
+    assert_eq!(engine.loader.image_cache_stats().0, 1, "only the visible image should still be held");
+    eval(&engine, &mut page, "document.querySelector('div').remove()");
+    engine.restyle(&mut page);
+    assert!(page.background_images.is_empty());
+    engine.loader.trim_image_cache(true);
+    assert_eq!(engine.loader.image_cache_stats(), (0, 0, 0, 0));
+}
+
+#[test]
+fn restyles_preserve_other_css_image_users_and_hover_can_reuse_the_cache() {
+    let mut routes = Routes::new();
+    for name in ["shared", "before", "after", "marker", "border", "mask", "far"] {
+        route(&mut routes, &format!("/{name}.png"), "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    }
+    route(&mut routes, "/hover.png", "image/png", include_bytes!("fixtures/images/blue_40x20.png").to_vec(), false);
+    route(&mut routes, "/shape.svg", "image/svg+xml", r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>"#, false);
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = css_image_page(&origin, r#"<!doctype html>
+        <style>
+          body { margin: 0 }
+          #target, #other { width: 40px; height: 20px; background-image: url(shared.png) }
+          #target:hover { background-image: url(hover.png) }
+          #other { background-image: url(shared.png), url(shape.svg) }
+          #other::before { content: url(before.png) }
+          #other::after { content: ""; display: block; background-image: url(after.png) }
+          li { list-style-image: url(marker.png); border-image-source: url(border.png); mask-image: url(mask.png) }
+          aside { position: absolute; top: 8000px; background-image: url(far.png) }
+        </style>
+        <div id="target"></div><div id="other"></div><ul><li>item</li></ul><aside>far</aside>"#);
+    let target = page.doc.find_element("div").unwrap();
+    let pixel = |p: &Page| {
+        let mut canvas = Canvas::new(320, 240);
+        engine.render(p, &mut canvas, 0.0, 0.0);
+        canvas.data[5 * 320 + 5]
+    };
+    assert_eq!(pixel(&page), 0xff0000);
+    engine.set_hover(&mut page, Some(target));
+    run_until(&engine, &mut page, |p| p.images_in_flight() == 0);
+    assert_eq!(pixel(&page), 0x0000ff);
+    for name in ["shared", "before", "after", "marker", "border", "mask", "far"] {
+        assert!(page.background_images.contains_key(&format!("{origin}/{name}.png")), "{name}");
+    }
+    assert!(page.background_images.contains_key(&format!("{origin}/shape.svg")));
+    let key = format!("{origin}/hover.png");
+    let old = Arc::downgrade(&page.background_images[&key]);
+    engine.set_hover(&mut page, None);
+    assert!(!page.background_images.contains_key(&key));
+    assert_eq!(pixel(&page), 0xff0000);
+    engine.set_hover(&mut page, Some(target));
+    assert!(Arc::ptr_eq(&page.background_images[&key], &old.upgrade().unwrap()));
+    assert_eq!(pixel(&page), 0x0000ff);
+    eval(&engine, &mut page, "const t = document.querySelector('#target'); t.style.backgroundImage = 'none'; getComputedStyle(t).backgroundImage; t.style.backgroundImage = ''; getComputedStyle(t).backgroundImage");
+    assert!(page.background_images.contains_key(&key));
+    assert_eq!(pixel(&page), 0x0000ff, "synchronous style reads must not lose a restored image");
+    assert_eq!(eval(&engine, &mut page, "document.elementFromPoint(5,5).id"), "target");
+    engine.check_incremental(&mut page).unwrap();
+}
+
+#[test]
+fn inactive_mask_keyframes_survive_a_background_change() {
+    let mut routes = Routes::new();
+    for name in ["first", "last"] {
+        route(&mut routes, &format!("/{name}.png"), "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    }
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = css_image_page(&origin, r#"<!doctype html>
+        <div style="width:40px;height:20px;mask-image:url(first.png);background-image:url(last.png)"></div>"#);
+    let last = format!("{origin}/last.png");
+    let loaded = Arc::downgrade(&page.background_images[&last]);
+    eval(&engine, &mut page, r#"
+        const t = document.querySelector('div');
+        const a = t.animate([{maskImage:'url(first.png)'}, {maskImage:'url(last.png)'}], {duration:1000,fill:'both'});
+        a.pause(); a.currentTime = 0;
+    "#);
+    engine.tick(&mut page);
+    assert!(eval(&engine, &mut page, "getComputedStyle(t).maskImage").contains("first.png"));
+    eval(&engine, &mut page, "t.style.backgroundImage = 'none'");
+    engine.restyle(&mut page);
+    engine.loader.trim_image_cache(true);
+    assert!(Arc::ptr_eq(&page.background_images[&last], &loaded.upgrade().unwrap()));
+    assert!(eval(&engine, &mut page, "a.currentTime = 1000; getComputedStyle(t).maskImage").contains("last.png"));
+}
+
+#[test]
+fn a_late_background_reply_cannot_repin_a_replaced_image() {
+    let mut routes = Routes::new();
+    for name in ["obsolete", "active", "shared"] {
+        route(&mut routes, &format!("/{name}.png"), "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), true);
+    }
+    let (origin, gate) = serve(routes);
+    let (engine, mut page) = css_image_page(&origin, "<!doctype html><div style='height:20px'></div>");
+    let node = page.doc.find_element("div").unwrap();
+    for value in ["url(obsolete.png),url(active.png)", "none", "url(active.png),url(shared.png)"] {
+        if value.contains("shared") {
+            eval(&engine, &mut page, "document.body.insertAdjacentHTML('beforeend', '<img src=shared.png>')");
+        }
+        page.doc.set_attr(node, "style", Some(&format!("height:20px;background-image:{value}")));
+        engine.restyle(&mut page);
+        assert!(page.images_in_flight() > 0);
+    }
+    gate.open();
+    run_until(&engine, &mut page, |p| p.images_in_flight() == 0);
+    assert_eq!(page.background_images.len(), 2);
+    assert!(page.background_images.contains_key(&format!("{origin}/active.png")));
+    assert!(page.background_images.contains_key(&format!("{origin}/shared.png")));
+    assert_eq!(eval(&engine, &mut page, "String(document.images[0].naturalWidth)"), "20");
+}
+
 #[test]
 fn script_inserted_stylesheet_loads_in_the_background() {
     let mut routes = Routes::new();

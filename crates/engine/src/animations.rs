@@ -3484,6 +3484,27 @@ struct ScriptKeyframe {
 }
 
 impl AnimationState {
+    /// The current sample can hide the base image or another keyframe's
+    /// background or mask. Keep them available for future samples and seeks.
+    pub(crate) fn for_each_image_url(&self, visit: &mut dyn FnMut(&String)) {
+        for style in self.base.values() {
+            crate::images::style_image_urls(style, visit);
+        }
+        let transitions = self.transitions.iter().flat_map(|t| [&t.from, &t.to]);
+        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
+        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
+        for value in transitions.chain(css).chain(script) {
+            match value {
+                Val::Img(i) => i.for_each_url(visit),
+                Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
+                Val::Discrete(d) if d.name == "background-image" => {
+                    d.style.background_layers.iter().for_each(|l| l.image.for_each_url(visit));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// When the page needs the next animation frame (engine ms).
     pub fn next_due(&self) -> Option<f64> {
         if self.active() {
