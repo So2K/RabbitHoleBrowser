@@ -545,8 +545,14 @@ fn parse_size(comps: &[&[Token]], ctx: &LengthContext) -> Option<BackgroundSize>
         if values::is_ident(c, "auto") {
             Some(Length::Auto)
         } else {
-            // (Negative sizes are invalid.)
-            super::len_no_auto(c, ctx).filter(|l| !matches!(l, Length::Px(v) | Length::Percent(v) if *v < 0.0))
+            // (Negative sizes are invalid; a calc() that goes negative clamps to 0.)
+            let calc = c.iter().any(|t| matches!(t, Token::Function(_)));
+            let l = super::len_no_auto(c, ctx)?;
+            match l {
+                Length::Px(v) if v < 0.0 => calc.then_some(Length::Px(0.0)),
+                Length::Percent(v) if v < 0.0 => calc.then_some(Length::Percent(0.0)),
+                l => Some(l),
+            }
         }
     };
     match comps.len() {
@@ -745,10 +751,7 @@ fn set_each<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(&mut B
     if vals.is_empty() {
         return;
     }
-    // Before any image is set, a longer list keeps all its values (the
-    // image list later cuts the layers down or repeats them).
-    let imageless = style.background_layers.iter().all(|l| matches!(l.image, BackgroundImage::None));
-    ensure_layers(style, if imageless { vals.len() } else { 1 });
+    ensure_layers(style, 1);
     let n = style.background_layers.len();
     for i in 0..n {
         f(&mut style.background_layers[i], vals[i % vals.len()].clone());

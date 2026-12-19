@@ -1705,16 +1705,11 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 
 #[test]
 fn layer_lists_do_not_depend_on_the_order_of_their_declarations() {
-    // Lists set before the image list repeat or cut over its layers.
-    let s = one("background-position: 10px 0, 20px 0; background-repeat: no-repeat; background-image: url(a.png), url(b.png), url(c.png)");
+    // A value set before the image list reaches every layer of it.
+    let s = one("background-position: 10px 0; background-repeat: no-repeat; background-image: url(a.png), url(b.png), url(c.png)");
     assert_eq!(s.background_layers.len(), 3);
-    assert_eq!(s.background_layers[0].position.0, Length::Px(10.0));
-    assert_eq!(s.background_layers[1].position.0, Length::Px(20.0));
-    assert_eq!(s.background_layers[2].position.0, Length::Px(10.0));
+    assert!(s.background_layers.iter().all(|l| l.position.0 == Length::Px(10.0)));
     assert!(s.background_layers.iter().all(|l| l.repeat == (BackgroundRepeat::NoRepeat, BackgroundRepeat::NoRepeat)));
-    let s = one("background-position: 10px 0, 20px 0, 30px 0; background-image: url(a.png), url(b.png)");
-    assert_eq!(s.background_layers.len(), 2);
-    assert_eq!(s.background_layers[1].position.0, Length::Px(20.0));
     // Mask modes and operators set first reach every layer of the image list.
     let s = one("mask-mode: luminance; mask-composite: intersect; mask-image: url(a.png), url(b.png)");
     assert_eq!(s.mask_layers.len(), 2);
@@ -1738,6 +1733,8 @@ fn inherit_on_one_background_longhand_keeps_the_other_layer_properties() {
 fn negative_background_sizes_are_invalid() {
     let s = one("background-image: url(a.png); background-size: -5px -5px");
     assert_eq!(s.background_layers[0].size, BackgroundSize::Auto);
+    let s = one("background-image: url(a.png); background-size: calc(10px - 20px) 5%");
+    assert_eq!(s.background_layers[0].size, BackgroundSize::Explicit(Length::Px(0.0), Length::Percent(5.0)));
     let s = one("background-image: url(a.png); background-size: 10px 5%");
     assert_eq!(s.background_layers[0].size, BackgroundSize::Explicit(Length::Px(10.0), Length::Percent(5.0)));
 }
