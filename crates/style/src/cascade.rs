@@ -5184,19 +5184,22 @@ pub fn svg_stroke_metric(name: &str) -> bool {
     matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit")
 }
 
-/// Resolve once for the renderer, hit testing, interpolation and CSSOM.
-/// SVG also takes nonzero unitless lengths. Negative literals invalidate
-/// the whole declaration, whereas calculations clamp at computed value time.
-fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>> {
+/// Parse stroke metrics once, preserving unitless numbers for CSSOM and
+/// leaving mixed percentages unresolved until we know the SVG viewport.
+fn svg_stroke_terms(
+    name: &str,
+    value: &[Token],
+    ctx: &LengthContext,
+    mut emit: impl FnMut(&[Token], Length, bool),
+) -> Option<()> {
     let list = name == "stroke-dasharray";
     let parts = values::components(value);
     if list && matches!(parts.as_slice(), [c] if values::is_ident(c, "none")) {
-        return Some(value.to_vec());
+        return Some(());
     }
     if !list && parts.len() != 1 { return None; }
     let signed = name == "stroke-dashoffset";
     let bound = |v: f32| if signed { v } else { v.max(0.0) };
-    let mut out = Vec::with_capacity(parts.len());
     let mut after_value = false;
     for c in parts {
         if matches!(c, [Token::Comma]) {
@@ -5204,24 +5207,46 @@ fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<
             after_value = false;
             continue;
         }
+        // Negative literals invalidate the entire declaration. Calculations clamp.
         if !signed && values::negative_literal(c) { return None; }
-        if !out.is_empty() { out.push(Token::Comma); }
         after_value = true;
         if let Some(n) = values::number(c) {
-            out.push(Token::computed_number(f64::from(bound(n))));
+            emit(c, Length::Px(bound(n)), true);
         } else if name == "stroke-miterlimit" {
             return None;
         } else {
-            match resolve_len_no_auto(c, ctx)? {
-                Length::Px(px) => out.push(Token::Dimension(bound(px / ctx.zoom), "px".into())),
-                Length::Percent(p) => out.push(Token::Percentage(bound(p))),
-                // Mixed percentages need the SVG viewport, not a CSS box.
-                l @ (Length::Calc(..) | Length::Math(_)) if !is_calc_size(l) => out.extend_from_slice(c),
+            let length = match resolve_len_no_auto(c, ctx)? {
+                Length::Px(px) => Length::Px(bound(px / ctx.zoom)),
+                Length::Percent(p) => Length::Percent(bound(p)),
+                l @ (Length::Calc(..) | Length::Math(_)) if !is_calc_size(l) => l,
                 _ => return None,
-            }
+            };
+            emit(c, length, false);
         }
     }
-    after_value.then_some(out)
+    after_value.then_some(())
+}
+
+/// Resolve SVG stroke metrics for painting and hit testing. An empty
+/// array represents the 'none' dash pattern.
+pub fn svg_stroke_lengths(name: &str, value: &[Token], ctx: &LengthContext) -> Option<Vec<Length>> {
+    let mut out = Vec::new();
+    svg_stroke_terms(name, value, ctx, |_, length, _| out.push(length))?;
+    Some(out)
+}
+
+fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>> {
+    let mut out = Vec::with_capacity(value.len());
+    svg_stroke_terms(name, value, ctx, |c, length, unitless| {
+        if !out.is_empty() { out.push(Token::Comma); }
+        match length {
+            Length::Px(px) if unitless => out.push(Token::computed_number(f64::from(px))),
+            Length::Px(px) => out.push(Token::Dimension(px, "px".into())),
+            Length::Percent(p) => out.push(Token::Percentage(p)),
+            _ => out.extend_from_slice(c),
+        }
+    })?;
+    Some(if out.is_empty() { value.to_vec() } else { out })
 }
 
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {

@@ -3,7 +3,10 @@
 use crate::color::{parse_color, ColorSpec};
 use crate::units::{parse_length, parse_number, parse_number_list, Length};
 use rabbithole_css::Token;
+use rabbithole_style::Length as StrokeLength;
 use rabbithole_gfx::{Color, Family, FillRule, LineCap, LineJoin};
+
+const LENGTH_CONTEXT: rabbithole_style::values::LengthContext = rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
 
 /// `clip-path` of an SVG element.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,8 +58,8 @@ pub struct Specified {
     pub stroke_linecap: Option<LineCap>,
     pub stroke_linejoin: Option<LineJoin>,
     pub stroke_miterlimit: Option<f32>,
-    pub stroke_dasharray: Option<Vec<f32>>,
-    pub stroke_dashoffset: Option<f32>,
+    pub stroke_dasharray: Option<Vec<StrokeLength>>,
+    pub stroke_dashoffset: Option<StrokeLength>,
     pub color: Option<Color>,
     pub opacity: Option<f32>,
     pub font_size: Option<Length>,
@@ -97,8 +100,8 @@ pub struct Props {
     pub stroke_linecap: LineCap,
     pub stroke_linejoin: LineJoin,
     pub stroke_miterlimit: f32,
-    pub stroke_dasharray: Vec<f32>,
-    pub stroke_dashoffset: f32,
+    pub stroke_dasharray: Vec<StrokeLength>,
+    pub stroke_dashoffset: StrokeLength,
     pub color: Color,
     pub font_size: f32,
     pub font_family: FontFamily,
@@ -125,7 +128,7 @@ impl Default for Props {
             stroke_linejoin: LineJoin::Miter,
             stroke_miterlimit: 4.0,
             stroke_dasharray: Vec::new(),
-            stroke_dashoffset: 0.0,
+            stroke_dashoffset: StrokeLength::ZERO,
             color: Color::BLACK,
             font_size: 16.0,
             font_family: FontFamily::default(),
@@ -217,6 +220,19 @@ impl Props {
             p.pointer_events = v;
         }
         p
+    }
+
+    /// A percentage dash is relative to the normalized viewport diagonal.
+    /// Keep it unresolved through inheritance into nested viewports.
+    pub fn stroke_style(&self, diag: f32) -> rabbithole_gfx::StrokeStyle {
+        rabbithole_gfx::StrokeStyle {
+            width: self.stroke_width,
+            cap: self.stroke_linecap,
+            join: self.stroke_linejoin,
+            miter_limit: self.stroke_miterlimit,
+            dashes: self.stroke_dasharray.iter().map(|l| l.resolve_or_zero(diag).max(0.0)).collect(),
+            dash_offset: self.stroke_dashoffset.resolve_or_zero(diag),
+        }
     }
 
     /// Resolve a paint spec's color (`currentColor`).
@@ -386,24 +402,16 @@ impl Specified {
                 }
             }
             "stroke-miterlimit" => self.stroke_miterlimit = parse_number(v),
-            "stroke-dasharray" => {
-                if v.eq_ignore_ascii_case("none") {
-                    self.stroke_dasharray = Some(Vec::new());
-                } else {
-                    let list: Vec<f32> = v
-                        .split(|c: char| c == ',' || c.is_whitespace())
-                        .filter(|t| !t.is_empty())
-                        .filter_map(|t| parse_length(t).map(|l| l.resolve(100.0)))
-                        .filter(|x| *x >= 0.0)
-                        .collect();
-                    if list.iter().sum::<f32>() > 0.0 {
-                        self.stroke_dasharray = Some(list);
+            "stroke-dasharray" | "stroke-dashoffset" => {
+                let tokens = rabbithole_css::Tokenizer::tokenize(v);
+                if let Some(mut lengths) = rabbithole_style::cascade::svg_stroke_lengths(name, &tokens, &LENGTH_CONTEXT) {
+                    if name == "stroke-dasharray" {
+                        self.stroke_dasharray = Some(lengths);
                     } else {
-                        self.stroke_dasharray = Some(Vec::new());
+                        self.stroke_dashoffset = lengths.pop();
                     }
                 }
             }
-            "stroke-dashoffset" => self.stroke_dashoffset = parse_length(v).map(|l| l.resolve(100.0)),
             "color" => {
                 if let Some(ColorSpec::Color(c)) = parse_color(v) {
                     self.color = Some(c);
@@ -505,7 +513,7 @@ impl Specified {
                 } else {
                     let toks = rabbithole_css::Tokenizer::tokenize(v);
                     let comps = rabbithole_style::values::components(&toks);
-                    let ctx = rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+                    let ctx = LENGTH_CONTEXT;
                     if let Some(Some(cp)) = rabbithole_style::props::clip_path::parse_clip_path(&comps, &ctx) {
                         self.clip_path = Some(ClipRef::Css(std::sync::Arc::new(cp)));
                     }
@@ -655,7 +663,7 @@ mod tests {
         s.apply("display", "none");
         let p = Props::default().inherit(&s, 100.0);
         assert_eq!(p.stroke_width, 2.5);
-        assert_eq!(p.stroke_dasharray, vec![4.0, 2.0]);
+        assert_eq!(p.stroke_style(100.0).dashes, vec![4.0, 2.0]);
         assert_eq!(p.fill_rule, FillRule::EvenOdd);
         assert_eq!(p.font_weight, 700);
         assert!(s.display_none);

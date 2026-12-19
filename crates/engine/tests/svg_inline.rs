@@ -291,3 +291,21 @@ fn svg_uses_css_color_functions_in_attributes_and_styles() {
     eval(&mut e, &mut p, "document.getElementById('r').style.fill = 'oklab(1 0 0)'");
     assert_eq!(rgb(&e, &p, 30, 30), (255, 255, 255));
 }
+
+#[test]
+fn svg_dash_percentages_follow_the_view_box_and_hit_the_painted_pixels() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=200 height=200 viewBox='0 0 200 200'>\
+        <path id=p d='M0 25H200' stroke='red' stroke-width='12' stroke-dasharray='calc(20% + 10px) 25%' stroke-dashoffset='-5%'/></svg>"));
+    let probe = |e: &mut Engine, p: &mut Page, y, cases: &[(u32, bool)]| {
+        for &(x, hit) in cases {
+            assert_eq!(rgb(e, p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+            let js = format!("document.elementFromPoint({x}, {y}).id");
+            assert_eq!(eval(e, p, &js), if hit { "p" } else { "s" }, "{x},{y}");
+        }
+    };
+    probe(&mut e, &mut p, 25, &[(6, false), (12, true), (58, true), (62, false), (112, true)]);
+    eval(&mut e, &mut p, "document.getElementById('s').setAttribute('viewBox', '0 0 100 100')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, 50, &[(6, false), (12, true), (62, true), (72, false), (112, false), (122, true)]);
+}

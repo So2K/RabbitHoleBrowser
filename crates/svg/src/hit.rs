@@ -8,7 +8,7 @@ use crate::style::{ClipRef, PaintSpec, Props};
 use crate::units::{invert, multiply, transform_point, translate, viewbox_transform};
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::path::{flatten, Polylines};
-use rabbithole_gfx::{FillRule, FontContext, Matrix, PathSeg, Point, Rect, StrokeStyle};
+use rabbithole_gfx::{FillRule, FontContext, Matrix, PathSeg, Point, Rect};
 use rabbithole_style::PointerEvents;
 
 const MAX_USE_DEPTH: usize = 16;
@@ -76,19 +76,12 @@ pub(crate) fn in_fill(path: &[PathSeg], rule: FillRule, p: Point) -> bool {
 }
 
 /// Test the stroke in the same space where painting builds its outline.
-fn in_stroke(path: &[PathSeg], props: &Props, to_stroke: &Matrix, p: Point) -> bool {
+fn in_stroke(path: &[PathSeg], props: &Props, to_stroke: &Matrix, p: Point, diag: f32) -> bool {
     if props.stroke_width <= 0.0 {
         return false;
     }
     let poly = flatten(path, to_stroke, 0.05);
-    let style = StrokeStyle {
-        width: props.stroke_width,
-        cap: props.stroke_linecap,
-        join: props.stroke_linejoin,
-        miter_limit: props.stroke_miterlimit,
-        dashes: props.stroke_dasharray.clone(),
-        dash_offset: props.stroke_dashoffset,
-    };
+    let style = props.stroke_style(diag);
     let outline = rabbithole_gfx::stroke::stroke_polylines(&poly, &style);
     contains(&outline, FillRule::NonZero, p.x, p.y)
 }
@@ -174,7 +167,7 @@ impl Hitter<'_> {
                 }
                 let (fill, stroke) = hit_areas(pe, props.visible, props.fill != PaintSpec::None, props.stroke != PaintSpec::None);
                 let (to_stroke, point) = if props.non_scaling_stroke { (&m, self.point) } else { (&rabbithole_gfx::IDENTITY, p) };
-                if (fill && in_fill(path, props.fill_rule, p)) || (stroke && in_stroke(path, &props, to_stroke, point)) {
+                if (fill && in_fill(path, props.fill_rule, p)) || (stroke && in_stroke(path, &props, to_stroke, point, diag(viewport))) {
                     target.map(|t| self.record(t));
                 }
             }
