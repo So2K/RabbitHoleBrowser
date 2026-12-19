@@ -474,3 +474,64 @@ fn buffered_fetch_body_parts_are_read_within_a_few_turns() {
     assert!(turns < reads / 2, "{reads} parts took {turns} turns");
     server.join().unwrap();
 }
+
+#[test]
+fn resource_timing_keeps_the_render_blocking_status_at_request_time() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", r#"<!doctype html><head>
+        <script src="/classic.js"></script>
+        <script defer src="/defer.js"></script>
+        <script type="module" src="/module.js"></script>
+        <script id="early" async blocking="other render" src="/explicit.js"></script>
+        <script>document.getElementById('early').removeAttribute('blocking')</script>
+        <link rel="stylesheet" href="/head.css">
+        <link rel="stylesheet" media="print" href="/print.css">
+        <link rel="alternate stylesheet" title="other" href="/alt.css">
+        </head><body>
+        <script src="/body.js"></script>
+        <link rel="stylesheet" blocking="render" href="/body.css">"#, false);
+    let expected = [
+        ("classic.js", true), ("defer.js", false), ("module.js", false), ("explicit.js", true),
+        ("body.js", false), ("head.css", true), ("print.css", false), ("alt.css", false),
+        ("body.css", false), ("import.css", true), ("other.css", false), ("late.css", false),
+        ("late-blocking.css", true), ("late.js", false), ("late-blocking.js", true),
+    ];
+    for (name, _) in expected {
+        let mime = if name.ends_with(".js") { "text/javascript" } else { "text/css" };
+        let body = if name == "head.css" { "@import url(import.css); @import url(other.css) print;" } else { " " };
+        route(&mut routes, &format!("/{name}"), mime, body, false);
+    }
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    eval(&engine, &mut page, r#"
+        for (const blocking of [false, true]) {
+            const script = document.createElement('script'), link = document.createElement('link');
+            const name = blocking ? '/late-blocking' : '/late';
+            script.src = name + '.js';
+            link.rel = 'stylesheet';
+            link.href = name + '.css';
+            if (blocking) {
+                script.setAttribute('blocking', 'render');
+                link.setAttribute('blocking', 'render');
+            }
+            document.head.appendChild(script);
+            document.head.appendChild(link);
+            script.removeAttribute('blocking');
+        }
+    "#);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let actual = loop {
+        let _ = engine.tick(&mut page);
+        let actual = eval(&engine, &mut page, r#"performance.getEntriesByType('resource').map(e =>
+            new URL(e.name).pathname.slice(1) + '=' + e.renderBlockingStatus).join(' ')"#);
+        if actual.split_whitespace().count() >= expected.len() || Instant::now() >= deadline {
+            break actual;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    for (name, blocking) in expected {
+        let status = if blocking { "blocking" } else { "non-blocking" };
+        let entry = format!("{name}={status}");
+        assert!(actual.split_whitespace().any(|e| e == entry), "missing {entry}, got {actual}");
+    }
+}

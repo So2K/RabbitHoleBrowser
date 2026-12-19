@@ -440,6 +440,8 @@ pub struct Request {
     /// A `navigator.sendBeacon()` request: Resource Timing reports it with
     /// the initiator type `beacon`.
     pub beacon: bool,
+    /// Whether this request blocked rendering when it started (Resource Timing).
+    pub render_blocking: bool,
 }
 
 impl Request {
@@ -469,6 +471,7 @@ impl Request {
             metadata_mode: None,
             user_activation: true,
             beacon: false,
+            render_blocking: false,
         }
     }
     /// Fetch Metadata names for destinations without a [`Destination`].
@@ -507,6 +510,10 @@ impl Request {
         if d != Destination::Script {
             self.script_encoding = None;
         }
+        self
+    }
+    pub fn with_render_blocking(mut self, blocking: bool) -> Request {
+        self.render_blocking = blocking;
         self
     }
     pub fn with_script_encoding(mut self, label: Option<&str>) -> Request {
@@ -913,6 +920,8 @@ pub struct TimingEvent {
     pub dest: Destination,
     /// Made by `navigator.sendBeacon()`.
     pub beacon: bool,
+    /// Whether this request blocked rendering when it started (Resource Timing).
+    pub render_blocking: bool,
     /// The requesting client's origin or document URL (`initiator`, else
     /// `referer`).
     pub client: Option<Url>,
@@ -1355,6 +1364,7 @@ impl Fetcher {
             url: req.url.clone(),
             dest: req.dest,
             beacon: req.beacon,
+            render_blocking: req.render_blocking,
             client: req.initiator.clone().or_else(|| req.referer.clone()),
             started,
             response_at: std::time::Instant::now(),

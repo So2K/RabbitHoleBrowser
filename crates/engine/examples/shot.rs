@@ -51,6 +51,7 @@ fn main() {
             script_encoding: None,
             defer: false,
             is_async: false,
+            render_blocking: false,
             fetched: false,
             failed: false,
         });
