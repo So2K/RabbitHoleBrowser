@@ -18,8 +18,7 @@ fn page_html(extra: &str) -> String {
 }
 
 fn run(extra: &str, steps: usize) -> (rabbithole_engine::Page, Engine, Canvas) {
-    let engine = Engine::new_bundled_fonts_only();
-    let mut engine = engine;
+    let mut engine = Engine::new_bundled_fonts_only();
     let mut page = engine.load_html(&page_html(extra), Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
     let mut canvas = Canvas::new(600, 400);
     let _ = engine.render_damage(&mut page, &mut canvas);
@@ -37,19 +36,28 @@ fn a_spinner_inside_its_ancestors_repaints_without_layout() {
     if std::env::var("RH_NO_PAINT_PATCH").is_ok_and(|v| v == "1") {
         return;
     }
-    let (mut page, mut engine, canvas) = run("", 12);
+    let (mut page, engine, canvas) = run("", 12);
     let st = page.incr.stats.clone();
     assert!(st.paint_only_patches >= 3, "patches: {}", st.paint_only_patches);
     assert!(st.layout_incremental <= 2, "layout passes while spinning: {}", st.layout_incremental);
-    // What was painted is what a full layout paints now.
-    // (`render_damage` repaints only what changed, so a blank canvas would stay blank where nothing changed:
-    // lay the page out again, then paint all of it into a new canvas.)
+    assert_matches_relayout(&engine, &mut page, &canvas);
+}
+
+fn assert_matches_relayout(engine: &Engine, page: &mut rabbithole_engine::Page, painted: &Canvas) {
+    // The damage path expects an existing canvas. Rebuild the display
+    // list at the same animation time, then paint every pixel from it.
     page.incr.invalidate_layout();
-    let mut scratch = Canvas::new(600, 400);
-    let _ = engine.render_damage(&mut page, &mut scratch);
+    engine.present(page);
     let mut fresh = Canvas::new(600, 400);
-    engine.render(&page, &mut fresh, 0.0, 0.0);
-    assert!(canvas.data == fresh.data, "the patched frame differs from a full layout");
+    engine.render(page, &mut fresh, 0.0, 0.0);
+    let differences = painted.data.iter().zip(&fresh.data).filter(|(a, b)| a != b).count();
+    assert_eq!(differences, 0, "pixels changed after a full layout");
+}
+
+#[test]
+fn the_first_frame_matches_a_full_layout_before_the_animation_advances() {
+    let (mut page, engine, canvas) = run("", 0);
+    assert_matches_relayout(&engine, &mut page, &canvas);
 }
 
 #[test]
