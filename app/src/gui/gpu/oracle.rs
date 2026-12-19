@@ -128,7 +128,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
                     Tile::Unchanged => TileData::Unchanged,
                     Tile::Absent => continue,
                 };
-                updates.push(TileUpdate { key: TileKey { layer: i as u16, col: c, row: r }, gen, data });
+                updates.push(TileUpdate { key: TileKey { layer: i as u16, col: c, row: r }, gen, data, patch: None });
             }
         }
     }

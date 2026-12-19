@@ -2478,9 +2478,8 @@ impl App {
                 }
                 {
                     let tab = &mut self.tabs[idx];
-                    match &frame.tiles {
-                        Some(t) => {
-                            let d = tab.tile_store.apply(t);
+                    match frame.tiles.as_mut().map(|t| tab.tile_store.apply(t)) {
+                        Some(d) => {
                             scrollstats::add(scrollstats::C::TilesSent, d.changed.len() as u64);
                             scrollstats::add(scrollstats::C::TilesSame, d.unchanged as u64);
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);

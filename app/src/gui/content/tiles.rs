@@ -106,6 +106,81 @@ pub struct TileUpdate {
     /// Per tab, increases whenever the tile is rastered again.
     pub gen: u64,
     pub data: TileData,
+    /// How the pixels came from earlier generations by patching in place
+    /// (`None`: a full raster, or nothing is known): see [`PatchStep`].
+    pub patch: Option<Arc<[PatchStep]>>,
+}
+
+/// A changed part of a tile in tile pixels (left, top, right, bottom; the end
+/// excluded), inside `0..=256`, never empty.
+pub type PatchRect = (u16, u16, u16, u16);
+
+/// Is `r` a non-empty rectangle inside a tile?
+pub fn patch_rect_valid(r: PatchRect) -> bool {
+    r.0 < r.2 && r.1 < r.3 && r.2 <= TILE_SIZE as u16 && r.3 <= TILE_SIZE as u16
+}
+
+/// The smallest rectangle holding both.
+pub fn patch_rect_union(a: PatchRect, b: PatchRect) -> PatchRect {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+/// One patch: generation `gen` is generation `base` with `rect` rastered
+/// again and every other pixel of the tile equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatchStep {
+    pub base: u64,
+    pub gen: u64,
+    pub rect: PatchRect,
+}
+
+/// Most steps of a patch chain kept for a tile.
+pub const MAX_PATCH_STEPS: usize = 8;
+
+/// The changed part of a tile that holds generation `held`, to show
+/// generation `gen`: the union of the rectangles of the steps of `chain`
+/// from `held` on. `None` unless the chain is whole between the two (each
+/// step starts where the one before ended, with valid rectangles, and the
+/// last one ends at `gen`).
+pub fn patch_since(chain: &[PatchStep], held: u64, gen: u64) -> Option<PatchRect> {
+    let start = chain.iter().position(|s| s.base == held)?;
+    let steps = &chain[start..];
+    let mut rect: Option<PatchRect> = None;
+    let mut at = held;
+    for s in steps {
+        if s.base != at || s.gen <= s.base || !patch_rect_valid(s.rect) {
+            return None;
+        }
+        at = s.gen;
+        rect = Some(rect.map_or(s.rect, |r| patch_rect_union(r, s.rect)));
+    }
+    if at == gen { rect } else { None }
+}
+
+/// Is `chain` a usable history of a tile that ends at generation `gen`:
+/// not empty, each step starting where the one before ended, rectangles
+/// inside the tile?
+pub fn patch_chain_valid(chain: &[PatchStep], gen: u64) -> bool {
+    let Some(last) = chain.last() else { return false };
+    last.gen == gen
+        && chain.len() <= MAX_PATCH_STEPS
+        && chain.iter().all(|s| s.base < s.gen && patch_rect_valid(s.rect))
+        && chain.windows(2).all(|w| w[0].gen == w[1].base)
+}
+
+/// The chain of a tile once a receiver that held generation `old_gen`
+/// (with the chain `old`, ending there) is given the valid chain `new`: the
+/// steps join when `new` has a step that starts at `old_gen`, else only `new`
+/// is known. At most [`MAX_PATCH_STEPS`] steps are kept (the oldest go first).
+pub fn patch_chain_join(old: &[PatchStep], old_gen: u64, new: &[PatchStep]) -> Vec<PatchStep> {
+    let mut v: Vec<PatchStep> = match new.iter().position(|s| s.base == old_gen) {
+        Some(j) if old.last().is_some_and(|l| l.gen == old_gen) => old.iter().chain(&new[j..]).copied().collect(),
+        _ => new.to_vec(),
+    };
+    if v.len() > MAX_PATCH_STEPS {
+        v.drain(..v.len() - MAX_PATCH_STEPS);
+    }
+    v
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,7 +759,7 @@ mod tests {
         let mut v = Vec::new();
         for r in r0..=r1 {
             for c in c0..=c1 {
-                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: 1, data: f(c, r) });
+                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: 1, data: f(c, r), patch: None });
             }
         }
         TiledFrame::new(tree.clone(), v)
@@ -698,10 +773,63 @@ mod tests {
             for c in c0..=c1 {
                 let seed = (c * 7919 + r * 104729) as u32 ^ ver(c, r).wrapping_mul(2654435761);
                 let px: Vec<u32> = (0..TILE_PIXELS as u32).map(|i| (seed ^ i.wrapping_mul(40503)) & 0xff_ffff).collect();
-                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: ver(c, r) as u64, data: TileData::Pixels(TileBuf::owned(Arc::new(px)).unwrap()) });
+                v.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: ver(c, r) as u64, data: TileData::Pixels(TileBuf::owned(Arc::new(px)).unwrap()), patch: None });
             }
         }
         TiledFrame::new(tree.clone(), v)
+    }
+
+    fn step(base: u64, gen: u64, rect: PatchRect) -> PatchStep {
+        PatchStep { base, gen, rect }
+    }
+
+    #[test]
+    fn patch_since_joins_the_steps_from_the_held_generation() {
+        let chain = [step(5, 6, (0, 0, 10, 10)), step(6, 9, (20, 30, 40, 50))];
+        assert_eq!(patch_since(&chain, 5, 9), Some((0, 0, 40, 50)));
+        assert_eq!(patch_since(&chain, 6, 9), Some((20, 30, 40, 50)));
+        // Not a generation the chain starts from, or not the one it ends at.
+        assert_eq!(patch_since(&chain, 7, 9), None);
+        assert_eq!(patch_since(&chain, 9, 9), None);
+        assert_eq!(patch_since(&chain, 5, 8), None);
+        // A gap, a backwards step and hostile rectangles make it unusable.
+        assert_eq!(patch_since(&[step(5, 6, (0, 0, 1, 1)), step(7, 8, (0, 0, 1, 1))], 5, 8), None);
+        assert_eq!(patch_since(&[step(5, 5, (0, 0, 1, 1))], 5, 5), None);
+        assert_eq!(patch_since(&[step(5, 6, (0, 0, 257, 1))], 5, 6), None);
+        assert_eq!(patch_since(&[step(5, 6, (3, 0, 3, 1))], 5, 6), None);
+        assert_eq!(patch_since(&[step(5, 6, (9, 0, 3, 1))], 5, 6), None);
+    }
+
+    #[test]
+    fn a_chain_grows_from_where_it_ended_and_restarts_otherwise() {
+        let a = step(5, 6, (0, 0, 10, 10));
+        let b = step(6, 7, (5, 5, 20, 20));
+        let chain = patch_chain_join(&[a], 6, &[b]);
+        assert_eq!(chain, vec![a, b]);
+        // The receiver holds another generation than the chain ends at: only the new step is known.
+        assert_eq!(patch_chain_join(&[a], 4, &[b]), vec![b]);
+        assert_eq!(patch_chain_join(&[], 6, &[b]), vec![b]);
+        assert_eq!(patch_chain_join(&[a], 6, &[step(8, 9, (0, 0, 1, 1))]), vec![step(8, 9, (0, 0, 1, 1))]);
+        // Bounded.
+        let mut c = vec![step(0, 1, (0, 0, 1, 1))];
+        for g in 1..30u64 {
+            c = patch_chain_join(&c, g, &[step(g, g + 1, (0, 0, 1, 1))]);
+        }
+        assert_eq!(c.len(), MAX_PATCH_STEPS);
+        assert_eq!(c.last().unwrap().gen, 30);
+        assert_eq!(patch_since(&c, 29, 30), Some((0, 0, 1, 1)));
+        assert_eq!(patch_since(&c, 2, 30), None);
+        // A longer chain (a tile patched several times before it was sent) joins from the step the receiver holds.
+        let long = [step(1, 2, (0, 0, 4, 4)), step(2, 3, (8, 8, 9, 9)), step(3, 4, (1, 1, 2, 2))];
+        assert!(patch_chain_valid(&long, 4));
+        assert_eq!(patch_chain_join(&[step(0, 1, (0, 0, 1, 1))], 2, &long[1..]), long[1..].to_vec());
+        assert_eq!(patch_chain_join(&[step(0, 1, (0, 0, 1, 1)), step(1, 2, (0, 0, 4, 4))], 2, &long[1..]), vec![step(0, 1, (0, 0, 1, 1)), step(1, 2, (0, 0, 4, 4)), long[1], long[2]]);
+        // Validity: it must end at the generation, be whole and inside the tile.
+        assert!(!patch_chain_valid(&long, 5));
+        assert!(!patch_chain_valid(&[], 5));
+        assert!(!patch_chain_valid(&[step(1, 2, (0, 0, 4, 4)), step(3, 4, (0, 0, 4, 4))], 4));
+        assert!(!patch_chain_valid(&[step(1, 2, (0, 0, 4, 400))], 2));
+        assert!(!patch_chain_valid(&[step(2, 2, (0, 0, 4, 4))], 2));
     }
 
     #[test]

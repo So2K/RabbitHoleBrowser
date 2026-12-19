@@ -528,7 +528,7 @@ fn a_tile_frame_is_taken_by_the_tab_and_painted_like_the_same_frame_as_a_canvas(
         for r in 0..2 {
             for c in 0..3 {
                 let n = (r * 3 + c) as usize;
-                updates.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: gens[n], data: TileData::Solid(0x0010_2030 + gens[n] as u32 * 0x0001_0305) });
+                updates.push(TileUpdate { key: TileKey { layer: 0, col: c, row: r }, gen: gens[n], data: TileData::Solid(0x0010_2030 + gens[n] as u32 * 0x0001_0305), patch: None });
             }
         }
         let mut f = frame_from(&mut Canvas::new(1, 1), h as f32 * 3.0);
