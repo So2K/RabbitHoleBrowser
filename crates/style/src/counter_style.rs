@@ -255,7 +255,7 @@ fn name_extendable(name: &str) -> bool {
     !["none", "inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|k| name.eq_ignore_ascii_case(k))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static BUILTIN: HashMap<String, Rc<CounterStyleRule>> = builtin();
 }
 
