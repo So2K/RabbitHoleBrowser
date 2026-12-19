@@ -223,8 +223,8 @@ impl Document {
 
     fn write_character_data(&mut self, id: NodeId, value: String, offset: usize, removed: usize, inserted: &str) -> Option<String> {
         let (NodeData::Text(current) | NodeData::Comment(current)) = &mut self.nodes[id].data else { return None };
-        let changed = *current != value;
-        let old = std::mem::replace(current, value);
+        let changed = current.as_str() != value;
+        let old = std::mem::replace(current, value.into()).into_string();
         if changed {
             if let Some(entry) = &mut self.history.pending {
                 entry.text(id, &old, current, None);

@@ -509,7 +509,7 @@ fn d_create_processing_instruction(realm: &mut Realm, this: Value, args: &[Value
 fn d_create_comment(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let text = arg_str_opt(realm, args, 0)?.unwrap_or_default();
-    let node = with_doc(d, |doc| doc.create(NodeData::Comment(text)));
+    let node = with_doc(d, |doc| doc.create(NodeData::Comment(text.into())));
     Ok(wrap(realm, NodeRef { doc: d, node }))
 }
 

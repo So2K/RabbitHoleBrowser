@@ -257,13 +257,13 @@ impl Page {
         c.memory = self.memory_report();
         let mut heaps: HashSet<usize> = HashSet::new();
         let mut styles: HashSet<usize> = HashSet::new();
-        self.census_into(&mut c, "main".to_string(), &mut heaps, &mut styles);
+        self.census_into(&mut c, "main".to_string(), &mut heaps, &mut styles, &mut HashSet::new());
         c.styles = styles.len();
         c.style_bytes += c.styles * c.size_computed_style;
         c
     }
 
-    fn census_into(&mut self, c: &mut PageCensus, label: String, heaps: &mut HashSet<usize>, styles: &mut HashSet<usize>) {
+    fn census_into(&mut self, c: &mut PageCensus, label: String, heaps: &mut HashSet<usize>, styles: &mut HashSet<usize>, sources: &mut HashSet<usize>) {
         use rabbithole_dom::NodeData;
         c.dom_nodes += self.doc.nodes.len();
         c.dom_bytes += self.doc.nodes.capacity() * size_of::<rabbithole_dom::Node>();
@@ -278,8 +278,14 @@ impl Page {
                     c.dom_attr_bytes += b;
                 }
                 NodeData::Text(t) | NodeData::Comment(t) => {
-                    c.dom_bytes += t.capacity();
-                    c.dom_text_bytes += t.capacity();
+                    use rabbithole_dom::CharacterData;
+                    let bytes = match t {
+                        CharacterData::Owned(s) => s.capacity(),
+                        CharacterData::Shared(s) if sources.insert(s.as_ptr() as usize) => s.len(),
+                        CharacterData::Shared(_) => 0,
+                    };
+                    c.dom_bytes += bytes;
+                    c.dom_text_bytes += bytes;
                 }
                 _ => {}
             }
@@ -337,7 +343,7 @@ impl Page {
         if let Some(host) = self.script.host.as_mut() {
             let realm = host.realm();
             if heaps.insert(&realm.heap as *const _ as usize) {
-                c.js.push((label.clone(), realm.heap_census()));
+                c.js.push((label.clone(), realm.heap.census_with_sources(sources)));
                 c.gc.push(realm.gc_pacing_report());
             }
             // Workers run in heaps of their own, which no page's realm reaches.
@@ -347,14 +353,14 @@ impl Page {
             // a big worker heap in practice) without any heap being counted twice.
             host.for_each_worker_realm(&mut |id, realm| {
                 if heaps.insert(&realm.heap as *const _ as usize) {
-                    c.js.push((format!("{label}/worker{id}"), realm.heap_census()));
+                    c.js.push((format!("{label}/worker{id}"), realm.heap.census_with_sources(sources)));
                     c.gc.push(realm.gc_pacing_report());
                 }
             });
         }
         for (i, child) in self.frames.children.iter_mut().enumerate() {
             if let Some(p) = child.page.as_mut() {
-                p.census_into(c, format!("{label}/frame{i}"), heaps, styles);
+                p.census_into(c, format!("{label}/frame{i}"), heaps, styles, sources);
             }
         }
     }
