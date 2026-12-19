@@ -126,9 +126,12 @@
           return { t: 'ab', id, s: encodeBytes(v) };
         }
         case 'Error': {
-          // Only an own data property carries the message over.
-          const d = Object.getOwnPropertyDescriptor(v, 'message');
-          return { t: 'e', id, n: String(v.name), m: d && 'value' in d ? String(d.value) : '' };
+          const record = { t: 'e', id, n: String(v.name) };
+          const own = (k) => Object.prototype.hasOwnProperty.call(v, k);
+          const desc = Object.getOwnPropertyDescriptor(v, 'message');
+          if (desc && 'value' in desc) record.m = String(desc.value);
+          if (own('cause')) { const c = Object.getOwnPropertyDescriptor(v, 'cause'); if (c && 'value' in c) record.c = enc(c.value); }
+          return record;
         }
         case 'DOMException': return { t: 'e', id, n: String(v.name), m: String(v.message), dom: 1 };
       }
@@ -213,8 +216,11 @@
         case 'e': {
           if (x.dom && typeof DOMException === 'function') { out = new DOMException(x.m, x.n); break; }
           const C = globalThis[x.n];
-          out = typeof C === 'function' && C.prototype instanceof Error || C === Error ? new C(x.m) : new Error(x.m);
-          break;
+          const Kind = typeof C === 'function' && (C.prototype instanceof Error || C === Error) ? C : Error;
+          out = x.m === undefined ? new Kind() : new Kind(x.m);
+          objs.set(x.id, out);
+          if ('c' in x) Object.defineProperty(out, 'cause', { value: dec(x.c), writable: true, configurable: true, enumerable: false });
+          return out;
         }
         case 'o':
           out = {}; objs.set(x.id, out);
