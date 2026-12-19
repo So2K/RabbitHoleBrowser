@@ -908,6 +908,14 @@ impl Engine {
         self.loader.device_pixel_ratio = dpr;
     }
 
+    /// The whole display in CSS pixels (`screen.width`, `device-width`), or
+    /// `None` when unknown (the page viewport stands for it). Takes effect
+    /// on the next restyle.
+    pub fn set_screen_size(&mut self, size: Option<(f32, f32)>) {
+        self.screen_size = size.filter(|&(w, h)| w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0);
+        crate::set_media_screen_size(self.screen_size);
+    }
+
     /// Reconcile image elements with what is loaded: (re)select sources,
     /// start background fetches, install cached results and defer lazy
     /// images that are far from the viewport. Returns true when

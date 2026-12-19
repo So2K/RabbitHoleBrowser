@@ -35,6 +35,10 @@ pub(crate) struct MockEnv {
     pub(crate) video_images: u32,
     /// Touch targets of the play buttons of blocked videos (viewport coordinates).
     pub(crate) button_hits: Vec<(NodeId, Rect)>,
+    /// Layout viewport, device pixel ratio and display size the page sees.
+    pub(crate) viewport: (f32, f32),
+    pub(crate) dpr: f32,
+    pub(crate) screen: Option<(f32, f32)>,
 }
 
 impl MockEnv {
@@ -62,6 +66,9 @@ impl MockEnv {
             service_worker_registry: None,
             video_images: 0,
             button_hits: Vec::new(),
+            viewport: (1000.0, 800.0),
+            dpr: 1.0,
+            screen: None,
         }
     }
 
@@ -119,7 +126,13 @@ impl HostEnv for MockEnv {
         Some(Rc::new(s))
     }
     fn viewport(&self) -> (f32, f32) {
-        (1000.0, 800.0)
+        self.viewport
+    }
+    fn device_pixel_ratio(&self) -> f32 {
+        self.dpr
+    }
+    fn screen_size(&self) -> Option<(f32, f32)> {
+        self.screen
     }
     fn scroll(&self) -> (f32, f32) {
         self.scroll
@@ -2904,4 +2917,47 @@ fn overflow_shorthand_and_scroll_properties_validate_and_serialize() {
     assert_eq!(out[10], "\"margin-box\" \"\"");
     assert_eq!(out[11], "\"50px 50px\" \"\"");
     assert_eq!(out[12], "\"calc(100% - 5px)\" \"\"");
+}
+
+
+#[test]
+fn device_pixel_ratio_follows_the_embedder_and_stays_replaceable() {
+    let (mut env, mut host) = setup("<p>x</p>");
+    assert_eq!(run(&mut env, &mut host, "console.log(devicePixelRatio)"), ["1"]);
+    env.dpr = 2.625;
+    let out = run(&mut env, &mut host, r#"
+        console.log(window.devicePixelRatio);
+        console.log(matchMedia('(min-resolution: 2dppx)').matches, matchMedia('(min-resolution: 3dppx)').matches);
+        console.log(matchMedia('(-webkit-min-device-pixel-ratio: 2.5)').matches);
+        window.devicePixelRatio = 7;
+        console.log(window.devicePixelRatio, matchMedia('(min-resolution: 3dppx)').matches);
+    "#);
+    assert_eq!(out, ["2.625", "true false", "true", "7 false"]);
+}
+
+#[test]
+fn media_query_lists_change_when_only_the_ratio_changes() {
+    let (mut env, mut host) = setup("<p>x</p>");
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        window.mql = matchMedia('(min-resolution: 2dppx)');
+        mql.addEventListener('change', e => log.push('change ' + e.matches));
+        addEventListener('resize', () => log.push('resize'));
+    "#);
+    env.dpr = 2.0;
+    host.dispatch_window_event(&mut env, "rh-mediachange");
+    env.dpr = 1.0;
+    host.dispatch_window_event(&mut env, "rh-mediachange");
+    host.dispatch_window_event(&mut env, "rh-mediachange");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), ["change true,change false"]);
+}
+
+#[test]
+fn inner_size_is_integral_and_screen_falls_back_to_the_viewport() {
+    let (mut env, mut host) = setup("<p>x</p>");
+    env.viewport = (411.428_55, 699.8);
+    let probe = "console.log([innerWidth, innerHeight, outerWidth, outerHeight, visualViewport.width !== innerWidth, screen.width, screen.height, screen.availWidth, screen.availHeight].join())";
+    assert_eq!(run(&mut env, &mut host, probe), ["411,700,411,700,true,411,700,411,700"]);
+    env.screen = Some((412.0, 892.0));
+    assert_eq!(run(&mut env, &mut host, probe), ["411,700,411,700,true,412,892,412,892"]);
 }

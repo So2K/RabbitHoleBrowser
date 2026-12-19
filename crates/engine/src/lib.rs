@@ -2102,6 +2102,8 @@ pub struct Engine {
     pub start: std::time::Instant,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
     pub device_pixel_ratio: f32,
+    /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
+    pub screen_size: Option<(f32, f32)>,
     /// How `confirm()`/`prompt()` are answered on newly built pages
     /// (before their scripts run).
     pub dialog_policy: scripting::DialogPolicy,
@@ -2314,6 +2316,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             frames: Default::default(),
@@ -2341,6 +2344,7 @@ impl Engine {
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
             device_pixel_ratio: 1.0,
+            screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
             window_context: None,
             frames: Default::default(),
@@ -3399,6 +3403,16 @@ fn css_color(c: Color) -> String {
     format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, c.a as f32 / 255.0)
 }
 
+rabbithole_tls::thread_local! {
+    static MEDIA_SCREEN: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The display size (CSS px) that `device-width` measures; the top-level
+/// viewport stands for it when unknown.
+pub(crate) fn set_media_screen_size(size: Option<(f32, f32)>) {
+    MEDIA_SCREEN.with(|s| s.set(size));
+}
+
 fn media_env(viewport: Viewport, scripting: bool) -> MediaEnv {
     MediaEnv { width: viewport.width, height: viewport.height, screen: true, scripting }
 }
@@ -3410,7 +3424,7 @@ fn page_media_env(page: &Page, scripting: bool, dpr: f32) -> MediaEnv {
     // Every frame depth shares the display's pixel ratio (`resolution`).
     rabbithole_css::media::set_device_pixel_ratio(dpr);
     if page.frame_depth == 0 {
-        rabbithole_css::media::set_device_size(Some((page.viewport.width, page.viewport.height)));
+        rabbithole_css::media::set_device_size(Some(MEDIA_SCREEN.with(|s| s.get()).unwrap_or((page.viewport.width, page.viewport.height))));
     }
     let mut env = media_env(page.viewport, scripting);
     if page.frame_depth > 0 {

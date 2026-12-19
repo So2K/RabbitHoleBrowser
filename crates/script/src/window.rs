@@ -827,22 +827,28 @@ fn this_screen(realm: &mut Realm, this: &Value) -> JsResult<()> {
     }
 }
 
-fn viewport_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+pub(crate) fn viewport_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(with_env(|env| env.fresh_viewport().0) as f64))
 }
 
-fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+pub(crate) fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
-fn screen_width(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
-    this_screen(realm, &this)?;
-    viewport_width(realm, this, a)
+/// `innerWidth` / `innerHeight` are integers (CSSOM View: the viewport
+/// size rounded); `visualViewport` keeps the fractional size.
+fn inner_size(v: f32) -> f64 {
+    f64::from(v).round()
 }
 
-fn screen_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
+fn screen_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     this_screen(realm, &this)?;
-    viewport_height(realm, this, a)
+    Ok(Value::Number(inner_size(with_env(|env| env.screen_size().unwrap_or_else(|| env.fresh_viewport()).0))))
+}
+
+fn screen_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    this_screen(realm, &this)?;
+    Ok(Value::Number(inner_size(with_env(|env| env.screen_size().unwrap_or_else(|| env.fresh_viewport()).1))))
 }
 
 fn screen_depth(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -881,12 +887,16 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
     o
 }
 
-fn win_inner_width(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
-    viewport_width(realm, this, a)
+fn win_inner_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().0))))
 }
 
-fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
-    viewport_height(realm, this, a)
+fn win_inner_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().1))))
+}
+
+fn win_device_pixel_ratio(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(f64::from(with_env(|env| env.device_pixel_ratio()))))
 }
 
 fn win_screen_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1714,7 +1724,7 @@ pub(crate) fn install(realm: &mut Realm) {
     replaceable_native(realm, "event", win_event);
     replaceable_native(realm, "origin", win_origin);
     realm.define_accessor(g, "isSecureContext", Some(win_is_secure), None, ACC);
-    replaceable_value(realm, "devicePixelRatio", Value::Number(1.0));
+    replaceable_native(realm, "devicePixelRatio", win_device_pixel_ratio);
     realm.define_property(g, "name", Value::str(""), ALL);
     realm.define_property(g, "status", Value::str(""), ALL);
     readonly_value(realm, "closed", Value::Bool(false));
