@@ -238,6 +238,7 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.user_activation.encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -263,9 +264,12 @@ impl Decode for Request {
             referrer_policy: ReferrerPolicy::decode(r)?,
             cache: CacheMode::decode(r)?,
             priority: Option::<Priority>::decode(r)?,
+            user_activation: bool::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
             cancel: None,
+            metadata_dest: None,
+            metadata_mode: None,
         };
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate
