@@ -107,11 +107,20 @@ mod tests {
         let b = share("let x;");
         assert!(!Arc::ptr_eq(&a, &b));
         let text: String = "x".repeat(MIN_LEN + 5);
-        let before = live();
         let c = share(&text);
-        assert!(live() > before || !enabled());
+        // Other tests can release unrelated scripts between two live()
+        // calls. Track this exact allocation through insertion and trim.
+        let weak = Arc::downgrade(&c);
+        let key = (text.len(), hash(&text));
+        let tracked = || table().lock().unwrap_or_else(|e| e.into_inner())
+            .get(&key).is_some_and(|entries| entries.iter().any(|w| w.ptr_eq(&weak)));
+        assert_eq!(tracked(), enabled());
         drop(c);
+        assert!(weak.upgrade().is_none());
+        trim();
+        assert!(!tracked());
         let d = share(&text);
+        assert!(!weak.ptr_eq(&Arc::downgrade(&d)));
         assert_eq!(&*d, text.as_str());
     }
 }
