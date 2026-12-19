@@ -178,6 +178,11 @@ impl<'a> Builder<'a> {
                     scan.events.push(ev);
                 }
             }
+            // What a style-contained element holds cannot change its scope's
+            // counters.
+            if !is_creator && (style.contain_style || style.container_size || style.container_inline) {
+                return true;
+            }
             for which in [PseudoElement::Before] {
                 if let Some(ps) = pseudo_style(scan.b.ctx.styles, node, which) {
                     if ps.display != Display::None && matches!(ps.content, Content::Items(_)) {

@@ -70,7 +70,7 @@ impl Counters {
         let mut set = parent.set.clone();
         if let Some(sib) = &parent.sibling {
             for &id in sib {
-                if !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier) {
+                if !set.contains(&id) && !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier) {
                     set.push(id);
                 }
             }

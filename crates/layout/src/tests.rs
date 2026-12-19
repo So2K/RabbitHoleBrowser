@@ -709,6 +709,23 @@ fn style_containment_scopes_counters_of_descendants() {
 }
 
 #[test]
+fn style_containment_pseudo_elements_nest_a_new_counter() {
+    let html = "<div></div>";
+    let fx = Fixture::new(html, "div{contain:style;counter-increment:n} div::before,div::after{content:counters(n,'.') ' '} div::after{counter-increment:n 2}");
+    let t = fx.layout();
+    assert_eq!(text_of(&fx.find(&t, "div")[0]), "1 1.2 ");
+}
+
+#[test]
+fn reversed_list_does_not_count_style_contained_items() {
+    let html = "<ol reversed><li>a</li><li>b</li><div style='contain:style'><li>x</li><li>y</li></div><li>c</li></ol>";
+    let fx = Fixture::new(html, "li{list-style:none} li::before{content:counter(list-item) ' '}");
+    let t = fx.layout();
+    let lis: Vec<String> = fx.find(&t, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(lis.join(","), "3 a,2 b,1 x,2 y,1 c", "{lis:?}");
+}
+
+#[test]
 fn style_containment_keeps_outer_counters_out_of_reach() {
     let html = "<div id=r style='counter-reset:n 9'></div><div id=c style='contain:style'><p></p></div>";
     let fx = Fixture::new(html, "p{counter-increment:n 5} p::after{content:counter(n)}");
