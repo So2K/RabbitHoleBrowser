@@ -452,6 +452,39 @@ fn frame_with(rx: &Received, pred: impl Fn(&Frame) -> bool) -> bool {
 /// A scrollable iframe document is reported as a scroll container, so a
 /// touch drag over it takes the content route.
 #[test]
+fn wheel_routing_only_advertises_user_scrollable_axes() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><style>section{width:200px;height:80px}section div{width:400px;height:200px}</style>\
+        <section style='overflow:hidden'><div></div></section>\
+        <section style='overflow-x:auto;overflow-y:hidden'><div></div></section>\
+        <section style='overflow-x:hidden;overflow-y:scroll'><div></div></section>\
+        <section style='overflow:auto'><div></div></section><div style='height:3000px'></div>");
+    let (_, FromContent::Frame(f)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame") else { unreachable!() };
+    for (y, x_scroll, y_scroll) in [(20., false, false), (100., true, false), (180., false, true), (260., true, true)] {
+        let over = |vertical| f.scroll_container_at_axis((20., y), (0., 0.), vertical);
+        assert_eq!((over(false), over(true)), (x_scroll, y_scroll), "y={y}");
+    }
+}
+
+#[test]
+fn wheel_routing_finds_the_outer_scroller_on_the_requested_axis() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><div id=outer style='width:250px;height:120px;overflow:auto'>\
+        <div id=rail style='overflow-x:auto;overflow-y:hidden;width:200px;height:100px'><div style='width:500px;height:500px'></div></div>\
+        <div style='height:800px'></div></div><div style='height:3000px'></div>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollTop=7; document.getElementById('rail').scrollTop"), 7.);
+    let movement = |dx, dy| h.send(ToContent::TouchScroll { x: 20., y: 20., dx, dy });
+    movement(31., 0.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollLeft"), 31.);
+    movement(0., 19.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('outer').scrollTop"), 19.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollTop"), 7.);
+}
+
+#[test]
 fn scrollable_frame_is_a_touch_scroll_container() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);

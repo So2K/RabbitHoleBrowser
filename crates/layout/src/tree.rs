@@ -241,6 +241,9 @@ pub struct ScrollInfo {
     pub content_height: f32,
     /// Current offset applied.
     pub offset: (f32, f32),
+    /// Axes open to user input. An axis with hidden overflow can have a
+    /// nonzero offset from script, which a gesture must leave alone.
+    pub user_axes: (bool, bool),
 }
 
 /// `LayoutBox::flex_baselines` before the box is laid out as a flex
@@ -767,10 +770,34 @@ impl LayoutBox {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
-    /// A scroll container that users can scroll (not `overflow: hidden`).
-    pub fn user_scrollable(&self) -> bool {
+    /// CSS overflow permissions for wheel, keyboard and touch input.
+    /// The caller still needs to check how much the content overflows.
+    pub fn user_scroll_axes(&self) -> (bool, bool) {
         use rabbithole_style::Overflow::{Auto, Scroll};
-        self.scroll_container && (matches!(self.style.overflow_x, Auto | Scroll) || matches!(self.style.overflow_y, Auto | Scroll))
+        (self.scroll_container && matches!(self.style.overflow_x, Auto | Scroll),
+         self.scroll_container && matches!(self.style.overflow_y, Auto | Scroll))
+    }
+
+    pub fn user_scrollable(&self) -> bool {
+        let (x, y) = self.user_scroll_axes();
+        x || y
+    }
+
+    fn user_scroll_info(&self, node: NodeId, axes: (bool, bool)) -> Option<ScrollInfo> {
+        let (x, y) = self.user_scroll_axes();
+        if !(axes.0 && x || axes.1 && y) { return None; }
+        let pr = self.padding_rect();
+        if !(axes.0 && x && self.scroll_width > pr.w + 0.5 || axes.1 && y && self.scroll_height > pr.h + 0.5) {
+            return None;
+        }
+        Some(ScrollInfo {
+            node,
+            viewport: pr,
+            content_width: self.scroll_width.max(pr.w),
+            content_height: self.scroll_height.max(pr.h),
+            offset: self.scroll_offset,
+            user_axes: (x, y),
+        })
     }
 
     fn overflow_contains(&self, x: f32, y: f32) -> bool {
@@ -1860,31 +1887,26 @@ impl LayoutTree {
     /// boxes inside a fixed box are laid out in the viewport, so they are
     /// tested against `view`, which does not move when the page scrolls.
     pub fn scroll_container_at_view(&self, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
-        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+        self.scroll_container_at_axes(doc, view, (true, true))
+    }
+
+    fn scroll_container_at_axes(&self, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
+        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
             let (x, y) = if b.fixed { view } else { p };
             if !b.overflow_contains(x, y) {
                 return None;
             }
             for c in b.children.iter().rev() {
-                if let Some(s) = walk(c, (x, y), view) {
+                if let Some(s) = walk(c, (x, y), view, axes) {
                     return Some(s);
                 }
             }
-            if b.user_scrollable() && b.rect.contains(x, y) {
-                let pr = b.padding_rect();
-                if b.scroll_height > pr.h + 0.5 || b.scroll_width > pr.w + 0.5 {
-                    return Some(ScrollInfo {
-                        node: b.node?,
-                        viewport: pr,
-                        content_width: b.scroll_width.max(pr.w),
-                        content_height: b.scroll_height.max(pr.h),
-                        offset: b.scroll_offset,
-                    });
-                }
+            if b.scroll_container && b.rect.contains(x, y) {
+                return b.user_scroll_info(b.node?, axes);
             }
             None
         }
-        walk(&self.root, doc, view)
+        walk(&self.root, doc, view, axes)
     }
 
     /// The scroll container a touch at `view` (viewport coordinates; `doc`
@@ -1894,24 +1916,19 @@ impl LayoutTree {
     /// respects stacking (z-index of fixed boxes, `pointer-events`), so a
     /// container painted under another box is not picked.
     pub fn scroll_container_under(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32)) -> Option<ScrollInfo> {
+        self.scroll_container_under_axes(document, doc, view, (true, true))
+    }
+
+    /// Find a scroller for the requested axes. A horizontal rail must not
+    /// intercept a vertical gesture intended for its scrollable ancestor.
+    pub fn scroll_container_under_axes(&self, document: &rabbithole_dom::Document, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
         let page_scroll = (doc.0 - view.0, doc.1 - view.1);
         let Some(mut node) = self.node_at_with_scroll_opts(view.0, view.1, page_scroll, true) else {
-            return self.scroll_container_at_view(doc, view);
+            return self.scroll_container_at_axes(doc, view, axes);
         };
         loop {
-            if let Some(b) = self.box_of(document, node) {
-                if b.user_scrollable() {
-                    let pr = b.padding_rect();
-                    if b.scroll_height > pr.h + 0.5 || b.scroll_width > pr.w + 0.5 {
-                        return Some(ScrollInfo {
-                            node,
-                            viewport: pr,
-                            content_width: b.scroll_width.max(pr.w),
-                            content_height: b.scroll_height.max(pr.h),
-                            offset: b.scroll_offset,
-                        });
-                    }
-                }
+            if let Some(info) = self.box_of(document, node).and_then(|b| b.user_scroll_info(node, axes)) {
+                return Some(info);
             }
             node = document.flat_parent(node)?;
         }

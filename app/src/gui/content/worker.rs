@@ -1093,7 +1093,7 @@ impl Worker {
         let doc = (x + self.scroll.0, y + self.scroll.1);
         let (scrolled, container) = match self.page.as_mut() {
             Some(page) => {
-                let container = page.layout.scroll_container_under(&page.doc, doc, (x, y)).map(|i| i.node);
+                let container = page.layout.scroll_container_under_axes(&page.doc, doc, (x, y), (dx != 0.0, dy != 0.0)).map(|i| i.node);
                 let moved = self.engine.scroll_at_view(page, doc, (x, y), dx, dy);
                 (moved, container)
             }
@@ -4978,7 +4978,10 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     let fixed = fixed || b.fixed;
     if b.scroll_container {
         let pr = b.padding_rect();
-        let (can_x, can_y) = (overflows(b.scroll_width, pr.w), overflows(b.scroll_height, pr.h));
+        // Clipping often gives a box large scroll dimensions. Only route
+        // gestures to axes that also accept user scrolling.
+        let (x, y) = b.user_scroll_axes();
+        let (can_x, can_y) = (x && overflows(b.scroll_width, pr.w), y && overflows(b.scroll_height, pr.h));
         if can_x || can_y {
             out.push((pr, fixed, can_x, can_y));
         }

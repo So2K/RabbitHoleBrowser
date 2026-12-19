@@ -704,7 +704,13 @@ impl App {
             // Inner scroll containers scroll on the content thread, and so
             // does the page when a script may cancel the wheel; otherwise
             // the page scrolls right here (passive listeners are told).
-            let over_container = self.tab().and_then(|t| t.frame.as_ref().map(|f| f.scroll_container_at(css, t.scroll))).unwrap_or(false);
+            let over_container = self.tab().is_some_and(|t| t.frame.as_ref().is_some_and(|f| {
+                if dx != 0.0 && dy != 0.0 {
+                    f.scroll_container_at(css, t.scroll)
+                } else {
+                    f.scroll_container_at_axis(css, t.scroll, dy != 0.0)
+                }
+            }));
             // The child gets the first chance to cancel the wheel or move an
             // inner container, regardless of listeners in the root document.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
