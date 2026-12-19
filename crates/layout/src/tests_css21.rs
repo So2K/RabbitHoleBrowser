@@ -1097,3 +1097,10 @@ fn wide_contents_of_a_spanning_cell_do_not_widen_declared_columns() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "a").w, 100.0, t);
 }
+
+#[test]
+fn calc_size_with_a_calc_basis_is_not_auto() {
+    let fx = Fx::new("<!DOCTYPE html><table id=t style='width:calc-size(calc(10px + 100%), size)'><tr><td></td></tr></table>", RESET);
+    let w = fx.styles.get(fx.doc.element_by_id("t").unwrap()).unwrap().width;
+    assert!(!w.is_auto(), "{w:?}");
+}

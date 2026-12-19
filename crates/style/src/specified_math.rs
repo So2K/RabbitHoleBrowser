@@ -264,7 +264,19 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
             CalcSizeSpec::Keyword("auto") if name.starts_with("max-") => return None,
             CalcSizeSpec::Keyword("content") if name != "flex-basis" => return None,
             CalcSizeSpec::Keyword(k) => k.to_string(),
-            CalcSizeSpec::Length(l) => l.clone().simplify_in(false).to_css_bare(),
+            CalcSizeSpec::Length(l) => {
+                // (A sum or product needs its `calc()`: a bare one is not a basis.)
+                let bare = l.clone().simplify_in(false).to_css_bare();
+                let single_function = bare.find('(').is_some_and(|i| {
+                    let mut depth = 0;
+                    let close = bare[i..].char_indices().find_map(|(k, c)| {
+                        depth += (c == '(') as i32 - (c == ')') as i32;
+                        (depth == 0).then_some(i + k)
+                    });
+                    i > 0 && bare[..i].chars().all(|c| c.is_ascii_alphabetic() || c == '-') && close == Some(bare.len() - 1)
+                });
+                if bare.contains(' ') && !single_function { format!("calc({bare})") } else { bare }
+            }
             CalcSizeSpec::Nested(e) => match &**e {
                 crate::values::Expr::CalcSize(inner) => css(&inner.0, &inner.1, name)?,
                 _ => return None,
@@ -401,6 +413,8 @@ mod tests {
         assert_eq!(v("height", "calc-size(min-content, size * 2)").as_deref(), Some("calc-size(min-content, 2 * size)"));
         assert_eq!(v("width", "calc-size(fit-content, 50% + size / 2)").as_deref(), Some("calc-size(fit-content, 50% + (0.5 * size))"));
         assert_eq!(v("width", "calc-size(calc-size(2in, 30px), 25em)").as_deref(), Some("calc-size(calc-size(192px, 30px), 25em)"));
+        assert_eq!(v("width", "calc-size(calc(10px + 100%), size)").as_deref(), Some("calc-size(calc(100% + 10px), size)"));
+        assert_eq!(v("width", "calc-size(min(10px, 5%), size)").as_deref(), Some("calc-size(min(10px, 5%), size)"));
         assert_eq!(specified_css("width", "calc-size(any, size)"), Some(None));
         assert_eq!(specified_css("max-width", "calc-size(auto, size)"), Some(None));
         assert_eq!(specified_css("margin-left", "calc-size(any, 10px)"), Some(None));
