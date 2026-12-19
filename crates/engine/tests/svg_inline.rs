@@ -153,6 +153,7 @@ fn an_animated_clip_path_updates_other_elements_paint_and_hits() {
     let at = |e: &mut Engine, p: &mut Page, x| eval(e, p, &format!("document.elementFromPoint({x},60).id"));
     assert_eq!(rgb(&e, &p, 20, 60), (255, 0, 0));
     assert_eq!(at(&mut e, &mut p, 20), "panel");
+    let before = p.incr.stats.clone();
     e.start -= Duration::from_secs(10);
     e.tick(&mut p);
     e.present(&mut p);
@@ -160,4 +161,9 @@ fn an_animated_clip_path_updates_other_elements_paint_and_hits() {
     assert_eq!(rgb(&e, &p, 120, 60), (255, 0, 0));
     assert_ne!(at(&mut e, &mut p, 20), "panel");
     assert_eq!(at(&mut e, &mut p, 120), "panel");
+    if std::env::var("RH_NO_PAINT_PATCH").as_deref() != Ok("1") {
+        assert_eq!(before.layout_full, p.incr.stats.layout_full);
+        assert_eq!(before.layout_incremental, p.incr.stats.layout_incremental);
+        assert!(p.incr.stats.display_lists > before.display_lists);
+    }
 }

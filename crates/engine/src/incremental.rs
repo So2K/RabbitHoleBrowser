@@ -1605,8 +1605,8 @@ fn collect_containers(
 /// `<svg>` drawing).
 /// An animation changed the style of `node`: when it is inside a rendered
 /// inline `<svg>`, draw that one again when the page is presented.
-/// Return whether the change is internal to a replaced image. The root
-/// itself can also affect the surrounding boxes.
+/// Return whether the node is inside a replaced image. Only the root
+/// can affect the surrounding boxes.
 pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
     if page.incr.inline_svgs.is_empty() || !in_svg(&page.doc, node) {
         return false;
@@ -1635,7 +1635,12 @@ pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
             incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
         }
     }
-    !addressable && node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
+    if addressable {
+        // Other boxes consuming the resource keep their positions but
+        // their painted outlines and hit-test clips need to be updated.
+        incr.invalidate_display_list();
+    }
+    node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
 }
 
 fn in_svg(doc: &Document, n: NodeId) -> bool {
