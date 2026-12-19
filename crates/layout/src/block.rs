@@ -2339,9 +2339,13 @@ impl<'a> Layouter<'a> {
         // `height` attributes (which also give the aspect ratio before the
         // image arrives, so loading causes no layout shift).
         // `object-view-box` makes the shown region the natural size.
+        // (`zoom` scales the natural size, and the size attributes.)
+        let zoom = style.effective_zoom;
+        let attr_size = (b.attr_size.0.map(|v| v * zoom), b.attr_size.1.map(|v| v * zoom));
         let natural = b.image.as_ref().filter(|i| !i.broken).map(|img| {
             let n = img.natural_size();
-            crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h))
+            let (w, h) = crate::background::object_view_box(style, n).map_or(n, |v| (v.w, v.h));
+            (w * zoom, h * zoom)
         });
         let fallback = if let Some(text) = b.text.as_deref().filter(|_| b.image.is_none()) {
             let font = self.ctx.fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
@@ -2351,7 +2355,7 @@ impl<'a> Layouter<'a> {
         } else {
             (0.0, 0.0)
         };
-        let (mut iw, mut ih) = natural.unwrap_or((b.attr_size.0.unwrap_or(fallback.0), b.attr_size.1.unwrap_or(fallback.1)));
+        let (mut iw, mut ih) = natural.unwrap_or((attr_size.0.unwrap_or(fallback.0), attr_size.1.unwrap_or(fallback.1)));
         // Size containment (CSS Sizing 4 §6): the natural size of the
         // contained axes is `contain-intrinsic-size` (0 for `none`), with
         // no natural aspect ratio.
@@ -2372,7 +2376,7 @@ impl<'a> Layouter<'a> {
         // is only a fallback size).
         // (A `<video>` without media has the same 300x150 fallback size.)
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
-        let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((b.attr_size.0.unwrap_or(0.0), b.attr_size.1.unwrap_or(0.0))) };
+        let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
         let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
         let css_ratio = style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
         // `auto <ratio>` prefers the natural ratio.

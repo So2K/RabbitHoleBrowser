@@ -34,7 +34,7 @@ pub fn parse_filter_value(v: &str) -> Option<Vec<FilterItem>> {
     }
     let toks = rabbithole_css::Tokenizer::tokenize(t);
     let comps = rabbithole_style::values::components(&toks);
-    let ctx = rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    let ctx = rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
     let ops = rabbithole_style::props::effects::parse_filter_list(&comps, rabbithole_gfx::Color::BLACK, &ctx)?;
     Some(
         ops.into_iter()

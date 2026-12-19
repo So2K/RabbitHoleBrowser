@@ -1704,6 +1704,76 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn zoom_multiplies_lengths_and_compounds_with_ancestors() {
+    let (doc, tree) = styled(
+        "<div id=a><p id=b>x</p></div><section>y</section>",
+        "div {zoom: 2; width: 50px; font-size: 10px; margin-left: 1em; border: 1px solid; letter-spacing: 3px} p {zoom: 150%; height: 4px}",
+    );
+    let a = style_of(&doc, &tree, "div");
+    assert_eq!((a.zoom, a.effective_zoom), (2.0, 2.0));
+    assert_eq!(a.width, Length::Px(100.0));
+    assert_eq!(a.font_size, 20.0);
+    assert_eq!(a.margin.left, Length::Px(20.0));
+    assert_eq!(a.border_width.left, 2.0);
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!((p.zoom, p.effective_zoom), (1.5, 3.0));
+    assert_eq!(p.height, Length::Px(12.0));
+    // Inherited lengths keep their unzoomed value across the boundary.
+    assert_eq!(p.font_size, 30.0);
+    assert_eq!(p.letter_spacing, 9.0);
+    let section = style_of(&doc, &tree, "section");
+    assert_eq!(section.effective_zoom, 1.0);
+}
+
+#[test]
+fn zoom_parsing_and_legacy_zero() {
+    for (value, zoom) in [("normal", 1.0), ("0", 1.0), ("0%", 1.0), ("2", 2.0), ("50%", 0.5), ("calc(1 + 1)", 2.0), ("-1", 1.0), ("auto", 1.0)] {
+        let (doc, tree) = styled("<div>x</div>", &format!("div {{zoom: {value}}}"));
+        assert_eq!(style_of(&doc, &tree, "div").zoom, zoom, "zoom: {value}");
+    }
+}
+
+#[test]
+fn zoom_scales_rem_viewport_and_border_keywords() {
+    let (doc, tree) = styled("<div>x</div>", "html {font-size: 10px} div {zoom: 2; width: 2rem; height: 10vh; border: thick solid}");
+    let d = style_of(&doc, &tree, "div");
+    assert_eq!(d.width, Length::Px(40.0));
+    assert_eq!(d.border_width.top, 10.0);
+    assert!(matches!(d.height, Length::Px(h) if h > 0.0));
+}
+
+#[test]
+fn zoomed_elements_zoom_their_initial_widths_and_keep_zoom_through_all_initial() {
+    let (doc, tree) = styled(
+        "<div id=a>x</div><p>y</p>",
+        "div {zoom: 10; border-style: solid} p {zoom: 2; all: initial}",
+    );
+    assert_eq!(style_of(&doc, &tree, "div").border_width.top, 30.0);
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!(p.effective_zoom, 2.0);
+    assert_eq!(p.font_size, 32.0);
+}
+
+#[test]
+fn explicit_inherit_across_zoom_scales_grid_tracks_and_intrinsic_sizes() {
+    let (doc, tree) = styled(
+        "<div id=a><p>x</p></div>",
+        "div {grid-auto-columns: 10px; contain-intrinsic-width: 10px} p {zoom: 2; grid-auto-columns: inherit; contain-intrinsic-width: inherit}",
+    );
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!(p.contain_intrinsic_width, Some(20.0));
+    assert!(matches!(p.grid_auto_columns.as_slice(), [TrackSize::Length(Length::Px(v))] if *v == 20.0));
+    let _ = doc;
+}
+
+#[test]
+fn explicit_inherit_across_zoom_keeps_the_unzoomed_length() {
+    let (doc, tree) = styled("<div id=a><p>x</p></div>", "div {width: 50px} p {zoom: 2; width: inherit}");
+    assert_eq!(style_of(&doc, &tree, "p").width, Length::Px(100.0));
+    let _ = doc;
+}
+
+#[test]
 fn font_family_keeps_generics_for_computed_serialization() {
     let s = one("font-family: Helvetica, 'serif', sans-serif, cursive");
     assert_eq!(s.font_family_list, vec!["Helvetica".to_string(), "\"serif\"".to_string()]);

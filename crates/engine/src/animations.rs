@@ -129,6 +129,7 @@ enum Prop {
     TextIndent,
     FlexGrow,
     FlexShrink,
+    Zoom,
     BorderTopLeftRadius,
     BorderTopRightRadius,
     BorderBottomRightRadius,
@@ -570,6 +571,7 @@ const ALL: &[Prop] = &[
     Prop::TextIndent,
     Prop::FlexGrow,
     Prop::FlexShrink,
+    Prop::Zoom,
     Prop::BorderTopLeftRadius,
     Prop::BorderTopRightRadius,
     Prop::BorderBottomRightRadius,
@@ -711,6 +713,7 @@ impl Prop {
             Prop::WordSpacing => "word-spacing",
             Prop::TextIndent => "text-indent",
             Prop::FlexGrow => "flex-grow",
+            Prop::Zoom => "zoom",
             Prop::FlexShrink => "flex-shrink",
             Prop::BorderTopLeftRadius => "border-top-left-radius",
             Prop::BorderTopRightRadius => "border-top-right-radius",
@@ -1264,6 +1267,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         WordSpacing => Val::F(s.word_spacing),
         TextIndent => Val::Indent(s.text_indent, s.text_indent_flags),
         FlexGrow => Val::F(s.flex_grow),
+        Zoom => Val::F(s.zoom),
         FlexShrink => Val::F(s.flex_shrink),
         BorderTopLeftRadius => Val::Radius(s.border_radii[0]),
         BorderTopRightRadius => Val::Radius(s.border_radii[1]),
@@ -1619,6 +1623,9 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.text_indent_flags = *flags;
         }
         (FlexGrow, Val::F(g)) => s.flex_grow = g.max(0.0),
+        // (Only the reported number: the lengths were computed at the
+        // cascaded zoom.)
+        (Zoom, Val::F(z)) => s.zoom = if *z <= 0.0 { 1.0 } else { *z },
         (Svg(i), Val::Svg(v)) => svg_set(s, i as usize, v),
         (MaskImage, Val::Imgs(v)) => {
             // One layer per image: existing layers keep their other values.

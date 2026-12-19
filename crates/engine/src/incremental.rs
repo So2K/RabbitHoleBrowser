@@ -1420,10 +1420,11 @@ fn collect_containers(
     // `ch`, `ex` and `ic` come in em: container queries want px.
     let units = |s: &rabbithole_style::ComputedStyle| {
         let (ch, ex, ic) = rabbithole_style::values::font_units(s);
-        (ch * s.font_size, ex * s.font_size, ic * s.font_size, 0.7 * s.font_size, s.line_height_px())
+        let z = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
+        ((ch * s.font_size) / z, (ex * s.font_size) / z, (ic * s.font_size) / z, 0.7 * s.font_size / z, s.line_height_px() / z)
     };
     let (root_fs, root_units) = match root_style {
-        Some(s) => (s.font_size, units(s)),
+        Some(s) => (s.unzoomed_font_size(), units(s)),
         None => (16.0, (8.0, 8.0, 16.0, 11.2, 18.0)),
     };
     while let Some(b) = stack.pop() {
@@ -1446,6 +1447,10 @@ fn collect_containers(
                 if !s.container_size {
                     if s.writing_mode.is_vertical() { width = 0.0 } else { height = 0.0 }
                 }
+                // (Queries compare unzoomed lengths: the container's `zoom` is divided out.)
+                let zoom = if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 };
+                width /= zoom;
+                height /= zoom;
                 let (ch, ex, ic, cap, lh) = units(s);
                 let scroll_state = s.container_scroll_state.then(|| {
                     use rabbithole_style::{Direction, WritingMode};
@@ -1474,7 +1479,7 @@ fn collect_containers(
                     both_axes: s.container_size,
                     vertical: s.writing_mode.is_vertical(),
                     names: s.container_names.as_deref().cloned().unwrap_or_default(),
-                    font_size: s.font_size,
+                    font_size: s.font_size / zoom,
                     no_size: !s.container_inline || table_like,
                     ex,
                     ch,

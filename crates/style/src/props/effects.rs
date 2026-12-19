@@ -330,12 +330,18 @@ fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Opt
                 for (i, v) in m.iter_mut().enumerate() {
                     *v = num(i)?;
                 }
+                // (The translation is in px: zoomed.)
+                m[4] *= ctx.zoom;
+                m[5] *= ctx.zoom;
                 TransformOp::Matrix(m)
             }
             ("matrix3d", 16) => {
                 let mut m = [0.0; 16];
                 for (i, v) in m.iter_mut().enumerate() {
                     *v = num(i)?;
+                }
+                for t in &mut m[12..15] {
+                    *t *= ctx.zoom;
                 }
                 TransformOp::Matrix3d(Box::new(m))
             }
@@ -504,9 +510,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                         "dotted" => ostyle = Some(BorderStyle::Dotted),
                         "double" => ostyle = Some(BorderStyle::Double),
                         "invert" => col = Some(None),
-                        "thin" => width = Some(1.0),
-                        "medium" => width = Some(3.0),
-                        "thick" => width = Some(5.0),
+                        "thin" => width = Some(1.0 * ctx.zoom),
+                        "medium" => width = Some(3.0 * ctx.zoom),
+                        "thick" => width = Some(5.0 * ctx.zoom),
                         _ => {
                             if let Some(cc) = color(c, current) {
                                 col = Some(Some(cc));
@@ -532,9 +538,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "outline-width" => {
             let w = match values::ident(c0).as_deref() {
-                Some("thin") => Some(1.0),
-                Some("medium") => Some(3.0),
-                Some("thick") => Some(5.0),
+                Some("thin") => Some(1.0 * ctx.zoom),
+                Some("medium") => Some(3.0 * ctx.zoom),
+                Some("thick") => Some(5.0 * ctx.zoom),
                 Some(_) => None,
                 None => super::px(c0, ctx),
             };
