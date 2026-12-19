@@ -393,3 +393,32 @@ fn paused_mse_video_shows_first_picture_and_follows_seeks() {
         }
     }
 }
+
+#[test]
+fn seek_during_video_receive_preserves_the_new_key_frame() {
+    // Change generation after run_video has read it but before it receives
+    // a packet, without relying on thread scheduling or a platform decoder.
+    struct DecoderOnSeek(Arc<Shared>, Arc<Mutex<Vec<f64>>>);
+
+    impl crate::video::VideoDecoder for DecoderOnSeek {
+        fn flush(&mut self) {
+            self.0.seek_gen.store(1, Ordering::SeqCst);
+        }
+        fn decode(&mut self, _: &[u8], pts: f64) -> Vec<VideoFrame> {
+            self.1.lock().unwrap().push(pts);
+            Vec::new()
+        }
+    }
+
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let decoded = Arc::new(Mutex::new(Vec::new()));
+    let decoder = Box::new(DecoderOnSeek(shared.clone(), decoded.clone()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (gen, key, pts) in [(1, true, 0.0), (0, true, 5.0), (1, false, 0.04)] {
+        tx.send(VideoInput::Packet(VPacket { pts, dts: pts, key, data: Arc::from([]), gen, config: 0, new_cfg: None })).unwrap();
+    }
+    drop(tx);
+    run_video(&shared, rx, None, decoder, (String::new(), Vec::new()));
+    assert_eq!(*decoded.lock().unwrap(), vec![0.0, 0.04]);
+}
