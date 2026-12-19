@@ -1344,7 +1344,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         let parts = rabbithole_style::values::components(tokens);
-        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none"] };
+        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
         let max = if name == "overscroll-behavior" { 2 } else { 1 };
         if parts.is_empty() || parts.len() > max {
             return None;
