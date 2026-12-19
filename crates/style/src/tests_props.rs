@@ -2159,3 +2159,19 @@ fn outline_offset_snaps_its_magnitude_and_keeps_the_sign() {
     assert_eq!(one("outline-offset: -2.75px").outline_offset, -2.0);
     assert_eq!(one("outline-offset: 0px").outline_offset, 0.0);
 }
+
+#[test]
+fn text_emphasis_position_invalid_value_leaves_auto_alone() {
+    assert!(one("text-emphasis-position: auto").text_emphasis_auto);
+    assert!(!one("text-emphasis-position: under").text_emphasis_auto);
+    // An invalid value is ignored: nothing, not even `auto`, changes.
+    assert!(one("text-emphasis-position: 0px").text_emphasis_auto);
+}
+
+#[test]
+fn text_decoration_thickness_percentage_stays_a_percentage() {
+    let s = one("font-size: 20px; text-decoration-thickness: 10%");
+    assert_eq!(s.text_decoration_thickness, Some(2.0));
+    assert_eq!(s.text_decoration_thickness_pct, Some(10.0));
+    assert_eq!(one("text-decoration-thickness: 3px").text_decoration_thickness_pct, None);
+}

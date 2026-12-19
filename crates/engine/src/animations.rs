@@ -1620,7 +1620,10 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
         (TextUnderlineOffset, Val::Uo(v, _)) => s.text_underline_offset = *v,
         (TextDecorationInset, Val::Ins(p, auto)) => (s.text_decoration_inset, s.text_decoration_inset_auto) = (*p, *auto),
-        (TextDecorationThickness, Val::Thick(v, f)) => (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f),
+        (TextDecorationThickness, Val::Thick(v, f)) => {
+            (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f);
+            s.text_decoration_thickness_pct = None;
+        }
         (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
         (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
         (TransformOrigin, Val::Origin(p, z)) => {

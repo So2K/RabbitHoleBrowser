@@ -3623,6 +3623,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.text_decoration_style = from.text_decoration_style;
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "text-underline-offset" => to.text_underline_offset = from.text_underline_offset,
         "text-emphasis" => {
@@ -4004,6 +4005,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-decoration-thickness" => {
             to.text_decoration_thickness = from.text_decoration_thickness;
             to.text_decoration_thickness_from_font = from.text_decoration_thickness_from_font;
+            to.text_decoration_thickness_pct = from.text_decoration_thickness_pct;
         }
         "direction" => to.direction = from.direction,
         "writing-mode" | "-webkit-writing-mode" => {

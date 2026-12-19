@@ -175,6 +175,8 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             }
             if s.text_decoration_thickness_from_font {
                 parts.push("from-font".into());
+            } else if let Some(p) = s.text_decoration_thickness_pct {
+                parts.push(format!("{}%", super::fmt_num(p)));
             } else if let Some(t) = s.text_decoration_thickness {
                 parts.push(super::px(t));
             }
@@ -185,6 +187,8 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         }
         "text-decoration-thickness" => if s.text_decoration_thickness_from_font {
             "from-font".into()
+        } else if let Some(p) = s.text_decoration_thickness_pct {
+            format!("{}%", super::fmt_num(p))
         } else {
             s.text_decoration_thickness.map_or_else(|| "auto".into(), super::px)
         },

@@ -2698,6 +2698,9 @@ pub struct ComputedStyle {
     pub text_decoration_thickness: Option<f32>,
     /// `text-decoration-thickness: from-font`.
     pub text_decoration_thickness_from_font: bool,
+    /// The percentage `text-decoration-thickness` was specified as (the
+    /// computed value keeps it; the field above holds the resolved length).
+    pub text_decoration_thickness_pct: Option<f32>,
     /// `text-decoration-inset` (start, end; not inherited). Percentages
     /// are kept as `Length::Percent` of the decorating box's font size.
     pub text_decoration_inset: (Length, Length),
@@ -3151,6 +3154,7 @@ impl ComputedStyle {
             text_decoration_style: TextDecorationStyle::Solid,
             text_decoration_thickness: None,
             text_decoration_thickness_from_font: false,
+            text_decoration_thickness_pct: None,
             text_decoration_inset: (Length::ZERO, Length::ZERO),
             text_underline_offset: UnderlineOffset::Auto,
             text_emphasis_style: EmphasisStyle::None,
