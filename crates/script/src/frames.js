@@ -626,32 +626,7 @@
   }
   const codec = { serialize, deserialize, pack, windowMessageTransfer, offscreen: new WeakSet(), isPort: () => false, platform: [], transferables: [] };
   Object.defineProperty(g, '__rhClone', { value: codec, configurable: true });
-  // Serializable geometry platform objects.
-  {
-    const MATRIX = ['m11', 'm12', 'm13', 'm14', 'm21', 'm22', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm41', 'm42', 'm43', 'm44'];
-    const geometry = [
-      ['DOMMatrix', MATRIX], ['DOMMatrixReadOnly', MATRIX],
-      ['DOMPoint', ['x', 'y', 'z', 'w']], ['DOMPointReadOnly', ['x', 'y', 'z', 'w']],
-      ['DOMRect', ['x', 'y', 'width', 'height']], ['DOMRectReadOnly', ['x', 'y', 'width', 'height']],
-    ];
-    for (const [kind, fields] of geometry) {
-      const matrix = fields === MATRIX;
-      codec.platform.push({
-        kind,
-        encode: (v) => {
-          const C = g[kind];
-          if (typeof C !== 'function' || !(v instanceof C)) return null;
-          const r = fields.map((f) => v[f]);
-          return matrix ? { is2D: v.is2D, v: r } : { v: r };
-        },
-        decode: (r) => {
-          const C = g[kind];
-          if (!matrix) return new C(...r.v);
-          return new C(r.is2D ? [r.v[0], r.v[1], r.v[4], r.v[5], r.v[12], r.v[13]] : r.v);
-        },
-      });
-    }
-  }
+  // (Geometry objects register their serialization in prelude.js.)
 
   // structuredClone with the same algorithm as postMessage.
   Object.defineProperty(g, 'structuredClone', {
