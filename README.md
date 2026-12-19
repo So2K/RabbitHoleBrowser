@@ -128,10 +128,9 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Deliberate trade-offs of this phase
 
-- **CPU rasterization only.** It is easier to debug, deterministic, and
-  pixel-exact against WPT reftests. GPU compositing (textured layers through
-  OpenGL/GLES, with the software rasterizer kept for page pixels) is the next
-  phase.
+- **CPU rasterization.** The CPU paints the page tiles. Android uses the GPU
+  by default to compose those tiles, layers and animations. Desktop GPU
+  compositing is opt-in.
 - **Baseline JITs only, no optimizing tier.** The JavaScript JIT targets x86-64
   and AArch64, the WebAssembly compiler x86-64. Correctness comes first; an
   optimizing tier follows the security work, because every new tier is also new

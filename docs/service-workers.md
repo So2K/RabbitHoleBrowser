@@ -1,6 +1,6 @@
 # Service workers: lifecycle, memory cache and controlled navigation
 
-RabbitHole runs classic service-worker scripts in separate JavaScript worker
+RabbitHole runs classic and module service workers in separate JavaScript
 realms. Registration fetches and evaluates the script before resolving; it does
 not manufacture an active worker. `install` and `activate` dispatch real
 `ExtendableEvent` objects, and `waitUntil()` delays lifecycle transitions.
@@ -24,15 +24,19 @@ a client, unless the new script calls `skipWaiting()`.
 The registry belongs to an `Engine` and survives document navigation within that
 engine. It is currently memory-only: it does not survive process shutdown, share
 registrations across independent engines, or wake a worker without a live engine
-being ticked. Worker termination/restart and update checks for imported scripts
-are future work. Only classic scripts are supported. Module scripts, messaging,
-client enumeration and navigation preload are unfinished; unsupported exposed
-operations reject explicitly.
+being ticked. Module service workers load static imports and reject
+`importScripts()` with a `TypeError`. For classic scripts, the update check
+compares the recorded sources of imported scripts as well as the main script.
+A failed import check alone does not trigger an update. Worker restart and
+navigation preload remain open.
 
 ## Controlled-document fetch interception
 
-`window.fetch()` from a controlled HTTP(S) document dispatches a real
-`FetchEvent` in its active service worker. `respondWith()` must be called once,
+A controlled HTTP(S) document sends `window.fetch()` and `XMLHttpRequest`
+requests through its active service worker. Interception also covers worker
+script loads and requests from controlled dedicated workers, including
+`fetch()`, asynchronous and synchronous XHR, and `importScripts()`.
+The service worker receives a `FetchEvent`. `respondWith()` must be called once,
 synchronously during dispatch, and stops later listeners from handling that
 event. Its promise can settle asynchronously with a `Response`, including one
 returned by `caches.match()`. Status, status text, headers, response type and body
@@ -100,17 +104,17 @@ signal. Generation checks discard stale loader results, while the previous page
 and client remain until a new page commits. Already launched HTTP/resource loads
 are not physically interrupted. Worker callbacks retain the existing JavaScript
 watchdog and can occupy the content thread; the UI thread stays independent.
-Intercepted responses and downloads are buffered; network reads retain the
+Navigation responses and downloads are buffered; network reads retain the
 fetcher's body limit. Synthetic responses in transit have no separate quota;
 Cache Storage writes enforce the data budgets described below.
 
 Navigation interception starts only when the initial URL has an active matching
 registration. An initially uncontrolled navigation keeps the existing loader,
-including a redirect into a registered scope. POST, frames, generic
-image/style/script loaders, XHR and dedicated/shared-worker fetches are outside
-this scope. Opaque navigation responses and opaque redirects are rejected.
+including a redirect into a registered scope. POST navigations, frame
+navigations and generic image, style and script loaders remain outside this
+scope. Opaque navigation responses and opaque redirects are rejected.
 Unresolved explicit event lifetime promises do not yet have a user-agent lifetime
-cap. Module workers, disk persistence and broader offline behavior remain open.
+cap. Disk persistence and broader offline behavior remain open.
 
 ## Cache Storage
 

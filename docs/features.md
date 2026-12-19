@@ -56,10 +56,10 @@ under [known limitations](../README.md#known-limitations).
   arrays, structs, integers and screen-space derivatives. See
   [supported operations, limits and the evidence for each](webgl.md); these
   are rendering subsets, not full WebGL conformance.
-- Service Worker lifecycle: classic scripts run in an isolated worker realm,
+- Classic and module service workers run in isolated worker realms,
   with installation/activation, `waitUntil`, updates, `skipWaiting` and
   `clients.claim`. Registrations and origin-scoped Cache API data live in memory
-  within an engine instance. Controlled documents' `window.fetch()` requests
+  within an engine instance. Controlled documents' Fetch and XHR requests
   dispatch `FetchEvent` and can receive real responses through `respondWith`,
   including Cache API matches and worker-initiated network fetches. Initially
   controlled top-level GET HTTP(S) navigation also works through `Engine::load`

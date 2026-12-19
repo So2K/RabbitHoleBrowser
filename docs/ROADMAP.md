@@ -91,15 +91,15 @@ commands must keep reporting errors until implemented.
 
 ### Service Worker lifecycle, memory cache and controlled navigation
 
-Classic Service Worker scripts now execute in isolated worker realms, with
+Classic and module service workers execute in isolated realms, with
 registration, install/activate lifetimes, rejected-install handling, updates,
 waiting workers, `skipWaiting`, `clients.claim` and controller notifications.
 Origin-scoped Cache API entries hold actual response bytes and shared storage
 within an engine instance. This state survives document changes in that
 instance, but does not survive engine shutdown or share state across independent
-engines. Controlled documents' `window.fetch()` now dispatches `FetchEvent`,
-supports asynchronous `respondWith()` responses and network fallback, and can
-receive cached bytes without a network request. Worker-initiated fetches go
+engines. Controlled documents' Fetch and XHR requests and controlled dedicated
+worker requests dispatch `FetchEvent`. The handler can return a cached
+response with `respondWith()`. Fetches initiated by the service worker go
 directly to the network, avoiding recursive interception. Initially controlled
 top-level GET HTTP(S) navigation now also works in `Engine::load()` and the
 asynchronous GUI, including cached HTML with a stopped server in the same Engine.
@@ -119,8 +119,8 @@ tests, plus interception for POST, frames and other resource loaders. Initially 
 existing loader, including redirects into a registered scope. Registrations and
 Cache Storage remain memory-only within one Engine and are not shared across
 independent tabs; the separate HTTP cache's disk storage does not persist Service
-Worker state. Module Service Workers, messaging, client enumeration, navigation
-preload and physical cancellation of existing HTTP transport also remain open.
+Worker state. Navigation preload and physical cancellation of existing HTTP
+transport also remain open.
 
 ### MCP reading
 
