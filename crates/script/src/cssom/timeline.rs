@@ -8,7 +8,7 @@ use rabbithole_css::Token;
 use rabbithole_style::props::timeline as t;
 use rabbithole_style::values::{self, components, ident, is_ident, split_commas, LengthContext};
 
-const PROBE: LengthContext = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 };
+const PROBE: LengthContext = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 };
 
 /// The longhands of `animation` in serialization order of the shorthand.
 const ANIMATION: [&str; 11] = [

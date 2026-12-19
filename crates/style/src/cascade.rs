@@ -1947,7 +1947,7 @@ fn apply_declarations(
     let lh = if !uses_lh {
         0.0
     } else {
-        let probe_ctx = LengthContext { font_size: style.font_size, ch, ex, ic, ..parent_ctx };
+        let probe_ctx = LengthContext { zoom: 1.0, font_size: style.font_size, ch, ex, ic, ..parent_ctx };
         for (matched, value) in &resolved {
             if matched.decl.name == "line-height" {
                 let ctx = ApplyCtx { len: probe_ctx, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
@@ -6184,7 +6184,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         return Some(props::gaps::valid(name, &values::components(value)));
     }
     if props::timeline::property(name) {
-        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::timeline::valid(name, &values::components(value), &ctx));
     }
     if let Some(value) = props::keyword_props::view_transition_value(name, &values::components(value)) {
