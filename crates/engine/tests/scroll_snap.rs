@@ -69,3 +69,14 @@ fn a_mandatory_container_snaps_again_when_its_slides_move() {
     engine.flush_display_list(&mut page);
     assert_eq!(eval(&engine, &mut page, "String(document.getElementById('port').scrollTop)"), "80");
 }
+
+#[test]
+fn a_re_snap_that_lays_out_again_does_not_recurse() {
+    let (engine, mut page) = load(r#"
+        <style>div{position:absolute;margin:0} #sc{width:400px;height:350px;overflow:scroll;scroll-snap-type:both mandatory} #space{width:1000px;height:1000px} #t{width:200px;height:200px;left:300px;top:300px}</style>
+        <div id=sc><div id=space></div><div id=t></div></div>"#);
+    eval(&engine, &mut page, "sc.style.writingMode='vertical-rl'; t.style.scrollSnapAlign='end start'; t.style.left='-315px'; 1");
+    engine.flush_display_list(&mut page);
+    eval(&engine, &mut page, "sc.scrollTo(-500, 0); 1");
+    engine.flush_display_list(&mut page);
+}

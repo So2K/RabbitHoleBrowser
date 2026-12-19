@@ -2197,6 +2197,8 @@ pub struct Page {
     pub scroll_anchored: bool,
     /// Layout count and snap signatures at the last re-snap check.
     pub(crate) snap_layouts: u64,
+    /// A re-snap is running (its own scrolls lay out again).
+    pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
     pub(crate) scroll_by: bool,
     pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
@@ -2649,6 +2651,7 @@ impl Engine {
             requested_scroll: None,
             scroll_anchored: false,
             snap_layouts: 0,
+            snapping: false,
             scroll_by: false,
             snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),

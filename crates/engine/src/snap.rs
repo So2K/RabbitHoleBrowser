@@ -145,6 +145,17 @@ impl crate::Engine {
     /// offset moves to the closest new snap position. Scrolling alone does
     /// not change snap positions, so a user scroll is never pulled back.
     pub(crate) fn resnap_after_layout(&self, page: &mut Page) {
+        // Moving a container lays out again, which comes back here.
+        if page.snapping {
+            return;
+        }
+        page.snapping = true;
+        self.resnap_containers(page);
+        page.snapping = false;
+        page.snap_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+    }
+
+    fn resnap_containers(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
         if page.snap_layouts == layouts {
             return;
