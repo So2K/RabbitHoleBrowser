@@ -3340,3 +3340,52 @@ fn disclosure_marker_and_extended_counter_follow_the_writing_mode() {
     let markers: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
     assert_eq!(markers, ["[▸]", "[◂]", "[▾]", "[▴]"]);
 }
+
+#[test]
+fn negative_overflow_is_measured_from_the_start_edges_of_the_layout_axes() {
+    // The asymmetric padding distinguishes both axes and both ends.
+    // The negative margins let the flex item shrink by 20px on its
+    // main axis. The other dimension still uses the full border box.
+    for (display, axes, expected) in [
+        ("flow-root", "writing-mode:vertical-rl", (204., 201.)),
+        ("grid", "writing-mode:vertical-lr;direction:rtl", (216., 208.)),
+        ("flex", "flex-wrap:wrap-reverse", (196., 208.)),
+        ("flex", "flex-flow:column-reverse wrap-reverse", (204., 188.)),
+        ("flex", "writing-mode:vertical-lr;flex-flow:row-reverse wrap-reverse", (204., 188.)),
+        ("flex", "writing-mode:vertical-rl;direction:rtl;flex-flow:column-reverse wrap-reverse", (196., 201.)),
+    ] {
+        for overflow in ["visible", "hidden", "clip", "auto"] {
+            let fx = Fixture::new("<div id=s><div id=i></div></div>", &format!(
+                "html,body{{margin:0}} #s{{display:{display};width:80px;height:80px;padding:1px 4px 8px 16px;
+                 overflow:{overflow};scrollbar-width:none;{axes}}} #i{{margin:-100px;width:300px;height:300px}}"
+            ));
+            let tree = fx.layout();
+            let id = fx.doc.element_by_id("s").unwrap();
+            let b = tree.box_of(&fx.doc, id).unwrap();
+            let (mut w, mut h) = crate::scrolling_area(b);
+            if b.clips {
+                w = w.max(b.scroll_width);
+                h = h.max(b.scroll_height);
+            }
+            let physical = if tree.box_turned(&fx.doc, id) { (h, w) } else { (w, h) };
+            assert_eq!(physical, expected, "{display} {axes} {overflow}\n{}", tree.dump());
+        }
+    }
+}
+
+#[test]
+fn clipping_the_inline_axis_does_not_make_an_item_margin_scrollable() {
+    for direction in ["ltr", "rtl"] {
+        for (overflow, end) in [("clip", 100.), ("visible", 100.), ("hidden", 950.), ("scroll", 950.)] {
+            let fx = Fixture::new("<div id=s><div id=i></div></div>", &format!(
+                "html,body{{margin:0}} #s{{display:flex;writing-mode:vertical-lr;direction:{direction};
+                 width:100px;height:100px;overflow:{overflow}}} #i{{width:50px;height:50px;margin-inline-end:950px}}"
+            ));
+            let tree = fx.layout();
+            let id = fx.doc.element_by_id("s").unwrap();
+            let b = tree.box_of(&fx.doc, id).unwrap();
+            let area = crate::scrolling_area(b);
+            assert_eq!(area.0.max(b.scroll_width), end, "{direction} {overflow}\n{}", tree.dump());
+        }
+    }
+}
