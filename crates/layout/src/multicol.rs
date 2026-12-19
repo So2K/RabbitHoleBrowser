@@ -2406,6 +2406,68 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
         h = total.min(cap);
         plan = paginate(evs, clipped, a, b, &geom(h), off);
     }
+    // A forced break can leave unused space before a stretch of
+    // freely fragmentable content. There is then no soft breakpoint
+    // to supply a shortfall. Bracket a fitting height, if one exists,
+    // before refining it at layout precision. An excess of mandatory
+    // breaks cannot be remedied by making the columns taller.
+    let upper = total.min(cap);
+    if plan.used > n && !plan.shortfall.is_finite() && first.is_none() && upper.is_finite() && upper > h + EPS
+        && evs[a..b].iter().any(|e| matches!(e, Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }))
+    {
+        let fit = paginate(evs, clipped, a, b, &geom(upper), off);
+        if fit.used > n && upper < total {
+            // A constrained set can overflow into additional columns.
+            return (upper, fit);
+        }
+        if fit.used <= n {
+            // Within one arrangement of forced breaks, the overflow
+            // varies linearly with column height. Interpolating finds
+            // the fit in one trial in the common case. Bisect if the
+            // break arrangement changes or the estimate stops moving.
+            let overflow = |plan: &Plan, height: f32| {
+                let mut shift = off - y0;
+                let mut end = 0.0f32;
+                for i in a..b {
+                    shift += plan.struts[i];
+                    if !clipped.get(i).copied().unwrap_or(false) {
+                        if let Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } = evs[i] {
+                            end = end.max(bottom + shift);
+                        }
+                    }
+                }
+                end - height * n as f32
+            };
+            let mut low = h;
+            let mut excess = overflow(&plan, low);
+            h = upper;
+            plan = fit;
+            let mut spare = -overflow(&plan, h);
+            for round in 0..20 {
+                if h - low < EPS || spare.abs() < EPS {
+                    break;
+                }
+                let estimate = low + (h - low) * excess / (excess + spare);
+                let mid = if round % 2 == 0 && estimate > low + EPS && estimate < h - EPS {
+                    estimate
+                } else {
+                    low + (h - low) * 0.5
+                };
+                if mid <= low || mid >= h {
+                    break;
+                }
+                let trial = paginate(evs, clipped, a, b, &geom(mid), off);
+                if trial.used <= n {
+                    spare = -overflow(&trial, mid);
+                    h = mid;
+                    plan = trial;
+                } else {
+                    excess = overflow(&trial, mid);
+                    low = mid;
+                }
+            }
+        }
+    }
     (h, plan)
 }
 
