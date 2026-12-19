@@ -10,10 +10,12 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-pub(super) fn preference() -> DisplayApiPreference {
+pub(super) fn preference(_window: Option<winit::raw_window_handle::RawWindowHandle>) -> DisplayApiPreference {
     #[cfg(target_os = "macos")]
     return DisplayApiPreference::Cgl;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return DisplayApiPreference::WglThenEgl(_window);
+    #[cfg(not(any(target_os = "macos", windows)))]
     return DisplayApiPreference::Egl;
 }
 
@@ -128,7 +130,7 @@ fn cgl_offscreen() -> Result<Offscreen, String> {
 /// is no GPU), loaded with `dlopen` so that nothing depends on a display or
 /// on an X server. `RH_GPU_HOST_API=es` asks for OpenGL ES 3.0 (the
 /// `#version 300 es` shaders of Android) instead of desktop GL 3.3 core.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 struct EglContext {
     display: *mut std::ffi::c_void,
     context: *mut std::ffi::c_void,
@@ -136,7 +138,7 @@ struct EglContext {
     make_current: unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void) -> u32,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl Drop for EglContext {
     fn drop(&mut self) {
         // SAFETY: the context was created on this display and is destroyed once.
@@ -147,7 +149,7 @@ impl Drop for EglContext {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn egl_offscreen() -> Result<Offscreen, String> {
     use std::ffi::{c_void, CStr};
     type Ptr = *mut c_void;
@@ -211,6 +213,8 @@ fn egl_offscreen() -> Result<Offscreen, String> {
 pub fn offscreen() -> Result<Offscreen, String> {
     #[cfg(target_os = "macos")]
     return cgl_offscreen();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     return egl_offscreen();
+    #[cfg(not(unix))]
+    return Err("no offscreen context on this platform".to_string());
 }

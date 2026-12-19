@@ -35,11 +35,9 @@ impl App {
         #[cfg(target_os = "android")]
         let resize = self.surface_geometry != Some((nw, nh));
         // Desktop: softbuffer leaves the window to the GPU presenter while that is on.
-        #[cfg(all(unix, not(target_os = "android")))]
+        #[cfg(not(target_os = "android"))]
         let resize = !self.gpu_desktop.wanted();
-        #[cfg(not(any(target_os = "android", all(unix, not(target_os = "android")))))]
-        let resize = true;
-        if resize {
+                if resize {
             if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
                 return;
             }
@@ -65,10 +63,8 @@ impl App {
         // present thread, the canvas holds only the chrome.
         #[cfg(target_os = "android")]
         let scene = if threaded { self.gpu_scene(w, h) } else { None };
-        #[cfg(all(unix, not(target_os = "android")))]
+        #[cfg(not(target_os = "android"))]
         let scene = if self.gpu_desktop.wanted() { self.gpu_scene(w, h) } else { None };
-        #[cfg(not(any(target_os = "android", all(unix, not(target_os = "android")))))]
-        let scene: Option<super::gpu::ui::SceneJob> = None;
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
         let mut picture = self.paint_scene(w, h, on_gpu);
@@ -90,7 +86,7 @@ impl App {
             }
         }
         // Desktop: the GL surface of the window, when the GPU presenter is on.
-        #[cfg(all(unix, not(target_os = "android")))]
+        #[cfg(not(target_os = "android"))]
         if self.gpu_desktop.wanted() {
             if let Some(window) = self.window.clone() {
                 let bg = self.canvas.data.first().copied().unwrap_or(0);

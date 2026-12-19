@@ -46,12 +46,12 @@ miniz_oxide = "0.8"
 libc = "0.2"
 
 # Desktop GL contexts for the GPU presenter (experimental, off by default):
-# CGL on macOS, EGL/GLX on Linux. Windows and Android do not use it.
+# CGL on macOS, EGL on Linux, WGL on Windows. Android has its own EGL code.
 [target.'cfg(target_os = "macos")'.dependencies.glutin]
 version = "0.32"
 default-features = false
 
-[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies.glutin]
+[target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies.glutin]
 version = "0.32"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -76,7 +76,7 @@ impl Gpu {
         let raw_display = window.display_handle().map_err(err)?.as_raw();
         let raw_window = window.window_handle().map_err(err)?.as_raw();
         // SAFETY: the handles belong to `window`, which the caller keeps alive for as long as this presenter lives.
-        let display = unsafe { Display::new(raw_display, host::preference()) }.map_err(err)?;
+        let display = unsafe { Display::new(raw_display, host::preference(Some(raw_window))) }.map_err(err)?;
         let config = host::pick_config(&display, ConfigTemplateBuilder::new().compatible_with_native_window(raw_window).build())?;
         let not_current = host::create_context(&display, &config, Some(raw_window))?;
         let attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw_window, w, h);
