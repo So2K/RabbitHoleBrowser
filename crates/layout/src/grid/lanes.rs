@@ -487,7 +487,6 @@ impl<'a> Layouter<'a> {
             row_names: rows&&it.fixed.is_some(),
             parent_lanes_auto: it.fixed.is_none(),
             safe: it.safe,
-            safe: (false, false),
         }
     }
 
