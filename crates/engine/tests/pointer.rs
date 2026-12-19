@@ -853,3 +853,28 @@ fn idle_frames_do_not_hit_test_under_a_resting_pointer() {
     let _ = e.tick(&mut page);
     assert!(page.pointer.frame_refreshes > after_first);
 }
+
+#[test]
+fn inner_scroll_under_a_resting_pointer_updates_hover_then_idles() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=sc style="overflow:auto;width:100px;height:100px">
+          <div id=a style="height:100px"></div><div id=b style="height:100px"></div>
+        </div>
+        <script>
+        window.log = [];
+        for (const id of ['a', 'b']) document.getElementById(id).addEventListener('pointerover', () => log.push(id));
+        </script>"#);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    let _ = e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "a");
+    eval(&e, &mut page, "document.getElementById('sc').scrollTop = 100; ''");
+    let _ = e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "a,b");
+    let _ = e.tick(&mut page);
+    let settled = page.pointer.frame_refreshes;
+    for _ in 0..20 {
+        let _ = e.tick(&mut page);
+    }
+    assert_eq!(page.pointer.frame_refreshes, settled, "idle ticks must not hit-test");
+}

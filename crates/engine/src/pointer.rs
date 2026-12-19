@@ -52,7 +52,9 @@ pub struct PointerState {
     /// What the last frame-driven refresh looked at: layout generation,
     /// scroll offset and the over target's state. The next one only hit-tests
     /// when it differs.
-    refresh_key: Option<(u64, u32, u32, bool)>,
+    refresh_key: Option<(u64, u32, u32, bool, u64)>,
+    /// Bumped by every element scroll-offset change.
+    pub scroll_gen: u64,
     /// Hit-tests done by frame-driven refreshes (idle frames do none).
     pub frame_refreshes: u32,
     /// Element of the last press: keyboard scrolling starts there when
@@ -974,7 +976,7 @@ impl Engine {
         }
         if layout_only {
             let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
-            let key = (page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state);
+            let key = (page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state, page.pointer.scroll_gen);
             if page.pointer.refresh_key == Some(key) {
                 return;
             }
@@ -983,7 +985,7 @@ impl Engine {
             self.update_pointer_hover_for(page, out, target, x, y, m, layout_only);
             // Listeners may have changed the page: look again next frame.
             let hover_state = page.pointer.hover.is_some_and(|h| !page.doc.is_connected(h)) || page.doc.pointer_over_removed();
-            page.pointer.refresh_key = Some((page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state));
+            page.pointer.refresh_key = Some((page.incr.generation(), page.page_scroll.0.to_bits(), page.page_scroll.1.to_bits(), hover_state, page.pointer.scroll_gen));
             return;
         }
         let target = pointer_target(page, x, y);
