@@ -364,3 +364,34 @@ fn a_balanced_column_can_grow_to_avoid_a_natural_break() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(0.0, 75.0, 100.0, 25.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 0.0, 100.0, 50.0));
 }
+
+#[test]
+fn an_outside_containing_block_uses_the_fragmented_static_position() {
+    // The width and height are definite. Each inset pair can independently
+    // use either the containing block or the placeholder in the next column.
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto; position:relative">
+        <div style="height:25px"></div>
+        <div style="height:20px; break-before:column"></div>
+        <div id=a style="position:absolute; width:20px; height:10px"></div>
+        <div id=b style="position:absolute; top:5px; width:20px; height:10px"></div>
+        <div id=c style="position:absolute; left:5px; width:20px; height:10px"></div>
+        <div id=d style="position:absolute; left:5px; top:5px; width:20px; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(110.0, 20.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 5.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(5.0, 20.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "d"), Rect::new(5.0, 5.0, 20.0, 10.0));
+}
+
+#[test]
+fn a_placeholder_after_a_monolithic_overflow_stays_in_its_column() {
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto; position:relative">
+        <div style="height:150px; contain:size"></div>
+        <div id=a style="position:absolute; top:5px; width:20px; height:10px"></div>
+        <div id=b style="height:25px"></div>
+        <div id=c style="position:absolute; top:5px; width:20px; height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 5.0, 20.0, 10.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 0.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(110.0, 5.0, 20.0, 10.0));
+}
