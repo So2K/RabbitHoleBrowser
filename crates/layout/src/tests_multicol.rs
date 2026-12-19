@@ -436,3 +436,21 @@ fn a_gap_starting_at_a_column_end_is_entirely_discarded() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 40.0));
 }
+
+#[test]
+fn a_flex_rule_survives_only_between_rows_in_the_same_column() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div id=f style="display:flex; flex-wrap:wrap; row-gap:20px; row-rule:2px solid">
+            <div style="height:90px; width:100px"></div>
+            <div style="height:20px; width:100px"></div>
+            <div style="height:30px; width:100px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    // In the flow thread the preserved rule is centred at 130px.
+    let f = fx.find(&tree, "f");
+    let rules = f.col_rules.as_deref().unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rect, Rect::new(0.0, 129.0, 100.0, 2.0));
+    let piece = &f.col_pieces.as_deref().unwrap().pieces[1];
+    assert_eq!(rules[0].rect.translate(piece.dx, piece.dy), Rect::new(100.0, 29.0, 100.0, 2.0));
+}

@@ -1220,9 +1220,18 @@ impl Mover<'_> {
 
     fn block(&mut self, b: &mut LayoutBox) {
         let mut overflow = None;
+        let start = self.off;
+        let mut gutters = Vec::new();
         for i in child_order(b) {
-            if b.flex_gap_before(i).is_some() {
+            if let Some((top, bottom)) = b.flex_gap_before(i) {
+                let before = self.off;
                 self.next();
+                if b.col_rules.is_some() {
+                    let after = self.off + self.struts.get(self.i).copied().unwrap_or(0.0);
+                    let split = self.lock.is_none() && (self.off < before - EPS
+                        || self.g.col(bottom + after) > self.g.end_column(top + before));
+                    gutters.push((top, bottom, after, split));
+                }
             }
             let c = &mut b.children[i];
             if c.clamped || crate::table::is_column(c) {
@@ -1256,6 +1265,25 @@ impl Mover<'_> {
                     self.move_leaf(c, dx, dy);
                 }
             }
+        }
+        // Rules are painted in the unfragmented box, then clipped to
+        // each piece. Move them by the intervening struts, suppressing
+        // row rules between items in different columns.
+        if let Some(rules) = b.col_rules.as_mut().filter(|_| b.formatting == Formatting::Flex) {
+            gutters.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rules.retain_mut(|rule| {
+                let y = rule.rect.y + 0.5 * rule.rect.h;
+                let count = gutters.partition_point(|g| g.0 <= y + EPS);
+                let mut off = start;
+                if let Some(&(_, end, after, split)) = gutters[..count].last() {
+                    if rule.edge == 2 && y <= end + EPS && split {
+                        return false;
+                    }
+                    off = after;
+                }
+                rule.rect.y += off;
+                true
+            });
         }
     }
 
@@ -1403,6 +1431,11 @@ impl Mover<'_> {
             let (dx, dy) = (g.dx(k), g.dy(k));
             c.rect = border.translate(dx, dy);
             c.content_rect = content.translate(dx, dy);
+            if let Some(rules) = c.col_rules.as_mut().filter(|_| c.formatting == Formatting::Flex) {
+                for rule in rules.iter_mut() {
+                    *rule = rule.translate(dx, dy);
+                }
+            }
             if growth.abs() > EPS {
                 c.layout_cache = None;
             }
