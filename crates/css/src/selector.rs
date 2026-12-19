@@ -13,6 +13,9 @@ pub enum AttrOp {
     Exists,
     Equals,
     Includes,   // ~=
+    /// Selectors 5 `.foo-*`. Match a dash-delimited prefix of a class
+    /// token. Reuse attribute dependencies for class changes.
+    ClassPrefix,
     DashMatch,  // |=
     Prefix,     // ^=
     Suffix,     // $=
@@ -402,6 +405,8 @@ pub struct SelectorParser<'a> {
     parent: Option<Arc<Vec<Selector>>>,
     implicit_parent: bool,
     in_has: bool,
+    /// Feature queries must detect invalid branches even inside :is() and :where().
+    pub(crate) support_query: bool,
     toks: &'a [Token],
     pos: usize,
     /// An unknown pseudo-class was read (it never matches; the rule does
@@ -422,11 +427,11 @@ pub struct SelectorParser<'a> {
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
@@ -434,7 +439,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -624,9 +629,15 @@ impl<'a> SelectorParser<'a> {
                 }
                 Some(Token::Delim('.')) => {
                     self.pos += 1;
-                    match self.bump() {
-                        Some(Token::Ident(cls)) => c.classes.push(cls.clone()),
-                        _ => return None,
+                    let Some(Token::Ident(cls)) = self.bump().cloned() else { return None };
+                    if cls.ends_with('-') && self.peek() == Some(&Token::Delim('*')) {
+                        self.pos += 1;
+                        c.attrs.push(AttrSelector {
+                            any_namespace: false, namespace: None, name: "class".into(),
+                            op: AttrOp::ClassPrefix, value: cls, case_insensitive: false, html_case_insensitive: false,
+                        });
+                    } else {
+                        c.classes.push(cls);
                     }
                 }
                 Some(Token::OpenBracket) => {
@@ -787,6 +798,7 @@ impl<'a> SelectorParser<'a> {
                     "target-text" if pseudo_element => Some(PseudoElement::TargetText),
                     _ => None,
                 };
+                if self.in_has && (pseudo_element || element.is_some()) { return None; }
                 if let Some(e) = element {
                     // `:before`/`:after` (single colon) are accepted for compatibility.
                     return Some(PseudoParse::Element(e));
@@ -887,6 +899,7 @@ impl<'a> SelectorParser<'a> {
                 if self.peek() == Some(&Token::CloseParen) {
                     self.pos += 1;
                 }
+                if self.in_has && (pseudo_element || lname == "has") { return None; }
                 if pseudo_element {
                     if lname == "highlight" {
                         let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
@@ -961,7 +974,10 @@ impl<'a> SelectorParser<'a> {
                     "not" | "is" | "where" | "matches" | "-webkit-any" | "-moz-any" => {
                         let mut sub = self.subparser(inner);
                         // Forgiving selector list: drop invalid parts.
-                        let mut list = if lname == "not" { sub.parse_list()? } else { sub.parse_list_forgiving() };
+                        let mut list = if lname == "not" || self.support_query { sub.parse_list()? } else { sub.parse_list_forgiving() };
+                        if self.support_query && (sub.unknown_pseudo || list.iter().any(|s| s.pseudo_element.is_some())) {
+                            return None;
+                        }
                         if sub.vt_seen {
                             return None;
                         }
@@ -1018,11 +1034,7 @@ impl<'a> SelectorParser<'a> {
                     "has" => {
                         let mut sub = self.subparser(inner);
                         sub.in_has = true;
-                        let list = sub.parse_relative_list();
-                        if sub.vt_seen {
-                            return None;
-                        }
-                        Pseudo::Has(list)
+                        Pseudo::Has(sub.parse_relative_list()?)
                     }
                     "lang" => {
                         // A comma-separated list of language ranges
@@ -1078,6 +1090,7 @@ impl<'a> SelectorParser<'a> {
                             _ => return None,
                         }
                     }
+                    _ if self.in_has => return None,
                     _ => Pseudo::Never,
                 }))
             }
@@ -1085,14 +1098,12 @@ impl<'a> SelectorParser<'a> {
         }
     }
 
-    /// `:has()` argument: a list of relative selectors (`> a`, `+ b`, `c`).
-    fn parse_relative_list(&mut self) -> Vec<(Combinator, Selector)> {
+    /// `:has()` takes an unforgiving list. A nested `:is()` or `:where()`
+    /// can still discard its own invalid alternatives.
+    fn parse_relative_list(&mut self) -> Option<Vec<(Combinator, Selector)>> {
         let mut list = Vec::new();
         loop {
             self.skip_ws();
-            if self.peek().is_none() {
-                break;
-            }
             let comb = match self.peek() {
                 Some(Token::Delim('>')) => {
                     self.pos += 1;
@@ -1109,32 +1120,18 @@ impl<'a> SelectorParser<'a> {
                 _ => Combinator::Descendant,
             };
             self.skip_ws();
-            let start = self.pos;
-            match self.parse_complex() {
-                Some(s) => list.push((comb, s)),
-                None => {
-                    while let Some(t) = self.peek() {
-                        if *t == Token::Comma {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    // A dropped part that names a view transition
-                    // pseudo-element makes the whole selector invalid.
-                    let dropped = &self.toks[start..self.pos];
-                    if dropped.windows(3).any(|w| matches!(w, [Token::Colon, Token::Colon, Token::Ident(n) | Token::Function(n)] if n.to_ascii_lowercase().starts_with("view-transition"))) {
-                        self.vt_seen = true;
-                    }
-                }
+            let selector = self.parse_complex()?;
+            if self.unknown_pseudo || self.vt_seen || selector.pseudo_element.is_some() {
+                return None;
             }
+            list.push((comb, selector));
             self.skip_ws();
-            if self.peek() == Some(&Token::Comma) {
-                self.pos += 1;
-            } else {
-                break;
+            match self.peek() {
+                Some(Token::Comma) => self.pos += 1,
+                None => return Some(list),
+                _ => return None,
             }
         }
-        list
     }
 
     fn parse_list_forgiving(&mut self) -> Vec<Selector> {
@@ -1975,6 +1972,10 @@ fn attr_op_matches_ci(op: &AttrOp, v: &str, want: &str) -> bool {
         AttrOp::Exists => true,
         AttrOp::Equals => vb.eq_ignore_ascii_case(wb),
         AttrOp::Includes => v.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(want)),
+        AttrOp::ClassPrefix => v.split_ascii_whitespace().any(|x| {
+            let bytes = x.as_bytes();
+            starts(bytes) && bytes.get(wb.len()).is_some_and(|&ch| ch != b'-')
+        }),
         AttrOp::DashMatch => vb.eq_ignore_ascii_case(wb) || (starts(vb) && vb.get(wb.len()) == Some(&b'-')),
         AttrOp::Prefix => !wb.is_empty() && starts(vb),
         AttrOp::Suffix => !wb.is_empty() && vb.len() >= wb.len() && vb[vb.len() - wb.len()..].eq_ignore_ascii_case(wb),
@@ -1987,6 +1988,9 @@ fn attr_op_matches(op: &AttrOp, v: &str, want: &str) -> bool {
         AttrOp::Exists => true,
         AttrOp::Equals => v == want,
         AttrOp::Includes => v.split_ascii_whitespace().any(|x| x == want),
+        AttrOp::ClassPrefix => v.split_ascii_whitespace().any(|x| {
+            x.strip_prefix(want).is_some_and(|tail| !tail.is_empty() && !tail.starts_with('-'))
+        }),
         AttrOp::DashMatch => v == want || (v.starts_with(want) && v[want.len()..].starts_with('-')),
         AttrOp::Prefix => !want.is_empty() && v.starts_with(want),
         AttrOp::Suffix => !want.is_empty() && v.ends_with(want),

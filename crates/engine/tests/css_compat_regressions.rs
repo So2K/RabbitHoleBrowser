@@ -18,6 +18,48 @@ fn eval(e: &Engine, page: &mut Page, js: &str) -> String {
 }
 
 #[test]
+fn sheet_selector_class_prefix_observes_whole_dash_runs_and_mutations() {
+    let (e, mut page) = load(r#"<!doctype html>
+        <style>
+          #box { color: red }
+          #box:has(> .icon-*) { color: green }
+          #box:has(> .icon--*) { color: blue }
+        </style>
+        <div id="box"><i></i></div>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const box = document.getElementById('box'), i = box.firstElementChild, result = [];
+        for (const value of ['icon-', 'other icon-a', 'icon--a', 'icon---a', 'icon-a-b']) {
+            i.className = value;
+            result.push(i.matches('.icon-*'), getComputedStyle(box).color);
+        }
+        result.push(CSS.supports('selector(:is(:has(:unknown, b), div))'));
+        result.push(box.matches(':is(:has(:unknown, b), div)'));
+        return result.join('/');
+    })()"#);
+    assert_eq!(got, "false/rgb(255, 0, 0)/true/rgb(0, 128, 0)/false/rgb(0, 0, 255)/false/rgb(255, 0, 0)/true/rgb(0, 128, 0)/false/true");
+}
+
+#[test]
+fn sheet_selector_has_rejects_bad_arguments_but_keeps_forgiving_lists_inside() {
+    let (e, mut page) = load("<!doctype html><div><b></b></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div');
+        const sheet = new CSSStyleSheet();
+        const invalid = ['', 'b,', 'b, 42', ', b', 'b, :unsupported', '> ', ':not(:has(b))',
+            ':has(b)', 'b:before', 'b::before', '::part(item)', 'b::slotted(i)'];
+        const result = invalid.map(value => {
+            const selector = 'div:has(' + value + ')';
+            sheet.replaceSync(selector + ' {}');
+            try { d.matches(selector); return 'parsed'; }
+            catch (e) { return e.name === 'SyntaxError' && sheet.cssRules.length === 0 ? '' : 'wrong error ' + value; }
+        });
+        return [result.filter(Boolean).join(','), d.matches(':has(:is(:has(b), b))'),
+                d.matches(':has(:where(::before, i))'), d.matches(':is(:has(, b), div)')].join('/');
+    })()"#);
+    assert_eq!(got, "/true/false/true");
+}
+
+#[test]
 fn sheet_selector_matches_each_relative_combinator_from_the_subject() {
     let (e, mut page) = load(r#"<!doctype html><main>
         <section><i id="label"></i></section>
