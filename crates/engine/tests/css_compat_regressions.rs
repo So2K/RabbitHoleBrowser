@@ -18,6 +18,37 @@ fn eval(e: &Engine, page: &mut Page, js: &str) -> String {
 }
 
 #[test]
+fn sheet_selector_matches_each_relative_combinator_from_the_subject() {
+    let (e, mut page) = load(r#"<!doctype html><main>
+        <section><i id="label"></i></section>
+        <aside><div><b></b></div></aside>
+        <nav><span></span></nav>
+    </main>
+    <style>
+        section:has(+ aside .active) #label { color: green }
+        section:has(~ nav > .active) #label { color: blue }
+    </style>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const match = s => document.querySelector('section').matches(':has(' + s + ')');
+        const b = document.querySelector('b'), span = document.querySelector('span');
+        const label = document.getElementById('label');
+        const color = () => getComputedStyle(label).color;
+        const results = ['+ aside div > b', '+ aside + nav > span', '~ nav span', '> i',
+            '+ nav span', '+ aside > b', 'section i', 'main i', '> i + aside'].map(match);
+        b.className = 'active';
+        results.push(color());
+        span.className = 'active';
+        results.push(color());
+        span.remove();
+        results.push(color());
+        b.className = '';
+        results.push(color());
+        return results.join('/');
+    })()"#);
+    assert_eq!(got, "true/true/true/true/false/false/false/false/false/rgb(0, 128, 0)/rgb(0, 0, 255)/rgb(0, 128, 0)/rgb(0, 0, 0)");
+}
+
+#[test]
 fn empty_function_result_equals_an_empty_custom_property() {
     let (e, mut page) = load(
         "<!doctype html><style>@function --f() { result:; } #t { --actual: --f(); --expected:; }</style><div id=t></div>",

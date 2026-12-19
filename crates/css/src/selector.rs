@@ -1797,11 +1797,7 @@ fn featureless_compound<'s>(c: &'s Compound, doc: &Document, host: NodeId, state
             Pseudo::Has(list) => {
                 // Relative to the host, the shadow tree holds its descendants.
                 let root = doc.shadow_root(host)?;
-                ok &= list.iter().any(|(comb, sel)| match comb {
-                    Combinator::Child => doc.child_elements(root).any(|ch| matcher.matches(sel, ch)),
-                    Combinator::Descendant => doc.descendants(root).skip(1).any(|d| matcher.matches(sel, d)),
-                    _ => false,
-                });
+                ok &= relative_list_matches(list, root, matcher);
             }
             _ => return None,
         }
@@ -2103,12 +2099,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::Is(list) | Pseudo::Where(list) => list.iter().any(|s| matcher.matches(s, node)),
             Pseudo::Nesting(list) => list.iter().any(|s| s.pseudo_element.is_none() && matcher.matches(s, node)),
             Pseudo::NthLastOfType(a, b) => nth_matches(*a, *b, child_index(doc, node, true, true)),
-            Pseudo::Has(list) => {
-                let saved = matcher.unvisited.replace(true);
-                let r = list.iter().any(|(comb, sel)| has_matches(*comb, sel, doc, node, state, matcher));
-                matcher.unvisited.set(saved);
-                r
-            }
+            Pseudo::Has(list) => relative_list_matches(list, node, matcher),
             Pseudo::Lang(ranges) => match element_language(doc, node) {
                 Some(tag) => ranges.iter().any(|r| lang_range_matches(r, &tag)),
                 None => false,
@@ -2461,27 +2452,62 @@ fn is_default_button(doc: &Document, node: NodeId) -> bool {
 /// Does the argument list of a `:has()` match at `node` (for incremental
 /// restyle: re-evaluating a `:has()` after a mutation)?
 pub fn has_list_matches(list: &[(Combinator, Selector)], doc: &Document, node: NodeId, state: &MatchState) -> bool {
-    let matcher = SelectorMatcher::new(doc, state);
-    list.iter().any(|(comb, sel)| has_matches(*comb, sel, doc, node, state, &matcher))
+    relative_list_matches(list, node, &SelectorMatcher::new(doc, state))
 }
 
-/// `:has()` support: does any element related to `node` by `comb` match `sel`?
-fn has_matches<'s>(comb: Combinator, sel: &'s Selector, doc: &Document, node: NodeId, _state: &MatchState, matcher: &SelectorMatcher<'_, 's>) -> bool {
-    match comb {
-        Combinator::Child => doc.child_elements(node).any(|c| matcher.matches(sel, c)),
-        Combinator::Descendant => doc.descendants(node).skip(1).any(|d| matcher.matches(sel, d)),
-        Combinator::NextSibling => next_element_sibling(doc, node).map(|s| matcher.matches(sel, s)).unwrap_or(false),
-        Combinator::SubsequentSibling => {
-            let mut cur = next_element_sibling(doc, node);
-            while let Some(s) = cur {
-                if matcher.matches(sel, s) {
-                    return true;
+fn relative_list_matches<'s>(list: &'s [(Combinator, Selector)], anchor: NodeId, matcher: &SelectorMatcher<'_, 's>) -> bool {
+    let saved = matcher.unvisited.replace(true);
+    let result = list.iter().any(|(comb, sel)| has_matches(*comb, sel, anchor, matcher));
+    matcher.unvisited.set(saved);
+    result
+}
+
+/// Walk the combinators from the anchor. In `:has(+ aside .flag)` it is
+/// the aside, not the flag, that must be the immediate next sibling.
+/// Keep the matches for one compound at a time so overlapping paths do
+/// not multiply. Single-compound arguments allocate nothing.
+fn has_matches<'s>(first: Combinator, sel: &'s Selector, anchor: NodeId, matcher: &SelectorMatcher<'_, 's>) -> bool {
+    let doc = matcher.doc;
+    let mut current = Vec::new();
+    let mut next = Vec::new();
+    let mut seen = std::collections::HashSet::with_hasher(BuildNodeHasher);
+    let steps = std::iter::once(first).chain(sel.combinators.iter().copied());
+    for (i, (comb, compound)) in steps.zip(&sel.compounds).enumerate() {
+        let last = i + 1 == sel.compounds.len();
+        let roots = if i == 0 { std::slice::from_ref(&anchor) } else { &current[..] };
+        let overlap = roots.len() > 1 && matches!(comb, Combinator::Descendant | Combinator::SubsequentSibling);
+        seen.clear();
+        for &root in roots {
+            // Once we visit a descendant or a following sibling, its own
+            // descendants or following siblings are already covered.
+            if overlap && seen.contains(&root) { continue; }
+            let mut visit = |candidate| {
+                if overlap && !seen.insert(candidate) { return false; }
+                if !match_compound_cached(compound, doc, candidate, matcher.state, matcher) { return false; }
+                if last { return true; }
+                next.push(candidate);
+                false
+            };
+            let matched = match comb {
+                Combinator::Child => doc.child_elements(root).any(visit),
+                Combinator::Descendant => doc.descendants(root).skip(1).any(visit),
+                Combinator::NextSibling => next_element_sibling(doc, root).is_some_and(visit),
+                Combinator::SubsequentSibling => {
+                    let mut cur = next_element_sibling(doc, root);
+                    while let Some(s) = cur {
+                        if visit(s) { return true; }
+                        cur = next_element_sibling(doc, s);
+                    }
+                    false
                 }
-                cur = next_element_sibling(doc, s);
-            }
-            false
+            };
+            if matched { return true; }
         }
+        if next.is_empty() { return false; }
+        std::mem::swap(&mut current, &mut next);
+        next.clear();
     }
+    false
 }
 
 #[cfg(test)]
@@ -2619,6 +2645,10 @@ mod tests {
         assert!(host_rule(":host") && host_rule(":host:host") && host_rule(":host(.host)") && host_rule(":is(:host)"));
         assert!(!host_rule("div:host") && !host_rule("*:host") && !host_rule(":host.host") && !host_rule(":host:not(body)"));
         assert!(host_rule(":host:has(.t)") && !host_rule(":has(.t)") && !host_rule(":host:has(> div)"));
+        let child = doc.create_element("i", vec![]);
+        doc.append_child(inner, child);
+        assert!(matches_host_rule(&parse(":host:has(> p > i)")[0], &doc, host, &state));
+        assert!(!matches_host_rule(&parse(":host:has(> i)")[0], &doc, host, &state));
         let m = |s: &str| matches(&parse(s)[0], &doc, inner);
         assert!(m(":host .t") && m(":host > .t") && m(":is(:host, aside) .t") && m(":not(:not(:host)) .t"));
         assert!(!m("div:host .t") && !m(":not(aside) .t") && !m(":not(.foo:host) .t") && !m(":is(:host.host) .t"));
