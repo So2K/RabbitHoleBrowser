@@ -304,7 +304,7 @@ fn sticky_offsets_respect_margins_and_an_already_stuck_parent() {
 fn svg_fallback_stays_within_a_rendered_svg_subtree() {
     let (engine, mut page) = load(r#"
       <div style="width:380px;height:96px">
-        <svg id=icon width=120 height=60><rect id=shape x=1 y=2 width=20 height=10/><g style="display:none"><rect id=hiddenShape width=10 height=10/></g></svg>
+        <svg id=icon width=120 height=60><rect id=shape x=1 y=2 width=20 height=10 /><g style="display:none"><rect id=hiddenShape width=10 height=10/></g></svg>
         <svg id=hiddenSvg style="display:none" width=120 height=60><rect id=hiddenSvgChild width=20 height=10/></svg>
       </div>
     "#);
