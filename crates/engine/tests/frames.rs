@@ -1532,6 +1532,49 @@ fn window_post_message_rejects_null_transfer_in_both_overloads() {
 }
 
 #[test]
+fn adjacent_high_z_indices_order_frame_and_mask_for_paint_and_input() {
+    use rabbithole_engine::{gfx::Canvas, TouchPhase};
+
+    // The mask comes last in tree order. Distinct large integers must not
+    // collapse to the same stack level, which would let it win every time.
+    let mut e = engine();
+    let log = r#"<script>
+        window.events = [];
+        for (const type of ['touchstart', 'click'])
+            addEventListener(type, ev => events.push(ev.type + ':' + ev.target.id));
+    </script>"#;
+    let inner = format!(r#"<!doctype html><body style="margin:0">{log}
+        <button id="go" style="border:0;width:100px;height:60px;background:lime"></button>"#);
+    for mask_z in [2147483646, 2147483645, 2147483644] {
+        let html = format!(r#"<!doctype html><style>
+            #panel, #mask {{ position:fixed; left:0; bottom:0; width:100px; height:60px }}
+            #panel {{ z-index:2147483645 }}
+            #mask {{ z-index:{mask_z}; background:red }}
+            iframe {{ display:block; border:0; width:100%; height:100% }}
+        </style>{log}<div id="panel"><iframe id="frame" srcdoc="{}"></iframe></div>
+        <div id="mask"></div>"#, escape_attr(&inner));
+        let mut page = load(&mut e, &html);
+        page.pointer.touch_compat = true;
+        let mut canvas = Canvas::new(800, 600);
+        e.render_damage(&mut page, &mut canvas);
+        let pixel = canvas.data[570 * 800 + 50];
+        let hit = eval(&e, &mut page, "document.elementFromPoint(50, 570).id");
+        for phase in [TouchPhase::Start, TouchPhase::End] {
+            e.touch(&mut page, phase, 0, 50.0, 570.0, Modifiers::default(), true);
+        }
+        e.click_at(&mut page, 50.0, 570.0, Modifiers::default());
+        let parent = eval(&e, &mut page, "events.join(',')");
+        let button = eval(&e, child(&mut page, 0), "events.join(',')");
+        let expected = if mask_z < 2147483645 {
+            (0x00ff00, "frame", "", "touchstart:go,click:go")
+        } else {
+            (0xff0000, "mask", "touchstart:mask,click:mask", "")
+        };
+        assert_eq!((pixel, hit.as_str(), parent.as_str(), button.as_str()), expected, "mask z-index {mask_z}");
+    }
+}
+
+#[test]
 fn clicks_and_keys_are_routed_into_the_frame() {
     let mut e = engine();
     let inner = r#"<style>body{margin:0}</style><button id="b" style="width:100px;height:40px" onclick="document.body.dataset.clicked = 'yes'">go</button><input id="i" style="display:block;width:100px;height:20px">"#;
