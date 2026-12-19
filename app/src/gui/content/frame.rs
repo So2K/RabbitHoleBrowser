@@ -468,6 +468,34 @@ impl Frame {
     /// (a part of `area`; the frame is placed by `area` as before). Video
     /// layers are composited over the whole area.
     pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        self.present_page_within(dst, area, clip, scroll, scale);
+        self.present_video(dst, area, scroll, scale)
+    }
+
+    /// Like [`Frame::present`], for the GPU path that composes only some
+    /// rectangles of the page area on the CPU (`rects`, device px, inside
+    /// `area`): the page of each, then the video layers once. Every pixel a
+    /// video layer writes lies inside one of `rects` when they include
+    /// [`Frame::video_rects`].
+    pub fn present_patches(&self, dst: &mut Canvas, area: Rect, rects: &[Rect], scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        for r in rects {
+            self.present_page_within(dst, area, *r, scroll, scale);
+        }
+        self.present_video(dst, area, scroll, scale)
+    }
+
+    /// The device rectangles (inside `area`) the video layers of the frame
+    /// composite into when it is shown at `scroll` and `scale`: empty at
+    /// any other scroll or zoom, as `present` composites no video then.
+    pub fn video_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        if self.video.is_empty() || scroll != self.scroll || scale != self.scale {
+            return Vec::new();
+        }
+        self.video.iter().map(|v| v.plane.device_clip().translate(area.x, area.y).intersect(&area)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// The page (tiles or canvas, layers) of `present_within`, without video.
+    fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
         let (s, x, y) = self.placement(area, scroll, scale);
         let clip = clip.intersect(&area);
         if !self.covers_at(dst.width, dst.height, x as i32, y as i32, clip) {
@@ -499,6 +527,11 @@ impl Frame {
                 layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
             }
         }
+    }
+
+    /// The video layers of `present_within`, composited over what the page
+    /// left in `dst`; the timing of the last picture.
+    fn present_video(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         if scroll == self.scroll && scale == self.scale {
             let mut timing = None;
             for v in &self.video {

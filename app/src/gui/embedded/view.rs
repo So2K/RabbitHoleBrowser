@@ -191,6 +191,26 @@ impl Tree {
         if PLACEHOLDERS { self.collect_holes(root, area, scale); }
     }
 
+    /// The rectangles of the page area (device px) in which `present` may
+    /// replace marker pixels: the clips of the top-level children that have a
+    /// frame (nested ones lie inside them). The GPU path composes the page
+    /// on the CPU there only, so that `present` finds the markers.
+    pub(in crate::gui) fn patch_rects(&self, root: &Frame, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() || root.remote_revision != self.root_revision || (root.scale - scale).abs() >= 0.001 || area.is_empty() {
+            return out;
+        }
+        let scroll = placement_scroll(root, scroll);
+        let baked_at = (!root.has_moving_layers()).then_some(root.scroll);
+        for node in &self.nodes {
+            if node.owner.tab & CHILD != 0 || node.spec.clip.is_empty() || node.document.as_ref().is_none_or(|d| d.frame.is_none()) { continue; }
+            let (_, clip) = placement(node.spec.rect, node.spec.clip, node.spec.anchor, (area.x, area.y), scroll, area, scale, baked_at);
+            let clip = clip.intersect(&area);
+            if !clip.is_empty() { out.push(clip); }
+        }
+        out
+    }
+
     /// Placeholders sit where the live child would have been drawn.
     fn collect_holes(&mut self, root: &Frame, area: Rect, scale: f32) {
         let display = &mut self.display;

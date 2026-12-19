@@ -67,7 +67,8 @@ impl App {
         let scene = if self.gpu_desktop.wanted() { self.gpu_scene(w, h) } else { None };
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
-        let mut picture = self.paint_scene(w, h, on_gpu);
+        let patches = scene.as_ref().map(|s| s.patches.clone());
+        let mut picture = self.paint_scene(w, h, patches.as_deref());
         #[cfg(target_os = "android")]
         super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
         drop(compose);
@@ -227,13 +228,15 @@ impl App {
 
     /// Paint the whole window into `self.canvas` (`w × h` device px).
     pub(crate) fn paint(&mut self, w: u32, h: u32) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
-        self.paint_scene(w, h, false)
+        self.paint_scene(w, h, None)
     }
 
     /// Paint the window canvas. With `gpu` the page area is left out (the
-    /// present thread draws it from the tiles, and the scrollbar over it): only
-    /// valid when [`App::gpu_scene`] proved nothing else is painted over it.
-    pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: bool) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
+    /// present thread draws it from the tiles, and the scrollbar over it),
+    /// except the rectangles it lists: those get the page, video and
+    /// cross-site children composed by the CPU. Only valid when
+    /// [`App::gpu_scene`] proved nothing else is painted over the page area.
+    pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         if self.canvas.width != w || self.canvas.height != h {
             self.canvas.resize(w, h);
         }
@@ -246,6 +249,7 @@ impl App {
                 }
             }
         }
+        let (patches, gpu) = (gpu.unwrap_or(&[]), gpu.is_some());
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();
@@ -256,6 +260,10 @@ impl App {
         let st = scrollstats::start();
         let scale = self.page_scale();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
+            Some((frame, scroll)) if gpu => {
+                let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
+                if rects.is_empty() { None } else { frame.present_patches(&mut self.canvas, area, &rects, scroll, scale) }
+            }
             _ if gpu => None,
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
             None => { self.canvas.fill_rect(area, pal().page_bg); None }
@@ -275,7 +283,7 @@ impl App {
             }
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        if let Some(tab) = self.tabs.get_mut(idx).filter(|_| !gpu) {
+        if let Some(tab) = self.tabs.get_mut(idx) {
             if let Some(frame) = &tab.frame {
                 let t = scrollstats::start();
                 tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
