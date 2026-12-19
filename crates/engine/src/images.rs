@@ -664,6 +664,17 @@ impl ImageQueue {
         }
         next
     }
+
+    /// Other workers can drain the backlog. If none could start, report
+    /// completions without cache entries so normal image error handling runs.
+    fn start_failed(&mut self, tx: &Sender<String>) {
+        self.workers -= 1;
+        if self.workers == 0 {
+            for (url, _) in self.waiting.drain(..) {
+                let _ = tx.send(url.to_string());
+            }
+        }
+    }
 }
 
 /// Per-page image bookkeeping (lives in [`Page`]).
@@ -799,15 +810,18 @@ impl ImageState {
         for _ in 0..start {
             let queue = Arc::downgrade(&self.queue);
             let tx = self.tx.clone();
-            std::thread::spawn(move || {
+            let worker = std::thread::Builder::new().spawn(move || {
                 // Release the queue lock before any network or decode work.
                 while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
-                    batch.loader.fetch_images_with_hints(std::slice::from_ref(&url), &batch.hints);
+                    batch.loader.fetch_image_on_worker(&url, &batch.hints);
                     if tx.send(url.to_string()).is_err() {
                         break;
                     }
                 }
             });
+            if worker.is_err() {
+                self.queue.lock().unwrap().start_failed(&self.tx);
+            }
         }
     }
 
@@ -1799,6 +1813,24 @@ mod tests {
     use super::*;
 
     const VP: Viewport = Viewport { width: 1000.0, height: 800.0 };
+
+    #[test]
+    fn failed_image_worker_start_releases_waiters_only_if_no_worker_remains() {
+        let (tx, rx) = channel();
+        let mut queue = ImageQueue { workers: 2, ..ImageQueue::default() };
+        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
+        let urls = ["https://example.test/a.png", "https://example.test/b.png"];
+        for url in urls {
+            queue.waiting.push_back((Url::parse_absolute(url).unwrap(), batch.clone()));
+        }
+        queue.start_failed(&tx);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(queue.waiting.len(), 2);
+        queue.start_failed(&tx);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), urls);
+        assert!(queue.waiting.is_empty());
+        assert_eq!(queue.workers, 0);
+    }
 
     #[test]
     fn srcset_parsing() {
