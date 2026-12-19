@@ -84,6 +84,36 @@ fn lazy_siblings_and_their_copies_share_only_empty_function_tables() {
 }
 
 #[test]
+fn lazy_metadata_keeps_the_load_identity_and_inferred_name() {
+    use crate::bytecode::FunctionCode;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let mut realm = Realm::new();
+    let script = realm.compile(
+        "const café = () => 42; function mañana() { return café(); }",
+        "module.js", true,
+    ).unwrap();
+    let copy = FunctionCode::fresh_copy(&script);
+    assert_eq!(script.functions.len(), 2);
+    for owner in [&script, &copy] {
+        for stub in &owner.functions {
+            assert!(Rc::ptr_eq(&stub.filename, &owner.filename));
+            let compiled = if stub.lazy.is_some() {
+                crate::compiler::compile_lazy(stub).unwrap()
+            } else {
+                stub.clone()
+            };
+            assert!(Rc::ptr_eq(&compiled.filename, &owner.filename));
+            assert!(Arc::ptr_eq(compiled.source.as_ref().unwrap(), stub.source.as_ref().unwrap()));
+            assert_eq!(compiled.source_span, stub.source_span);
+            assert_eq!(compiled.module, stub.module);
+            assert_eq!(compiled.name, stub.name);
+        }
+    }
+}
+
+#[test]
 fn arithmetic_and_coercion() {
     eq("1 + 2", "3");
     eq("'5' * '2'", "10");
