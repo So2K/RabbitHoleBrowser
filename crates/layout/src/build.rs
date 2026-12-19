@@ -306,11 +306,11 @@ impl<'a> Builder<'a> {
                 }
                 ContentItem::Counter(name, ls) => {
                     let v = self.counters.borrow().value(name);
-                    text.push_str(&self.counter_text(ls, v));
+                    text.push_str(&self.counter_text(&style, ls, v));
                 }
                 ContentItem::Counters(name, sep, ls) => {
                     let vals = self.counters.borrow().values(name);
-                    let parts: Vec<String> = vals.iter().map(|v| self.counter_text(ls, *v)).collect();
+                    let parts: Vec<String> = vals.iter().map(|v| self.counter_text(&style, ls, *v)).collect();
                     text.push_str(&parts.join(sep));
                 }
                 ContentItem::OpenQuote => text.push_str(&self.quotes.borrow_mut().open(&style.quotes)),
@@ -1933,9 +1933,9 @@ impl Builder<'_> {
                         ContentItem::CloseQuote => text.push_str(&self.quotes.borrow_mut().close(&ms.quotes)),
                         ContentItem::NoOpenQuote => self.quotes.borrow_mut().no_open(),
                         ContentItem::NoCloseQuote => self.quotes.borrow_mut().no_close(),
-                        ContentItem::Counter(name, ls) => text.push_str(&self.counter_text(ls, counters.value(name))),
+                        ContentItem::Counter(name, ls) => text.push_str(&self.counter_text(ms, ls, counters.value(name))),
                         ContentItem::Counters(name, sep, ls) => {
-                            let parts: Vec<String> = counters.values(name).iter().map(|v| self.counter_text(ls, *v)).collect();
+                            let parts: Vec<String> = counters.values(name).iter().map(|v| self.counter_text(ms, ls, *v)).collect();
                             text.push_str(&parts.join(sep));
                         }
                         _ => {}
@@ -1961,15 +1961,15 @@ impl Builder<'_> {
                 let body = rabbithole_style::counter_style::symbols_text(system, &symbols, number).unwrap_or_default();
                 (body, false)
             }
-            ListStyleType::Named => rabbithole_style::counter_style::marker_text(style.list_style_name().map_or("decimal", |n| &**n), number, authored),
-            other => rabbithole_style::counter_style::marker_text(other.css_name(), number, authored),
+            ListStyleType::Named => rabbithole_style::counter_style::styled_marker_text(style.list_style_name().map_or("decimal", |n| &**n), number, authored, Some(style)),
+            other => rabbithole_style::counter_style::styled_marker_text(other.css_name(), number, authored, Some(style)),
         };
         self.used_counters.set(true);
         Some((Rc::from(text.0.as_str()), text.1))
     }
 
     /// The text of a counter value in a counter style.
-    fn counter_text(&self, style: &CounterStyleRef, value: i32) -> String {
+    fn counter_text(&self, context: &ComputedStyle, style: &CounterStyleRef, value: i32) -> String {
         let authored = &self.ctx.styles.counter_styles;
         let value = i64::from(value);
         match style {
@@ -1977,8 +1977,8 @@ impl Builder<'_> {
             CounterStyleRef::Type(ListStyleType::Disc) => "•".into(),
             CounterStyleRef::Type(ListStyleType::Circle) => "◦".into(),
             CounterStyleRef::Type(ListStyleType::Square) => "▪".into(),
-            CounterStyleRef::Type(t) => rabbithole_style::counter_style::counter_text(t.css_name(), value, authored),
-            CounterStyleRef::Named(n) => rabbithole_style::counter_style::counter_text(n, value, authored),
+            CounterStyleRef::Type(t) => rabbithole_style::counter_style::styled_counter_text(t.css_name(), value, authored, context),
+            CounterStyleRef::Named(n) => rabbithole_style::counter_style::styled_counter_text(n, value, authored, context),
             CounterStyleRef::Symbols(system, symbols) => rabbithole_style::counter_style::symbols_text(system, symbols, value).unwrap_or_default(),
         }
     }

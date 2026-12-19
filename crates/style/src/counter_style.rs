@@ -351,12 +351,35 @@ fn in_extends_cycle(name: &str, author: &CounterStyles) -> bool {
     false
 }
 
-fn resolve(name: &str, author: &CounterStyles, depth: u32) -> Option<Resolved> {
+/// CSS Counter Styles 3, symbolic glyphs. Choose the character when
+/// resolving the base rule, so that custom styles extending it keep their
+/// descriptors and `counter()` uses the same symbol as list markers.
+fn disclosure_symbol(name: &str, style: &crate::ComputedStyle) -> Option<&'static str> {
+    use crate::{Direction, WritingMode::*};
+    let rtl = style.direction == Direction::Rtl;
+    if name.eq_ignore_ascii_case("disclosure-closed") {
+        Some(match style.writing_mode {
+            HorizontalTb => if rtl { "◂" } else { "▸" },
+            SidewaysLr => if rtl { "▾" } else { "▴" },
+            VerticalRl | VerticalLr => if rtl { "▴" } else { "▾" },
+        })
+    } else if name.eq_ignore_ascii_case("disclosure-open") {
+        Some(match style.writing_mode {
+            HorizontalTb => "▾",
+            VerticalLr | SidewaysLr => "▸",
+            VerticalRl => "◂",
+        })
+    } else {
+        None
+    }
+}
+
+fn resolve(name: &str, author: &CounterStyles, depth: u32, style: Option<&crate::ComputedStyle>) -> Option<Resolved> {
     let rule = find(name, author)?;
     let mut res = match &rule.system {
         Some(System::Extends(base)) => {
-            let base_res = if depth < 16 && !in_extends_cycle(name, author) { resolve(base, author, depth + 1) } else { None };
-            match base_res.or_else(|| resolve("decimal", &HashMap::new(), 100)) {
+            let base_res = if depth < 16 && !in_extends_cycle(name, author) { resolve(base, author, depth + 1, style) } else { None };
+            match base_res.or_else(|| resolve("decimal", &HashMap::new(), 100, style)) {
                 Some(r) => r,
                 None => return None,
             }
@@ -383,7 +406,10 @@ fn resolve(name: &str, author: &CounterStyles, depth: u32) -> Option<Resolved> {
         }
     };
     if let Some(s) = &rule.symbols {
-        res.symbols = s.clone();
+        res.symbols = match style.and_then(|st| disclosure_symbol(name, st)) {
+            Some(symbol) => vec![symbol.to_string()],
+            None => s.clone(),
+        };
     }
     if let Some(s) = &rule.additive {
         res.additive = s.clone();
@@ -600,18 +626,18 @@ fn initial(r: &Resolved, value: i64) -> Option<String> {
     }
 }
 
-fn represent(name: &str, value: i64, author: &CounterStyles, depth: u32) -> String {
-    let Some(r) = resolve(name, author, 0) else {
-        return if depth < 8 { represent("decimal", value, author, depth + 1) } else { value.to_string() };
+fn represent(name: &str, value: i64, author: &CounterStyles, depth: u32, style: Option<&crate::ComputedStyle>) -> String {
+    let Some(r) = resolve(name, author, 0, style) else {
+        return if depth < 8 { represent("decimal", value, author, depth + 1, style) } else { value.to_string() };
     };
     let text = if in_range(&r.range, value) { initial(&r, value) } else { None };
     let mut text = match text {
         Some(t) => t,
         None => {
             return if depth < 8 && !r.fallback.is_empty() && r.fallback != name {
-                represent(&r.fallback, value, author, depth + 1)
+                represent(&r.fallback, value, author, depth + 1, style)
             } else if depth < 8 {
-                represent("decimal", value, author, depth + 1)
+                represent("decimal", value, author, depth + 1, style)
             } else {
                 value.to_string()
             }
@@ -626,7 +652,12 @@ fn represent(name: &str, value: i64, author: &CounterStyles, depth: u32) -> Stri
 
 /// The text of `counter(name, <counter-style>)` for `value`.
 pub fn counter_text(name: &str, value: i64, author: &CounterStyles) -> String {
-    represent(name, value, author, 0)
+    represent(name, value, author, 0, None)
+}
+
+/// Like [`counter_text`], in the writing mode of the generated content.
+pub fn styled_counter_text(name: &str, value: i64, author: &CounterStyles, style: &crate::ComputedStyle) -> String {
+    represent(name, value, author, 0, Some(style))
 }
 
 /// The text of a list marker: prefix, the representation and suffix. A
@@ -634,8 +665,13 @@ pub fn counter_text(name: &str, value: i64, author: &CounterStyles) -> String {
 /// stands for it) and the flag is false; otherwise the flag is true: the
 /// text is exact.
 pub fn marker_text(name: &str, value: i64, author: &CounterStyles) -> (String, bool) {
-    let body = represent(name, value, author, 0);
-    match resolve(name, author, 0) {
+    styled_marker_text(name, value, author, None)
+}
+
+/// Like [`marker_text`], in the writing mode of the marker.
+pub fn styled_marker_text(name: &str, value: i64, author: &CounterStyles, style: Option<&crate::ComputedStyle>) -> (String, bool) {
+    let body = represent(name, value, author, 0, style);
+    match resolve(name, author, 0, style) {
         Some(r) => {
             let spaced = r.suffix.ends_with(' ');
             (format!("{}{}{}", r.prefix, body, r.suffix.trim_end_matches(' ')), !spaced)
