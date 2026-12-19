@@ -132,26 +132,58 @@ pub(crate) fn breaks_inside(c: &LayoutBox) -> bool {
 
 /// A block container whose contents can break across columns.
 fn fragmentable_box(c: &LayoutBox) -> bool {
-    (matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock) && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c)) || table_part(c))
-        // (Scroll containers are monolithic; `overflow: clip` boxes are
-        // not, CSS Overflow 3 §3.1.)
-        && !(c.clips && [c.style.overflow_x, c.style.overflow_y].iter().any(|o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)))
+    can_fragment(c)
+        && ((matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+            && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c) || sliceable_flex(c)))
+            || table_part(c))
+}
+
+fn can_fragment(c: &LayoutBox) -> bool {
+    // Scroll containers are monolithic. Overflow: clip is not (CSS Overflow 3 §3.1).
+    !(c.clips && [c.style.overflow_x, c.style.overflow_y].iter().any(|o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)))
         && !c.wm_wrapper
         && !c.style.multicol
-        // (Size containment makes a box monolithic, CSS Contain 2 §3.)
+        // Size containment makes a box monolithic (CSS Contain 2 §3).
         && !c.style.contain_size
+}
+
+/// When there is no internal breakpoint that could move an item, each
+/// parallel flow can be sliced at the same column boundaries. Its items
+/// keep their flex positions, even if they end in different columns.
+fn sliceable_flex(c: &LayoutBox) -> bool {
+    fn sliceable(item: &LayoutBox, flex_item: bool) -> bool {
+        if item.clamped || item.flow == Flow::Absolute {
+            return true;
+        }
+        let s = &item.style;
+        item.flow == Flow::InFlow
+            // A trailing flex margin can need truncation at a break.
+            && (!flex_item || item.margin.bottom <= EPS)
+            && matches!(item.kind, BoxKind::Block | BoxKind::AnonymousBlock)
+            && matches!(item.formatting, Formatting::Block | Formatting::Inline | Formatting::Flex)
+            && can_fragment(item)
+            && item.lines.is_empty()
+            && (item.content_rect.h > EPS || item.rect.h <= EPS)
+            && !mc::is_forced_break(s.break_before)
+            && !mc::is_forced_break(s.break_after)
+            && !mc::avoids_column_break(s.break_before)
+            && !mc::avoids_column_break(s.break_after)
+            && !mc::avoids_column_break(s.break_inside)
+            && item.children.iter().all(|child| sliceable(child, item.formatting == Formatting::Flex))
+    }
+
+    c.formatting == Formatting::Flex && c.children.iter().all(|item| sliceable(item, true))
 }
 
 /// A flex or grid container whose in-flow items follow each other down
 /// the flow in document order (a column flex container, a one-column
 /// grid, a row of single-item lines): the items break across columns like
-/// block children. Items placed side by side are parallel flows, which
-/// are not fragmented (the container stays monolithic).
+/// block children. Items placed side by side have parallel flows and
+/// cannot share the same break decisions.
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
-        // (A row flex container of a fixed block size is not grown or cut at a
-        // break, and an item that is itself a multicol container breaks into
-        // rows: both are left whole.)
+        // A fixed-size flex row cannot grow at a break. A nested multicol
+        // item has its own row breaks.
         && (c.style.height.is_auto() || c.formatting == Formatting::Grid || column_flex_within(c))
         && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
         && !starts_with_forced_break(c)
