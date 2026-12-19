@@ -106,6 +106,20 @@ fn navigator_identity_is_consistent() {
     assert_eq!(eval(&bot, &mut page, "typeof navigator.userAgentData + ' ' + navigator.vendor.length"), "undefined 0");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_client_hints_expose_an_empty_platform_version() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut page = engine.load_html("<p>x</p>", url, Viewport { width: 800.0, height: 600.0 });
+    eval(&engine, &mut page, r#"
+        navigator.userAgentData.getHighEntropyValues(['platformVersion', 'wow64']).then(v => {
+            window.checked = v.platform === 'Linux' && v.platformVersion === '' && v.wow64 === false;
+        });
+    "#);
+    assert_eq!(eval(&engine, &mut page, "window.checked"), "true");
+}
+
 /// Template content keeps its leading comment anchors and its markup, also
 /// when the template sits in the head (Svelte 5 hydration walks
 /// `template.content` from a `<!---->` anchor with the Node getters).

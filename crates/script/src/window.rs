@@ -691,7 +691,8 @@ fn uad_high_entropy(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             "architecture" => Value::str(if cfg!(target_os = "android") { "" } else if cfg!(target_arch = "aarch64") { "arm" } else { "x86" }),
             "bitness" => Value::str(if cfg!(target_os = "android") { "" } else if cfg!(target_pointer_width = "64") { "64" } else { "32" }),
             "model" => Value::str(if cfg!(target_os = "android") { "K" } else { "" }),
-            "platformVersion" => Value::str(if cfg!(target_os = "android") { "10.0.0" } else if cfg!(windows) { "15.0.0" } else if cfg!(target_os = "macos") { "15.0.0" } else { "6.8.0" }),
+            // UA Client Hints §3.10 returns an empty version for the Linux platform.
+            "platformVersion" => Value::str(if cfg!(target_os = "android") { "10.0.0" } else if cfg!(windows) { "15.0.0" } else if cfg!(target_os = "macos") { "15.0.0" } else { "" }),
             "uaFullVersion" => Value::str(&if major == rabbithole_net::CHROME_MAJOR.to_string() { rabbithole_net::ua_hints::CHROME_FULL_VERSION.to_string() } else { format!("{major}.0.0.0") }),
             "fullVersionList" => ua_brands(realm, &major, true),
             "wow64" => Value::Bool(false),
