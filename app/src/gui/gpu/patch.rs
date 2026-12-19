@@ -58,15 +58,6 @@ pub fn within_budget(rects: &[IRect], area: IRect) -> bool {
     rects.len() <= MAX_PATCHES && sum * 100 < area.w as i64 * area.h as i64 * MAX_SHARE_PERCENT
 }
 
-/// The smallest rectangle holding all of `rects` (device px, non-negative).
-pub fn bounds(rects: &[IRect]) -> Option<IRect> {
-    let first = *rects.first()?;
-    Some(rects[1..].iter().fold(first, |a, b| {
-        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-        IRect::new(x0, y0, a.right().max(b.right()) - x0, a.bottom().max(b.bottom()) - y0)
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,11 +87,5 @@ mod tests {
         assert!(within_budget(&[IRect::new(0, 40, 700, 470)], AREA), "58%");
         let many: Vec<IRect> = (0..9).map(|i| IRect::new(i * 20, 100, 10, 10)).collect();
         assert!(!within_budget(&many, AREA));
-    }
-
-    #[test]
-    fn bounds_of_a_set() {
-        assert_eq!(bounds(&[]), None);
-        assert_eq!(bounds(&[IRect::new(5, 6, 10, 10), IRect::new(50, 2, 5, 5)]), Some(IRect::new(5, 2, 50, 14)));
     }
 }

@@ -61,8 +61,9 @@ pub(crate) struct DamageTracker {
     prev: Vec<u32>,
     size: (usize, usize),
     key: u64,
-    /// The last diff left the page rows out (the GPU drew them).
-    skipped: bool,
+    /// Only these regions were sampled from the previous canvas. Other
+    /// pixels may have changed without being copied or presented.
+    regions: Vec<DRect>,
 }
 
 impl DamageTracker {
@@ -76,49 +77,68 @@ impl DamageTracker {
     /// that places them in the window (origin, surface size, background):
     /// when it changes, the answer is the whole canvas.
     pub fn diff(&mut self, cur: &[u32], w: usize, h: usize, key: u64) -> Damage {
-        self.diff_skipping(cur, w, h, key, None)
+        self.diff_regions(cur, w, h, key, std::iter::once(DRect { x: 0, y: 0, w, h }))
     }
 
-    /// Like [`DamageTracker::diff`], with the canvas rows `skip` (top, bottom)
-    /// left out: the GPU draws them from elsewhere and the canvas holds
-    /// nothing worth comparing there. A change between skipping and not
-    /// skipping answers with the whole canvas.
-    pub fn diff_skipping(&mut self, cur: &[u32], w: usize, h: usize, key: u64, skip: Option<(usize, usize)>) -> Damage {
-        if cur.len() != w * h || w == 0 || h == 0 {
+    /// Compare just the parts of the canvas the presenter reads. In a tiled
+    /// scene these are the chrome and the CPU-composed patches (e.g. embeds).
+    /// Always refresh a new or moved region: the texture between regions can
+    /// hold arbitrary pixels from an earlier upload, even across a dropped frame.
+    pub fn diff_regions(&mut self, cur: &[u32], w: usize, h: usize, key: u64,
+        regions: impl Iterator<Item = DRect> + Clone) -> Damage
+    {
+        if w.checked_mul(h) != Some(cur.len()) || w == 0 || h == 0 {
             self.reset();
             return None;
         }
-        let skip = skip.map(|(a, b)| (a.min(h), b.min(h))).filter(|(a, b)| a < b);
-        if self.skipped != skip.is_some() {
-            self.skipped = skip.is_some();
-            self.prev.clear();
-        }
-        if self.prev.len() != cur.len() || self.size != (w, h) || self.key != key {
+        let fresh = self.prev.len() != cur.len() || self.size != (w, h) || self.key != key;
+        if fresh {
             self.prev.clear();
             self.prev.extend_from_slice(cur);
             self.size = (w, h);
             self.key = key;
-            return None;
         }
-        let left_out = |y: usize| skip.is_some_and(|(a, b)| (a..b).contains(&y));
-        let same = |y: usize| left_out(y) || self.prev[y * w..(y + 1) * w] == cur[y * w..(y + 1) * w];
-        let Some(top) = (0..h).find(|&y| !same(y)) else {
-            return Some(DRect { x: 0, y: 0, w: 0, h: 0 });
-        };
-        let bottom = (top..h).rev().find(|&y| !same(y)).unwrap_or(top);
-        let (mut x0, mut x1) = (w, 0);
-        for y in (top..=bottom).filter(|&y| !left_out(y)) {
-            let (a, b) = (&self.prev[y * w..(y + 1) * w], &cur[y * w..(y + 1) * w]);
+        let mut damage = DRect { x: 0, y: 0, w: 0, h: 0 };
+        for r in regions.clone() {
+            if r.x > w || r.w > w - r.x || r.y > h || r.h > h - r.y {
+                self.reset();
+                return None;
+            }
+            if fresh || r.is_empty() { continue; }
+            let changed = if self.regions.contains(&r) {
+                let Some(changed) = self.diff_rect(cur, w, r) else { continue };
+                changed
+            } else {
+                r
+            };
+            for y in changed.y..changed.bottom() {
+                let row = y * w + changed.x..y * w + changed.right();
+                self.prev[row.clone()].copy_from_slice(&cur[row]);
+            }
+            damage = damage.union(changed);
+        }
+        self.regions.clear();
+        self.regions.extend(regions);
+        (!fresh).then_some(damage)
+    }
+
+    /// The bounding box of the changed pixels inside a known region.
+    fn diff_rect(&self, cur: &[u32], w: usize, r: DRect) -> Option<DRect> {
+        let row = |y| y * w + r.x..y * w + r.right();
+        let same = |y| self.prev[row(y)] == cur[row(y)];
+        let top = (r.y..r.bottom()).find(|&y| !same(y))?;
+        let bottom = (top..r.bottom()).rev().find(|&y| !same(y)).unwrap_or(top);
+        let (mut x0, mut x1) = (r.w, 0);
+        for y in top..=bottom {
+            let (a, b) = (&self.prev[row(y)], &cur[row(y)]);
             if let Some(first) = a.iter().zip(b).position(|(p, c)| p != c) {
                 let last = a.iter().zip(b).rposition(|(p, c)| p != c).unwrap_or(first);
                 x0 = x0.min(first);
                 x1 = x1.max(last + 1);
+                if x0 == 0 && x1 == r.w { break; }
             }
         }
-        for y in (top..=bottom).filter(|&y| !left_out(y)) {
-            self.prev[y * w + x0..y * w + x1].copy_from_slice(&cur[y * w + x0..y * w + x1]);
-        }
-        Some(DRect { x: x0, y: top, w: x1 - x0, h: bottom + 1 - top })
+        Some(DRect { x: r.x + x0, y: top, w: x1 - x0, h: bottom + 1 - top })
     }
 }
 
@@ -182,6 +202,56 @@ mod tests {
         assert_eq!(t.diff(&c, w, h, 1), None, "a new key is the whole canvas");
         let big = vec![2u32; 12 * 8];
         assert_eq!(t.diff(&big, 12, 8, 1), None, "a new size too");
+    }
+
+    #[test]
+    fn sampled_pixels_stay_current_as_patches_move_and_frames_drop() {
+        let (w, h) = (32, 24);
+        let all = DRect { x: 0, y: 0, w, h };
+        let mut tracker = DamageTracker::default();
+        let mut texture = vec![0; w * h];
+        let mut pending = None;
+        let mut seed = 41;
+        for i in 0..120 {
+            let mut canvas = vec![lcg(&mut seed); w * h]; // poison all unused pixels
+            let mut regions = vec![DRect { x: 0, y: 0, w, h: 2 + i / 7 % 2 },
+                                   DRect { x: 0, y: h - 2, w, h: 2 }];
+            if i % 6 < 4 { regions.push(DRect { x: i / 8 % 4, y: 5, w: 12, h: 8 }); }
+            if i % 7 != 0 { regions.push(DRect { x: 20, y: 9, w: 6, h: 10 }); }
+            if i % 19 == 0 { regions = vec![all]; } // CPU frame
+            for r in &regions {
+                for y in r.y..r.bottom() {
+                    for x in r.x..r.right() {
+                        canvas[y * w + x] = if (x + y + i) % 31 == 0 { i as u32 } else { 42 };
+                    }
+                }
+            }
+            let dirty = tracker.diff_regions(&canvas, w, h, 0, regions.iter().copied());
+            pending = union(pending, dirty);
+            if i % 4 == 2 { continue; }
+            let upload = pending.unwrap_or(all);
+            for y in upload.y..upload.bottom() {
+                let row = y * w + upload.x..y * w + upload.right();
+                texture[row.clone()].copy_from_slice(&canvas[row]);
+            }
+            pending = Some(DRect { x: 0, y: 0, w: 0, h: 0 });
+            for r in &regions {
+                for y in r.y..r.bottom() {
+                    let row = y * w + r.x..y * w + r.right();
+                    assert_eq!(texture[row.clone()], canvas[row], "frame {i}, region {r:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_sample_rectangles_forget_the_previous_texture() {
+        let mut tracker = DamageTracker::default();
+        let canvas = [1; 8];
+        tracker.diff(&canvas, 4, 2, 0);
+        let bogus = DRect { x: 1, y: 0, w: usize::MAX, h: 1 };
+        assert_eq!(tracker.diff_regions(&canvas, 4, 2, 0, std::iter::once(bogus)), None);
+        assert_eq!(tracker.diff(&canvas, 4, 2, 0), None);
     }
 
     #[test]
