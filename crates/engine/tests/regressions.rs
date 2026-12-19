@@ -2119,6 +2119,20 @@ fn scroll_compensation_applies_per_axis_only_to_anchors_sharing_the_scroller() {
 }
 
 #[test]
+fn resize_observers_see_boxes_resized_by_a_running_animation() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#a{width:200px;height:20px;scale:1}#t{position:absolute;position-anchor:--a;width:100px;height:10px}#a{anchor-name:--a}@keyframes g{from{width:200px}to{width:20px}}</style><div id=a></div><div id=t></div>");
+    eval(&e, &mut page, "window.log = []; new ResizeObserver(es => log.push(Math.round(es[0].contentRect.width))).observe(a); a.style.animation = 'g 400ms linear'; 0");
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        e.tick(&mut page);
+        e.update_rendering(&mut page);
+    }
+    let seen = eval(&e, &mut page, "log.length");
+    assert!(seen.parse::<u32>().unwrap() > 2, "{seen}");
+}
+
+#[test]
 fn a_box_too_big_for_its_position_area_stays_inside_the_initial_containing_block() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<style>body{margin:0}#a{position:absolute;left:100px;top:300px;width:40px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:left center;width:300px;height:10px}</style><div id=a></div><div id=t></div>");

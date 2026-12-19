@@ -3626,10 +3626,18 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     // geometry here would be whatever an earlier layout left).
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
-    let (cut_right, cut_bottom) = if style.writing_mode.is_vertical() && matches!(style.display, rabbithole_style::Display::Flex | rabbithole_style::Display::InlineFlex | rabbithole_style::Display::Grid | rabbithole_style::Display::InlineGrid) {
-        scroll_origin_far_sides(style)
-    } else {
-        (false, false)
+    // A reversed flex container turned by its writing mode starts its scrolling at the far side
+    // of its main axis: what its items overflow beyond that side is cut.
+    let (cut_right, cut_bottom) = {
+        use rabbithole_style::{Display, FlexDirection};
+        let reversed = matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        if style.writing_mode.is_vertical() && reversed && matches!(style.display, Display::Flex | Display::InlineFlex) {
+            let main_vertical = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+            let (from_right, from_bottom) = scroll_origin_far_sides(style);
+            (from_right && !main_vertical, from_bottom && main_vertical)
+        } else {
+            (false, false)
+        }
     };
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         let r = content_bounds_scoped(c, abs_in, fixed_in, false, MarginArea::of_items(style, MarginArea::Union));
