@@ -2062,6 +2062,7 @@ impl Engine {
             if reloaded && page.script.host.is_some() {
                 let node = page.frames.children[i].node;
                 page.frames.children[i].dirty = true;
+                self.deliver_resource_timings(page);
                 let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
                 out.merge(o);
                 out.relayout = true;
@@ -2349,6 +2350,7 @@ impl Engine {
         // Nested eager frames may still delay this document's window load.
         // (A script-only document's owner fires `load` for its image.)
         if !script_only && page.script.host.is_some() && !page.frames.children[i].page.as_ref().is_some_and(|p| p.script.waiting_for_load) {
+            self.deliver_resource_timings(page);
             let o = self.dispatch_event(page, node, "load", EventInit::simple(false, false));
             out.merge(o);
         }
