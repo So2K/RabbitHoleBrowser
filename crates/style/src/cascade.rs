@@ -1857,6 +1857,9 @@ fn apply_declarations(
         // The last declaration of the size decides who sets it.
         let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
         style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
+        // (Bits 4 and 8: sized by a presentational hint, `size` / `cols` / `rows`.)
+        let hint_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| m.rank == Rank::AuthorNormal && m.order == 0 && m.decl.name != "all");
+        style.ua_default_size |= (hint_sets(&["width", "inline-size"]) as u8) << 2 | (hint_sets(&["height", "block-size"]) as u8) << 3;
     }
     // (`line-height: normal` comes from font metrics: the line heights
     // are only computed for declarations with `lh` units.)
@@ -1979,6 +1982,15 @@ fn apply_declarations(
     crate::color_model::set_current(parent.color_components.as_ref().map(|c| c.0));
     crate::color_model::set_font_size(len.font_size);
     crate::values::set_calc_context(len);
+    // (`AccentColorText` in `color` needs the accent first.)
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     for (matched, value) in &resolved {
         let name = matched.decl.name.as_str();
         if matches!(name, "color" | "writing-mode" | "-webkit-writing-mode" | "direction") {
@@ -1988,6 +2000,16 @@ fn apply_declarations(
     }
     crate::values::set_current_color(Some(style.color));
     crate::color_model::set_current(style.color_components.as_ref().map(|c| c.0));
+    // `accent-color` next: `AccentColor` and `AccentColorText` resolve
+    // against it (the inherited one in `accent-color` itself).
+    crate::values::set_accent(parent.accent_color);
+    for (matched, value) in &resolved {
+        if matched.decl.name == "accent-color" {
+            let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
+            apply_property("accent-color", value, &mut style, parent, &ctx);
+        }
+    }
+    crate::values::set_accent(style.accent_color);
     crate::values::set_vertical_writing_mode(style.writing_mode.is_vertical());
     for (i, (matched, value)) in resolved.iter().enumerate() {
         let name = match matched.decl.name.as_str() {
@@ -2042,6 +2064,7 @@ fn apply_declarations(
     }
     crate::values::set_current_color(None);
     crate::color_model::set_current(None);
+    crate::values::set_accent(None);
     crate::values::set_vertical_writing_mode(false);
     crate::values::set_scheme_dark(previous_scheme);
     // `text-align: match-parent` on the root computes to `start`.
@@ -2192,7 +2215,9 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
         || style.float != Float::None
         || matches!(style.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid);
     style.applied_decorations = if blocks { Vec::new() } else { parent.applied_decorations.clone() };
-    if style.text_decoration.any() {
+    // (A `display: contents` element has no box to decorate: its decoration
+    // does not reach its children.)
+    if style.text_decoration.any() && style.display != Display::Contents {
         let fs = style.font_size;
         let underline_offset = match style.text_underline_offset {
             UnderlineOffset::Auto => None,
@@ -3592,6 +3617,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-emphasis-position" => {
             to.text_emphasis_over = from.text_emphasis_over;
             to.text_emphasis_right = from.text_emphasis_right;
+            to.text_emphasis_auto = from.text_emphasis_auto;
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
         "text-wrap-style" => to.text_wrap_style = from.text_wrap_style,
@@ -3648,7 +3674,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "interpolate-size" => to.interpolate_size_keywords = from.interpolate_size_keywords,
         "widows" => to.widows = from.widows,
         "text-underline-position" => to.text_underline_position = from.text_underline_position,
-        "text-decoration-inset" => to.text_decoration_inset = from.text_decoration_inset,
+        "text-decoration-inset" => {
+            to.text_decoration_inset = from.text_decoration_inset;
+            to.text_decoration_inset_auto = from.text_decoration_inset_auto;
+        }
         "text-decoration-line" => to.text_decoration = from.text_decoration,
         "text-transform" => {
             to.text_transform = from.text_transform;
@@ -6725,6 +6754,11 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         }
         let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
         for d in r.decls.iter() {
+            // (`font-size` and `line-height` do not apply to highlights: they
+            // are the originating element's.)
+            if d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height") {
+                continue;
+            }
             let rank = match (r.is_ua, d.important) {
                 (true, false) => Rank::UaNormal,
                 (true, true) => Rank::UaImportant,

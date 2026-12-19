@@ -870,10 +870,26 @@ impl<'a> Builder<'a> {
     #[inline(never)]
     fn build_control_children(&self, node: NodeId, tag: &str, style: &Rc<ComputedStyle>) -> Vec<LayoutBox> {
         let doc = self.doc();
+        if style.field_sizing_content() {
+            let text_like = tag != "input" || matches!(input_type(doc, node).as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number");
+            if text_like {
+                // The box sizes to its text: the width and height the UA
+                // sheet (or `size`/`cols`/`rows`) gave are dropped.
+                let mut s = (**style).clone();
+                if tag == "select" || s.ua_default_size & 5 != 0 {
+                    s.width = rabbithole_style::Length::Auto;
+                }
+                if s.ua_default_size & 10 != 0 {
+                    s.height = rabbithole_style::Length::Auto;
+                }
+                self.pending.borrow_mut().last_mut().expect("prepared box").layout.style = Rc::new(s);
+            }
+        }
         match tag {
             "input" => self.build_input(node, style),
             "select" => {
                 let (kids, min_w) = self.build_select(node, style);
+                let min_w = min_w.filter(|_| !style.field_sizing_content());
                 if let Some(w) = min_w {
                     // Wide enough for the longest option (a menu sizes to
                     // its options, not to the selected one).

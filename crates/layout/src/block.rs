@@ -1209,7 +1209,7 @@ impl<'a> Layouter<'a> {
         let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&style, cb.height, pb_v).map(|h| self.clamp_height(&style, h, cb.height, pb_v))); // grid/flex hook
         // A `<textarea>` with an auto height is `rows` lines tall (2 by
         // default), whatever its value.
-        if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA {
+        if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA && !style.field_sizing_content() {
             explicit_h = self.textarea_height(b, &style);
         }
         // `aspect-ratio` with an auto height derives it from the width.

@@ -1704,6 +1704,46 @@
     });
   }
 
+  // ---------------------------------------------------- CSSPseudoElement
+
+  // `Element.pseudo(type)` (CSS Pseudo-Elements 4 §9): a stable object per
+  // originating element and pseudo-element selector.
+  const PSEUDO_TYPES = ['::before', '::after', '::marker', '::backdrop', '::placeholder', '::file-selector-button', '::scroll-marker', '::scroll-marker-group'];
+  const SCROLL_BUTTON = /^::scroll-button\((\*|up|down|left|right|block-start|block-end|inline-start|inline-end|prev|next)\)$/;
+  const PSEUDO_MADE = Symbol('pseudoMade');
+  const pseudoCache = new WeakMap();
+  const PseudoBase = typeof g.EventTarget === 'function' ? g.EventTarget : Object;
+  const pseudoType = (t) => {
+    const lower = String(t).toLowerCase();
+    return PSEUDO_TYPES.includes(lower) || SCROLL_BUTTON.test(lower) ? lower : null;
+  };
+  function pseudoOf(parent, type) {
+    const t = pseudoType(type);
+    if (t === null) return null;
+    if (parent instanceof CSSPseudoElement && !(parent.type === '::before' || parent.type === '::after') ) return null;
+    if (parent instanceof CSSPseudoElement && t !== '::marker') return null;
+    let map = pseudoCache.get(parent);
+    if (!map) { map = new Map(); pseudoCache.set(parent, map); }
+    let p = map.get(t);
+    if (!p) { p = new CSSPseudoElement(PSEUDO_MADE, parent, t); map.set(t, p); }
+    return p;
+  }
+  class CSSPseudoElement extends PseudoBase {
+    constructor(token, parent, type) {
+      if (token !== PSEUDO_MADE) throw new TypeError('Illegal constructor');
+      super();
+      hidden(this, S, { parent, type });
+    }
+    get type() { return this[S].type; }
+    get parent() { return this[S].parent; }
+    get element() { let e = this[S].parent; while (e instanceof CSSPseudoElement) e = e[S].parent; return e; }
+    get selectorText() { return this[S].type; }
+    pseudo(type) { return pseudoOf(this, type); }
+  }
+  tag(CSSPseudoElement, 'CSSPseudoElement');
+  define('CSSPseudoElement', CSSPseudoElement);
+  hidden(g.Element.prototype, 'pseudo', function pseudo(type) { return pseudoOf(this, type); });
+
   // CSSStyleDeclaration is iterable over its property names.
   if (g.CSSStyleDeclaration && !g.CSSStyleDeclaration.prototype[Symbol.iterator]) {
     hidden(g.CSSStyleDeclaration.prototype, Symbol.iterator, function* values() {

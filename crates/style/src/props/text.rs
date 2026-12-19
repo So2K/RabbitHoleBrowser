@@ -216,7 +216,11 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                             dec.line_through = true;
                             any_line = true;
                         }
-                        "none" | "blink" => any_line = true,
+                        "none" => any_line = true,
+                        "blink" => {
+                            dec.blink = true;
+                            any_line = true;
+                        }
                         "auto" => thickness = Some(None),
                         "from-font" => {
                             thickness = Some(None);
@@ -258,7 +262,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     Some("underline") => dec.underline = true,
                     Some("overline") => dec.overline = true,
                     Some("line-through") => dec.line_through = true,
-                    Some("none") | Some("blink") => {}
+                    Some("none") => {}
+                    Some("blink") => dec.blink = true,
+                    Some("spelling-error") => dec.error = 1,
+                    Some("grammar-error") => dec.error = 2,
                     _ => return true,
                 }
             }
@@ -301,7 +308,11 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             } else if let Some(l) = super::len_no_auto(c0, ctx) {
                 // calc() mixing lengths and percentages: resolve against
                 // this element's font size.
-                style.text_underline_offset = UnderlineOffset::Px(l.resolve_or_zero(style.font_size));
+                style.text_underline_offset = match l {
+                    // (`calc(70% + 0em)` is `70%`.)
+                    Length::Percent(p) | Length::Calc(_, p) if !matches!(l, Length::Calc(v, _) if v != 0.0) => UnderlineOffset::Percent(p),
+                    l => UnderlineOffset::Px(l.resolve_or_zero(style.font_size)),
+                };
             }
         }
         "text-underline-position" => {
@@ -319,10 +330,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             style.text_underline_position = pos;
         }
         "text-decoration-inset" => {
+            style.text_decoration_inset_auto = false;
             if values::is_ident(c0, "auto") && comps.len() == 1 {
                 // A UA-chosen trim at each end.
                 let t = Length::Px(style.font_size / 8.0);
                 style.text_decoration_inset = (t, t);
+                style.text_decoration_inset_auto = true;
             } else if comps.len() <= 2 {
                 let Some(a) = super::len_no_auto(c0, ctx) else { return true };
                 let b = match comps.get(1) {
@@ -650,6 +663,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         }
         "text-emphasis-position" => {
             let (mut over, mut side) = (None, None);
+            style.text_emphasis_auto = false;
             for c in comps {
                 match values::ident(c).as_deref() {
                     Some("over") if over.is_none() => over = Some(true),
@@ -659,6 +673,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     Some("auto") if comps.len() == 1 => {
                         over = Some(true);
                         side = Some(true);
+                        style.text_emphasis_auto = true;
                     }
                     _ => return true,
                 }

@@ -18,6 +18,8 @@ mod images;
 mod svg;
 mod keywords;
 mod shapes;
+mod textdecor;
+mod ui;
 mod textprops;
 mod transforms;
 
@@ -129,6 +131,7 @@ fn fmt_num(n: f32) -> String {
 fn canonical_property_name(name: String) -> String {
     match name.as_str() {
         "-webkit-filter" => "filter".into(),
+        "-webkit-appearance" => "appearance".into(),
         // `font-width` is the new name of `font-stretch`.
         "font-width" => "font-stretch".into(),
         // Prefixed aliases of the transform properties.
@@ -849,7 +852,7 @@ fn specified_color(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(k) = ident(c) {
         if css_wide(&k)
             || (k == "auto" && matches!(name, "caret-color" | "accent-color"))
-            || (k == "invert" && name == "outline-color")
+            || (matches!(k.as_str(), "auto" | "invert") && name == "outline-color")
             || parse_color_component(c).is_some() {
             return Some(k);
         }
@@ -1083,6 +1086,12 @@ fn wrap_property(name: &str) -> bool {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if let Some(v) = textdecor::specified(name, tokens) {
+        return v;
+    }
+    if let Some(v) = ui::specified(name, tokens) {
+        return v;
+    }
     if let Some(result) = textprops::specified(name, tokens) {
         return result;
     }
@@ -3620,6 +3629,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "dominant-baseline",
     "dynamic-range-limit",
     "empty-cells",
+    "field-sizing",
     "fill",
     "fill-opacity",
     "fill-rule",
@@ -3678,6 +3688,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "inset-block-start",
     "inset-inline-end",
     "inset-inline-start",
+    "interactivity",
     "interpolate-size",
     "isolation",
     "justify-content",
@@ -3829,8 +3840,10 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "text-box-trim",
     "text-combine-upright",
     "text-decoration-color",
+    "text-decoration-inset",
     "text-decoration-line",
     "text-decoration-skip-ink",
+    "text-decoration-skip-spaces",
     "text-decoration-style",
     "text-decoration-thickness",
     "text-emphasis-color",
@@ -3913,6 +3926,17 @@ fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(0.0))
 }
 
+/// The name in `::highlight(name)` (lowercased input), when it is a
+/// valid custom identifier.
+fn highlight_pseudo_name(text: &str) -> Option<String> {
+    let inner = text.strip_prefix("::highlight(")?.strip_suffix(')')?.trim();
+    let mut chars = inner.chars();
+    let first = chars.next()?;
+    let ident = (first.is_ascii_alphabetic() || first == '_' || first == '-' || !first.is_ascii())
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii());
+    (ident && !matches!(inner, "inherit" | "initial" | "unset" | "default" | "none")).then(|| inner.to_string())
+}
+
 fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)) else {
         return Err(realm.throw_type_error("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."));
@@ -3930,7 +3954,11 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
             "::backdrop" => Some(PseudoElement::Backdrop),
             "::marker" => Some(PseudoElement::Marker),
             "::placeholder" => Some(PseudoElement::Placeholder),
-            _ => None,
+            "::selection" => Some(PseudoElement::Selection),
+            "::target-text" => Some(PseudoElement::TargetText),
+            "::spelling-error" => Some(PseudoElement::SpellingError),
+            "::grammar-error" => Some(PseudoElement::GrammarError),
+            name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
         }
     };
     // A pseudo-element argument this engine does not know has no style.

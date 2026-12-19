@@ -66,6 +66,8 @@ props! {
     32 "font-optical-sizing", true, "auto";
     33 "scrollbar-color", true, "auto";
     34 "text-autospace", true, "normal";
+    35 "text-decoration-skip-spaces", false, "start end";
+    36 "interactivity", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -209,6 +211,15 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
+        "text-decoration-skip-spaces" => match comps {
+            [c] => one_of(c, &["none", "all", "start", "end"])?,
+            [a, b] => match (values::ident(a)?.as_str(), values::ident(b)?.as_str()) {
+                ("start", "end") | ("end", "start") => "start end".into(),
+                _ => return None,
+            },
+            _ => return None,
+        },
+        "interactivity" => single(comps, &["auto", "inert"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
         "font-optical-sizing" => single(comps, &["auto", "none"])?,
         "hanging-punctuation" => match comps {

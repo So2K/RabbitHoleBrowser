@@ -153,6 +153,8 @@ enum Prop {
     MaskImage,
     OutlineColor,
     TabSize,
+    TextUnderlineOffset,
+    TextDecorationThickness,
     ObjectPosition,
     TransformOrigin,
     PerspectiveOrigin,
@@ -381,7 +383,7 @@ discrete_props![
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
     "font-language-override", "counter-reset", "counter-increment", "counter-set", "image-orientation", "quotes",
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
-    "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
+    "text-underline-position", "text-emphasis-position", "text-emphasis-style", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
     "row-rule-visibility-items", "rule-overlap", "font-palette",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
@@ -390,7 +392,7 @@ discrete_props![
     "transform-style",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
-    "buffered-rendering", "dominant-baseline", "field-sizing", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
+    "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
@@ -415,6 +417,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "font" => &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "text-decoration" => &["text-decoration-line", "text-decoration-style"],
+        "text-emphasis" => &["text-emphasis-style"],
         "font-synthesis" => &["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position"],
         "border-style" | "border" => &["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
         "border-top" => &["border-top-style"],
@@ -597,6 +600,8 @@ const ALL: &[Prop] = &[
     Prop::MaskImage,
     Prop::OutlineColor,
     Prop::TabSize,
+    Prop::TextUnderlineOffset,
+    Prop::TextDecorationThickness,
     Prop::ObjectPosition,
     Prop::TransformOrigin,
     Prop::PerspectiveOrigin,
@@ -737,6 +742,8 @@ impl Prop {
             Prop::MaskImage => "mask-image",
             Prop::OutlineColor => "outline-color",
             Prop::TabSize => "tab-size",
+            Prop::TextUnderlineOffset => "text-underline-offset",
+            Prop::TextDecorationThickness => "text-decoration-thickness",
             Prop::ObjectPosition => "object-position",
             Prop::TransformOrigin => "transform-origin",
             Prop::PerspectiveOrigin => "perspective-origin",
@@ -931,6 +938,10 @@ enum Val {
     Discrete(DiscreteValue),
     /// `tab-size`: a number of spaces, or a length (px) when `true`.
     Tab(f32, bool),
+    /// `text-underline-offset` (with the font size its percentage is of).
+    Uo(rabbithole_style::UnderlineOffset, f32),
+    /// `text-decoration-thickness`: a length, or `auto` / `from-font` (`None`, flag).
+    Thick(Option<f32>, bool),
     /// A position (`object-position`, `transform-origin` without its z,
     /// `perspective-origin`).
     Pair((Length, Length)),
@@ -1290,6 +1301,8 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         Cx | Cy | R | Rx | Ry | X | Y => Val::L(s.svg_geometry.as_deref().copied().unwrap_or_default().get(p.name()).unwrap_or(Length::Px(0.0))),
         OutlineColor => Val::C(s.outline_color.unwrap_or(s.color)),
         TabSize => Val::Tab(s.tab_size, s.tab_size_length),
+        TextUnderlineOffset => Val::Uo(s.text_underline_offset, s.font_size),
+        TextDecorationThickness => Val::Thick(s.text_decoration_thickness, s.text_decoration_thickness_from_font),
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
         PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
@@ -1598,6 +1611,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (TextShadow, Val::Sh(v)) => s.text_shadow = v.clone(),
         (OutlineColor, Val::C(c)) => s.outline_color = Some(*c),
         (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
+        (TextUnderlineOffset, Val::Uo(v, _)) => s.text_underline_offset = *v,
+        (TextDecorationThickness, Val::Thick(v, f)) => (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f),
         (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
         (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
         (TransformOrigin, Val::Origin(p, z)) => {
@@ -2860,6 +2875,23 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Axes(x), Val::Axes(y)) => zip_axes(x, y, |p, q| lerp(p, q, t)).map(Val::Axes).unwrap_or_else(discrete),
         (Val::Origin(x, xz), Val::Origin(y, yz)) => lerp_pair(x, y, t).map(|p| Val::Origin(p, lerp(*xz, *yz, t))).unwrap_or_else(discrete),
         (Val::Tab(x, f), Val::Tab(y, g)) if f == g => Val::Tab(lerp(*x, *y, t).max(0.0), *f),
+        (Val::Uo(x, fx), Val::Uo(y, fy)) => {
+            use rabbithole_style::UnderlineOffset as U;
+            // (A length and a percentage mix as pixels, the percentage of 1em.)
+            match (x, y) {
+                (U::Px(p), U::Px(q)) => Val::Uo(U::Px(lerp(*p, *q, t)), *fx),
+                (U::Percent(p), U::Percent(q)) => Val::Uo(U::Percent(lerp(*p, *q, t)), *fx),
+                // (A zero length leaves the percentage alone: `calc(70% + 0px)` is `70%`.)
+                (U::Percent(p), U::Px(q)) if *q == 0.0 => Val::Uo(U::Percent(lerp(*p, 0.0, t)), *fx),
+                (U::Px(p), U::Percent(q)) if *p == 0.0 => Val::Uo(U::Percent(lerp(0.0, *q, t)), *fx),
+                (U::Px(_), U::Percent(_)) | (U::Percent(_), U::Px(_)) if t <= 0.0 => a.clone(),
+                (U::Px(_), U::Percent(_)) | (U::Percent(_), U::Px(_)) if t >= 1.0 => b.clone(),
+                (U::Px(p), U::Percent(q)) => Val::Uo(U::Px(lerp(*p, q * fy / 100.0, t)), *fx),
+                (U::Percent(p), U::Px(q)) => Val::Uo(U::Px(lerp(p * fx / 100.0, *q, t)), *fx),
+                _ => discrete(),
+            }
+        }
+        (Val::Thick(Some(x), false), Val::Thick(Some(y), false)) => Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
@@ -4304,6 +4336,9 @@ fn add_values(under: &Val, v: &Val) -> Val {
             _ => v.clone(),
         },
         (Val::Tab(a, f), Val::Tab(b, g)) if f == g => Val::Tab(a + b, *f),
+        (Val::Uo(rabbithole_style::UnderlineOffset::Px(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Px(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Px(a + b), *f),
+        (Val::Uo(rabbithole_style::UnderlineOffset::Percent(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Percent(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Percent(a + b), *f),
+        (Val::Thick(Some(a), false), Val::Thick(Some(b), false)) => Val::Thick(Some(a + b), false),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
         (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match resolve_sum(add_values(&Val::C(*a), &Val::C(*b))) {
             Val::C(c) => Val::OptColor(Some(c)),
@@ -4458,6 +4493,9 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
+        (Val::Uo(rabbithole_style::UnderlineOffset::Auto, _), _) | (_, Val::Uo(rabbithole_style::UnderlineOffset::Auto, _)) => false,
+        (Val::Uo(..), Val::Uo(..)) => true,
+        (Val::Thick(Some(_), false), Val::Thick(Some(_), false)) => true,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::OptColor(Some(_)), Val::OptColor(Some(_))) => true,
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
@@ -4674,6 +4712,25 @@ mod tests {
         let mut declared = Vec::new();
         props_declared("font", &mut declared);
         assert!(declared.contains(&Prop::FontWeight) && declared.contains(&Prop::Discrete("font-variant-caps")));
+    }
+
+    #[test]
+    fn text_decoration_lengths_interpolate() {
+        use rabbithole_style::UnderlineOffset as U;
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Px(15.0), 16.0), &Val::Uo(U::Px(0.0), 16.0), 0.3));
+        assert_eq!(s.text_underline_offset, U::Px(10.5));
+        set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Auto, 16.0), &Val::Uo(U::Px(4.0), 16.0), 0.6));
+        assert_eq!(s.text_underline_offset, U::Px(4.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(2.0), false), &Val::Thick(Some(12.0), false), 0.5));
+        assert_eq!(s.text_decoration_thickness, Some(7.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(None, false), &Val::Thick(Some(12.0), false), 0.5));
+        assert_eq!(s.text_decoration_thickness, Some(12.0));
+        set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Px(16.0), 16.0), &Val::Uo(U::Percent(0.0), 16.0), 0.3));
+        assert_eq!(s.text_underline_offset, U::Px(11.2));
+        let mut declared = Vec::new();
+        props_declared("text-underline-offset", &mut declared);
+        assert_eq!(declared, vec![Prop::TextUnderlineOffset]);
     }
 
     #[test]

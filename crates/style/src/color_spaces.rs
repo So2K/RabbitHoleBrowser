@@ -249,6 +249,17 @@ pub(crate) fn system_color_for_scheme(name: &str, dark: bool) -> Option<Color> {
         "inactivecaptiontext" => "graytext",
         n => n,
     };
+    if let Some(a) = crate::values::accent() {
+        match name {
+            "accentcolor" => return Some(a),
+            // Black on a light accent, white on a dark one.
+            "accentcolortext" => {
+                let luma = 0.299 * f32::from(a.r) + 0.587 * f32::from(a.g) + 0.114 * f32::from(a.b);
+                return Some(if luma > 140.0 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) });
+            }
+            _ => {}
+        }
+    }
     if dark {
         let dark_color = match name {
             "canvas" => Some(Color::rgb(18, 18, 18)),
