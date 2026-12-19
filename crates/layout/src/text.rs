@@ -397,7 +397,7 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
             out.push(Seg::Word(std::mem::take(word)));
         }
     };
-    let preserve_spaces = matches!(ws, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces);
+    let preserve_spaces = matches!(ws, WhiteSpace::Pre | WhiteSpace::PreWrap) || ws.is_break_spaces();
     let preserve_newlines = ws.preserves_newlines();
     // Segment breaks may vanish only in texts that have one.
     let collapses_nl = !preserve_newlines && text.as_bytes().contains(&b'\n');

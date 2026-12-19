@@ -183,6 +183,46 @@ fn scroll_frame(ctx: &LayoutContext, tree: &LayoutTree, cb: Option<NodeId>) -> (
     (total,own)
 }
 
+/// The scroll containers between `anchor` and the containing block `cb`
+/// (following containing blocks), with the axes each scrolls and its
+/// physical scroll offset.
+fn scrollers_around(ctx: &LayoutContext, tree: &LayoutTree, anchor: NodeId, cb: Option<NodeId>) -> Vec<(NodeId,bool,bool,(f32,f32))> {
+    use rabbithole_style::Overflow::{Clip,Visible};
+    let mut out = Vec::new();
+    let Some(style) = ctx.styles.get(anchor) else { return out; };
+    let mut current = containing_node(ctx,anchor,style);
+    let mut guard = 0;
+    while let Some(n) = current.filter(|n| Some(*n) != cb) {
+        guard += 1;
+        if guard > 4096 { break; }
+        if let Some((b,coordinates)) = tree.box_and_coordinates(ctx.doc,n) {
+            if b.scroll_container {
+                let sx = !matches!(b.style.overflow_x,Visible|Clip);
+                let sy = !matches!(b.style.overflow_y,Visible|Clip);
+                if sx || sy { out.push((n,sx,sy,crate::tree::physical_vector(coordinates,b.scroll_offset))); }
+            }
+        }
+        let Some(s) = ctx.styles.get(n) else { break; };
+        current = containing_node(ctx,n,s);
+    }
+    out
+}
+
+/// The shift that undoes, per axis, the scrolling of `anchor`'s containers
+/// when its nearest scroll container in that axis is not the default
+/// anchor's: scroll compensation applies in an axis only to anchors sharing
+/// it (CSS Anchor Positioning, "compensate for scroll").
+fn uncompensated_scroll(ctx: &LayoutContext, tree: &LayoutTree, default: Option<NodeId>, anchor: NodeId, cb: Option<NodeId>) -> (f32,f32) {
+    let Some(default) = default.filter(|d| *d != anchor) else { return (0.,0.); };
+    let (own,theirs) = (scrollers_around(ctx,tree,anchor,cb),scrollers_around(ctx,tree,default,cb));
+    let nearest_x = |v: &[(NodeId,bool,bool,(f32,f32))]| v.iter().find(|c| c.1).map(|c| c.0);
+    let nearest_y = |v: &[(NodeId,bool,bool,(f32,f32))]| v.iter().find(|c| c.2).map(|c| c.0);
+    let mut shift = (0.,0.);
+    if nearest_x(&own) != nearest_x(&theirs) { shift.0 = own.iter().filter(|c| c.1).map(|c| c.3.0).sum(); }
+    if nearest_y(&own) != nearest_y(&theirs) { shift.1 = own.iter().filter(|c| c.2).map(|c| c.3.1).sum(); }
+    shift
+}
+
 /// Is `node` laid out in viewport coordinates, inside a fixed box?
 fn in_viewport_frame(ctx: &LayoutContext, tree: &LayoutTree, node: NodeId) -> bool {
     let mut current = Some(node);
@@ -539,6 +579,11 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
         // Boxes are laid out before the scroll containers around their
         // containing block shift them: place them in that unshifted frame.
         let (frame,own_scroll) = scroll_frame(ctx,tree,cb_node);
+        let default_anchor = s.position_anchor.as_deref().and_then(|name| {
+            named.get(&(ctx.doc.tree_root(id),name_scope(ctx,id,name),name)).and_then(|candidates| {
+                candidates.iter().rev().copied().find(|&a| acceptable(ctx,a,id,cb_node,order,&orders))
+            })
+        });
         let bounds = |a| untransformed(a).map(|r| {
             let r = through_transforms(ctx,tree,a,cb_node,r);
             // Fixed boxes are laid out in viewport coordinates, the rest in
@@ -549,7 +594,9 @@ pub(crate) fn placements(ctx: &LayoutContext, tree: &LayoutTree, choices: &HashM
                 let (x,y) = ctx.page_scroll;
                 if anchor_in_viewport { r.translate(x,y) } else { r.translate(-x,-y) }
             };
-            r.translate(frame.0,frame.1)
+            let r = r.translate(frame.0,frame.1);
+            let (ux,uy) = uncompensated_scroll(ctx,tree,default_anchor,a,cb_node);
+            r.translate(ux,uy)
         });
         let lookup = |name: Option<&str>| if let Some(name) = name.or(s.position_anchor.as_deref()) {
             named.get(&(ctx.doc.tree_root(id), name_scope(ctx,id,name), name)).and_then(|candidates| {

@@ -26,7 +26,7 @@ use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, Formatting, FragmentKind, LayoutBox};
 use rabbithole_gfx::Rect;
 use rabbithole_style::props::multicol as mc;
-use rabbithole_style::{ComputedStyle, Overflow};
+use rabbithole_style::{ComputedStyle, FlexDirection, Overflow};
 
 /// A fragment of a box broken across columns.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,8 +132,7 @@ pub(crate) fn breaks_inside(c: &LayoutBox) -> bool {
 
 /// A block container whose contents can break across columns.
 fn fragmentable_box(c: &LayoutBox) -> bool {
-    matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
-        && matches!(c.formatting, Formatting::Block | Formatting::Inline)
+    (matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock) && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c)) || table_part(c))
         // (Scroll containers are monolithic; `overflow: clip` boxes are
         // not, CSS Overflow 3 §3.1.)
         && !(c.clips && [c.style.overflow_x, c.style.overflow_y].iter().any(|o| matches!(o, Overflow::Hidden | Overflow::Auto | Overflow::Scroll)))
@@ -141,6 +140,108 @@ fn fragmentable_box(c: &LayoutBox) -> bool {
         && !c.style.multicol
         // (Size containment makes a box monolithic, CSS Contain 2 §3.)
         && !c.style.contain_size
+}
+
+/// A flex or grid container whose in-flow items follow each other down
+/// the flow in document order (a column flex container, a one-column
+/// grid, a row of single-item lines): the items break across columns like
+/// block children. Items placed side by side are parallel flows, which
+/// are not fragmented (the container stays monolithic).
+fn stacked_items(c: &LayoutBox) -> bool {
+    matches!(c.formatting, Formatting::Flex | Formatting::Grid)
+        // (A row flex container of a fixed block size is not grown or cut at a
+        // break, and an item that is itself a multicol container breaks into
+        // rows: both are left whole.)
+        && (c.style.height.is_auto() || c.formatting == Formatting::Grid || column_flex_within(c))
+        && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
+        && !starts_with_forced_break(c)
+        && !ends_with_margin(c)
+        && stacked_children(c)
+}
+
+/// A column flex container whose items all lie inside it.
+fn column_flex_within(c: &LayoutBox) -> bool {
+    c.formatting == Formatting::Flex
+        && matches!(c.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+        && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.margin_rect().bottom() <= c.rect.bottom() + EPS)
+        && c.children.iter().all(|i| i.children.iter().all(|g| g.flow != Flow::InFlow || g.clamped || g.margin_rect().bottom() <= i.rect.bottom() + EPS))
+}
+
+/// Does the first in-flow descendant chain of `c` start with a forced
+/// break (which would propagate to the container)?
+fn starts_with_forced_break(c: &LayoutBox) -> bool {
+    let mut cur = c;
+    while let Some(first) = child_order(cur).into_iter().map(|i| &cur.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped) {
+        if mc::is_forced_break(first.style.break_before) {
+            return true;
+        }
+        cur = first;
+    }
+    false
+}
+
+/// Does the last in-flow item end with a bottom margin that sticks out of
+/// the container (it would have to be truncated at a break)?
+fn ends_with_margin(c: &LayoutBox) -> bool {
+    child_order(c).into_iter().map(|i| &c.children[i]).rev().find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|i| i.margin_rect().bottom() > i.rect.bottom() + EPS)
+}
+
+/// The order in which the children of `b` are met down the flow: document
+/// order, except that the in-flow items of a flex or grid container
+/// (`order`, `*-reverse`, grid placement) are taken in visual order.
+fn child_order(b: &LayoutBox) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..b.children.len()).collect();
+    if matches!(b.formatting, Formatting::Flex | Formatting::Grid) {
+        let slots: Vec<usize> = order.iter().copied().filter(|&i| b.children[i].flow == Flow::InFlow).collect();
+        let mut items = slots.clone();
+        items.sort_by(|&x, &y| b.children[x].margin_rect().y.total_cmp(&b.children[y].margin_rect().y));
+        for (slot, item) in slots.into_iter().zip(items) {
+            order[slot] = item;
+        }
+    }
+    order
+}
+
+/// Do the in-flow children of `c` follow each other down the flow?
+fn stacked_children(c: &LayoutBox) -> bool {
+    let mut bottom = f32::NEG_INFINITY;
+    for i in child_order(c).into_iter().map(|i| &c.children[i]) {
+        if i.flow != Flow::InFlow || i.clamped || crate::table::is_column(i) {
+            if i.flow.is_float() {
+                return false;
+            }
+            continue;
+        }
+        if i.is_inline_level() {
+            return false;
+        }
+        let r = i.margin_rect();
+        if r.y < bottom - EPS && !(r.h <= EPS && r.y >= bottom - EPS) {
+            return false;
+        }
+        bottom = bottom.max(r.bottom());
+    }
+    true
+}
+
+/// The parts of a table that break across columns: the wrapper, the
+/// table (with separated borders), row groups, rows of one cell, and cells.
+/// Rows of several cells hold parallel flows and stay whole.
+fn table_part(c: &LayoutBox) -> bool {
+    use crate::table::is_row_group;
+    match c.kind {
+        BoxKind::Block if c.formatting == Formatting::TableWrapper || is_row_group(c) => stacked_children(c),
+        BoxKind::Table => c.table_paint.is_none() && stacked_children(c),
+        BoxKind::TableRow => {
+            let mut cells = c.children.iter().filter(|i| i.flow == Flow::InFlow && i.kind == BoxKind::TableCell);
+            match (cells.next(), cells.next()) {
+                (Some(cell), None) => cell.rect.bottom() <= c.rect.bottom() + EPS && stacked_children(c),
+                _ => false,
+            }
+        }
+        BoxKind::TableCell => matches!(c.formatting, Formatting::Block | Formatting::Inline),
+        _ => false,
+    }
 }
 
 const NONE: u32 = u32::MAX;
@@ -329,8 +430,9 @@ impl Collector {
     fn block(&mut self, b: &LayoutBox) {
         let mut prev = NONE;
         let (mut forced_after, mut avoid_after) = (false, false);
-        for c in &b.children {
-            if c.clamped {
+        for i in child_order(b) {
+            let c = &b.children[i];
+            if c.clamped || crate::table::is_column(c) {
                 continue;
             }
             match c.flow {
@@ -852,7 +954,7 @@ impl Mover<'_> {
             sub.contents(c);
             let end = (c.rect.bottom() + self.off).max(start);
             sub.sets = &sets;
-            sub.fragment(c, start, end);
+            sub.fragment(c, start, end, false);
         } else {
             let k = self.lock.unwrap_or_else(|| self.g.col(start));
             c.translate(self.g.dx(k), self.off + self.g.dy(k));
@@ -929,8 +1031,9 @@ impl Mover<'_> {
     }
 
     fn block(&mut self, b: &mut LayoutBox) {
-        for c in &mut b.children {
-            if c.clamped {
+        for i in child_order(b) {
+            let c = &mut b.children[i];
+            if c.clamped || crate::table::is_column(c) {
                 continue;
             }
             match c.flow {
@@ -957,6 +1060,9 @@ impl Mover<'_> {
     /// A fragmentable container: its contents, then its fragments.
     fn container(&mut self, c: &mut LayoutBox) {
         let at = self.i;
+        // (Whether its in-flow children lie inside it: what overflows it
+        // is not part of its fragments.)
+        let contained = c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS);
         self.next();
         let start = c.rect.y + self.off;
         let outer_lock = self.lock;
@@ -973,7 +1079,7 @@ impl Mover<'_> {
         self.positioned -= positioned as u32;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
-        self.fragment(c, start, end);
+        self.fragment(c, start, end, contained);
         self.lock = outer_lock;
         self.first = outer_first.or(self.first);
     }
@@ -1012,7 +1118,7 @@ impl Mover<'_> {
                 *r = r.translate(dx, dy);
             }
         }
-        self.fragment(c, start, end);
+        self.fragment(c, start, end, false);
     }
 
     fn float(&mut self, c: &mut LayoutBox) {
@@ -1030,7 +1136,7 @@ impl Mover<'_> {
 
     /// Place a fragmentable container spanning `[start, end)` of the
     /// flow (strut-adjusted strip coordinates); its contents were moved.
-    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32) {
+    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32, contained: bool) {
         let growth = (end - start) - c.rect.h;
         let content = Rect::new(c.content_rect.x, c.content_rect.y + (start - c.rect.y), c.content_rect.w, (c.content_rect.h + growth).max(0.0));
         let border = Rect::new(c.rect.x, start, c.rect.w, end - start);
@@ -1055,6 +1161,31 @@ impl Mover<'_> {
         }
         if parts.is_empty() {
             parts.push((self.g, self.g.col(start), start, end));
+        }
+        // A monolithic child taller than what is left of the last column
+        // overflows it: the fragment holding it covers it.
+        let (mut border, mut content) = (border, content);
+        if contained {
+            if let Some(&(g, k, _, hi)) = parts.last() {
+                let (dx, dy) = (g.dx(k), g.dy(k));
+                let (x0, x1) = (border.x + dx - EPS, border.x + dx + border.w + EPS);
+                let deepest = c
+                    .children
+                    .iter()
+                    .filter(|i| i.flow == Flow::InFlow && !i.clamped && i.rect.x >= x0 && i.rect.x < x1)
+                    .map(|i| i.rect.bottom() - dy)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if deepest > hi + EPS {
+                    let more = deepest - hi;
+                    if let Some(l) = parts.last_mut() {
+                        l.3 += more;
+                    }
+                    if parts.len() == 1 {
+                        border.h += more;
+                        content.h += more;
+                    }
+                }
+            }
         }
         if parts.len() == 1 {
             let (g, k, _, _) = parts[0];

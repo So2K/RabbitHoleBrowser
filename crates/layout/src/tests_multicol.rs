@@ -142,3 +142,75 @@ fn flex_abspos_static_position_follows_alignment() {
     let r = fx.rect(&tree, "a");
     assert!(close(r.x, 80.0) && close(r.y, 40.0), "{r:?}");
 }
+
+#[test]
+fn a_column_flex_container_is_broken_between_its_items() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div id=f style="display:flex; flex-direction:column"><div id=a style="height:60px"></div><div id=b style="height:80px"></div></div></div>"#);
+    let tree = fx.layout();
+    let pieces = fx.pieces(&tree, "f");
+    assert_eq!(pieces.len(), 2, "{}", tree.dump());
+    assert!(close(pieces[0].x, 0.0) && close(pieces[0].h, 100.0), "{pieces:?}");
+    assert!(close(pieces[1].x, 100.0) && close(pieces[1].y, 0.0) && close(pieces[1].h, 40.0), "{pieces:?}");
+    let a = fx.rect(&tree, "a");
+    assert!(close(a.x, 0.0) && close(a.y, 0.0), "{a:?}");
+    // (The second item starts at 60 in the first column and goes on in the second.)
+    let b = fx.pieces(&tree, "b");
+    assert_eq!(b.len(), 2, "{}", tree.dump());
+    assert!(close(b[0].x, 0.0) && close(b[0].y, 60.0) && close(b[0].h, 40.0), "{b:?}");
+    assert!(close(b[1].x, 100.0) && close(b[1].y, 0.0) && close(b[1].h, 40.0), "{b:?}");
+}
+
+#[test]
+fn a_one_column_grid_is_broken_between_its_rows() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div id=g style="display:grid"><div id=a style="height:100px"></div><div id=b style="height:50px"></div></div></div>"#);
+    let tree = fx.layout();
+    let b = fx.rect(&tree, "b");
+    assert!(close(b.x, 100.0) && close(b.y, 0.0), "{b:?}\n{}", tree.dump());
+}
+
+#[test]
+fn side_by_side_flex_items_stay_whole() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <div id=f style="display:flex"><div id=a style="height:150px; width:20px"></div><div id=b style="height:50px; width:20px"></div></div></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "f").is_empty(), "{}", tree.dump());
+}
+
+#[test]
+fn flex_and_grid_containers_that_cannot_be_split_cleanly_stay_whole() {
+    let cases = [
+        // a row flex container of a fixed block size
+        r#"<div id=f style="display:flex; height:150px"><div style="height:140px"></div></div>"#,
+        // an item that is a multicol container
+        r#"<div id=f style="display:grid"><div style="columns:2; height:60px"></div><div style="height:80px"></div></div>"#,
+        // a forced break at the start propagates to the container
+        r#"<div id=f style="display:flex; flex-direction:column"><div><div style="height:60px; break-before:column"></div></div><div style="height:80px"></div></div>"#,
+        // a bottom margin sticking out of the container
+        r#"<div id=f style="display:flex; flex-direction:column"><div style="height:60px"></div><div style="height:80px; margin-bottom:50px"></div></div>"#,
+    ];
+    for c in cases {
+        let fx = Fx::new(&format!(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">{c}</div>"#));
+        let tree = fx.layout();
+        assert!(fx.pieces(&tree, "f").is_empty(), "{c}\n{}", tree.dump());
+    }
+}
+
+#[test]
+fn table_rows_of_one_cell_break_across_columns() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <table id=t style="border-spacing:0; width:100%"><tr><td id=c1 style="padding:0"><div style="height:70px"></div></td></tr>
+        <tr><td id=c2 style="padding:0"><div id=d style="height:60px; break-inside:avoid"></div></td></tr></table></div>"#);
+    let tree = fx.layout();
+    let d = fx.rect(&tree, "d");
+    assert!(close(d.x, 100.0) && close(d.y, 0.0), "{d:?}\n{}", tree.dump());
+}
+
+#[test]
+fn table_rows_of_several_cells_stay_whole() {
+    let fx = Fx::new(r#"<div id=mc style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
+        <table id=t style="border-spacing:0; width:100%"><tr><td style="padding:0"><div style="height:70px"></div></td><td style="padding:0"><div id=d style="height:60px"></div></td></tr></table></div>"#);
+    let tree = fx.layout();
+    assert!(fx.pieces(&tree, "t").is_empty(), "{}", tree.dump());
+}

@@ -760,3 +760,121 @@ fn inline_shadow_hosts_follow_their_rendered_children_in_the_hit_stack() {
     "#);
     assert_eq!(result, "true,true,true,true");
 }
+
+const BOUNDARY_PAGE: &str = r#"
+    <div id=parent style="width:100px;height:100px"><div id=child style="width:100px;height:100px"></div></div>
+    <script>
+    window.log = [];
+    for (const type of ['mouseover', 'mouseout', 'mouseenter', 'mouseleave', 'mousedown', 'mouseup', 'mousemove', 'click']) {
+        for (const id of ['parent', 'child']) {
+            document.getElementById(id).addEventListener(type, e => {
+                if (e.target.id === id) log.push(type + '@' + id);
+            }, {capture: true});
+        }
+    }
+    </script>"#;
+
+#[test]
+fn removing_the_over_target_enters_what_is_under_the_pointer_without_leaving_ancestors() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    eval(&e, &mut page, "log.length = 0; document.getElementById('child').remove(); ''");
+    // The next pointer input first reports what the removal changed.
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "log.join()"), "mouseover@parent,mousemove@parent");
+}
+
+#[test]
+fn removing_the_mousedown_target_enters_its_parent_before_mouseup() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    eval(&e, &mut page, "document.getElementById('child').addEventListener('mousedown', e => e.target.remove()); ''");
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    eval(&e, &mut page, "log.length = 0; ''");
+    e.pointer_down(&mut page, 10.0, 10.0, 0, Modifiers::default());
+    e.pointer_up(&mut page, 10.0, 10.0, 0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "log.join()"), "mousedown@child,mouseover@parent,mouseup@parent");
+}
+
+#[test]
+fn compat_mouse_event_follows_a_pointer_event_target_that_was_removed() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    eval(&e, &mut page, "document.getElementById('child').addEventListener('pointerdown', e => e.target.remove()); ''");
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    eval(&e, &mut page, "log.length = 0; ''");
+    e.pointer_down(&mut page, 10.0, 10.0, 0, Modifiers::default());
+    assert_eq!(eval(&e, &mut page, "log.filter(t => t.startsWith('mousedown')).join()"), "mousedown@parent");
+}
+
+#[test]
+fn boundary_and_move_events_report_no_button_and_the_held_buttons() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    eval(&e, &mut page, r#"window.seen = [];
+        for (const type of ['pointermove', 'pointerdown', 'pointerup', 'pointerover', 'mousemove', 'click']) {
+            document.addEventListener(type, ev => seen.push(`${type}:${ev.button}:${ev.buttons}`), true);
+        } ''"#);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    e.pointer_down(&mut page, 10.0, 10.0, 0, Modifiers::default());
+    e.pointer_move(&mut page, 12.0, 12.0, Modifiers::default());
+    e.pointer_up(&mut page, 12.0, 12.0, 0, Modifiers::default());
+    assert_eq!(
+        eval(&e, &mut page, "seen.join()"),
+        "pointerover:-1:0,pointermove:-1:0,mousemove:0:0,pointerdown:0:1,pointermove:-1:1,mousemove:0:1,pointerup:0:0,click:0:0"
+    );
+}
+
+#[test]
+fn clicks_are_pointer_events() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    let result = eval(&e, &mut page, r#"let r = [];
+        document.getElementById('child').addEventListener('click', ev => r.push(ev.constructor.name, ev.pointerId, JSON.stringify(ev.pointerType)));
+        document.getElementById('child').click();
+        r.join()"#);
+    assert_eq!(result, "PointerEvent,-1,");
+}
+
+#[test]
+fn idle_frames_do_not_hit_test_under_a_resting_pointer() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, BOUNDARY_PAGE);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    let _ = e.tick(&mut page);
+    let after_first = page.pointer.frame_refreshes;
+    for _ in 0..20 {
+        let _ = e.tick(&mut page);
+    }
+    assert_eq!(page.pointer.frame_refreshes, after_first, "idle ticks must not hit-test");
+    // A change of the page makes the next frame look again.
+    eval(&e, &mut page, "document.getElementById('child').style.height = '10px'; ''");
+    let _ = e.tick(&mut page);
+    assert!(page.pointer.frame_refreshes > after_first);
+}
+
+#[test]
+fn inner_scroll_under_a_resting_pointer_updates_hover_then_idles() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"
+        <div id=sc style="overflow:auto;width:100px;height:100px">
+          <div id=a style="height:100px"></div><div id=b style="height:100px"></div>
+        </div>
+        <script>
+        window.log = [];
+        for (const id of ['a', 'b']) document.getElementById(id).addEventListener('pointerover', () => log.push(id));
+        </script>"#);
+    e.pointer_move(&mut page, 10.0, 10.0, Modifiers::default());
+    let _ = e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "a");
+    eval(&e, &mut page, "document.getElementById('sc').scrollTop = 100; ''");
+    let _ = e.tick(&mut page);
+    assert_eq!(eval(&e, &mut page, "log.join()"), "a,b");
+    let _ = e.tick(&mut page);
+    let settled = page.pointer.frame_refreshes;
+    for _ in 0..20 {
+        let _ = e.tick(&mut page);
+    }
+    assert_eq!(page.pointer.frame_refreshes, settled, "idle ticks must not hit-test");
+}

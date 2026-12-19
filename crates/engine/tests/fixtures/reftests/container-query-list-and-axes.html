@@ -1,0 +1,11 @@
+<!DOCTYPE html><title>A container query list matches when any query does; an axis the container lacks selects the next container</title>
+<link rel="match" href="container-query-list-and-axes-ref.html">
+<style>
+body { margin: 0 }
+.s { container-type: size; width: 100px; height: 100px }
+.i { container-type: inline-size; width: 80px }
+.t, .u { width: 40px; height: 40px; background: red }
+@container (width < 50px), (height = 100px) { .t { background: green } }
+@container (height > 90px) and (width = 100px) { .u { background: green } }
+</style>
+<div class="s"><div class="i"><div class="t"></div><div class="u"></div></div></div>
