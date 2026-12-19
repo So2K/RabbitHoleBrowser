@@ -87,6 +87,25 @@ second process. These tests do not measure performance or sound quality.
 Review decoder safety, distribution conditions and broader stream support
 before considering general use. Keep the production sandbox intact.
 
+## Playback order and seeks
+
+For progressive MP4, the packet timestamp from the file reader is the
+decode time. The player combines the sample duration table (`stts`)
+and composition offsets (`ctts`) in the selected video track. It applies
+the first non-empty edit's media time as the origin. A decoder still
+receives packets in file order. Each decoded picture carries its own
+presentation time so that a later reference picture can be displayed
+after the B-frames that depend on it. The player keeps one entry per
+composition run. It does not expand runs into a table of every sample.
+
+When a sync sample table (`stss`) is present, the player maps its
+one-based sample numbers to timestamps using the same duration table.
+It seeks the reader to a sync sample at or before the requested position.
+Audio and video use the requested time to discard lead-in data. A seek
+can complete while the video decoder is waiting for input. The first
+packet of the new playback generation survives the decoder flush.
+Fragmented MP4 and Media Source Extensions have separate timing paths.
+
 ## Presentation
 
 - A video gets its own compositor layer when its picture can be placed with

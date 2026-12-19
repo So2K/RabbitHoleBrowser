@@ -146,8 +146,9 @@ process failure affects the tabs it hosts. The start-up log and
 This delivery reduces work in hidden tabs, shares more JavaScript data
 and releases unused image memory. Android starts with a smaller graphics
 allocation for tiles. Pages and embedded frames now use the display pixel ratio
-when choosing images and evaluating media queries. See the
-[release notes](CHANGELOG.md#0278) for the CSS, worker and networking changes.
+when choosing images and evaluating media queries. The player displays
+reordered MP4 pictures at their intended times, including after a loop.
+See the [release notes](CHANGELOG.md#0278) for the CSS, worker and networking changes.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
