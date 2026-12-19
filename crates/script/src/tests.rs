@@ -1147,7 +1147,7 @@ fn geometry_match_media_and_scroll() {
 
 #[test]
 fn fractional_scroll_offset_reads_the_same_everywhere() {
-    let (mut env, mut host) = setup("<html><body></body></html>");
+    let (mut env, mut host) = setup("<!DOCTYPE html><html><body></body></html>");
     env.scroll = (0.0, 75.416664);
     let out = run(
         &mut env,
