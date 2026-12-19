@@ -3819,8 +3819,14 @@ fn mql_matches(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let media = realm.get_str(this, "media")?;
     let media = realm.to_rust_string(media)?;
     let q = rabbithole_css::parse_media_query(&media);
-    let (w, h) = with_env(|env| env.fresh_viewport());
-    Ok(Value::Bool(q.evaluate(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true })))
+    let (w, h, dpr) = with_env(|env| {
+        let (w, h) = env.fresh_viewport();
+        if let Some(screen) = env.screen_size() {
+            rabbithole_css::media::set_device_size(Some(screen));
+        }
+        (w, h, env.device_pixel_ratio())
+    });
+    Ok(Value::Bool(q.evaluate_dpr(&rabbithole_css::MediaEnv { width: w, height: h, screen: true, scripting: true }, dpr)))
 }
 
 fn mql_noop(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {

@@ -1009,6 +1009,12 @@ impl HostEnv for EngineEnv<'_> {
     fn viewport(&self) -> (f32, f32) {
         (self.page.viewport.width, self.page.viewport.height)
     }
+    fn device_pixel_ratio(&self) -> f32 {
+        self.engine.device_pixel_ratio
+    }
+    fn screen_size(&self) -> Option<(f32, f32)> {
+        self.engine.screen_size
+    }
     fn fresh_viewport(&mut self) -> (f32, f32) {
         self.sync_frame_viewport();
         (self.page.viewport.width, self.page.viewport.height)

@@ -177,6 +177,16 @@ pub trait HostEnv {
     fn fresh_viewport(&mut self) -> (f32, f32) {
         self.viewport()
     }
+    /// Device pixels per CSS pixel (`window.devicePixelRatio`, the
+    /// `resolution` media feature).
+    fn device_pixel_ratio(&self) -> f32 {
+        1.0
+    }
+    /// The whole display in CSS pixels (`screen.width` and friends), when
+    /// the embedder knows it; `None` = the viewport stands for the screen.
+    fn screen_size(&self) -> Option<(f32, f32)> {
+        None
+    }
     fn scroll(&self) -> (f32, f32);
     fn set_scroll(&mut self, x: f32, y: f32);
     /// Synchronous resource fetch (same cookie jar / caches as the page).
