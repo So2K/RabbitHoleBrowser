@@ -191,7 +191,10 @@ impl Caches {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PageMemory {
     pub images: usize,
+    /// Decoded images and encoded bytes, including detached raster sources.
     pub image_bytes: usize,
+    /// Subset of image_bytes kept only for detached elements in this page.
+    pub detached_image_bytes: usize,
     pub anim_bytes: usize,
     pub display_items: usize,
     pub js_live_objects: usize,
@@ -225,6 +228,9 @@ impl Page {
                 m.anim_bytes += b;
             }
         }
+        let detached = self.detached_image_bytes();
+        m.image_bytes += detached;
+        m.detached_image_bytes += detached;
         m.display_items += self.display_list.items.len();
         if let Some(host) = self.script.host.as_mut() {
             let realm = host.realm();

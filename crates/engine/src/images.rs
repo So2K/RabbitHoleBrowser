@@ -635,6 +635,8 @@ struct Req {
     status: Status,
     /// Set when the request starts. Resuming a deferred request leaves it clear.
     delays_load: bool,
+    /// The element left the document while this request was in flight.
+    removed: bool,
 }
 
 /// Keep the same six-way image parallelism across all of a page's syncs.
@@ -675,6 +677,15 @@ impl ImageQueue {
             }
         }
     }
+}
+
+/// Removing an element must not keep its entire pixel buffer alive. It
+/// can still be read or reinserted after cache eviction, even if its URL
+/// has been revoked or now serves different bytes.
+struct DetachedImage {
+    source: Arc<rabbithole_gfx::image::ImageSource>,
+    natural: (u32, u32),
+    decoded: std::sync::Weak<Image>,
 }
 
 /// Per-page image bookkeeping (lives in [`Page`]).
@@ -720,6 +731,9 @@ pub struct ImageState {
     last_sync_scroll: (f32, f32),
     /// Image elements in the document at a DOM epoch.
     image_nodes: Option<(u64, Vec<NodeId>)>,
+    /// A synchronous layout read can refresh image_nodes before sync_images.
+    synced_epoch: Option<u64>,
+    detached: HashMap<NodeId, DetachedImage>,
     /// Favicon URL once requested.
     favicon_url: Option<String>,
     /// Decoded favicon (`<link rel=icon>` or `/favicon.ico`).
@@ -773,6 +787,8 @@ impl Default for ImageState {
             script_nodes: Vec::new(),
             preloads_dirty: false,
             image_nodes: None,
+            synced_epoch: None,
+            detached: HashMap::new(),
             events: Vec::new(),
             csp_violations: Vec::new(),
             initial_loads: Vec::new(),
@@ -904,6 +920,47 @@ impl Page {
             || state.events.iter().any(|(node, _, _)| state.reqs.get(node).is_some_and(|request| delaying(*node, request)))
     }
 
+    /// Count the encoded bytes which are no longer in any displayed image.
+    pub(crate) fn detached_image_bytes(&self) -> usize {
+        if self.image_state.detached.is_empty() {
+            return 0;
+        }
+        let mut sources: HashSet<_> = self.images.values().chain(self.background_images.values())
+            .filter_map(|i| i.source.as_ref().map(Arc::as_ptr)).collect();
+        self.image_state.detached.values().filter(|i| sources.insert(Arc::as_ptr(&i.source))).map(|i| i.source.bytes.len()).sum()
+    }
+
+    fn discard_detached_pixels(&mut self, n: NodeId) {
+        let Some(img) = self.images.get(&n) else { return };
+        let Some(source) = img.source.as_ref() else { return };
+        if self.image_state.variants_pinned.contains(&n) {
+            return;
+        }
+        self.image_state.detached.insert(n, DetachedImage {
+            source: source.clone(),
+            natural: (img.natural_width, img.natural_height),
+            decoded: Arc::downgrade(img),
+        });
+        self.images.remove(&n);
+    }
+
+    /// Recover a detached element's pixels without a new request or event.
+    fn restore_image(&mut self, n: NodeId) {
+        let Some(saved) = self.image_state.detached.get(&n) else { return };
+        let decoded = saved.decoded.upgrade().or_else(|| {
+            // After eviction another element may already have restored the
+            // same source. Keep shared pictures shared across reattachments.
+            self.images.values().find(|img| {
+                (img.natural_width, img.natural_height) == saved.natural
+                    && img.source.as_ref().is_some_and(|src| Arc::ptr_eq(src, &saved.source))
+            }).cloned()
+        }).or_else(|| saved.source.decode(saved.natural.0, saved.natural.1).map(Arc::new));
+        if let Some(img) = decoded {
+            self.images.insert(n, img);
+            self.image_state.detached.remove(&n);
+        }
+    }
+
     /// Script-visible state of an `<img>` (naturalWidth, complete, ...).
     pub fn image_info(&self, n: NodeId) -> ImageInfo {
         let img = self.images.get(&n).filter(|i| !i.broken);
@@ -919,7 +976,7 @@ impl Page {
                 Some(v) => vector_natural_size(v, req.map(|r| r.density).unwrap_or(1.0)),
                 None => (i.natural_width, i.natural_height),
             },
-            None => (0, 0),
+            None => self.image_state.detached.get(&n).map_or((0, 0), |i| i.natural),
         };
         ImageInfo {
             natural_width,
@@ -952,6 +1009,56 @@ impl Page {
 }
 
 impl Engine {
+    /// A script can append an image and immediately ask for offsetWidth.
+    /// Restore the pixels before layout, without running source selection.
+    pub(crate) fn restore_reattached_images(&self, page: &mut Page) {
+        if !page.image_state.detached.is_empty() {
+            self.refresh_image_nodes(page);
+        }
+    }
+
+    fn refresh_image_nodes(&self, page: &mut Page) {
+        let epoch = page.doc.epoch();
+        if matches!(&page.image_state.image_nodes, Some((e, _)) if *e == epoch) {
+            return;
+        }
+        let mut hints = self.loader.max_images;
+        let nodes: Vec<_> = page.doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| {
+            if is_image_element(&page.doc, n) { return true; }
+            if hints == 0 || !is_image_preload(&page.doc, n) { return false; }
+            hints -= 1;
+            true
+        }).collect();
+        let old = page.image_state.image_nodes.take();
+        if old.as_ref().is_some_and(|(_, prev)| *prev == nodes) {
+            page.image_state.image_nodes = Some((epoch, nodes));
+            return;
+        }
+        if !page.image_state.detached.is_empty() {
+            for &n in &nodes {
+                page.restore_image(n);
+            }
+        }
+        page.image_state.image_nodes = Some((epoch, nodes));
+        if let Some((_, old)) = old.filter(|_| self.can_drop_image_pixels(page)) {
+            // Only images formerly in the tree. Leave detached preloads
+            // (new Image()), script-pinned pixels and animations alone.
+            for n in old {
+                if !page.doc.is_element(n, "img") || page.doc.is_connected(n) {
+                    continue;
+                }
+                if let Some(req) = page.image_state.reqs.get_mut(&n).filter(|r| r.status == Status::Loading) {
+                    req.removed = true;
+                }
+                page.discard_detached_pixels(n);
+            }
+        }
+    }
+
+    fn can_drop_image_pixels(&self, page: &Page) -> bool {
+        image_variants_enabled() && image_drop_enabled() && self.loader.defer_offscreen_images && !page.image_state.defer_off && page.image_state.force_rect.is_none()
+    }
+
     /// Fetch what loading skipped because `loader.load_images` /
     /// `load_fonts` were off, once they are turned on: `<img>` elements,
     /// background images near the viewport and web fonts. Results arrive
@@ -999,19 +1106,10 @@ impl Engine {
         let scripting = self.scripting;
         let environment = (vp, dpr);
         let environment_changed = page.image_state.environment.replace(environment).is_some_and(|previous| previous != environment);
-        // Image elements of the document: walked again only when the DOM
-        // changed (scrolls and restyles see the same elements).
         let epoch = page.doc.epoch();
-        let dom_changed = !matches!(&page.image_state.image_nodes, Some((e, _)) if *e == epoch);
+        let dom_changed = page.image_state.synced_epoch.replace(epoch) != Some(epoch);
         if dom_changed {
-            let mut hints = self.loader.max_images;
-            let v = page.doc.shadow_including_descendants(Document::ROOT).into_iter().filter(|&n| {
-                if is_image_element(&page.doc, n) { return true; }
-                if hints == 0 || !is_image_preload(&page.doc, n) { return false; }
-                hints -= 1;
-                true
-            }).collect();
-            page.image_state.image_nodes = Some((epoch, v));
+            self.refresh_image_nodes(page);
         }
         let mut nodes: Vec<NodeId> = match &page.image_state.image_nodes {
             Some((_, v)) => v.iter().copied().filter(|&n| {
@@ -1068,6 +1166,7 @@ impl Engine {
             }.filter(|c| !is_dangling_fetch(&c.url))
                 .and_then(|c| crate::encoding_join(&page.doc, &page.base_url, &c.url).filter(|u| u.scheme != "javascript").map(|u| (u, c.density)));
             let Some((url, density)) = choice else {
+                page.image_state.detached.remove(&n);
                 page.image_state.environment_reqs.remove(&n);
                 if page.image_state.reqs.remove(&n).is_some() || page.images.contains_key(&n) {
                     if page.images.remove(&n).is_some() {
@@ -1092,7 +1191,7 @@ impl Engine {
                     page.image_state.initial_loads.push((n, key.clone()));
                 }
                 let delays_load = !scripting || !is_lazy(&page.doc, n);
-                page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded, delays_load });
+                page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Loaded, delays_load, removed: false });
                 continue;
             }
             if !dom_changed && !script_nodes.contains(&n)
@@ -1105,6 +1204,7 @@ impl Engine {
                 && page.doc.is_element(n, "img")
                 && (page.doc.attr(n, "srcset").is_some() || page.doc.parent(n).is_some_and(|p| page.doc.is_element(p, "picture")));
             if !self.loader.load_images {
+                page.image_state.detached.remove(&n);
                 page.image_state.skipped.insert(n);
                 if !page.images.get(&n).map(|i| i.broken).unwrap_or(false) {
                     page.images.insert(n, Arc::new(Image::broken()));
@@ -1120,7 +1220,7 @@ impl Engine {
                 });
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
+                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false, removed: false });
                     continue;
                 }
             }
@@ -1132,12 +1232,12 @@ impl Engine {
                     || page.image_state.force_rect.is_some_and(|f| page.rect_of(n).is_some_and(|r| !r.intersect(&f).is_empty()));
                 if !near {
                     DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false });
+                    page.image_state.reqs.insert(n, Req { url: key, density, status: Status::Deferred, delays_load: false, removed: false });
                     continue;
                 }
             }
             let delays_load = !preload && !lazy && !environment_update && existing.is_none_or(|request| request.url != key || request.delays_load);
-            let mut request = Req { url: key, density, status: Status::Loading, delays_load };
+            let mut request = Req { url: key, density, status: Status::Loading, delays_load, removed: false };
             // Content Security Policy (img-src): a refused request fails.
             let policies = csp.get_or_insert_with(|| crate::page_csp(page));
             if !policies.is_empty() {
@@ -1319,7 +1419,11 @@ impl Engine {
         let mut changed = bg_changed || variants;
         for (node, request) in ready {
             let document = self.loader.is_document_resource(&request.url);
+            let removed = request.removed && self.can_drop_image_pixels(page) && !page.doc.is_connected(node);
             changed |= install(page, node, self.loader.cached_image(&request.url), request, document);
+            if removed {
+                page.discard_detached_pixels(node);
+            }
         }
         let ready: Vec<_> = page.image_state.environment_reqs.iter()
             .filter(|(_, req)| req.status == Status::Loading && done.contains(&req.url))
@@ -1559,7 +1663,7 @@ impl Engine {
         let mut jobs: Vec<(f32, Arc<Image>, u32, u32)> = Vec::new();
         // Far from the viewport an image keeps only a small placeholder of
         // its pixels, and gets them back when it is near again.
-        let drop_pixels = image_drop_enabled() && self.loader.defer_offscreen_images && !page.image_state.defer_off && page.image_state.force_rect.is_none();
+        let drop_pixels = self.can_drop_image_pixels(page);
         let near_dist = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
         let far_dist = (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0);
         for img in page.images.values().chain(page.background_images.values()) {
@@ -1680,7 +1784,8 @@ impl Engine {
     /// now (from the kept bytes), the element keeps it from then on, and
     /// the repaint is requested.
     pub(crate) fn full_image_for_script(&self, page: &mut Page, node: NodeId) -> Option<Arc<Image>> {
-        let img = page.images.get(&node)?.clone();
+        page.restore_image(node);
+        let img = page.images.get(&node).filter(|i| !i.broken)?.clone();
         page.image_state.variants_pinned.insert(node);
         if !img.is_variant() {
             return Some(img);
@@ -1803,6 +1908,7 @@ fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut r
     // The shared cache owns the decoded result. A link neither displays
     // pixels nor needs to invalidate layout when the fetch completes.
     if preload { return false; }
+    page.image_state.detached.remove(&n);
     match decoded {
         Some(img) => {
             page.images.insert(n, apply_density(img, density));
