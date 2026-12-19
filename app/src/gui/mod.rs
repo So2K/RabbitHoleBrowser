@@ -2683,7 +2683,7 @@ impl App {
                     self.request_redraw();
                 }
             }
-            FromContent::ScrollBy { dx, dy } => {
+            FromContent::ScrollBy { dx, dy, precise } => {
                 // A viewport locked with `overflow: hidden` does not scroll
                 // by the user's steps (touch chaining, wheel).
                 let st = self.tabs[idx].state;
@@ -2694,7 +2694,10 @@ impl App {
                     #[cfg(not(target_os = "android"))]
                     let chained = false;
                     if !chained {
-                        self.scroll_by_smooth(dx, dy);
+                        // A trackpad already generates its own easing. Starting
+                        // a fresh animation for every reply loses most of the
+                        // motion when the next wheel cancels it.
+                        if precise { self.scroll_by(dx, dy); } else { self.scroll_by_smooth(dx, dy); }
                     }
                 }
             }

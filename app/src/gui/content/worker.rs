@@ -1089,7 +1089,7 @@ impl Worker {
 
     /// Scroll the container under viewport point (x, y) by (dx, dy); when
     /// it cannot move, the UI scrolls the page instead (`ScrollBy`).
-    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
         let doc = (x + self.scroll.0, y + self.scroll.1);
         let (scrolled, container) = match self.page.as_mut() {
             Some(page) => {
@@ -1108,7 +1108,7 @@ impl Worker {
                 self.after_script_activity();
             }
         } else {
-            self.send(FromContent::ScrollBy { dx, dy });
+            self.send(FromContent::ScrollBy { dx, dy, precise });
         }
     }
 
@@ -1333,16 +1333,16 @@ impl Worker {
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
             ToContent::PointerUp { x, y, button, mods, inside } => self.pointer_up(x, y, button, mods, inside),
-            ToContent::Wheel { x, y, dx, dy, mods, scrolled: ui_scrolled } => {
+            ToContent::Wheel { x, y, dx, dy, mods, scrolled: ui_scrolled, precise } => {
                 // Scripts see the wheel first and may cancel the scroll
                 // (custom zoom / pan widgets, carousels, maps).
                 let prevented = self.page_op(|engine, page| engine.wheel(page, x, y, dx, dy, mods)).unwrap_or(false);
                 if prevented || ui_scrolled {
                     return;
                 }
-                self.scroll_under(x, y, dx, dy);
+                self.scroll_under(x, y, dx, dy, precise);
             }
-            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
+            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy, false),
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => self.touch(seq, phase, id, x, y, mods, cancelable),
             ToContent::TouchPointerCancel { id, mods } => {
                 self.page_op(|engine, page| ((), engine.touch_pointer_cancel(page, id, mods)));

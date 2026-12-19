@@ -845,7 +845,7 @@ impl Tree {
                 return;
             }
             FromContent::ScrollTo { x, y } => { doc.scroll_to(x, y); }
-            FromContent::ScrollBy { dx, dy } if active => self.scroll_by(app, pos, dx, dy),
+            FromContent::ScrollBy { dx, dy, .. } if active => self.scroll_by(app, pos, dx, dy),
             FromContent::Navigate { request, .. } => self.navigate(app, idx, pos, request),
             FromContent::Crashed(_) => {
                 #[cfg(target_os = "android")]

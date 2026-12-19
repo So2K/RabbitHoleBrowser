@@ -230,7 +230,9 @@ pub enum ToContent {
     /// listeners: a `wheel` event first; unless cancelled the container
     /// scrolls (or the page: `ScrollBy` back to the UI). `scrolled`: the UI
     /// already scrolled the page (only passive listeners: just notify).
-    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers, scrolled: bool },
+    /// `precise`: a device pixel step that must remain immediate when
+    /// passed back to the page, including trackpad momentum.
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: Modifiers, scrolled: bool, precise: bool },
     /// A touch drag or fling step over an inner scroll container (touch
     /// scrolling never dispatches `wheel` events): the container under
     /// (x, y) scrolls by (dx, dy) CSS px, or `ScrollBy` goes back to the
@@ -434,8 +436,8 @@ pub enum FromContent {
     Dialog(String),
     /// The page scrolled itself (scripts, find, focus, keys).
     ScrollTo { x: f32, y: f32 },
-    /// A wheel or key scroll the page did not consume.
-    ScrollBy { dx: f32, dy: f32 },
+    /// A wheel or touch step that no inner container consumed.
+    ScrollBy { dx: f32, dy: f32, precise: bool },
     /// Go back (-1) or forward (1) in the tab's history (Backspace).
     History(isize),
     ContextMenu { link: Option<Url>, image: Option<Url>, has_selection: bool },

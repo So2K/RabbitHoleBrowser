@@ -1327,7 +1327,7 @@ impl Encode for ToContent {
                 mods.encode(w);
                 inside.encode(w);
             }
-            ToContent::Wheel { x, y, dx, dy, mods, scrolled } => {
+            ToContent::Wheel { x, y, dx, dy, mods, scrolled, precise } => {
                 w.tag(16);
                 x.encode(w);
                 y.encode(w);
@@ -1335,6 +1335,7 @@ impl Encode for ToContent {
                 dy.encode(w);
                 mods.encode(w);
                 scrolled.encode(w);
+                precise.encode(w);
             }
             ToContent::TouchScroll { x, y, dx, dy } => { w.tag(17); x.encode(w); y.encode(w); dx.encode(w); dy.encode(w); }
             ToContent::Key(key) => { w.tag(18); key.encode(w); }
@@ -1439,6 +1440,7 @@ impl Decode for ToContent {
                 dy: f32::decode(r)?,
                 mods: Modifiers::decode(r)?,
                 scrolled: bool::decode(r)?,
+                precise: bool::decode(r)?,
             },
             17 => ToContent::TouchScroll { x: f32::decode(r)?, y: f32::decode(r)?, dx: f32::decode(r)?, dy: f32::decode(r)? },
             18 => ToContent::Key(KeyInput::decode(r)?),
@@ -1521,7 +1523,7 @@ impl Encode for FromContent {
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
             FromContent::Dialog(text) => { w.tag(18); text.encode(w); }
             FromContent::ScrollTo { x, y } => { w.tag(19); x.encode(w); y.encode(w); }
-            FromContent::ScrollBy { dx, dy } => { w.tag(20); dx.encode(w); dy.encode(w); }
+            FromContent::ScrollBy { dx, dy, precise } => { w.tag(20); dx.encode(w); dy.encode(w); precise.encode(w); }
             FromContent::History(n) => { w.tag(21); n.encode(w); }
             FromContent::ContextMenu { link, image, has_selection } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); }
             FromContent::SelectDropdown { node, options, rect } => { w.tag(23); node.encode(w); options.encode(w); rect.encode(w); }
@@ -1587,7 +1589,7 @@ impl FromContent {
             17 => FromContent::CloseContext(u64::decode(r)?),
             18 => FromContent::Dialog(String::decode(r)?),
             19 => FromContent::ScrollTo { x: f32::decode(r)?, y: f32::decode(r)? },
-            20 => FromContent::ScrollBy { dx: f32::decode(r)?, dy: f32::decode(r)? },
+            20 => FromContent::ScrollBy { dx: f32::decode(r)?, dy: f32::decode(r)?, precise: bool::decode(r)? },
             21 => FromContent::History(isize::decode(r)?),
             22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
             23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
@@ -1739,7 +1741,7 @@ mod tests {
             T::PointerLeave { mods: mods() },
             T::PointerDown { x: 1.0, y: 2.0, button: 2, mods: mods(), click_count: 3 },
             T::PointerUp { x: 1.0, y: 2.0, button: 1, mods: mods(), inside: true },
-            T::Wheel { x: 1.0, y: 2.0, dx: 3.0, dy: -4.0, mods: mods(), scrolled: true },
+            T::Wheel { x: 1.0, y: 2.0, dx: 3.0, dy: -4.0, mods: mods(), scrolled: true, precise: false },
             T::TouchScroll { x: 1.0, y: 2.0, dx: 3.0, dy: 4.0 },
             T::Key(KeyInput { key: "a".into(), code: "KeyA".into(), text: Some("a".into()), mods: mods(), repeat: true, pressed: true, clipboard: Some("clip".into()) }),
             T::Text("ñandú".into()),
@@ -1842,7 +1844,7 @@ mod tests {
             F::OpenContext(4), F::FocusContext(5), F::CloseContext(6),
             F::Dialog("alert".into()),
             F::ScrollTo { x: 1.0, y: 2.0 },
-            F::ScrollBy { dx: -1.0, dy: 2.5 },
+            F::ScrollBy { dx: -1.0, dy: 2.5, precise: true },
             F::History(-1),
             F::ContextMenu { link: Some(url("https://example.test/l")), image: None, has_selection: true },
             F::SelectDropdown { node: 8, options: vec![("a".into(), true, false), ("b".into(), false, true)], rect: Rect::new(1.0, 2.0, 3.0, 4.0) },
