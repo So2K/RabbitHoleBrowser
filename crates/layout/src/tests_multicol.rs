@@ -507,3 +507,46 @@ fn a_leading_flex_break_is_consumed_once_even_with_padding() {
         assert_eq!(fx.pieces(&tree, "f").len(), 2);
     }
 }
+
+#[test]
+fn an_inner_break_on_one_flex_item_advances_its_whole_row() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div style="width:100px; height:40px; break-after:avoid"></div>
+            <div id=a style="width:60px; height:20px; align-self:end"></div>
+            <div id=b style="width:40px; height:60px"><div style="break-before:column"></div></div>
+        </div><div id=next style="height:25px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 40.0, 60.0, 20.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(160.0, 0.0, 40.0, 60.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 60.0, 100.0, 25.0));
+}
+
+#[test]
+fn parallel_row_items_contribute_only_the_largest_expansion() {
+    // The two items expand by 20px and 30px, respectively.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap; align-items:start">
+            <div id=a style="width:50px"><div style="contain:size; height:80px"></div><div style="contain:size; height:30px"></div></div>
+            <div id=b style="width:50px"><div style="contain:size; height:70px"></div><div style="contain:size; height:40px"></div></div>
+            <div id=c style="width:100px; height:35px"></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a")[1], Rect::new(100.0, 0.0, 50.0, 30.0));
+    assert_eq!(fx.pieces(&tree, "b")[1], Rect::new(150.0, 0.0, 50.0, 40.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 100.0, 35.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 75.0, 100.0, 10.0));
+}
+
+#[test]
+fn an_avoided_flex_item_does_not_lock_a_taller_peer() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:60px"></div>
+        <div style="display:flex">
+            <div id=a style="width:50px; height:20px; break-inside:avoid"></div>
+            <div id=b style="width:50px; height:60px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 60.0, 50.0, 20.0));
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(50.0, 60.0, 50.0, 40.0), Rect::new(150.0, 0.0, 50.0, 20.0)]);
+}
