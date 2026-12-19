@@ -354,3 +354,40 @@ fn density_views_share_the_css_decode_across_removal_and_restoration() {
     assert!(Arc::ptr_eq(&page.images[&a].rgba, &bg.rgba));
     assert_eq!((page.image_info(a).natural_width, bg.natural_width), (W / 2, W));
 }
+
+#[test]
+fn reattaching_a_lone_density_view_reuses_the_cached_full_size_decode() {
+    let (engine, mut page) = densities("<img id=a srcset='/big.png 2x'>");
+    let a = page.doc.element_by_id("a").unwrap();
+    let original = Arc::downgrade(&page.images[&a]);
+    let pixels = Arc::downgrade(&page.images[&a].rgba);
+    engine.eval_in_page(&mut page, "var kept = document.getElementById('a'); kept.remove();");
+    engine.restyle(&mut page);
+    assert!(!page.images.contains_key(&a));
+    assert!(original.upgrade().is_none(), "the density view is gone");
+    let cached = pixels.upgrade().expect("the underlying decode is cached");
+    engine.eval_in_page(&mut page, "document.body.appendChild(kept)");
+    engine.restyle(&mut page);
+    assert_eq!(shown(&page), (W, H, W / 2, H / 2));
+    assert!(Arc::ptr_eq(&page.images[&a].rgba, &cached), "decoded an already cached image twice");
+}
+
+#[test]
+fn reattaching_a_density_view_ignores_a_replacement_at_the_same_url() {
+    let (engine, mut page) = densities("<img id=a srcset='/big.png 2x'>");
+    let a = page.doc.element_by_id("a").unwrap();
+    let original = page.images[&a].source.clone().unwrap();
+    engine.eval_in_page(&mut page, "var kept = document.getElementById('a'); kept.remove();");
+    engine.restyle(&mut page);
+    engine.loader.clear_image_cache();
+    engine.eval_in_page(&mut page, "var next = new Image(); next.id = 'b'; next.src = '/big.png'; document.body.appendChild(next);");
+    engine.restyle(&mut page);
+    let b = page.doc.element_by_id("b").unwrap();
+    run_until(&engine, &mut page, |p| p.images.contains_key(&b));
+    assert!(!Arc::ptr_eq(page.images[&b].source.as_ref().unwrap(), &original));
+    engine.eval_in_page(&mut page, "document.body.appendChild(kept)");
+    engine.restyle(&mut page);
+    assert!(Arc::ptr_eq(page.images[&a].source.as_ref().unwrap(), &original));
+    assert!(!Arc::ptr_eq(&page.images[&a].rgba, &page.images[&b].rgba));
+    assert_eq!((page.image_info(a).natural_width, page.image_info(b).natural_width), (W / 2, W));
+}

@@ -1019,13 +1019,17 @@ impl Page {
     }
 
     /// Recover a detached element's pixels without a new request or event.
-    fn restore_image(&mut self, n: NodeId) {
+    fn restore_image(&mut self, n: NodeId, loader: &crate::Loader) {
         let Some(saved) = self.image_state.detached.get(&n) else { return };
         let decoded = saved.decoded.upgrade().or_else(|| {
-            // The same decode may still be used by another element or by
-            // CSS. A full-size raster is reusable even across densities.
+            // A density view can disappear while the cache still owns the
+            // full decode. A URL may have been reloaded since removal, so
+            // check source identity just as for other elements and CSS.
+            let cached = self.image_state.reqs.get(&n)
+                .and_then(|req| loader.cached_image(&req.url).flatten())
+                .filter(|img| !img.is_variant());
             let mut full = None;
-            for img in self.images.values().chain(self.background_images.values()) {
+            for img in self.images.values().chain(self.background_images.values()).chain(cached.iter()) {
                 if !img.source.as_ref().is_some_and(|src| Arc::ptr_eq(src, &saved.source)) {
                     continue;
                 }
@@ -1119,7 +1123,7 @@ impl Engine {
         }
         if !page.image_state.detached.is_empty() {
             for &n in &nodes {
-                page.restore_image(n);
+                page.restore_image(n, &self.loader);
             }
         }
         page.image_state.image_nodes = Some((epoch, nodes));
@@ -1871,7 +1875,7 @@ impl Engine {
     /// now (from the kept bytes), the element keeps it from then on, and
     /// the repaint is requested.
     pub(crate) fn full_image_for_script(&self, page: &mut Page, node: NodeId) -> Option<Arc<Image>> {
-        page.restore_image(node);
+        page.restore_image(node, &self.loader);
         let img = page.images.get(&node).filter(|i| !i.broken)?.clone();
         page.image_state.variants_pinned.insert(node);
         if !img.is_variant() {
