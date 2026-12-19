@@ -684,6 +684,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "contain" | "will-change" | "mix-blend-mode" => {
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
+            if name == "contain" && contain_keywords(&kws).is_none() {
+                return true;
+            }
             if name == "contain" && kws.iter().any(|k| matches!(k.as_str(), "paint" | "layout" | "strict" | "content")) {
                 style.creates_stacking_context = true;
             }
@@ -867,4 +870,40 @@ pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
         "inline-end" => vec![logical(true, false), logical(false, false)],
         _ => return None,
     })
+}
+
+/// `contain`: `none | strict | content | [ [ size | inline-size ] || layout || style || paint ]`
+/// as its keywords in canonical order; `None` when invalid.
+pub fn contain_keywords(kws: &[String]) -> Option<Vec<&'static str>> {
+    const ORDER: [&str; 5] = ["size", "inline-size", "layout", "style", "paint"];
+    if kws.is_empty() {
+        return None;
+    }
+    if let [k] = kws {
+        match k.as_str() {
+            "none" => return Some(vec!["none"]),
+            "strict" => return Some(vec!["strict"]),
+            "content" => return Some(vec!["content"]),
+            _ => {}
+        }
+    }
+    let mut seen = [false; 5];
+    for k in kws {
+        let i = ORDER.iter().position(|o| *o == k.as_str())?;
+        if seen[i] {
+            return None;
+        }
+        seen[i] = true;
+    }
+    if seen[0] && seen[1] {
+        return None;
+    }
+    Some(ORDER.iter().zip(seen).filter(|(_, s)| *s).map(|(o, _)| *o).collect())
+}
+
+/// The canonical text of a `contain` value (`None` when invalid).
+pub fn contain_specified(tokens: &[Token]) -> Option<String> {
+    let comps = values::components(tokens);
+    let kws: Vec<String> = comps.iter().map(|c| values::ident(c)).collect::<Option<_>>()?;
+    contain_keywords(&kws).map(|k| k.join(" "))
 }

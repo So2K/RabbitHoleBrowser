@@ -286,6 +286,9 @@ fn invalid_list_style_and_weight_are_dropped() {
     let s = one("list-style: none none");
     assert_eq!(s.list_style_type, ListStyleType::None);
     assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
+    // A counter style name the engine does not know falls back to decimal, in any case.
+    assert_eq!(one("list-style-type: Custom-Style").list_style_type, ListStyleType::Decimal);
+    assert_eq!(one("list-style-type: custom-style").list_style_type, ListStyleType::Decimal);
     assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
     assert_eq!(one("font-weight: 1000").font_weight, 1000);
     assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
@@ -1728,6 +1731,43 @@ fn palette_mix_serializes_normalized_percentages() {
 }
 
 #[test]
+fn container_and_contain_values_validate_and_serialize() {
+    use crate::props::{effects::contain_specified, misc::container_specified};
+    let t = |s: &str| rabbithole_css::Tokenizer::tokenize(s);
+    assert_eq!(container_specified("container-type", &t("scroll-state inline-size")).as_deref(), Some("inline-size scroll-state"));
+    assert_eq!(container_specified("container-type", &t("size")).as_deref(), Some("size"));
+    assert!(container_specified("container-type", &t("block-size")).is_none());
+    assert!(container_specified("container-type", &t("normal size")).is_none());
+    assert!(container_specified("container-type", &t("size inline-size")).is_none());
+    assert!(container_specified("container-type", &t("scroll-state scroll-state")).is_none());
+    assert_eq!(container_specified("container-name", &t("foo bar")).as_deref(), Some("foo bar"));
+    assert!(container_specified("container-name", &t("foo, bar")).is_none());
+    assert!(container_specified("container-name", &t("none none")).is_none());
+    assert!(container_specified("container-name", &t("\"foo\"")).is_none());
+    assert!(container_specified("container-name", &t("DEFAULT")).is_none());
+    assert_eq!(container_specified("container-name", &t("\\!escaped")).as_deref(), Some("\\!escaped"));
+    assert_eq!(container_specified("container", &t("foo / normal")).as_deref(), Some("foo"));
+    assert_eq!(container_specified("container", &t("FOO/size")).as_deref(), Some("FOO / size"));
+    assert_eq!(container_specified("container", &t("none / inline-size")).as_deref(), Some("none / inline-size"));
+    assert!(container_specified("container", &t("a / b")).is_none());
+    assert_eq!(contain_specified(&t("layout paint style size")).as_deref(), Some("size layout style paint"));
+    assert_eq!(contain_specified(&t("layout inline-size")).as_deref(), Some("inline-size layout"));
+    assert_eq!(contain_specified(&t("strict")).as_deref(), Some("strict"));
+    for bad in ["auto", "layout layout", "strict layout", "none strict", "size inline-size", "paint content"] {
+        assert!(contain_specified(&t(bad)).is_none(), "{bad}");
+    }
+    // A scroll-state container is a query container for layout to measure.
+    let doc = rabbithole_html::parse("<div style=\"container-type: scroll-state; contain: size layout size\"></div>");
+    let sheets: Vec<rabbithole_css::Stylesheet> = Vec::new();
+    let tree = style_tree(&doc, &sheets, &env());
+    let div = style_of(&doc, &tree, "div");
+    assert!(div.container_scroll_state);
+    assert!(!div.container_inline);
+    // (The invalid `contain` is dropped.)
+    assert!(!div.contain_size);
+}
+
+#[test]
 fn legacy_webkit_aliases_cascade_as_the_standard_property() {
     let s = one("-webkit-padding-before: 3px; -webkit-padding-end: 4px; -webkit-margin-start: 5px; -webkit-margin-after: 6px");
     assert_eq!(s.padding.top, Length::Px(3.0));
@@ -1762,6 +1802,8 @@ fn text_wrap_longhands_and_white_space_pairs() {
     assert_eq!(s.white_space, WhiteSpace::Pre);
     let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
     assert_eq!(s.white_space, WhiteSpace::Pre);
+    assert_eq!(one("white-space-collapse: discard").white_space, WhiteSpace::Normal);
+    assert_eq!(one("white-space-collapse: preserve-spaces").white_space, WhiteSpace::PreWrap);
     let s = one("white-space: pre; text-wrap-mode: wrap");
     assert_eq!(s.white_space, WhiteSpace::PreWrap);
     let s = one("white-space: wrap");
@@ -1792,6 +1834,10 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(t("flex inline").display, Display::InlineFlex);
     assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
     assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    // An inline flow-root list item is atomic: it computes to an inline-block box
+    // and still serializes as written.
+    assert_eq!(t("inline flow-root list-item").display, Display::InlineBlock);
+    assert_eq!(t("inline flow-root list-item").display_text, Some((Display::InlineBlock, "inline flow-root list-item")));
     assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
     assert_eq!(t("run-in flex").display, Display::Flex);
     // Invalid combinations leave the UA value (block).
@@ -1801,6 +1847,9 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("block math")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("math block")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("inline math")).as_deref(), Some("inline"));
 }
 
 #[test]

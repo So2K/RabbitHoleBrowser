@@ -594,9 +594,10 @@ impl WhiteSpace {
     /// pair.
     pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
         match (collapse, nowrap) {
-            (0, false) => WhiteSpace::Normal,
-            (0, true) => WhiteSpace::Nowrap,
-            (1, false) => WhiteSpace::PreWrap,
+            (0 | 4, false) => WhiteSpace::Normal,
+            (0 | 4, true) => WhiteSpace::Nowrap,
+            // `discard` lays out as collapse and `preserve-spaces` as preserve.
+            (1 | 5, false) => WhiteSpace::PreWrap,
             (2, false) => WhiteSpace::PreLine,
             (3, false) => WhiteSpace::BreakSpaces,
             (2, true) => WhiteSpace::PreLineNowrap,
@@ -2681,6 +2682,8 @@ pub struct ComputedStyle {
     pub line_clamp: Option<u32>,
     /// `content-visibility: hidden`: the contents are not rendered.
     pub content_visibility_hidden: bool,
+    /// `content-visibility: auto`.
+    pub content_visibility_auto: bool,
     /// The containment bits (1 paint, 2 layout, 4 size) that
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
@@ -2721,6 +2724,8 @@ pub struct ComputedStyle {
     /// `container-type: inline-size` or `size`: a query container (and
     /// inline-size contained).
     pub container_inline: bool,
+    /// `container-type: scroll-state`: a scroll-state query container.
+    pub container_scroll_state: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -3059,6 +3064,7 @@ impl ComputedStyle {
             tab_size_length: false,
             line_clamp: None,
             content_visibility_hidden: false,
+            content_visibility_auto: false,
             cv_contain: 0,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
@@ -3075,6 +3081,7 @@ impl ComputedStyle {
             display_text: None,
             container_size: false,
             container_inline: false,
+            container_scroll_state: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,

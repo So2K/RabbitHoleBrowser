@@ -161,7 +161,7 @@ impl Tri {
     }
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static DEVICE_SIZE: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
 }
 
@@ -418,7 +418,7 @@ fn fold_math(toks: &[&Token]) -> Option<Quantity> {
 
 // ----------------------------------------------------------- serialization
 
-fn fmt_num(v: f64) -> String {
+pub(crate) fn fmt_num(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
@@ -448,7 +448,7 @@ impl MediaValue {
 }
 
 /// CSSOM "serialize an identifier".
-fn escape_ident(s: &str) -> String {
+pub(crate) fn escape_ident(s: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = s.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
