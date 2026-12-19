@@ -411,14 +411,71 @@ fn seek_during_video_receive_preserves_the_new_key_frame() {
     }
 
     null_env();
-    let shared = Arc::new(Shared::new());
-    let decoded = Arc::new(Mutex::new(Vec::new()));
-    let decoder = Box::new(DecoderOnSeek(shared.clone(), decoded.clone()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    for (gen, key, pts) in [(1, true, 0.0), (0, true, 5.0), (1, false, 0.04)] {
-        tx.send(VideoInput::Packet(VPacket { pts, dts: pts, key, data: Arc::from([]), gen, config: 0, new_cfg: None })).unwrap();
+    for stale_first in [false, true] {
+        let shared = Arc::new(Shared::new());
+        let decoded = Arc::new(Mutex::new(Vec::new()));
+        let decoder = Box::new(DecoderOnSeek(shared.clone(), decoded.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stale = (0, true, 5.0);
+        let key = (1, true, 0.0);
+        let first = if stale_first { [stale, key] } else { [key, stale] };
+        for (gen, key, pts) in first.into_iter().chain([(1, false, 0.04)]) {
+            tx.send(VideoInput::Packet(VPacket { pts, dts: pts, key, data: Arc::from([]), gen, config: 0, new_cfg: None })).unwrap();
+        }
+        drop(tx);
+        run_video(&shared, rx, None, decoder, (String::new(), Vec::new()));
+        assert_eq!(*decoded.lock().unwrap(), vec![0.0, 0.04]);
     }
-    drop(tx);
-    run_video(&shared, rx, None, decoder, (String::new(), Vec::new()));
-    assert_eq!(*decoded.lock().unwrap(), vec![0.0, 0.04]);
+}
+
+#[test]
+fn direct_seek_hides_preroll_until_target_or_end() {
+    struct Frames;
+    impl crate::video::VideoDecoder for Frames {
+        fn flush(&mut self) {}
+        fn decode(&mut self, _: &[u8], pts: f64) -> Vec<VideoFrame> {
+            vec![VideoFrame { pts, width: 1, height: 1, rgba: Arc::new(vec![0; 4]), timing: None }]
+        }
+    }
+
+    null_env();
+    for (target, expected) in [(0.08, 0.08), (0.10, 0.08), (0.20, 0.12)] {
+        let shared = Arc::new(Shared::new());
+        shared.ctl().wall_time = target;
+        shared.seek_gen.store(1, Ordering::SeqCst);
+        let done = shared.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || done.stop.store(true, Ordering::SeqCst));
+        shared.video.lock().unwrap().wake = Some(Arc::downgrade(&wake));
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The first visible picture must be the one covering the target,
+        // including a paused seek between frames or past the final frame.
+        for pts in [0.0, 0.08, 0.12] {
+            tx.send(VideoInput::Packet(VPacket { pts, dts: pts, key: true, data: Arc::from([]), gen: 1, config: 0, new_cfg: None })).unwrap();
+        }
+        tx.send(VideoInput::End(1)).unwrap();
+        drop(tx);
+        run_video(&shared, rx, None, Box::new(Frames), (String::new(), Vec::new()));
+        assert_eq!(shared.video.lock().unwrap().last_pts, Some(expected), "seek to {target}");
+    }
+}
+
+#[test]
+fn a_packet_decoded_across_seek_cannot_advance_the_audio_clock() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let player = Player { shared: shared.clone() };
+    player.seek(5.0);
+    let old = shared.seek_gen.load(Ordering::SeqCst);
+    let pcm = Pcm { rate: 48000, channels: 1, samples: vec![0.0; 480] };
+    player.seek(0.0);
+    let mut pushed = false;
+    push_file_pcm(&shared, old, 5.0, pcm.clone(), 5.0, &mut pushed);
+    assert_eq!(shared.sink.queued_end(), 0.0);
+    assert!(player.status().seeking);
+    assert!(!pushed);
+    let current = shared.seek_gen.load(Ordering::SeqCst);
+    push_file_pcm(&shared, current, 0.0, pcm, 0.0, &mut pushed);
+    assert_eq!(shared.sink.queued_end(), 0.01);
+    assert!(!player.status().seeking);
+    assert!(pushed);
 }
