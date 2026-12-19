@@ -797,6 +797,7 @@ impl Tree {
                 if doc.frame.is_none() {
                     log::info!("isolation embedded frame tab={} epoch={}", sender.tab, sender.epoch);
                 }
+                self.display.frame_changed(sender);
                 doc.frame = Some(frame);
                 // A frame clipped away entirely is inactive and shows nothing:
                 // its updates need no redraw.
