@@ -836,8 +836,13 @@ impl<'a> Builder<'a> {
         }
         let own = if is_text_root { Specified::default() } else { self.specified(n) };
         let spec = merge_specified(inherited, &own);
-        let x = self.attr(n, "x").and_then(|v| crate::units::parse_number_list(v).first().copied());
-        let y = self.attr(n, "y").and_then(|v| crate::units::parse_number_list(v).first().copied());
+        let first_len = |name: &str, basis: f32| {
+            let v = self.attr(n, name)?;
+            let first = v.split([',', ' ', '\t', '\n', '\r']).find(|t| !t.is_empty())?;
+            parse_length(first).map(|l| l.resolve(basis))
+        };
+        let x = first_len("x", vw);
+        let y = first_len("y", vh);
         let dx = self.attr(n, "dx").and_then(|v| parse_length(v)).map(|l| l.resolve(vw)).unwrap_or(0.0);
         let dy = self.attr(n, "dy").and_then(|v| parse_length(v)).map(|l| l.resolve(vh)).unwrap_or(0.0);
         let mut first = true;
@@ -888,7 +893,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
     take!(
         fill, fill_opacity, fill_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
-        font_italic, text_anchor, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
+        font_italic, text_anchor, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
     );
     s.display_none = base.display_none || own.display_none;

@@ -2999,7 +2999,9 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
         // (The SVG painting properties are not mapped either: the renderer
         // reads their attributes, and so does getComputedStyle. Mapping them
         // gave every shape of a chart its own declarations to apply.)
-        let mapped = svg_mapped_attribute(name);
+        // (A painting property whose value uses `var()` is: only the cascade
+        // can substitute the variables.)
+        let mapped = svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("));
         // (A value cannot add other declarations.)
         if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
             continue;

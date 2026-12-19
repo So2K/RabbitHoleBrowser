@@ -1,7 +1,7 @@
 //! Rendering of the tree onto a gfx `Canvas`.
 
 use crate::parse::{Built, Gradient, Kind, Node, Pattern, Spread};
-use crate::style::{ClipRef, PaintSpec, Props, TextAnchor};
+use crate::style::{ClipRef, DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, PathSeg, Point, Rect, StrokeStyle};
 
@@ -908,6 +908,19 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
+        let fm = fonts.metrics(run_fonts[0], run_props[0].font_size);
+        let size = run_props[0].font_size;
+        // The alignment point of the run: the baseline moves by the distance
+        // from it to the chosen baseline.
+        let baseline_shift = match run_props[0].dominant_baseline {
+            DominantBaseline::Alphabetic => 0.0,
+            DominantBaseline::Central => (fm.ascent - fm.descent) / 2.0,
+            DominantBaseline::Middle => size * 0.25,
+            DominantBaseline::Hanging => fm.ascent * 0.8,
+            DominantBaseline::Mathematical => fm.ascent * 0.5,
+            DominantBaseline::TextTop => fm.ascent,
+            DominantBaseline::TextBottom => -fm.descent,
+        };
         for (k, (c, props)) in run.iter().zip(run_props).enumerate() {
             cursor_x += c.dx;
             cursor_y += c.dy;
@@ -916,7 +929,7 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
                     cursor_y = y;
                 }
             }
-            out.push(TextRun { chunk: i + k, x: cursor_x, y: cursor_y, width: widths[k], props, font: run_fonts[k] });
+            out.push(TextRun { chunk: i + k, x: cursor_x, y: cursor_y + baseline_shift, width: widths[k], props, font: run_fonts[k] });
             cursor_x += widths[k];
         }
         i = j;

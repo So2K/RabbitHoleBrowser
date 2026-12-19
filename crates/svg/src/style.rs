@@ -31,6 +31,18 @@ pub enum TextAnchor {
     End,
 }
 
+/// The `dominant-baseline` values that move the text's alignment point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DominantBaseline {
+    Alphabetic,
+    Central,
+    Middle,
+    Hanging,
+    Mathematical,
+    TextTop,
+    TextBottom,
+}
+
 /// Values that are explicitly specified on one element.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Specified {
@@ -52,6 +64,7 @@ pub struct Specified {
     pub font_weight: Option<u16>,
     pub font_italic: Option<bool>,
     pub text_anchor: Option<TextAnchor>,
+    pub dominant_baseline: Option<DominantBaseline>,
     pub visibility: Option<bool>,
     pub display_none: bool,
     pub paint_order_stroke_first: Option<bool>,
@@ -92,6 +105,7 @@ pub struct Props {
     pub font_weight: u16,
     pub font_italic: bool,
     pub text_anchor: TextAnchor,
+    pub dominant_baseline: DominantBaseline,
     pub visible: bool,
     pub paint_order_stroke_first: bool,
     pub non_scaling_stroke: bool,
@@ -118,6 +132,7 @@ impl Default for Props {
             font_weight: 400,
             font_italic: false,
             text_anchor: TextAnchor::Start,
+            dominant_baseline: DominantBaseline::Alphabetic,
             visible: true,
             paint_order_stroke_first: false,
             non_scaling_stroke: false,
@@ -185,6 +200,9 @@ impl Props {
         }
         if let Some(v) = spec.text_anchor {
             p.text_anchor = v;
+        }
+        if let Some(v) = spec.dominant_baseline {
+            p.dominant_baseline = v;
         }
         if let Some(v) = spec.visibility {
             p.visible = v;
@@ -435,6 +453,18 @@ impl Specified {
                     }
                 }
             }
+            "dominant-baseline" => {
+                self.dominant_baseline = match v.to_ascii_lowercase().as_str() {
+                    "alphabetic" | "auto" | "ideographic" => Some(DominantBaseline::Alphabetic),
+                    "central" => Some(DominantBaseline::Central),
+                    "middle" => Some(DominantBaseline::Middle),
+                    "hanging" => Some(DominantBaseline::Hanging),
+                    "mathematical" => Some(DominantBaseline::Mathematical),
+                    "text-top" | "text-before-edge" => Some(DominantBaseline::TextTop),
+                    "text-bottom" | "text-after-edge" => Some(DominantBaseline::TextBottom),
+                    _ => None,
+                }
+            }
             "text-anchor" => {
                 self.text_anchor = match v.to_ascii_lowercase().as_str() {
                     "start" => Some(TextAnchor::Start),
@@ -532,7 +562,7 @@ impl Specified {
 pub const PRESENTATION_ATTRS: &[&str] = &[
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap",
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
-    "font-size", "font-family", "font-weight", "font-style", "text-anchor", "visibility", "display",
+    "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
     "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events",
 ];

@@ -322,3 +322,34 @@ fn hit_testing_follows_pointer_events_and_painted_areas() {
     assert_eq!(hits(85.0, 85.0), 1, "hidden but painted");
     assert_eq!(hits(250.0, 50.0), 0, "outside the viewport");
 }
+
+/// The ink of `svg` (a text at `x="50%"`) inside `cols` x `rows`.
+fn ink(svg: &str, cols: std::ops::Range<u32>, rows: std::ops::Range<u32>) -> u32 {
+    let t = SvgTree::parse(svg).unwrap();
+    let img = t.rasterize(&fonts(), 200, 60);
+    let mut n = 0;
+    for x in cols {
+        for y in rows.clone() {
+            if img.pixel(x, y)[3] > 100 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn text_position_in_percent_and_dominant_baseline() {
+    let head = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60">"##;
+    // `x="50%"` with `text-anchor: middle` is centred on the viewport.
+    let centred = format!(r##"{head}<text x="50%" y="40" text-anchor="middle" font-size="30" fill="#000">HH</text></svg>"##);
+    assert!(ink(&centred, 70..130, 10..42) > 50);
+    assert_eq!(ink(&centred, 0..60, 0..60), 0);
+    // `dominant-baseline: central` puts the middle of the em box on `y`.
+    let central = format!(r##"{head}<text x="10" y="30" dominant-baseline="central" font-size="30" fill="#000">HH</text></svg>"##);
+    let plain = format!(r##"{head}<text x="10" y="30" font-size="30" fill="#000">HH</text></svg>"##);
+    assert!(ink(&central, 0..200, 14..46) > 50);
+    assert_eq!(ink(&central, 0..200, 0..8), 0);
+    assert!(ink(&plain, 0..200, 8..30) > 50);
+    assert_eq!(ink(&plain, 0..200, 32..60), 0);
+}
