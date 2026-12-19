@@ -11,8 +11,14 @@ historical and are not refreshed.
 ### Memory, scrolling and rendering
 
 Hidden tabs report visibility changes and run timers and animations less
-often. Documents in the same process can share script source text. Deeply
-nested timers respect the 4 ms minimum delay.
+often. Deeply nested timers respect the 4 ms minimum delay.
+
+Documents in the same process can share script source text. An inline
+script stored in one text node can use the same immutable bytes as the
+JavaScript engine. Editing that node gives the DOM its own copy. Functions
+that have yet to run share empty bytecode tables. Each page can load up to
+six images concurrently in the background, including requests queued by later
+style changes.
 
 On Android the GPU tile array starts at up to 24 MiB for a phone-sized
 scene. Larger scenes can use the full budget (48 MiB by default). After
@@ -25,23 +31,29 @@ rows from a child frame.
 The browser paints ahead in the direction of scrolling, adjusts the
 distance to the scroll speed and uses nearby tiles as soon as they are
 ready. Small edits can update part of a tile. Transform and opacity
-animations can reuse the existing layout.
+animations can reuse the existing layout. Moving an anchor or one of its
+ancestors still updates the boxes positioned relative to it.
 
 ### CSS and web APIs
 
 The device pixel ratio now reaches media queries, image selection and
 script in embedded frames. CSS changes cover zoom, text decoration,
 overflow clipping, grid and flex layout, scroll and view timelines,
-animation events and keyframes. Font fallback can select later named
-families. Inline SVGs support font-relative sizes and respond to more
-style changes.
+animation events and keyframes. Text with an explicit line height keeps
+its baseline while scrolling at fractional display scales. View transition
+names can use `ident()`. Empty stylesheet imports no longer request the
+current document. Image selection handles nested color scheme choices.
+Font fallback can select later named families. Inline SVGs support
+font-relative sizes and respond to more style changes.
 
 Classic and module service workers can intercept additional requests
 from controlled pages and workers, including XMLHttpRequest. Registration
 and cache data remain in memory. See the [service worker limits](docs/service-workers.md).
 Performance observers gain paint, largest contentful paint, element and
 long task entries. Resource Timing reports whether a stylesheet or script
-blocked rendering when requested.
+blocked rendering when requested. A script that clears resource timings
+also clears completed parser requests. Observers can clear or resize the
+resource buffer from a buffer-full callback.
 
 Frame removal and navigation deliver page lifecycle events. Pending
 keepalive requests can outlive their document. The browser supports
