@@ -76,7 +76,7 @@
       workerStart: 0, redirectStart: 0, redirectEnd: 0, fetchStart: start, domainLookupStart: 0, domainLookupEnd: 0, connectStart: 0, connectEnd: 0,
       secureConnectionStart: 0, requestStart: 0, finalResponseHeadersStart: 0, firstInterimResponseStart: 0, responseStart: 0, responseEnd: end,
       transferSize: 0, encodedBodySize: 0, decodedBodySize: 0, responseStatus: exposed ? r.status || 0 : 0,
-      renderBlockingStatus: 'non-blocking', contentType: exposed ? minimizeMIME(r.contentType) : '', contentEncoding: '', serverTiming: null };
+      renderBlockingStatus: r.renderBlocking ? 'blocking' : 'non-blocking', contentType: exposed ? minimizeMIME(r.contentType) : '', contentEncoding: '', serverTiming: null };
     if (allowed && r.status) {
       const bytes = r.size > 0 ? r.size : 0;
       Object.assign(f, { nextHopProtocol: 'http/1.1', domainLookupStart: start, domainLookupEnd: start, connectStart: start, connectEnd: start,
@@ -103,7 +103,7 @@
       if (/^(data|blob|about):/.test(r.name)) continue;
       const start = Math.max(0, Math.min(r.startTime, now)), response = Math.max(start, Math.min(r.responseStart, now));
       add(r.name, r.initiatorType, start, response, response,
-        { url: r.url, status: r.status, responseType: r.responseType, redirected: r.redirected, contentType: r.contentType,
+        { url: r.url, status: r.status, renderBlocking: r.renderBlocking, responseType: r.responseType, redirected: r.redirected, contentType: r.contentType,
           contentEncoding: r.contentEncoding, size: r.contentLength, tao: r.timingAllowOrigin, crossOriginRedirect: r.crossOriginRedirect });
     }
   };

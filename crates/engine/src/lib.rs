@@ -357,6 +357,8 @@ pub struct ScriptSource {
     pub script_encoding: Option<&'static str>,
     pub defer: bool,
     pub is_async: bool,
+    /// Captured when the parser prepares this script for fetching.
+    pub render_blocking: bool,
     /// An external script already fetched, including an empty response.
     pub fetched: bool,
     /// An external script whose fetch failed (network error or HTTP
@@ -552,6 +554,12 @@ pub fn sri_allows(metadata: &str, crossorigin: Option<&str>, url: &Url, origin: 
         }
     }
     rabbithole_script::integrity_matches(metadata, body)
+}
+
+#[derive(Clone)]
+pub(crate) struct CssRequest {
+    url: Url,
+    render_blocking: bool,
 }
 
 /// A stylesheet element refused by Content Security Policy or Subresource
@@ -775,7 +783,10 @@ impl Loader {
             return Ok(Loaded::Download(stream));
         }
         let resp = stream.into_response(self.fetcher.max_body)?;
-        if resp.status >= 400 && resp.body.is_empty() {
+        // An empty HTTP error in a frame is still a response. Keep its
+        // final URL, status and embedding headers for the frame installer.
+        if resp.status >= 400 && resp.body.is_empty()
+            && !matches!(req.dest, Destination::Frame | Destination::IFrame) {
             return Err(EngineError::Fetch(format!("HTTP {}", resp.status)));
         }
         let mut page = self.load_response(resp, viewport);
@@ -917,12 +928,12 @@ impl Loader {
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t = std::time::Instant::now();
         let mut style_refusals = Vec::new();
-        let sheets = self.collect_stylesheets(&doc, &base_url, None, &[], &mut style_refusals);
+        rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
+        let env = media_env(viewport, self.load_scripts);
+        let sheets = self.collect_stylesheets(&doc, &base_url, env, None, &[], &mut style_refusals);
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
-        rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
-        let env = media_env(viewport, self.load_scripts);
 
         // A throw-away cascade on this thread to discover referenced
         // resources (background images, web fonts). Styles are recomputed
@@ -1018,22 +1029,22 @@ impl Loader {
 
     // ------------------------------------------------------------ styles
 
-    pub(crate) fn collect_stylesheets(&self, doc: &Document, base: &Url, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, None, origin, csp, refused)
+    pub(crate) fn collect_stylesheets(&self, doc: &Document, base: &Url, env: MediaEnv, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        self.collect_stylesheets_with(doc, base, env, None, origin, csp, refused)
     }
 
     /// [`Loader::collect_stylesheets`] without waiting for the network:
     /// linked HTTP(S) sheets not fetched yet are left out and listed in
     /// `deferred` (to fetch in the background; see `resources`).
-    pub(crate) fn collect_stylesheets_deferred(&self, doc: &Document, base: &Url, deferred: &mut Vec<Url>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
-        self.collect_stylesheets_with(doc, base, Some(deferred), origin, csp, refused)
+    pub(crate) fn collect_stylesheets_deferred(&self, doc: &Document, base: &Url, env: MediaEnv, deferred: &mut Vec<CssRequest>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+        self.collect_stylesheets_with(doc, base, env, Some(deferred), origin, csp, refused)
     }
 
     /// `origin`: the document's URL (default: the loader's initiator), for
     /// the same-origin test of Subresource Integrity. With `csp`, `<style>`
     /// and `<link>` elements it refuses are left out (links are not even
     /// fetched) and listed in `refused`, as are sheets failing integrity.
-    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, mut deferred: Option<&mut Vec<Url>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
+    fn collect_stylesheets_with(&self, doc: &Document, base: &Url, env: MediaEnv, mut deferred: Option<&mut Vec<CssRequest>>, origin: Option<&Url>, csp: &[rabbithole_net::csp::Policy], refused: &mut Vec<StyleRefusal>) -> Vec<Stylesheet> {
         #[derive(Clone, PartialEq, Eq, Hash)]
         enum Src {
             Inline(String, Option<String>),
@@ -1135,7 +1146,15 @@ impl Loader {
             });
         }
 
-        let mut to_fetch: Vec<Url> = Vec::new();
+        // The initial scan sees parser-created sheets. A later scan after
+        // a DOM mutation needs an explicit blocking token in the head.
+        let blocking = |elem: Option<NodeId>| elem.is_some_and(|n| {
+            rabbithole_script::element_render_blocking(doc, n, origin.is_none())
+                && doc.attr(n, "disabled").is_none()
+                && !doc.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case("alternate")))
+                && doc.attr(n, "media").is_none_or(|m| m.trim().is_empty() || parse_media_query(m).evaluate_dpr(&env, self.device_pixel_ratio))
+        });
+        let mut to_fetch: Vec<CssRequest> = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
             for (s, _, elem) in &sources {
@@ -1148,15 +1167,15 @@ impl Loader {
                         caches.css_want_integrity.insert(key.clone());
                         missing |= !caches.css_integrity.contains_key(&key) && !caches.css_failed.contains(&key);
                     }
-                    if missing && !to_fetch.iter().any(|x| x.without_fragment().to_string() == key) {
-                        to_fetch.push(u.clone());
+                    if missing && !to_fetch.iter().any(|x| x.url.without_fragment().to_string() == key) {
+                        to_fetch.push(CssRequest { url: u.clone(), render_blocking: blocking(*elem) });
                     }
                 }
             }
         }
         if let Some(deferred) = deferred.as_deref_mut() {
             to_fetch.retain(|u| {
-                let net = u.is_http();
+                let net = u.url.is_http();
                 if net {
                     deferred.push(u.clone());
                 }
@@ -1186,7 +1205,7 @@ impl Loader {
                 Src::Inline(text, media) => Some(parsed_sheet_cached(text, media.as_deref(), &inline_key, || {
                     let mut sheet = rabbithole_css::parse_stylesheet(text);
                     sheet.base_url = Some(base.to_string());
-                    self.resolve_imports(&mut sheet, base, 0);
+                    self.resolve_imports(&mut sheet, base, 0, env, blocking(elem));
                     wrap_media(sheet, media.as_deref())
                 })),
                 Src::Link(url, media) => {
@@ -1216,7 +1235,7 @@ impl Loader {
                         parsed_sheet_cached(&text, media.as_deref(), &format!("{}{url}", self.load_stylesheets as u8), || {
                             let mut sheet = rabbithole_css::parse_stylesheet(&text);
                             sheet.base_url = Some(url.to_string());
-                            self.resolve_imports(&mut sheet, url, 0);
+                            self.resolve_imports(&mut sheet, url, 0, env, blocking(elem));
                             wrap_media(sheet, media.as_deref())
                         })
                     })
@@ -1255,45 +1274,55 @@ impl Loader {
     /// Fetch stylesheets and (recursively) the sheets they `@import` into
     /// the cache, so that collecting them later does not wait for the
     /// network. Runs on a background thread.
-    pub(crate) fn fetch_css_with_imports(&self, urls: &[Url]) {
-        let mut level: Vec<Url> = urls.to_vec();
+    pub(crate) fn fetch_css_with_imports(&self, urls: &[CssRequest], env: MediaEnv) {
+        let mut level = urls.to_vec();
         for _ in 0..MAX_IMPORT_DEPTH {
             if level.is_empty() {
                 break;
             }
             self.fetch_css_into_cache(&level);
-            let texts: Vec<(Url, Arc<str>)> = {
+            let texts: Vec<_> = {
                 let caches = self.caches.lock().unwrap();
-                level.iter().filter_map(|u| caches.css.get(&u.without_fragment().to_string()).map(|t| (u.clone(), t.clone()))).collect()
+                level.into_iter().filter_map(|r| caches.css.get(&r.url.without_fragment().to_string()).map(|t| (r, t.clone()))).collect()
             };
-            let mut next: Vec<Url> = Vec::new();
-            for (u, text) in texts {
+            let mut next = Vec::new();
+            for (parent, text) in texts {
                 if !text.contains("@import") {
                     continue;
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
-                    if let Rule::Import { href, .. } = r {
-                        if let Some(iu) = u.join(href) {
-                            next.push(iu);
+                    if let Rule::Import { href, query, supported, .. } = r {
+                        if let Some(url) = parent.url.join(href) {
+                            let render_blocking = parent.render_blocking && *supported && query.evaluate_dpr(&env, self.device_pixel_ratio);
+                            next.push(CssRequest { url, render_blocking });
                         }
                     }
                 }
             }
             let caches = self.caches.lock().unwrap();
-            next.retain(|u| !caches.css.contains_key(&u.without_fragment().to_string()));
+            next.retain(|r| !caches.css.contains_key(&r.url.without_fragment().to_string()));
             drop(caches);
-            next.dedup_by(|a, b| a.to_string() == b.to_string());
+            next.dedup_by(|a, b| a.url == b.url);
             level = next;
         }
     }
 
-    fn fetch_css_into_cache(&self, urls: &[Url]) {
+    fn fetch_css_into_cache(&self, urls: &[CssRequest]) {
         if urls.is_empty() {
             return;
         }
-        let results = self.fetcher.fetch_many_with_policy(urls, 6, Destination::Style, self.initiator.as_ref(), &|u| self.subresource_policy(u));
+        // Duplicate URLs share the request started by the first element.
+        let mut seen = HashSet::new();
+        let requests: Vec<_> = urls.iter().filter(|r| seen.insert(&r.url)).map(|r| {
+            let mut req = Request::get(r.url.clone()).with_dest(Destination::Style)
+                .with_referrer_policy(self.subresource_policy(&r.url)).with_render_blocking(r.render_blocking);
+            req.referer = self.initiator.clone();
+            req
+        }).collect();
+        let results = self.fetcher.request_many(&requests, 6);
         let mut caches = self.caches.lock().unwrap();
-        for (u, r) in urls.iter().zip(results) {
+        for (req, r) in requests.iter().zip(results) {
+            let u = &req.url;
             let key = u.without_fragment().to_string();
             match r {
                 Ok(resp) if resp.status < 400 => {
@@ -1326,7 +1355,7 @@ impl Loader {
 
     /// Replace `@import` rules with the imported sheet's rules (wrapped in
     /// their media query), fetching as needed, up to a fixed depth.
-    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize) {
+    fn resolve_imports(&self, sheet: &mut Stylesheet, sheet_url: &Url, depth: usize, env: MediaEnv, blocking: bool) {
         if depth >= MAX_IMPORT_DEPTH || !self.load_stylesheets {
             Arc::make_mut(&mut sheet.rules).retain(|r| !matches!(r, Rule::Import { .. }));
             return;
@@ -1343,13 +1372,14 @@ impl Loader {
         if imports.is_empty() {
             return;
         }
-        let to_fetch: Vec<Url> = {
+        let to_fetch: Vec<_> = {
             let caches = self.caches.lock().unwrap();
             imports
                 .iter()
-                .filter(|(.., supported)| *supported)
-                .map(|(_, u, ..)| u.clone())
-                .filter(|u| !caches.css.contains_key(&u.without_fragment().to_string()))
+                .filter(|(_, u, _, _, supported)| *supported && !caches.css.contains_key(&u.without_fragment().to_string()))
+                .map(|(_, u, query, ..)| CssRequest {
+                    url: u.clone(), render_blocking: blocking && query.evaluate_dpr(&env, self.device_pixel_ratio),
+                })
                 .collect()
         };
         self.fetch_css_into_cache(&to_fetch);
@@ -1364,7 +1394,8 @@ impl Loader {
                     if let Some(text) = text {
                         let mut imported = rabbithole_css::parse_stylesheet(&text);
                         imported.base_url = Some(url.to_string());
-                        self.resolve_imports(&mut imported, &url, depth + 1);
+                        let child_blocking = blocking && query.evaluate_dpr(&env, self.device_pixel_ratio);
+                        self.resolve_imports(&mut imported, &url, depth + 1, env, child_blocking);
                         // Nested sheets keep their own base URL through a
                         // wrapper sheet: flatten rules but url() values were
                         // not rewritten, so remember the base per rule group.
@@ -1950,7 +1981,7 @@ impl Loader {
                 continue;
             }
             let index = *indices.entry((url, script.script_encoding)).or_insert_with(|| {
-                requests.push(self.script_request(url.clone(), page_url, script.script_encoding));
+                requests.push(self.script_request(url.clone(), page_url, script.script_encoding, script.render_blocking));
                 requests.len() - 1
             });
             external.push((i, index));
@@ -1968,16 +1999,16 @@ impl Loader {
         }
     }
 
-    fn script_request(&self, url: Url, initiator: &Url, encoding: Option<&str>) -> Request {
+    fn script_request(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> Request {
         let policy = self.subresource_policy(&url);
-        Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding)
+        Request::get(url).with_dest(Destination::Script).with_script_encoding(encoding).with_render_blocking(render_blocking)
             .with_referer(initiator.clone()).with_referrer_policy(policy)
     }
 
-    fn fetch_async_script(&self, url: Url, initiator: &Url, encoding: Option<&str>) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
+    fn fetch_async_script(&self, url: Url, initiator: &Url, encoding: Option<&str>, render_blocking: bool) -> std::sync::mpsc::Receiver<Result<Response, FetchError>> {
         let mut fetcher = self.fetcher.clone();
         fetcher.max_body = MAX_SCRIPT_BYTES;
-        fetcher.request_async(self.script_request(url, initiator, encoding))
+        fetcher.request_async(self.script_request(url, initiator, encoding, render_blocking))
     }
 
     /// The document's scripts in order; inline ones with their source,
@@ -2015,6 +2046,8 @@ impl Loader {
                 script_encoding: None,
                 defer: el.attr("defer").is_some() || is_module,
                 is_async: el.attr("async").is_some(),
+                render_blocking: rabbithole_script::element_render_blocking(doc, n,
+                    !is_module && el.attr("async").is_none() && el.attr("defer").is_none()),
                 fetched: false,
                 failed: false,
             });
@@ -2804,7 +2837,7 @@ impl Engine {
         if !csp.is_empty() {
             let origin = page.srcdoc.as_ref().map_or_else(|| page.url.clone(), |s| s.fallback_base.clone());
             refusals.clear();
-            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, Some(&origin), &csp, &mut refusals);
+            page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, page_media_env(page, self.scripting), Some(&origin), &csp, &mut refusals);
             page.has_dynamic_rules = page.sheets.iter().any(sheet_has_dynamic_rules);
             let mut found = Vec::new();
             for n in page.doc.descendants(Document::ROOT) {

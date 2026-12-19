@@ -217,12 +217,6 @@ struct LazyFrameNavigation {
 }
 
 type FrameResponse = Result<Loaded, String>;
-
-/// Whether a failed frame load was an HTTP error status with an empty body
-/// (as opposed to a network failure or a blocked response).
-fn is_http_status_error(error: &str) -> bool {
-    error.strip_prefix("fetch failed: HTTP ").is_some_and(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
-}
 type FrameLoad = Box<dyn FnOnce(&Engine) -> FrameFetch>;
 
 enum FrameFetch {
@@ -2325,7 +2319,7 @@ impl Engine {
                                 let viewport = *viewport;
                                 let response = fetch_frame_document(move || {
                                     let attachment = response.header("content-disposition").is_some_and(|value| value.trim_start().to_ascii_lowercase().starts_with("attachment"));
-                                    if attachment || !crate::is_displayable(&response.content_type) || (response.status >= 400 && response.body.is_empty()) {
+                                    if attachment || !crate::is_displayable(&response.content_type) {
                                         return Err("Service worker response cannot be displayed in a frame".into());
                                     }
                                     Ok(Loaded::Page(loader.load_response(response, viewport)))
@@ -2461,9 +2455,6 @@ impl Engine {
                 }
             }
             Ok(Loaded::Page(p)) => p,
-            // An HTTP error status with no body shows an empty error page that
-            // stays reachable from the embedder, like a 404 page with a body.
-            Err(e) if is_http_status_error(&e) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
             // A failed load shows an empty error document with an opaque
             // origin, which the embedder cannot reach (`contentDocument` is null).
             Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),

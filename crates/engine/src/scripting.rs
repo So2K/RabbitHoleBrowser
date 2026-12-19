@@ -223,7 +223,8 @@ impl AsyncScriptLoads {
         const MAX_CONCURRENT_SCRIPTS: usize = 6;
         while self.in_flight.len() < MAX_CONCURRENT_SCRIPTS {
             let Some((url, encoding, scripts)) = self.queued.pop_front() else { break };
-            let response = loader.fetch_async_script(url, initiator, encoding);
+            let blocking = scripts.first().is_some_and(|s| s.render_blocking);
+            let response = loader.fetch_async_script(url, initiator, encoding, blocking);
             self.in_flight.push(AsyncScriptFetch { scripts, response });
         }
     }
@@ -2449,6 +2450,7 @@ impl Engine {
                 rabbithole_net::Destination::Video => "video",
                 _ => "other",
             } },
+            render_blocking: e.render_blocking,
             start_ms: ms(e.started),
             response_ms: ms(e.response_at),
             status: e.status,

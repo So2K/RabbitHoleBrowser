@@ -156,6 +156,13 @@ thread_local! {
 /// A task at least this long (ms) is a long task.
 const LONG_TASK_MS: f64 = 50.0;
 
+/// Capture the blocking state when a resource is requested. Later changes
+/// to the element or its position cannot change the timing entry.
+pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> bool {
+    (implicit || doc.attr(node, "blocking").is_some_and(|tokens| tokens.split_ascii_whitespace().any(|t| t == "render")))
+        && doc.head().is_some_and(|head| doc.is_ancestor(head, node))
+}
+
 /// A finished subresource fetch for Resource Timing, reported by the
 /// embedder (times in ms on the engine clock that `now_ms` uses).
 #[derive(Debug, Clone)]
@@ -165,6 +172,7 @@ pub struct ResourceTiming {
     /// The final response URL.
     pub url: String,
     pub initiator_type: &'static str,
+    pub render_blocking: bool,
     pub start_ms: f64,
     pub response_ms: f64,
     pub status: u16,
@@ -1171,6 +1179,7 @@ impl ScriptHost {
                 let o = realm.new_object();
                 for (key, value) in [
                     ("name", Value::str(&r.name)), ("url", Value::str(&r.url)), ("initiatorType", Value::str(r.initiator_type)),
+                    ("renderBlocking", Value::Bool(r.render_blocking)),
                     ("startTime", Value::Number(r.start_ms - origin)), ("responseStart", Value::Number(r.response_ms - origin)),
                     ("status", Value::Number(r.status as f64)), ("responseType", Value::str(r.response_type)), ("redirected", Value::Bool(r.redirected)), ("crossOriginRedirect", Value::Bool(r.cross_origin_redirect)),
                     ("contentType", Value::str(&r.content_type)), ("contentEncoding", Value::str(&r.content_encoding)),

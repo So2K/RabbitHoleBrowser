@@ -11,8 +11,7 @@
 //!   swap period it replaces the fallback, after it (`fallback`,
 //!   `optional`) the page keeps the fallback.
 
-use crate::{Engine, FontFetch, Loader, Page};
-use rabbithole_net::Url;
+use crate::{CssRequest, Engine, FontFetch, Loader, Page};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
@@ -133,11 +132,11 @@ impl Engine {
     }
 
     /// Fetch stylesheets (and their imports) in the background.
-    pub(crate) fn start_css_loads(&self, page: &mut Page, urls: Vec<Url>) {
+    pub(crate) fn start_css_loads(&self, page: &mut Page, urls: Vec<CssRequest>) {
         let res = &mut page.resources;
-        let mut fresh: Vec<Url> = Vec::new();
+        let mut fresh = Vec::new();
         for u in urls {
-            if res.css_in_flight.insert(u.without_fragment().to_string()) {
+            if res.css_in_flight.insert(u.url.without_fragment().to_string()) {
                 fresh.push(u);
             }
         }
@@ -147,9 +146,10 @@ impl Engine {
         res.clock.get_or_insert(self.start);
         let loader = self.resource_loader(page);
         let tx = page.resources.tx.clone();
+        let env = crate::page_media_env(page, self.scripting);
         std::thread::spawn(move || {
-            loader.fetch_css_with_imports(&fresh);
-            let _ = tx.send(Done::Css(fresh.iter().map(|u| u.without_fragment().to_string()).collect()));
+            loader.fetch_css_with_imports(&fresh, env);
+            let _ = tx.send(Done::Css(fresh.iter().map(|r| r.url.without_fragment().to_string()).collect()));
         });
     }
 

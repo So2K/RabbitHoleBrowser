@@ -5534,7 +5534,7 @@ fn resource_timing_records_from_the_embedder() {
     use crate::ResourceTiming;
     let (mut env, mut host) = setup("<!doctype html>");
     let record = |name: &str, tao: Option<&str>| ResourceTiming {
-        name: name.into(), url: name.into(), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 404,
+        name: name.into(), url: name.into(), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 404,
         response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: "application/x-javascript".into(),
         content_encoding: String::new(), content_length: Some(10), timing_allow_origin: tao.map(Into::into),
     };
@@ -5557,7 +5557,7 @@ fn resource_timing_buffer_is_bounded() {
     run(&mut env, &mut host, "performance.setResourceTimingBufferSize(2); performance.mark('m');");
     let origin = env.url.origin();
     let records: Vec<_> = (0..5).map(|i| ResourceTiming {
-        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", start_ms: 1.0, response_ms: 2.0, status: 200,
+        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 200,
         response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: String::new(),
         content_encoding: String::new(), content_length: None, timing_allow_origin: None,
     }).collect();
