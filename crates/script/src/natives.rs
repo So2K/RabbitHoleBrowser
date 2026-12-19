@@ -18,6 +18,9 @@ pub struct RenderState {
     pub last_run: f64,
     pub last_scroll: (f32, f32),
     pub last_viewport: (f32, f32),
+    /// Targets and explicit roots, without retaining their JS wrappers.
+    /// None means the whole page can matter (visibility or foreign nodes).
+    pub transform_targets: Option<Vec<rabbithole_dom::NodeId>>,
 }
 
 fn next_close_sequence(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
@@ -287,7 +290,20 @@ fn set_resource_timing_wanted(realm: &mut Realm, _this: Value, args: &[Value]) -
 /// ResizeObserver is observing (the host only runs the hook then).
 fn set_render_observers(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let on = realm.to_boolean(&arg(args, 0));
-    state().borrow_mut().render.active = on;
+    let st = state();
+    let mut st = st.borrow_mut();
+    st.render.active = on;
+    st.render.transform_targets = None;
+    Ok(Value::Undefined)
+}
+
+/// An ordinary transform can only move a box in its own subtree. A
+/// visibility observer or a node in another document keeps the full check.
+fn set_render_targets(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let targets = arg(args, 0).as_object().and_then(|id| realm.obj(id).array_elements()).and_then(|values| {
+        values.iter().map(|value| node_of(realm, value).filter(|n| n.doc == 0).map(|n| n.node)).collect::<Option<Vec<_>>>()
+    });
+    state().borrow_mut().render.transform_targets = targets.filter(|v| !v.is_empty());
     Ok(Value::Undefined)
 }
 
@@ -1043,6 +1059,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "setDeferredFlushHook", 1, crate::deferred::set_deferred_flush_hook);
     realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
+    realm.define_method(o, "setRenderTargets", 1, set_render_targets);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);

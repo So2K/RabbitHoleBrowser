@@ -4487,6 +4487,11 @@ impl Engine {
             self.flush_layout(page);
             page.anim.tl_frame = false;
             tl_changed = page.incr.generation() != before;
+            if tl_changed {
+                if let Some(host) = page.script.host.as_mut() {
+                    host.invalidate_rendering();
+                }
+            }
         }
         let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
         if min_interval > 0.0 && now - page.anim.last_advance < min_interval && page.anim.events.is_empty() {
@@ -4649,6 +4654,7 @@ impl Engine {
         nodes.dedup();
         let before = page.incr.generation();
         for n in &nodes {
+            let previous = page.styles.get(*n).cloned();
             if !page.anim.has_effects(*n) {
                 // Last effect ended: back to the base style.
                 if let Some(base) = page.anim.base.remove(n) {
@@ -4658,8 +4664,25 @@ impl Engine {
                         crate::incremental::redraw_inline_svg(page, *n);
                     }
                 }
-            } else {
-                self.apply_overlay(page, *n, now);
+            } else if !self.apply_overlay(page, *n, now) {
+                continue;
+            }
+            // Changes to a running 2D transform keep its containing block.
+            // Anchors, motion paths and clamped scrollers can carry their
+            // effects outside the subtree, so keep the full check there.
+            if let Some(host) = page.script.host.as_mut() {
+                host.invalidate_animated_box(&page.doc, *n, || {
+                    let Some((old, new)) = previous.as_ref().zip(page.styles.get(*n)) else { return false };
+                    if page.styles.any_position_area || page.styles.any_motion_path || !page.scroll_offsets.is_empty()
+                        || old.transform.is_empty() || new.transform.is_empty()
+                        || !old.transform.iter().chain(new.transform.iter()).all(rabbithole_style::TransformOp::is_2d)
+                    {
+                        return false;
+                    }
+                    let mut style = (**new).clone();
+                    style.transform = old.transform.clone();
+                    style == **old
+                });
             }
         }
         page.anim.next_due = Some(now + 16.0);

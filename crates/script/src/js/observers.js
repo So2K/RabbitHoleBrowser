@@ -17,7 +17,27 @@
   const rect = (x, y, w, h) => new g.DOMRectReadOnly(x, y, w, h);
   const isElement = (v) => N.nodeKind(v) === 1 || v instanceof g.Element;
 
-  function updateActive() { N.setRenderObservers(ios.size + ros.size > 0); }
+  // Build the native index once per registration batch. Replacing a
+  // registration during a callback invalidates it until the next update.
+  let targetsChanged = false;
+  function updateActive() {
+    targetsChanged = true;
+    N.setRenderObservers(ios.size + ros.size > 0);
+  }
+  function recordTargets() {
+    const targets = [];
+    for (const io of ios) {
+      const st = io[S];
+      // An unrelated element can cover the target.
+      if (st.trackVisibility) return;
+      if (st.root !== null) targets.push(st.root);
+      for (const target of st.targets.keys()) targets.push(target);
+    }
+    for (const ro of ros) {
+      for (const target of ro[S].targets.keys()) targets.push(target);
+    }
+    N.setRenderTargets(targets);
+  }
 
   // --------------------------------------------------- IntersectionObserver
 
@@ -121,7 +141,8 @@
     unobserve(target) {
       if (!isElement(target)) throw new TypeError("Failed to execute 'unobserve' on 'IntersectionObserver': parameter 1 is not of type 'Element'.");
       this[S].targets.delete(target);
-      if (!this[S].targets.size) { ios.delete(this); updateActive(); }
+      if (!this[S].targets.size) ios.delete(this);
+      updateActive();
     }
     disconnect() { this[S].targets.clear(); ios.delete(this); updateActive(); }
     takeRecords() { const r = this[S].records; this[S].records = []; return r; }
@@ -596,7 +617,8 @@
     unobserve(target) {
       if (!isElement(target)) throw new TypeError("Failed to execute 'unobserve' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
       this[S].targets.delete(target);
-      if (!this[S].targets.size) { ros.delete(this); updateActive(); }
+      if (!this[S].targets.size) ros.delete(this);
+      updateActive();
     }
     disconnect() { this[S].targets.clear(); ros.delete(this); updateActive(); }
   }
@@ -726,6 +748,10 @@
 
   // The host calls this during "update the rendering".
   N.setRenderHook(function () {
+    if (targetsChanged) {
+      targetsChanged = false;
+      recordTargets();
+    }
     const t = now();
     if (ros.size) deliverResizes();
     if (ios.size) checkIntersections(t);
