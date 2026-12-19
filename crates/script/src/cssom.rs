@@ -1961,9 +1961,20 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
         serialized.as_str()
     } else { value };
     let mut list = parse_style(n);
+    // Updating a declaration that is already present keeps its index, so a
+    // script that walks `style[i]` while re-setting each property (consent
+    // dialogs make every declaration important this way) visits them all.
+    let old_index = list.items.iter().position(|(k, _, _)| k == prop);
+    let old_len = list.items.len();
     list.remove(prop);
     if !value.is_empty() {
         list.push(prop.to_string(), value.to_string(), important);
+        if let Some(i) = old_index {
+            if list.items.len() == old_len && list.items.last().is_some_and(|(k, _, _)| k == prop) {
+                let item = list.items.pop().unwrap();
+                list.items.insert(i.min(list.items.len()), item);
+            }
+        }
     }
     write_style(realm, n, &list);
 }

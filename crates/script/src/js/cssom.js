@@ -337,8 +337,15 @@
         const same = st.decls.filter(([k]) => k === name);
         if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
       }
+      // A declaration that is set again keeps its index, so a script walking
+      // style[i] while re-setting each property reaches every declaration.
+      const index = v !== '' ? st.decls.findIndex(([k]) => k === canonicalPropertyName(p)) : -1;
+      const count = st.decls.length;
       st.decls = dropDeclaration(st.decls,p);
       if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
+      if (index >= 0 && st.decls.length === count && st.decls[count - 1][0] === canonicalPropertyName(p)) {
+        st.decls.splice(index, 0, st.decls.pop());
+      }
       changed();
     };
     const cssText = () => {

@@ -86,6 +86,40 @@ fn result_of(html: &str, src: &str) -> String {
     host.eval_for_console(&mut env, "String(result)")
 }
 
+/// Re-setting a declaration that already exists keeps its position, so the
+/// `for (i < style.length) style.setProperty(style[i], ..., 'important')`
+/// loop that consent dialogs run over their rules reaches every declaration.
+#[test]
+fn set_property_on_existing_declaration_keeps_its_index() {
+    let out = result_of(
+        r#"<style>
+        .root div { display: block }
+        .root .dlg { color: red; max-height: 80vh; display: flex; flex-direction: column; width: 100% }
+        </style><div class="root"><div class="dlg" id="d"></div></div>"#,
+        r#"
+        const important = (rules) => {
+          for (const r of rules) {
+            if (!(r instanceof CSSStyleRule)) continue;
+            for (let g = 0; g < r.style.length; g++) {
+              const h = r.style[g];
+              r.style.setProperty(h, r.style.getPropertyValue(h), 'important');
+            }
+          }
+        };
+        important(document.styleSheets[0].cssRules);
+        const r = document.styleSheets[0].cssRules[1];
+        const el = document.createElement('p');
+        el.style.cssText = 'color: red; width: 10px';
+        el.style.setProperty('color', 'blue');
+        window.result = [
+          [0, 1, 2, 3, 4].map((i) => r.style.getPropertyPriority(r.style[i])).join(','),
+          r.style[0], r.style[2], el.style[0], el.style[1],
+        ].join(' ');
+        "#,
+    );
+    assert_eq!(out, "'important,important,important,important,important color display color width'");
+}
+
 /// `:scope` in `el.querySelectorAll`, `matches` and `closest` is the
 /// element the method was called on (block loaders list a section's blocks
 /// with `:scope > div[class]`); `dataset` serializes like an ordinary object.
