@@ -65,3 +65,24 @@ fn an_animation_that_changes_layout_still_lays_out() {
     let (page, _e, _c) = run("<div id=o></div>", 8);
     assert!(page.incr.stats.layout_incremental >= 4, "layout passes: {}", page.incr.stats.layout_incremental);
 }
+
+#[test]
+fn moving_an_anchor_or_its_ancestor_needs_layout_even_inside_the_parent() {
+    use rabbithole_engine::style::{Length, TransformOp};
+    use std::rc::Rc;
+    for (selector, can_patch) in [("main", false), ("section", false), ("article", true)] {
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}div{{width:400px;height:300px;contain:layout}}\
+            main,section{{width:80px;height:80px}}main{{transform:translateX(0)}}\
+            {selector}{{anchor-name:--pivot}}aside{{position:absolute;position-anchor:--pivot;\
+            position-area:bottom right;width:100%;height:100%}}</style>\
+            <div><main><section></section></main><aside></aside></div>"
+        );
+        let mut engine = Engine::new_bundled_fonts_only();
+        let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
+        let node = page.doc.find_element("main").unwrap();
+        let mut next = page.styles.get(node).unwrap().clone();
+        Rc::make_mut(&mut next).transform = vec![TransformOp::Translate(Length::Px(30.0), Length::Px(0.0))];
+        assert_eq!(page.layout.patch_paint_style(&page.doc, node, &next), can_patch, "anchor on {selector}");
+    }
+}

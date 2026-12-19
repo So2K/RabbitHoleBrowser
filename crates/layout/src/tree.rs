@@ -1711,6 +1711,12 @@ impl LayoutTree {
         /// Boxes of a subtree checked at most (a large animated subtree lays out).
         const MAX_SUBTREE: usize = 512;
         fn extent(b: &LayoutBox, r: &mut Rect, left: &mut usize) -> bool {
+            // Anchor queries use the transformed bounds of the anchor,
+            // including transforms on its ancestors. A dependent box may
+            // live outside this subtree even when no overflow changes.
+            if b.style.anchor_names.is_some() {
+                return false;
+            }
             *r = r.union(&b.rect);
             for c in &b.children {
                 if *left == 0 {
