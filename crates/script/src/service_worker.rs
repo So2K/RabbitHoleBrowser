@@ -532,14 +532,19 @@ fn post_message(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
     };
     Ok(Value::Bool(queued))
 }
-/// `N.swClientPending(id)`: the client exists but has no document executing yet (a navigation's resulting client).
+/// `N.swClientPending(id)`: the record of a client that exists but has no
+/// document executing yet (a navigation's resulting client), else null.
 fn client_pending(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let wanted = arg_str(realm, args, 0)?;
     let worker = context().worker.ok_or_else(|| exception(realm, "InvalidStateError", "Not a service worker"))?;
     let store = registry(realm)?;
-    let s = store.borrow();
-    let origin = s.workers.get(&worker).map(|w| w.script.origin()).unwrap_or_default();
-    Ok(Value::Bool(s.clients.iter().any(|(id, c)| id.to_string() == wanted && !c.execution_ready && c.url.origin() == origin)))
+    let row = {
+        let s = store.borrow();
+        let origin = s.workers.get(&worker).map(|w| w.script.origin()).unwrap_or_default();
+        s.clients.iter().find(|(id, c)| id.to_string() == wanted && !c.execution_ready && c.url.origin() == origin).map(|(&id, c)| (id, c.url.to_string(), c.kind, c.frame))
+    };
+    let Some((id, url, kind, frame)) = row else { return Ok(Value::Null) };
+    Ok(object(realm, &[("id", Value::str(&id.to_string())), ("url", Value::str(&url)), ("type", Value::str(kind)), ("frameType", Value::str(frame))]))
 }
 /// `N.swClients(type, includeUncontrolled, id)` in a service worker realm:
 /// same-origin execution-ready clients as `{id, url, type, frameType}`.

@@ -196,15 +196,16 @@
       if (!arguments.length) return Promise.reject(new TypeError("Failed to execute 'get' on 'Clients': 1 argument required, but only 0 present."));
       const key = `${id}`;
       if (key === '') return Promise.resolve(undefined);
-      // A navigation's resulting client is found once its document is executing.
+      // A navigation's resulting client exists as soon as its fetch event is
+      // dispatched: it is returned before its document executes (messages
+      // posted to it wait), because the worker may need it to produce the
+      // response the document is waiting for.
       return new Promise(resolve => {
-        const poll = () => {
+        Promise.resolve().then(() => {
           const found = clientById(key);
-          if (found) resolve(found);
-          else if (N.swClientPending(key)) setTimeout(poll, 5);
-          else resolve(undefined);
-        };
-        Promise.resolve().then(poll);
+          const pending = found ? null : N.swClientPending(key);
+          resolve(found || (pending ? makeClient(pending) : undefined));
+        });
       });
     }
     matchAll(options = {}) {
