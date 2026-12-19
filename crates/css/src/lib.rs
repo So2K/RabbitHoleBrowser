@@ -1302,8 +1302,23 @@ fn parse_import(prelude: &[Token]) -> Option<Rule> {
         Token::Function(f) if f.eq_ignore_ascii_case("url") => match prelude.get(1)? {
             Token::String(s) => {
                 // `url("x")`: skip the closing parenthesis too.
-                let close = prelude[2..].iter().position(|t| *t == Token::CloseParen)?;
-                (s.clone(), 2 + close + 1)
+                // (Request modifiers such as `cross-origin(anonymous)` nest their own parentheses.)
+                let mut depth = 1;
+                let mut end = None;
+                for (i, t) in prelude.iter().enumerate().skip(2) {
+                    match t {
+                        Token::Function(_) | Token::OpenParen => depth += 1,
+                        Token::CloseParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                (s.clone(), end?)
             }
             _ => return None,
         },
@@ -1429,6 +1444,8 @@ mod tests {
         assert_eq!(imports("@import url(a.css) layer supports(display: block);"), [(Some(String::new()), true)]);
         // An invalid layer() is read as a (never matching) media query.
         assert_eq!(imports("@import url(a.css) layer(a b);"), [(None, true)]);
+        // Request modifiers nest their own parentheses inside url().
+        assert_eq!(imports(r#"@import url("a.css" cross-origin(anonymous) referrer-policy(no-referrer)) layer(x);"#), [(Some("x".into()), true)]);
     }
 
     #[test]
