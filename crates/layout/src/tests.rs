@@ -3307,3 +3307,27 @@ fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
     assert!(close(radii[1].0, 27.52) && close(radii[2].0, 40.0) && close(radii[3].0, 50.0), "{radii:?}");
     assert_eq!(radii[0], (0.0, 0.0));
 }
+
+#[test]
+fn disclosure_marker_obeys_the_list_style_and_marker_cascade() {
+    let html = "<details><summary>a</summary></details><details open><summary>b</summary><summary>c</summary></details><details><summary class=hide>d</summary></details><details><summary class=custom>e</summary></details>";
+    let fx = Fixture::new(html, ".hide{list-style-type:none} .custom::marker{content:'*'}");
+    let t = fx.layout();
+    let nodes = fx.find(&t, "summary");
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[0].style.list_style_position, rabbithole_style::ListStylePosition::Inside);
+    assert_eq!(nodes[0].marker_text.as_deref().map(str::trim), Some("▸"));
+    assert_eq!(nodes[1].marker_text.as_deref().map(str::trim), Some("▾"));
+    assert_eq!(nodes[2].marker_text, None);
+    assert_eq!(nodes[3].marker_text, None);
+    assert_eq!(nodes[4].marker_text.as_deref(), Some("*"));
+}
+
+#[test]
+fn disclosure_marker_does_not_increment_the_parent_list() {
+    let html = "<ol><li>a</li><details><summary>b</summary></details><li>c</li><details open><summary class=bump>d</summary></details><li>e</li></ol>";
+    let fx = Fixture::new(html, ".bump{counter-increment:list-item 2}");
+    let t = fx.layout();
+    let markers: Vec<_> = fx.find(&t, "li").iter().map(|b| b.marker_text.as_deref()).collect();
+    assert_eq!(markers, [Some("1."), Some("2."), Some("5.")]);
+}

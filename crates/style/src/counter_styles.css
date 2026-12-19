@@ -245,13 +245,13 @@ suffix: " ";
 @counter-style disclosure-open {
 system: cyclic;
 suffix: " ";
-/* for symbols, see normative text below */
+symbols: "▾";
 }
 
 @counter-style disclosure-closed {
 system: cyclic;
 suffix: " ";
-/* for symbols, see normative text below */
+symbols: "▸";
 }
 
 @counter-style cjk-earthly-branch {

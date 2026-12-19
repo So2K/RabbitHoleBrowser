@@ -176,7 +176,8 @@ audio { display: none; }
 audio[controls] { display: inline-block; width: 300px; height: 54px; background-color: #f1f3f4; }
 
 /* ---- misc ---- */
-details > summary:first-of-type { display: list-item; list-style-type: none; }
+details > summary:first-of-type { display: list-item; counter-increment: list-item 0; list-style: disclosure-closed inside; }
+details[open] > summary:first-of-type { list-style-type: disclosure-open; }
 details:not([open]) > :not(summary) { display: none; }
 marquee { display: block; overflow: hidden; white-space: nowrap; text-align: initial; }
 dialog { display: block; position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: Canvas; color: CanvasText; }
@@ -192,8 +193,6 @@ dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 :fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }
 iframe:fullscreen { border: none !important; padding: 0 !important; }
 :fullscreen:not(:root)::backdrop { background: black; }
-details > summary::marker { content: "\25B8 "; }
-details[open] > summary::marker { content: "\25BE "; }
 ::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }
 hr[color], hr[noshade] { border-style: solid; }
 textarea[cols] { width: auto; }
