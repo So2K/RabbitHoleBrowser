@@ -2035,7 +2035,8 @@ impl Fetcher {
                 match redirect_mode {
                     RedirectMode::Error => return Err(FetchError::Other(format!("redirect to {loc} with redirect mode 'error'"))),
                     RedirectMode::Manual => {
-                        let kind = if api { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
+                        // A service worker forwarding a navigation needs the redirect target, which an opaque redirect hides.
+                        let kind = if api && req.mode != Some(RequestMode::Navigate) { ResponseType::OpaqueRedirect } else { ResponseType::Basic };
                         let (status, headers) = if kind == ResponseType::OpaqueRedirect { (0, Vec::new()) } else { (hop.status, hop.headers) };
                         let reason = if kind == ResponseType::OpaqueRedirect { Some(String::new()) } else { hop.reason };
                         return Ok(Outcome { url, status, reason, headers, body: hop.body, content_length: hop.content_length, h1_framing: hop.h1_framing, kind, url_list, body_abort: hop.body_abort, raw_head: None });

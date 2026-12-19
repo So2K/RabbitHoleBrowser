@@ -892,16 +892,19 @@
   const swClone = g.__rhClone, swBridges = new Map();
   let swBridgeNext = 0, swBridgePrefix = null;
   const swPost = (kind, id, msg) => N.swPostMessage(kind, id, JSON.stringify(msg));
-  function swBridge(port, b, kind, id) {
-    swBridges.set(b, port);
-    swClone.forwardPort(port, packet => swPost(kind, id, { t: 'port', b, d: packet.d, ports: swOutgoing(kind, id, packet.ports) }));
+  // The end that created a bridge is its originator ('o'), the end made from
+  // the incoming id the receiver ('i'): both ends may share one realm when a
+  // worker posts to itself, so lookups use the sender's end to pick the other.
+  function swBridge(port, b, kind, id, origin) {
+    swBridges.set(`${origin ? 'o' : 'i'}:${b}`, port);
+    swClone.forwardPort(port, packet => swPost(kind, id, { t: 'port', b, o: origin, d: packet.d, ports: swOutgoing(kind, id, packet.ports) }));
   }
   function swOutgoing(kind, id, ports) {
     if (swBridgePrefix === null) { const s = swSnapshot(); swBridgePrefix = s.worker !== null ? `w${s.worker}` : `c${s.client}`; }
-    return Array.from(ports || []).map(p => { const b = `${swBridgePrefix}.${swBridgeNext++}`; swBridge(p, b, kind, id); return b; });
+    return Array.from(ports || []).map(p => { const b = `${swBridgePrefix}.${swBridgeNext++}`; swBridge(p, b, kind, id, true); return b; });
   }
   function swIncoming(kind, id, bridges) {
-    return (bridges || []).map(b => { const ch = new g.MessageChannel(); swBridge(ch.port2, b, kind, id); return ch.port1; });
+    return (bridges || []).map(b => { const ch = new g.MessageChannel(); swBridge(ch.port2, b, kind, id, false); return ch.port1; });
   }
   // Serialize before any side effect: DataCloneError leaves ports untouched.
   function swSend(kind, id, message, transfer) {
@@ -909,7 +912,7 @@
     return swPost(kind, id, { t: 'msg', d: packet.d, ports: swOutgoing(kind, id, packet.ports) });
   }
   function swPortMessage(m, kind, id) {
-    const p = swBridges.get(m.b);
+    const p = swBridges.get(`${m.o ? 'i' : 'o'}:${m.b}`);
     if (!p) return;
     const ports = swIncoming(kind, id, m.ports);
     swClone.enqueuePeer(p, { d: m.d, ports });
@@ -957,10 +960,9 @@
         const scope = new URL(options.scope === undefined ? './' : `${options.scope}`, options.scope === undefined ? script.href : swBase());
         const type = options.type === undefined ? 'classic' : `${options.type}`;
         if (type !== 'classic' && type !== 'module') throw new TypeError('Invalid service worker type.');
-        if (type === 'module') throw domError('Module service workers are not implemented yet.', 'NotSupportedError');
         const cache = options.updateViaCache === undefined ? 'imports' : `${options.updateViaCache}`;
         if (!['imports', 'all', 'none'].includes(cache)) throw new TypeError('Invalid updateViaCache value.');
-        const id = N.swRegister(script.href, scope.href, cache, !!update);
+        const id = N.swRegister(script.href, scope.href, cache, !!update, type === 'module');
         swPending.set(id, { resolve, reject });
       } catch (e) { reject(e); }
     });
@@ -978,7 +980,7 @@
       if (!swBrand(this, ServiceWorkerRegistration)) return illegal();
       const r = swRegData(this[S].id);
       if (!r || !r.registered) return Promise.reject(domError('The registration was unregistered.', 'InvalidStateError'));
-      return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache }, true);
+      return swRegister(r.script, { scope: r.scope, updateViaCache: r.cache, type: r.module ? 'module' : 'classic' }, true);
     }
     unregister() { if (!swBrand(this, ServiceWorkerRegistration)) return illegal(); return Promise.resolve(N.swUnregister(this[S].id)); }
   }
@@ -1073,7 +1075,7 @@
 
   // Cache Storage shares byte records by origin across the profile's realms.
   const cacheOp = (op, id = 0, key = '', value = '') => N.cacheOperation(op, id, key, value);
-  const cacheRequest = input => input instanceof g.Request ? input : new g.Request(input);
+  const cacheRequest = input => input instanceof g.Request || N.fetchClass(input) === 'Request' ? input : new g.Request(input);
   const cacheURL = req => { const u = new URL(req.url); u.hash = ''; return u.href; };
   // Snapshot the matching URL range. Reads that return responses include the
   // bytes from the same revision as the metadata.
@@ -1109,7 +1111,7 @@
     const request = cacheRequest(input);
     const url = new URL(request.url);
     if (!['http:', 'https:'].includes(url.protocol) || request.method !== 'GET') throw new TypeError('Cache requests must use HTTP(S) and GET.');
-    if (!(response instanceof g.Response)) throw new TypeError('Cache.put requires a Response.');
+    if (!(response instanceof g.Response) && N.fetchClass(response) !== 'Response') throw new TypeError('Cache.put requires a Response.');
     if (response.status === 206) throw new TypeError('Partial responses cannot be cached.');
     if ((response.headers.get('vary') || '').split(',').some(n => n.trim() === '*')) throw new TypeError('Responses with Vary: * cannot be cached.');
     const record = {
@@ -1158,14 +1160,18 @@
       if (!arguments.length) return tooFew('addAll', 1);
       return Promise.resolve().then(() => {
         const requests = Array.from(reqs, cacheRequest);
-        const urls = requests.map(cacheURL);
-        if (new Set(urls).size !== urls.length) throw new TypeError('Cache.addAll cannot contain duplicate requests.');
         for (const r of requests) if (r.method !== 'GET' || !['http:', 'https:'].includes(new URL(r.url).protocol)) throw new TypeError('Cache requests must use HTTP(S) and GET.');
         return Promise.all(requests.map(request => g.fetch(request).then(response => {
           if (!response.ok) throw new TypeError('Cache.addAll request failed.');
           return cacheEncode(request, response);
         })));
-      }).then(entries => cacheStoreBatch(this[S], entries));
+      }).then(entries => {
+        // Each entry is compared with the earlier ones, using the earlier response's Vary.
+        for (let i = 1; i < entries.length; i++) for (let j = 0; j < i; j++) {
+          if (cacheMatches(entries[j].record, entries[i].request, {})) throw domError('Cache.addAll cannot contain duplicate requests.', 'InvalidStateError');
+        }
+        return cacheStoreBatch(this[S], entries);
+      });
     }
     put(req, response) { return Promise.resolve().then(() => cacheEncode(req, response)).then(e => cacheStoreBatch(this[S], [e])); }
     delete(req, opts = {}) {
