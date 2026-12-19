@@ -34,7 +34,7 @@ struct Frame {
 
 /// The CSS counters in effect, tracked in tree order while the box tree is
 /// built: each element has a counters set made of its parent's set plus
-/// those of its previous sibling that the parent's set does not hold.
+/// those of its previous sibling that the parent's lacks by name.
 #[derive(Debug, Clone)]
 pub(crate) struct Counters {
     insts: Vec<Inst>,
@@ -61,14 +61,16 @@ impl Counters {
     }
 
     /// Enter an element: its set is its parent's plus the counters its
-    /// previous sibling's set holds beyond it (CSS 2.1 §12.4.1: the scope of
-    /// a counter includes the following siblings of its creator).
+    /// previous sibling's set holds that the parent's lacks by name (CSS
+    /// Lists 3 §4.4.1). Inside a style-contained subtree, a counter the
+    /// parent holds from outside the subtree does not count as one.
     pub fn enter(&mut self) {
+        let barrier = self.barrier_below(self.frames.len());
         let parent = self.frames.last().expect("root frame");
         let mut set = parent.set.clone();
         if let Some(sib) = &parent.sibling {
             for &id in sib {
-                if !set.contains(&id) {
+                if !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier) {
                     set.push(id);
                 }
             }
@@ -250,13 +252,12 @@ mod tests {
         c.enter();
         c.increment("s", 1);
         c.seal();
-        // (The following sibling still sees the nested counter.)
-        assert_eq!(c.value("s"), 12);
+        assert_eq!(c.value("s"), 2);
         c.leave();
     }
 
     #[test]
-    fn nested_reset_is_passed_to_siblings() {
+    fn nested_reset_is_not_passed_to_siblings() {
         let mut c = Counters::new();
         c.enter();
         c.reset("c", 0, false);
@@ -274,7 +275,7 @@ mod tests {
         c.enter();
         c.increment("c", 1);
         c.seal();
-        assert_eq!(c.value("c"), 100);
+        assert_eq!(c.value("c"), 2);
         c.leave();
     }
 

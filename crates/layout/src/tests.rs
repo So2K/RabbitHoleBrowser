@@ -691,12 +691,12 @@ fn counters_number_items() {
 }
 
 #[test]
-fn nested_counter_reset_is_inherited_by_following_siblings() {
+fn nested_counter_reset_is_not_inherited_by_siblings() {
     let html = "<div id=t><span></span><span style='counter-reset:c 98'></span><span></span></div>";
     let fx = Fixture::new(html, "#t{counter-reset:c} span{counter-increment:c} span::before{content:counter(c) ' '}");
     let t = fx.layout();
     let d = &fx.find(&t, "div")[0];
-    assert_eq!(text_of(d).trim_end(), "1 99 100", "{}", text_of(d));
+    assert_eq!(text_of(d).trim_end(), "1 99 2", "{}", text_of(d));
 }
 
 #[test]
