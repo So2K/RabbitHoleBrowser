@@ -111,6 +111,14 @@ fn inherited_values_and_currentcolor_start_no_transition_of_their_own() {
         requestAnimationFrame(() => requestAnimationFrame(() => console.log(seen.sort().join())));
         </script>",
     );
-    let out = logs(&mut p);
+    // The test reports after two animation frames. The snapshot budget
+    // can elapse before the second callback on a slow machine.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut out = logs(&mut p);
+    while out.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let _ = e.tick(&mut p);
+        out = logs(&mut p);
+    }
     assert_eq!(out, vec!["p:color,p:padding-left"], "{out:?}");
 }
