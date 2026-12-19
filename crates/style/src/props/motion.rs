@@ -108,6 +108,8 @@ impl OffsetPosition {
         match parts {
             [p] if values::is_ident(p,"auto") => Some(Self::Auto),
             [p] if normal && values::is_ident(p,"normal") => Some(Self::Normal),
+            // (The three-value `<position>` form is gone from the grammar.)
+            _ if parts.len() == 3 => None,
             _ => clip_path::parse_position(parts,ctx).map(|(x,y)| Self::Coordinates(x,y)),
         }
     }
@@ -134,7 +136,109 @@ impl OffsetRotate {
 }
 
 pub fn property(name: &str) -> bool {
-    matches!(name, "offset-path" | "offset-distance" | "offset-rotate" | "offset-position" | "offset-anchor")
+    matches!(name, "offset" | "offset-path" | "offset-distance" | "offset-rotate" | "offset-position" | "offset-anchor")
+}
+
+/// The longhands of the `offset` shorthand, in serialization order, with
+/// their initial values.
+pub const OFFSET_LONGHANDS: [(&str, &str); 5] = [
+    ("offset-position", "normal"), ("offset-path", "none"), ("offset-distance", "0px"), ("offset-rotate", "auto"), ("offset-anchor", "auto"),
+];
+
+/// The components of an `offset` shorthand, by longhand.
+#[derive(Debug, Default)]
+pub struct OffsetSplit<'a, 'b> {
+    pub position: &'a [&'b [Token]],
+    pub path: &'a [&'b [Token]],
+    pub distance: &'a [&'b [Token]],
+    pub rotate: &'a [&'b [Token]],
+    pub anchor: &'a [&'b [Token]],
+}
+
+fn path_valid(parts: &[&[Token]], ctx: &LengthContext) -> bool {
+    if parts.len() == 1 && values::is_ident(parts[0], "none") {
+        return true;
+    }
+    if parts.iter().any(|p| super::fn_name(p).as_deref() == Some("ray")) {
+        ray(parts, ctx).is_some()
+    } else {
+        matches!(path(parts, ctx), Some(Some(_)))
+    }
+}
+
+/// `[ <'offset-position'>? [ <'offset-path'> [ <'offset-distance'> || <'offset-rotate'> ]? ]? ]! [ / <'offset-anchor'> ]?`
+pub fn split_offset<'a, 'b>(comps: &'a [&'b [Token]], ctx: &LengthContext) -> Option<OffsetSplit<'a, 'b>> {
+    let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let (left, anchor): (&[&[Token]], &[&[Token]]) = match slash {
+        Some(i) => (&comps[..i], &comps[i + 1..]),
+        None => (comps, &[]),
+    };
+    if slash.is_some() && OffsetPosition::parse(anchor, ctx, false).is_none() {
+        return None;
+    }
+    let box_kw = |c: &[Token]| values::ident(c).is_some_and(|k| clip_path::shape_box_keyword(&k).is_some());
+    for k in (0..=left.len().min(4)).rev() {
+        let position = &left[..k];
+        if k > 0 && OffsetPosition::parse(position, ctx, true).is_none() {
+            continue;
+        }
+        let rest = &left[k..];
+        if rest.is_empty() {
+            if k == 0 {
+                return None;
+            }
+            return Some(OffsetSplit { position, anchor, ..Default::default() });
+        }
+        // The path: `none`, or one shape / ray / url with a reference box.
+        let mut n = 1;
+        if !values::is_ident(rest[0], "none") {
+            while n < rest.len() && n < 2 && (box_kw(rest[n]) || box_kw(rest[0])) && !matches!(rest[n], [Token::Number(_)] | [Token::Percentage(_)] | [Token::Dimension(..)]) {
+                n += 1;
+            }
+        }
+        let (path_parts, tail) = rest.split_at(n.min(rest.len()));
+        if !path_valid(path_parts, ctx) {
+            continue;
+        }
+        let lengthish = |c: &[Token]| len_no_auto(c, ctx).is_some() || matches!(c, [Token::Number(n)] if *n == 0.0);
+        let rotate_ok = |r: &[&[Token]]| OffsetRotate::parse(r).is_some();
+        let split = match tail.len() {
+            0 => Some((&tail[..0], &tail[..0])),
+            1 if lengthish(tail[0]) => Some((tail, &tail[..0])),
+            1 if rotate_ok(tail) => Some((&tail[..0], tail)),
+            2 if lengthish(tail[0]) && rotate_ok(&tail[1..]) => Some((&tail[..1], &tail[1..])),
+            2 if lengthish(tail[1]) && rotate_ok(&tail[..1]) => Some((&tail[1..], &tail[..1])),
+            2 if rotate_ok(tail) => Some((&tail[..0], tail)),
+            3 if lengthish(tail[0]) && rotate_ok(&tail[1..]) => Some((&tail[..1], &tail[1..])),
+            3 if lengthish(tail[2]) && rotate_ok(&tail[..2]) => Some((&tail[2..], &tail[..2])),
+            _ => None,
+        };
+        let Some((distance, rotate)) = split else { continue };
+        return Some(OffsetSplit { position, path: path_parts, distance, rotate, anchor });
+    }
+    None
+}
+
+/// Apply the `offset` shorthand: the longhands it names take their
+/// values, the rest their initial values.
+fn apply_offset(parts: &[&[Token]], style: &mut ComputedStyle, ctx: &LengthContext) {
+    let Some(split) = split_offset(parts, ctx) else { return };
+    for (name, initial) in OFFSET_LONGHANDS {
+        let given = match name {
+            "offset-position" => split.position,
+            "offset-path" => split.path,
+            "offset-distance" => split.distance,
+            "offset-rotate" => split.rotate,
+            _ => split.anchor,
+        };
+        if given.is_empty() {
+            let tokens = rabbithole_css::Tokenizer::tokenize(initial);
+            let comps = values::components(&tokens);
+            apply(name, &comps, style, ctx);
+        } else {
+            apply(name, given, style, ctx);
+        }
+    }
 }
 
 /// A `ray()` with its optional reference box.
@@ -172,6 +276,7 @@ fn path(parts: &[&[Token]], ctx: &LengthContext) -> Option<Option<ClipPath>> {
 
 pub fn apply(name: &str, parts: &[&[Token]], style: &mut ComputedStyle, ctx: &LengthContext) -> bool {
     match name {
+        "offset" => apply_offset(parts, style, ctx),
         "offset-path" => {
             if parts.iter().any(|p| super::fn_name(p).as_deref() == Some("ray")) {
                 if let Some((r, b)) = ray(parts, ctx) {
@@ -215,6 +320,15 @@ pub fn copy(name: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "offset-anchor" => dest.anchor = src.anchor,
         "offset-position" => dest.position = src.position,
         "offset-rotate" => dest.rotate = src.rotate,
+        "offset" => {
+            dest.path = src.path.clone();
+            dest.ray = src.ray;
+            dest.explicit_center = src.explicit_center;
+            dest.distance = src.distance;
+            dest.anchor = src.anchor;
+            dest.position = src.position;
+            dest.rotate = src.rotate;
+        }
         _ => unreachable!(),
     }
 }

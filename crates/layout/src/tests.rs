@@ -127,6 +127,20 @@ fn replaced_boxes_use_their_outer_display_when_joining_lines() {
 }
 
 #[test]
+fn zoom_scales_box_lengths_and_replaced_sizes() {
+    let fx = Fixture::new(
+        "<div id=a></div><div id=b></div><img width=20 height=10 style='zoom:3'>",
+        "body{margin:0}div{width:50px;height:10px;padding:2px}#b{zoom:2}img{display:block}",
+    );
+    let tree = fx.layout();
+    let divs = fx.find(&tree, "div");
+    assert_eq!((divs[0].rect.w, divs[0].rect.h), (54.0, 14.0));
+    assert_eq!((divs[1].rect.w, divs[1].rect.h), (108.0, 28.0));
+    let img = &fx.find(&tree, "img")[0];
+    assert_eq!((img.rect.w, img.rect.h), (60.0, 30.0));
+}
+
+#[test]
 fn unloaded_images_preserve_css_and_attribute_dimensions() {
     let fx = Fixture::new(
         "<img width=80 height=30 alt='Attribute size'><img width=80 height=30 style='width:44px;height:22px' alt='CSS wins'><img width=80 height=40 style='width:60px;height:auto' alt='Attribute ratio'>",
@@ -405,6 +419,65 @@ fn overflow_clip_propagates_visible_axis_scrollable_overflow() {
 }
 
 #[test]
+fn scrollable_overflow_counts_child_margins_but_not_nested_ones() {
+    // A flex item's margin counts once: the margin of the box inside it
+    // does not add to the scroll container's overflow again.
+    let fx = Fixture::new(
+        "<div id=s><div id=a><div id=b></div></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:200px} #a{height:20px;margin:20px 10px;min-width:20px} #b{height:20px;margin:20px 10px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.rect.h, scroller.scroll_height), (60.0, 60.0));
+    // A negative margin never shrinks the border box's contribution.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{overflow:hidden;width:80px;height:80px;display:flow-root} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_width, scroller.scroll_height), (200.0, 200.0));
+}
+
+#[test]
+fn scrollable_overflow_ends_at_the_margin_of_a_descendant_in_the_same_formatting_context() {
+    let mut fx = Fixture::new(
+        "<div id=s><div id=r><div id=f></div><p></div></div>",
+        "html,body{margin:0} #s{font-size:100px;overflow:hidden;height:200px} div{height:200px} #r>p{height:1px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!(scroller.scroll_height, 401.0, "{}", tree.dump());
+    // (Also once scrolled: the measure is repeated with the contents moved.)
+    let node = scroller.node.unwrap();
+    fx.scrolls.insert(node, (0.0, 200.0));
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_height, scroller.scroll_offset.1), (401.0, 200.0), "{}", tree.dump());
+}
+
+#[test]
+fn turned_flex_items_overflowing_towards_the_far_origin_side_are_cut() {
+    // The scroll origin is at the right edge (reversed in a vertical, rtl
+    // flex container): what overflows to the right is not scrollable.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:80px;height:80px;writing-mode:vertical-lr;direction:rtl;flex-direction:column-reverse} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    let area = crate::scrolling_area(scroller);
+    assert_eq!(scroller.scroll_width.max(area.0), area.0, "{}", tree.dump());
+}
+
+#[test]
+fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
+    let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
+    let tree = fx.layout();
+    assert!(tree.width >= 9000.0, "width={}", tree.width);
+}
+
+#[test]
 fn table_columns_align() {
     let html = "<table><tr><td>a</td><td>bbbbbbbbbb</td></tr><tr><td>cccccc</td><td>d</td></tr></table>";
     let fx = Fixture::new(html, "td{padding:2px}");
@@ -615,6 +688,43 @@ fn counters_number_items() {
     assert!(text_of(lis[0]).starts_with("1. "), "{:?}", text_of(lis[0]));
     assert!(text_of(lis[1]).starts_with("2. "), "{:?}", text_of(lis[1]));
     assert!(text_of(lis[2]).starts_with("3. "), "{:?}", text_of(lis[2]));
+}
+
+#[test]
+fn nested_counter_reset_is_not_inherited_by_siblings() {
+    let html = "<div id=t><span></span><span style='counter-reset:c 98'></span><span></span></div>";
+    let fx = Fixture::new(html, "#t{counter-reset:c} span{counter-increment:c} span::before{content:counter(c) ' '}");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    assert_eq!(text_of(d).trim_end(), "1 99 2", "{}", text_of(d));
+}
+
+#[test]
+fn reversed_counters_count_down_from_the_list_length() {
+    let html = "<ol reversed><li>a<li value=6>b<li>c</ol><ol reversed start=10><li><li></ol>";
+    let fx = Fixture::new(html, "li{list-style:none} li::before{content:counter(list-item) ' '}");
+    let t = fx.layout();
+    let lis: Vec<String> = fx.find(&t, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(lis.join(","), "7 a,6 b,5 c,10,9", "{lis:?}");
+}
+
+#[test]
+fn counter_set_runs_after_increment() {
+    let html = "<p style='counter-set:n 6;counter-increment:n 2'></p>";
+    let fx = Fixture::new(html, "p::before{content:counter(n)}");
+    let t = fx.layout();
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "6");
+}
+
+#[test]
+fn counter_styles_format_markers_and_counters() {
+    let html = "<ol><li>a<li>b</ol>";
+    let fx = Fixture::new(html, "@counter-style dots { system: cyclic; symbols: '*' '+'; suffix: ':'; } li{list-style-type:dots} li::before{content:counter(list-item, upper-roman)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("*:"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("+:"));
+    assert_eq!(text_of(lis[1]), "IIb");
 }
 
 #[test]
@@ -2717,5 +2827,195 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         eprintln!("scale {scale}: context band vs context whole page: {band_diff} px");
         // Something was drawn.
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
+    }
+}
+
+#[test]
+fn intrinsic_width_keyword_takes_a_definite_height_through_aspect_ratio() {
+    let html = "<div id=a style='height:50px;width:min-content;aspect-ratio:2/1'></div><div id=b style='height:50px;width:max-content;aspect-ratio:2/1'></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!((divs[0].rect.w - 100.0).abs() < 0.01, "min-content width {}", divs[0].rect.w);
+    assert!((divs[1].rect.w - 100.0).abs() < 0.01, "max-content width {}", divs[1].rect.w);
+}
+
+#[test]
+fn float_shrinks_to_a_max_width_min_content_child() {
+    let html = "<div style='width:100px'><div id=f style='float:right'><div id=c style='max-width:min-content;width:600px'><span style='display:inline-block;width:100px;height:10px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let f = divs[1];
+    assert!((f.rect.w - 100.0).abs() < 0.01, "float width {}", f.rect.w);
+}
+
+#[test]
+fn bfc_with_negative_margin_too_wide_for_the_space_beside_a_float_goes_below() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:-17px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    let n = divs[2];
+    assert!(n.rect.y >= 8.0 - 0.01, "pushed below the float: y {}", n.rect.y);
+    assert!((n.rect.w - 47.0).abs() < 0.01, "full width {}", n.rect.w);
+}
+
+#[test]
+fn bfc_with_a_small_margin_next_to_a_float_starts_at_the_float() {
+    let html = "<div style='width:30px'><div style='float:left;width:14px;height:8px'></div><div id=n style='display:flow-root;margin-left:5px;height:15px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    // The margin falls within the float's space, which absorbs it.
+    assert!(n.rect.y < 0.01 && (n.rect.x - 14.0).abs() < 0.01 && (n.rect.w - 16.0).abs() < 0.01, "{:?}", n.rect);
+}
+
+#[test]
+fn bfc_far_side_margin_does_not_push_it_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:50px;height:100px'></div><div id=n style='overflow:hidden;margin-right:1px;width:50px;height:100px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let n = fx.find(&t, "div")[2];
+    assert!(n.rect.y < 0.01 && (n.rect.x - 50.0).abs() < 0.01, "{:?}", n.rect);
+}
+
+#[test]
+fn unbreakable_word_wider_than_the_block_still_moves_below_a_float() {
+    let html = "<div style='width:100px'><div style='float:left;width:40px;height:30px'></div><span id=w>Supercalifragilisticexpialidocious</span></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let d = fx.find(&t, "div")[0];
+    let first = d.lines.first().expect("a line");
+    assert!(first.rect.y >= 30.0 - 0.01, "line y {}", first.rect.y);
+}
+
+#[test]
+fn floats_behind_a_deferred_float_keep_source_order() {
+    let html = "<div style='width:100px;font-size:5px'>H<div id=a style='float:left;width:100px;height:100px'></div><div id=b style='float:left;width:30px;height:30px'></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!(divs[2].rect.y >= divs[1].rect.bottom() - 0.01, "b at {} a bottom {}", divs[2].rect.y, divs[1].rect.bottom());
+}
+
+#[test]
+fn sticky_in_a_scroller_may_use_the_scrollable_overflow_below_its_container() {
+    let fx = Fixture::new(
+        "<section><header></header><article></article></section>",
+        "body{margin:0} section{overflow:auto;width:200px;height:200px}
+         article{height:200px} header{position:sticky;top:200px;width:50px;height:50px}",
+    );
+    let list = fx.display_list();
+    let patch = list.sticky[0];
+    let port = patch.port.expect("a scroller port");
+    let (_, dy) = patch.offset(port);
+    assert!((dy - 200.0).abs() < 0.01, "sticky displacement {dy}");
+}
+
+#[test]
+fn min_width_fit_content_length_contributes_its_clamped_size() {
+    let html = "<div id=o style='width:min-content'><div style='width:50px;min-width:fit-content(100px)'><span style='display:inline-block;width:60px;height:10px'></span> <span style='display:inline-block;width:60px;height:10px'></span></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let o = fx.find(&t, "div")[0];
+    assert!((o.rect.w - 100.0).abs() < 0.01, "outer width {}", o.rect.w);
+}
+
+#[test]
+fn stretched_replaced_box_beside_a_float_keeps_its_ratio() {
+    let html = "<div style='width:200px'><div style='float:left;width:100px;height:100px'></div><canvas id=i width=1 height=1 style='display:block;width:stretch'></canvas></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let i = fx.find(&t, "canvas")[0];
+    assert!((i.rect.w - 100.0).abs() < 0.01 && (i.rect.h - 100.0).abs() < 0.01, "{:?}", i.rect);
+}
+
+#[test]
+fn float_around_a_max_content_width_child_is_as_wide_as_the_child() {
+    let html = "<div style='width:20px'><div id=f style='float:left'><div style='width:max-content'><span style='display:inline-block;width:60px;height:5px'></span> <span style='display:inline-block;width:60px;height:5px'></span></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0}");
+    let t = fx.layout();
+    let f = fx.find(&t, "div")[1];
+    assert!(f.rect.w >= 120.0 && f.rect.w < 135.0, "float width {}", f.rect.w);
+}
+
+#[test]
+#[ignore = "known bug: abspos static x after a centred inline-block is not yet fixed"]
+fn absolute_after_a_centered_inline_block_keeps_the_inline_static_position() {
+    for tag in ["b", "video"] {
+        let html = format!("<div id=o style='position:relative;width:400px;text-align:center'><i style='display:inline-block;width:100px;height:20px'></i><{tag} style='position:absolute;width:50px;height:20px'></{tag}></div>");
+        let fx = Fixture::new(&html, "body{margin:0}");
+        let t = fx.layout();
+        let a = fx.find(&t, tag)[0];
+        assert!((a.rect.x - 250.0).abs() < 0.5, "{tag}: x {}", a.rect.x);
+    }
+}
+
+#[test]
+fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
+    let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let last_line = |wrap: &str, width: u32| {
+        let fx = Fixture::new(&format!("<div style='width:{width}px;text-wrap:{wrap}'>{words}</div>"), "");
+        let tree = fx.layout();
+        let div = &fx.find(&tree, "div")[0];
+        let lines: Vec<String> = div
+            .lines
+            .iter()
+            .map(|l| l.fragments.iter().filter_map(|f| match &f.kind { FragmentKind::Text { text, .. } => Some(text.to_string()), _ => None }).collect::<String>())
+            .collect();
+        assert_eq!(lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), words);
+        (lines.len(), lines.last().cloned().unwrap_or_default())
+    };
+    let mut lifted = false;
+    for width in (150..420).step_by(6) {
+        let (plain_lines, plain_last) = last_line("wrap", width);
+        if plain_lines < 2 || plain_last.trim().contains(' ') {
+            continue;
+        }
+        let (pretty_lines, pretty_last) = last_line("pretty", width);
+        assert_eq!(pretty_lines, plain_lines, "width {width}");
+        // (Only a word of at most a third of the width counts as an orphan.)
+        lifted |= pretty_last.trim().contains(' ');
+    }
+    assert!(lifted, "no width produced a lone last word");
+    // The other values keep the plain layout.
+    for width in (150..420).step_by(6) {
+        assert_eq!(last_line("wrap", width), last_line("stable", width));
+    }
+}
+
+#[test]
+fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
+    let html = "<ol><li>a<li>b</ol><p style='counter-increment:n calc(1 + 2)'></p>";
+    let fx = Fixture::new(html, "li{list-style-type:symbols(cyclic 'x' 'y')} p::before{content:counter(n)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("x"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
+}
+
+#[test]
+fn bfc_with_a_negative_margin_fits_beside_a_float_at_the_containing_block_edge() {
+    let css = ".wrapper{width:50px;margin-left:50px} .float{float:right;clear:right;width:25px;height:50px} .bfc{overflow:hidden;height:50px;margin-left:-50px}";
+    let html = "<div class=wrapper><div class=float></div><div class=bfc></div><div class=float></div><div class=bfc style='width:75px'></div></div>";
+    let fx = Fixture::new(html, &format!("body{{margin:0}}{css}"));
+    let t = fx.layout();
+    let w = fx.find(&t, "div")[0];
+    assert!((w.rect.h - 100.0).abs() < 0.5, "wrapper height {}", w.rect.h);
+    let bfcs = fx.find(&t, "div");
+    assert!((bfcs[4].rect.y - 50.0).abs() < 0.5 && bfcs[4].rect.x.abs() < 0.5, "{}", t.dump());
+}
+
+#[test]
+fn flex_and_table_with_a_negative_margin_sit_beside_a_float_alike() {
+    let css = "*{margin:0} .float{width:200px;float:left} .n{margin-left:-200px;width:200px}";
+    for extra in ["display:flex", "display:table;table-layout:fixed"] {
+        let html = format!("<div class=float>float</div><div class=n id=n style='{extra}'><div>xxx</div></div>");
+        let fx = Fixture::new(&html, css);
+        let t = fx.layout();
+        let n = fx.find(&t, "div")[1];
+        assert!((n.rect.x - 200.0).abs() < 0.5 && n.rect.y.abs() < 0.5, "{extra}: {}", t.dump());
     }
 }

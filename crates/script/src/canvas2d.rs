@@ -1043,7 +1043,7 @@ fn parse_font_with_base(font: &str, base: f32) -> Option<rabbithole_style::casca
     // document's unit TLS.
     let mut parent = rabbithole_style::ComputedStyle::initial();
     parent.font_size = base;
-    let context = rabbithole_style::values::LengthContext {
+    let context = rabbithole_style::values::LengthContext { zoom: 1.0,
         font_size: base, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
         ch: 0.5, ex: 0.5, ic: 1.0, lh: base * 1.2,
     };
@@ -1176,7 +1176,8 @@ fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     let (letter, word) = (num(realm, args, 2).unwrap_or(0.0) as f32, num(realm, args, 3).unwrap_or(0.0) as f32);
     let fc = fonts();
     let (size, fid) = resolve_font(&fc, &font).ok_or_else(|| realm.throw_type_error("invalid Canvas font shorthand"))?;
-    let glyphs = spaced_glyphs(&fc, fid, size, &text, letter, word);
+    let no_kern = num(realm, args, 4).unwrap_or(0.0) != 0.0;
+    let glyphs = spaced_glyphs(&fc, fid, size, &text, letter, word, no_kern);
     let width = glyphs.last().map(|g| g.x + g.advance).unwrap_or(0.0);
     let lm = fc.metrics(fid, size);
     let (mut asc, mut desc) = (0.0f32, 0.0f32);
@@ -1204,10 +1205,11 @@ fn canvas_measure(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
 
 /// Shape `text` with CSS letter-spacing (after every character) and
 /// word-spacing (after every space), in px at `size`.
-fn spaced_glyphs(fc: &FontContext, fid: rabbithole_gfx::FontId, size: f32, text: &str, letter: f32, word: f32) -> Vec<rabbithole_gfx::ShapedGlyph> {
+fn spaced_glyphs(fc: &FontContext, fid: rabbithole_gfx::FontId, size: f32, text: &str, letter: f32, word: f32, no_kerning: bool) -> Vec<rabbithole_gfx::ShapedGlyph> {
     let letter = if letter.is_finite() { letter } else { 0.0 };
     let word = if word.is_finite() { word } else { 0.0 };
-    let mut glyphs = fc.shape(fid, size, text, letter);
+    let features = rabbithole_gfx::ShapeFeatures { no_ligatures: letter.abs() > 0.001, no_kerning };
+    let mut glyphs = fc.shape_with(fid, size, text, letter, features);
     if word != 0.0 {
         let mut extra = 0.0;
         for g in glyphs.iter_mut() {
@@ -1235,7 +1237,8 @@ fn canvas_fill_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let scale = (m[0] * m[3] - m[1] * m[2]).abs().sqrt().max(0.01);
     let dev_size = (size as f64 * scale) as f32;
     let (letter, word) = (num(realm, args, 9).unwrap_or(0.0) * scale, num(realm, args, 10).unwrap_or(0.0) * scale);
-    let glyphs = spaced_glyphs(&fc, fid, dev_size, &text, letter as f32, word as f32);
+    let no_kern = num(realm, args, 11).unwrap_or(0.0) != 0.0;
+    let glyphs = spaced_glyphs(&fc, fid, dev_size, &text, letter as f32, word as f32, no_kern);
     with_surface(realm, &arg(args, 0), |realm, s| {
         let p = read_params(realm, &arg(args, 7))?;
         let (ox, oy) = apply(&m, x, y);

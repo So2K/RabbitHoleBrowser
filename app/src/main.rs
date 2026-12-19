@@ -132,6 +132,11 @@ fn main() -> ExitCode {
             args.remove(i);
             cli::set_no_robots(true);
         }
+        // Nobody taps a page in a headless run: muted video starts by
+        // itself, as in a headless Chrome, unless the caller set the variable.
+        if std::env::var_os("RH_AUTOPLAY").is_none() && args.first().is_some_and(|a| HEADLESS.contains(&a.as_str()) || a == "diff") {
+            std::env::set_var("RH_AUTOPLAY", "1");
+        }
     }
     let headless = args.first().map(|a| HEADLESS.contains(&a.as_str()) || a == "agent" || a == "mcp").unwrap_or(false);
     if headless {

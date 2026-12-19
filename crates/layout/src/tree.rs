@@ -322,6 +322,9 @@ pub struct LayoutBox {
     pub marker: Option<Marker>,
     /// Marker text computed at build time (before positioning).
     pub marker_text: Option<Rc<str>>,
+    /// The marker text is exact (`::marker { content }` or a string
+    /// `list-style-type`): no gap or space is added after it.
+    pub marker_raw: bool,
     /// Outside `list-style-image` marker (loaded) of a list item.
     pub marker_image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
     /// Baseline offset from `rect.y` (for inline-block alignment), if known.
@@ -508,6 +511,7 @@ impl LayoutBox {
             ratio_only: false,
             marker: None,
             marker_text: None,
+            marker_raw: false,
             marker_image: None,
             baseline: None,
             flex_baselines: [FLEX_BASELINE_UNSET; 2],
@@ -646,7 +650,26 @@ impl LayoutBox {
     pub(crate) fn flow_containing_block(&self, inherited: Rect) -> Rect {
         let table_part = self.formatting == Formatting::TableRow
             || matches!(self.style.display, rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup);
-        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) { inherited } else { self.content_rect }
+        if self.kind == BoxKind::AnonymousBlock || (table_part && !self.is_positioned()) {
+            return inherited;
+        }
+        let mut cb = self.content_rect;
+        if self.scroll_container && self.scroll_height > 0.0 {
+            // A scroll container's scrollable overflow is part of the area
+            // its sticky children can reach (contents are already shifted by
+            // the scroll offset here).
+            // (Only the in-flow contents: positioned boxes elsewhere do not
+            // stretch the area a sticky box may move in.)
+            let (mut bottom, mut right) = (cb.bottom(), cb.right());
+            for c in self.children.iter().filter(|c| c.is_in_flow()) {
+                let m = c.margin_rect();
+                bottom = bottom.max(m.bottom());
+                right = right.max(m.right());
+            }
+            cb.h = bottom - cb.y;
+            cb.w = right - cb.x;
+        }
+        cb
     }
 
     /// The margin box a sticky box keeps within its containing block:
@@ -763,7 +786,7 @@ impl LayoutBox {
 
     /// Is the box positioned (any value other than `static`)?
     pub fn is_positioned(&self) -> bool {
-        self.style.position != Position::Static
+        self.style.position != Position::Static || self.style.will_change_abs_cb
     }
 
     fn used_transform_ops(&self) -> std::borrow::Cow<'_, [rabbithole_style::TransformOp]> {
@@ -1008,7 +1031,7 @@ impl LayoutBox {
         if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[0] != FLEX_BASELINE_UNSET {
             // An item without a baseline has one synthesized from its
             // border box's bottom edge.
-            return self.children.get(self.flex_baselines[0] as usize).map(|c| c.first_baseline().unwrap_or(self.synthesized_baseline_of(c)) + dy);
+            return self.children.get(self.flex_baselines[0] as usize).map(|c| self.clamped_to_scroll_border_box(c.first_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
         }
         if let Some(l) = self.lines.first() {
             return Some(l.baseline + dy);
@@ -1021,6 +1044,17 @@ impl LayoutBox {
             .or_else(|| self.marker.as_ref().map(|m| m.baseline))
             .or_else(|| self.synthesized_item_baseline(false))
             .map(|v| v + dy)
+    }
+
+    /// A flex or grid scroll container's baseline stays inside its border
+    /// box (a tall centered item must not push it out).
+    fn clamped_to_scroll_border_box(&self, baseline: f32) -> f32 {
+        let scrolls = |o| matches!(o, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
+        if scrolls(self.style.overflow_y) && !self.style.central_baseline() {
+            baseline.clamp(self.rect.y, self.rect.bottom().max(self.rect.y))
+        } else {
+            baseline
+        }
     }
 
     /// The baseline synthesized from an item's border box: its bottom
@@ -1052,7 +1086,7 @@ impl LayoutBox {
             return None;
         }
         if matches!(self.formatting, Formatting::Flex | Formatting::Grid) && self.flex_baselines[1] != FLEX_BASELINE_UNSET {
-            return self.children.get(self.flex_baselines[1] as usize).map(|c| c.last_baseline().unwrap_or(self.synthesized_baseline_of(c)) + dy);
+            return self.children.get(self.flex_baselines[1] as usize).map(|c| self.clamped_to_scroll_border_box(c.last_baseline().unwrap_or(self.synthesized_baseline_of(c))) + dy);
         }
         if let Some(l) = self.lines.last() {
             return Some(l.baseline + dy);
@@ -1073,7 +1107,7 @@ impl LayoutBox {
         for c in &self.children {
             if c.flow == Flow::Absolute {
                 f(c);
-            } else if c.style.position == Position::Static {
+            } else if c.style.position == Position::Static && !c.style.will_change_abs_cb {
                 c.for_each_abs_child(f);
             }
         }
@@ -1187,6 +1221,10 @@ impl LayoutBox {
 pub struct LayoutTree {
     /// Anchor query results in physical CSS axes, before writing-mode normalization.
     pub resolved_anchor_styles: std::collections::HashMap<NodeId,Rc<ComputedStyle>>,
+    /// Some anchor-positioned box and its anchor sit in different scrolling
+    /// frames of reference (viewport versus document), so the page scroll
+    /// position changes where the box goes.
+    pub viewport_anchored: bool,
     pub root: LayoutBox,
     /// Total document width/height (max of viewport and content).
     pub width: f32,
@@ -1216,6 +1254,7 @@ impl LayoutTree {
             viewport: (0.0, 0.0),
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
+            viewport_anchored: false,
             fragmented: Default::default(),
         }
     }
@@ -1909,7 +1948,7 @@ pub fn layout_document(ctx: &LayoutContext) -> LayoutTree {
 }
 
 // Only the linear part of the writing-mode mapping applies to a displacement.
-fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
+pub(crate) fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
     match coordinates {
         Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
         None => (dx, dy),
