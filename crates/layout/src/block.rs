@@ -1022,7 +1022,19 @@ impl<'a> Layouter<'a> {
             return false;
         }
         let s = &b.style;
-        zero_or_auto_height(s.height, cb_h) && zero_or_auto_height(s.min_height, cb_h)
+        // (A `stretch` size is zero when the margins fill the containing
+        // block; a zero `max-height` makes the used height zero.)
+        let stretch_zero = |none: bool| cb_h.map_or(none, |h| stretch_height(s, h, 0.0, self.stretch_ignores_margins) == 0.0);
+        let zero = |l: Length| if rabbithole_style::is_stretch(l) { stretch_zero(true) } else { zero_or_auto_height(l, cb_h) };
+        let max_zero = match s.max_height {
+            Length::Auto => false,
+            l if rabbithole_style::is_stretch(l) => stretch_zero(false),
+            Length::Px(v) => v == 0.0,
+            Length::Percent(p) => cb_h.is_some_and(|h| h * p == 0.0),
+            l @ (Length::Calc(..) | Length::Math(_)) => cb_h.is_some_and(|h| l.resolve_or_zero(h) == 0.0),
+            _ => false,
+        };
+        (zero(s.height) || max_zero) && zero(s.min_height)
             && !(s.border_width.top > 0.0 || s.border_width.bottom > 0.0)
             // (A percentage resolves against the containing block's width,
             // so it is zero when that is.)
