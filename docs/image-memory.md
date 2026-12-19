@@ -96,8 +96,8 @@ An explicit memory trim evicts unused images without the usual grace
 period. On Android and Linux the cache also asks the kernel to discard
 whole pages in RGBA buffers of at least 256 KiB immediately before
 freeing them. This requires sole ownership of both the image and its
-pixels. A live density variant, canvas or page can still use the same
-decode. Routine budget eviction leaves the pages available for reuse
+pixels. Tagged AArch64 pointers are left to the allocator. A live
+density variant, canvas or page can still use the same decode. Routine budget eviction leaves the pages available for reuse
 by the allocator. Cache byte counters describe allocations and cannot
 predict how much resident memory the operating system will reclaim.
 

@@ -311,6 +311,13 @@ impl Image {
             if pixels.len() < 256 * 1024 {
                 return;
             }
+            // Discarding tagged memory can reset allocation tags before
+            // the allocator gets the original pointer back. Let it free
+            // such buffers itself, without stripping the tag.
+            #[cfg(all(target_arch = "aarch64", target_pointer_width = "64"))]
+            if pixels.as_ptr().addr() >> 56 != 0 {
+                return;
+            }
             // SAFETY: sysconf takes a constant selector and no pointers.
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if page <= 0 {
