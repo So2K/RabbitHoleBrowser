@@ -3780,26 +3780,26 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
 }
 
 
-/// Where the scroll origin of a scroll container is: (the right edge, the
-/// bottom edge), from its direction, writing mode and flex direction.
+/// The origin sides in the coordinates of the laid-out box. A turned
+/// subtree is already in logical space: x is inline, y is block, and
+/// its wrapper maps both axes to the physical writing mode.
 fn scroll_origin_far_sides(s: &rabbithole_style::ComputedStyle) -> (bool, bool) {
-    use rabbithole_style::{Direction, Display, FlexDirection, WritingMode};
-    let vertical = matches!(s.writing_mode, WritingMode::VerticalRl | WritingMode::VerticalLr | WritingMode::SidewaysLr);
+    use rabbithole_style::{Direction, Display, FlexDirection, FlexWrap, WritingMode};
+    let vertical = s.writing_mode.is_vertical() && !s.layout_transposed;
     let rtl = s.direction == Direction::Rtl;
-    let mut from_right = (!vertical && rtl) || s.writing_mode == WritingMode::VerticalRl;
-    let mut from_bottom = vertical && rtl;
+    let (mut right, mut bottom) = if vertical {
+        (s.writing_mode == WritingMode::VerticalRl, rtl ^ (s.writing_mode == WritingMode::SidewaysLr))
+    } else {
+        (rtl, false)
+    };
     if matches!(s.display, Display::Flex | Display::InlineFlex) {
-        let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
         let main_vertical = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse) == vertical;
-        if reverse {
-            if main_vertical {
-                from_bottom = !from_bottom;
-            } else {
-                from_right = !from_right;
-            }
-        }
+        let main_reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
+        let cross_reverse = s.flex_wrap == FlexWrap::WrapReverse;
+        right ^= if main_vertical { cross_reverse } else { main_reverse };
+        bottom ^= if main_vertical { main_reverse } else { cross_reverse };
     }
-    (from_right, from_bottom)
+    (right, bottom)
 }
 
 /// Grow the recorded scroll size of a scroll container to its CSSOM
@@ -3830,44 +3830,30 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     // geometry here would be whatever an earlier layout left).
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
-    // A reversed flex container turned by its writing mode starts its scrolling at the far side
-    // of its main axis: what its items overflow beyond that side is cut.
-    let (cut_right, cut_bottom) = {
-        use rabbithole_style::{Display, FlexDirection};
-        let reversed = matches!(style.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-        if style.writing_mode.is_vertical() && reversed && matches!(style.display, Display::Flex | Display::InlineFlex) {
-            let main_vertical = matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-            let (from_right, from_bottom) = scroll_origin_far_sides(style);
-            // (A turned container's extent is measured in its logical axes: width is the physical height.)
-            let turned = style.writing_mode.is_vertical();
-            let (r, b) = (from_right && !main_vertical, from_bottom && main_vertical);
-            if turned { (b, r) } else { (r, b) }
-        } else {
-            (false, false)
-        }
+    let (right, bottom) = scroll_origin_far_sides(style);
+    // Measure to the reachable edge, including for a far-side origin.
+    let mut add = |r: Rect| {
+        let x = if right { pr.right() + (pr.x - (r.x + sx)) } else { r.right() + sx };
+        let y = if bottom { pr.bottom() + (pr.y - (r.y + sy)) } else { r.bottom() + sy };
+        max_r = max_r.max(x);
+        max_b = max_b.max(y);
     };
+    // Overflow:clip may install a paint clip, but does not make the
+    // alignment space after the children a scrollable margin.
+    let margin = if b.scroll_container { MarginArea::of_items(style, MarginArea::Union) } else { MarginArea::None };
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
-        let r = content_bounds_scoped(c, abs_in, fixed_in, false, MarginArea::of_items(style, MarginArea::Union));
+        let r = content_bounds_scoped(c, abs_in, fixed_in, false, margin);
         // An empty box adds no overflow (as in `content_bounds`), nor do
         // the auto margins of one (moved by a relative offset).
         let empty = c.rect.w <= 0.0 && c.rect.h <= 0.0 && c.children.is_empty() && c.lines.is_empty();
         if empty || r.w <= 0.0 && r.h <= 0.0 || c.style.has_transform() && (r.w <= 0.0 || r.h <= 0.0) {
             continue;
         }
-        // Items laid out turned count with their border boxes, whichever side
-        // they overflow; the scrolling origin is where the overflow is cut
-        // (the sides it starts at are measured by `scrolling_area`).
-        if !(cut_right && r.right() + sx > pr.right()) {
-            max_r = max_r.max(r.right() + sx);
-        }
-        if !(cut_bottom && r.bottom() + sy > pr.bottom()) {
-            max_b = max_b.max(r.bottom() + sy);
-        }
+        add(r);
     }
     for line in &b.lines {
         for f in &line.fragments {
-            max_r = max_r.max(f.rect.right() + sx);
-            max_b = max_b.max(f.rect.bottom() + sy);
+            add(f.rect);
         }
     }
     if let Some(end) = last_child_margin_end(b) {
