@@ -925,6 +925,63 @@ fn video_is_not_composited_at_another_scroll_so_nothing_is_patched() {
     check(&f, area, (0.0, 130.0), 1.0, TARGET);
 }
 
+/// The base layer's window of `whole` narrowed to `origin`/`size`: the tiles it
+/// touches keep the buffers (and generations) of `whole`, as a content-side
+/// export of a differently sized window does.
+fn narrowed(whole: &TiledFrame, origin: (i32, i32), size: (u32, u32)) -> TiledFrame {
+    let mut layers = whole.tree.layers.clone();
+    layers[0].origin_dev = origin;
+    layers[0].size_dev = size;
+    let (c0, c1, r0, r1) = layers[0].grid();
+    let tree = Arc::new(LayerTree { layers, scale: whole.tree.scale, background: whole.tree.background });
+    let updates = whole.updates.iter().filter(|u| u.key.layer == 0 && (c0..=c1).contains(&u.key.col) && (r0..=r1).contains(&u.key.row)).cloned().collect();
+    TiledFrame::new(tree, updates)
+}
+
+/// The window the content sends grows and shrinks while a fling changes the
+/// margin it keeps ahead. The textures are keyed by tile and generation, so
+/// the window height alone must not upload, evict or drop anything; only a
+/// tile that enters the page area or the prefetch ring is uploaded.
+#[test]
+fn window_height_changes_between_frames_do_not_reupload_or_evict() {
+    let whole = tiled(&[base_spec((0, 0), (700, 4000))], 1.0, &plain);
+    let area = Rect::new(0.0, 40.0, 700.0, 800.0);
+    let scroll = (0.0, 512.0);
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut be = soft(chrome(TARGET.0, TARGET.1));
+    let mut run = |win: &TiledFrame| -> FrameStats {
+        let f = frame(Some(win.clone()), vec![], (0.0, win.tree.layers[0].origin_dev.1 as f32), 1.0, scroll);
+        let p = plan(&input(&f, area, scroll, 1.0, TARGET), &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        execute(&mut cache, &p, 1, &mut be).expect("fits")
+    };
+    // Page rows 2..5 show, row 6 is inside the prefetch ring (700 px wide: 3 columns).
+    let a = narrowed(&whole, (0, 512), (700, 1200));
+    let s1 = run(&a);
+    assert_eq!(s1.uploads, 3 * 5, "first frame uploads the page area and the ring below it");
+    let resident = s1.resident;
+    // A window 700 px taller below: its extra rows are beyond the ring.
+    let s2 = run(&narrowed(&whole, (0, 512), (700, 1900)));
+    assert_eq!((s2.uploads, s2.evicted), (0, 0), "a taller window below uploads nothing");
+    assert_eq!(s2.resident, resident);
+    // Back to the first height.
+    let s3 = run(&a);
+    assert_eq!((s3.uploads, s3.evicted), (0, 0));
+    assert_eq!(s3.resident, resident);
+    // A window that also reaches 256 px above: its new row is in the ring above
+    // and is uploaded once; nothing else changes.
+    let s4 = run(&narrowed(&whole, (0, 256), (700, 2200)));
+    assert_eq!((s4.uploads, s4.evicted), (3, 0), "only the row entering the ring uploads");
+    assert_eq!(s4.resident, resident + 3);
+    // The window shrinks back below the area plus ring: textures stay resident, no upload.
+    let s5 = run(&narrowed(&whole, (0, 512), (700, 1200)));
+    assert_eq!((s5.uploads, s5.evicted), (0, 0));
+    assert_eq!(s5.resident, resident + 3);
+    // Same tiles again after a taller window: still nothing to do.
+    let s6 = run(&narrowed(&whole, (0, 512), (700, 2600)));
+    assert_eq!((s6.uploads, s6.evicted), (0, 0));
+}
+
 // Real GL against the same fixtures (skipped where no GL context can be made).
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "gl_harness.rs"]
