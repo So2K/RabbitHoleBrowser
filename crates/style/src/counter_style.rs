@@ -73,6 +73,12 @@ fn integer(c: &[Token]) -> Option<i64> {
     }
 }
 
+/// A `<non-negative-integer>`: a math function that resolves below zero
+/// is clamped to zero.
+fn non_negative(c: &[Token]) -> Option<i64> {
+    integer(c).map(|v| if matches!(c, [Token::Function(_), ..]) { v.max(0) } else { v })
+}
+
 fn symbol_list(comps: &[&[Token]]) -> Option<Vec<String>> {
     if comps.is_empty() {
         return None;
@@ -149,7 +155,7 @@ fn apply_descriptor(r: &mut CounterStyleRule, name: &str, comps: &[&[Token]]) ->
         }
         "pad" => {
             r.pad = match comps {
-                [a, b] => match (integer(a), integer(b)) {
+                [a, b] => match (non_negative(a), non_negative(b)) {
                     (Some(n), None) if n >= 0 => Some((n as usize, symbol(b)?)),
                     (None, Some(n)) if n >= 0 => Some((n as usize, symbol(a)?)),
                     _ => return None,
@@ -172,7 +178,7 @@ fn apply_descriptor(r: &mut CounterStyleRule, name: &str, comps: &[&[Token]]) ->
             let mut out: Vec<(i64, String)> = Vec::new();
             for g in values::split_commas(comps) {
                 let (w, s) = match g.as_slice() {
-                    [a, b] => match (integer(a), integer(b)) {
+                    [a, b] => match (non_negative(a), non_negative(b)) {
                         (Some(w), None) => (w, symbol(b)?),
                         (None, Some(w)) => (w, symbol(a)?),
                         _ => return None,
@@ -734,5 +740,14 @@ mod tests {
         m.insert("ab".into(), Rc::new(rule));
         assert_eq!(counter_text("ab", 3, &m), "a");
         assert_eq!(marker_text("ab", 2, &m), ("b)".to_string(), false));
+    }
+
+    #[test]
+    fn negative_math_weight_clamps_to_zero() {
+        let decls = rabbithole_css::parse_declaration_list("system: additive; additive-symbols: 1 'I', calc(-1) 'X'; range: infinite infinite;");
+        let mut m = CounterStyles::new();
+        m.insert("w".into(), Rc::new(parse_rule("w", &decls).expect("valid")));
+        assert_eq!(counter_text("w", 0, &m), "X");
+        assert_eq!(counter_text("w", 1, &m), "I");
     }
 }

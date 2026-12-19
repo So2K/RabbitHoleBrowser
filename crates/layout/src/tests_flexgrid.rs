@@ -1141,6 +1141,18 @@ fn stretch_height_keeps_margins_that_do_not_collapse_through_the_container() {
 }
 
 #[test]
+fn margins_collapse_through_a_box_whose_stretch_or_max_size_is_zero() {
+    // The used height is zero, so the margins collapse through: the second
+    // block sits 50px below the first, not 100px.
+    for style in ["height: stretch", "min-height: stretch", "height: 1px; max-height: stretch", "height: 1px; max-height: 0"] {
+        let css = format!("#c {{ height: 100px; border: 1px solid }} #a {{ margin: 50px 0; {style} }} #p, #q {{ height: 10px }}");
+        let fx = Fx::new("<div id=c><div id=p></div><div id=a></div><div id=q></div></div>", &css);
+        let t = fx.layout();
+        assert_near!(fx.by_id(&t, "q").rect.y - fx.by_id(&t, "p").rect.y - 10.0, 50.0);
+    }
+}
+
+#[test]
 fn grid_lanes_negative_margin_does_not_regress_the_running_position() {
     let fx = Fx::new(
         "<div id=g><div style='height:50px'></div><div style='height:50px'></div><div style='height:50px'></div><div id=a style='height:50px;margin-top:-100px'></div><div id=b style='height:50px'></div></div>",

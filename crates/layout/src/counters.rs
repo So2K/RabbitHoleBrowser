@@ -22,11 +22,13 @@ struct Frame {
     /// The counters set of the last finished child (its previous sibling's
     /// set, for the next child).
     sibling: Option<Vec<usize>>,
-    /// For a style-contained element: the inherited set before cloning,
-    /// which is what its next sibling inherits.
-    outer: Option<Vec<usize>>,
-    /// Arena length before the element, and after its own operations.
-    pre_len: usize,
+    /// Style containment (CSS Contain 2 §3.3) applies to the element.
+    contained: bool,
+    /// For a style-contained element, the arena length after its own
+    /// operations: counters instantiated before it are out of reach of the
+    /// counter changes made by its descendants.
+    barrier: Option<usize>,
+    /// Arena length after the element's own operations.
     mark: usize,
 }
 
@@ -41,54 +43,48 @@ pub(crate) struct Counters {
 
 impl PartialEq for Counters {
     fn eq(&self, other: &Self) -> bool {
-        let resolve = |c: &Counters, ids: &[usize]| -> Vec<(String, i32, bool, usize)> {
-            ids.iter().map(|&i| (c.insts[i].name.clone(), c.insts[i].value, c.insts[i].reversed, c.insts[i].parent)).collect()
+        let resolve = |c: &Counters, depth: usize, ids: &[usize]| -> Vec<(String, i32, bool, usize, bool)> {
+            let barrier = c.barrier_below(depth);
+            ids.iter().map(|&i| (c.insts[i].name.clone(), c.insts[i].value, c.insts[i].reversed, c.insts[i].parent, i >= barrier)).collect()
         };
         self.frames.len() == other.frames.len()
-            && self.frames.iter().zip(&other.frames).all(|(a, b)| {
-                resolve(self, &a.set) == resolve(other, &b.set)
-                    && a.sibling.as_deref().map(|s| resolve(self, s)) == b.sibling.as_deref().map(|s| resolve(other, s))
+            && self.frames.iter().zip(&other.frames).enumerate().all(|(d, (a, b))| {
+                resolve(self, d, &a.set) == resolve(other, d, &b.set)
+                    && a.sibling.as_deref().map(|s| resolve(self, d, s)) == b.sibling.as_deref().map(|s| resolve(other, d, s))
             })
     }
 }
 
 impl Counters {
     pub fn new() -> Self {
-        Counters { insts: Vec::new(), frames: vec![Frame { set: Vec::new(), sibling: None, outer: None, pre_len: 0, mark: 0 }] }
+        Counters { insts: Vec::new(), frames: vec![Frame { set: Vec::new(), sibling: None, contained: false, barrier: None, mark: 0 }] }
     }
 
-    /// Enter an element: its set is inherited from its parent and previous
-    /// sibling.
+    /// Enter an element: its set is its parent's plus the counters its
+    /// previous sibling's set holds that the parent's lacks by name (CSS
+    /// Lists 3 §4.4.1). Inside a style-contained subtree, a counter the
+    /// parent holds from outside the subtree does not count as one.
     pub fn enter(&mut self) {
+        let barrier = self.barrier_below(self.frames.len());
         let parent = self.frames.last().expect("root frame");
         let mut set = parent.set.clone();
         if let Some(sib) = &parent.sibling {
             for &id in sib {
-                if !set.iter().any(|&s| self.insts[s].name == self.insts[id].name) {
+                if !set.contains(&id) && !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier) {
                     set.push(id);
                 }
             }
         }
         let len = self.insts.len();
-        self.frames.push(Frame { set, sibling: None, outer: None, pre_len: len, mark: len });
+        self.frames.push(Frame { set, sibling: None, contained: false, barrier: None, mark: len });
     }
 
-    /// Enter a style-contained element (CSS Contain 2 §3.3): the counters
-    /// it changes are copies, so nothing reaches the counters outside.
+    /// Enter a style-contained element (CSS Contain 2 §3.3): once its own
+    /// operations are done, counter changes inside it never reach counters
+    /// that exist outside, they instantiate new ones.
     pub fn enter_contained(&mut self) {
         self.enter();
-        let frame = self.frames.last_mut().expect("frame");
-        let outer = frame.set.clone();
-        let mut set = Vec::with_capacity(outer.len());
-        for &id in &outer {
-            let copy = self.insts[id].clone();
-            self.insts.push(copy);
-            set.push(self.insts.len() - 1);
-        }
-        let frame = self.frames.last_mut().expect("frame");
-        frame.set = set;
-        frame.outer = Some(outer);
-        frame.mark = self.insts.len();
+        self.frames.last_mut().expect("frame").contained = true;
     }
 
     /// The element's own counter operations are done: what follows belongs
@@ -97,16 +93,18 @@ impl Counters {
         let len = self.insts.len();
         if let Some(f) = self.frames.last_mut() {
             f.mark = len;
+            if f.contained {
+                f.barrier = Some(len);
+            }
         }
     }
 
     pub fn leave(&mut self) {
         if self.frames.len() > 1 {
             let f = self.frames.pop().expect("frame");
-            self.insts.truncate(if f.outer.is_some() { f.pre_len } else { f.mark });
-            let passed = f.outer.unwrap_or(f.set);
+            self.insts.truncate(f.mark);
             if let Some(p) = self.frames.last_mut() {
-                p.sibling = Some(passed);
+                p.sibling = Some(f.set);
             }
         }
     }
@@ -115,16 +113,29 @@ impl Counters {
         self.frames.last().expect("frame")
     }
 
+    /// Lowest instance id the frame at `depth` may change: the innermost
+    /// barrier of its ancestors.
+    fn barrier_below(&self, depth: usize) -> usize {
+        self.frames[..depth].iter().rev().find_map(|f| f.barrier).unwrap_or(0)
+    }
+
     fn innermost(&self, name: &str) -> Option<usize> {
         self.top().set.iter().rposition(|&i| self.insts[i].name == name)
+    }
+
+    /// The innermost counter `name` the current element may change.
+    fn changeable(&self, name: &str) -> Option<usize> {
+        let barrier = self.barrier_below(self.frames.len() - 1);
+        self.top().set.iter().rposition(|&i| self.insts[i].name == name).filter(|&p| self.top().set[p] >= barrier)
     }
 
     /// Instantiate a counter on the current element (CSS Lists 3 §4.4.2).
     pub fn reset(&mut self, name: &str, value: i32, reversed: bool) {
         let parent = self.frames.len().saturating_sub(2);
+        let barrier = self.barrier_below(self.frames.len() - 1);
         if let Some(pos) = self.innermost(name) {
             let id = self.top().set[pos];
-            if self.insts[id].parent == parent {
+            if self.insts[id].parent == parent && id >= barrier {
                 self.frames.last_mut().expect("frame").set.remove(pos);
             }
         }
@@ -134,10 +145,10 @@ impl Counters {
     }
 
     fn ensure(&mut self, name: &str) -> usize {
-        if self.innermost(name).is_none() {
+        if self.changeable(name).is_none() {
             self.reset(name, 0, false);
         }
-        let pos = self.innermost(name).expect("instantiated");
+        let pos = self.changeable(name).expect("instantiated");
         self.top().set[pos]
     }
 
@@ -156,9 +167,9 @@ impl Counters {
         self.insts[id].value = value;
     }
 
-    /// Is the innermost counter `name` reversed?
+    /// Is the counter `name` an increment would change reversed?
     pub fn is_reversed(&self, name: &str) -> bool {
-        self.innermost(name).is_some_and(|p| self.insts[self.top().set[p]].reversed)
+        self.changeable(name).is_some_and(|p| self.insts[self.top().set[p]].reversed)
     }
 
     /// Innermost value of `name` (0 when none).
@@ -265,6 +276,33 @@ mod tests {
         c.increment("c", 1);
         c.seal();
         assert_eq!(c.value("c"), 2);
+        c.leave();
+    }
+
+    #[test]
+    fn style_containment_scopes_descendant_changes() {
+        let mut c = Counters::new();
+        c.enter(); // list
+        c.reset("n", 0, false);
+        c.seal();
+        c.enter();
+        c.increment("n", 1);
+        c.seal();
+        c.leave();
+        c.enter_contained();
+        c.seal();
+        for expect in [1, 2] {
+            c.enter();
+            c.increment("n", 1);
+            c.seal();
+            assert_eq!(c.value("n"), expect);
+            c.leave();
+        }
+        c.leave();
+        c.enter();
+        c.increment("n", 1);
+        c.seal();
+        assert_eq!(c.value("n"), 2);
         c.leave();
     }
 
