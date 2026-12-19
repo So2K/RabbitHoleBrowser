@@ -175,6 +175,15 @@ pub(crate) struct ColPieces {
 }
 
 impl ColPieces {
+    /// An outside containing block resolves static alignment after
+    /// measuring the absolute child. Map its final start through the
+    /// fragments of the flex box that supplied the static rectangle.
+    pub(crate) fn static_shift(&self, origin: (f32, f32), y: f32) -> (f32, f32) {
+        let start = self.content.y + (y - origin.1);
+        let piece = self.pieces.iter().rev().find(|p| p.rect.y - p.dy <= start + EPS).or_else(|| self.pieces.first());
+        piece.map_or((0.0, 0.0), |p| (self.content.x + p.dx - origin.0, self.content.y + p.dy - origin.1))
+    }
+
     pub(crate) fn translate(&mut self, dx: f32, dy: f32) {
         self.border = self.border.translate(dx, dy);
         self.padding = self.padding.translate(dx, dy);

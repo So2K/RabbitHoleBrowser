@@ -916,3 +916,22 @@ fn an_oversized_final_margin_does_not_consume_another_column() {
         assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 0.0, 100.0, 10.0));
     }
 }
+
+#[test]
+fn an_external_absolute_uses_the_column_of_its_aligned_static_position() {
+    // The aligned position depends on the absolute child's used
+    // height, which can be known only after layout of the flex box.
+    for (justify, x, y) in [("start", 0.0, 0.0), ("center", 50.0, 50.0), ("end", 150.0, 0.0)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:4; width:200px; height:100px; column-gap:0; position:relative">
+            <div style="display:flex; flex-direction:column; justify-content:{justify}; height:400px">
+                <div id=a style="position:absolute; width:20px"><div style="height:100px"></div></div>
+                <div id=b style="position:absolute; left:12px; height:100px; width:20px"></div>
+                <div id=c style="position:absolute; top:15px; height:20px; width:20px"></div>
+                <div style="height:400px"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(x, y, 20.0, 100.0));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(12.0, y, 20.0, 100.0));
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(0.0, 15.0, 20.0, 20.0));
+    }
+}
