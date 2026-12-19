@@ -3,7 +3,7 @@
 use crate::parse::{Built, Gradient, Kind, Node, Pattern, Spread};
 use crate::style::{ClipRef, DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
-use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, PathSeg, Point, Rect, StrokeStyle};
+use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, PathSeg, Point, Rect};
 
 const MAX_USE_DEPTH: usize = 16;
 
@@ -543,14 +543,7 @@ impl<'a> Painter<'a> {
         };
         let do_stroke = |p: &mut Self| {
             if let Some(paint) = &stroke {
-                let style = StrokeStyle {
-                    width: props.stroke_width,
-                    cap: props.stroke_linecap,
-                    join: props.stroke_linejoin,
-                    miter_limit: props.stroke_miterlimit,
-                    dashes: props.stroke_dasharray.clone(),
-                    dash_offset: props.stroke_dashoffset,
-                };
+                let style = props.stroke_style(p.diag());
                 if props.non_scaling_stroke {
                     let Some(inv) = crate::units::invert(&p.host) else { return };
                     let to_host = multiply(&inv, &p.canvas.surface_transform());
