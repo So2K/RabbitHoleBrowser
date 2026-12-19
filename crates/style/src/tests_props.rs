@@ -1811,6 +1811,8 @@ fn transition_and_animation_longhands_are_validated() {
         ("transition-timing-function", "auto"), ("transition-timing-function", "cubic-bezier(-0.1, 0.1, 0.5, 0.9)"),
         ("transition-timing-function", "cubic-bezier(1, 2, 3)"), ("transition-timing-function", "steps(0, jump-end)"),
         ("transition-timing-function", "steps(1, jump-none)"), ("transition-timing-function", "steps(2, ())"),
+        ("animation-duration", "-1s"), ("animation-duration", "calc(1px * sibling-count())"),
+        ("transition-delay", "calc(1deg * sibling-index())"), ("animation-duration", "calc(1s * sibling-count(1))"),
         ("transition-duration", "-500ms"), ("transition-duration", "1s 2s"), ("transition-delay", "0"),
         ("transition", "none top"), ("transition", "initial 1s"), ("transition", "1s 2s 3s"), ("transition", "steps(1) steps(2)"),
         ("animation-iteration-count", "-2"), ("animation-direction", "auto"), ("animation-fill-mode", "forwards backwards"),
@@ -1821,12 +1823,22 @@ fn transition_and_animation_longhands_are_validated() {
     for (n, val) in [
         ("transition-property", "none"), ("transition-property", "all, top"), ("transition-timing-function", "cubic-bezier(0, -2, 1, 3)"),
         ("transition-timing-function", "steps(2, jump-none)"), ("transition-timing-function", "linear(0 0%, 1 100%)"),
+        ("animation-duration", "calc(1s * sibling-count())"), ("animation-duration", "calc(1s * -infinity)"),
+        ("transition-delay", "calc(1ms * sibling-index())"), ("transition-duration", "calc(-1s)"),
         ("transition-duration", "calc(2 * 3s)"), ("transition-delay", "-500ms, 1s"), ("transition", "1s -3s cubic-bezier(0, -2, 1, 3) top"),
         ("transition", "none 1s"), ("transition", "allow-discrete display 3s ease-in-out 1s"), ("animation-name", "\"none\", both"),
         ("animation-name", "NONE"), ("animation-iteration-count", "infinite, 2.5"), ("animation-composition", "add, accumulate"),
     ] {
         assert_eq!(v(n, val), Some(true), "{n}: {val}");
     }
+}
+
+#[test]
+fn computed_duration_clamps_calculations_but_delay_keeps_the_sign() {
+    let s = one("animation: a 4s; animation-duration: calc(2s - 3s); animation-delay: calc(2s - 3s); transition: opacity 2s; transition-duration: calc(-1s)");
+    assert_eq!(s.animations[0].duration, 0.0);
+    assert_eq!(s.animations[0].delay, -1.0);
+    assert_eq!(s.transitions[0].duration, 0.0);
 }
 
 #[test]
