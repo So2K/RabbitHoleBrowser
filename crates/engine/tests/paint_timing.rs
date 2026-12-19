@@ -60,3 +60,31 @@ fn gradient_and_hidden_content_are_not_contentful() {
     let out = run_for(&mut e, &mut p, 800);
     assert_eq!(out, vec![" 0"]);
 }
+
+#[test]
+fn late_buffered_lcp_observer_gets_the_entry_after_the_tracker_stopped() {
+    let mut e = engine();
+    let script = "<script>addEventListener('load', () => setTimeout(() => { \
+        const got = []; \
+        const po = new PerformanceObserver((l) => got.push(...l.getEntries().map((e) => e.entryType))); \
+        po.observe({ type: 'largest-contentful-paint', buffered: true }); \
+        setTimeout(() => console.log(performance.getEntriesByType('paint').map((e) => e.name).join(), got.join()), 80); \
+    }, 600));</script>";
+    let mut p = load(&mut e, &format!("<!doctype html><body><p style='font:20px sans-serif'>Hello world</p>{script}"));
+    let out = run_for(&mut e, &mut p, 1500);
+    assert_eq!(out, vec!["first-paint,first-contentful-paint largest-contentful-paint"]);
+}
+
+#[test]
+fn elementtiming_attribute_alone_starts_element_tracking_for_a_late_reader() {
+    let mut e = engine();
+    let script = "<script>addEventListener('load', () => setTimeout(() => { \
+        const got = []; \
+        const po = new PerformanceObserver((l) => got.push(...l.getEntries().map((e) => e.identifier))); \
+        po.observe({ type: 'element', buffered: true }); \
+        setTimeout(() => console.log(got.join()), 80); \
+    }, 400));</script>";
+    let mut p = load(&mut e, &format!("<!doctype html><body><p elementtiming='hero' style='font:20px sans-serif'>Hello</p>{script}"));
+    let out = run_for(&mut e, &mut p, 1200);
+    assert_eq!(out, vec!["hero"]);
+}
