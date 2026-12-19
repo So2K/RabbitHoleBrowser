@@ -4987,6 +4987,8 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
         "min-block-size" => return Some(format!("min-{}", size(false))),
         "contain-intrinsic-inline-size" => return Some(format!("contain-intrinsic-{}", size(true))),
         "contain-intrinsic-block-size" => return Some(format!("contain-intrinsic-{}", size(false))),
+        "overscroll-behavior-inline" => return Some(if vertical { "overscroll-behavior-y" } else { "overscroll-behavior-x" }.into()),
+        "overscroll-behavior-block" => return Some(if vertical { "overscroll-behavior-x" } else { "overscroll-behavior-y" }.into()),
         "max-block-size" => return Some(format!("max-{}", size(false))),
         _ => {}
     }
@@ -6026,6 +6028,16 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if props::keyword_props::handles(name) {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
+    }
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor") {
+        let comps = values::components(value);
+        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
+        let max = if name == "overscroll-behavior" { 2 } else { 1 };
+        return Some(!comps.is_empty() && comps.len() <= max && comps.iter().all(|c| values::ident(c).is_some_and(|k| words.contains(&k.as_str()))));
     }
     if name == "all" {
         // Only the CSS-wide keywords (and `var()`, above) are values of `all`.

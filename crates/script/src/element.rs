@@ -1717,7 +1717,7 @@ pub(crate) fn exact(v: f32) -> f64 {
 fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(exact(with_env(|env| env.scroll().1))));
+        return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().1))));
     }
     if let Some((_, y)) = element_scroll_offset(n) {
         return Ok(Value::Number((y / element_zoom(n)) as f64));
@@ -1744,7 +1744,7 @@ fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
     if is_document_scroller(n) {
-        return Ok(Value::Number(exact(with_env(|env| env.scroll().0))));
+        return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().0))));
     }
     if let Some((x, _)) = element_scroll_offset(n) {
         return Ok(Value::Number((x / element_zoom(n)) as f64));
@@ -1932,11 +1932,15 @@ fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value
     if is_document_scroller(n) {
         with_env(|env| {
             let (cx, cy) = env.scroll();
+            env.set_scroll_relative(true);
             env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
+            env.set_scroll_relative(false);
         });
     } else if let Some((cx, cy)) = element_scroll_offset(n) {
         let z = f64::from(element_zoom(n));
+        with_env(|env| env.set_scroll_relative(true));
         set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
+        with_env(|env| env.set_scroll_relative(false));
     }
     Ok(Value::Undefined)
 }

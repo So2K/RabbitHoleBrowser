@@ -687,6 +687,17 @@ fn command_event_source(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult
     retarget_event_source(realm, &this, source)
 }
 
+/// `SnapEvent` (CSS Scroll Snap 2): the snap targets are plain members.
+fn snap_event_ctor(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    if realm.new_target().is_undefined() || args.is_empty() {
+        return realm.type_error("SnapEvent requires construction with an event type");
+    }
+    let id = event_ctor_generic(realm, "SnapEvent", args)?;
+    let dict = arg(args, 1);
+    copy_dict_props(realm, id, &dict, &[("snapTargetBlock", Value::Null), ("snapTargetInline", Value::Null)])?;
+    Ok(Value::Object(id))
+}
+
 fn generic_sub_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     // Used for classes whose dictionary members are copied verbatim.
     let id = event_ctor_generic(realm, "Event", args)?;
@@ -2196,6 +2207,7 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class(realm, "ClipboardEvent", Some("Event"), generic_sub_event_ctor);
     define_class(realm, "PromiseRejectionEvent", Some("Event"), generic_sub_event_ctor);
     define_class(realm, "SecurityPolicyViolationEvent", Some("Event"), generic_sub_event_ctor);
+    define_class(realm, "SnapEvent", Some("Event"), snap_event_ctor);
     let toggle = define_class(realm, "ToggleEvent", Some("Event"), toggle_event_ctor);
     realm.define_accessor(toggle, "oldState", Some(toggle_old_state), None, ACC);
     realm.define_accessor(toggle, "newState", Some(toggle_new_state), None, ACC);

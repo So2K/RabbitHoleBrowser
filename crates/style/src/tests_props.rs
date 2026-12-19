@@ -1704,6 +1704,46 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn scroll_keyword_properties_validate_their_values() {
+    use crate::cascade::supports_declaration;
+    let ok = |n: &str, v: &str| supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(ok("scroll-snap-type", "x mandatory"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "none"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "x y"), Some(false));
+    assert_eq!(ok("scroll-snap-type", "none both"), Some(false));
+    assert_eq!(ok("scrollbar-width", "thin auto"), Some(false));
+    assert_eq!(ok("overflow-anchor", "auto none"), Some(false));
+    assert_eq!(ok("overflow-anchor", "none"), Some(true));
+    assert_eq!(ok("overscroll-behavior", "contain none"), Some(true));
+    assert_eq!(ok("overscroll-behavior", "contain contain contain"), Some(false));
+    assert_eq!(ok("overscroll-behavior-x", "normal"), Some(false));
+    assert_eq!(ok("scrollbar-color", "red blue"), Some(true));
+    assert_eq!(ok("scrollbar-color", "red"), Some(false));
+    assert_eq!(ok("scrollbar-color", "auto auto"), Some(false));
+    assert_eq!(ok("overscroll-behavior", "chain auto"), Some(true));
+    assert_eq!(ok("scroll-snap-stop", "before"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "pair mandatory"), Some(true));
+}
+
+#[test]
+fn scrollbar_color_specified_keeps_color_names() {
+    let comps = |v: &str| rabbithole_css::Tokenizer::tokenize(v);
+    let spec = |v: &str| {
+        let t = comps(v);
+        let c = crate::values::components(&t);
+        crate::props::keyword_props::specified("scrollbar-color", &c)
+    };
+    assert_eq!(spec("red green").as_deref(), Some("red green"));
+    assert_eq!(spec("#FF0000 #00FF00").as_deref(), Some("rgb(255, 0, 0) rgb(0, 255, 0)"));
+}
+
+#[test]
+fn scrollbar_color_computes_to_rgb() {
+    let s = one("scrollbar-color: #ff0000 rgb(0 255 0)");
+    assert_eq!(crate::props::keyword_props::computed(&s, "scrollbar-color").as_deref(), Some("rgb(255, 0, 0) rgb(0, 255, 0)"));
+}
+
+#[test]
 fn zoom_multiplies_lengths_and_compounds_with_ancestors() {
     let (doc, tree) = styled(
         "<div id=a><p id=b>x</p></div><section>y</section>",
