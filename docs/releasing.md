@@ -62,6 +62,14 @@ artifact manifest. Update measured compatibility and performance records with
 their date, corpus and conditions. Publishing a new version does not constitute
 a fresh run of a historical benchmark.
 
+The Android packager derives the version name and code from the workspace.
+The 0.2.78 APK has `versionCode` 2300 so it can update the 0.2.77 APK
+(code 2200). Each subsequent patch adds one to the code within a series.
+Build test APKs with `RH_ANDROID_PREVIEW=isolated` for the separate preview
+profile. If several test builds need to install in sequence, set
+`RH_ANDROID_PREVIEW_CODE` to an increasing integer for each of those builds.
+Leave both variables and `RH_APK_TEST` unset for a delivery.
+
 Include `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES` and the referenced bundled
 license texts in distribution archives. The Android packager includes these
 texts under `assets/licenses/` and verifies them after signing.

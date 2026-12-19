@@ -22,6 +22,8 @@
 #                     (see docs/android-isolation.md)
 #   RH_ANDROID_PREVIEW  isolated or threads builds the full browser with
 #                     a separate profile (cannot be used with RH_ANDROID_LAB)
+#   RH_ANDROID_PREVIEW_CODE  optional monotonic versionCode for the
+#                     separate preview package
 #   CARGO_PROFILE     cargo profile (default: release)
 #   CARGO             cargo command (default: cargo; may carry a wrapper
 #                     such as a lock, split on spaces)
@@ -92,7 +94,9 @@ export RANLIB_aarch64_linux_android=${RANLIB_aarch64_linux_android:-$TC/llvm-ran
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 IFS=. read -r MAJ MIN PAT <<<"$VERSION"
-VERSION_CODE=$((MAJ * 1000000 + MIN * 1000 + PAT))
+# 0.2.77 shipped with code 2200. Anchor the Cargo version sequence at
+# 0.2.78 = 2300 so an unmodified build installs over earlier APKs.
+VERSION_CODE=$((2300 + MAJ * 1000000 + (MIN - 2) * 1000 + (PAT - 78)))
 # Test builds (RH_APK_TEST=1): the next release's versionCode, so the
 # installer offers an update over the current release and the next release
 # still installs over the test build, and a versionName naming the revision.
@@ -100,6 +104,14 @@ APK_VERSION_NAME=$VERSION
 if [ "${RH_APK_TEST:-}" = 1 ]; then
     VERSION_CODE=$((VERSION_CODE + 1))
     APK_VERSION_NAME="$VERSION-test.${RABBITHOLE_GIT_REV:-$(git -C "$ROOT" rev-parse --short=8 HEAD 2>/dev/null || echo unknown)}"
+fi
+if [ -n "${RH_ANDROID_PREVIEW_CODE:-}" ]; then
+    if [ -z "${RH_ANDROID_PREVIEW:-}" ] || ! [[ $RH_ANDROID_PREVIEW_CODE =~ ^[1-9][0-9]{0,9}$ ]] ||
+        (( RH_ANDROID_PREVIEW_CODE > 2100000000 )); then
+        echo "RH_ANDROID_PREVIEW_CODE requires a preview build and a code from 1 to 2100000000" >&2
+        exit 1
+    fi
+    VERSION_CODE=$RH_ANDROID_PREVIEW_CODE
 fi
 OUT=${1:-"$ROOT/rabbithole-android-$VERSION${RH_ANDROID_LAB:+-lab-$RH_ANDROID_LAB}${RH_ANDROID_PREVIEW:+-preview-$RH_ANDROID_PREVIEW}.apk"}
 
