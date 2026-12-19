@@ -691,12 +691,29 @@ fn counters_number_items() {
 }
 
 #[test]
-fn nested_counter_reset_is_not_inherited_by_siblings() {
+fn nested_counter_reset_is_inherited_by_following_siblings() {
     let html = "<div id=t><span></span><span style='counter-reset:c 98'></span><span></span></div>";
     let fx = Fixture::new(html, "#t{counter-reset:c} span{counter-increment:c} span::before{content:counter(c) ' '}");
     let t = fx.layout();
     let d = &fx.find(&t, "div")[0];
-    assert_eq!(text_of(d).trim_end(), "1 99 2", "{}", text_of(d));
+    assert_eq!(text_of(d).trim_end(), "1 99 100", "{}", text_of(d));
+}
+
+#[test]
+fn style_containment_scopes_counters_of_descendants() {
+    let html = "<ol><li>a<li>b<div style='contain:style'><li>x<li>y</div><li>c</ol>";
+    let fx = Fixture::new(html, "li{list-style:none} li::before{content:counter(list-item) ' '}");
+    let t = fx.layout();
+    let lis: Vec<String> = fx.find(&t, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(lis.join(","), "1 a,2 b,1 x,2 y,3 c", "{lis:?}");
+}
+
+#[test]
+fn style_containment_keeps_outer_counters_out_of_reach() {
+    let html = "<div id=r style='counter-reset:n 9'></div><div id=c style='contain:style'><span></span></div>";
+    let fx = Fixture::new(html, "span{counter-increment:n 5} span::after{content:counter(n)}");
+    let t = fx.layout();
+    assert_eq!(text_of(&fx.find(&t, "span")[0]), "5");
 }
 
 #[test]
