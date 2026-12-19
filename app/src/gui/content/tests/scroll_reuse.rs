@@ -55,6 +55,11 @@ fn page(kind: &str) -> String {
             "<div style='overflow:auto;height:300px'><div style='position:sticky;top:0;height:30px;background:#c33'>inner sticky</div><div style='height:900px;background:linear-gradient(#fee,#eef)'>inner content</div></div>",
             "",
         ),
+        "sticky-backdrop" => (
+            "<div style='position:fixed;inset:0;background:#164;z-index:-1'></div>\
+             <div style='position:sticky;top:0;z-index:3;height:56px;backdrop-filter:blur(8px);background:rgba(4,17,28,.8);color:white'>menu</div>",
+            "",
+        ),
         "backdrop" => (
             "",
             "<div style='position:fixed;top:0;left:0;right:0;height:60px;backdrop-filter:blur(4px);background:rgba(255,255,255,.3)'>frosted bar</div>",
@@ -221,6 +226,11 @@ fn sticky_header_and_fixed_bar() {
 #[test]
 fn sticky_inside_an_inner_scroller() {
     run(702, "inner-sticky", STEPS, true);
+}
+
+#[test]
+fn sticky_backdrop_over_content_and_a_fixed_background() {
+    run(719, "sticky-backdrop", &[34., 160., 550., 1100., 790., 0.], false);
 }
 
 #[test]

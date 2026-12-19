@@ -3003,9 +3003,14 @@ impl Worker {
                 if let LayerKind::StickyBackdrop(n) = kind {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
-                    let below = canvas_below(&cv, fixed_origin, s, (sx, sy), &layers);
                     let motion = LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll };
-                    let layer = PageLayer::scrolling_backdrop(items, w, h, s, &page.fonts, origin, fixed_origin, motion, &below);
+                    let layer = PageLayer::scrolling_backdrop_rows(items, w, h, s, &page.fonts, origin, fixed_origin, motion, |top, bottom| {
+                        let from = top as usize * w as usize;
+                        let to = bottom as usize * w as usize;
+                        let mut below = Canvas::from_pixels(w, bottom - top, cv.data[from..to].to_vec());
+                        paint_layer_rows(&mut below, top, fixed_origin, s, (sx, sy), &layers);
+                        below
+                    });
                     debug_time("sticky backdrop layer", t);
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
@@ -4849,11 +4854,17 @@ fn canvas_below(cv: &Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32
 /// Composite `layers` onto a page canvas where they show at the frame's
 /// own scroll (canvas coordinates).
 fn paint_layers_at_scroll(below: &mut Canvas, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) {
+    paint_layer_rows(below, 0, fixed_origin, s, scroll, layers);
+}
+
+/// The canvas covers device rows starting at `top`. Compute the position
+/// in the original coordinates and translate only the final blit.
+fn paint_layer_rows(below: &mut Canvas, top: u32, fixed_origin: (f32, f32), s: f32, scroll: (f32, f32), layers: &[Arc<PageLayer>]) {
     let area = Rect::new(0.0, 0.0, below.width as f32, below.height as f32);
     let fixed_at = ((fixed_origin.0 * s).round(), (fixed_origin.1 * s).round());
     for layer in layers {
         let at = if layer.motion == LayerMotion::Fixed { fixed_at } else { layer.position(area, (0.0, 0.0), (0.0, 0.0), scroll, s) };
-        layer.paint(below, area, at);
+        layer.paint(below, area, (at.0, at.1 - top as f32));
     }
 }
 
