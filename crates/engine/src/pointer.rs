@@ -1219,9 +1219,6 @@ impl Engine {
         let disabled = chain(&page.doc, target).into_iter().any(|n| is_disabled_control(&page.doc, n));
         let mut prevented = false;
         page.pointer.pointer_modality = true;
-        page.pointer.pressed = true;
-        page.pointer.buttons |= buttons_mask(button);
-        set_pressed_buttons(page.pointer.buttons);
         page.pointer.suppress_mouse = false;
         if page.pointer.touch_compat {
             let hover = Some(target);
@@ -1232,7 +1229,16 @@ impl Engine {
             } else {
                 self.compat_mouse_move(page, &mut out, target, x, y, m);
             }
-        } else if self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
+            // The synthesized move precedes the press, so its buttons
+            // still reflect the previous state. It may also navigate.
+            if !document.is_for(&page.doc) {
+                return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
+            }
+        }
+        page.pointer.pressed = true;
+        page.pointer.buttons |= buttons_mask(button);
+        set_pressed_buttons(page.pointer.buttons);
+        if !page.pointer.touch_compat && self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
             prevented = true;
         }

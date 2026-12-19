@@ -457,6 +457,17 @@ fn touch_idl_surface_is_on_the_prototypes() {
 }
 
 #[test]
+fn compatibility_mouse_move_precedes_the_button_press() {
+    let mut e = engine();
+    let mut p = load(&mut e, &with_logger(r#"<div id=d style="width:100px;height:50px"></div>@@LOGGER@@
+      <script>record(d, ['mouseover','mouseenter','mousemove','mousedown','mouseup','click'], ev => ':' + ev.buttons);</script>"#));
+    start(&e, &mut p, 10.0, 10.0);
+    end(&e, &mut p, 10.0, 10.0);
+    compat_tap(&e, &mut p, 10.0, 10.0);
+    assert_eq!(eval(&e, &mut p, "log.join(',')"), "mouseover:0,mouseenter:0,mousemove:0,mousedown:1,mouseup:0,click:0");
+}
+
+#[test]
 fn compat_click_is_a_touch_pointer_event() {
     let mut e = engine();
     let mut p = load(&mut e, &with_logger(r#"<button id=b style="position:absolute;left:0;top:0;width:100px;height:50px">go</button>@@LOGGER@@
