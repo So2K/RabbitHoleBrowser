@@ -19,6 +19,9 @@ JavaScript engine. Editing that node gives the DOM its own copy. Functions
 that have yet to run share empty bytecode tables and reuse their existing
 names and parameter counts.
 
+On Linux and Android the background allocator counts free space in
+chunks and individual pages during the same walk of the free lists.
+
 Each page can load up to six images concurrently in the background,
 including requests queued by later style changes. Removing a background
 releases the page's reference to its pixels. The browser can also discard
