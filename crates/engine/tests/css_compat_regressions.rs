@@ -415,3 +415,33 @@ fn svg_stroke_metrics_validate_the_whole_list_and_compute_before_inheritance() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "12px|-5px|1px, 40px, 3%|6px|none");
 }
+
+#[test]
+fn corner_radius_values_reject_negative_literals_and_handle_zero() {
+    let (e, mut page) = load("<!doctype html><div id=t style='border-top-left-radius:7px'></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const out = [CSS.supports('border-radius', '-2px'), CSS.supports('border-top-left-radius', 'calc(-2px)')];
+        t.style.borderTopLeftRadius = '-1px';
+        out.push(t.style.borderTopLeftRadius);
+        m.set('border-top-left-radius', CSS.px(0));
+        out.push(String(m.get('border-top-left-radius')));
+        m.set('border-bottom-right-radius', CSS.em(-2));
+        out.push(m.get('border-bottom-right-radius').constructor.name, getComputedStyle(t).borderBottomRightRadius);
+        m.set('border-start-end-radius', CSS.percent(-5));
+        out.push(m.get('border-start-end-radius').constructor.name, getComputedStyle(t).borderTopRightRadius);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "false|true|7px|0px|CSSMathSum|0px|CSSMathSum|0%");
+}
+
+#[test]
+fn shorthand_radii_reject_a_negative_component_even_on_the_second_axis() {
+    let (e, mut page) = load("<!doctype html><style>#t{border-radius:8px 9px / 10px 11px; border-radius:4px / -2px}</style><div id=t></div>");
+    let js = "const t = document.getElementById('t');
+        const out = [getComputedStyle(t).borderTopLeftRadius, getComputedStyle(t).borderTopRightRadius];
+        t.style.borderRadius = 'var(--r)';
+        t.style.setProperty('--r', '0 4px / calc(-3px) 7px');
+        t.style.borderRadius = '-1px 5px';
+        out.push(t.style.borderRadius, getComputedStyle(t).borderTopLeftRadius, getComputedStyle(t).borderTopRightRadius);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "8px 10px|9px 11px|var(--r)|0px|4px 7px");
+}

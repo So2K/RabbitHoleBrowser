@@ -1121,6 +1121,7 @@ fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || name == "object-position"
         || rabbithole_style::cascade::svg_stroke_metric(name)
+        || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
         || wrap_property(name)
         || font_props::handles(name)
@@ -1311,7 +1312,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
                 .then(|| shapes::specified_position(&parts));
         }
-        if rabbithole_style::cascade::svg_stroke_metric(name)
+        if (rabbithole_style::cascade::svg_stroke_metric(name) || rabbithole_style::props::effects::radius_property(name))
+            && !rabbithole_style::specified_math::pending_substitution(tokens)
             && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
             return None;
         }

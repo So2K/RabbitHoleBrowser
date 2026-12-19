@@ -4381,7 +4381,7 @@ fn fit_content_fn(c: &[Token], ctx: &LengthContext, width: bool) -> Option<Lengt
 /// Sizes and padding reject negative literals. Calculations can cross
 /// zero after substitution or unit conversion. Clamp a resolved value
 /// in its own unit and defer mixed calculations to layout.
-fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anchor: bool) -> Option<Length> {
+pub(crate) fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anchor: bool) -> Option<Length> {
     if !non_negative(c) { return None; }
     let length = if allow_anchor {
         props::anchor_length::length(c, false, ctx)?
@@ -6108,7 +6108,7 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("overflow-x", "scroll"), ("overflow-y", "scroll"), ("box-sizing", "border-box"), ("text-align", "right"),
     ("white-space", "pre"), ("text-transform", "uppercase"), ("font-style", "italic"), ("font-weight", "300"),
     ("flex-direction", "column"), ("flex-wrap", "wrap"), ("border-top-width", "7px"), ("border-top-style", "dotted"),
-    ("border-top-color", "rgb(1, 2, 3)"),
+    ("border-top-color", "rgb(1, 2, 3)"), ("border-radius", "2px"),
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
     ("column-gap", "7px"), ("row-gap", "7px"),
@@ -6378,7 +6378,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if changed {
         return Some(true);
     }
-    if SUPPORTS_CHECKED.contains(&name) {
+    if SUPPORTS_CHECKED.contains(&name) || props::effects::radius_property(name) {
         return Some(false);
     }
     None
