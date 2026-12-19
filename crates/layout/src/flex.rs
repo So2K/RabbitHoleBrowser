@@ -494,6 +494,10 @@ impl<'a> Layouter<'a> {
         let mut max_main_extent: f32 = 0.0;
         let gap_rules = crate::gap_rules::has_rules(&style);
         let mut line_cross: Vec<(f32, f32)> = Vec::new();
+        let in_columns = self.in_column_flow && b.flow == Flow::InFlow;
+        let mut gaps = Vec::new();
+        let parallel = in_columns && axis == Axis::Column && n_lines > 1 && !style.height.is_auto() && !gap_rules
+            && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -545,6 +549,11 @@ impl<'a> Layouter<'a> {
                 }
                 let outer = items[i].outer_main(axis);
                 items[i].main_pos = if reverse_main { container_main - pos - outer } else { pos };
+                if in_columns && axis == Axis::Column && (n_lines == 1 || parallel) && gap_main + spacing > 0.0
+                    && (if dir_reverse { k + 1 < line.len() } else { k > 0 })
+                {
+                    gaps.push(crate::multicol::FlexGap { item: items[i].idx, end: items[i].main_pos, size: gap_main + spacing });
+                }
                 pos += outer;
             }
             max_main_extent = max_main_extent.max(sum_outer);
@@ -638,6 +647,15 @@ impl<'a> Layouter<'a> {
                     }
                 }
                 it.cross_pos = line_start + offset;
+            }
+            if in_columns && axis == Axis::Row && gap_cross + cross_spacing > 0.0
+                && (if wrap_reverse { li + 1 < n_lines } else { li > 0 })
+            {
+                // The gap is shared by the whole row. Attach it only
+                // to the first item encountered in block progression.
+                if let Some(first) = line.iter().map(|&i| &items[i]).min_by(|a, b| a.cross_pos.total_cmp(&b.cross_pos).then(a.idx.cmp(&b.idx))) {
+                    gaps.push(crate::multicol::FlexGap { item: first.idx, end: line_start, size: gap_cross + cross_spacing });
+                }
             }
             if style.flex_wrap == FlexWrap::WrapReverse {
                 cross_offset -= lc + gap_cross + cross_spacing;
@@ -760,7 +778,7 @@ impl<'a> Layouter<'a> {
 
         // CSS Flexbox §10. Use the actual flex lines: alignment can
         // put two items of the same line at different block offsets.
-        if self.in_column_flow && b.flow == Flow::InFlow {
+        if in_columns {
             let mut breaks = crate::multicol::FlexBreaks::default();
             for start in [true, false] {
                 if axis == Axis::Row {
@@ -778,7 +796,19 @@ impl<'a> Layouter<'a> {
                     }
                 }
             }
-            breaks.store(b);
+            let mut columns = Vec::new();
+            if parallel && (!gaps.is_empty() || !crate::multicol::sliceable_flex(b)) {
+                columns.reserve(b.children.len());
+                columns.extend(b.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| (i, false)));
+                for r in &lines {
+                    let line = &ids[r.clone()];
+                    for j in 0..line.len() {
+                        let i = line[if dir_reverse { line.len() - 1 - j } else { j }];
+                        columns.push((items[i].idx, j == 0));
+                    }
+                }
+            }
+            breaks.store(b, gaps, columns);
         } else if b.column_groups.is_some() {
             b.column_groups = None;
         }
