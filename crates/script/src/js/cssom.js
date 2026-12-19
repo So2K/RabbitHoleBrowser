@@ -1372,7 +1372,7 @@
     constructor() { ILLEGAL(); }
     get type() { return 'text/css'; }
     get href() { return this[S].href; }
-    get ownerNode() { return this[S].owner; }
+    get ownerNode() { const o = this[S].owner; return o && !this[S].constructed && o.isConnected === false ? null : o; }
     get parentStyleSheet() { return null; }
     get title() { const o = this[S].owner; return o && o.getAttribute ? o.getAttribute('title') : null; }
     get media() { return this[S].mediaList || (this[S].mediaList = makeMediaList(this[S].media, () => { this[S].media = this[S].mediaList.mediaText; })); }
@@ -1398,15 +1398,15 @@
       return self;
     }
     get ownerRule() { return null; }
-    get cssRules() { ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
+    get cssRules() { originClean(this); ensureLoaded(this); return this[S].ruleList || (this[S].ruleList = makeRuleList(() => this[S].rules)); }
     get rules() { return this.cssRules; }
     insertRule(text, index = 0) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
+      originClean(this); ensureLoaded(this); return insertInto(this, this[S].rules, text, index);
     }
     deleteRule(index) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present.");
-      ensureLoaded(this); deleteFrom(this, this[S].rules, index);
+      originClean(this); ensureLoaded(this); deleteFrom(this, this[S].rules, index);
     }
     addRule(selector = 'undefined', style = '', index) {
       ensureLoaded(this);
@@ -1451,6 +1451,20 @@
       return rs.ctext;
     }).join('\n');
   };
+
+  // A linked sheet from another origin (loaded without CORS) hides its
+  // rules from script.
+  function originClean(sheet) {
+    const st = sheet[S];
+    const owner = st.owner;
+    if (st.constructed || !owner || owner.localName !== 'link' || !st.href || owner.hasAttribute('crossorigin')) return;
+    let cross = false;
+    try {
+      const u = new g.URL(st.href, g.document.baseURI);
+      cross = u.protocol !== 'data:' && u.protocol !== 'blob:' && u.origin !== g.location.origin;
+    } catch (e) { return; }
+    if (cross) throw domError("Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules", 'SecurityError');
+  }
 
   function ensureLoaded(sheet) {
     const st = sheet[S];

@@ -882,11 +882,11 @@ fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Val
 }
 
 fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().0))))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().0))))
 }
 
 fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().1))))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().1))))
 }
 
 fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
@@ -922,7 +922,9 @@ fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Va
     let (x, y) = scroll_args(realm, args)?;
     with_env(|env| {
         let (cx, cy) = env.scroll();
+        env.set_scroll_relative(true);
         env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
+        env.set_scroll_relative(false);
     });
     Ok(Value::Undefined)
 }

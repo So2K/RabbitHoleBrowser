@@ -88,7 +88,7 @@ pub struct IncrementalState {
     /// Layout is out of date.
     layout_dirty: bool,
     /// The display list is out of date.
-    dl_dirty: bool,
+    pub(crate) dl_dirty: bool,
     /// Rasterized inline `<svg>` roots: rasterized again when their
     /// content changes.
     pub(crate) inline_svgs: HashSet<NodeId>,
@@ -1097,6 +1097,12 @@ impl Engine {
     /// here): scroll by the distance the anchor moved unless a suppression
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
+    pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
+        if page.incr.layout_current() {
+            self.scroll_anchoring(page);
+        }
+    }
+
     fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
         let toggled = std::mem::take(&mut page.incr.abspos_toggled);
@@ -1147,6 +1153,7 @@ impl Engine {
     pub fn flush_display_list(&self, page: &mut Page) {
         self.flush_layout(page);
         self.scroll_anchoring(page);
+        self.resnap_after_layout(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }

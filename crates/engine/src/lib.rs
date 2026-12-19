@@ -26,6 +26,7 @@ pub mod incremental;
 pub mod tiles;
 mod deadpage;
 pub mod keyscroll;
+mod snap;
 pub mod pointer;
 pub mod reader;
 mod resources;
@@ -2194,6 +2195,13 @@ pub struct Page {
     /// A layout moved `page_scroll` to keep the scroll anchor in place
     /// (the embedder follows and clears it).
     pub scroll_anchored: bool,
+    /// Layout count and snap signatures at the last re-snap check.
+    pub(crate) snap_layouts: u64,
+    /// A re-snap is running (its own scrolls lay out again).
+    pub(crate) snapping: bool,
+    /// A `scrollBy` is in progress (snapping keeps its direction).
+    pub(crate) scroll_by: bool,
+    pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,
@@ -2642,6 +2650,10 @@ impl Engine {
             script: ScriptState::default(),
             requested_scroll: None,
             scroll_anchored: false,
+            snap_layouts: 0,
+            snapping: false,
+            scroll_by: false,
+            snap_sigs: Vec::new(),
             scroll_animations: Vec::new(),
             scroll_animation_due: 0.0,
             scroll_anchor: None,
@@ -3035,7 +3047,10 @@ impl Engine {
         let area = scrolling_area(b);
         let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
         let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
-        if to == b.scroll_offset {
+        let current = b.scroll_offset;
+        let from = page.scroll_by.then_some(current);
+        let to = self.snap_position(page, Some(node), to, from);
+        if to == current {
             return false;
         }
         self.apply_scroll_offset(page, node, to);
