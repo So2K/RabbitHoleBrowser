@@ -267,7 +267,7 @@ pub(crate) fn new_context(env: &mut dyn HostEnv, worker: Option<bool>) -> (Conte
         if client.0.registry.upgrade().is_some_and(|s| Rc::ptr_eq(&s, &registry.0)) {
             let adopted = {
                 let mut s = registry.0.borrow_mut();
-                s.clients.get_mut(&client.0.id).filter(|c| !c.execution_ready && c.url.without_fragment() == url.without_fragment()).map(|c| { c.execution_ready = true; c.url = url.clone(); c.events.clear(); client.0.id })
+                s.clients.get_mut(&client.0.id).filter(|c| !c.execution_ready && c.url.without_fragment() == url.without_fragment()).map(|c| { c.execution_ready = true; c.url = url.clone(); c.events.retain(|e| e.kind == "message"); client.0.id })
             };
             if let Some(id) = adopted { return (Context { registry: Rc::downgrade(&registry.0), client: Some(id), worker: None }, Some(registry)); }
         }
