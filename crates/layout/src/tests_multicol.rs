@@ -704,3 +704,76 @@ fn stretching_can_absorb_the_displacement_of_an_inner_break() {
     assert_eq!(fx.pieces(&tree, "a"), [Rect::new(50.0, 0.0, 50.0, 100.0), Rect::new(150.0, 0.0, 50.0, 100.0)]);
     assert_eq!(fx.rect(&tree, "next"), Rect::new(200.0, 0.0, 100.0, 10.0));
 }
+
+#[test]
+fn the_last_flex_item_can_travel_with_the_following_sibling() {
+    // At a natural column boundary, avoid the break immediately
+    // after the flex box by taking its final child to the next column.
+    for prefix in [0, 50] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div style="height:{prefix}px"></div>
+            <div style="display:flex; flex-direction:column">
+                <div id=a style="height:{}px"></div>
+                <div id=b style="height:25px; break-after:avoid"></div>
+            </div><div id=c style="height:50px"></div></div>"#, 75 - prefix));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, prefix as f32, 100.0, (75 - prefix) as f32));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 25.0));
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 25.0, 100.0, 50.0));
+    }
+}
+
+#[test]
+fn avoid_can_propagate_between_single_item_rows() {
+    for (after, before) in [("avoid", "auto"), ("auto", "avoid")] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+            <div style="height:50px"></div>
+            <div style="display:flex; flex-wrap:wrap">
+                <div id=a style="width:100px; height:25px"></div>
+                <div id=b style="width:100px"><div style="height:25px; break-after:{after}"></div></div>
+                <div id=c style="width:100px"><div style="height:75px; break-before:{before}"></div></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 50.0, 100.0, 25.0));
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 25.0));
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 25.0, 100.0, 75.0));
+    }
+}
+
+#[test]
+fn the_previous_siblings_avoid_inside_is_respected() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:50px"></div>
+        <div style="display:flex; flex-direction:column; break-inside:avoid">
+            <div id=a style="height:25px"></div>
+            <div id=b style="height:25px; break-after:avoid"></div>
+        </div><div id=c style="height:50px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100.0, 0.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 25.0, 100.0, 25.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 50.0, 100.0, 50.0));
+}
+
+#[test]
+fn padding_stays_with_a_last_child_that_avoids_fragmentation() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:160px; column-gap:0; column-fill:auto">
+        <div style="height:40px"></div>
+        <div id=f style="display:flex; flex-direction:column; padding-bottom:40px">
+            <div style="height:60px; break-inside:avoid"></div><div id=b style="height:60px; break-inside:avoid"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 60.0));
+    assert_eq!(fx.pieces(&tree, "f")[1], Rect::new(100.0, 0.0, 100.0, 100.0));
+}
+
+#[test]
+fn an_oversized_item_avoids_a_break_before_using_its_next_column() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column">
+            <div style="height:50px"></div><div id=b style="height:150px; break-inside:avoid"></div>
+            <div id=c style="height:50px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "b"), [Rect::new(100.0, 0.0, 100.0, 100.0), Rect::new(200.0, 0.0, 100.0, 50.0)]);
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, 50.0, 100.0, 50.0));
+}

@@ -606,7 +606,7 @@ impl Collector {
         // with it).
         let last = (at + 1..self.evs.len())
             .rev()
-            .find(|&j| matches!(self.evs[j], Ev::Leaf { .. } | Ev::Start { solid: true, .. }))
+            .find(|&j| matches!(self.evs[j], Ev::Leaf { .. } | Ev::Start { solid: true, .. } | Ev::Start { avoid_inside: true, .. }))
             .map_or(NONE, |j| j as u32);
         let bottom_edge = s.border_width.bottom > 0.0 || c.rect.bottom() > c.content_rect.bottom() + 0.01;
         let compact = fixed && c.formatting == Formatting::Flex && !c.clips && children_within(c);
@@ -722,7 +722,17 @@ impl Collector {
                     previous = BreakBetween::Auto;
                 }
                 Flow::InFlow => {
-                    let breaks = c.breaks();
+                    let breaks = if current.is_none() && b.formatting == Formatting::Flex {
+                        // A single item can occupy a whole row or be
+                        // stacked in a column. Propagate its inner
+                        // edges just as for a shared flex row.
+                        let mut edges = FlexBreaks::default();
+                        edges.include(c, true);
+                        edges.include(c, false);
+                        edges
+                    } else {
+                        c.breaks()
+                    };
                     // A leading break on a flex item was already
                     // considered at its container's outer edge.
                     let before = if current.is_some() || (prev == NONE && b.formatting == Formatting::Flex) {
@@ -942,7 +952,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         if let Some((top, h, prev)) = avoid.filter(|_| force_at == usize::MAX) {
             let t = top + off;
             if h > EPS && at_column_start(g, t) {
-                if let Some(j) = earlier_break(&pos, g, true, prev).filter(|&j| j >= a && g.col(pos[j]) + 1 == g.col(t)) {
+                if let Some(j) = previous_boundary(evs, &pos, &ends, g, a, prev, t) {
                     shortfall = shortfall.min(h);
                     backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
                     continue;
@@ -1060,7 +1070,12 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     }
                 } else if need > EPS && skip_short_row(g, t, need) {
                     let _ = push(i, t, g.start(g.per_row), &mut off, &mut struts, &mut pushes, &mut pos);
-                } else if need > EPS && need <= g.height(k) + EPS && t + need > g.end(k) + EPS && t > g.start(k) + EPS {
+                } else if need > EPS && t + need > g.end(k) + EPS && t > g.start(k) + EPS
+                    // Prefer a break between siblings to splitting an
+                    // oversized box marked avoid. A float or an initial
+                    // box has no preceding sibling breakpoint here.
+                    && (need <= g.height(k) + EPS || (avoid_inside && prev != NONE))
+                {
                     shortfall = shortfall.min(t + need - g.end(k));
                     if let Some(j) = earlier_break(&pos, g, avoid_before, prev) {
                         backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
@@ -1233,6 +1248,41 @@ fn backtrack(j: usize, i: &mut usize, off: &mut f32, offsets: &[f32], placed: &m
     *placed = placed_at[j];
     *force_at = j;
     *i = j;
+}
+
+/// Prefer a break before the final child of the previous container
+/// over displacing the entire container. Descend only through the
+/// trailing flow of an auto-height, breakable box.
+fn previous_boundary(evs: &[Ev], pos: &[f32], ends: &[usize], g: &Geometry, a: usize, prev: u32, t: f32) -> Option<usize> {
+    if prev == NONE {
+        return None;
+    }
+    let before = g.end_column(t);
+    let valid = |j: usize| j >= a && pos[j].is_finite() && g.col(pos[j]) == before;
+    let mut result = earlier_break(pos, g, true, prev).filter(|&j| valid(j));
+    let mut at = prev as usize;
+    while at >= a && matches!(evs[at], Ev::Start { avoid_inside: false, .. }) {
+        let end = ends[at];
+        if end <= at + 1 || !matches!(evs.get(end), Some(Ev::End { fixed: NONE, .. })) {
+            break;
+        }
+        let last = match evs[end - 1] {
+            Ev::End { .. } => ends[end - 1],
+            Ev::Leaf { line: None, .. } => end - 1,
+            _ => break,
+        };
+        if last <= at || last >= end || !valid(last) {
+            break;
+        }
+        match evs[last] {
+            Ev::Start { prev, forced: false, avoid_before: false, .. }
+            | Ev::Leaf { prev, forced: false, avoid_before: false, .. }
+                if prev != NONE && !at_column_top(g, pos[last]) => result = Some(last),
+            _ => {}
+        }
+        at = last;
+    }
+    result
 }
 
 /// `break-before: avoid` (or the previous sibling's `break-after:
