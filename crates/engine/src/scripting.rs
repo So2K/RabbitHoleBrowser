@@ -1141,6 +1141,9 @@ impl HostEnv for EngineEnv<'_> {
         true
     }
     fn set_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>, reader: rabbithole_script::VideoReader) {
+        self.set_shared_video_image(node, width, height, std::sync::Arc::new(rgba), reader);
+    }
+    fn set_shared_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: std::sync::Arc<Vec<u8>>, reader: rabbithole_script::VideoReader) {
         self.page.track_video(node, reader);
         self.engine.replace_video_frame(self.page, node, width, height, rgba);
     }

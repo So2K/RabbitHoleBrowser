@@ -382,8 +382,13 @@ impl Image {
     }
 
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
+        Self::from_shared_rgba(width, height, Arc::new(rgba))
+    }
+
+    /// Keep a producer's immutable RGBA allocation for the lifetime of the image.
+    pub fn from_shared_rgba(width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Image {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Image { width, height, rgba: Arc::new(rgba), video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
+        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
     }
 
     /// Marker image for a failed load (1×1 transparent, natural size 0).

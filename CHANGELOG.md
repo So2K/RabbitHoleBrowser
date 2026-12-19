@@ -27,7 +27,10 @@ including requests queued by later style changes. Removing a background
 releases the page's reference to its pixels. The browser can also discard
 decoded pixels of a detached still image when it has a source to restore
 them from. Reattaching the element or drawing it to a canvas makes the
-pixels available again. See [image memory](docs/image-memory.md).
+pixels available again. Multiple densities of the same decoded image share
+its pixels and keep their own natural dimensions. A video painted into a
+page can use the decoder's current frame directly. See
+[image memory](docs/image-memory.md).
 
 On Android the GPU tile array starts at up to 24 MiB for a phone-sized
 scene. Larger scenes can use the full budget (48 MiB by default). After

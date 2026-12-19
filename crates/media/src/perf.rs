@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 pub enum Counter {
     /// Pictures the page took from the players (`mediaFrame` hits).
     Handoffs,
-    /// Of which copied into the page's image (the rest was composited by the
-    /// window directly).
+    /// Of which copied by hosts requiring owned pixels. Other pictures
+    /// share storage with the page or go directly to the compositor.
     HandoffCopies,
     /// Time spent copying a picture into the page's image, ns.
     HandoffNs,

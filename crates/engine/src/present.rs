@@ -413,8 +413,8 @@ pub(crate) struct PlaneCandidate {
 }
 
 impl Engine {
-    pub(crate) fn replace_video_frame(&self, page: &mut Page, node: NodeId, width: u32, height: u32, rgba: Vec<u8>) {
-        let mut image = Image::new(width, height, rgba);
+    pub(crate) fn replace_video_frame(&self, page: &mut Page, node: NodeId, width: u32, height: u32, rgba: impl Into<Arc<Vec<u8>>>) {
+        let mut image = Image::from_shared_rgba(width, height, rgba.into());
         image.video_frame = true;
         let image = Arc::new(image);
         page.incr.video_frame_pending = true;
@@ -442,7 +442,7 @@ impl Engine {
         } else { page };
         let Some(node) = target.doc.element_by_id(id) else { return };
         target.track_video(node, rabbithole_script::VideoReader::detached());
-        let rgba = (0..64 * 36u32).flat_map(|i| [(i as u8).wrapping_mul(3) ^ phase, (i >> 3) as u8, phase, 255]).collect();
+        let rgba: Vec<u8> = (0..64 * 36u32).flat_map(|i| [(i as u8).wrapping_mul(3) ^ phase, (i >> 3) as u8, phase, 255]).collect();
         self.replace_video_frame(target, node, 64, 36, rgba);
     }
 
@@ -516,7 +516,7 @@ impl Engine {
             let Some((_, frame)) = page.video_sources[i].reader.current() else { continue };
             // (A new size needs layout: the next picture from the player does that.)
             if page.images.get(&node).is_some_and(|img| (img.width, img.height) == (frame.width, frame.height)) {
-                self.replace_video_frame(page, node, frame.width, frame.height, frame.rgba.as_ref().clone());
+                self.replace_video_frame(page, node, frame.width, frame.height, frame.rgba);
                 any = true;
             }
         }
@@ -689,13 +689,18 @@ mod video_tests {
         let mut page = engine.load_html("<style>*{margin:0}video{display:block;width:40px;height:40px}</style><video id=v></video>",
             rabbithole_net::Url::parse("https://example.test/").unwrap(), crate::Viewport { width: 100.0, height: 100.0 });
         let node = page.doc.element_by_id("v").unwrap();
-        engine.replace_video_frame(&mut page, node, 2, 2, [255, 0, 0, 255].repeat(4));
+        let first = Arc::new([255, 0, 0, 255].repeat(4));
+        engine.replace_video_frame(&mut page, node, 2, 2, first.clone());
+        assert!(Arc::ptr_eq(&page.images[&node].rgba, &first));
         engine.restyle(&mut page);
         let mut canvas = rabbithole_gfx::Canvas::new(100, 100);
         engine.render_damage(&mut page, &mut canvas);
         assert_eq!(canvas.data[2020], 0xff0000);
         let generation = page.incr.generation();
-        engine.replace_video_frame(&mut page, node, 2, 2, [0, 255, 0, 255].repeat(4));
+        let second = Arc::new([0, 255, 0, 255].repeat(4));
+        engine.replace_video_frame(&mut page, node, 2, 2, second.clone());
+        assert!(Arc::ptr_eq(&page.images[&node].rgba, &second));
+        assert_eq!(first.as_slice(), [255, 0, 0, 255].repeat(4));
         let damage = engine.render_damage(&mut page, &mut canvas);
         assert!(!damage.is_empty() && damage.iter().all(|r| r.w < 100.0 && r.h < 100.0));
         assert_eq!(canvas.data[2020], 0x00ff00);
@@ -826,7 +831,7 @@ mod video_tests {
         assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &b), "B's pictures are not covered by A's layer");
         // What media_frame does for B's first picture: copy it.
         child_at(&mut page, depth).track_video(node, b.clone());
-        let rgba = (0..new_size.0 * new_size.1).flat_map(|i| [i as u8, 7, 9, 255]).collect();
+        let rgba: Vec<u8> = (0..new_size.0 * new_size.1).flat_map(|i| [i as u8, 7, 9, 255]).collect();
         engine.replace_video_frame(child_at(&mut page, depth), node, new_size.0, new_size.1, rgba);
         assert!(!child_at(&mut page, depth).video_layered(node, (8, 6), &a), "the stale layer is dropped");
         for _ in 0..3 { engine.sync_dirty_frames(&mut page); engine.present(&mut page); }

@@ -272,6 +272,18 @@ pub trait HostEnv {
     fn set_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>, _reader: crate::VideoReader) {
         self.set_canvas_image(node, width, height, Some(rgba));
     }
+    /// Decoders return immutable pictures. Hosts that need an owned Vec
+    /// keep the legacy callback and copy only when another reader exists.
+    fn set_shared_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: std::sync::Arc<Vec<u8>>, reader: crate::VideoReader) {
+        let rgba = std::sync::Arc::try_unwrap(rgba).unwrap_or_else(|shared| {
+            use rabbithole_media::perf::{add, timer, Counter};
+            let _t = timer(Counter::HandoffNs);
+            add(Counter::HandoffCopies, 1);
+            add(Counter::HandoffBytes, shared.len() as u64);
+            shared.as_ref().clone()
+        });
+        self.set_video_image(node, width, height, rgba, reader);
+    }
     fn trace_video_frame(&mut self, _node: NodeId, _timing: crate::FrameTiming) {}
     /// The embedder composites pictures of this size for the video `node`
     /// itself: the page needs no copy of them.

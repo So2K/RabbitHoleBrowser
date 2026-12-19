@@ -149,15 +149,11 @@ fn media_frame(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         f.map(|(_, frame)| (p.video_reader(), frame))
     });
     let Some((reader, frame)) = f else { return Ok(Value::Bool(false)) };
-    use rabbithole_media::perf::{add, timer, Counter};
+    use rabbithole_media::perf::{add, Counter};
     add(Counter::Handoffs, 1);
     if n.doc == 0 && !with_env(|env| env.video_layered(n.node, frame.width, frame.height, &reader)) {
-        let _t = timer(Counter::HandoffNs);
-        add(Counter::HandoffCopies, 1);
-        add(Counter::HandoffBytes, frame.rgba.len() as u64);
-        let rgba = frame.rgba.as_ref().clone();
         with_env(|env| {
-            env.set_video_image(n.node, frame.width, frame.height, rgba, reader);
+            env.set_shared_video_image(n.node, frame.width, frame.height, frame.rgba, reader);
             if let Some(timing) = frame.timing {
                 env.trace_video_frame(n.node, timing);
             }
