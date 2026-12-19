@@ -3407,11 +3407,19 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         }
         let Some(tree) = build_inline_svg(doc, styles, n, None, Some(&filters)) else { continue };
         rendered.insert(n);
-        let st = styles.get(n).cloned();
-        let css_w = st.as_ref().and_then(|s| match s.width { rabbithole_style::Length::Px(v) => Some(v), _ => None });
-        let css_h = st.as_ref().and_then(|s| match s.height { rabbithole_style::Length::Px(v) => Some(v), _ => None });
-        let (w, h) = tree.resolve_size(css_w, css_h);
-        if w <= 0.0 || h <= 0.0 {
+        let Some(st) = styles.get(n) else { continue };
+        let document = doc.parent(n) == Some(Document::ROOT) && doc.svg_root() == Some(n);
+        let (w, h) = if document {
+            // A standalone SVG takes its initial viewport from the page.
+            // Build the percentage geometry at that size for the first hit
+            // test and paint, without stretching a default-sized raster.
+            (st.width.resolve(page.viewport.width).unwrap_or(page.viewport.width),
+             st.height.resolve(page.viewport.height).unwrap_or(page.viewport.height))
+        } else {
+            let px = |l| match l { rabbithole_style::Length::Px(v) => Some(v), _ => None };
+            tree.resolve_size(px(st.width), px(st.height))
+        };
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
             continue;
         }
         let scale = if w.max(h) < 256.0 { 2.0 } else { 1.0 };
@@ -3421,7 +3429,8 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         // are CSS px.
         let (tree, kind) = if tree.viewport_dependent() {
             let tree = build_inline_svg(doc, styles, n, Some((w, h)), Some(&filters)).unwrap_or(tree);
-            (tree, present::SvgRaster::Viewport(w, h, pw as f32 / w))
+            let scale = (pw as f32 / w).min(2048.0 / h);
+            (tree, present::SvgRaster::Viewport(w, h, scale))
         } else {
             (tree, present::SvgRaster::Fixed(pw, ph))
         };

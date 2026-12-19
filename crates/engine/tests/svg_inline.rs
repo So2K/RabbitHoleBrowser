@@ -241,3 +241,42 @@ fn animated_translate_keeps_the_css_dimensions_of_an_svg_rect() {
         assert_eq!(eval(&mut e, &mut p, &js), if hit { "r" } else { "s" }, "{x},{y}");
     }
 }
+
+fn drawing(e: &mut Engine, attrs: &str, body: &str) -> Page {
+    let vp = Viewport { width: 400.0, height: 300.0 };
+    let svg = format!("<svg xmlns='{}' {attrs}>{body}</svg>", rabbithole_dom::Namespace::SVG);
+    let response = rabbithole_engine::net::Response {
+        url: Url::parse("https://example.test/drawing.svg").unwrap(),
+        status: 200,
+        content_type: "image/svg+xml".into(),
+        charset: Some("utf-8".into()),
+        body: svg.into_bytes(),
+        headers: Vec::new(),
+        status_text: None,
+    };
+    let loaded = e.loader.load_response(response, vp);
+    e.build_page(loaded, vp)
+}
+
+#[test]
+fn svg_document_paints_and_hit_tests_the_root_viewport() {
+    let mut e = engine();
+    let mut p = drawing(&mut e, "", "<rect id='r' width='90%' height='80%' fill='red'/>");
+    assert_eq!(rgb(&e, &p, 350, 230), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 370, 230), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 300, 250), (255, 255, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(350, 230).id"), "r");
+    eval(&mut e, &mut p, "document.getElementById('r').style.fill = 'lime'");
+    assert_eq!(rgb(&e, &p, 350, 230), (0, 255, 0));
+}
+
+#[test]
+fn svg_document_honors_explicit_size_and_view_box() {
+    let mut e = engine();
+    let mut p = drawing(&mut e, "width='80' height='60' viewBox='0 0 8 6'",
+        "<style>rect { fill: blue }</style><rect id='r' x='1' y='1' width='6' height='4'/>");
+    assert_eq!(rgb(&e, &p, 20, 45), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 72, 45), (255, 255, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20, 45).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "document.documentElement.localName + ':' + document.body"), "svg:null");
+}

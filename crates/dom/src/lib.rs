@@ -2731,6 +2731,13 @@ impl Document {
             .find(|&n| self.is_element(n, "html"))
     }
 
+    /// The document element of a standalone SVG drawing. An inline
+    /// drawing never takes the place of the document's HTML root.
+    pub fn svg_root(&self) -> Option<NodeId> {
+        self.child_elements(Self::ROOT).next().filter(|&n|
+            self.element(n).is_some_and(|e| e.ns == Namespace::Svg && e.tag == "svg"))
+    }
+
     pub fn body(&self) -> Option<NodeId> {
         let html = self.html_element()?;
         self.child_elements(html).find(|&n| self.is_element(n, "body") || self.is_element(n, "frameset"))

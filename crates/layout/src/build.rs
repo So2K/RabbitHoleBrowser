@@ -400,10 +400,26 @@ impl<'a> Builder<'a> {
         self.ctx.doc
     }
 
-    /// Build the root box for the `html` element.
+    /// A standalone drawing uses the initial containing block as its
+    /// viewport. Keep the SVG element as the root of the layout tree.
+    fn build_svg_root(&self) -> Option<LayoutBox> {
+        let n = self.doc().svg_root()?;
+        let mut style = self.ctx.styles.get(n)?.clone();
+        if style.display == Display::None { return None; }
+        if style.width.is_auto() { Rc::make_mut(&mut style).width = rabbithole_style::Length::Percent(100.0); }
+        if style.height.is_auto() { Rc::make_mut(&mut style).height = rabbithole_style::Length::Percent(100.0); }
+        let mut root = self.build_replaced(n, "svg", &style)?;
+        root.flow = Flow::InFlow;
+        Some(root)
+    }
+
+    /// Build the document element's root box.
     pub fn build_root(&self) -> LayoutBox {
         let doc = self.doc();
         let html = doc.html_element();
+        if html.is_none() {
+            if let Some(root) = self.build_svg_root() { return root; }
+        }
         let style = html
             .and_then(|h| self.ctx.styles.get(h).cloned())
             .unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
