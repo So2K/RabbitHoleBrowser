@@ -1726,6 +1726,12 @@ fn outline_width_snaps_and_decoration_line_keeps_blink() {
 }
 
 #[test]
+fn underline_offset_calc_with_a_zero_length_stays_a_percentage() {
+    assert_eq!(one("text-underline-offset: calc(70% + 0em)").text_underline_offset, crate::UnderlineOffset::Percent(70.0));
+    assert_eq!(one("text-underline-offset: calc(50% + 4px)").text_underline_offset, crate::UnderlineOffset::Px(12.0));
+}
+
+#[test]
 fn field_sizing_and_interactivity_are_keyword_properties() {
     assert!(one("field-sizing: content").field_sizing_content());
     assert!(!one("field-sizing: fixed").field_sizing_content());
