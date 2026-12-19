@@ -555,8 +555,8 @@
     get offsetTop() { return 0; }
     get pageLeft() { return g.scrollX; }
     get pageTop() { return g.scrollY; }
-    get width() { return g.innerWidth; }
-    get height() { return g.innerHeight; }
+    get width() { return N.viewportWidth(); }
+    get height() { return N.viewportHeight(); }
     get scale() { return 1; }
   }
   tag(VisualViewport, 'VisualViewport');

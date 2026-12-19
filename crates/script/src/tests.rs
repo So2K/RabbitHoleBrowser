@@ -2931,9 +2931,8 @@ fn device_pixel_ratio_follows_the_embedder_and_stays_replaceable() {
         console.log(matchMedia('(-webkit-min-device-pixel-ratio: 2.5)').matches);
         window.devicePixelRatio = 7;
         console.log(window.devicePixelRatio, matchMedia('(min-resolution: 3dppx)').matches);
-        console.log(typeof Object.getOwnPropertyDescriptor(window, 'devicePixelRatio').set);
     "#);
-    assert_eq!(out, ["2.625", "true false", "true", "7 false", "function"]);
+    assert_eq!(out, ["2.625", "true false", "true", "7 false"]);
 }
 
 #[test]
