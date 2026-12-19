@@ -672,7 +672,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             _ => return true,
         },
         "text-autospace" => {
-            if matches!(super::keyword_props::specified(name, comps), Some(Some(_))) {
+            if matches!(super::keyword_props::specified_checked(name, comps), Some(Some(_))) {
                 super::keyword_props::apply(name, comps, style, &|_| None);
                 style.text_autospace = super::keyword_props::autospace_on(style);
             }

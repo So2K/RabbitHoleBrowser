@@ -146,7 +146,7 @@ fn autospace(comps: &[&[Token]]) -> Option<String> {
 /// The canonical text of a specified value of one of these properties:
 /// `None` when `name` is not one of them, `Some(None)` when the value is
 /// invalid.
-pub fn specified(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
+pub fn specified_checked(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
     let name = canonical(name);
     index(name)?;
     Some(parse(name, comps, &|_| None))

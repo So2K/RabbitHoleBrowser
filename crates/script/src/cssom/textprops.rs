@@ -93,7 +93,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             }
         }
         "text-indent" => text_indent(&parts),
-        _ => rabbithole_style::props::keyword_props::specified(name, &parts)?,
+        _ => rabbithole_style::props::keyword_props::specified_checked(name, &parts)?,
     })
 }
 
