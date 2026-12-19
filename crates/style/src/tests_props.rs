@@ -1710,6 +1710,10 @@ fn layer_lists_do_not_depend_on_the_order_of_their_declarations() {
     assert_eq!(s.background_layers.len(), 3);
     assert!(s.background_layers.iter().all(|l| l.position.0 == Length::Px(10.0)));
     assert!(s.background_layers.iter().all(|l| l.repeat == (BackgroundRepeat::NoRepeat, BackgroundRepeat::NoRepeat)));
+    // A clip list set before the image list does not spread over its later layers.
+    let s = one("background-clip: padding-box; background-image: url(a.png), url(b.png)");
+    assert_eq!(s.background_layers[0].clip, BoxArea::PaddingBox);
+    assert_eq!(s.background_layers[1].clip, BoxArea::BorderBox);
     // Mask modes and operators set first reach every layer of the image list.
     let s = one("mask-mode: luminance; mask-composite: intersect; mask-image: url(a.png), url(b.png)");
     assert_eq!(s.mask_layers.len(), 2);

@@ -1260,6 +1260,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 for i in old..n {
                     let mut layer = style.background_layers[i % old].clone();
                     layer.image = BackgroundImage::None;
+                    // (A clip list shorter than the image list leaves the
+                    // later layers at the default box.)
+                    let d = BackgroundLayer::default();
+                    (layer.clip, layer.clip_text, layer.clip_border_area) = (d.clip, d.clip_text, d.clip_border_area);
                     style.background_layers.push(layer);
                 }
             }
