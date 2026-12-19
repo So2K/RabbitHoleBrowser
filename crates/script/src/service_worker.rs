@@ -734,7 +734,7 @@ fn cache_write_error(realm: &mut Realm, error: WriteError) -> Value {
 
 fn cache_for(realm: &mut Realm) -> JsResult<(CacheStorage, String)> {
     let url = with_env(|env| env.document_url());
-    if !trustworthy(&url) {
+    if !trustworthy(&url) || with_env(|env| env.opaque_origin()) {
         return Err(exception(realm, "SecurityError", "Cache Storage requires a secure, non-opaque origin"));
     }
     let registry = registry(realm)?;
