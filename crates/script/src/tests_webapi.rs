@@ -5613,6 +5613,38 @@ fn font_face_src_tech_parsing_and_supports() {
 }
 
 #[test]
+fn url_request_modifiers_in_font_face_and_import_and_random_in_scale() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body><div id=d></div></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url("a.ttf" referrer-policy(no-referrer) cross-origin(anonymous))'));
+        console.log(JSON.stringify([src('url("a.ttf" cross-origin(anonymous) cross-origin(anonymous))'), src('url("a.ttf" foobar(baz))')]));
+        sheet.insertRule('@import url("b.css" referrer-policy(no-referrer) cross-origin(anonymous));', 0);
+        console.log(sheet.cssRules.length, sheet.cssRules[0].cssText);
+        const d = document.getElementById('d');
+        d.style.scale = 'random(--foo, 0.5, 2.5)';
+        console.log(d.style.scale);
+        console.log(['-moz-perspective', '-moz-backface-visibility', '-moz-transform-style', '-moz-perspective-origin'].map((p) => p in d.style).join());
+        d.style.containerType = 'size anchored';
+        console.log(d.style.containerType);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(\"a.ttf\" cross-origin(anonymous) referrer-policy(no-referrer))",
+            r#"["",""]"#,
+            "1 @import url(\"b.css\" cross-origin(anonymous) referrer-policy(no-referrer));",
+            "random(--foo, 0.5, 2.5)",
+            "false,false,false,false",
+            "size anchored",
+        ]
+    );
+}
+
+#[test]
 fn mouse_event_page_and_offset_follow_client_for_untrusted_events() {
     let out = logs_of(
         "<html><body></body></html>",

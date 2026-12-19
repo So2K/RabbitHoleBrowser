@@ -279,7 +279,7 @@ fn calc_size_css(c: &[Token], name: &str) -> Option<String> {
 /// `url("..." <request-modifier>*)`: each of `cross-origin()`,
 /// `integrity()` and `referrer-policy()` at most once, valid, and
 /// serialized in that order.
-fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
+pub fn url_css(block: &[Token], css: &dyn Fn(&[Token]) -> String) -> Option<String> {
     let Some(Token::Function(name)) = block.first() else { return None };
     let inner = match block {
         [_, inner @ .., Token::CloseParen] => inner,
