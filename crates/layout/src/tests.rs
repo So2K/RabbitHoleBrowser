@@ -2950,3 +2950,20 @@ fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
         assert_eq!(last_line("wrap", width), last_line("stable", width));
     }
 }
+
+#[test]
+fn transformed_descendant_keeps_the_rounded_overflow_clip_of_its_ancestor() {
+    let fx = Fixture::new(
+        "<div id=c><div id=t></div></div>",
+        "body{margin:0}#c{width:100px;height:100px;border-radius:50%;overflow:hidden;position:relative}#t{width:100%;height:100%;background:red;transform:scale(1.3)}",
+    );
+    let list = fx.display_list();
+    let clip = list.items.iter().position(|i| matches!(i, DisplayItem::PushClipRounded(..))).expect("a rounded clip");
+    let transform = list.items.iter().position(|i| matches!(i, DisplayItem::PushTransform(_))).expect("a transform");
+    assert!(clip < transform, "the rounded clip encloses the transformed box");
+    assert!(
+        list.items.iter().all(|i| !matches!(i, DisplayItem::PushClip(_))),
+        "no plain clip stands for the rounded one: {:?}",
+        list.items.iter().filter(|i| matches!(i, DisplayItem::PushClip(_))).collect::<Vec<_>>()
+    );
+}
