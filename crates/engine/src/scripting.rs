@@ -780,7 +780,10 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.css_animation_info(self.page, id)
     }
     fn set_css_animation(&mut self, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64) {
-        if self.engine.set_css_animation(self.page, id, start, hold, rate) {
+        self.set_css_animation_at(id, start, hold, rate, self.now_ms());
+    }
+    fn set_css_animation_at(&mut self, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64, sample_ms: f64) {
+        if self.engine.set_css_animation(self.page, id, start, hold, rate, sample_ms) {
             self.page.script.dom_dirty = true;
         }
     }

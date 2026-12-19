@@ -670,6 +670,10 @@ pub trait HostEnv {
     /// clock ms), hold time (local ms), playback rate. Both times `None`
     /// cancels it.
     fn set_css_animation(&mut self, _id: u64, _start: Option<f64>, _hold: Option<f64>, _rate: f64) {}
+    /// As above, evaluated at the document timeline sample (embedder clock ms).
+    fn set_css_animation_at(&mut self, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64, _sample_ms: f64) {
+        self.set_css_animation(id, start, hold, rate);
+    }
 }
 
 type EnvPtr = *mut (dyn HostEnv + 'static);

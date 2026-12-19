@@ -4453,8 +4453,7 @@ impl Engine {
 
     /// A script set a CSS transition / animation's playback. Returns
     /// whether a style changed.
-    pub(crate) fn set_css_animation(&self, page: &mut Page, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64) -> bool {
-        let now = now_ms(self);
+    pub(crate) fn set_css_animation(&self, page: &mut Page, id: u64, start: Option<f64>, hold: Option<f64>, rate: f64, now: f64) -> bool {
         let clock = Clock { start, hold, rate, api: true, pending: false };
         let mut node = None;
         if let Some(t) = page.anim.transitions.iter_mut().find(|t| t.id == id) {
@@ -4807,6 +4806,13 @@ impl Engine {
     /// Deliver queued transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
         let events = std::mem::take(&mut page.anim.events);
+        // CSS events run before the script host pumps its animation frame.
+        // Listeners must see the time of this sample, even after a long task.
+        if !events.is_empty() {
+            if let Some(host) = page.script.host.as_ref() {
+                host.sample_animation_timeline(page.anim.last_advance);
+            }
+        }
         let mut out = ScriptOutcome::default();
         for e in events {
             // (A removed element still gets its cancel events.)

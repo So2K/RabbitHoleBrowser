@@ -1628,6 +1628,13 @@ impl ScriptHost {
         st.timer_gate = 0.0;
     }
 
+    /// Advance the document timeline to the CSS sample in engine milliseconds,
+    /// without running the script animation hooks or requesting another frame.
+    pub fn sample_animation_timeline(&self, now_ms: f64) {
+        let mut st = self.state.borrow_mut();
+        st.webanim.timeline = st.webanim.timeline.max(now_ms - st.time_origin);
+    }
+
     /// Whether only scroll/view-timeline animations need frames, so the
     /// embedder should push `set_geometry_stamp` before asking `next_due`.
     pub fn watches_geometry(&self) -> bool {
