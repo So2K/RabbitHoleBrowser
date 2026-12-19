@@ -114,6 +114,18 @@ fn lazy_metadata_keeps_the_load_identity_and_inferred_name() {
 }
 
 #[test]
+fn computed_function_names_preserve_utf16_keys_and_symbol_descriptions() {
+    assert_eq!(logs(r#"
+        const key = "\udcee", sym = Symbol(key), anon = Symbol();
+        const box = { [key]: () => 7, [sym]() {}, [anon]() {} };
+        const acc = { get [key]() { return 1 }, set [key](v) {} };
+        const desc = Object.getOwnPropertyDescriptor(acc, key);
+        console.log(box[key](), box[key].name === key, box[sym].name === "[" + key + "]", box[anon].name === "");
+        console.log(desc.get.name === "get " + key, desc.set.name === "set " + key);
+    "#), "7 true true true|true true");
+}
+
+#[test]
 fn arithmetic_and_coercion() {
     eq("1 + 2", "3");
     eq("'5' * '2'", "10");
