@@ -550,8 +550,16 @@ fn navigation_passthrough_preserves_private_source_and_constructor_override_rese
     let mut page=engine.load(&format!("{}/app/pass",server.origin),vp).unwrap();
     assert_eq!(page.title,"Network pass");
     let end=Instant::now()+Duration::from_secs(2);
-    while Instant::now()<end && server.requests.lock().unwrap().iter().filter(|(path,_)|path=="/app/pass").count()<3 {engine.tick(&mut page);std::thread::sleep(Duration::from_millis(2));}
-    let console=page.take_console();
+    // The server records a request before writing its body. The worker
+    // logs the result only after its text() promise has settled.
+    let mut console = page.take_console();
+    while Instant::now() < end {
+        let sent = server.requests.lock().unwrap().iter().filter(|(path, _)| path == "/app/pass").count();
+        if sent >= 3 && console.iter().any(|(_, text)| text.ends_with("forged-ignored")) { break; }
+        engine.tick(&mut page);
+        console.extend(page.take_console());
+        std::thread::sleep(Duration::from_millis(2));
+    }
     for expected in ["source-policies navigate navigate manual","constructor-rejected 2","override-policies same-origin omit","forged-ignored"] {assert!(console.iter().any(|(_,text)|text.ends_with(expected)),"missing {expected}: {console:?}");}
     let requests=server.requests.lock().unwrap();let pass:Vec<_>=requests.iter().filter(|(path,_)|path=="/app/pass").collect();
     assert_eq!(pass.len(),3,"original passthrough, explicit override and its forged clone only: {requests:?}");
