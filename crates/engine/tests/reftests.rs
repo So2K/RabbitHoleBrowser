@@ -34,6 +34,22 @@ fn run_dir_tests(engine: &mut Engine, tests: &[(String, String)], dump: &Path) -
 }
 
 #[test]
+fn variant_query_and_fragment_reach_the_reference() {
+    let root = fixtures().join("variants");
+    let source = std::fs::read_to_string(root.join("test.html")).unwrap();
+    let base = reftest::serve_dir(root).unwrap();
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut compare = |suffix: &str| {
+        let url = format!("{base}test.html{suffix}");
+        reftest::run_test(&mut engine, &url, &source, Duration::from_secs(5), None)
+    };
+    assert!(matches!(compare(""), Outcome::Fail { .. }));
+    assert!(matches!(compare("?style=green"), Outcome::Fail { .. }));
+    assert!(matches!(compare("#box"), Outcome::Fail { .. }));
+    assert_eq!(compare("?style=green#box"), Outcome::Pass);
+}
+
+#[test]
 fn own_reftests_pass() {
     let mut tests: Vec<(String, String)> = std::fs::read_dir(fixtures())
         .expect("fixtures")

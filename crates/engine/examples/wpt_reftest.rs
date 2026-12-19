@@ -17,6 +17,9 @@
 //! `--compare` it reports tests that passed in the baseline and fail now
 //! (exit status 1 on regressions).
 //!
+//! Explicit `--list` entries may include a WPT query or fragment variant.
+//! The variant applies to the test and to its references.
+//!
 //! `RH_REFTEST_DUMP=DIR` makes workers save test/reference/diff PNGs of
 //! failures under `DIR/<test path>/`.
 
@@ -109,6 +112,7 @@ fn main() {
             if t.is_empty() || t.starts_with('#') || t.starts_with("dir ") || filter.as_ref().is_some_and(|f| !t.contains(f.as_str())) {
                 continue;
             }
+            let t = t.trim_start_matches('/');
             let group = t.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
             tests.push((group, t.to_string()));
         }
@@ -358,9 +362,29 @@ fn worker(base: &str, root: &Path, options: reftest::Options, auto_actions: bool
             engine = reftest::test_engine(root);
         }
         engine.scripting = true;
-        let src = std::fs::read_to_string(root.join(&path)).unwrap_or_default();
+        let file = path.split(['?', '#']).next().unwrap_or(&path);
+        // Metadata may be in a non-UTF-8 test document. Decode it using
+        // the same charset detection as the page itself.
+        let src = match std::fs::read(root.join(file)) {
+            Ok(bytes) => rabbithole_engine::net::decode_text(&bytes, None),
+            Err(err) => {
+                let _ = writeln!(out, "RESULT\tERROR\treading test source: {err}");
+                let _ = out.flush();
+                continue;
+            }
+        };
         let url = format!("{base}{path}");
-        let dump_dir = dump.as_ref().map(|d| d.join(&path));
+        let dump_dir = dump.as_ref().map(|d| {
+            let dir = d.join(file);
+            if file == path {
+                return dir;
+            }
+            // Never use a query or a fragment as a file system path.
+            use std::hash::{Hash, Hasher};
+            let mut key = std::collections::hash_map::DefaultHasher::new();
+            path.hash(&mut key);
+            dir.join(format!("variant-{:016x}", key.finish()))
+        });
         let options = if auto_actions { reftest::Options { mouse_actions: pointer_actions_only(&src) } } else { options };
         let outcome = reftest::run_test_with_options(&mut engine, &url, &src, Duration::from_secs(5), dump_dir.as_deref(), options);
         let (status, detail) = match outcome {

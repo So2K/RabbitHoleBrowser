@@ -140,24 +140,50 @@ pub fn parse_fuzzy(content: &str) -> Option<(Option<String>, Fuzzy)> {
     Some((url, Fuzzy { max_difference: md.unwrap_or((0, 0)), total_pixels: tp.unwrap_or((0, 0)) }))
 }
 
+impl TestMeta {
+    fn link(&mut self, rel: &str, href: &str) {
+        let rel = rel.trim();
+        let mismatch = rel.eq_ignore_ascii_case("mismatch");
+        if mismatch || rel.eq_ignore_ascii_case("match") {
+            self.references.push(Reference { href: href.trim().to_string(), mismatch });
+        }
+    }
+
+    fn annotation(&mut self, name: &str, content: &str) {
+        if name.eq_ignore_ascii_case("fuzzy") {
+            if let Some(f) = parse_fuzzy(content) {
+                self.fuzzy.push(f);
+            }
+        }
+    }
+}
+
 /// Read the references and fuzzy annotations of a test's source.
 pub fn parse_meta(src: &str) -> TestMeta {
     let mut meta = TestMeta::default();
-    for tag in start_tags(src, "link") {
-        let Some(rel) = attr_value(tag, "rel") else { continue };
-        let rel = rel.trim().to_ascii_lowercase();
-        if rel != "match" && rel != "mismatch" {
-            continue;
+    // In standalone SVG, links in the XHTML namespace can use any prefix.
+    // XML parsing also resolves namespace changes and character references.
+    if src.contains("xmlns:") && (src.contains(":link") || src.contains(":meta")) {
+        if let Ok(doc) = rabbithole_html::xml::try_parse_xml(src) {
+            for id in doc.descendants(rabbithole_dom::Document::ROOT) {
+                let Some(e) = doc.element(id).filter(|e| e.ns == rabbithole_dom::Namespace::Html) else { continue };
+                match e.tag.as_str() {
+                    "link" => if let (Some(rel), Some(href)) = (e.attr("rel"), e.attr("href")) { meta.link(rel, href); },
+                    "meta" => if let (Some(name), Some(content)) = (e.attr("name"), e.attr("content")) { meta.annotation(name, content); },
+                    _ => {}
+                }
+            }
+            return meta;
         }
-        if let Some(href) = attr_value(tag, "href") {
-            meta.references.push(Reference { href: href.trim().to_string(), mismatch: rel == "mismatch" });
+    }
+    for tag in start_tags(src, "link") {
+        if let (Some(rel), Some(href)) = (attr_value(tag, "rel"), attr_value(tag, "href")) {
+            meta.link(&rel, &href);
         }
     }
     for tag in start_tags(src, "meta") {
-        if attr_value(tag, "name").is_some_and(|n| n.eq_ignore_ascii_case("fuzzy")) {
-            if let Some(f) = attr_value(tag, "content").and_then(|c| parse_fuzzy(&c)) {
-                meta.fuzzy.push(f);
-            }
+        if let (Some(name), Some(content)) = (attr_value(tag, "name"), attr_value(tag, "content")) {
+            meta.annotation(&name, &content);
         }
     }
     meta
@@ -291,6 +317,7 @@ pub fn run_test(engine: &mut Engine, test_url: &str, src: &str, max_wait: Durati
 
 pub fn run_test_with_options(engine: &mut Engine, test_url: &str, src: &str, max_wait: Duration, dump: Option<&Path>, options: Options) -> Outcome {
     let meta = parse_meta(src);
+    let variant = test_url.find(['?', '#']).map_or("", |i| &test_url[i..]);
     if meta.references.is_empty() {
         return Outcome::Skip("no reference".into());
     }
@@ -311,10 +338,13 @@ pub fn run_test_with_options(engine: &mut Engine, test_url: &str, src: &str, max
         if matched && !r.mismatch {
             continue;
         }
-        let Some(ref_url) = base.join(&r.href) else { return Outcome::Error(format!("bad reference {}", r.href)) };
-        let ref_url = ref_url.to_string();
-        let frame = if ref_url.to_ascii_lowercase().ends_with(".png") {
-            match engine.loader.fetcher.fetch(&rabbithole_net::Url::parse(&ref_url).unwrap()) {
+        let Some(reference) = base.join(&r.href) else { return Outcome::Error(format!("bad reference {}", r.href)) };
+        // Manifest variants append the same suffix to every reference.
+        // Match per-reference fuzzy metadata against the original href.
+        let ref_url = format!("{reference}{variant}");
+        let frame = if reference.path.to_ascii_lowercase().ends_with(".png") {
+            let Some(url) = rabbithole_net::Url::parse(&ref_url) else { return Outcome::Error("bad reference URL".into()) };
+            match engine.loader.fetcher.fetch(&url) {
                 Ok(resp) => match Frame::from_image_bytes(&resp.body) {
                     Ok(f) => f,
                     Err(e) => return Outcome::Error(e),
@@ -330,7 +360,7 @@ pub fn run_test_with_options(engine: &mut Engine, test_url: &str, src: &str, max
         let fuzzy = meta
             .fuzzy
             .iter()
-            .find(|(u, _)| u.as_ref().is_some_and(|u| base.join(u).map(|j| j.to_string()) == Some(ref_url.clone())))
+            .find(|(u, _)| u.as_ref().is_some_and(|u| base.join(u).is_some_and(|j| j == reference)))
             .or_else(|| meta.fuzzy.iter().find(|(u, _)| u.is_none()))
             .map(|(_, f)| *f);
         let (ok, pixels, max_delta) = compare_passes(&test, &frame, r.mismatch, fuzzy);
@@ -415,6 +445,7 @@ fn content_type(path: &Path) -> &'static str {
         // parsing differences from layout bugs).
         Some("xht" | "xhtml") if std::env::var_os("RH_XHT_AS_HTML").is_some() => "text/html; charset=utf-8",
         Some("xht" | "xhtml") => "application/xhtml+xml",
+        Some("xml") => "application/xml",
         Some("css") => "text/css",
         Some("js") => "text/javascript",
         Some("png") => "image/png",
@@ -683,6 +714,17 @@ mod tests {
         assert_eq!(m.references, vec![Reference { href: "ref.html".into(), mismatch: false }, Reference { href: "other-ref.html".into(), mismatch: true }]);
         assert_eq!(m.fuzzy[0], (None, Fuzzy { max_difference: (0, 2), total_pixels: (0, 300) }));
         assert_eq!(m.fuzzy[1], (Some("ref.html".into()), Fuzzy { max_difference: (10, 20), total_pixels: (5, 5) }));
+    }
+
+    #[test]
+    fn reads_prefixed_reference_links_in_xml() {
+        let m = parse_meta(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:h="http://www.w3.org/1999/xhtml">
+            <h:link rel="match" href="ref.svg?a=1&amp;b=2"/><h:meta name="fuzzy" content="1;10"/>
+            <g xmlns:h="http://www.w3.org/2000/svg"><h:link rel="match" href="ignore.svg"/></g>
+        </svg>"#);
+        assert_eq!(m.references, vec![Reference { href: "ref.svg?a=1&b=2".into(), mismatch: false }]);
+        assert_eq!(m.fuzzy[0].1.total_pixels, (10, 10));
+        assert_eq!(content_type(Path::new("test.xml")), "application/xml");
     }
 
     #[test]
