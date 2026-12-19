@@ -118,9 +118,9 @@ pub struct Settings {
     /// Tiled rendering (experimental, on by default). `RH_TILES` /
     /// `debug.rabbithole.tiles` set to 0 or 1 overrides it.
     pub tiled_rendering: bool,
-    /// Present the window through OpenGL ES (experimental, Android only,
-    /// off by default). `RH_GPU` / `debug.rabbithole.gpu` set to 0 or 1
-    /// overrides it.
+    /// Present the window through OpenGL ES (experimental; on by default on
+    /// Android, off on desktop). `RH_GPU` / `debug.rabbithole.gpu` set to 0
+    /// or 1 overrides it.
     pub gpu_compositing: bool,
 }
 
@@ -144,7 +144,7 @@ impl Default for Settings {
             cookie_consent: ConsentMode::Off,
             performance_overlay: false,
             tiled_rendering: true,
-            gpu_compositing: false,
+            gpu_compositing: cfg!(target_os = "android"),
         }
     }
 }
@@ -276,8 +276,9 @@ mod tests {
         assert_eq!(Settings::parse(""), Settings::default());
         assert!(Settings::default().tiled_rendering, "tiled rendering is on by default");
         assert!(Settings::default().serialize().contains("tiled_rendering=1\n"));
-        assert!(!Settings::default().gpu_compositing, "GPU compositing is off by default");
-        assert!(Settings::default().serialize().contains("gpu_compositing=0\n"));
+        let android = cfg!(target_os = "android");
+        assert_eq!(Settings::default().gpu_compositing, android, "GPU compositing is on by default only on Android");
+        assert!(Settings::default().serialize().contains(if android { "gpu_compositing=1\n" } else { "gpu_compositing=0\n" }));
         assert!(Settings::parse("gpu_compositing=1").gpu_compositing);
         assert!(!Settings::parse("gpu_compositing=0\ntiled_rendering=1").gpu_compositing);
         assert!(Settings::parse("tiled_rendering=1").tiled_rendering);
