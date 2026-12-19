@@ -151,14 +151,14 @@ impl Decode for Modifiers {
 }
 
 impl Encode for Viewport {
-    fn encode(&self, w: &mut Writer) { self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.width.encode(w); self.height.encode(w); }
 }
 impl Decode for Viewport {
     fn decode(r: &mut Reader) -> Result<Self, WireError> { Ok(Viewport { width: f32::decode(r)?, height: f32::decode(r)? }) }
 }
 
 impl Encode for ViewSize {
-    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
 }
 impl Decode for ViewSize {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
