@@ -284,6 +284,10 @@ pub(crate) fn open(realm: &mut Realm, args: &[Value]) -> JsResult<Value> {
         }
         return crate::frames::window_for(realm, Some(target));
     }
+    // A sandbox without allow-popups opens no new browsing context.
+    if with_env(|env| env.sandbox_flags()) & crate::env::SANDBOX_NO_POPUPS != 0 {
+        return Ok(Value::Null);
+    }
     let Some(context) = context else {
         // An embedder that keeps popups in this agent hands back the new
         // browsing context; otherwise the URL goes to `open_window`.

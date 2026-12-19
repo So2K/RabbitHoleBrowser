@@ -710,7 +710,7 @@ impl Page {
         let Some(sender) = self.frame_page(id) else { return false };
         let root = origin_of(self);
         !sender.frame_origin_sandboxed && !self.frame_origin_sandboxed
-            && !matches!(root.as_str(), "null" | "") && origin_of(sender) == root
+            && !is_opaque_origin(&root) && origin_of(sender) == root
             // As of postMessage time too: a frame that navigated since is not that sender.
             && posted_from == root
     }
