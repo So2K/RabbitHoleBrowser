@@ -44,6 +44,7 @@ pub struct FrameInput<'a> {
 struct SceneGl {
     array: ArrayBackend,
     cache: TileCache,
+    last_scene: std::time::Instant,
 }
 
 struct Gpu {
@@ -68,11 +69,15 @@ impl Gpu {
 impl Gpu {
     /// Draw the page of `job` over the window texture just uploaded.
     fn scene_pass(&mut self, job: &SceneJob, inp: &FrameInput) -> Result<(), String> {
-        if self.scene.is_none() {
-            let cfg = cache_config();
+        let current = self.scene.as_ref().map_or(0, |s| s.cache.config().capacity_slots);
+        let cfg = cache_config().for_scene(job.plan.needed.pinned(), current);
+        if let Some(sc) = self.scene.as_mut() {
+            sc.array.resize(&self.comp.backend, &mut sc.cache, cfg.capacity_slots)?;
+            sc.last_scene = std::time::Instant::now();
+        } else {
             let array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
             log(&format!("tile array ready: {} slices", cfg.capacity_slots));
-            self.scene = Some(SceneGl { array, cache: TileCache::new(cfg) });
+            self.scene = Some(SceneGl { array, cache: TileCache::new(cfg), last_scene: std::time::Instant::now() });
         }
         let window = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
         let sc = self.scene.as_mut().expect("created above");
@@ -224,6 +229,14 @@ impl Engine {
         let stats = gpu.comp.render(&frame)?;
         if let Some(job) = inp.scene {
             gpu.scene_pass(job, inp)?;
+        } else if let Some(sc) = gpu.scene.as_mut() {
+            // A canvas-only page needs the window texture but no tiles.
+            // Keep the shaders and a single slice across long gaps, while
+            // tolerating brief overlays without flushing the scroll cache.
+            if sc.cache.config().capacity_slots > 1 && sc.last_scene.elapsed() >= std::time::Duration::from_secs(3) {
+                sc.array.resize(&gpu.comp.backend, &mut sc.cache, 1)?;
+                log("released idle tile storage");
+            }
         }
         scrollstats::end(Stat::UiCopyUs, st);
         debug_assert_eq!(stats.uploaded_bytes, plan_bytes(plan, inp.size));

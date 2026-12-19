@@ -35,6 +35,17 @@ impl CacheConfig {
         CacheConfig { capacity_slots: (mib << 20) / SLOT_BYTES, prefetch_per_frame: 8 }
     }
 
+    /// Android allocates every slice up front. Start with room for a
+    /// phone viewport and its prefetch ring (96 tiles, 24 MiB). Larger
+    /// scenes grow the array in one step. Never shrink it during a fling.
+    pub fn for_scene(mut self, pinned: usize, current: usize) -> Self {
+        const PHONE_SLOTS: usize = 96;
+        if current <= PHONE_SLOTS && pinned.saturating_add(self.prefetch_per_frame) <= PHONE_SLOTS {
+            self.capacity_slots = self.capacity_slots.min(PHONE_SLOTS);
+        }
+        self
+    }
+
     /// `"48"`: a budget in MiB (a property or an environment variable);
     /// anything else is the default.
     pub fn parse(text: Option<&str>) -> CacheConfig {
@@ -383,6 +394,16 @@ impl TileCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_array_grows_before_the_prefetch_ring_runs_out_of_slots() {
+        let cfg = CacheConfig::default();
+        assert_eq!(cfg.for_scene(45, 0).capacity_slots, 96);
+        assert_eq!(cfg.for_scene(88, 96).capacity_slots, 96);
+        assert_eq!(cfg.for_scene(89, 96).capacity_slots, 192);
+        assert_eq!(cfg.for_scene(45, 192).capacity_slots, 192);
+        assert_eq!(CacheConfig::with_mib(12).for_scene(45, 0).capacity_slots, 48);
+    }
 
     #[test]
     fn budget_parsing() {

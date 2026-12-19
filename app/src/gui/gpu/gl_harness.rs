@@ -163,6 +163,28 @@ fn series(gl: &mut Gl, rep: &mut Report, label: &str, f: &Frame, area: Rect, sca
 }
 
 #[test]
+fn tile_array_resize_reuploads_the_same_generation() {
+    let Some(mut gl) = gl_or_skip(TARGET, 96) else { return };
+    let tiles = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &plain);
+    let frame = frame(Some(tiles), vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
+    let scene = plan(&input(&frame, page_area(), (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+    let mut cache = TileCache::new(CacheConfig::with_mib(24));
+    let canvas = chrome(TARGET.0, TARGET.1);
+    let (before, first, _) = gl.render(&scene, &mut cache, 1, &canvas, UploadPlan::Full);
+    assert!(first.uploads > 0);
+    for slots in [192, 1, 96] {
+        gl.array.resize(&gl.comp.backend, &mut cache, slots).unwrap();
+        assert_eq!(cache.resident(), 0);
+        if slots == 1 { continue; }
+        let (after, stats, _) = gl.render(&scene, &mut cache, 1, &canvas, UploadPlan::Skip);
+        assert_eq!(stats.uploads, first.uploads);
+        assert_eq!(diff(&before, &after, TARGET.0 as usize).1, 0);
+        gl.array.resize(&gl.comp.backend, &mut cache, slots).unwrap();
+        assert!(cache.resident() > 0);
+    }
+}
+
+#[test]
 fn gl_harness() {
     let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
     let mut rep = Report(Vec::new());

@@ -196,6 +196,31 @@ impl ArrayBackend {
         }
     }
 
+    /// Redefining the texture discards every slice. Reset its cache at
+    /// the same time so a reused generation still gets a full upload.
+    pub fn resize(&mut self, gl: &GlBackend, cache: &mut super::tile_cache::TileCache, slots: usize) -> Result<(), String> {
+        if slots == self.capacity as usize {
+            return Ok(());
+        }
+        let ctx = gl.context();
+        // SAFETY: the present thread owns the current context and the
+        // array. No client pixel buffer is supplied.
+        unsafe {
+            let max = ctx.get_parameter_i32(glow::MAX_ARRAY_TEXTURE_LAYERS);
+            if slots == 0 || slots > max as usize {
+                return Err(format!("invalid tile array size {slots} (limit {max})"));
+            }
+            ctx.active_texture(glow::TEXTURE0 + UNIT_ARRAY);
+            ctx.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.array));
+            ctx.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, 256, 256, slots as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            ctx.active_texture(glow::TEXTURE0);
+        }
+        self.capacity = slots as u32;
+        self.slots = 0;
+        *cache = super::tile_cache::TileCache::new(super::tile_cache::CacheConfig { capacity_slots: slots, ..cache.config() });
+        Ok(())
+    }
+
     /// Prepare one frame: the surface size, where the canvas sits in it, and
     /// the window texture (the compositor's) the strips read.
     pub fn frame<'a>(&'a mut self, gl: &'a GlBackend, surface: (u32, u32), origin: (i32, i32), window: Option<glow::Texture>) -> Pass<'a> {
