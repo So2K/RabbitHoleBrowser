@@ -210,6 +210,11 @@ impl SvgTree {
         parse::build_in(doc, root, style_of, viewport, resources).map(|built| SvgTree { built })
     }
 
+    /// A non-scaling stroke needs the CSS viewport even with a viewBox.
+    pub fn has_non_scaling_stroke(&self) -> bool {
+        self.built.nodes.iter().any(|n| n.spec.non_scaling_stroke == Some(true))
+    }
+
     /// Do percentages depend on the size the SVG is laid out at (no
     /// `viewBox`, not both width and height attributes)?
     pub fn viewport_dependent(&self) -> bool {
@@ -392,12 +397,15 @@ impl SvgTree {
         if let Some(bg) = b.background {
             canvas.fill_rect(dest, bg);
         }
+        // The outermost SVG viewport is the host coordinate space of
+        // non-scaling strokes. Keep CSS and raster scaling outside it.
+        let host = canvas.surface_transform();
         canvas.push_transform(m);
         if let Some(t) = b.view_transform {
             canvas.push_transform(t);
         }
         {
-            let mut painter = paint::Painter::new(b, canvas, fonts, (vw, vh));
+            let mut painter = paint::Painter::new(b, canvas, fonts, (vw, vh), host);
             painter.paint_root();
         }
         if b.view_transform.is_some() {

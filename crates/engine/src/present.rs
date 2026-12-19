@@ -15,7 +15,7 @@
 
 use crate::{Engine, Page};
 use rabbithole_dom::NodeId;
-use rabbithole_gfx::{FontContext, Image, Rect};
+use rabbithole_gfx::{Image, Rect};
 use rabbithole_layout::{DisplayItem, LayoutBox};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -74,13 +74,6 @@ impl PendingSvg {
         PendingSvg { node, placeholder: image, tree: None, kind }
     }
 
-    fn raster(&self, tree: &rabbithole_svg::SvgTree, fonts: &FontContext) -> Image {
-        match self.kind {
-            SvgRaster::Fixed(w, h) => tree.rasterize(fonts, w, h),
-            SvgRaster::Viewport(w, h, scale) => tree.rasterize_viewport(fonts, w, h, scale),
-        }
-    }
-
     /// The tree to rasterize: built now when the content changed.
     fn tree(&self, engine: &Engine, page: &Page) -> Option<Arc<rabbithole_svg::SvgTree>> {
         if let Some(tree) = &self.tree {
@@ -108,13 +101,22 @@ impl PendingSvg {
             }
         }
         let tree = tree.or_else(|| self.tree(engine, page))?;
+        // A stroke in viewport units also depends on the laid-out size.
+        // It can appear during a redraw after a change of vector-effect.
+        if matches!(kind, SvgRaster::Fixed(..)) && tree.has_non_scaling_stroke() {
+            if let Some(b) = page.layout.box_of(&page.doc, self.node) {
+                let (w, h) = (b.content_rect.w, b.content_rect.h);
+                if w > 0.0 && h > 0.0 { kind = SvgRaster::Viewport(w, h, 1.0); }
+            }
+        }
         let img = match kind {
-            // (The pixel size stays: boxes and display items were made for it.)
-            SvgRaster::Viewport(w, h, _) if kind != self.kind => {
+            // Keep the pixel size across redraws: boxes and display items
+            // still refer to the original raster, even after a resize.
+            SvgRaster::Viewport(w, h, _) => {
                 let img = tree.rasterize_viewport_px(&page.fonts, w, h, self.placeholder.width, self.placeholder.height);
                 img.with_natural_size(self.placeholder.natural_width, self.placeholder.natural_height)
             }
-            _ => PendingSvg { node: self.node, placeholder: self.placeholder.clone(), tree: None, kind }.raster(&tree, &page.fonts),
+            SvgRaster::Fixed(w, h) => tree.rasterize(&page.fonts, w, h),
         };
         Some((tree, kind, img))
     }
