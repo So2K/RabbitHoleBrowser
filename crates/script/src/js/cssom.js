@@ -372,7 +372,8 @@
     const proxy = new Proxy(target, {
       get(t, k) {
         if (typeof k === 'symbol') return t[k];
-        if (k in methods) return methods[k];
+        if (k === 'constructor') return t[k];
+        if (Object.prototype.hasOwnProperty.call(methods, k)) return methods[k];
         if (k === 'cssText') return cssText();
         if (k === 'length') return st.decls.length;
         if (k === 'parentRule') return st.rule || null;

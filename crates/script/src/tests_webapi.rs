@@ -5604,9 +5604,9 @@ fn font_face_src_tech_parsing_and_supports() {
     assert_eq!(
         out,
         vec![
-            "url(a.ttf) tech(color-colrv0, variations)",
+            "url(\"a.ttf\") tech(color-colrv0, variations)",
             r#"["","","",""]"#,
-            "url(a.ttf) format(woff2) tech(variations)",
+            "url(\"a.ttf\") format(woff2) tech(variations)",
             "true true true false",
         ]
     );
