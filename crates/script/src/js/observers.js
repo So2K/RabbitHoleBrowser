@@ -139,6 +139,18 @@
   const toDOM = (r) => rect(r.l, r.t, r.r - r.l, r.b - r.t);
 
   const csOf = (el) => { try { return g.getComputedStyle(el); } catch (e) { return null; } };
+  // Read only the current values we need, through the same live CSSOM
+  // accessor used by computed declarations. A replacement supplied by
+  // script must still be called on each step of the containing block walk.
+  const originalGetComputedStyle = g.getComputedStyle;
+  const nativeStyle = Symbol('native style');
+  function styleFor(el) {
+    try {
+      const read = g.getComputedStyle;
+      if (read === originalGetComputedStyle && N.nodeKind(el) === 1) return nativeStyle;
+      return Reflect.apply(read, g, [el]);
+    } catch (e) { return null; }
+  }
   const flatParent = (el) => {
     if (el.assignedSlot) return el.assignedSlot;
     const p = el.parentNode;
@@ -150,19 +162,32 @@
   const frameElementOf = (doc) => {
     try { const w = doc.defaultView; return w ? w.frameElement : null; } catch (e) { return null; }
   };
-  const transformsFor = (cs) => cs && ((cs.transform && cs.transform !== 'none') || (cs.perspective && cs.perspective !== 'none') || (cs.filter && cs.filter !== 'none') || (cs.backdropFilter && cs.backdropFilter !== 'none') || /\b(transform|perspective|filter)\b/.test(cs.willChange || '') || /\b(paint|layout|strict|content)\b/.test(cs.contain || ''));
+  function styleValue(el, cs, property, attr) {
+    return cs === nativeStyle ? N.computedValue(el, property) : cs[attr || property];
+  }
+  function hasEffect(el, cs, property, attr) {
+    if (cs !== nativeStyle) return cs[attr || property] && cs[attr || property] !== 'none';
+    const value = N.computedValue(el, property);
+    return value && value !== 'none';
+  }
+  function transformsFor(el, cs) {
+    return hasEffect(el, cs, 'transform') || hasEffect(el, cs, 'perspective')
+      || hasEffect(el, cs, 'filter') || hasEffect(el, cs, 'backdrop-filter', 'backdropFilter')
+      || /\b(transform|perspective|filter)\b/.test(styleValue(el, cs, 'will-change', 'willChange') || '')
+      || /\b(paint|layout|strict|content)\b/.test(styleValue(el, cs, 'contain') || '');
+  }
   const clipsAxis = (v) => v && v !== 'visible';
   const scrollsAxis = (v) => v === 'hidden' || v === 'scroll' || v === 'auto';
 
   // The element whose box the box of `el` is positioned against, or null
   // for the viewport (Intersection Observer: the containing block chain).
   function containingParent(el, cs) {
-    const pos = cs ? cs.position : 'static';
+    const pos = cs === nativeStyle ? N.computedValue(el, 'position') : cs ? cs.position : 'static';
     let p = flatParent(el);
     if (pos === 'fixed' || pos === 'absolute') {
       while (p) {
-        const pcs = csOf(p);
-        if (transformsFor(pcs) || (pos === 'absolute' && pcs && pcs.position !== 'static')) return p;
+        const pcs = styleFor(p);
+        if (pcs && (transformsFor(p, pcs) || (pos === 'absolute' && styleValue(p, pcs, 'position') !== 'static'))) return p;
         p = flatParent(p);
       }
       return null;
@@ -186,18 +211,23 @@
   // viewport) grown by its length. Scrollable overflow clips at the padding box.
   function clipEdge(el, cs) {
     const pb = paddingBox(el);
-    const ox = cs.overflowX, oy = cs.overflowY;
+    // Geometry getters can run script. Re-read the live axes after them.
+    const ox = styleValue(el, cs, 'overflow-x', 'overflowX');
+    const oy = styleValue(el, cs, 'overflow-y', 'overflowY');
     const edgeKind = (v) => v === 'hidden' || v === 'clip';
     if (!edgeKind(ox) && !edgeKind(oy)) return pb;
-    const words = String(cs.overflowClipMargin || '').trim().split(/\s+/).filter(Boolean);
+    const margin = styleValue(el, cs, 'overflow-clip-margin', 'overflowClipMargin');
     const svgViewport = el.namespaceURI === 'http://www.w3.org/2000/svg' && el.localName === 'svg';
+    if (!svgViewport && (!margin || margin === '0px')) return pb;
+    const words = String(margin || '').trim().split(/\s+/).filter(Boolean);
     const named = words.find((w) => /-box$/.test(w));
     const box = named || (svgViewport ? 'content-box' : 'padding-box');
     const len = words.map((w) => (/px$/.test(w) ? parseFloat(w) : NaN)).find((n) => !Number.isNaN(n)) || 0;
     let r = pb;
     if (box === 'content-box') {
-      const px = (v) => parseFloat(v) || 0;
-      r = mk(pb.l + px(cs.paddingLeft), pb.t + px(cs.paddingTop), pb.r - px(cs.paddingRight), pb.b - px(cs.paddingBottom));
+      const px = (prop, attr) => parseFloat(styleValue(el, cs, prop, attr)) || 0;
+      r = mk(pb.l + px('padding-left', 'paddingLeft'), pb.t + px('padding-top', 'paddingTop'),
+        pb.r - px('padding-right', 'paddingRight'), pb.b - px('padding-bottom', 'paddingBottom'));
     } else if (box === 'border-box') {
       r = fromDOMRect(el.getBoundingClientRect());
     }
@@ -208,16 +238,23 @@
 
   // `clip-path: inset(...)` as a clip rectangle on the element's border box
   // (other shapes are not clipped).
-  function insetClip(el, value) {
-    const m = /^inset\(([^)]*)\)/.exec(value || '');
-    if (!m) return null;
+  function insetClip(el, value, inset) {
+    // Share only the parsed CSS tokens, never a resolved box. Two elements
+    // can use the same inset percentages with different sizes and positions.
+    let sides = inset && inset.text === value ? inset.sides : null;
+    if (!sides) {
+      const m = /^inset\(([^)]*)\)/.exec(value);
+      if (!m) return null;
+      const parts = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/).filter(Boolean);
+      if (!parts.length) return null;
+      const t = parts[0], r = parts[1] || t;
+      sides = { t, r, b: parts[2] || t, l: parts[3] || r };
+      if (inset) { inset.text = value; inset.sides = sides; }
+    }
     const br = el.getBoundingClientRect();
     const w = br.width, h = br.height;
-    const vals = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/).filter(Boolean).slice(0, 4).map((v) => (/%$/.test(v) ? (parseFloat(v) / 100) : parseFloat(v)) * (/%$/.test(v) ? 1 : 1) + (/%$/.test(v) ? 'pct' : 'px'));
-    if (!vals.length) return null;
-    const num = (v, of) => (v.endsWith('pct') ? parseFloat(v) * of : parseFloat(v));
-    const [t, r, b, l] = [vals[0], vals[1] || vals[0], vals[2] || vals[0], vals[3] || vals[1] || vals[0]];
-    return mk(br.left + num(l, w), br.top + num(t, h), br.right - num(r, w), br.bottom - num(b, h));
+    const num = (v, of) => v.endsWith('%') ? (parseFloat(v) / 100) * of : parseFloat(v);
+    return mk(br.left + num(sides.l, w), br.top + num(sides.t, h), br.right - num(sides.r, w), br.bottom - num(sides.b, h));
   }
 
   // Grow a clip rectangle by a margin ('%' of the rectangle's own size).
@@ -241,25 +278,26 @@
     return mk(0, 0, (de && de.clientWidth) || g.innerWidth, (de && de.clientHeight) || g.innerHeight);
   };
 
+  const noIntersection = () => ({ tr: emptyRect(), trRaw: emptyRect(), ir: emptyRect(), rb: emptyRect(), intersecting: false, rendered: false });
+
   // Compute the intersection of one target with the observer's root.
   // Returns { tr, ir, rb, intersecting, rendered } in the target document's
   // client coordinates (rb is null when the root bounds are not exposed).
-  function compute(io, target) {
+  function compute(io, target, inset) {
     const st = io[S];
-    const none = { tr: emptyRect(), trRaw: emptyRect(), ir: emptyRect(), rb: emptyRect(), intersecting: false, rendered: false };
-    if (!target.isConnected) return none;
+    if (!target.isConnected) return noIntersection();
     const root = st.root;
     const rootIsDoc = root !== null && isDocumentNode(root);
     const rootEl = root !== null && !rootIsDoc ? root : null;
-    if (rootEl && !rootEl.isConnected) return none;
+    if (rootEl && !rootEl.isConnected) return noIntersection();
     const first = target.getClientRects();
     const r0 = target.getBoundingClientRect();
-    if (first.length === 0 && r0.width === 0 && r0.height === 0) return none;
+    if (first.length === 0 && r0.width === 0 && r0.height === 0) return noIntersection();
     const tr = fromDOMRect(r0);
     const trRaw = { l: r0.left, t: r0.top, r: r0.right, b: r0.bottom };
     const targetDoc = docOf(target);
     if (rootEl && rootEl === target) return { tr, trRaw, ir: emptyRect(), rb: emptyRect(), intersecting: false, rendered: true };
-    let ir = Object.assign({}, tr);
+    let ir = tr;
     let ox = 0, oy = 0, ss = 1, st2 = 1; // target document -> current document: p * (ss, st2) + (ox, oy)
     let cur = target;
     let doc = targetDoc;
@@ -270,22 +308,32 @@
     for (let hops = 0; hops < 32; hops++) {
       // Walk the containing block chain inside `doc`.
       for (let guard = 0; guard < 4096; guard++) {
-        const cs = csOf(cur);
-        const cp = cs && insetClip(cur, cs.clipPath);
-        if (cp) { ir = intersect(ir, cp); if (!ir) break; }
+        const cs = styleFor(cur);
+        const path = cs === nativeStyle ? N.computedValue(cur, 'clip-path') : cs && cs.clipPath;
+        if (path && path !== 'none') {
+          const cp = insetClip(cur, path, cs === nativeStyle ? inset : null);
+          if (cp) { ir = intersect(ir, cp); if (!ir) break; }
+        }
         const parent = containingParent(cur, cs);
         if (!parent) break;
-        const pcs = csOf(parent);
+        const pcs = styleFor(parent);
         if (parent === rootEl) {
           reachedRoot = true;
           break;
         }
-        if (pcs && pcs.display !== 'contents') {
-          const cx = clipsAxis(pcs.overflowX), cy = clipsAxis(pcs.overflowY);
-          const paintContain = /\b(paint|strict|content)\b/.test(pcs.contain || '');
-          if (cx || cy || paintContain) {
+        const native = pcs === nativeStyle;
+        if (pcs && (native || pcs.display !== 'contents')) {
+          // Native CSSOM serializes the same axes as one keyword if equal,
+          // otherwise as two space-separated keywords, x before y.
+          const overflow = native && N.computedValue(parent, 'overflow');
+          const cx = native ? overflow && overflow !== 'visible' && !overflow.startsWith('visible ') : clipsAxis(pcs.overflowX);
+          const cy = native ? overflow && overflow !== 'visible' && !overflow.endsWith(' visible') : clipsAxis(pcs.overflowY);
+          const contain = native ? N.computedValue(parent, 'contain') : pcs.contain;
+          const paintContain = contain && contain !== 'none' && /\b(paint|strict|content)\b/.test(contain);
+          if ((cx || cy || paintContain) && (!native || N.computedValue(parent, 'display') !== 'contents')) {
             let pb = paintContain ? paddingBox(parent) : clipEdge(parent, pcs);
-            if (scrollM && marginsOk && (scrollsAxis(pcs.overflowX) || scrollsAxis(pcs.overflowY))) pb = growBy(pb, scrollM);
+            if (scrollM && marginsOk && (scrollsAxis(styleValue(parent, pcs, 'overflow-x', 'overflowX'))
+                || scrollsAxis(styleValue(parent, pcs, 'overflow-y', 'overflowY')))) pb = growBy(pb, scrollM);
             const clip = { l: cx || paintContain ? pb.l : -Infinity, r: cx || paintContain ? pb.r : Infinity, t: cy || paintContain ? pb.t : -Infinity, b: cy || paintContain ? pb.b : Infinity };
             ir = intersect(ir, clip);
             if (!ir) break;
@@ -298,8 +346,6 @@
       // Out of the chain: the document's viewport clips (a document root's
       // rectangle, or an ancestor of a frame boundary).
       if (rootEl && docOf(rootEl) === doc) { ir = null; break; }
-      let vp = viewportRect(doc);
-      if (scrollM && marginsOk) vp = growBy(vp, scrollM);
       if (rootIsDoc && root === doc) { reachedRoot = true; break; }
       const fe = frameElementOf(doc);
       if (!fe) {
@@ -310,6 +356,8 @@
         break;
       }
       // Clip to this frame's viewport, then continue in the parent document.
+      let vp = viewportRect(doc);
+      if (scrollM && marginsOk) vp = growBy(vp, scrollM);
       ir = intersect(ir, vp);
       if (!ir) break;
       const fr = fe.getBoundingClientRect();
@@ -337,8 +385,9 @@
     // exposed across origins).
     let rb = null, base = null;
     if (rootEl) {
-      const pcs = csOf(rootEl);
-      const clips = pcs && (clipsAxis(pcs.overflowX) || clipsAxis(pcs.overflowY) || /\b(paint|strict|content)\b/.test(pcs.contain || ''));
+      const pcs = styleFor(rootEl);
+      const clips = pcs && ((pcs === nativeStyle ? clipsAxis(N.computedValue(rootEl, 'overflow')) : clipsAxis(pcs.overflowX) || clipsAxis(pcs.overflowY))
+        || /\b(paint|strict|content)\b/.test(styleValue(rootEl, pcs, 'contain') || ''));
       base = clips ? paddingBox(rootEl) : fromDOMRect(rootEl.getBoundingClientRect());
       rb = base;
     } else if (rootIsDoc) {
@@ -363,7 +412,8 @@
     }
     if (scrollM && !rootEl && (rootIsDoc || reachedRoot) && !crossOrigin) {
       const b = base || viewportRect(doc);
-      clipR = growBy(growBy(b, scrollM), marginActive(st.margin) && rb ? st.margin : [{ v: 0 }, { v: 0 }, { v: 0 }, { v: 0 }]);
+      clipR = growBy(b, scrollM);
+      if (rb && marginActive(st.margin)) clipR = growBy(clipR, st.margin);
     }
     if (!reachedRoot) ir = null;
     else if (ir) ir = intersect(ir, clipR);
@@ -497,6 +547,7 @@
 
   function checkIntersections(time) {
     const fire = [];
+    const inset = { text: null, sides: null };
     let wait = false, poll = false;
     // A frame's position in its ancestors, and what its ancestors scroll or
     // clip, change without this realm's document changing: look again every
@@ -518,7 +569,7 @@
       for (const [target, prev] of st.targets) {
         if (!target.isConnected && prev.index === -1) continue;
         if (target.ownerDocument !== g.document) poll = true;
-        const res = compute(io, target);
+        const res = compute(io, target, inset);
         const tr = res.tr;
         const ir = res.intersecting ? res.ir : emptyRect();
         const area = (tr.r - tr.l) * (tr.b - tr.t);
