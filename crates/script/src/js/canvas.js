@@ -554,9 +554,15 @@
     pendingFlush.add(s);
     if (!flushQueued) { flushQueued = true; queueMicrotask(flushCanvases); }
   }
+  // A canvas whose document is gone (its frame was removed or navigated
+  // away) is no longer a node of any live document: it is not connected,
+  // and presenting it is skipped instead of throwing from a microtask.
+  function ownerConnected(owner) {
+    try { return owner.isConnected; } catch (e) { return false; }
+  }
   function flushCanvases() {
     flushQueued = false;
-    for (const s of pendingFlush) if (s.owner.isConnected) {
+    for (const s of pendingFlush) if (ownerConnected(s.owner)) {
       N.canvasPresent(s.id, s.owner, s.colorSpace);
       if (s.mode === 'webgl') N.webglSurfacePresented(s);
     }

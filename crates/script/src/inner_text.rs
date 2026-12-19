@@ -302,7 +302,7 @@ impl Collector<'_> {
             None => self.before_in_word,
         };
         let text = apply_transform(text, transform, lang, in_word);
-        let collapse_spaces = matches!(ws, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine);
+        let collapse_spaces = matches!(ws, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine | WhiteSpace::PreLineNowrap);
         let collapse_newlines = matches!(ws, WhiteSpace::Normal | WhiteSpace::Nowrap);
         for c in text.chars() {
             let c = if c == '\r' { '\n' } else { c };

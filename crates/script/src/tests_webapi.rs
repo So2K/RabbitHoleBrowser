@@ -2772,6 +2772,25 @@ fn web_crypto_digest_hmac_aes_pbkdf2() {
     );
 }
 
+/// Presenting a dirty canvas happens in a microtask. A canvas that is no
+/// longer a node of a live document (its frame went away) must be treated
+/// as disconnected there, never turn the job into an uncaught error.
+#[test]
+fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=4 height=4></canvas></body></html>",
+        r#"
+        const dead = document.createElement('canvas');
+        Object.defineProperty(dead, 'isConnected', { get() { throw new TypeError('Illegal invocation: isConnected called on a non-Node'); } });
+        dead.getContext('2d').fillRect(0, 0, 1, 1);
+        const live = document.getElementById('c');
+        live.getContext('2d').fillRect(0, 0, 1, 1);
+        Promise.resolve().then(() => 0).then(() => 0).then(() => console.log('done', live.getContext('2d').getImageData(0, 0, 1, 1).data[3]));
+        "#,
+    );
+    assert_eq!(out, ["done 255"]);
+}
+
 #[test]
 fn canvas_2d_rasterizes_and_encodes() {
     let out = logs_of(
@@ -5726,4 +5745,122 @@ fn offset_shorthand_expands_and_serializes() {
         out,
         "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto|#,,,,|#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
     );
+}
+
+#[test]
+fn cssom_sheet_api_arguments_identity_and_detach() {
+    let out = logs_of(
+        "<html><head><style id=s>#a { color: red } @media all { #b { color: blue } }</style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        let threw = [];
+        try { sheet.insertRule(); } catch (e) { threw.push(e.name); }
+        try { sheet.deleteRule(); } catch (e) { threw.push(e.name); }
+        console.log(threw.join(','), sheet.cssRules.length, sheet.cssRules === sheet.cssRules, sheet.rules === sheet.cssRules);
+        sheet.addRule();
+        console.log(sheet.cssRules[2].cssText);
+        const old = sheet.cssRules[0], oldMedia = sheet.cssRules[1];
+        const c = new CSSStyleSheet();
+        c.replaceSync('.x { color: red } @media all { .y { color: blue } }');
+        const x = c.cssRules[0], m = c.cssRules[1];
+        c.replaceSync('');
+        console.log(x.parentStyleSheet === null, m.parentStyleSheet === null, m.cssRules[0].parentStyleSheet === null);
+        sheet.deleteRule(0);
+        console.log(old.parentStyleSheet === null, oldMedia.parentStyleSheet === sheet);
+        console.log(CSS.escape('-'), CSS.escape('-0a'), CSS.escape('0a'), CSS.escape('a b'));
+        try { CSS.escape(); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["TypeError,TypeError 2 true true", "undefined { }", "true true true", "true true", "\\- -\\30 a \\30 a a\\ b", "TypeError"]);
+}
+
+#[test]
+fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
+    let out = logs_of(
+        "<html><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        const cases = [
+          'overflow-x: scroll; overflow-y: hidden;',
+          'overflow-x: scroll; overflow-y: scroll;',
+          'outline-width: 2px; outline-style: dotted; outline-color: blue;',
+          'list-style-type: circle; list-style-position: inside; list-style-image: none;',
+          'list-style-type: lower-alpha;',
+        ];
+        for (const c of cases) { d.style.cssText = c; console.log(d.style.cssText); }
+        d.style.cssText = 'overflow-x: scroll; overflow-y: hidden;';
+        console.log(d.style.getPropertyValue('overflow'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "overflow: scroll hidden;",
+            "overflow: scroll;",
+            "outline: 2px dotted blue;",
+            "list-style: inside circle;",
+            "list-style-type: lower-alpha;",
+            "scroll hidden",
+        ]
+    );
+}
+
+#[test]
+fn computed_style_is_read_only() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const cs = getComputedStyle(document.body);
+        const names = [];
+        for (const f of [() => { cs.color = 'blue'; }, () => cs.setProperty('color', 'blue'), () => cs.removeProperty('color')]) {
+          try { f(); names.push('none'); } catch (e) { names.push(e.name); }
+        }
+        console.log(names.join(','), cs.parentRule);
+        "#,
+    );
+    assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
+}
+
+#[test]
+fn style_declarations_are_iterable_and_page_rules_serialize() {
+    let out = logs_of(
+        "<html><head><style id=s>@page :left { } @font-face { }</style></head><body><div id=t style='color: red; width: 5px'></div></body></html>",
+        r#"
+        const names = [...document.getElementById('t').style];
+        const cs = [...getComputedStyle(document.body)].length > 10;
+        const sheet = document.getElementById('s').sheet;
+        console.log(names.join(','), cs, sheet.cssRules[0].cssText, sheet.cssRules[1].cssText);
+        const page = sheet.cssRules[0];
+        page.selectorText = 'named:First';
+        console.log(page.selectorText);
+        page.selectorText = 'named :first';
+        console.log(page.selectorText);
+        const rule = (sel) => { sheet.insertRule(sel + ' { }', 0); const r = sheet.cssRules[0]; return r.selectorText; };
+        console.log(rule('a:after'), rule('p:first-line'));
+        document.adoptedStyleSheets = [];
+        try { document.adoptedStyleSheets.push(sheet); console.log('pushed'); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
+}
+
+#[test]
+fn typed_om_color_values() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const c = new CSSRGB(0.5, CSS.number(73), CSS.percent(91));
+        console.log(c.r.value, c.r.unit, c.g.unit, c.alpha.value, c.alpha.unit, c instanceof CSSColorValue, c.constructor.name);
+        let err = [];
+        for (const f of [() => new CSSRGB(CSS.deg(1), 0, 0), () => new CSSHSL(CSS.deg(0), CSS.number(1), 0), () => new CSSLab(CSS.px(1), 0, 0)]) {
+          try { f(); err.push('none'); } catch (e) { err.push(e.name); }
+        }
+        console.log(err.join(','));
+        const h = new CSSHSL(180, 0.5, 0.5);
+        console.log(h.h.value, h.h.unit, h.s.value);
+        const p = CSSColorValue.parse('hsl(195, 100%, 50%)');
+        console.log(p.constructor.name, p.h.value, p.h.unit, p.s.value);
+        "#,
+    );
+    assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
 }

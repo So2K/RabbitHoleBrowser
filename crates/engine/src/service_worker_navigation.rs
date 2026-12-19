@@ -53,6 +53,7 @@ impl HostEnv for NavigationEnv<'_> {
     fn confirm(&mut self, _: &str) -> bool { false }
     fn prompt(&mut self, _: &str, _: &str) -> Option<String> { None }
     fn user_agent(&self) -> String { self.engine.loader.fetcher.user_agent.clone() }
+    fn accept_language(&self) -> String { self.engine.loader.fetcher.accept_language.clone() }
     fn title_changed(&mut self, _: &str) {}
     fn now_ms(&self) -> f64 { self.engine.start.elapsed().as_secs_f64() * 1000.0 }
     fn random_bytes(&mut self, bytes: &mut [u8]) -> std::io::Result<()> { crate::scripting::fill_random(bytes) }
