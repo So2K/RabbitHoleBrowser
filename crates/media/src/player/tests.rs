@@ -814,3 +814,46 @@ fn a_terminal_file_failure_prevents_restarting_the_sink() {
     p.play();
     assert!(!shared.ctl().playing);
 }
+
+#[test]
+fn queued_audio_does_not_finish_a_paused_video_seek_without_a_picture() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Ready;
+    shared.ctl().audio_clock = true;
+    p.seek(3.0);
+    shared.ctl().seek.take();
+    let gen = shared.seek_gen.load(Ordering::SeqCst);
+    let mut pushed = false;
+    let pcm = Pcm { rate: 8000, channels: 1, samples: vec![0.0; 16000] };
+    push_file_pcm(&shared, gen, 3.0, pcm, 3.0, &mut pushed);
+    assert!(pushed && shared.sink.buffered_secs() > AHEAD);
+    shared.allow_leading_audio(gen);
+    assert!(p.status().seeking);
+    assert_eq!(p.time(), 3.0);
+    shared.start_file_clock(gen);
+    assert!(!p.status().seeking);
+    assert_eq!(p.status().seek_serial, 1);
+    assert_eq!(p.frames_played(), 0);
+}
+
+#[test]
+fn paused_audio_read_ahead_is_bounded_and_preserves_packet_order() {
+    use symphonia::core::units::{Duration as PacketDuration, Timestamp};
+    let packet = |id, size| Packet::new(id, Timestamp::ZERO, PacketDuration::ZERO, vec![0; size]);
+    let mut held = PausedAudio::default();
+    held.push(packet(1, 1024 * 1024));
+    assert!(!held.can_buffer());
+    assert_eq!(held.pop().unwrap().track_id, 1);
+    for id in 0..1024 {
+        assert!(held.can_buffer());
+        held.push(packet(id, 1));
+    }
+    assert!(!held.can_buffer());
+    for id in 0..1024 {
+        assert_eq!(held.pop().unwrap().track_id, id);
+    }
+    assert!(held.pop().is_none());
+    assert_eq!(held.bytes, 0);
+}

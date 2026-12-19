@@ -24,6 +24,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
+use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase};
 
 /// Where the media data comes from.
@@ -272,13 +273,25 @@ impl Shared {
     }
 
     fn start_file_clock(&self, gen: u64) {
+        self.start_file_clock_locked(&mut self.ctl(), gen);
+    }
+
+    fn allow_leading_audio(&self, gen: u64) {
         let mut c = self.ctl();
+        // A paused seek still needs a picture. Starting a paused sink
+        // would neither make room for audio nor complete that seek.
+        if c.playing && self.sink.buffered_secs() > AHEAD {
+            self.start_file_clock_locked(&mut c, gen);
+        }
+    }
+
+    fn start_file_clock_locked(&self, c: &mut Control, gen: u64) {
         if c.file_video != FileVideo::Waiting || self.seek_gen.load(Ordering::SeqCst) != gen || self.stop.load(Ordering::SeqCst) {
             return;
         }
         c.file_video = FileVideo::Ready;
         if c.seek.is_none() && (!c.audio_clock || self.sink.buffered_secs() > 0.0 || self.sink.drained()) {
-            self.finish_file_seek(&c);
+            self.finish_file_seek(c);
         }
         c.wall_at = Instant::now();
         self.sink.set_playing(c.playing);
@@ -564,6 +577,33 @@ fn file_seek_target(time: Time, audio_id: Option<u32>, video_id: Option<u32>, tb
     SeekTo::Time { time, track_id: audio_id }
 }
 
+/// With widely spaced pictures the next video packet can be beyond the
+/// decoded audio high-water mark. While paused, read ahead for that
+/// picture without losing audio or expanding the PCM queue. Stop before
+/// the next read once either limit is reached (plus at most one packet).
+#[derive(Default)]
+struct PausedAudio {
+    packets: VecDeque<Packet>,
+    bytes: usize,
+}
+
+impl PausedAudio {
+    fn can_buffer(&self) -> bool {
+        self.bytes < 1024 * 1024 && self.packets.len() < 1024
+    }
+
+    fn push(&mut self, packet: Packet) {
+        self.bytes += packet.data.len();
+        self.packets.push_back(packet);
+    }
+
+    fn pop(&mut self) -> Option<Packet> {
+        let packet = self.packets.pop_front()?;
+        self.bytes -= packet.data.len();
+        Some(packet)
+    }
+}
+
 fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: bool) {
     *shared.source.lock().unwrap_or_else(|e| e.into_inner()) = Some(src.clone());
     let mut hint = Hint::new();
@@ -682,6 +722,8 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         }
     }
     let mut eof = false;
+    let mut held = PausedAudio::default();
+    let mut audio_end_sent = false;
     let mut video_end_sent = false;
     let mut trim_from = 0.0f64;
     let mut pushed_since_seek = false;
@@ -729,11 +771,19 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             }
             trim_from = t;
             eof = false;
+            held = PausedAudio::default();
+            audio_end_sent = false;
             video_end_sent = false;
             pushed_since_seek = false;
             if decoder.is_none() {
                 finish_file_input(shared, gen, false);
             }
+        }
+        // Drain the video decoder at EOF even if the remaining audio
+        // packets have to wait for playback to resume.
+        if eof && held.packets.is_empty() && !audio_end_sent {
+            finish_file_input(shared, gen, true);
+            audio_end_sent = true;
         }
         if eof && !video_end_sent {
             if duration.is_nan() {
@@ -758,18 +808,26 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             shared.nap(50);
             continue;
         }
-        if eof {
+        if eof && held.packets.is_empty() {
             if shared.sink.drained() && shared.ctl().playing {
                 end_playback(shared, duration);
             }
             shared.nap(30);
             continue;
         }
-        if shared.sink.buffered_secs() > AHEAD && pushed_since_seek {
-            shared.nap(20);
-            continue;
+        let full = pushed_since_seek && shared.sink.buffered_secs() > AHEAD;
+        if full {
+            let read_for_video = !eof && held.can_buffer() && {
+                let c = shared.ctl();
+                !c.playing && c.file_video == FileVideo::Waiting
+            };
+            if !read_for_video {
+                shared.nap(20);
+                continue;
+            }
         }
-        match format.next_packet() {
+        let packet = if full { None } else { held.pop() };
+        match packet.map_or_else(|| format.next_packet(), |p| Ok(Some(p))) {
             Ok(Some(p)) => {
                 failures = 0;
                 if Some(p.track_id) == video_id {
@@ -799,6 +857,10 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                     continue;
                 }
                 let Some(dec) = decoder.as_mut() else { continue };
+                if full {
+                    held.push(p);
+                    continue;
+                }
                 match dec.decode_at(&p.data, pts) {
                     Ok((pts, pcm)) => {
                         push_file_pcm(shared, gen, pts, pcm, trim_from, &mut pushed_since_seek);
@@ -815,7 +877,6 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             Ok(None) => {
                 eof = true;
                 dirty = true;
-                finish_file_input(shared, gen, true);
             }
             Err(symphonia::core::errors::Error::ResetRequired) => {
                 if let Some(a) = audio.and_then(|t| t.codec_params.as_ref()?.audio()) {
@@ -843,7 +904,6 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 if e.kind() == std::io::ErrorKind::UnexpectedEof {
                     eof = true;
                     dirty = true;
-                    finish_file_input(shared, gen, true);
                     continue;
                 }
                 if let Some(err) = src.error() {
@@ -851,7 +911,6 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                     return;
                 }
                 eof = true;
-                finish_file_input(shared, gen, true);
             }
             Err(e) => {
                 failures += 1;
@@ -1296,7 +1355,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         frame_bytes.set(queue.iter().map(|f| f.rgba.len()).sum());
         let hold = if presented && !playing {
             1
-        } else if direct_av1 && playing {
+        } else if direct_av1 && playing && queue.len() >= 2 && worker.is_some() {
             file_av1::lookahead(&queue, peak)
         } else {
             4
@@ -1317,8 +1376,8 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                     if !queue.is_empty() {
                         prefill = false;
                     }
-                    if !presented && shared.sink.buffered_secs() > AHEAD {
-                        shared.start_file_clock(gen);
+                    if !presented {
+                        shared.allow_leading_audio(gen);
                     }
                     None
                 }
