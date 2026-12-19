@@ -5656,7 +5656,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         }
         "list-style-type" => {
             if let Some(kw) = values::ident(c0) {
-                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Disc);
+                // An identifier that names no known counter style falls back to decimal.
+                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Decimal);
             } else if let [Token::String(_)] = c0 {
                 style.list_style_type = ListStyleType::Disc;
             }
