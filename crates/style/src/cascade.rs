@@ -2989,6 +2989,18 @@ pub fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
     Some(m)
 }
 
+/// A non-negative CSS length with a unit, from the `width` / `height`
+/// attribute of an `<svg>` (`1em`, `2rem`, `10mm`, ...): the CSS text, or
+/// `None` for a unitless number, a percentage or anything else.
+fn svg_length_attr(v: &str) -> Option<String> {
+    let v = v.trim();
+    let unit_at = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+    let (num, unit) = v.split_at(unit_at);
+    let n: f32 = num.parse().ok().filter(|n: &f32| n.is_finite() && *n >= 0.0)?;
+    let unit = unit.to_ascii_lowercase();
+    matches!(unit.as_str(), "em" | "rem" | "ex" | "ch" | "pt" | "pc" | "mm" | "cm" | "in" | "q" | "vw" | "vh" | "vmin" | "vmax").then(|| format!("{n}{unit}"))
+}
+
 /// The presentation attributes of an SVG element as declarations.
 fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
     // (Geometry attributes, which differ from element to element, are not
@@ -3042,6 +3054,9 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         // A canvas's width/height attributes set its bitmap (natural) size,
         // not its CSS size (HTML §15.4.3 maps them only for the others).
         "img" | "td" | "th" | "table" | "iframe" | "video" | "embed" | "object" | "hr" | "col" | "colgroup" | "svg" | "input" | "select" => {
+            // The `width` / `height` of an `<svg>` are lengths (SVG 2 §8.2),
+            // not HTML dimension values: `1em` is a font-relative size.
+            let dim = |v: &str| if tag == "svg" { svg_length_attr(v).or_else(|| dim(v)) } else { dim(v) };
             if let Some(w) = el.attr("width").and_then(dim) {
                 css.push_str(&format!("width:{w};"));
             }

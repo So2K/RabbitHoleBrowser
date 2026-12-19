@@ -24,3 +24,24 @@ fn svg_with_only_viewbox_fills_container() {
     let sized = rect("sized");
     assert!((sized.w - 16.0).abs() < 0.5 && (sized.h - 16.0).abs() < 0.5, "{sized:?}");
 }
+
+/// `width` / `height` attributes of an inline `<svg>` with a unit are CSS
+/// lengths: `1em` follows the element's font size (it rendered at twice
+/// the size, its small-image raster scale).
+#[test]
+fn svg_size_attributes_accept_font_relative_units() {
+    let html = r#"<html><body style="margin:0;font-size:14px">
+        <svg id="em" width="1em" height="1em" viewBox="0 0 24 24" style="font-size:20px"><rect width="24" height="24"/></svg>
+        <svg id="rem" width="2rem" height="1.5rem" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>
+        <svg id="width_only" width="3em" viewBox="0 0 24 12" style="font-size:10px"><rect width="24" height="12"/></svg>
+        </body></html>"#;
+    let mut engine = Engine::new_bundled_fonts_only();
+    let page = engine.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    let rect = |id: &str| page.rect_of(page.doc.element_by_id(id).unwrap()).unwrap();
+    let em = rect("em");
+    assert!((em.w - 20.0).abs() < 0.5 && (em.h - 20.0).abs() < 0.5, "{em:?}");
+    let rem = rect("rem");
+    assert!((rem.w - 32.0).abs() < 0.5 && (rem.h - 24.0).abs() < 0.5, "{rem:?}");
+    let wo = rect("width_only");
+    assert!((wo.w - 30.0).abs() < 0.5 && (wo.h - 15.0).abs() < 0.5, "{wo:?}");
+}
