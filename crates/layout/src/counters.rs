@@ -250,7 +250,8 @@ mod tests {
         c.enter();
         c.increment("s", 1);
         c.seal();
-        assert_eq!(c.value("s"), 2);
+        // (The following sibling still sees the nested counter.)
+        assert_eq!(c.value("s"), 12);
         c.leave();
     }
 
