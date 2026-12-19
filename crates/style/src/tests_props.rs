@@ -1755,6 +1755,9 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
     assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("block math")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("math block")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("inline math")).as_deref(), Some("inline"));
 }
 
 #[test]

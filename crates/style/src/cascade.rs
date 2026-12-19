@@ -4311,6 +4311,12 @@ pub fn display_specified(tokens: &[Token]) -> Option<String> {
             return Some(k);
         }
     }
+    // `block math` computes to a plain block but stays a two-keyword value
+    // when serialized as specified (it has no single-keyword form).
+    if spec.text.is_none() && spec.display == Display::Block && comps.len() == 2
+        && comps.iter().any(|c| values::ident(c).as_deref() == Some("math")) {
+        return Some("block math".to_string());
+    }
     Some(spec.text.unwrap_or_else(|| spec.display.keyword()).to_string())
 }
 

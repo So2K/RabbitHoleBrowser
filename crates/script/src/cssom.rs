@@ -925,6 +925,7 @@ fn wrap_specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                     return None;
                 }
             }
+            "discard" | "preserve-spaces" if collapse.is_none() && name == "white-space-collapse" => collapse = Some(word.as_str()),
             "collapse" | "preserve" | "preserve-breaks" | "break-spaces" if collapse.is_none() && matches!(name, "white-space" | "white-space-collapse") => {
                 collapse = Some(word.as_str())
             }
@@ -1015,6 +1016,14 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        // CSS Layout API: `layout(<ident>)` is kept as written (it computes as
+        // the default display; `layout()` and extra arguments are invalid).
+        let significant: Vec<&Token> = tokens.iter().filter(|t| **t != Token::Whitespace).collect();
+        if let [Token::Function(f), Token::Ident(n), Token::CloseParen] = significant.as_slice() {
+            if f.eq_ignore_ascii_case("layout") {
+                return Some(format!("layout({n})"));
+            }
         }
         return rabbithole_style::cascade::display_specified(tokens);
     }
