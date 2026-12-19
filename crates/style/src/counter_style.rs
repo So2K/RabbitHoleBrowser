@@ -64,6 +64,11 @@ fn symbol(c: &[Token]) -> Option<String> {
 fn integer(c: &[Token]) -> Option<i64> {
     match c {
         [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i64),
+        // A math function resolves to a number, rounded to an integer.
+        [Token::Function(_), ..] => {
+            let v = crate::values::math(c, crate::color_calc::Ty::NUMBER)?;
+            (!v.is_nan()).then(|| v.round() as i64)
+        }
         _ => None,
     }
 }
@@ -690,6 +695,31 @@ mod tests {
     fn undefined_name_falls_back_to_decimal() {
         assert_eq!(t("no-such-style", 12), "12");
         assert_eq!(marker_text("no-such-style", 2, &HashMap::new()), ("2. ".to_string(), false));
+    }
+
+    #[test]
+    fn names_are_case_sensitive_except_predefined() {
+        let mut m = CounterStyles::new();
+        for (name, css) in [
+            ("decimal-leading-zero", "system: extends decimal; pad: 3 '0';"),
+            ("custom-style", "system: cyclic; symbols: \\2023;"),
+            ("a", "system: extends HiRaGaNa;"),
+            ("b", "system: extends Decimal-leading-ZERO;"),
+            ("c", "system: extends custom-style;"),
+            ("d", "system: extends Custom-Style;"),
+        ] {
+            let decls = rabbithole_css::parse_declaration_list(css);
+            m.insert(name.into(), Rc::new(parse_rule(name, &decls).expect("valid")));
+        }
+        let t = |n: &str| counter_text(n, 1, &m);
+        assert_eq!(t("Hiragana"), "あ");
+        assert_eq!(t("Decimal-Leading-Zero"), "001");
+        assert_eq!(t("custom-style"), "\u{2023}");
+        assert_eq!(t("Custom-Style"), "1");
+        assert_eq!(t("a"), "あ");
+        assert_eq!(t("b"), "001");
+        assert_eq!(t("c"), "\u{2023}");
+        assert_eq!(t("d"), "1");
     }
 
     #[test]

@@ -3260,6 +3260,7 @@ impl<'a> Layouter<'a> {
             .node
             .and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::Marker))
             .unwrap_or_else(|| b.style.clone());
+        let text: std::rc::Rc<str> = std::rc::Rc::from(self.expand_marker_tabs(&style, &text).as_str());
         let font = self.font_for(&style);
         let size = style.font_size;
         let width = self.measurer.width(font, size, &text);

@@ -1916,7 +1916,7 @@ impl Builder<'_> {
                 let system = parts.next().unwrap_or("symbolic");
                 let symbols: Vec<String> = parts.map(str::to_string).collect();
                 let body = rabbithole_style::counter_style::symbols_text(system, &symbols, number).unwrap_or_default();
-                (format!("{body}."), false)
+                (body, false)
             }
             ListStyleType::Named => rabbithole_style::counter_style::marker_text(style.list_style_name().map_or("decimal", |n| &**n), number, authored),
             other => rabbithole_style::counter_style::marker_text(other.css_name(), number, authored),

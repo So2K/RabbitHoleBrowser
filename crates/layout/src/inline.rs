@@ -504,6 +504,27 @@ impl<'a> Layouter<'a> {
         (next - pos).max(0.0)
     }
 
+    /// A marker's text with its tabs replaced by the spaces that reach the
+    /// next tab stop of the marker's `tab-size`.
+    pub(crate) fn expand_marker_tabs(&mut self, style: &ComputedStyle, text: &str) -> String {
+        if !text.contains('\t') {
+            return text.to_string();
+        }
+        let font = self.font_for(style);
+        let space = self.measurer.space_width(font, style.font_size).max(0.01);
+        let mut out = String::new();
+        for ch in text.chars() {
+            if ch == '\t' {
+                let pos = self.measurer.width(font, style.font_size, &out);
+                let n = (self.tab_width(style, style, pos) / space).round().max(1.0) as usize;
+                out.extend(std::iter::repeat(' ').take(n));
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     /// Build (and cache) the measured pieces of an inline container.
     pub(crate) fn ensure_pieces(&mut self, b: &mut LayoutBox) {
         if b.pieces.is_some() {
@@ -818,7 +839,9 @@ impl<'a> Layouter<'a> {
         if let Some(mt) = &b.marker_text {
             if cstyle.list_style_position == ListStylePosition::Inside {
                 let font = self.font_for(&cstyle);
-                let text = if b.marker_raw { mt.to_string() } else { format!("{mt} ") };
+                let mstyle = b.node.and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::Marker)).unwrap_or_else(|| cstyle.clone());
+                let mt = self.expand_marker_tabs(&mstyle, mt);
+                let text = if b.marker_raw { mt } else { format!("{mt} ") };
                 let width = self.measurer.width(font, cstyle.font_size, &text);
                 pieces.insert(
                     0,

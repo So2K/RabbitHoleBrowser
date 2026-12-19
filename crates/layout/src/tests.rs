@@ -2848,3 +2848,14 @@ fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
         assert_eq!(last_line("wrap", width), last_line("stable", width));
     }
 }
+
+#[test]
+fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
+    let html = "<ol><li>a<li>b</ol><p style='counter-increment:n calc(1 + 2)'></p>";
+    let fx = Fixture::new(html, "li{list-style-type:symbols(cyclic 'x' 'y')} p::before{content:counter(n)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("x"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
+}

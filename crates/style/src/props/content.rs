@@ -118,6 +118,11 @@ fn counter_name(name: &str) -> bool {
 fn counter_integer(c: &[Token]) -> Option<i32> {
     match c {
         [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
+        // A math function resolves to a number, rounded to an integer.
+        [Token::Function(_), ..] => {
+            let v = values::math(c, crate::color_calc::Ty::NUMBER)?;
+            (!v.is_nan()).then(|| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+        }
         _ => None,
     }
 }
