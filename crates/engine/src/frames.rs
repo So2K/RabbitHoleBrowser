@@ -217,6 +217,12 @@ struct LazyFrameNavigation {
 }
 
 type FrameResponse = Result<Loaded, String>;
+
+/// Whether a failed frame load was an HTTP error status with an empty body
+/// (as opposed to a network failure or a blocked response).
+fn is_http_status_error(error: &str) -> bool {
+    error.strip_prefix("fetch failed: HTTP ").is_some_and(|code| !code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
+}
 type FrameLoad = Box<dyn FnOnce(&Engine) -> FrameFetch>;
 
 enum FrameFetch {
@@ -2276,6 +2282,11 @@ impl Engine {
             }
         }
         if sandbox.opaque { result = Err("Opaque frame blocked".into()); }
+        // About:srcdoc only exists inside an iframe: a top-level context asked
+        // for it shows an error page with an opaque origin.
+        if page.frames.children[i].popup && matches!(&result, Ok(Loaded::Page(p)) if p.url.scheme == "about" && p.url.path == "srcdoc") {
+            result = Err("about:srcdoc cannot load in a top-level context".into());
+        }
         // An `<object>` whose document fails to load (or is an HTTP error)
         // keeps showing its fallback content (HTML §4.8.7).
         let script_only = page.frames.children[i].script_only;
@@ -2313,6 +2324,9 @@ impl Engine {
                 }
             }
             Ok(Loaded::Page(p)) => p,
+            // An HTTP error status with no body shows an empty error page that
+            // stays reachable from the embedder, like a 404 page with a body.
+            Err(e) if is_http_status_error(&e) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("about:blank").expect("about:blank"), vp),
             // A failed load shows an empty error document with an opaque
             // origin, which the embedder cannot reach (`contentDocument` is null).
             Err(_) => self.loader.load_html("<!doctype html><html><head></head><body></body></html>", Url::parse("data:text/html,").expect("data URL"), vp),

@@ -149,3 +149,11 @@ fn opener_is_replaceable_and_null_disowns() {
         return w2.opener === null && w2.name === '';
     })()"#);
 }
+
+#[test]
+fn popup_navigated_to_about_srcdoc_gets_an_opaque_error_page() {
+    let (engine, mut page) = load("<!doctype html><body></body>");
+    assert_js(&engine, &mut page, "window.w = window.open(); w.location = 'about:srcdoc'; true");
+    settle(&engine, &mut page);
+    assert_js(&engine, &mut page, "var blocked = false; try { w.origin; } catch (e) { blocked = e.name === 'SecurityError'; } blocked");
+}
