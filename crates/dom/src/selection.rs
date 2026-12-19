@@ -385,6 +385,37 @@ impl Document {
         out
     }
 
+    /// CSSOM View range geometry, in tree order. A selected element
+    /// contributes a border box only if its parent is not also selected.
+    /// Text contributes its own UTF-16 interval even inside such a box.
+    pub fn range_rect_nodes(&self, start: BoundaryPoint, end: BoundaryPoint) -> Vec<(NodeId, Option<std::ops::Range<usize>>)> {
+        let mut out = Vec::new();
+        if !self.is_connected(start.node) || !self.is_connected(end.node)
+            || self.tree_root(start.node) != self.tree_root(end.node)
+            || self.compare_points(start, end) == Ordering::Greater {
+            return out;
+        }
+        let at_boundary = |point: BoundaryPoint| {
+            self.children(point.node).nth(point.offset).or_else(|| self.following_skipping_children(point.node))
+        };
+        let mut cur = if self.text(start.node).is_some() { Some(start.node) } else { at_boundary(start) };
+        let stop = if self.text(end.node).is_some() { self.following_skipping_children(end.node) } else { at_boundary(end) };
+        let mut covered_until = None;
+        while let Some(n) = cur.filter(|&n| Some(n) != stop) {
+            if covered_until == Some(cur) { covered_until = None; }
+            if let Some(text) = self.text(n) {
+                let lo = if n == start.node { start.offset } else { 0 };
+                let hi = if n == end.node { end.offset } else { text.encode_utf16().count() };
+                out.push((n, Some(lo..hi)));
+            } else if covered_until.is_none() && self.element(n).is_some() && n != end.node && !self.is_ancestor(n, end.node) {
+                out.push((n, None));
+                covered_until = Some(self.following_skipping_children(n));
+            }
+            cur = self.following(n);
+        }
+        out
+    }
+
     /// The next node in tree order.
     fn following(&self, n: NodeId) -> Option<NodeId> {
         if let Some(c) = self.nodes[n].first_child {

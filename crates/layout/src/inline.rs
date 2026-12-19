@@ -38,7 +38,7 @@ pub(crate) fn line_rules(style: &ComputedStyle) -> lb::Rules {
             WordBreak::Manual => 4,
             _ => 0,
         },
-        cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH),
+        cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH | rabbithole_style::LANG_ZH_HANT),
         break_spaces: style.white_space.is_break_spaces(),
     }
 }
@@ -317,7 +317,7 @@ fn attaches_to_previous(c: char) -> bool {
 
 /// Does `c` continue the grapheme cluster of the character before it
 /// (combining marks, ZWJ, emoji modifiers, the Thai and Lao sara am)?
-fn extends_cluster(c: char) -> bool {
+pub(crate) fn extends_cluster(c: char) -> bool {
     attaches_to_previous(c) || matches!(c as u32, 0x0E33 | 0x0EB3 | 0x200D | 0x1F3FB..=0x1F3FF) || matches!(lb::class(c), lb::Lb::CM | lb::Lb::ZWJ)
 }
 
@@ -1674,6 +1674,14 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             guard += 1;
             if self.done {
                 return;
+            }
+            // An opening mark that moves to a new line is no longer
+            // adjacent to the previous glyph. Re-measure it before fitting.
+            if !self.cur.has_content && self.style(item).font_features.as_ref().and_then(|f| f.punctuation_trim).is_some_and(|(a, b)| a != b) {
+                let style = self.style(item).clone();
+                let font = self.lay.run_font(&style, true);
+                width = self.lay.measurer.width(font, style.font_size, &text)
+                    + style.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&text) as f32;
             }
             if tab {
                 let pos = self.cur.x + self.pending_w() - self.cur.left + self.line_start_offset();
@@ -3188,7 +3196,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 PFKind::Text { item, .. } if last_text.is_some_and(|l| l.0 == *item) => last_text.unwrap().1,
                 PFKind::Text { item, .. } => {
                     let style = self.style(*item).clone();
-                    let tm = self.lay.text_metrics(&style);
+                    let mut tm = self.lay.text_metrics(&style);
+                    if fms.is_empty() && style.font_features.as_ref().is_some_and(|f| f.punctuation_trim.is_some()) {
+                        tm.font = self.lay.run_font(&style, true);
+                    }
                     // The raise of the text's alphabetic baseline above the
                     // line's (CSS 2.1 §10.8.1; `text-*` against the block's
                     // strut). In vertical-lr the line's over side is the

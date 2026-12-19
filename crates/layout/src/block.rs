@@ -164,7 +164,7 @@ pub(crate) struct Layouter<'a> {
     last_font: Option<(Vec<String>, u16, bool, u16, FontId)>,
     /// (face, feature props by address, inter-character) → feature variant
     /// (the computed styles outlive a layout pass).
-    feature_cache: HashMap<(usize, usize, bool), FontId>,
+    feature_cache: HashMap<(usize, usize, bool, bool), FontId>,
     /// Containing blocks of absolutely positioned grid children placed by
     /// grid lines (their grid area), set by the grid layout.
     pub(crate) abs_cb: HashMap<rabbithole_dom::NodeId, Rect>,
@@ -682,11 +682,17 @@ impl<'a> Layouter<'a> {
     /// Font for a style: the first available family of `font-family`
     /// (web fonts / system fonts) or the generic fallback.
     pub fn font_for(&mut self, style: &ComputedStyle) -> FontId {
+        self.run_font(style, false)
+    }
+
+    pub(crate) fn run_font(&mut self, style: &ComputedStyle, line_start: bool) -> FontId {
         let font = self.font_for_family(style);
         if !self.font_ext || style.font_features.is_none() && style.text_justify != 3 {
             return font;
         }
-        let key = (font.0, style.font_features.as_ref().map_or(0, |f| std::rc::Rc::as_ptr(f) as usize), style.text_justify == 3);
+        let trim = style.font_features.as_ref().and_then(|f| f.punctuation_trim)
+            .is_some_and(|(pair, start)| if line_start { start } else { pair });
+        let key = (font.0, style.font_features.as_ref().map_or(0, |f| std::rc::Rc::as_ptr(f) as usize), style.text_justify == 3, trim);
         if let Some(&f) = self.feature_cache.get(&key) {
             return f;
         }
@@ -702,7 +708,8 @@ impl<'a> Layouter<'a> {
                 feats.push(g);
             }
         }
-        let f = self.ctx.fonts.with_features(font, &feats);
+        let f = if trim { self.ctx.fonts.with_punctuation_trim(font, &feats) }
+            else { self.ctx.fonts.with_features(font, &feats) };
         self.feature_cache.insert(key, f);
         f
     }

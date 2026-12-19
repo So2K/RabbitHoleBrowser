@@ -333,6 +333,30 @@ impl Page {
         self.doc.set_selection(BoundaryPoint { node: root, offset: 0 }, BoundaryPoint { node: root, offset: len });
     }
 
+    /// CSSOM View range boxes. Look up only text fragments selected by
+    /// the live DOM points and apply the same transforms as for elements.
+    pub(crate) fn range_client_rects(&self, start: BoundaryPoint, end: BoundaryPoint) -> Vec<Rect> {
+        use rabbithole_layout::selection::{range_fragments, text_range_rects};
+        let nodes = self.doc.range_rect_nodes(start, end);
+        let wanted: std::collections::HashSet<_> = nodes.iter().filter_map(|(n, r)| r.as_ref().map(|_| *n)).collect();
+        let fragments = if wanted.is_empty() { Default::default() } else {
+            range_fragments(&self.layout.root, &|n| wanted.contains(&n))
+        };
+        let mut result = Vec::new();
+        for (n, range) in nodes {
+            if let Some(range) = range {
+                let (Some(frags), Some(source)) = (fragments.get(&n), self.doc.text(n)) else { continue };
+                for rect in text_range_rects(frags, source, range, &self.fonts) {
+                    result.push(self.client_fragment_rect(n, rect));
+                }
+            } else {
+                result.extend(self.client_rects_of(n));
+            }
+        }
+        for r in &mut result { *r = r.translate(-self.page_scroll.0, -self.page_scroll.1); }
+        result
+    }
+
     /// Highlight rectangles of the current selection (document coordinates).
     pub fn selection_rects(&self, fonts: &FontContext) -> Vec<Rect> {
         self.selected_runs(fonts).into_iter().map(|(r, ..)| r).collect()

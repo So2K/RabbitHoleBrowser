@@ -894,6 +894,9 @@ impl HostEnv for EngineEnv<'_> {
             Some(page.layout.offset_adjustment(&page.doc, &page.styles, node, parent, page.page_scroll))
         }).unwrap_or_default()
     }
+    fn range_client_rects(&mut self, frame: Option<u64>, start: rabbithole_dom::BoundaryPoint, end: rabbithole_dom::BoundaryPoint) -> Vec<Rect> {
+        self.with_frame_layout(frame, |page| Some(page.range_client_rects(start, end))).unwrap_or_default()
+    }
     fn node_client_rects(&mut self, node: NodeId) -> Vec<Rect> {
         self.ensure_layout();
         self.page.client_rects_of(node)

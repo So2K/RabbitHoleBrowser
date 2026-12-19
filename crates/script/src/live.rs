@@ -361,6 +361,20 @@ fn point(realm: &mut Realm, this: &Value) -> JsResult<(rabbithole_js::ObjectId, 
         crate::misc::dom_exception(realm, "InvalidStateError", "The range's document is unavailable."))
 }
 
+/// Read the live handles directly so layout tracks mutations and adoption.
+fn range_client_rects(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    use crate::element::{dom_rect, rect_list};
+    let (_, doc, _, start) = point(realm, &arg(args, 0))?;
+    let (_, other, _, end) = point(realm, &arg(args, 1))?;
+    let frame = frame_id_of(doc);
+    if doc != other || (doc != 0 && frame.is_none()) {
+        return rect_list(realm, Vec::new());
+    }
+    let boxes = crate::env::with_env(|env| env.range_client_rects(frame, start, end));
+    let rects = boxes.into_iter().map(|r| dom_rect(realm, r.x, r.y, r.w, r.h)).collect();
+    rect_list(realm, rects)
+}
+
 fn boundary_node_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let (_, doc, _, p) = point(realm, &this)?;
     Ok(wrap(realm, NodeRef { doc, node: p.node }))
@@ -631,6 +645,7 @@ pub(crate) fn install(realm: &mut Realm, natives: rabbithole_js::ObjectId) {
     state().borrow_mut().protos.insert("__LiveIteratorPosition", ip);
     realm.define_method(natives, "checkRangeInsertion", 3, check_range_insertion);
     realm.define_method(natives, "liveBoundary", 2, live_boundary);
+    realm.define_method(natives, "rangeClientRects", 2, range_client_rects);
     realm.define_method(natives, "liveIteratorPosition", 3, live_iterator_position);
     realm.define_method(natives, "selectionSync", 2, selection_sync);
     realm.define_method(natives, "selectionSet", 4, selection_set);

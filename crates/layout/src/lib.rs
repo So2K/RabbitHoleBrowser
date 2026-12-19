@@ -29,6 +29,7 @@ mod inline;
 mod intrinsic;
 mod table;
 mod scroll_anchor;
+mod spacing;
 mod text;
 mod linebreak;
 mod multicol;

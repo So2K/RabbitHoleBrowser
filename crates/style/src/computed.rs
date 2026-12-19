@@ -552,6 +552,7 @@ pub const LANG_LT: u8 = 5;
 pub const LANG_EL: u8 = 6;
 pub const LANG_NL: u8 = 7;
 pub const LANG_EN: u8 = 8;
+pub const LANG_ZH_HANT: u8 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -1281,6 +1282,9 @@ impl BackgroundImage {
 /// OpenType features it turns on or off.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FontFeatureProps {
+    /// Half-width punctuation metrics for this layout run, respectively
+    /// inside a line and at its start. Never serialized as author CSS.
+    pub punctuation_trim: Option<(bool, bool)>,
     /// `font-variant-caps` (`smcp`, `c2sc`...; synthesized when the font
     /// lacks them).
     pub caps: Vec<rabbithole_gfx::FontFeature>,

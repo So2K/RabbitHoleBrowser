@@ -1332,6 +1332,7 @@ impl<'a> Builder<'a> {
             let mut items = Vec::new();
             let mut atomics = Vec::new();
             flatten_inline(children, b.node, &mut items, &mut atomics);
+            crate::spacing::apply(&mut items);
             b.items = items;
             b.children = atomics;
         } else if has_inline {
@@ -1465,6 +1466,7 @@ impl<'a> Builder<'a> {
         let mut items = Vec::new();
         let mut atomics = Vec::new();
         flatten_inline(run, parent_style_node(out), &mut items, &mut atomics);
+        crate::spacing::apply(&mut items);
         anon.items = items;
         anon.children = atomics;
         out.push(anon);
