@@ -1129,7 +1129,7 @@ fn post_message_deliver(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResul
     let init = crate::EventInit::simple(false, false);
     let id = crate::events::create_event(realm, "MessageEvent", "message", &init, true);
     realm.define_property(id, "data", data.clone(), ACC);
-    realm.define_property(id, "origin", Value::str(&current_url().origin()), ACC);
+    realm.define_property(id, "origin", Value::str(&with_env(|env| env.security_origin())), ACC);
     let w = crate::events::window_value(realm);
     realm.define_property(id, "source", w, ACC);
     let ports = realm.new_array_value(vec![]);
@@ -1654,6 +1654,21 @@ fn replaceable_value(realm: &mut Realm, name: &str, value: Value) {
 
 /// A read-only attribute of the global object holding a fixed value: an
 /// accessor, as Web IDL defines attributes (scripts read its getter).
+/// `localStorage` and `sessionStorage`: the getter throws a SecurityError
+/// in a document whose origin is opaque (sandbox without allow-same-origin).
+fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
+    let g = realm.global();
+    let get = realm.new_native_function_full(&format!("get {name}"), 0, win_storage_getter, None, vec![value], false);
+    realm.define_accessor_values(g, name, Some(Value::Object(get)), None, ACC);
+}
+
+fn win_storage_getter(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
+    }
+    Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
+}
+
 fn readonly_value(realm: &mut Realm, name: &str, value: Value) {
     let g = realm.global();
     let get = realm.new_native_function_full(&format!("get {name}"), 0, win_replaceable_value, None, vec![value], false);
@@ -1749,8 +1764,8 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class_storage(realm);
     let ls = make_storage(realm, true);
     let ss = make_storage(realm, false);
-    readonly_value(realm, "localStorage", ls);
-    readonly_value(realm, "sessionStorage", ss);
+    storage_accessor(realm, "localStorage", ls);
+    storage_accessor(realm, "sessionStorage", ss);
     let perf = make_performance(realm);
     replaceable_value(realm, "performance", Value::Object(perf));
     let crypto = make_crypto(realm);

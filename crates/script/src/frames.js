@@ -352,7 +352,10 @@
       get closed() { return info(id, 'closed', 0); },
       get location() { return sharedWindow()?.location ?? location; },
       get document() {
-        return documentBinding ? info(id, 'proxyDocument', documentBinding) : info(id, 'document', 0);
+        const doc = documentBinding ? info(id, 'proxyDocument', documentBinding) : info(id, 'document', 0);
+        // A document of another origin (an opaque one included) is not exposed.
+        if (doc === null && info(id, 'crossOrigin', 0)) throw new DOMException('Blocked a frame from accessing a cross-origin frame.', 'SecurityError');
+        return doc;
       },
       // Same-origin frames: style queries of the frame's document.
       getComputedStyle(el, pseudo) { return (sharedWindow() || g).getComputedStyle(el, pseudo); },

@@ -2240,6 +2240,8 @@ pub struct Page {
     pub(crate) frame_forms_disabled: bool,
     /// The hosting sandbox prevents sharing the creator's origin.
     pub(crate) frame_origin_sandboxed: bool,
+    /// `rabbithole_script::SANDBOX_*` bits of the hosting sandbox.
+    pub(crate) frame_sandbox_flags: u32,
     /// Origins of this frame's ancestors, nearest first (`"null"` when
     /// opaque); empty for a top-level page.
     pub(crate) frame_ancestor_origins: Vec<String>,
@@ -2691,6 +2693,7 @@ impl Engine {
             frame_scripts_disabled: frame.as_ref().is_some_and(|f| f.scripts_disabled),
             frame_forms_disabled: frame.as_ref().is_some_and(|f| f.forms_disabled),
             frame_origin_sandboxed: frame.as_ref().is_some_and(|f| f.origin_sandboxed),
+            frame_sandbox_flags: frame.as_ref().map_or(0, |f| f.sandbox_flags),
             frame_ancestor_origins: frame.as_ref().map(|f| f.ancestor_origins.clone()).unwrap_or_default(),
             frame_hidden: frame.as_ref().is_some_and(|f| f.hidden),
             offscreen: false,

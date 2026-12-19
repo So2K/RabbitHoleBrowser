@@ -517,6 +517,12 @@ impl EngineEnv<'_> {
         }
     }
 
+    fn scriptable_frame_page_exists(&mut self, id: u64) -> bool {
+        crate::frames::ancestor_page(id).is_some()
+            || crate::frames::find_frame_page_mut(self.page, id).is_some()
+            || crate::frames::detached_page(id).is_some()
+    }
+
     fn scriptable_frame_page(&mut self, id: u64) -> Option<&mut Page> {
         let shared = self.engine.shared_frame_agents;
         let origin = crate::frames::frame_access_origin(self.page, shared)?;
@@ -684,7 +690,12 @@ impl HostEnv for EngineEnv<'_> {
     fn reporting_endpoints(&self) -> Vec<(String, String)> { self.page.reporting_endpoints.clone() }
     fn document_is_complete(&self) -> bool { self.page.script.load_complete }
     fn document_is_interactive(&self) -> bool { self.page.script.waiting_for_load }
-    fn security_origin(&self) -> String { crate::frames::page_origin(self.page) }
+    fn security_origin(&self) -> String { crate::frames::serialize_origin(&crate::frames::page_origin(self.page)) }
+    fn opaque_origin(&self) -> bool { self.page.frame_origin_sandboxed }
+    fn sandbox_flags(&self) -> u32 { self.page.frame_sandbox_flags }
+    fn frame_cross_origin(&mut self, id: u64) -> bool {
+        id != self.page.frame_id && self.scriptable_frame_page_exists(id) && self.scriptable_frame_page(id).is_none()
+    }
     fn window_context(&self) -> Option<rabbithole_script::WindowContext> {
         if self.page.frame_depth == 0 && !self.engine.has_remote_parent() { self.engine.window_context.clone() } else { None }
     }
@@ -1017,7 +1028,8 @@ impl HostEnv for EngineEnv<'_> {
         self.engine.set_instant_page_scroll(self.page, x, y);
         self.page.requested_scroll = Some((x, y));
     }
-    fn fetch(&mut self, req: Request) -> Result<Response, String> {
+    fn fetch(&mut self, mut req: Request) -> Result<Response, String> {
+        req.opaque_client = self.page.frame_origin_sandboxed;
         if !req.url.is_http() && req.url.scheme != "data" && req.url.scheme != "file" {
             return Err(format!("unsupported scheme {}", req.url.scheme));
         }
@@ -1027,7 +1039,8 @@ impl HostEnv for EngineEnv<'_> {
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         r
     }
-    fn fetch_background(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+    fn fetch_background(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<Response, String>>> {
+        req.opaque_client = self.page.frame_origin_sandboxed;
         if !req.url.is_http() {
             return None;
         }
@@ -1038,7 +1051,8 @@ impl HostEnv for EngineEnv<'_> {
         });
         Some(rx)
     }
-    fn fetch_background_xhr(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+    fn fetch_background_xhr(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<(std::time::Instant, Result<Response, String>)>> {
+        req.opaque_client = self.page.frame_origin_sandboxed;
         if !req.url.is_http() {
             return None;
         }
@@ -1050,7 +1064,8 @@ impl HostEnv for EngineEnv<'_> {
         });
         Some(rx)
     }
-    fn fetch_background_stream(&mut self, req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+    fn fetch_background_stream(&mut self, mut req: Request) -> Option<std::sync::mpsc::Receiver<Result<rabbithole_net::fetch::ApiStreamResponse, rabbithole_net::fetch::FetchError>>> {
+        req.opaque_client = self.page.frame_origin_sandboxed;
         req.url.is_http().then(|| self.engine.loader.fetcher.fetch_api_stream_async(req))
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
@@ -1248,13 +1263,16 @@ impl HostEnv for EngineEnv<'_> {
         }
     }
     fn alert(&mut self, msg: &str) {
+        if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_MODALS != 0 { return; }
         self.page.script.dialogs.push(Dialog { kind: "alert", message: msg.to_string() });
     }
     fn confirm(&mut self, msg: &str) -> bool {
+        if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_MODALS != 0 { return false; }
         self.page.script.dialogs.push(Dialog { kind: "confirm", message: msg.to_string() });
         self.page.script.dialog_policy.confirm
     }
     fn prompt(&mut self, msg: &str, default: &str) -> Option<String> {
+        if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_MODALS != 0 { return None; }
         self.page.script.dialogs.push(Dialog { kind: "prompt", message: msg.to_string() });
         match &self.page.script.dialog_policy.prompt {
             Some(t) if t.is_empty() => Some(default.to_string()),
@@ -1383,6 +1401,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn navigate_frame(&mut self, id: u64, url: &str) {
         if self.engine.is_remote_ancestor(id) { return; }
+        // A sandbox without allow-top-navigation cannot navigate the top-level page.
+        if self.page.frame_sandbox_flags & rabbithole_script::SANDBOX_NO_TOP_NAVIGATION != 0
+            && id != self.page.frame_id && self.frame_parent(id).is_none() && !self.engine.frames.borrow().is_aux(id) { return; }
         if let Some(u) = self.page.resolve(url) {
             if id == self.page.frame_id {
                 self.navigate(u, false);

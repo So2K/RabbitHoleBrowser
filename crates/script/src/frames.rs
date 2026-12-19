@@ -718,6 +718,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
+        "crossOrigin" => Value::Bool(with_env(|env| env.frame_cross_origin(id))),
         "watchProxyDocument" => watch_proxy_document(realm, id),
         "proxyDocument" => proxy_document_value(realm, id, &arg(args, 2)),
         "frameElement" => match call_frame(id, crate::FrameCall::FrameElement) {

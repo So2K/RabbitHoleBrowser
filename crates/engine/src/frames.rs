@@ -800,11 +800,42 @@ pub(crate) fn page_origin(page: &Page) -> String {
     origin_of(page)
 }
 
+/// The opaque origin of a sandboxed document. It is only equal to itself
+/// (and to the documents that inherit it), never to a tuple origin or to
+/// another opaque one; `serialize_origin` turns it into `"null"`.
+fn opaque_origin_of(frame: u64) -> String {
+    format!("null#{frame}")
+}
+
+/// The origin as scripts see it: every opaque origin serializes to `"null"`.
+pub(crate) fn serialize_origin(origin: &str) -> String {
+    match origin.split_once('#') {
+        Some(("null", _)) => "null".to_string(),
+        _ => origin.to_string(),
+    }
+}
+
+pub(crate) fn is_opaque_origin(origin: &str) -> bool {
+    matches!(origin, "" | "null") || origin.starts_with("null#")
+}
+
+/// The origin a new frame document starts with. A document sandboxed
+/// without allow-same-origin gets a fresh opaque origin whatever its URL
+/// (network, data:, about:srcdoc); an inherited about:blank inside a
+/// document that is already opaque shares that one.
+fn frame_document_origin(page: &Page, node: NodeId, frame: u64, inherit: bool, origin_sandboxed: bool) -> Option<String> {
+    if origin_sandboxed {
+        let own = lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        return Some(if inherit && page.frame_origin_sandboxed && !own { origin_of(page) } else { opaque_origin_of(frame) });
+    }
+    inherit.then(|| origin_of(page))
+}
+
 /// A serialized opaque origin never grants access to a shared realm.
 pub(crate) fn frame_access_origin(page: &Page, shared: bool) -> Option<String> {
     if page.frames.isolated_opaque { return None; }
     let origin = origin_of(page);
-    (!shared || (!page.frame_origin_sandboxed && !matches!(origin.as_str(), "null" | ""))).then_some(origin)
+    (!shared || (!page.frame_origin_sandboxed && !is_opaque_origin(&origin))).then_some(origin)
 }
 
 /// The page of frame `id` anywhere below `page`.
@@ -1747,10 +1778,11 @@ impl Engine {
         let loaded = self.loader.load_srcdoc("<!doctype html><html><head></head><body></body></html>", blank, fallback_base.clone(), vp);
         let name = page.doc.attr(node, "name").map(|s| s.to_string());
         let scripts_disabled = frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
-        let origin_sandboxed = page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        let escapes = popup_escapes_sandbox(page, popup);
+        let origin_sandboxed = !escapes && (page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
         let hidden = !popup && (page.frame_hidden || rect.is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: Some(origin_of(page)), scripts_disabled, forms_disabled: self.frame_sandbox(page, node).forms_disabled, origin_sandboxed, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
+        self.frame_context.replace(Some(FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, true, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (self.frame_sandbox(page, node).forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: self.inherited_policy(page), inherited_csp: inherited_csp_of(page) }));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
         // Keep the initial document available synchronously and queue its
@@ -2290,10 +2322,11 @@ impl Engine {
         let inherit_origin = matches!(loaded.url.scheme.as_str(), "about" | "javascript");
         let name = if popup { self.frames.borrow().name(id) } else { page.doc.attr(node, "name").map(|s| s.to_string()) };
         let scripts_disabled = sandbox.scripts_disabled || frame_scripts_disabled(page.frame_scripts_disabled, &page.doc, node);
-        let origin_sandboxed = sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin");
+        let escapes = popup_escapes_sandbox(page, popup);
+        let origin_sandboxed = !escapes && (sandbox.opaque || page.frame_origin_sandboxed || lacks_frame_sandbox_permission(&page.doc, node, "allow-same-origin"));
         let hidden = !popup && (page.frame_hidden || page.frame_content_rect(node).is_none());
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
-        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: if inherit_origin { Some(origin_of(page)) } else { None }, scripts_disabled, forms_disabled: sandbox.forms_disabled, origin_sandboxed, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
+        let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
         let mut child = self.build_page_unscripted(loaded, vp);
         self.frame_context.replace(None);
@@ -2563,6 +2596,14 @@ impl Engine {
                 out.merge(o);
             }
             for (id, navigation) in navs {
+                // A frame that cannot script the top page still navigates it
+                // when its sandbox and the page's origin policy allow it.
+                if id == page.frame_id {
+                    if let FrameNavigation::Navigate(url) = navigation {
+                        out.navigation = Some(crate::scripting::PendingNavigation { request: Request::get(url), replace: false, reload_srcdoc: false });
+                    }
+                    continue;
+                }
                 navigate_in_tree(self, page, id, navigation);
             }
             for m in msgs {
@@ -2929,6 +2970,8 @@ pub(crate) struct FrameContext {
     pub scripts_disabled: bool,
     pub forms_disabled: bool,
     pub origin_sandboxed: bool,
+    /// `rabbithole_script::SANDBOX_*` bits.
+    pub sandbox_flags: u32,
     pub hidden: bool,
     /// Ancestor origins, nearest first.
     pub ancestor_origins: Vec<String>,
@@ -2987,6 +3030,31 @@ fn frame_scripts_disabled(inherited: bool, doc: &Document, node: NodeId) -> bool
     inherited || lacks_frame_sandbox_permission(doc, node, "allow-scripts")
 }
 
+fn frame_forms_disabled(page: &Page, node: NodeId) -> bool {
+    page.frame_forms_disabled || lacks_frame_sandbox_permission(&page.doc, node, "allow-forms")
+}
+
+/// The restrictions the iframe's `sandbox` attribute adds to those of the
+/// document that hosts it.
+fn frame_sandbox_flags(page: &Page, node: NodeId) -> u32 {
+    use rabbithole_script::{SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+    let mut flags = page.frame_sandbox_flags;
+    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups-to-escape-sandbox") { flags |= SANDBOX_KEEP_IN_POPUPS; }
+    if lacks_frame_sandbox_permission(&page.doc, node, "allow-popups") { flags |= SANDBOX_NO_POPUPS; }
+    if lacks_frame_sandbox_permission(&page.doc, node, "allow-modals") { flags |= SANDBOX_NO_MODALS; }
+    if lacks_frame_sandbox_permission(&page.doc, node, "allow-downloads") { flags |= SANDBOX_NO_DOWNLOADS; }
+    // The by-user-activation variant is accepted as allowing navigation.
+    if lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation")
+        && lacks_frame_sandbox_permission(&page.doc, node, "allow-top-navigation-by-user-activation") { flags |= SANDBOX_NO_TOP_NAVIGATION; }
+    flags
+}
+
+/// A popup opened from a sandboxed document escapes the sandbox only when
+/// the framing iframe carried allow-popups-to-escape-sandbox.
+fn popup_escapes_sandbox(page: &Page, popup: bool) -> bool {
+    popup && !page.frames.isolated_opaque && page.frame_sandbox_flags & rabbithole_script::SANDBOX_KEEP_IN_POPUPS == 0
+}
+
 fn lacks_frame_sandbox_permission(doc: &Document, node: NodeId, permission: &str) -> bool {
     doc.is_element(node, "iframe") && doc.attr(node, "sandbox").is_some_and(|sandbox| {
         !sandbox.split_ascii_whitespace().any(|token| token.eq_ignore_ascii_case(permission))
@@ -3039,7 +3107,7 @@ fn target_origin_ok(target: &Page, m: &FrameMessage) -> bool {
         // the default "/" must never authorize two "null" origins.
         if m.target_origin == "*" { return true; }
         let origin = origin_of(target);
-        if target.frame_origin_sandboxed || origin == "null" { return false; }
+        if target.frame_origin_sandboxed || is_opaque_origin(&origin) { return false; }
         return match m.target_origin.as_str() {
             "/" => origin == m.from_origin,
             value => Url::parse_absolute(value).is_some_and(|url| url.origin() == origin),
@@ -3103,9 +3171,9 @@ fn deliver_in_tree(engine: &Engine, page: &mut Page, m: &FrameMessage) -> Option
             let mut env = EngineEnv { engine, page };
             host.realm().begin_task();
             if m.remote {
-                host.deliver_remote_message(&mut env, &m.data, &m.from_origin, m.from);
+                host.deliver_remote_message(&mut env, &m.data, &serialize_origin(&m.from_origin), m.from);
             } else {
-                host.deliver_message(&mut env, &m.data, &m.from_origin, m.from);
+                host.deliver_message(&mut env, &m.data, &serialize_origin(&m.from_origin), m.from);
             }
             host.run_jobs(&mut env);
             host.realm().set_deadline(None);

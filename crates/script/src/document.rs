@@ -142,12 +142,18 @@ fn d_domain(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn d_domain_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     this_doc(realm, &this)?;
     let _ = arg_str(realm, args, 0)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     // Browsing contexts retain their original origin after this legacy setter.
     Ok(Value::Undefined)
 }
 
 fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     if d != 0 {
         return Ok(Value::str(""));
     }
@@ -157,6 +163,9 @@ fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
 fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let v = arg_str(realm, args, 0)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     if d == 0 {
         with_env(|env| env.set_cookie(&v));
     }

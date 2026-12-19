@@ -29,6 +29,14 @@ pub struct AuxWindowOpen {
 
 /// Services the embedding engine offers to the bindings. One instance is
 /// passed into every `ScriptHost` entry point.
+/// Sandboxing flags a document can carry (HTML "sandboxing flag set").
+pub const SANDBOX_NO_POPUPS: u32 = 1;
+pub const SANDBOX_NO_MODALS: u32 = 2;
+pub const SANDBOX_NO_TOP_NAVIGATION: u32 = 4;
+pub const SANDBOX_NO_DOWNLOADS: u32 = 8;
+/// Popups opened by the document keep its sandbox (no allow-popups-to-escape-sandbox).
+pub const SANDBOX_KEEP_IN_POPUPS: u32 = 16;
+
 pub trait HostEnv {
     fn indexed_db_registry(&self) -> Option<crate::IndexedDbRegistry> { None }
     /// Reserved client supplied when committing a service-worker navigation.
@@ -51,6 +59,13 @@ pub trait HostEnv {
     fn document_is_interactive(&self) -> bool { false }
     /// Effective origin, including inheritance by an initial about:blank.
     fn security_origin(&self) -> String { self.document_url().origin() }
+    /// The document has an opaque origin because a sandbox without
+    /// `allow-same-origin` applies: no storage, cookies or `document.domain`.
+    fn opaque_origin(&self) -> bool { false }
+    /// Frame `id` exists with a document this realm may not access.
+    fn frame_cross_origin(&mut self, _id: u64) -> bool { false }
+    /// Restrictions of the embedding `sandbox` attribute (`SANDBOX_*` bits).
+    fn sandbox_flags(&self) -> u32 { 0 }
     /// Top-level context owned by the embedder; absent in workers/headless hosts.
     fn window_context(&self) -> Option<crate::WindowContext> { None }
     fn base_url(&self) -> Url;
