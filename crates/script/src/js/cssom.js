@@ -1739,6 +1739,13 @@
     get element() { let e = this[S].parent; while (e instanceof CSSPseudoElement) e = e[S].parent; return e; }
     get selectorText() { return this[S].type; }
     pseudo(type) { return pseudoOf(this, type); }
+    // The border box of a generated ::before / ::after box (none for text-only content).
+    getBoxQuads() {
+      const type = this[S].type;
+      if (type !== '::before' && type !== '::after') return [];
+      const r = N.pseudoRect(this.element, type === '::after');
+      return r ? [g.DOMQuad.fromRect(new g.DOMRect(r[0], r[1], r[2], r[3]))] : [];
+    }
   }
   tag(CSSPseudoElement, 'CSSPseudoElement');
   define('CSSPseudoElement', CSSPseudoElement);

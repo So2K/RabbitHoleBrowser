@@ -70,6 +70,11 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// Border box of the generated box of `::before` (else `::after`) of a
+    /// node, in document coordinates.
+    fn pseudo_rect(&mut self, _node: NodeId, _after: bool) -> Option<Rect> {
+        None
+    }
     /// Corrections to the layout position for offsetLeft and offsetTop.
     fn offset_adjustment(&mut self, _frame: Option<u64>, _node: NodeId, _parent: Option<NodeId>) -> (f32, f32) {
         (0.0, 0.0)

@@ -805,6 +805,11 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn pseudo_rect(&mut self, node: NodeId, after: bool) -> Option<Rect> {
+        self.ensure_layout();
+        let pseudo = if after { rabbithole_css::PseudoElement::After } else { rabbithole_css::PseudoElement::Before };
+        self.page.layout.pseudo_box_rect(node, pseudo)
+    }
     fn offset_adjustment(&mut self, frame: Option<u64>, node: NodeId, parent: Option<NodeId>) -> (f32, f32) {
         self.with_frame_layout(frame, |page| {
             if page.scroll_offsets.is_empty() && page.styles.get(node).is_none_or(|s| s.position != rabbithole_style::Position::Sticky) {
