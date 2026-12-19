@@ -433,7 +433,13 @@ impl Presenter {
         let dirty = if present_damage::enabled() || gpu {
             let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
             let skip = scene.as_ref().and_then(|s| s.page_rows());
-            self.tracker.diff_skipping(&canvas.data, size.0, size.1, key, skip)
+            let dirty = self.tracker.diff_skipping(&canvas.data, size.0, size.1, key, skip);
+            // What the CPU composed in the page area (children, video) is
+            // new every frame: the rows left out of the comparison do not show it.
+            match scene.as_ref().and_then(|s| s.patch_damage()) {
+                Some(p) => present_damage::union(dirty, Some(p)),
+                None => dirty,
+            }
         } else {
             None
         };

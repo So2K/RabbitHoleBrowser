@@ -380,3 +380,57 @@ fn gl_bench() {
     }
     println!("gl_bench note: 'total' includes glFinish and, per frame, the readback is excluded; on a software renderer it measures the CPU rasterizer, not a GPU.");
 }
+
+/// Children and video composed in patches, uploaded as the window texture,
+/// drawn by the GL backend over the tiles: equal to the whole page on the CPU.
+#[test]
+fn gl_patches() {
+    let Some(mut gl) = gl_or_skip(TARGET, CacheConfig::default().capacity_slots) else { return };
+    let mut rep = Report(Vec::new());
+    let area = super::whole_area();
+    let to_rects = |p: &[IRect]| -> Vec<Rect> { p.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect() };
+
+    // A child over its marker, partly under a fixed layer, at several scrolls.
+    let f = super::marked_frame();
+    let child = super::child_canvas(200, 150);
+    for (i, scroll_y) in [100.0f32, 100.0, 131.7].into_iter().enumerate() {
+        let at = (300, 380);
+        let clip = Rect::new(300.0, 380.0, 200.0, 150.0);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, area, (0.0, scroll_y), 1.0);
+        super::put_child(&mut cpu, &child, at, clip);
+        let patches = super::irects(&[clip]);
+        let mut win = chrome(TARGET.0, TARGET.1);
+        f.present_patches(&mut win, area, &to_rects(&patches), (0.0, scroll_y), 1.0);
+        super::put_child(&mut win, &child, at, clip);
+        let mut inp = input(&f, area, (0.0, scroll_y), 1.0, TARGET);
+        inp.patch = PatchInfo { rects: &patches, video_patched: false };
+        let p = plan(&inp, &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        let mut cache = TileCache::new(CacheConfig::default());
+        let (img, _, _) = gl.render(&p, &mut cache, 1, &win, UploadPlan::Full);
+        rep.add(format!("child patch {i} scroll {scroll_y}"), &img, &cpu.data, 0);
+    }
+
+    // A video scaled by the CPU inside its patch.
+    for (dest, size, pixelated) in [
+        (Rect::new(100.0, 400.0, 320.0, 180.0), (160, 90), false),
+        (Rect::new(100.5, 400.25, 300.0, 169.5), (320, 180), false),
+        (Rect::new(90.0, 420.0, 330.0, 190.0), (160, 90), true),
+    ] {
+        let f = super::video_frame(dest, size, pixelated);
+        let scroll = (0.0, 100.0);
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, area, scroll, 1.0);
+        let patches = super::irects(&f.video_rects(area, scroll, 1.0));
+        let mut win = chrome(TARGET.0, TARGET.1);
+        f.present_patches(&mut win, area, &to_rects(&patches), scroll, 1.0);
+        let mut inp = input(&f, area, scroll, 1.0, TARGET);
+        inp.patch = PatchInfo { rects: &patches, video_patched: true };
+        let p = plan(&inp, &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        let mut cache = TileCache::new(CacheConfig::default());
+        let (img, _, _) = gl.render(&p, &mut cache, 1, &win, UploadPlan::Full);
+        rep.add(format!("video patch {dest:?} {size:?}"), &img, &cpu.data, 0);
+    }
+}
