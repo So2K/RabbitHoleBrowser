@@ -1029,7 +1029,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 (c, background::inner_radii(padding_radii(), &pad))
             }
         };
-        let grow = |r: f32| if r > 0.0 { (r + margin).max(0.0) } else { 0.0 };
+        // (CSS Box 4 §6.1: a radius under the margin grows by less than the
+        // margin, so the corner keeps a curved shape.)
+        let grow = |r: f32| match r {
+            r if r <= 0.0 => 0.0,
+            r if margin > 0.0 && r < margin => r + margin * (1.0 + (r / margin - 1.0).powi(3)),
+            r => (r + margin).max(0.0),
+        };
         // (A negative margin shrinks the clip, down to nothing.)
         let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
         let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
