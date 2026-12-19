@@ -1133,13 +1133,24 @@
   const pendingSet = new Set();
   let eventQueue = [];
   let activeFlag = false;
+  let inHook = false;           // inside the frame hook (its own changes need no extra frame)
+  let watchFlag = false;        // only progress-based animations run: sample when the host sees a change
   let replaceCheck = false;     // a finished filling animation may replace others
   const cssAnims = new Map();  // engine id -> CSSAnimation / CSSTransition
   const cssTicking = new Set(); // those running (their finish is watched)
 
   function refreshActive() {
-    const on = ticking.size > 0 || pendingSet.size > 0 || eventQueue.length > 0 || cssTicking.size > 0 || replaceCheck;
-    if (on !== activeFlag) { activeFlag = on; tlCache = null; N.animSetActive(on); }
+    // Frames are only needed for time-driven work. Animations on scroll or
+    // view timelines only change when the timeline can have (scrolling,
+    // layout), which the host watches: they ask for a frame then.
+    let timed = pendingSet.size > 0 || eventQueue.length > 0 || cssTicking.size > 0 || replaceCheck;
+    let watch = false;
+    if (!timed) {
+      for (const a of ticking) { if (isProgress(a[S].timeline)) watch = true; else { timed = true; break; } }
+    }
+    if (timed) watch = false;
+    if (timed !== activeFlag) { activeFlag = timed; tlCache = null; N.animSetActive(timed); }
+    if (watch !== watchFlag) { watchFlag = watch; N.animWatch(watch); }
   }
 
   function currentTimeOf(a, ignoreHold) {
@@ -1369,6 +1380,7 @@
     if (!runs && ct !== null && st.replaceState === 'active' && st.effect && !replaceCheck && playStateOf(a) === 'finished') replaceCheck = true;
     syncEffect(a, false);
     refreshActive();
+    if (isProgress(st.timeline) && watchFlag && !inHook) N.animWake();
   }
   function effectState(a, fillBoth) {
     const e = a[S].effect;
@@ -1471,6 +1483,10 @@
   // The frame hook.
   N.animSetHook(function update(phase) {
     tlCache = null;
+    inHook = true;
+    try { updateFrame(phase); } finally { inHook = false; }
+  });
+  function updateFrame(phase) {
     if (phase === 0) {
       for (const a of Array.from(pendingSet)) runPendingTask(a);
       for (const a of Array.from(ticking)) {
@@ -1502,7 +1518,7 @@
       ev.target.dispatchEvent(e);
     }
     refreshActive();
-  });
+  }
 
   class Animation extends g.EventTarget {
     constructor(effect = null, timeline) {
