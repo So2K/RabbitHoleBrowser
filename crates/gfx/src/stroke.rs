@@ -58,7 +58,11 @@ fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32, steps: &mut usize) -> 
     let mut idx = 0;
     let mut remaining = pattern[0];
     let mut on = true;
-    let mut off = offset.rem_euclid(total);
+    // An odd list alternates ink and gaps on each pass through it.
+    // The full period includes both phases, even for negative offsets.
+    let period = if pattern.len() % 2 == 1 { 2.0 * total } else { total };
+    if !period.is_finite() { return vec![c]; }
+    let mut off = offset.rem_euclid(period);
     while off > 0.0 {
         if off >= remaining {
             if *steps == 0 { return vec![c]; }
@@ -282,4 +286,18 @@ fn dash_expansion_is_bounded_even_when_a_segment_is_scaled_up() {
     let large = apply_dashes(&line(1.0e12), &[0.0, 0.0, 0.001], 0.0, &mut 8);
     assert_eq!(large.len(), 1);
     assert_eq!(large[0].points[1].x, 1.0e12);
+}
+
+#[test]
+fn odd_dash_offsets_repeat_after_both_phases() {
+    let line = Contour { points: vec![Point::new(0.0, 0.0), Point::new(30.0, 0.0)], closed: false };
+    let spans = |pattern: &[f32], offset| {
+        apply_dashes(&line, pattern, offset, &mut 100)
+            .into_iter().map(|piece| piece.points).collect::<Vec<_>>()
+    };
+    for odd in [&[3.0][..], &[4.0, 2.0, 1.0]] {
+        for offset in [-21.0, -4.0, -0.5, 0.0, 4.0, 7.0, 11.0] {
+            assert_eq!(spans(odd, offset), spans(&odd.repeat(2), offset), "{odd:?} {offset}");
+        }
+    }
 }
