@@ -1968,8 +1968,7 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
     if font_props::handles(&name) && font_props::specified(&name, &tokens).is_none() {
         return Ok(Value::Bool(false));
     }
-    Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) != Some(false)
-        && rabbithole_style::cascade::supports_declaration(&name, &tokens).is_some()))
+    Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) == Some(true)))
 }
 
 /// `cssomRegisteredSyntax(name)`: the syntax of a registered custom

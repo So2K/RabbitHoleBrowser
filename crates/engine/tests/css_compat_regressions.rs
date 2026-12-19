@@ -312,3 +312,55 @@ fn object_positions_validate_axis_order_and_resolve_logical_edges_late() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "center center|x-start 10% top 20px|10% 20px|90% 20px|center y-start|50% 0%|50% 100%|50% 0%|var(--pos)|calc(100% - 5px) 25%");
 }
+
+#[test]
+fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const transform = new CSSTransformValue([new CSSTranslate(CSS.px(8), CSS.px(3))]);
+        const out = [];
+        for (const [name, text, bad] of [
+            ['filter', 'blur(3px)', CSS.px(2)],
+            ['filter', 'none', transform],
+            ['stroke-opacity', '0.5', transform],
+            ['margin', '12px', CSS.px(3)],
+            ['background', 'red', CSS.percent(5)],
+            ['border-block-start', 'solid 2px', CSS.px(3)],
+            ['grid-row-start', '3', CSS.number(2)],
+            ['grid-column-end', 'span 2', new CSSMathSum(CSS.number(1), CSS.number(2))],
+            ['grid-template-columns', '10px', CSS.number(0)],
+            ['grid-auto-rows', '1fr', CSS.fr(-2)],
+            ['offset-rotate', 'auto', CSS.number(0)]
+        ]) {
+            m.set(name, text);
+            const old = t.style.getPropertyValue(name);
+            let rejected = false;
+            try { m.set(name, bad); } catch (err) { rejected = err instanceof TypeError; }
+            if (!old || !rejected || t.style.getPropertyValue(name) !== old) out.push(name);
+        }
+        m.set('transform', transform);
+        m.set('grid-auto-rows', CSS.fr(2));
+        out.push(m.get('transform').constructor.name, String(m.get('grid-auto-rows')));
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "CSSTransformValue|2fr");
+}
+
+#[test]
+fn typed_compound_values_round_trip_as_property_bound_values() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const names = [['margin','5px'], ['background','green'], ['border-radius','7px'], ['grid-row-start','2']];
+        const out = [];
+        for (const [name, text] of names) {
+            const original = CSSStyleValue.parse(name, text);
+            m.set(name, original);
+            out.push(original.constructor.name, m.get(name).constructor.name);
+            try { m.set('width', original); out.push('accepted'); } catch (err) {
+                if (!(err instanceof TypeError)) out.push('wrong exception');
+            }
+        }
+        m.set('grid-row-start', new CSSKeywordValue('auto'));
+        out.push(m.get('grid-row-start').constructor.name);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), format!("{}CSSKeywordValue", "CSSStyleValue|".repeat(8)));
+}
