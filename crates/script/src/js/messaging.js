@@ -15,6 +15,7 @@
   const tag = (C, name) => Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = Symbol('messaging');
   const C = g.__rhClone;
+  if (g.__rhStreams && g.__rhStreams.installTransfer) g.__rhStreams.installTransfer(C);
   const knownPorts = new WeakSet();
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
