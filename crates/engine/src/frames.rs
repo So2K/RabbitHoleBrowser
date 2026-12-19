@@ -2681,6 +2681,7 @@ impl Engine {
     /// (WebDriver-style test automation): route through focused frames to
     /// the element receiving `keydown`/`keyup` and simple text editing.
     pub fn key_input(&self, page: &mut Page, key: &str, code: &str, pressed: bool, m: crate::Modifiers) -> ScriptOutcome {
+        page.pointer.modifiers = m;
         let ordinary_key_press = pressed && !m.ctrl && !m.alt && !m.meta;
         if ordinary_key_press {
             page.pointer.pointer_modality = false;

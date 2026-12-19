@@ -1646,7 +1646,9 @@ impl Loader {
         // Only fetch families that some element actually asks for. (Styles
         // mostly repeat their neighbours' family lists: skip repeats.)
         let mut used: HashSet<String> = HashSet::new();
-        let mut last: Option<&Vec<String>> = None;
+        // The (weight, italic) pairs each family is asked for.
+        let mut used_styles: HashMap<String, HashSet<(u16, bool)>> = HashMap::new();
+        let mut last: Option<(&Vec<String>, u16, bool)> = None;
         for s in styles
             .styles
             .iter()
@@ -1654,12 +1656,15 @@ impl Loader {
             .chain(styles.before.iter().flatten())
             .chain(styles.after.iter().flatten())
         {
-            if last.is_some_and(|l| *l == s.font_family_list) {
+            let italic = s.font_style == rabbithole_style::FontStyle::Italic;
+            if last.is_some_and(|(l, w, i)| *l == s.font_family_list && w == s.font_weight && i == italic) {
                 continue;
             }
-            last = Some(&s.font_family_list);
+            last = Some((&s.font_family_list, s.font_weight, italic));
             for f in &s.font_family_list {
-                used.insert(f.trim_matches('"').to_ascii_lowercase());
+                let name = f.trim_matches('"').to_ascii_lowercase();
+                used_styles.entry(name.clone()).or_default().insert((s.font_weight, italic));
+                used.insert(name);
             }
         }
         // Characters the page shows (text and generated content), so faces
@@ -1718,10 +1723,71 @@ impl Loader {
         let mut picked: Vec<(FontFace, Url)> = Vec::new();
         let mut credentialed: HashSet<String> = HashSet::new();
         let mut integrity: HashMap<String, String> = HashMap::new();
-        for face in &styles.font_faces {
+        // Font services declare every weight of a family (a dozen or more
+        // faces per family). When the faces in use do not fit the budget,
+        // fetch only those that match a weight and style the page asks for,
+        // so the families declared last (icon fonts) are reached.
+        let candidates = styles.font_faces.iter().filter(|f| {
+            let family = f.family.to_ascii_lowercase();
+            also.is_some_and(|a| a.contains(&family)) || (used.contains(&family) && covers(&f.unicode_range))
+        });
+        let needed: Option<HashSet<usize>> = (candidates.count() > self.max_fonts).then(|| {
+            let mut keep = HashSet::new();
+            for (i, face) in styles.font_faces.iter().enumerate() {
+                let family = face.family.to_ascii_lowercase();
+                if also.is_some_and(|a| a.contains(&family)) || !used.contains(&family) {
+                    keep.insert(i);
+                }
+            }
+            for (family, wanted) in &used_styles {
+                let faces: Vec<usize> = (0..styles.font_faces.len()).filter(|&i| styles.font_faces[i].family.eq_ignore_ascii_case(family) && covers(&styles.font_faces[i].unicode_range)).collect();
+                for &(weight, italic) in wanted {
+                    // Style first, then the weight nearest by the CSS rules.
+                    let same: Vec<usize> = faces.iter().copied().filter(|&i| styles.font_faces[i].italic == italic).collect();
+                    let pool = if same.is_empty() { &faces } else { &same };
+                    let w = |i: usize| styles.font_faces[i].weight;
+                    let rank = |i: usize| -> (u8, i32) {
+                        let (lo, hi) = w(i);
+                        let (lo, hi) = (lo as i32, hi as i32);
+                        let want = weight as i32;
+                        if lo <= want && want <= hi {
+                            return (0, 0);
+                        }
+                        let above = lo > want;
+                        let dist = if above { lo - want } else { want - hi };
+                        // 400..=500 look up to 500 first, then below; light
+                        // weights look below first; heavy ones above first.
+                        let group = if (400..=500).contains(&weight) {
+                            if above && lo <= 500 { 1 } else if !above { 2 } else { 3 }
+                        } else if weight < 400 {
+                            if !above { 1 } else { 2 }
+                        } else if above {
+                            1
+                        } else {
+                            2
+                        };
+                        (group, dist)
+                    };
+                    if let Some(&best) = pool.iter().min_by_key(|&&i| rank(i)) {
+                        keep.insert(best);
+                        // Faces split by `unicode-range` share a weight.
+                        for &i in pool.iter() {
+                            if styles.font_faces[i].weight == styles.font_faces[best].weight {
+                                keep.insert(i);
+                            }
+                        }
+                    }
+                }
+            }
+            keep
+        });
+        for (index, face) in styles.font_faces.iter().enumerate() {
             let family = face.family.to_ascii_lowercase();
             let forced = also.is_some_and(|a| a.contains(&family));
             if !forced && (!used.contains(&family) || !covers(&face.unicode_range)) {
+                continue;
+            }
+            if needed.as_ref().is_some_and(|keep| !keep.contains(&index)) {
                 continue;
             }
             if skip(face) {
@@ -2920,6 +2986,7 @@ impl Engine {
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
+        page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         // Anchored boxes follow their anchors through scrolling, which only a
         // new layout resolves.
         let anchored = page.styles.any_position_area
@@ -2930,6 +2997,10 @@ impl Engine {
             self.rebuild_display_list(page);
         } else {
             self.relayout_only(page);
+        }
+        // `scroll-state()` queries look at the scroll position.
+        if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
+            self.flush_layout(page);
         }
         self.resume_visible_lazy_frames(page);
     }
@@ -4173,9 +4244,95 @@ impl Page {
         if fixed { r.translate(self.page_scroll.0, self.page_scroll.1) } else { r }
     }
 
+    /// The bounds of `r` through the transforms of its ancestors when a 3D
+    /// transform is involved: transforms accumulate in a 3D rendering
+    /// context (`preserve-3d`), a parent's `perspective` applies to its
+    /// children, and a parent that is not `preserve-3d` flattens them.
+    /// `None` when every transform in the chain is 2D (or the chain has
+    /// sticky or viewport-fixed boxes, which the 2D path handles).
+    fn client_rect_3d(&self, node: NodeId, r: Rect) -> Option<Rect> {
+        use rabbithole_gfx::mat4;
+        let mut maybe_3d = false;
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let s = self.styles.get(n);
+            if let Some(s) = s {
+                if s.position == rabbithole_style::Position::Sticky || s.has_motion_path() {
+                    return None;
+                }
+                maybe_3d |= s.has_transform() && (s.transform3d.is_some() || !s.transform.iter().all(rabbithole_style::TransformOp::is_2d));
+            }
+            if self.doc.top_layer.contains(&n) {
+                return None;
+            }
+            cur = self.doc.flat_parent(n);
+        }
+        if !maybe_3d {
+            return None;
+        }
+        let apply = |m: &mat4::Mat4, p: [f64; 4]| -> [f64; 4] {
+            let row = |i: usize| m[i * 4] * p[0] + m[i * 4 + 1] * p[1] + m[i * 4 + 2] * p[2] + m[i * 4 + 3] * p[3];
+            [row(0), row(1), row(2), row(3)]
+        };
+        let divide = |p: [f64; 4]| -> [f64; 4] {
+            if p[3] != 0.0 && p[3] != 1.0 { [p[0] / p[3], p[1] / p[3], p[2] / p[3], 1.0] } else { p }
+        };
+        let (x0, y0, x1, y1) = (f64::from(r.x), f64::from(r.y), f64::from(r.x + r.w), f64::from(r.y + r.h));
+        let mut pts = [[x0, y0, 0.0, 1.0], [x1, y0, 0.0, 1.0], [x1, y1, 0.0, 1.0], [x0, y1, 0.0, 1.0]];
+        let mut any_3d = false;
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            let layout_box = self.layout.box_of(&self.doc, n);
+            if layout_box.is_some_and(|b| b.fixed) {
+                return None;
+            }
+            if let Some(m) = layout_box.and_then(|b| b.transform_matrix_3d()) {
+                any_3d |= !mat4::is_2d(&m);
+                for p in pts.iter_mut() {
+                    *p = apply(&m, *p);
+                }
+            }
+            if let Some(parent) = self.doc.flat_parent(n) {
+                if let Some(pb) = self.layout.box_of(&self.doc, parent) {
+                    if let Some(persp) = pb.child_perspective() {
+                        any_3d |= pts.iter().any(|p| p[2] != 0.0);
+                        for p in pts.iter_mut() {
+                            *p = divide(apply(&persp, *p));
+                        }
+                    }
+                    if !pb.style.preserves_3d() {
+                        for p in pts.iter_mut() {
+                            *p = divide(*p);
+                            p[2] = 0.0;
+                        }
+                    }
+                }
+            }
+            cur = self.doc.flat_parent(n);
+        }
+        if !any_3d {
+            return None;
+        }
+        let xy: Vec<(f64, f64)> = pts.iter().map(|p| { let p = divide(*p); (p[0], p[1]) }).collect();
+        if xy.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return None;
+        }
+        let min_x = xy.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+        let max_x = xy.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+        let min_y = xy.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = xy.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+        // The f32 matrices leave trigonometric noise (99.9999924 for 100); snap to 1e-4.
+        let snap = |v: f64| (v * 1e4).round() / 1e4;
+        let (min_x, max_x, min_y, max_y) = (snap(min_x), snap(max_x), snap(min_y), snap(max_y));
+        Some(Rect::new(min_x as f32, min_y as f32, (max_x - min_x) as f32, (max_y - min_y) as f32))
+    }
+
     /// Keep viewport coordinates intact for fixed subframes, including
     /// non-interactive ones that have no entry in the hit-test list.
     fn client_fragment_placement(&self, node: NodeId, mut r: Rect) -> (Rect, bool) {
+        if let Some(rect) = self.client_rect_3d(node, r) {
+            return (rect, false);
+        }
         // Only nested sticky boxes allocate this list. Keep translations
         // separate so each CSS transform still acts at the right level.
         let mut sticky = Vec::new();

@@ -1043,7 +1043,7 @@ fn parse_font_with_base(font: &str, base: f32) -> Option<rabbithole_style::casca
     // document's unit TLS.
     let mut parent = rabbithole_style::ComputedStyle::initial();
     parent.font_size = base;
-    let context = rabbithole_style::values::LengthContext {
+    let context = rabbithole_style::values::LengthContext { zoom: 1.0,
         font_size: base, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0,
         ch: 0.5, ex: 0.5, ic: 1.0, lh: base * 1.2,
     };

@@ -664,6 +664,9 @@ struct GridItem {
     /// Grid3 §3.4.1: ignore sub-item placement while sizing an automatically
     /// positioned subgrid in a lanes parent.
     parent_lanes_auto: bool,
+    /// `safe` overflow alignment (justify, align): an overflowing item
+    /// aligns to the start instead.
+    safe: (bool, bool),
 }
 
 /// §11.5.1 distribute `extra` space equally among `candidates` (indices),
@@ -2054,6 +2057,10 @@ impl<'a> Layouter<'a> {
                 column_names: true,
                 row_names: true,
                 parent_lanes_auto: false,
+                safe: (
+                    match cs.justify_self { ItemAlign::Auto => style.justify_items_flags, _ => cs.justify_self_flags }.has(rabbithole_style::AlignFlags::SAFE),
+                    align_flags.has(rabbithole_style::AlignFlags::SAFE),
+                ),
             };
             subgrid::item_edges(b,&mut item,col_gap,row_gap);
             items.push(item);
@@ -2437,6 +2444,7 @@ impl<'a> Layouter<'a> {
             }
         } else {
             match it.justify {
+                _ if it.safe.0 && free_w < 0.0 => 0.0,
                 ItemAlign::FlexEnd => free_w,
                 ItemAlign::Center => free_w / 2.0,
                 _ => 0.0,
@@ -2459,6 +2467,7 @@ impl<'a> Layouter<'a> {
             }
         } else {
             match it.align {
+                _ if it.safe.1 && free_h < 0.0 => 0.0,
                 ItemAlign::FlexEnd => free_h,
                 ItemAlign::Center => free_h / 2.0,
                 _ => 0.0,
