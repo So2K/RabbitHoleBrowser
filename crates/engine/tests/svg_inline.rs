@@ -93,18 +93,18 @@ fn animated_svg_content_updates_pixels_and_hit_testing_without_rebuilding_the_pa
     let mut e = engine();
     let mut p = load(&mut e, &format!("{STYLE}<style>svg{{display:block}}rect{{animation:move 20s linear infinite}}\
         @keyframes move{{0%,10%{{transform:translateX(1px)}}40%,to{{transform:translateX(101px)}}}}</style>\
-        <svg id=s width=250 height=60><rect id=r width=40 height=40 fill=red /></svg>"));
+        <svg id=s width=250 height=60><rect width=40 height=40 fill=red /></svg>"));
     e.tick(&mut p);
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 20, 20), (255, 0, 0));
-    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).localName"), "rect");
     let before = p.incr.stats.clone();
     e.start -= Duration::from_secs(10);
     e.tick(&mut p);
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 120, 20), (255, 0, 0));
     assert_ne!(rgb(&e, &p, 20, 20), (255, 0, 0));
-    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(120,20).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(120,20).localName"), "rect");
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).id"), "s");
     if std::env::var("RH_NO_PAINT_PATCH").as_deref() != Ok("1") {
         assert_eq!(before.layout_full, p.incr.stats.layout_full);
@@ -137,4 +137,27 @@ fn deferred_svg_animation_draws_the_latest_frame_once_it_enters_the_painted_area
     let row = &c.data[120 * 400..121 * 400];
     assert_ne!(row[230], row[120], "painted at {:?}", row.iter().position(|v| *v != row[230]));
     assert_eq!(row[20], row[230]);
+}
+
+#[test]
+fn an_animated_clip_path_updates_other_elements_paint_and_hits() {
+    use std::time::Duration;
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>svg{{display:block}}#m{{animation:move 20s linear infinite}}\
+        @keyframes move{{0%,10%{{transform:translateX(1px)}}40%,80%{{transform:translateX(98px)}}}}\
+        section{{background:red;width:210px;height:60px;clip-path:url(#m)}}</style>\
+        <svg width=210 height=40><defs><clipPath id=m><rect width=40 height=40 /></clipPath></defs>\
+        <rect width=4 height=4 fill=blue /></svg><section id=panel></section>"));
+    e.tick(&mut p);
+    e.present(&mut p);
+    let at = |e: &mut Engine, p: &mut Page, x| eval(e, p, &format!("document.elementFromPoint({x},60).id"));
+    assert_eq!(rgb(&e, &p, 20, 60), (255, 0, 0));
+    assert_eq!(at(&mut e, &mut p, 20), "panel");
+    e.start -= Duration::from_secs(10);
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_ne!(rgb(&e, &p, 20, 60), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 120, 60), (255, 0, 0));
+    assert_ne!(at(&mut e, &mut p, 20), "panel");
+    assert_eq!(at(&mut e, &mut p, 120), "panel");
 }

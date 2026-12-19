@@ -1611,11 +1611,16 @@ pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
     if page.incr.inline_svgs.is_empty() || !in_svg(&page.doc, node) {
         return false;
     }
+    // A named drawing or one of its ancestors can also be used from
+    // outside this image, e.g. as the clip path of an HTML element.
+    let mut addressable = false;
     let mut top = None;
     let mut cur = Some(node);
     while let Some(c) = cur {
         if page.doc.is_element(c, "svg") {
             top = Some(c);
+        } else if in_svg(&page.doc, c) && page.doc.attr(c, "id").is_some() {
+            addressable = true;
         }
         cur = page.doc.parent(c);
     }
@@ -1630,7 +1635,7 @@ pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) -> bool {
             incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
         }
     }
-    node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
+    !addressable && node != t && page.layout.box_of(&page.doc, t).is_some_and(|b| b.image.is_some() && b.children.is_empty())
 }
 
 fn in_svg(doc: &Document, n: NodeId) -> bool {
