@@ -1332,6 +1332,15 @@ fn child(page: &mut Page, i: usize) -> &mut Page {
 }
 
 #[test]
+fn frame_source_accepts_utf8_across_the_javascript_prefix_boundary() {
+    let mut e = engine();
+    // Byte 11 falls inside the last character of the data URL.
+    let mut page = load(&mut e, r#"<iframe src="data:,abc天"></iframe><iframe src="JaVaScRiPt:void(0)"></iframe>"#);
+    assert_eq!(child(&mut page, 0).url.scheme, "data");
+    assert_eq!(child(&mut page, 1).url.to_string(), "about:blank");
+}
+
+#[test]
 fn srcdoc_frame_is_laid_out_and_painted_into_the_parent() {
     let mut e = engine();
     let inner = r#"<style>html,body{margin:0;background:rgb(255,0,0)}</style><p>inside</p>"#;

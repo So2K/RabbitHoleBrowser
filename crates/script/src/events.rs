@@ -2649,7 +2649,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 let download = doc.attr(n.node, "download").is_some();
                 (href, target, noopener, noreferrer, download)
             });
-            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
+            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:"))) {
                 // A javascript: URL runs in the page, unless a policy refuses it.
                 if !crate::csp::blocks_javascript_url(realm, n, href) && target.is_none() {
                     let code = rabbithole_net::url::percent_decode(&href[11..]);

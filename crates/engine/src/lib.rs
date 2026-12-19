@@ -1541,14 +1541,17 @@ impl Loader {
     }
 
     pub(crate) fn fetch_images_into_cache(&self, urls: &[Url]) {
-        self.fetch_images_with_hints(urls, &HashMap::new());
+        self.fetch_images_with_hints(urls, None);
     }
 
-    /// [`Loader::fetch_images_into_cache`] where the layout already knows
-    /// the size (device pixels, `hints` by URL) some of the images will be
-    /// shown at: large ones are reduced right after decoding, on the
-    /// decoding thread, so the full-size pixels never reach the cache.
-    pub(crate) fn fetch_images_with_hints(&self, urls: &[Url], hints: &HashMap<String, (f32, f32)>) {
+    /// The page queue has already scheduled this URL on a background worker.
+    /// Use the same thread for the request and its decode, including any
+    /// size hint that reduces the decoded image before it reaches the cache.
+    fn fetch_image_on_worker(&self, url: &Url, hints: &HashMap<String, (f32, f32)>) {
+        self.fetch_images_with_hints(std::slice::from_ref(url), Some(hints));
+    }
+
+    fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>) {
         let mut to_fetch: Vec<Url> = Vec::new();
         {
             let mut caches = self.caches.lock().unwrap();
@@ -1569,7 +1572,15 @@ impl Loader {
         fetcher.max_body = 32 * 1024 * 1024;
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t0 = std::time::Instant::now();
-        let results = fetcher.fetch_many_with_policy(&to_fetch, 8, Destination::Image, self.initiator.as_ref(), &|u| self.subresource_policy(u));
+        let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
+        let results = if on_worker {
+            let url = &to_fetch[0];
+            let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
+            request.referer = self.initiator.clone();
+            vec![fetcher.request(&request)]
+        } else {
+            fetcher.fetch_many_with_policy(&to_fetch, 8, Destination::Image, self.initiator.as_ref(), &|u| self.subresource_policy(u))
+        };
         if debug {
             eprintln!("[fetch] {} images in {:?}", to_fetch.len(), t0.elapsed());
             for (u, r) in to_fetch.iter().zip(results.iter()) {
@@ -1579,31 +1590,41 @@ impl Loader {
                 }
             }
         }
-        // Decode in parallel without holding the cache lock (the UI thread
+        // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
         let jobs: Vec<(Url, Option<Response>)> = to_fetch.into_iter().zip(results).map(|(u, r)| (u, r.ok().filter(|resp| resp.status < 400))).collect();
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let decoded: Mutex<Vec<(String, Option<Arc<Image>>)>> = Mutex::new(Vec::with_capacity(jobs.len()));
-        std::thread::scope(|scope| {
-            for _ in 0..threads.min(jobs.len()) {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((u, resp)) = jobs.get(i) else { break };
-                    let td = std::time::Instant::now();
-                    let img = resp.as_ref().and_then(|r| decode_image(&r.body, &r.content_type, &u.path, u.fragment.as_deref()).map(|i| i.with_source(&r.body))).map(|i| match hints.get(&u.to_string()) {
-                        Some(&(w, h)) => images::display_hint(i, w, h),
-                        None => i,
-                    }).map(Arc::new);
-                    if debug {
-                        eprintln!("[decode] {:?} {} -> {}", td.elapsed(), u, img.as_ref().map(|i| format!("{}x{}{}", i.width, i.height, if i.is_animated() { " animated" } else { "" })).unwrap_or_else(|| "none".into()));
-                    }
-                    decoded.lock().unwrap().push((u.to_string(), img));
-                });
+        let decode = |(u, resp): &(Url, Option<Response>)| {
+            let td = std::time::Instant::now();
+            let key = u.to_string();
+            let img = resp.as_ref().and_then(|r| decode_image(&r.body, &r.content_type, &u.path, u.fragment.as_deref()).map(|i| i.with_source(&r.body))).map(|i| match worker_hints.and_then(|h| h.get(&key)) {
+                Some(&(w, h)) => images::display_hint(i, w, h),
+                None => i,
+            }).map(Arc::new);
+            if debug {
+                eprintln!("[decode] {:?} {} -> {}", td.elapsed(), u, img.as_ref().map(|i| format!("{}x{}{}", i.width, i.height, if i.is_animated() { " animated" } else { "" })).unwrap_or_else(|| "none".into()));
             }
-        });
+            (key, img)
+        };
+        let decoded = if on_worker {
+            vec![decode(&jobs[0])]
+        } else {
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let results = Mutex::new(Vec::with_capacity(jobs.len()));
+            std::thread::scope(|scope| {
+                for _ in 0..threads.min(jobs.len()) {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(job) = jobs.get(i) else { break };
+                        let item = decode(job);
+                        results.lock().unwrap().push(item);
+                    });
+                }
+            });
+            results.into_inner().unwrap()
+        };
         let mut caches = self.caches.lock().unwrap();
-        for (k, img) in decoded.into_inner().unwrap() {
+        for (k, img) in decoded {
             if img.is_none() {
                 let doc_type = jobs.iter().find(|(u, _)| u.to_string() == k).and_then(|(_, r)| r.as_ref()).map(|r| {
                     let mime = r.content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();

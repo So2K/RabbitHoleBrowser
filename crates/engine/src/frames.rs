@@ -3250,7 +3250,7 @@ fn frame_source(doc: &Document, node: NodeId, base: &Url) -> FrameSource {
     if src.is_empty() || src.eq_ignore_ascii_case("about:blank") {
         return FrameSource::Blank;
     }
-    if src.len() >= 11 && src[..11].eq_ignore_ascii_case("javascript:") {
+    if src.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:")) {
         return FrameSource::Blank;
     }
     match crate::encoding_join(doc, base, src) {

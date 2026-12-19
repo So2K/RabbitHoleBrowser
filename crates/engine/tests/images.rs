@@ -284,7 +284,7 @@ mod image_preload {
         orb, BrokeredResponse, BrokeredSocket, Destination, FetchError, NetworkBroker,
         RedirectCheck, Request, Response, ResponseType,
     };
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::{mpsc, Arc, Condvar, Mutex};
     use std::time::Duration;
 
     const PNG: &[u8] = include_bytes!("fixtures/images/red_20x10.png");
@@ -295,6 +295,7 @@ mod image_preload {
         requests: Mutex<Vec<(String, Destination, Option<Url>)>>,
         blocked: Mutex<Vec<String>>,
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        burst: Option<(mpsc::Sender<()>, Mutex<bool>, Condvar)>,
     }
 
     impl NetworkBroker for Broker {
@@ -304,6 +305,11 @@ mod image_preload {
             }
             let initiator = req.initiator.as_ref().or(req.referer.as_ref());
             self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
+            if let Some((started, open, signal)) = &self.burst {
+                started.send(()).unwrap();
+                let (_guard, wait) = signal.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open).unwrap();
+                assert!(!wait.timed_out(), "image requests must leave the page free to release them");
+            }
             if req.url.path == "/hold.png" {
                 if let Some((started, release)) = self.gate.lock().unwrap().take() {
                     started.send(()).unwrap();
@@ -337,6 +343,52 @@ mod image_preload {
         fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
             panic!("unexpected socket")
         }
+    }
+
+    #[test]
+    fn repeated_image_updates_share_a_limit_and_drain_every_request() {
+        let (started, requests) = mpsc::channel();
+        let broker = Arc::new(Broker {
+            burst: Some((started, Mutex::new(false), Condvar::new())),
+            ..Broker::default()
+        });
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.loader.fetcher.network_broker = Some(broker.clone());
+        let owner = Url::parse_absolute(OWNER).unwrap();
+        let mut page = engine.load_html(r#"<!doctype html><body><script>
+            var loaded = 0, images = [];
+            function add(i) {
+                const img = new Image();
+                img.onload = () => ++loaded;
+                img.src = '/burst/' + i + '.png';
+                images.push(img);
+            }
+        </script>"#, owner.clone(), VP);
+        settle(&engine, &mut page);
+
+        // Separate syncs used to start independent workers without a shared limit.
+        for i in 0..18 {
+            engine.eval_in_page(&mut page, &format!("add({i})"));
+            engine.tick(&mut page);
+        }
+        // A second consumer of a queued URL shares its request. A restyle and a
+        // change to the page URL must preserve the original request's initiator.
+        engine.eval_in_page(&mut page, "add(12); document.body.style.color = 'red'; history.pushState(null, '', '/later')");
+        engine.tick(&mut page);
+        assert_eq!(page.images_in_flight(), 18);
+        for _ in 0..6 {
+            requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        assert!(matches!(requests.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        let (_, open, signal) = broker.burst.as_ref().unwrap();
+        *open.lock().unwrap() = true;
+        signal.notify_all();
+        settle(&engine, &mut page);
+        assert_eq!(page.images_in_flight(), 0);
+        assert_eq!(engine.eval_in_page(&mut page, "loaded"), "19");
+        let records = broker.requests.lock().unwrap();
+        assert_eq!(records.len(), 18);
+        assert!(records.iter().all(|(_, _, from)| from.as_ref() == Some(&owner)));
     }
 
     #[test]

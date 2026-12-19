@@ -224,6 +224,16 @@ fn link_spanning_lines_and_block_inside_link() {
 }
 
 #[test]
+fn pointer_and_script_clicks_accept_utf8_across_the_javascript_prefix_boundary() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"<a href="images/café" style="display:block;height:30px">go</a>"#);
+    let up = e.click_at(&mut page, 5.0, 10.0, Modifiers::default());
+    let ClickAction::Navigate { url, .. } = up.action else { panic!("expected link navigation") };
+    assert_eq!(url, page.url.join("images/café").unwrap());
+    assert_eq!(eval(&e, &mut page, "document.querySelector('a').click(); 'done'"), "done");
+}
+
+#[test]
 fn click_follows_link_with_modifiers_and_target() {
     let mut e = engine(false);
     let mut page = load(
