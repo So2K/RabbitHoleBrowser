@@ -5638,31 +5638,32 @@ impl Realm {
 
     pub(crate) fn set_function_name(&mut self, f: &Value, key: &PropertyKey, prefix: &str) {
         if let V::Object(id) = f.v() {
-            let base = match key {
-                PropertyKey::String(s) => s.to_rust_string(),
-                PropertyKey::Symbol(s) => {
-                    if self.is_private_symbol(*s) {
-                        self.symbol_description(*s)
-                    } else if self.symbols.get(s.0 as usize).is_some_and(|i| i.description.is_none()) {
-                        // A symbol without description names it "".
-                        String::new()
-                    } else {
-                        format!("[{}]", self.symbol_description(*s))
-                    }
-                }
-            };
-            let name = if prefix.is_empty() { base } else { format!("{} {}", prefix, base) };
             let existing = self.obj(id).props.get(&names::name()).map(|p| p.value.clone());
             // (An accessor is always renamed: its static name lacks the prefix.)
             let keep = prefix.is_empty() && matches!(existing.as_ref().map(Value::v), Some(V::String(s)) if !s.is_empty());
             if !keep {
+                // Keep the UTF-16 code units, including lone surrogates.
+                // A plain computed property can reuse the key directly.
+                let base = match key {
+                    PropertyKey::String(name) => name.clone(),
+                    PropertyKey::Symbol(sym) => match self.symbols.get(sym.0 as usize) {
+                        Some(info) if info.is_private => info.description.clone().unwrap_or_else(|| JsStr::new("")),
+                        Some(info) => match &info.description {
+                            Some(text) => JsStr::new("[").concat(text).concat(&JsStr::new("]")),
+                            None => JsStr::new(""),
+                        },
+                        None => JsStr::new("[]"),
+                    },
+                };
+                let name = if prefix.is_empty() { base } else { JsStr::new(&format!("{prefix} ")).concat(&base) };
+
                 // Every function has its own `name` (replaced in place, so
                 // a function whose prototype is pending stays so); one
                 // whose `name` was deleted gets it back at the end.
                 if existing.is_none() {
                     self.unlazy(id);
                 }
-                self.obj_mut(id).props.insert(names::name(), Property::data(Value::str(&name), CONFIGURABLE));
+                self.obj_mut(id).props.insert(names::name(), Property::data(Value::from(name), CONFIGURABLE));
             }
         }
     }

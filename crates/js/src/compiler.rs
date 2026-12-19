@@ -173,13 +173,9 @@ pub struct LazyCode {
     /// compiles there (once for all copies) and the result is copied.
     shared: Option<Rc<FunctionCode>>,
     func: LazyFn,
-    name: String,
     env: Option<Rc<LazyScope>>,
     parent_strict: bool,
     class_depth: u32,
-    module: Option<u32>,
-    filename: Rc<str>,
-    source: std::sync::Arc<str>,
     /// See [`Compiler::outer_ctx`].
     outer_ctx: (bool, bool, bool, bool),
 }
@@ -193,7 +189,7 @@ enum LazyFn {
     /// Dropped: the function is parsed again from the source at the span
     /// of its code when it is first called (or called again after code
     /// flushing). Early errors were found by the first parse.
-    Span { span: (u32, u32), pos: Pos, is_async: bool, self_binding: bool, info: crate::ast::ReparseInfo },
+    Span { pos: Pos, is_async: bool, self_binding: bool, info: crate::ast::ReparseInfo },
 }
 
 /// Functions parsed in full are dropped from lazy stubs and parsed again
@@ -463,9 +459,9 @@ impl LazyScope {
 }
 
 impl LazyCode {
-    /// Bytes this stub keeps of its own (reporting): the struct and name.
+    /// The name and its source text belong to the enclosing FunctionCode.
     pub(crate) fn census_bytes(&self) -> usize {
-        std::mem::size_of::<LazyCode>() + self.name.capacity()
+        std::mem::size_of::<LazyCode>()
     }
     /// What the stub keeps of its function: `(span records, tree bytes)`.
     /// A tree is only the parameters and the skipped body's record (name
@@ -485,12 +481,13 @@ impl LazyCode {
         }
     }
     /// The function to compile: its kept tree, or parsed again from source.
-    fn function(&self, code: &FunctionCode) -> CResult<Rc<Function>> {
+    fn function(&self, code: &FunctionCode, source: &std::sync::Arc<str>) -> CResult<Rc<Function>> {
         match &self.func {
             LazyFn::Tree(f) => Ok(f.clone()),
-            LazyFn::Span { span, pos, is_async, self_binding, info } => {
+            LazyFn::Span { pos, is_async, self_binding, info } => {
+                let span = code.source_span.expect("a deferred parse always has a source span");
                 REPARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut f = crate::parser::reparse_function(&self.source, *span, *pos, *is_async, *info).map_err(|e| CompileError {
+                let mut f = crate::parser::reparse_function(source, span, *pos, *is_async, *info).map_err(|e| CompileError {
                     message: format!("{} ({}:{}:{})", e.message, code.filename, e.line, e.column),
                     pos: Pos { line: e.line, column: e.column },
                 })?;
@@ -533,17 +530,20 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         };
         return Ok(FunctionCode::fresh_copy_in(&compiled, &code.filename));
     }
-    let func = lz.function(code)?;
+    // Fresh copies compile through their original above. The original
+    // already owns the source, filename identity, module and function name.
+    let source = code.source.as_ref().expect("a lazy function always keeps its source");
+    let func = lz.function(code, source)?;
     let mut c = Compiler {
         empty_tables: Default::default(),
         completion: false,
         fns: Vec::new(),
-        filename: lz.filename.clone(),
-        source: lz.source.clone(),
+        filename: code.filename.clone(),
+        source: source.clone(),
         pending_tweak: None,
         chain_stack: Vec::new(),
         loose_chain_exits: Vec::new(),
-        module: lz.module,
+        module: code.module,
         captures: CaptureMap::default(),
         internal_error: None,
         outer: lz.env.clone(),
@@ -553,7 +553,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
     };
     // A transparent parent: no bindings of its own, not a scope at run
     // time; names resolve through `outer`.
-    let mut parent = FnState::new("", CodeFlags { is_strict: lz.parent_strict, ..Default::default() }, true, lz.filename.clone());
+    let mut parent = FnState::new("", CodeFlags { is_strict: lz.parent_strict, ..Default::default() }, true, code.filename.clone());
     parent.scopes[0].materialized = false;
     parent.class_depth = lz.class_depth;
     c.fns.push(parent);
@@ -561,7 +561,10 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
         // Known while compiling the body (direct eval's `super` checks).
         c.pending_tweak = Some(Box::new(|fl: &mut CodeFlags| fl.is_method = true));
     }
-    let idx = c.compile_function(&func, Some(&lz.name))?;
+    // A named function already supplies its name through the parsed
+    // tree. Only an inferred name needs converting back from JS text.
+    let inferred = func.name.is_none().then(|| code.name.to_source_string());
+    let idx = c.compile_function(&func, inferred.as_deref())?;
     c.check_internal()?;
     let mut parent = c.fns.pop().unwrap();
     if code.flags.is_method {
@@ -1034,20 +1037,16 @@ impl Compiler {
             && span.1 as usize <= self.source.len()
             && (span_lazy_enabled() || !matches!(f.body, FunctionBody::Lazy(_)))
         {
-            LazyFn::Span { span, pos: f.pos, is_async: f.is_async, self_binding: f.self_binding, info: f.reparse }
+            LazyFn::Span { pos: f.pos, is_async: f.is_async, self_binding: f.self_binding, info: f.reparse }
         } else {
             LazyFn::Tree(f.clone())
         };
         let lazy = LazyCode {
             shared: None,
             func,
-            name: fname.clone(),
             env,
             parent_strict,
             class_depth: self.fs_ref().class_depth,
-            module: self.module,
-            filename: self.fs_ref().filename.clone(),
-            source: self.source.clone(),
             outer_ctx: self.function_ctx(),
         };
         let code = FunctionCode {
