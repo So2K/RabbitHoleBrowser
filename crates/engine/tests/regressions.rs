@@ -2109,6 +2109,16 @@ fn a_fixed_target_tracks_an_anchor_in_the_scrolling_document() {
 }
 
 #[test]
+fn scroll_compensation_applies_per_axis_only_to_anchors_sharing_the_scroller() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}.s{position:relative;width:200px;height:200px;overflow:scroll}.sp{width:500px;height:500px}.k{position:absolute;top:100px;left:100px;width:10px;height:10px}#d{anchor-name:--d}#g{anchor-name:--g}#t{position:fixed;position-anchor:--d;top:anchor(--g top);left:anchor(--g left);width:10px;height:10px;position-visibility:always}</style><div id=o class=s><div id=n class=s><div class=sp></div><div id=d class=k></div></div><div class=sp></div><div id=g class=k></div></div><div id=t></div>");
+    let at = |e: &_, page: &mut _, ox: &str, oy: &str| eval(e, page, &format!("(() => {{ n.style.overflowX='{ox}'; n.style.overflowY='{oy}'; o.scrollTo(0,0); o.scrollTo(50,50); const r = t.getBoundingClientRect(); return [r.left, r.top].join(','); }})()"));
+    assert_eq!(at(&e, &mut page, "scroll", "scroll"), "100,100");
+    assert_eq!(at(&e, &mut page, "clip", "scroll"), "50,100");
+    assert_eq!(at(&e, &mut page, "scroll", "clip"), "100,50");
+}
+
+#[test]
 fn a_box_too_big_for_its_position_area_stays_inside_the_initial_containing_block() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<style>body{margin:0}#a{position:absolute;left:100px;top:300px;width:40px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;position-area:left center;width:300px;height:10px}</style><div id=a></div><div id=t></div>");
