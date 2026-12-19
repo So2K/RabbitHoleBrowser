@@ -1915,3 +1915,27 @@ fn custom_property_cycles_spare_the_variables_that_only_reach_them() {
     // A declaration invalid at computed-value time computes as unset, not as the earlier one.
     assert_eq!(s.width, Length::Auto);
 }
+
+/// A responsive design system chains one custom property per breakpoint,
+/// each with a `var()` fallback: the chain stays valid well past a few links.
+#[test]
+fn long_var_fallback_chain_resolves() {
+    let (doc, t) = styled(
+        "<p>x</p>",
+        "p { --f0: 12px; --f1: var(--a1, var(--f0)); --f2: var(--a2, var(--f1)); --f3: var(--a3, var(--f2)); \
+         --f4: var(--a4, var(--f3)); --f5: var(--a5, var(--f4)); --f6: var(--a6, var(--f5)); font-size: var(--f6) }",
+    );
+    assert_eq!(style_of(&doc, &t, "p").computed_font_size(), 12.0);
+}
+
+/// A chain that repeats each reference is bounded instead of exponential.
+#[test]
+fn doubling_var_chain_is_invalid() {
+    let mut css = String::from("p { --v0: 1px;");
+    for i in 1..=40 {
+        css.push_str(&format!(" --v{i}: var(--v{}) var(--v{});", i - 1, i - 1));
+    }
+    css.push_str(" font-size: 20px; margin-left: var(--v40) }");
+    let (doc, t) = styled("<p>x</p>", &css);
+    assert_eq!(style_of(&doc, &t, "p").computed_font_size(), 20.0);
+}

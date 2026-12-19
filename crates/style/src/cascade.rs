@@ -2702,13 +2702,22 @@ pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Optio
     substitute_value(value, vars, depth, None)
 }
 
+/// How deep `var()` references and fallbacks may nest. Design systems chain
+/// a handful of custom properties per breakpoint, each link costing two
+/// levels (the reference and its fallback).
+const MAX_VAR_DEPTH: u32 = 32;
+
+/// The most tokens a substituted value may have, which bounds the work of a
+/// chain that repeats each reference (the depth alone would allow 2^depth).
+const MAX_VAR_TOKENS: usize = 16 * 1024;
+
 fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
     if let Some(evaluate) = evaluation {
         if depth > 32 {
             return None;
         }
         evaluate.charge(value.len())?;
-    } else if depth > 8 {
+    } else if depth > MAX_VAR_DEPTH {
         return None;
     }
     let mut out = Vec::with_capacity(value.len());
@@ -2716,6 +2725,9 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
     let mut poisoned = false;
     let mut i = 0;
     while i < value.len() {
+        if evaluation.is_none() && out.len() > MAX_VAR_TOKENS {
+            return None;
+        }
         match &value[i] {
             Token::Function(f) if (f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) && attrs_active() => {
                 // No arguments: `sibling-index()` / `sibling-count()`.
