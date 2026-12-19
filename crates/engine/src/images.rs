@@ -11,9 +11,9 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Image, Rect};
 use rabbithole_layout::LayoutBox;
 use rabbithole_net::Url;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Lazy images start loading this far (CSS px) outside the viewport.
@@ -637,6 +637,35 @@ struct Req {
     delays_load: bool,
 }
 
+/// Keep the same six-way image parallelism across all of a page's syncs.
+/// Repeated script mutations may start another sync before the first finishes.
+const IMAGE_FETCH_LIMIT: usize = 6;
+
+/// A source change captures its initiator, referrer policy and size hints
+/// immediately, even when it must wait for an earlier request to finish.
+struct ImageBatch {
+    loader: crate::Loader,
+    hints: HashMap<String, (f32, f32)>,
+}
+
+/// Workers hold a weak reference only, so dropping the page cancels its
+/// waiting requests. A worker exits as soon as there is no more work.
+#[derive(Default)]
+struct ImageQueue {
+    waiting: VecDeque<(Url, Arc<ImageBatch>)>,
+    workers: usize,
+}
+
+impl ImageQueue {
+    fn next(&mut self) -> Option<(Url, Arc<ImageBatch>)> {
+        let next = self.waiting.pop_front();
+        if next.is_none() {
+            self.workers -= 1;
+        }
+        next
+    }
+}
+
 /// Per-page image bookkeeping (lives in [`Page`]).
 pub struct ImageState {
     reqs: HashMap<NodeId, Req>,
@@ -647,9 +676,11 @@ pub struct ImageState {
     /// off; they are requested for real when it is turned on.
     skipped: HashSet<NodeId>,
     environment: Option<(Viewport, f32)>,
+    /// Includes queued URLs so restyles share the request and load waits for it.
     in_flight: HashSet<String>,
-    tx: Sender<Vec<String>>,
-    rx: Receiver<Vec<String>>,
+    queue: Arc<Mutex<ImageQueue>>,
+    tx: Sender<String>,
+    rx: Receiver<String>,
     /// Elements whose source scripts changed (including detached
     /// `new Image()` elements, which are not in the tree).
     pub(crate) script_nodes: Vec<NodeId>,
@@ -725,6 +756,7 @@ impl Default for ImageState {
             skipped: HashSet::new(),
             environment: None,
             in_flight: HashSet::new(),
+            queue: Arc::default(),
             tx,
             rx,
             script_nodes: Vec::new(),
@@ -755,6 +787,30 @@ pub struct ImageInfo {
 }
 
 impl ImageState {
+    fn enqueue(&self, urls: Vec<Url>, batch: ImageBatch) {
+        let batch = Arc::new(batch);
+        let start = {
+            let mut queue = self.queue.lock().unwrap();
+            let start = urls.len().min(IMAGE_FETCH_LIMIT - queue.workers);
+            queue.workers += start;
+            queue.waiting.extend(urls.into_iter().map(|url| (url, batch.clone())));
+            start
+        };
+        for _ in 0..start {
+            let queue = Arc::downgrade(&self.queue);
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                // Release the queue lock before any network or decode work.
+                while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
+                    batch.loader.fetch_images_with_hints(std::slice::from_ref(&url), &batch.hints);
+                    if tx.send(url.to_string()).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
     /// `img.decode()` wants `n` loaded now, wherever it is.
     pub fn force_load(&mut self, n: NodeId) {
         self.forced.insert(n);
@@ -1139,10 +1195,8 @@ impl Engine {
                 page.image_state.favicon_url = Some(String::new());
             }
         }
+        to_fetch.retain(|url| page.image_state.in_flight.insert(url.to_string()));
         if !to_fetch.is_empty() {
-            for u in &to_fetch {
-                page.image_state.in_flight.insert(u.to_string());
-            }
             page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
             // Sizes the boxes of the elements have now (known after the first
             // layout; an image without dimensions has none yet).
@@ -1167,16 +1221,7 @@ impl Engine {
                 }
             }
             let loader = self.loader.bound_to(page);
-            let tx = page.image_state.tx.clone();
-            std::thread::spawn(move || {
-                // Small batches so the first images show up early.
-                for chunk in to_fetch.chunks(6) {
-                    loader.fetch_images_with_hints(chunk, &hints);
-                    if tx.send(chunk.iter().map(|u| u.to_string()).collect()).is_err() {
-                        break;
-                    }
-                }
-            });
+            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
         }
         changed
     }
@@ -1220,11 +1265,9 @@ impl Engine {
             return variants;
         }
         let mut done: HashSet<String> = HashSet::new();
-        while let Ok(batch) = state.rx.try_recv() {
-            for k in batch {
-                state.in_flight.remove(&k);
-                done.insert(k);
-            }
+        while let Ok(key) = state.rx.try_recv() {
+            state.in_flight.remove(&key);
+            done.insert(key);
         }
         state.next_poll = (!state.in_flight.is_empty() || !state.variants_pending.is_empty()).then(|| Instant::now() + IMAGE_POLL_INTERVAL);
         if done.is_empty() {
