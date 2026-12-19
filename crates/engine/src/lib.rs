@@ -1469,7 +1469,7 @@ impl Loader {
         for s in styles.styles.iter().flatten() {
             consider(s);
         }
-        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()) {
+        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()).chain(styles.marker.iter().flatten()).chain(styles.first_letter.iter().flatten()).chain(styles.first_line.iter().flatten()) {
             consider(s);
         }
         // With deferral, only the first ones are fetched before layout; the
@@ -3114,8 +3114,10 @@ impl Engine {
     /// Child frames changed since [`Engine::present`] are painted from
     /// their current content (slower than presenting first).
     pub fn render_scaled(&self, page: &Page, canvas: &mut Canvas, scroll_x: f32, scroll_y: f32, scale: f32) {
+        // (A translucent background is painted by the display list over the
+        // white backdrop; filling it here too would apply it twice.)
         canvas.clear(Color::WHITE);
-        if page.background.a > 0 {
+        if page.background.a == 255 {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);
         }
@@ -3291,6 +3293,13 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             // Geometry properties set by CSS (the attributes are not mapped;
             // an initial value leaves the attribute).
             "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref()?.get(prop).filter(|v| Some(*v) != rabbithole_style::SvgGeometry::default().get(prop))? {
+                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
+                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
+                _ => None,
+            },
+            // `width` / `height` of shapes and images are CSS properties
+            // (SVG 2 §8); the root keeps its attributes.
+            "width" | "height" if node != n => match if prop == "width" { s.width } else { s.height } {
                 rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
                 rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
                 _ => None,

@@ -598,6 +598,27 @@ impl HitList {
     }
 }
 
+/// The opaque glyphs (and the clips and transforms around them) of a painted
+/// item, flattening the groups (filter, blend, isolation) they sit in.
+fn mask_glyphs(it: DisplayItem, out: &mut Vec<DisplayItem>) {
+    match it {
+        DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, oblique, .. } => {
+            out.push(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Vec::new(), small_caps, oblique });
+        }
+        it @ (DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PopClip | DisplayItem::PushTransform(_) | DisplayItem::PopTransform) => out.push(it),
+        DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => {
+            for it in items {
+                mask_glyphs(it, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clip_key(r: &Rect) -> [u32; 4] {
+    [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()]
+}
+
 impl DisplayList {
     fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
@@ -655,6 +676,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         bg = Color::rgb(mix(bg.r), mix(bg.g), mix(bg.b));
         root_bg_painted = true;
     }
+    let canvas_start = list.items.len();
     if !bg.is_transparent() {
         list.push(DisplayItem::Rect {
             rect: bounds,
@@ -669,6 +691,15 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         let vp = Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height);
         background::paint_canvas_layers(&mut list, &g, &src.style, ctx.background_images, vp, bounds);
         canvas_source = None;
+    }
+    // The root element's filter applies to the canvas background it
+    // propagated (CSS Filter Effects 1 §3). Colour filters need no
+    // neighbours, so the page-sized canvas is filtered alone (blurs and
+    // shadows would smear its edges: left out).
+    let colour_only = |f: &rabbithole_style::FilterOp| !matches!(f, rabbithole_style::FilterOp::Blur(_) | rabbithole_style::FilterOp::DropShadow { .. } | rabbithole_style::FilterOp::Url(_));
+    if list.items.len() > canvas_start && !root.style.filters.is_empty() && root.style.filters.iter().all(colour_only) {
+        let items: Vec<DisplayItem> = list.items.drain(canvas_start..).collect();
+        list.push(DisplayItem::Filtered { bounds, filters: root.style.filters.clone(), items, svg: None });
     }
     // The top layer (modal dialogs): painted after everything else, in
     // viewport coordinates, each over its `::backdrop`.
@@ -705,6 +736,7 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
         scope: None,
         hoisted: top_layer.iter().map(|(_, b)| *b as *const LayoutBox as usize).collect(),
         listed: std::collections::HashSet::new(),
+        clip_radii: Default::default(),
         flipped: false,
         wm_bg: None,
         piece_geom: None,
@@ -793,6 +825,8 @@ struct Painter<'l, 't, 'a> {
     /// context: floats and inline-blocks are painted like stacking
     /// contexts inside it, and must not list (and paint) them again.
     listed: std::collections::HashSet<usize>,
+    /// Corner radii of the overflow clips handed down as plain rects.
+    clip_radii: std::cell::RefCell<std::collections::HashMap<[u32; 4], Radii>>,
     /// Inside an odd number of reflections (`vertical-lr` subtrees): text
     /// is flipped back locally so glyphs read sideways, not mirrored.
     flipped: bool,
@@ -931,16 +965,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// Overflow clipping in local coordinates, bounded by the painting area.
     fn overflow_clip_rect(&self, b: &LayoutBox) -> Rect {
-        let pr = Self::overflow_clip_edge(b).0;
+        let (pr, radii) = Self::overflow_clip_edge(b);
         let (clip_x, clip_y) = b.overflow_clip_axes();
         // The unconstrained axis needs only cover the current painting area.
         // Bounds are already mapped back through any ancestor transforms.
-        Rect::new(
+        let r = Rect::new(
             if clip_x { pr.x } else { self.bounds.x },
             if clip_y { pr.y } else { self.bounds.y },
             if clip_x { pr.w } else { self.bounds.w },
             if clip_y { pr.h } else { self.bounds.h },
-        )
+        );
+        // The clips of deferred descendants travel as plain rects: their
+        // rounded corners are looked up again when the clip is pushed.
+        if (clip_x, clip_y) == (true, true) && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
+            self.clip_radii.borrow_mut().insert(clip_key(&r), radii);
+        }
+        r
+    }
+
+    /// Push the overflow clip `r` of an ancestor, with the rounded corners
+    /// its box has.
+    fn push_clip_rect(&mut self, r: Rect) {
+        let radii = {
+            let m = self.clip_radii.borrow();
+            if m.is_empty() { None } else { m.get(&clip_key(&r)).copied() }
+        };
+        match radii {
+            Some(radii) => self.list.push(DisplayItem::PushClipRounded(r, radii)),
+            None => self.list.push(DisplayItem::PushClip(r)),
+        }
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
@@ -1304,6 +1357,25 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             return;
         }
+        let mask = self.mask_items(root);
+        // A 3D group is painted offscreen: its blend mode applies when it
+        // is composited (outside the group), opacity and masks inside.
+        let blend_outside = group3d.is_some() && root.style.mix_blend_mode != 0;
+        // Other blended boxes (without masks) paint into an offscreen
+        // group composited with exact alpha (antialiased edges blend).
+        let blend_group = root.style.mix_blend_mode != 0 && !blend_outside && mask.is_none() && self.list.sticky.len() == sticky_start;
+        let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
+        // The root element's group also holds the canvas background
+        // images it paints, which can extend past its own boxes.
+        // (Computed only when a layer or filter needs it: it walks the subtree.)
+        let (area0, is_root0) = (self.bounds, std::ptr::eq(root, self.root) && self.canvas_source.is_some());
+        let group_bounds_of = move || if is_root0 { root.subtree_bounds().union(&area0) } else { root.subtree_bounds() };
+        if layer {
+            let group_bounds = group_bounds_of();
+            self.list.push(DisplayItem::PushLayer(group_bounds));
+        }
+        // (Inside the element's opacity / mask group: they apply to the
+        // filtered backdrop too.)
         let backdrop_urls = crate::filter::resolve_urls(root, &root.style.backdrop_filters, self.ctx, &[], self.filter_resources);
         if !root.style.backdrop_filters.is_empty() && root.style.visibility != Visibility::Hidden && !matches!(backdrop_urls, Some(None)) {
             let r = root.rect;
@@ -1320,16 +1392,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.list.push(DisplayItem::PopClip);
             }
         }
-        let mask = self.mask_items(root);
-        // A 3D group is painted offscreen: its blend mode applies when it
-        // is composited (outside the group), opacity and masks inside.
-        let blend_outside = group3d.is_some() && root.style.mix_blend_mode != 0;
-        // Other blended boxes (without masks) paint into an offscreen
-        // group composited with exact alpha (antialiased edges blend).
-        let blend_group = root.style.mix_blend_mode != 0 && !blend_outside && mask.is_none() && self.list.sticky.len() == sticky_start;
-        let layer = (layer || mask.is_some()) && !(blend_outside && opacity >= 1.0 && mask.is_none()) && !blend_group;
-        if layer {
-            self.list.push(DisplayItem::PushLayer(root.subtree_bounds()));
+        // A filter can bring painting from outside the painted area into
+        // it (a drop-shadow offset, a blur): cull against the grown area.
+        if !root.style.filters.is_empty() {
+            let e = crate::filter::spread(&root.style.filters);
+            let b = self.bounds;
+            self.bounds = Rect::new(b.x - e, b.y - e, b.w + 2.0 * e, b.h + 2.0 * e);
         }
         let filter_start = (self.list.items.len(), self.list.sticky.len());
         let blends_before = self.blends;
@@ -1343,7 +1411,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
             self.forget_scrollers(filter_start.0);
             let e = crate::filter::spread(&root.style.filters);
-            let mut b = root.subtree_bounds();
+            let mut b = group_bounds_of();
             // 3D-transformed descendants may project far outside the boxes.
             if items.iter().any(|it| matches!(it, DisplayItem::Transform3d(_))) {
                 if let Some(x) = crate::paint3d::extent(items.iter()) {
@@ -1587,7 +1655,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         let outer = &d.clips[..shared];
         for r in outer {
-            self.list.push(DisplayItem::PushClip(*r));
+            self.push_clip_rect(*r);
             self.push_scope(HitScope::Clip(*r));
         }
         // A padding-box clip and the content edge used by sticky insets
@@ -1647,7 +1715,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         let saved = self.scope;
         for r in clips {
-            self.list.push(DisplayItem::PushClip(*r));
+            self.push_clip_rect(*r);
             self.push_scope(HitScope::Clip(*r));
         }
         f(self);
@@ -2043,7 +2111,20 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let (hits, scopes, scope) = (self.hits.entries.len(), self.hits.scopes.len(), self.scope);
         let (summaries, svgs) = (self.hits.details_summaries.len(), self.hits.svg_roots.len());
         let passive = self.hits.passive_frames.len();
+        // (Painting the contents again must not leave their nested
+        // stacking contexts marked as painted.)
+        let listed = std::mem::take(&mut self.listed);
+        self.paint_phase(b, Phase::Floats);
         self.paint_phase(b, Phase::Content);
+        // Descendants that form stacking contexts or are positioned paint
+        // later in their own order, but their glyphs belong to the mask too.
+        let mut deferred: Vec<Deferred<'t>> = Vec::new();
+        let mut order = 0usize;
+        self.collect_deferred(b, b.content_rect, &mut deferred, &mut order, &[], &[]);
+        for d in deferred.iter().filter(|d| !(d.b.fixed && d.b.flow == Flow::Absolute)) {
+            self.paint_deferred(d);
+        }
+        self.listed = listed;
         self.hits.entries.truncate(hits);
         self.hits.details_summaries.truncate(summaries);
         self.hits.svg_roots.truncate(svgs);
@@ -2051,17 +2132,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.hits.scopes.truncate(scopes);
         self.scope = scope;
         self.forget_scrollers(start);
-        self.list
-            .items
-            .drain(start..)
-            .filter_map(|it| match it {
-                DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, oblique, .. } => {
-                    Some(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Vec::new(), small_caps, oblique })
-                }
-                it @ (DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PopClip | DisplayItem::PushTransform(_) | DisplayItem::PopTransform) => Some(it),
-                _ => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for it in self.list.items.drain(start..) {
+            mask_glyphs(it, &mut out);
+        }
+        out
     }
 
     /// The glyphs (opaque) of a line's text fragments inside the inline

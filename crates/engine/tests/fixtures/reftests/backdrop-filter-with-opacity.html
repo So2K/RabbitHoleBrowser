@@ -1,0 +1,5 @@
+<!DOCTYPE html><title>The opacity of an element also applies to its backdrop-filter</title>
+<link rel="match" href="backdrop-filter-with-opacity-ref.html">
+<meta name="fuzzy" content="maxDifference=0-1; totalPixels=0-7000">
+<style>body { margin: 0 } .box { position: absolute; left: 10px; top: 10px; width: 80px; height: 80px } .c { background: rgb(0, 128, 0) } .f { backdrop-filter: invert(1); opacity: 0.5 }</style>
+<div class="box c"></div><div class="box f"></div>

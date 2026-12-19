@@ -82,8 +82,10 @@ pub(crate) fn paint_border_image(list: &mut DisplayList, geom: &BoxGeometry, bi:
     let [wt, wr, wb, wl] = w;
     let (sx0, sx1, sy0, sy1) = (sl, (iw - sr).max(sl), st, (ih - sb).max(st));
     let (dx0, dx1, dy0, dy1) = (area.x + wl, (area.right() - wr).max(area.x + wl), area.y + wt, (area.bottom() - wb).max(area.y + wt));
-    let src_cols = [(0.0, sl), (sx0, sx1 - sx0), (sx1, iw - sx1)];
-    let src_rows = [(0.0, st), (sy0, sy1 - sy0), (sy1, ih - sy1)];
+    // (Slices that overlap still take the far edge from the image's own
+    // edge, so `100%` slices give four whole-image corners.)
+    let src_cols = [(0.0, sl), (sx0, sx1 - sx0), (iw - sr, sr)];
+    let src_rows = [(0.0, st), (sy0, sy1 - sy0), (ih - sb, sb)];
     let dst_cols = [(area.x, wl), (dx0, dx1 - dx0), (dx1, area.right() - dx1)];
     let dst_rows = [(area.y, wt), (dy0, dy1 - dy0), (dy1, area.bottom() - dy1)];
     // Scale of the edge pieces: the side width over the slice.
