@@ -613,6 +613,9 @@ impl<'a> Layouter<'a> {
                 _ => {}
             }
         }
+        // What spanning cells ask of their columns' maximum widths (a
+        // declared column width does not cap it).
+        let mut span_max = vec![0.0f32; n];
         let mut order: Vec<usize> = (0..g.cells.len()).collect();
         order.sort_by_key(|&i| g.cells[i].colspan);
         for i in order {
@@ -624,7 +627,19 @@ impl<'a> Layouter<'a> {
             // A cell's own width does not make its contents' minimum: the
             // column may be narrower than the width, down to the contents.
             let (cmin, cmax) = if matches!(width, Length::Px(_)) && !cell.wm_wrapper {
-                self.intrinsic_contents(cell, None)
+                let (lo, hi) = self.intrinsic_contents(cell, None);
+                // (Still limited by the cell's own `max-width` / `min-width`.)
+                let adj = |v: f32| if border_box { (v - ex).max(0.0) } else { v };
+                let (mut lo, mut hi) = (lo, hi);
+                if let Length::Px(m) = cell.style.max_width {
+                    lo = lo.min(adj(m));
+                    hi = hi.min(adj(m));
+                }
+                if let Length::Px(n) = cell.style.min_width {
+                    lo = lo.max(adj(n));
+                    hi = hi.max(adj(n));
+                }
+                (lo, hi)
             } else {
                 self.intrinsic(cell)
             };
@@ -679,12 +694,15 @@ impl<'a> Layouter<'a> {
                 }
                 if cmax > sum_max {
                     spread(&mut cols.max[s..e], &weights, cmax - sum_max);
+                    for c in s..e {
+                        span_max[c] = span_max[c].max(cols.max[c]);
+                    }
                 }
             }
         }
         for c in 0..n {
             if let Some(f) = cols.fixed[c] {
-                cols.max[c] = f.max(cols.min[c]);
+                cols.max[c] = f.max(cols.min[c]).max(span_max[c]);
             }
             cols.max[c] = cols.max[c].max(cols.min[c]);
         }

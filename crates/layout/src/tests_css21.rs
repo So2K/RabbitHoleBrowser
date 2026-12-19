@@ -1066,3 +1066,24 @@ fn quirks_cell_height_includes_padding_and_border() {
     assert_px!(fx.rect(&t, "a").h, 100.0, t);
     assert_px!(fx.rect(&t, "a").w, 90.0, t);
 }
+
+#[test]
+fn a_cell_max_width_still_clamps_its_declared_width() {
+    let css = format!("{RESET} td {{ padding: 0 }} table {{ border-collapse: collapse }}");
+    let fx = Fx::new(
+        "<!DOCTYPE html><table style='width:100px;height:20px'><tr><td>&nbsp;</td><td id=a style='width:50px;max-width:1px'>&nbsp;</td></tr></table>",
+        &css,
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 1.0, t);
+}
+
+#[test]
+fn a_spanning_cell_widens_columns_with_declared_widths_in_proportion() {
+    let fx = Fx::new(
+        "<!DOCTYPE html><table style='border-spacing:0'><col style='width:10px'><col style='width:20px'><tr><td id=a style='width:1px'></td><td style='width:2px'></td></tr><tr><td colspan=2 style='width:51px'></td></tr></table>",
+        &format!("{RESET} td {{ padding: 0 }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 17.0, t);
+}
