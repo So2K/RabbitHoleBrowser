@@ -2771,13 +2771,22 @@ pub(crate) fn substitute_vars(value: &[Token], vars: &Vars, depth: u32) -> Optio
     substitute_value(value, vars, depth, None)
 }
 
+/// How deep `var()` references and fallbacks may nest. Design systems chain
+/// a handful of custom properties per breakpoint, each link costing two
+/// levels (the reference and its fallback).
+const MAX_VAR_DEPTH: u32 = 32;
+
+/// The most tokens a substituted value may have, which bounds the work of a
+/// chain that repeats each reference (the depth alone would allow 2^depth).
+const MAX_VAR_TOKENS: usize = 16 * 1024;
+
 fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
     if let Some(evaluate) = evaluation {
         if depth > 32 {
             return None;
         }
         evaluate.charge(value.len())?;
-    } else if depth > 8 {
+    } else if depth > MAX_VAR_DEPTH {
         return None;
     }
     let mut out = Vec::with_capacity(value.len());
@@ -2785,6 +2794,9 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
     let mut poisoned = false;
     let mut i = 0;
     while i < value.len() {
+        if evaluation.is_none() && out.len() > MAX_VAR_TOKENS {
+            return None;
+        }
         match &value[i] {
             Token::Function(f) if (f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) && attrs_active() => {
                 // No arguments: `sibling-index()` / `sibling-count()`.
@@ -3064,6 +3076,18 @@ pub fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
     Some(m)
 }
 
+/// A non-negative CSS length with a unit, from the `width` / `height`
+/// attribute of an `<svg>` (`1em`, `2rem`, `10mm`, ...): the CSS text, or
+/// `None` for a unitless number, a percentage or anything else.
+fn svg_length_attr(v: &str) -> Option<String> {
+    let v = v.trim();
+    let unit_at = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+    let (num, unit) = v.split_at(unit_at);
+    let n: f32 = num.parse().ok().filter(|n: &f32| n.is_finite() && *n >= 0.0)?;
+    let unit = unit.to_ascii_lowercase();
+    matches!(unit.as_str(), "em" | "rem" | "ex" | "ch" | "pt" | "pc" | "mm" | "cm" | "in" | "q" | "vw" | "vh" | "vmin" | "vmax").then(|| format!("{n}{unit}"))
+}
+
 /// The presentation attributes of an SVG element as declarations.
 fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
     // (Geometry attributes, which differ from element to element, are not
@@ -3074,7 +3098,9 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
         // (The SVG painting properties are not mapped either: the renderer
         // reads their attributes, and so does getComputedStyle. Mapping them
         // gave every shape of a chart its own declarations to apply.)
-        let mapped = svg_mapped_attribute(name);
+        // (A painting property whose value uses `var()` is: only the cascade
+        // can substitute the variables.)
+        let mapped = svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("));
         // (A value cannot add other declarations.)
         if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
             continue;
@@ -3115,6 +3141,9 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         // A canvas's width/height attributes set its bitmap (natural) size,
         // not its CSS size (HTML §15.4.3 maps them only for the others).
         "img" | "td" | "th" | "table" | "iframe" | "video" | "embed" | "object" | "hr" | "col" | "colgroup" | "svg" | "input" | "select" => {
+            // The `width` / `height` of an `<svg>` are lengths (SVG 2 §8.2),
+            // not HTML dimension values: `1em` is a font-relative size.
+            let dim = |v: &str| if tag == "svg" { svg_length_attr(v).or_else(|| dim(v)) } else { dim(v) };
             if let Some(w) = el.attr("width").and_then(dim) {
                 css.push_str(&format!("width:{w};"));
             }

@@ -1395,6 +1395,22 @@ fn inline_relative_offsets_move_absolute_static_positions() {
 }
 
 #[test]
+fn empty_line_aligns_the_static_position_of_inline_absolutes() {
+    // An inline element that holds only an absolute box leaves the line
+    // empty; the static position of the absolute siblings after it is
+    // still aligned by `text-align` (zero-width box at the line centre).
+    let fx = Fixture::new(
+        "<div id=c><span><b id=held></b></span><i id=free></i></div><p id=r><span><b id=rl></b></span><i id=rr></i></p>",
+        "body{margin:0} #c,#r{width:400px;text-align:center} b,i{position:absolute;width:30px;height:10px} \
+         b{left:50%} i{display:inline} #r{text-align:right;margin-top:50px}",
+    );
+    let t = fx.layout();
+    let rect = |id| t.box_of(&fx.doc, fx.doc.element_by_id(id).unwrap()).unwrap().rect;
+    assert!((rect("free").x - 200.0).abs() < 0.01, "{:?}", rect("free"));
+    assert!((rect("rr").x - 400.0).abs() < 0.01, "{:?}", rect("rr"));
+}
+
+#[test]
 fn hypothetical_absolute_block_after_text_starts_below_its_line() {
     let fx = Fixture::new(
         "<div>Text <b id=block></b><i id=inline></i></div><div><b id=first></b>Text</div>",
@@ -3196,4 +3212,36 @@ fn flex_and_table_with_a_negative_margin_sit_beside_a_float_alike() {
         let n = fx.find(&t, "div")[1];
         assert!((n.rect.x - 200.0).abs() < 0.5 && n.rect.y.abs() < 0.5, "{extra}: {}", t.dump());
     }
+}
+
+#[test]
+fn transformed_descendant_keeps_the_rounded_overflow_clip_of_its_ancestor() {
+    let fx = Fixture::new(
+        "<div id=c><div id=t></div></div>",
+        "body{margin:0}#c{width:100px;height:100px;border-radius:50%;overflow:hidden;position:relative}#t{width:100%;height:100%;background:red;transform:scale(1.3)}",
+    );
+    let list = fx.display_list();
+    let clip = list.items.iter().position(|i| matches!(i, DisplayItem::PushClipRounded(..))).expect("a rounded clip");
+    let transform = list.items.iter().position(|i| matches!(i, DisplayItem::PushTransform(_))).expect("a transform");
+    assert!(clip < transform, "the rounded clip encloses the transformed box");
+    assert!(
+        list.items.iter().all(|i| !matches!(i, DisplayItem::PushClip(_))),
+        "no plain clip stands for the rounded one: {:?}",
+        list.items.iter().filter(|i| matches!(i, DisplayItem::PushClip(_))).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
+    let fx = Fixture::new(
+        "<div id=c></div>",
+        "body{margin:0}#c{width:100px;height:100px;border:5px solid green;border-radius:0 15px 25px 35px;overflow:clip;overflow-clip-margin:20px}",
+    );
+    let tree = fx.layout();
+    let c = fx.find(&tree, "div")[0];
+    let (_, radii) = crate::display_list::overflow_clip_edge_for_test(c);
+    let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+    // Padding radii 10, 20 and 30 plus a margin of 20.
+    assert!(close(radii[1].0, 27.5) && close(radii[2].0, 40.0) && close(radii[3].0, 50.0), "{radii:?}");
+    assert_eq!(radii[0], (0.0, 0.0));
 }

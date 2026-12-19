@@ -2232,3 +2232,14 @@ fn pseudo_elements_resolve_container_units_against_the_originating_container() {
     let mut page = load(&mut e, "<style>.c{container-type:inline-size;width:200px}.c::before{content:'x';font-size:10cqw}</style><div class=c id=t></div>");
     assert_eq!(eval(&e, &mut page, "getComputedStyle(t, '::before').fontSize"), "20px");
 }
+
+/// An SVG presentation attribute may use `var()`: the value is the
+/// substituted custom property, not the property's initial value.
+#[test]
+fn svg_presentation_attribute_with_var() {
+    let mut e = engine(false);
+    let page = load(&mut e, r#"<div style="--c:rgb(255, 0, 0)"><svg width=20 height=20><rect id=r width=20 height=20 fill="var(--c)"/></svg></div>"#);
+    let s = page.styles.get(by_id(&page, "r")).expect("styled");
+    let fill = s.svg_props.iter().find(|(n, _)| n == "fill").map(|(_, v)| rabbithole_svg::tokens_to_string(v));
+    assert_eq!(fill.as_deref().map(str::trim), Some("rgb(255, 0, 0)"));
+}

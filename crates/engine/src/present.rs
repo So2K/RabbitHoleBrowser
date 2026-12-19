@@ -90,6 +90,35 @@ impl PendingSvg {
         crate::build_inline_svg(&page.doc, &page.styles, self.node, self.kind.viewport(), Some(&filters)).map(Arc::new)
     }
 
+    /// The tree, how it was rasterized and the raster. An `<svg>` without
+    /// a viewBox or both width and height takes its laid-out size as the
+    /// viewport (user units are CSS px). It was rasterized before layout,
+    /// at its natural size: when CSS sized the box otherwise (percentages,
+    /// flex, inset), it is drawn again at the size it has, keeping the
+    /// natural size layout knows.
+    fn render(&self, engine: &Engine, page: &Page) -> Option<(Arc<rabbithole_svg::SvgTree>, SvgRaster, Image)> {
+        let mut kind = self.kind;
+        let mut tree = None;
+        if let SvgRaster::Viewport(w, h, scale) = self.kind {
+            let size = page.layout.box_of(&page.doc, self.node).map(|b| (b.content_rect.w, b.content_rect.h));
+            if let Some((cw, ch)) = size.filter(|&(cw, ch)| cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5)) {
+                kind = SvgRaster::Viewport(cw, ch, scale);
+                let filters = crate::svg_filters::Resolver::for_page(&engine.loader, page);
+                tree = crate::build_inline_svg(&page.doc, &page.styles, self.node, kind.viewport(), Some(&filters)).map(Arc::new);
+            }
+        }
+        let tree = tree.or_else(|| self.tree(engine, page))?;
+        let img = match kind {
+            // (The pixel size stays: boxes and display items were made for it.)
+            SvgRaster::Viewport(w, h, _) if kind != self.kind => {
+                let img = tree.rasterize_viewport_px(&page.fonts, w, h, self.placeholder.width, self.placeholder.height);
+                img.with_natural_size(self.placeholder.natural_width, self.placeholder.natural_height)
+            }
+            _ => PendingSvg { node: self.node, placeholder: self.placeholder.clone(), tree: None, kind }.raster(&tree, &page.fonts),
+        };
+        Some((tree, kind, img))
+    }
+
     /// The page still shows this placeholder for a rendered element.
     fn shown(&self, page: &Page) -> bool {
         page.images.get(&self.node).is_some_and(|i| Arc::ptr_eq(i, &self.placeholder))
@@ -427,6 +456,7 @@ impl Engine {
             self.paint_frames(page);
         }
         self.flush_display_list(page);
+        self.queue_resized_svgs(page);
         if !page.incr.pending_svgs.is_empty() {
             match page.incr.present_area {
                 None => self.raster_svgs(page, |_| true),
@@ -443,6 +473,28 @@ impl Engine {
         }
         if crate::frames::frames_unpainted(page) {
             self.raster_frames(page, false);
+        }
+    }
+
+    /// Inline SVGs taking their laid-out size as the viewport that are no
+    /// longer drawn at the size their box has (it changed with the layout)
+    /// are drawn again when presented.
+    fn queue_resized_svgs(&self, page: &mut Page) {
+        let mut resized = Vec::new();
+        for (&node, svg) in &page.incr.svg_trees {
+            let SvgRaster::Viewport(w, h, _) = svg.kind else { continue };
+            let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
+            let (cw, ch) = (b.content_rect.w, b.content_rect.h);
+            if cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5) {
+                resized.push((node, svg.kind));
+            }
+        }
+        for (node, kind) in resized {
+            let Some(image) = page.images.get(&node).cloned() else { continue };
+            if page.incr.pending_svgs.iter().any(|p| p.node == node && Arc::ptr_eq(&p.placeholder, &image)) {
+                continue;
+            }
+            page.incr.pending_svgs.push(PendingSvg::redraw(node, image, kind));
         }
     }
 
@@ -485,11 +537,12 @@ impl Engine {
                 keep.push(p);
                 continue;
             }
-            let Some(tree) = p.tree(self, page) else { continue };
+            let Some((tree, kind, img)) = p.render(self, page) else { continue };
             if let Some(svg) = page.incr.svg_trees.get_mut(&p.node) {
                 svg.tree = Some(tree.clone());
+                svg.kind = kind;
             }
-            let img = Arc::new(p.raster(&tree, &page.fonts));
+            let img = Arc::new(img);
             page.incr.svg_rasters += 1;
             page.images.insert(p.node, img.clone());
             page.incr.image_replaced(p.node, &p.placeholder, &img);
@@ -541,8 +594,8 @@ impl Engine {
         let mut swaps = self.frame_swaps(page);
         for p in &page.incr.pending_svgs {
             if p.shown(page) && p.visible(page) {
-                if let Some(tree) = p.tree(self, page) {
-                    swaps.push((p.placeholder.clone(), Arc::new(p.raster(&tree, &page.fonts))));
+                if let Some((_, _, img)) = p.render(self, page) {
+                    swaps.push((p.placeholder.clone(), Arc::new(img)));
                 }
             }
         }

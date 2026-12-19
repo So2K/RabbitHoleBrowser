@@ -743,10 +743,6 @@ fn mask_glyphs(it: DisplayItem, out: &mut Vec<DisplayItem>) {
     }
 }
 
-fn clip_key(r: &Rect) -> [u32; 4] {
-    [r.x.to_bits(), r.y.to_bits(), r.w.to_bits(), r.h.to_bits()]
-}
-
 impl DisplayList {
     fn push(&mut self, item: DisplayItem) {
         self.items.push(item);
@@ -873,7 +869,6 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
         scope: None,
         hoisted: top_layer.iter().map(|(_, b)| *b as *const LayoutBox as usize).collect(),
         listed: std::collections::HashSet::new(),
-        clip_radii: Default::default(),
         flipped: false,
         wm_bg: None,
         piece_geom: None,
@@ -1006,8 +1001,6 @@ struct Painter<'l, 't, 'a> {
     /// context: floats and inline-blocks are painted like stacking
     /// contexts inside it, and must not list (and paint) them again.
     listed: std::collections::HashSet<usize>,
-    /// Corner radii of the overflow clips handed down as plain rects.
-    clip_radii: std::cell::RefCell<std::collections::HashMap<[u32; 4], Radii>>,
     /// Inside an odd number of reflections (`vertical-lr` subtrees): text
     /// is flipped back locally so glyphs read sideways, not mirrored.
     flipped: bool,
@@ -1038,7 +1031,7 @@ struct Painter<'l, 't, 'a> {
     /// ancestors' clips moved inside it, for its in-flow content and the
     /// descendants they apply to (first), and for its escaping absolutely
     /// positioned descendants (second).
-    split_clips: Option<(Vec<Rect>, Vec<Rect>)>,
+    split_clips: Option<(Vec<ClipEdge>, Vec<ClipEdge>)>,
 }
 
 /// Painting phases of the in-flow content of a stacking context.
@@ -1047,6 +1040,14 @@ enum Phase {
     Backgrounds,
     Floats,
     Content,
+}
+
+/// An overflow clip of an ancestor, as it applies to a deferred
+/// descendant: the clipped rect and the rounding of its corners.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipEdge {
+    rect: Rect,
+    radii: Radii,
 }
 
 /// A positioned / stacking descendant deferred to its stacking context.
@@ -1060,11 +1061,11 @@ struct Deferred<'t> {
     scroller: Option<&'t LayoutBox>,
     /// Overflow clips (padding boxes) of ancestors between the stacking
     /// context root and this box that apply to it.
-    clips: Vec<Rect>,
+    clips: Vec<ClipEdge>,
     /// For an in-flow box: the clips (of the same ancestors) that apply to
     /// its absolutely positioned descendants whose containing block is
     /// outside it, when they differ from `clips`.
-    abs_clips: Option<Vec<Rect>>,
+    abs_clips: Option<Vec<ClipEdge>>,
     /// An absolutely positioned box whose containing block is outside the
     /// stacking context root (unless the root is positioned).
     escapes: bool,
@@ -1144,37 +1145,27 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
+    /// The overflow clip of `b` with its rounded corners (those `push_clip`
+    /// draws), for the descendants that paint outside its own subtree walk.
+    fn overflow_clip(&self, b: &LayoutBox) -> ClipEdge {
+        let rect = self.overflow_clip_rect(b);
+        let radii = Self::overflow_clip_edge(b).1;
+        let rounded = b.col_pieces.is_none() && b.overflow_clip_axes() == (true, true) && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0);
+        ClipEdge { rect, radii: if rounded { radii } else { [(0.0, 0.0); 4] } }
+    }
+
     /// Overflow clipping in local coordinates, bounded by the painting area.
     fn overflow_clip_rect(&self, b: &LayoutBox) -> Rect {
-        let (pr, radii) = Self::overflow_clip_edge(b);
+        let pr = Self::overflow_clip_edge(b).0;
         let (clip_x, clip_y) = b.overflow_clip_axes();
         // The unconstrained axis needs only cover the current painting area.
         // Bounds are already mapped back through any ancestor transforms.
-        let r = Rect::new(
+        Rect::new(
             if clip_x { pr.x } else { self.bounds.x },
             if clip_y { pr.y } else { self.bounds.y },
             if clip_x { pr.w } else { self.bounds.w },
             if clip_y { pr.h } else { self.bounds.h },
-        );
-        // The clips of deferred descendants travel as plain rects: their
-        // rounded corners are looked up again when the clip is pushed.
-        if (clip_x, clip_y) == (true, true) && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
-            self.clip_radii.borrow_mut().insert(clip_key(&r), radii);
-        }
-        r
-    }
-
-    /// Push the overflow clip `r` of an ancestor, with the rounded corners
-    /// its box has.
-    fn push_clip_rect(&mut self, r: Rect) {
-        let radii = {
-            let m = self.clip_radii.borrow();
-            if m.is_empty() { None } else { m.get(&clip_key(&r)).copied() }
-        };
-        match radii {
-            Some(radii) => self.list.push(DisplayItem::PushClipRounded(r, radii)),
-            None => self.list.push(DisplayItem::PushClip(r)),
-        }
+        )
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
@@ -1324,7 +1315,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 area(a).total_cmp(&area(b))
             });
             if let (Some(best), Some(slot)) = (best, d.clips.get_mut(at)) {
-                *slot = *best;
+                *slot = ClipEdge { rect: *best, radii: [(0.0, 0.0); 4] };
             }
         }
     }
@@ -1818,7 +1809,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let mut deferred: Vec<Deferred<'t>> = Vec::new();
         let mut order = 0usize;
         let (flow_clips, abs_clips) = if root.clips_painted_contents() && !std::ptr::eq(root, self.root) {
-            let pr = self.overflow_clip_rect(root);
+            let pr = self.overflow_clip(root);
             let abs = if root.clips_collapsed_table_cell() || !escapes_root {
                 vec![pr]
             } else {
@@ -1888,8 +1879,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         let outer = &d.clips[..shared];
         for r in outer {
-            self.push_clip_rect(*r);
-            self.push_scope(HitScope::Clip(*r));
+            self.push_clip_edge(r);
         }
         // A padding-box clip and the content edge used by sticky insets
         // differ when the scroller has padding. A closer overflow:clip
@@ -1941,15 +1931,23 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         b.is_positioned() || b.style.establishes_fixed_containing_block() || b.transform_matrix().is_some()
     }
 
+    fn push_clip_edge(&mut self, e: &ClipEdge) {
+        if e.radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
+            self.list.push(DisplayItem::PushClipRounded(e.rect, e.radii));
+        } else {
+            self.list.push(DisplayItem::PushClip(e.rect));
+        }
+        self.push_scope(HitScope::Clip(e.rect));
+    }
+
     /// Push `clips` (with their hit scopes) for `f`.
-    fn with_clips(&mut self, clips: &[Rect], f: impl FnOnce(&mut Self)) {
+    fn with_clips(&mut self, clips: &[ClipEdge], f: impl FnOnce(&mut Self)) {
         if clips.is_empty() {
             return f(self);
         }
         let saved = self.scope;
         for r in clips {
-            self.push_clip_rect(*r);
-            self.push_scope(HitScope::Clip(*r));
+            self.push_clip_edge(r);
         }
         f(self);
         for _ in clips {
@@ -2005,7 +2003,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Walk `b`'s subtree collecting positioned boxes and stacking contexts
     /// that belong to the current stacking context. Does not enter boxes
     /// that are themselves deferred.
-    fn collect_deferred(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
+    fn collect_deferred(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[ClipEdge], abs_clips: &[ClipEdge]) {
         let saved3d = self.child3d;
         if b.kind != BoxKind::AnonymousBlock {
             self.child3d = self.parent3d_of(b);
@@ -2033,7 +2031,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.parents3d.len() as u32
     }
 
-    fn collect_deferred_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
+    fn collect_deferred_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[ClipEdge], abs_clips: &[ClipEdge]) {
         let cb_for_children = if b.is_positioned() { b.padding_rect() } else { cb };
         let flow_cb = b.flow_containing_block(self.flow_cb);
         let saved_flow_cb = std::mem::replace(&mut self.flow_cb, flow_cb);
@@ -2077,7 +2075,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips;
                     if c.clips_painted_contents() {
-                        inner.push(self.overflow_clip_rect(c));
+                        inner.push(self.overflow_clip(c));
                     }
                     let before = out.len();
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
@@ -2089,7 +2087,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 // A non-positioned clipping box clips in-flow (relative,
                 // sticky, stacking) descendants but not absolutely
                 // positioned ones (their containing block is outside it).
-                let rect = self.overflow_clip_rect(c);
+                let rect = self.overflow_clip(c);
                 let mut fc = flow_clips.to_vec();
                 fc.push(rect);
                 let collapse_clip: Vec<_> = if c.clips_collapsed_table_cell() {
@@ -2123,7 +2121,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// later absolutely positioned sibling of that wrapper). Descendants
     /// with z-index auto / 0 keep painting inside `b`: in tree order that
     /// is the same place.
-    fn collect_hoisted(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
+    fn collect_hoisted(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[ClipEdge], abs_clips: &[ClipEdge]) {
         let saved3d = self.child3d;
         if b.kind != BoxKind::AnonymousBlock {
             self.child3d = self.parent3d_of(b);
@@ -2137,7 +2135,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.child3d = saved3d;
     }
 
-    fn collect_hoisted_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[Rect], abs_clips: &[Rect]) {
+    fn collect_hoisted_in(&mut self, b: &'t LayoutBox, cb: Rect, out: &mut Vec<Deferred<'t>>, order: &mut usize, flow_clips: &[ClipEdge], abs_clips: &[ClipEdge]) {
         let cb_for_children = if b.is_positioned() { b.padding_rect() } else { cb };
         for c in &b.children {
             if self.hoisted.contains(&(c as *const LayoutBox as usize)) || c.clamped || c.is_fully_collapsed_table_cell() {
@@ -2166,12 +2164,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if Self::is_pseudo_stacking(c) {
                     let mut inner = clips.to_vec();
                     if c.clips_painted_contents() {
-                        inner.push(self.overflow_clip_rect(c));
+                        inner.push(self.overflow_clip(c));
                     }
                     self.collect_hoisted(c, c.padding_rect(), out, order, &inner, &inner);
                 }
             } else if c.clips_painted_contents() {
-                let rect = self.overflow_clip_rect(c);
+                let rect = self.overflow_clip(c);
                 let mut fc = flow_clips.to_vec();
                 fc.push(rect);
                 let collapse_clip: Vec<_> = if c.clips_collapsed_table_cell() {
@@ -4090,3 +4088,8 @@ const _: fn() = || {
     send_sync::<DisplayItem>();
     send_sync::<LayerPlan>();
 };
+
+#[cfg(test)]
+pub(crate) fn overflow_clip_edge_for_test(b: &LayoutBox) -> (Rect, Radii) {
+    Painter::overflow_clip_edge(b)
+}

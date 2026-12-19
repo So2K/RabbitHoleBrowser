@@ -148,3 +148,21 @@ fn variable_weight_ranges_follow_the_requested_weight() {
     let sans = include_bytes!("../../../assets/fonts/DejaVuSans.ttf");
     assert_eq!(fc.add_font_face("Static", (100, 900), false, (100, 100), None, sans).len(), 1);
 }
+
+/// A character the first web family has no glyph for (and which has no
+/// `unicode-range` to exclude it) is drawn with the next family of the
+/// list that has it, such as an icon font listed after a text font.
+#[test]
+fn missing_glyphs_use_the_next_named_family() {
+    let fc = FontContext::new();
+    let text = fc.add_font_data("Text Web", 400, false, MONO).unwrap();
+    let icons = fc.add_font_data("Icons Web", 400, false, SERIF).unwrap();
+    let primary = fc.select_family(&["Text Web".into(), "Icons Web".into(), "sans-serif".into()], Family::Sans, 400, false);
+    // U+01C4 is in the serif font but not in the monospace one.
+    let fonts = fonts_of(&fc, primary, "a\u{1C4}");
+    assert_eq!(fc.measure(primary, 20.0, "a"), fc.measure(text, 20.0, "a"));
+    assert_eq!(fonts[1], icons);
+    // Without a later named family nothing changes: a bundled face serves it.
+    let alone = fc.select_family(&["Text Web".into(), "sans-serif".into()], Family::Sans, 400, false);
+    assert_ne!(fonts_of(&fc, alone, "\u{1C4}")[0], icons);
+}
