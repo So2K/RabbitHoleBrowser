@@ -416,12 +416,22 @@ fn gl_patches() {
 
     // A child over its marker, partly under a fixed layer, at several scrolls.
     let f = super::marked_frame();
-    let child = super::child_canvas(200, 150);
-    for (i, scroll_y) in [100.0f32, 100.0, 131.7].into_iter().enumerate() {
+    let mut child = super::child_canvas(200, 150);
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut tracker = crate::gui::present_damage::DamageTracker::default();
+    for (i, scroll_y) in [100.0f32, 100.0, 100.0, 131.7].into_iter().enumerate() {
         let at = (300, 380);
         let clip = Rect::new(300.0, 380.0, 200.0, 150.0);
         let mut cpu = chrome(TARGET.0, TARGET.1);
         f.present(&mut cpu, area, (0.0, scroll_y), 1.0);
+        if i == 2 {
+            // Change just one visible child pixel while the page and chrome stay still.
+            let (x, y) = (0..150).flat_map(|y| (0..200).map(move |x| (x, y))).find(|&(x, y)| {
+                let idx = (at.1 as usize + y) * TARGET.0 as usize + at.0 as usize + x;
+                cpu.data[idx] & 0xff_ffff == super::MARKER
+            }).expect("visible child pixel");
+            child.data[y * 200 + x] ^= 0xff_ffff;
+        }
         super::put_child(&mut cpu, &child, at, clip);
         let patches = super::irects(&[clip]);
         let mut win = chrome(TARGET.0, TARGET.1);
@@ -431,8 +441,13 @@ fn gl_patches() {
         inp.patch = PatchInfo { rects: &patches, video_patched: false };
         let p = plan(&inp, &SceneConfig::default());
         assert_eq!(p.cpu, None);
-        let mut cache = TileCache::new(CacheConfig::default());
-        let (img, _, _) = gl.render(&p, &mut cache, 1, &win, UploadPlan::Full);
+        let job = super::super::ui::SceneJob { plan: p, epoch: 1, patches };
+        let size = (TARGET.0 as usize, TARGET.1 as usize);
+        let dirty = super::super::ui::window_damage(&mut tracker, &win.data, size, 1, Some(&job));
+        let upload = super::super::plan::window_upload(dirty, size, i > 0);
+        if i == 1 { assert_eq!(upload, UploadPlan::Skip); }
+        if i == 2 { assert_eq!(super::super::plan::plan_bytes(upload, size), 4); }
+        let (img, _, _) = gl.render(&job.plan, &mut cache, 1, &win, upload);
         rep.add(format!("child patch {i} scroll {scroll_y}"), &img, &cpu.data, 0);
     }
 

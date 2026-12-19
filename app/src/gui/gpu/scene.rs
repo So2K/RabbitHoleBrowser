@@ -141,9 +141,9 @@ pub enum Source {
     /// A texture slot of the cache (raw `u32` pixels as the rasterizer
     /// wrote them).
     Tex(TexKey),
-    /// The window texture (what the CPU painted: chrome, or the whole page
-    /// area when the CPU composes): the quad's pixels are those of the same
-    /// window position.
+    /// The window texture holds the chrome and the CPU-composed patches,
+    /// or the entire page on a CPU frame. The quad reads the same window
+    /// position.
     Window,
 }
 
@@ -157,7 +157,7 @@ pub enum Blend {
 
 /// A rectangle drawn at whole device px, 1:1 (nearest sampling is exact).
 /// `dest` is already clipped: it lies inside the target and the page area
-/// (or, for [`Source::Window`], outside it), and `src` is the texel of the
+/// (or, for [`Source::Window`], in the chrome or a patch), and `src` is the texel of the
 /// texture (cell, tile, sprite) that its top-left pixel shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quad {

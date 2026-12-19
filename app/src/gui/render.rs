@@ -94,8 +94,7 @@ impl App {
                 let bg = self.canvas.data.first().copied().unwrap_or(0);
                 let size = (w as usize, h as usize);
                 let key = [size.0, size.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &v| (acc ^ v as u64).wrapping_mul(0x100_0000_01b3));
-                let skip = scene.as_ref().and_then(|s| s.page_rows());
-                let dirty = self.present_damage.diff_skipping(&self.canvas.data, size.0, size.1, key, skip);
+                let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref());
                 let input = super::gpu::desktop::FrameInput { canvas: &self.canvas.data, size, bg, dirty, scene: scene.as_ref() };
                 let present = perf::timer(Counter::PresentNs);
                 let shown = self.gpu_desktop.present(&window, &input);

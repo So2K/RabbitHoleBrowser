@@ -22,21 +22,21 @@ pub struct SceneJob {
     pub patches: Vec<IRect>,
 }
 
-impl SceneJob {
-    /// The canvas rows the GPU draws the page into (the canvas holds nothing
-    /// there that is shown).
-    /// The window canvas pixels the CPU composed in the page area, as the
-    /// damage they add to what the canvas comparison finds in the chrome.
-    pub(crate) fn patch_damage(&self) -> Option<crate::gui::present_damage::DRect> {
-        let b = patch::bounds(&self.patches)?;
-        let u = |v: i32| v.max(0) as usize;
-        Some(crate::gui::present_damage::DRect { x: u(b.x), y: u(b.y), w: u(b.w), h: u(b.h) })
-    }
-
-    pub fn page_rows(&self) -> Option<(usize, usize)> {
-        let a = self.plan.area;
-        (self.plan.cpu.is_none() && !a.is_empty()).then(|| (a.y as usize, a.bottom() as usize))
-    }
+/// Compare exactly the canvas texels sampled by this frame. The GPU reads
+/// the page from tiles, except for window quads such as embeds and overlays.
+/// Android and desktop use the same damage for the same scene.
+pub(crate) fn window_damage(
+    tracker: &mut crate::gui::present_damage::DamageTracker, canvas: &[u32],
+    size: (usize, usize), key: u64, scene: Option<&SceneJob>,
+) -> crate::gui::present_damage::Damage {
+    let (w, h) = size;
+    let Some(job) = scene else { return tracker.diff(canvas, w, h, key) };
+    let regions = job.plan.quads.iter().filter(|q| q.source == super::scene::Source::Window).map(|q| {
+        crate::gui::present_damage::DRect {
+            x: q.src.0 as usize, y: q.src.1 as usize, w: q.dest.w as usize, h: q.dest.h as usize,
+        }
+    });
+    tracker.diff_regions(canvas, w, h, key, regions)
 }
 
 /// Is the tile path of the GPU compositor wanted (with the GPU on)? On by
@@ -255,8 +255,7 @@ impl App {
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;
         if p.cpu.is_none() {
-            // The page area is drawn over the whole width of the window
-            // (rows are what the damage tracker leaves out), and fits the cache.
+            // The page area spans the window width and fits the cache.
             if !(p.area.x == 0 && p.area.w == w as i32) {
                 p = cpu_plan((w, h), p.area, CpuReason::Unproven("narrow-area"));
             } else if p.needed.pinned() > capacity {
@@ -332,15 +331,34 @@ struct PatchSet {
 mod tests {
     use super::*;
 
-    fn job(patches: Vec<IRect>) -> SceneJob {
-        SceneJob { plan: cpu_plan((700, 900), IRect::new(0, 40, 700, 800), CpuReason::NoFrame), epoch: 0, patches }
-    }
-
     #[test]
-    fn the_damage_of_the_patches_is_their_bounds() {
-        assert!(job(Vec::new()).patch_damage().is_none());
-        let d = job(vec![IRect::new(300, 400, 200, 150), IRect::new(10, 100, 20, 20)]).patch_damage().unwrap();
-        assert_eq!((d.x, d.y, d.w, d.h), (10, 100, 490, 450));
+    fn only_damaged_window_quads_need_uploads() {
+        use crate::gui::present_damage::{DRect, DamageTracker};
+        let chrome = IRect::new(0, 0, 10, 2);
+        let patch = IRect::new(2, 4, 5, 3);
+        let mut plan = cpu_plan((10, 8), IRect::new(0, 2, 10, 6), CpuReason::NoFrame);
+        plan.cpu = None;
+        let window = |r: IRect| super::super::scene::Quad { dest: r, src: (r.x, r.y), ..plan.quads[0] };
+        plan.quads = vec![window(chrome), window(patch)];
+        let mut scene = SceneJob { plan, epoch: 0, patches: vec![patch] };
+        let mut tracker = DamageTracker::default();
+        let mut data = vec![0; 80];
+        let mut diff = |pixels: &[u32], job: &SceneJob| window_damage(&mut tracker, pixels, (10, 8), 42, Some(job));
+        assert_eq!(diff(&data, &scene), None);
+        data[50] = 9; // in a GPU tile, outside the patch
+        assert!(diff(&data, &scene).unwrap().is_empty());
+        data[52] = 1;
+        assert_eq!(diff(&data, &scene), Some(DRect { x: 2, y: 5, w: 1, h: 1 }));
+        assert!(diff(&data, &scene).unwrap().is_empty());
+        scene.plan.quads.pop();
+        scene.patches.clear();
+        assert!(diff(&data, &scene).unwrap().is_empty());
+        data[52] = 2;
+        data[1] = 1;
+        data[79] = 1;
+        assert_eq!(diff(&data, &scene), Some(DRect { x: 1, y: 0, w: 1, h: 1 }));
+        let full = window_damage(&mut tracker, &data, (10, 8), 42, None);
+        assert_eq!(full, Some(DRect { x: 0, y: 0, w: 10, h: 8 }));
     }
 
     #[test]
