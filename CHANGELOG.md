@@ -6,6 +6,52 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.78
+
+### Memory, scrolling and rendering
+
+Hidden tabs report visibility changes and run timers and animations less
+often. Documents in the same process can share script source text. Deeply
+nested timers respect the 4 ms minimum delay.
+
+On Android the GPU tile array starts at up to 24 MiB for a phone-sized
+scene. Larger scenes can use the full budget (48 MiB by default). After
+three seconds of presenting frames without tiles the presenter releases
+all but one slice. Returning to tiles repopulates the cache. Static
+embedded frames no longer require a fresh texture upload on every
+redraw. The compositor checks which pixels are visible before copying
+rows from a child frame.
+
+The browser paints ahead in the direction of scrolling, adjusts the
+distance to the scroll speed and uses nearby tiles as soon as they are
+ready. Small edits can update part of a tile. Transform and opacity
+animations can reuse the existing layout.
+
+### CSS and web APIs
+
+The device pixel ratio now reaches media queries, image selection and
+script in embedded frames. CSS changes cover zoom, text decoration,
+overflow clipping, grid and flex layout, scroll and view timelines,
+animation events and keyframes. Font fallback can select later named
+families. Inline SVGs support font-relative sizes and respond to more
+style changes.
+
+Classic and module service workers can intercept additional requests
+from controlled pages and workers, including XMLHttpRequest. Registration
+and cache data remain in memory. See the [service worker limits](docs/service-workers.md).
+Performance observers gain paint, largest contentful paint, element and
+long task entries. Resource Timing reports whether a stylesheet or script
+blocked rendering when requested.
+
+Frame removal and navigation deliver page lifecycle events. Pending
+keepalive requests can outlive their document. The browser supports
+`fetchLater()` and enforces quotas on deferred requests. Empty HTTP error
+responses in frames retain their origin and framing restrictions.
+
+The default TLS implementation uses rustls. The optional BoringSSL
+backend requires the `tls-boring` feature. HTTP/2 request priorities and
+client hints have also changed.
+
 ## 0.2.77
 
 Touch input on Android. Pages now receive touch events (`touchstart`,

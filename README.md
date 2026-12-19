@@ -143,6 +143,11 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Status (v0.2.77)
 
+This delivery reduces work in hidden tabs and memory reserved for Android
+compositing. Pages and embedded frames now use the display pixel ratio
+when choosing images and evaluating media queries. See the
+[release notes](CHANGELOG.md#0278) for the CSS, worker and networking changes.
+
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
@@ -255,8 +260,8 @@ every visible difference, is in [docs/compare.md](docs/compare.md).
 - WebRTC supports data channels only. Sandboxed renderers cannot use those
   channels because the browser does not broker UDP. Camera, microphone and
   media tracks remain unsupported.
-- Service Workers are partial: in-memory, top-level GET navigation and fetch
-  only. See [docs/service-workers.md](docs/service-workers.md).
+- Service worker registrations and caches last only for the lifetime of an
+  engine instance. See [which requests workers can intercept](docs/service-workers.md).
 - No Temporal API; Intl is partial.
 
 ## Building
