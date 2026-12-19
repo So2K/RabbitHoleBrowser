@@ -402,7 +402,14 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
     // Imports carry the nonce of the script that imports them.
     let nonce = crate::csp::nonce_for(realm, referrer);
     let graph_check = |realm: &mut Realm, u: &rabbithole_net::Url, redirected: bool| match crate::csp::worker_graph_blocks(realm, u, redirected) {
-        Some(blocked) => blocked,
+        Some(blocked) => {
+            // A static import the creator's policy refuses is a failure to
+            // load the worker's module graph, not an exception it threw.
+            if blocked {
+                state().borrow_mut().modules.fetch_failed = true;
+            }
+            blocked
+        }
         None => crate::csp::blocks_module(realm, directive, u, nonce.as_deref(), redirected),
     };
     if graph_check(realm, &url, false) {
