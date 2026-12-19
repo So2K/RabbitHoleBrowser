@@ -274,6 +274,10 @@ pub(crate) fn sliceable_flex(c: &LayoutBox) -> bool {
     c.formatting == Formatting::Flex && c.children.iter().all(|item| sliceable(item, true))
 }
 
+fn children_within(c: &LayoutBox) -> bool {
+    c.flex_order().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS)
+}
+
 /// A definite flex block size is not enlarged by interior breaks.
 /// Content that moves beyond it overflows independently.
 fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBox) -> bool {
@@ -459,7 +463,7 @@ enum Ev {
     Start { top: f32, h: f32, edge: bool, forced: bool, avoid_before: bool, avoid_inside: bool, keep: f32, prev: u32, mt: f32, solid: bool },
     /// A container ends: its border edge, whether it has a block-end
     /// border or padding, and its last child's event.
-    End { bottom: f32, edge: bool, last: u32, fixed: u32 },
+    End { bottom: f32, edge: bool, last: u32, fixed: u32, compact: bool },
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
     /// Restore the common origin of a group of parallel flows.
@@ -589,8 +593,9 @@ impl Collector {
             .find(|&j| matches!(self.evs[j], Ev::Leaf { .. } | Ev::Start { solid: true, .. }))
             .map_or(NONE, |j| j as u32);
         let bottom_edge = s.border_width.bottom > 0.0 || c.rect.bottom() > c.content_rect.bottom() + 0.01;
+        let compact = fixed && c.formatting == Formatting::Flex && !c.clips && children_within(c);
         let fixed = if fixed { at as u32 } else { NONE };
-        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed });
+        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed, compact });
     }
 
     /// A multi-column container broken into rows of columns (one per
@@ -615,7 +620,7 @@ impl Collector {
             self.push(Ev::Leaf { top, bottom: top + h, forced: false, avoid_before: false, prev: NONE, mt: 0.0, line: None });
         }
         let bottom_edge = s.border_width.bottom > 0.0 || c.rect.bottom() > c.content_rect.bottom() + 0.01;
-        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed: NONE });
+        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed: NONE, compact: false });
     }
 
     /// A float: fragmented like a block when it is a block container.
@@ -637,7 +642,7 @@ impl Collector {
 
     fn end_row(&mut self, (bottom, last): (f32, u32)) {
         self.push(Ev::Join { last });
-        self.push(Ev::End { bottom, edge: false, last: NONE, fixed: NONE });
+        self.push(Ev::End { bottom, edge: false, last: NONE, fixed: NONE, compact: false });
     }
 
     fn block(&mut self, b: &LayoutBox) {
@@ -854,13 +859,14 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
     let mut violated = false;
     let mut orphaned = false;
     let mut locked = vec![false; n];
-    // The end of each container (by its start).
+    // End of each container, or parent of a leaf.
     let mut ends = vec![usize::MAX; n];
     {
         let mut stack = Vec::new();
         for (j, e) in evs.iter().enumerate().take(b).skip(a) {
             match e {
                 Ev::Start { .. } => stack.push(j),
+                Ev::Leaf { .. } => ends[j] = stack.last().copied().unwrap_or(usize::MAX),
                 Ev::End { .. } => {
                     if let Some(s) = stack.pop() {
                         ends[s] = j;
@@ -964,12 +970,21 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     off += amount;
                 }
             }
-            // A taller-than-column monolithic last child consumes the
-            // column itself and overflows it physically.
-            Ev::End { fixed, .. } if fixed != NONE && struts[i] >= -EPS => {
+            // Monolithic children taller than a column consume only
+            // that column in the flow thread. Their overflow is covered
+            // by the fragment of the parent that holds each one.
+            Ev::End { fixed, compact, .. } if fixed != NONE => {
                 let j = fixed as usize;
                 if let Ev::Start { top, .. } = evs[j] {
-                    let amount = pos[j] - top - off;
+                    let mut base = pos[j] - top;
+                    if compact {
+                        for &(origin, _, amount) in pushes.iter().rev().take_while(|p| p.0 > j) {
+                            if amount < 0.0 && ends[origin] == j && matches!(evs[origin], Ev::Leaf { .. }) {
+                                base += amount;
+                            }
+                        }
+                    }
+                    let amount = base - off;
                     if amount.is_finite() && amount.abs() > EPS {
                         struts[i] += amount;
                         pushes.push((i, i, amount));
@@ -1310,10 +1325,10 @@ impl Mover<'_> {
         {
             let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
             let mut sub = Mover { struts: &[], sets: &[], spans: &[], i: 0, off: self.off, g: self.g, positioned: 1, first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
-            sub.contents(c);
+            let _ = sub.contents(c);
             let end = (c.rect.bottom() + self.off).max(start);
             sub.sets = &sets;
-            sub.fragment(c, start, end, false);
+            sub.fragment(c, start, end, false, &[]);
         } else {
             let k = self.lock.unwrap_or_else(|| self.g.col(start));
             c.translate(self.g.dx(k), self.off + self.g.dy(k));
@@ -1376,17 +1391,21 @@ impl Mover<'_> {
         }
     }
 
-    fn contents(&mut self, b: &mut LayoutBox) {
-        match b.formatting {
-            Formatting::Inline => self.inline(b),
+    fn contents(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
+        let overflows = match b.formatting {
+            Formatting::Inline => {
+                self.inline(b);
+                Vec::new()
+            }
             _ => self.block(b),
-        }
+        };
         if let Some((dx, dy)) = self.first {
             if let Some(m) = &mut b.marker {
                 m.x += dx;
                 m.baseline += dy;
             }
         }
+        overflows
     }
 
     fn end_row(&mut self) {
@@ -1394,8 +1413,10 @@ impl Mover<'_> {
         self.next(); // End of the row.
     }
 
-    fn block(&mut self, b: &mut LayoutBox) {
+    fn block(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
         let mut overflow = None;
+        let mut overflows = Vec::new();
+        let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
         let mut gutters = Vec::new();
         let rows = !b.flex_rows().is_empty();
@@ -1452,6 +1473,9 @@ impl Mover<'_> {
                     let k = self.g.col(c.rect.y + self.off);
                     if c.rect.h > self.g.height(k) + EPS {
                         overflow = Some(k);
+                        if flex {
+                            overflows.push((c.rect.y + self.off, c.rect.bottom() + self.off));
+                        }
                     }
                     let (dx, dy) = self.shift(c.rect.y);
                     self.move_leaf(c, dx, dy);
@@ -1482,6 +1506,7 @@ impl Mover<'_> {
                 true
             });
         }
+        overflows
     }
 
     /// A fragmentable container: its contents, then its fragments.
@@ -1489,8 +1514,7 @@ impl Mover<'_> {
         let at = self.i;
         // (Whether its in-flow children lie inside it: what overflows it
         // is not part of its fragments.)
-        let oversized = fixed && c.children.iter().any(|i| i.flow == Flow::InFlow && !can_fragment(i) && i.rect.h > self.g.colh + EPS);
-        let contained = (!fixed || oversized) && c.flex_order().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS);
+        let contained = children_within(c);
         self.next();
         let start = c.rect.y + self.off;
         let outer_lock = self.lock;
@@ -1502,12 +1526,12 @@ impl Mover<'_> {
         self.positioned += positioned as u32;
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
-        self.contents(c);
+        let overflows = self.contents(c);
         self.nested -= barrier;
         self.positioned -= positioned as u32;
         self.next();
         let end = (c.rect.bottom() + self.off).max(start);
-        self.fragment(c, start, end, contained);
+        self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] });
         self.lock = outer_lock;
         self.first = outer_first.or(self.first);
     }
@@ -1554,7 +1578,7 @@ impl Mover<'_> {
                 *r = r.translate(dx, dy);
             }
         }
-        self.fragment(c, start, end, false);
+        self.fragment(c, start, end, false, &[]);
     }
 
     fn float(&mut self, c: &mut LayoutBox) {
@@ -1572,7 +1596,7 @@ impl Mover<'_> {
 
     /// Place a fragmentable container spanning `[start, end)` of the
     /// flow (strut-adjusted strip coordinates); its contents were moved.
-    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32, contained: bool) {
+    fn fragment(&mut self, c: &mut LayoutBox, start: f32, end: f32, contained: bool, overflows: &[(f32, f32)]) {
         let growth = (end - start) - c.rect.h;
         let content = Rect::new(c.content_rect.x, c.content_rect.y + (start - c.rect.y), c.content_rect.w, (c.content_rect.h + growth).max(0.0));
         let border = Rect::new(c.rect.x, start, c.rect.w, end - start);
@@ -1602,6 +1626,18 @@ impl Mover<'_> {
         // A monolithic child taller than what is left of the last column
         // overflows it: the fragment holding it covers it.
         let (mut border, mut content) = (border, content);
+        // Keep the overflow at the item's own column, even when there
+        // are later fragments. The original, uncut painting area must
+        // be tall enough to reach the new physical bottom too.
+        for &(top, bottom) in overflows {
+            let count = parts.partition_point(|p| p.2 <= top + EPS);
+            if let Some(part) = parts[..count].last_mut() {
+                part.3 = part.3.max(bottom);
+                let more = (part.3 - border.bottom()).max(0.0);
+                border.h += more;
+                content.h += more;
+            }
+        }
         if contained {
             if let Some(&(g, k, _, hi)) = parts.last() {
                 let (dx, dy) = (g.dx(k), g.dy(k));
@@ -2168,12 +2204,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
         let mut mover = Mover { struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: 0, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
-        mover.contents(root);
+        let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
     let mut mover = Mover { struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: 0, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
-    mover.contents(root);
+    let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }
 
