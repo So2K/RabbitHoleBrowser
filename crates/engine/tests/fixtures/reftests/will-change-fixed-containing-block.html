@@ -1,0 +1,11 @@
+<!doctype html>
+<title>will-change: filter makes a containing block for fixed and absolute boxes</title>
+<link rel="match" href="will-change-fixed-containing-block-ref.html">
+<style>
+body { margin: 0; }
+.box { width: 100px; height: 100px; margin: 100px 0 0 20px; background: red; will-change: filter; }
+.fx, .ab { position: absolute; top: 0; left: 0; width: 100px; height: 100px; background: green; }
+.fx { position: fixed; }
+</style>
+<div class="box"><div class="fx"></div></div>
+<div class="box" style="will-change: backdrop-filter"><div class="ab"></div></div>

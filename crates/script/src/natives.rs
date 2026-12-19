@@ -288,6 +288,15 @@ fn request_render_update(_realm: &mut Realm, _this: Value, _args: &[Value]) -> J
     Ok(Value::Undefined)
 }
 
+/// `frameVisibility()`: see `HostEnv::frame_visible_in_top`; `null` in a
+/// top-level document.
+fn frame_visibility(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    match with_env(|env| env.frame_visible_in_top()) {
+        Some(v) => Ok(realm.new_array_value(v.iter().map(|n| Value::Number(*n as f64)).collect())),
+        None => Ok(Value::Null),
+    }
+}
+
 /// `setFactory(name, fn)`: JS constructors the natives use to build
 /// objects (e.g. "rect" for DOMRect).
 /// `editingImpl(spec)`: the lazily compiled editing implementation
@@ -323,8 +332,22 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
 fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
+    let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
     with_env(|env| env.write_edit_clipboard(text, html));
+    // Tell the page's Clipboard (clipboardchange).
+    let hook = state().borrow().factories.get("clipboardStored").cloned();
+    if let Some(hook) = hook {
+        let _ = realm.call(hook, Value::Undefined, &[stored.0, stored.1]);
+    }
     Ok(Value::Undefined)
+}
+
+/// `N.editingReadClipboard()`: `[text, html|null]` of the editing clipboard,
+/// or null when the embedder has none.
+fn editing_read_clipboard(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    let Some((text, html)) = with_env(|env| env.read_edit_clipboard()) else { return Ok(Value::Null) };
+    let html = html.map_or(Value::Null, |h| Value::str(&h));
+    Ok(realm.new_array_value(vec![Value::str(&text), html]))
 }
 
 /// The private editing implementation attaches the operation's DataTransfer
@@ -923,6 +946,13 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
     Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
 }
 
+fn is_proxy(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::Object(object)) = args.first().map(Value::v) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(matches!(realm.obj(object).kind, rabbithole_js::ObjectKind::Proxy { .. })))
+}
+
 fn file_read_completion(realm: &mut Realm, _: Value, callbacks: &[Value]) -> JsResult<Value> {
     realm.call(arg(callbacks, 0), Value::Undefined, &[])?;
     // `load` and conditional `loadend` belong to the same task. Schedule
@@ -948,6 +978,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "lazyInitializer");
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
     realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
+    realm.define_method(o, "isProxy", 1, is_proxy);
     realm.define_method(o, "dispatchIdbEvent", 4, crate::events::dispatch_idb_event);
     realm.define_method(o, "listenIdb", 1, crate::indexed_db::listen);
     realm.define_method(o, "deferIdbCleanup", 1, crate::indexed_db::defer_cleanup);
@@ -998,6 +1029,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "hasEventListener", 2, crate::events::has_event_listener);
     realm.define_method(o, "setRenderObservers", 1, set_render_observers);
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
+    realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
+    realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
@@ -1007,6 +1040,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomRegisteredSyntax", 1, crate::cssom::cssom_registered_syntax);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);
     realm.define_method(o, "cssomSerializeSelector", 3, crate::cssom::cssom_serialize_selector);
+    realm.define_method(o, "cssomScope", 2, crate::cssom::cssom_scope);
     realm.define_method(o, "cssomKeyframeSelector", 1, crate::cssom::cssom_keyframe_selector);
     realm.define_method(o, "cssomNamespace", 1, crate::cssom::cssom_namespace);
     realm.define_method(o, "cssomValidSelector", 3, crate::cssom::cssom_valid_selector);
@@ -1015,9 +1049,12 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomFunctionDeclarations", 1, crate::cssom::cssom_function_declarations);
     realm.define_method(o, "cssomExpandPlace", 2, crate::cssom::cssom_expand_place);
     realm.define_method(o, "cssomSpecifiedValue", 2, crate::cssom::cssom_specified_value);
+    realm.define_method(o, "cssomFontFamilies", 1, crate::cssom::cssom_font_families);
+    realm.define_method(o, "cssomFontFaceDescriptor", 2, crate::cssom::cssom_font_face_descriptor);
     realm.define_method(o, "editingColor", 1, crate::cssom::editing_color);
     realm.define_method(o, "canvasColor", 1, crate::cssom::canvas_color);
     realm.define_method(o, "editingStoreClipboard", 2, editing_store_clipboard);
+    realm.define_method(o, "editingReadClipboard", 0, editing_read_clipboard);
     realm.define_method(o, "editingClipboardEvent", 5, editing_clipboard_event);
     realm.mark_gc_safe(o, "editingClipboardEvent");
     realm.define_method(o, "editingPlaintext", 1, editing_plaintext);
@@ -1032,6 +1069,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingDocumentIdentity", 2, editing_document_identity);
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
+    realm.define_method(o, "mediaList", 1, crate::cssom::media_list_native);
+    realm.define_method(o, "mediaSerialize", 1, crate::cssom::media_serialize_native);
+    realm.define_method(o, "containerParse", 1, crate::cssom::container_parse_native);
     realm.define_method(o, "domEpoch", 1, crate::cssom::dom_epoch_native);
     realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
@@ -1081,6 +1121,13 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fullscreenState", 1, crate::element::fullscreen_state);
     realm.define_method(o, "fullscreenElements", 1, crate::element::fullscreen_elements);
     realm.define_method(o, "fullscreenAllowed", 0, crate::element::fullscreen_allowed);
+    realm.define_method(o, "permissionOverride", 1, crate::navapi::permission_override);
+    realm.define_method(o, "asyncContext", 1, crate::navapi::async_context);
+    realm.define_method(o, "permissionsPolicy", 1, crate::navapi::permissions_policy);
+    realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
+    realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
+    realm.define_method(o, "setUserActivation", 1, crate::element::set_user_activation);
+    realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "orientationLock", 1, crate::element::orientation_lock_native);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);

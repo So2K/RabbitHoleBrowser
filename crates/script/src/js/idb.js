@@ -16,13 +16,35 @@
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const err = (name, msg) => new g.DOMException(msg, name);
   const task = (f) => setTimeout(f, 0);
-  const make = (C, st) => { const o = Object.create(C.prototype); hidden(o, S, st); return o; };
+  const make = (C, st) => { const o = Object.create(C.prototype); st.kind = C.name; hidden(o, S, st); return o; };
+  // Brand checks go through the kind recorded in the internal state, so that
+  // objects and methods of other realms of the agent stay interchangeable.
+  const brandOk = (s, k) => !!s && (s.kind === k || (k === 'IDBRequest' && s.kind === 'IDBOpenDBRequest') || (k === 'IDBCursor' && s.kind === 'IDBCursorWithValue'));
+  const isKind = (o, k) => o !== null && o !== undefined && brandOk(o[S], k);
+  function brand(o, k) {
+    const s = o === null || o === undefined ? undefined : o[S];
+    if (!brandOk(s, k)) throw new TypeError('Illegal invocation');
+    return s;
+  }
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  // Own data properties without invoking setters inherited from Object.prototype.
+  const append = (a, v) => defineProperty(a, a.length, { value: v, writable: true, enumerable: true, configurable: true });
+  const lengths = (C, table) => { for (const k of Object.keys(table)) defineProperty(C.prototype[k], 'length', { value: table[k], configurable: true }); };
+  // [EnforceRange] unsigned long.
+  function enforceRange(v, what) {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new TypeError(`${what} is not a finite number.`);
+    const t = Math.trunc(n);
+    if (t < 0 || t > 4294967295) throw new TypeError(`${what} is outside the accepted range.`);
+    return t;
+  }
 
   // ------------------------------------------------------------------ keys
   function keyType(k) {
     if (typeof k === 'number') return Number.isNaN(k) ? null : 1;
-    if (k instanceof Date) return Number.isNaN(k.getTime()) ? null : 2;
     if (typeof k === 'string') return 3;
+    if (typeof k !== 'object' || k === null || N.isProxy(k)) return null;
+    if (k instanceof Date) return Number.isNaN(k.getTime()) ? null : 2;
     if (k instanceof ArrayBuffer || ArrayBuffer.isView(k)) return 4;
     if (Array.isArray(k)) return 5;
     return null;
@@ -37,7 +59,14 @@
     }
     if (t === 5) {
       if (seen.includes(v)) throw err('DataError', 'The parameter is not a valid key.');
-      return v.map((x) => toKey(x, seen.concat([v])));
+      const next = seen.concat([v]);
+      const len = Math.min(Math.max(Math.trunc(Number(v.length)) || 0, 0), 9007199254740991);
+      const out = [];
+      for (let i = 0; i < len; i++) {
+        if (!hasOwn(v, i)) throw err('DataError', 'The parameter is not a valid key.');
+        append(out, toKey(v[i], next));
+      }
+      return out;
     }
     return v;
   }
@@ -59,28 +88,73 @@
       }
     }
   }
+  // Extract a key from a value using a key path: own properties only, getters
+  // may throw, and a missing step yields undefined (the spec's "failure").
   function evalPath(value, path) {
-    if (Array.isArray(path)) return path.map((p) => evalPath(value, p));
+    if (Array.isArray(path)) {
+      const out = [];
+      for (const p of path) {
+        const v = evalPath(value, p);
+        if (v === undefined) return undefined;
+        append(out, v);
+      }
+      return out;
+    }
     if (path === '') return value;
     let v = value;
     for (const part of path.split('.')) {
-      if (v === null || v === undefined) return undefined;
       if (typeof v === 'string' && part === 'length') { v = v.length; continue; }
-      if (!(typeof v === 'object') || !(part in Object(v))) return undefined;
+      if (typeof g.Blob === 'function' && v instanceof g.Blob) {
+        if (part === 'size' || part === 'type' || (typeof g.File === 'function' && v instanceof g.File && (part === 'name' || part === 'lastModified'))) { v = v[part]; continue; }
+      }
+      if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return undefined;
+      if (!hasOwn(v, part)) return undefined;
       v = v[part];
+      if (v === undefined) return undefined;
     }
     return v;
+  }
+  // Whether a key could be injected at `path` of `value` (all but the last
+  // identifier must resolve to objects, or be absent so they can be created).
+  function canInject(value, path) {
+    const parts = path.split('.');
+    parts.pop();
+    let o = value;
+    for (const part of parts) {
+      if (o === null || (typeof o !== 'object' && typeof o !== 'function')) return false;
+      if (!hasOwn(o, part)) return true;
+      o = o[part];
+    }
+    return o !== null && (typeof o === 'object' || typeof o === 'function');
   }
   function injectKey(value, path, key) {
     const parts = path.split('.');
     let o = value;
     for (let i = 0; i < parts.length - 1; i++) {
-      if (o[parts[i]] === undefined) o[parts[i]] = {};
+      if (!hasOwn(o, parts[i])) defineProperty(o, parts[i], { value: {}, writable: true, enumerable: true, configurable: true });
       o = o[parts[i]];
     }
-    o[parts[parts.length - 1]] = key;
+    defineProperty(o, parts[parts.length - 1], { value: key, writable: true, enumerable: true, configurable: true });
   }
-  const validPath = (p) => (Array.isArray(p) ? p.length > 0 && p.every((x) => typeof x === 'string' && validPath(x)) : p === '' || /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(p));
+  const ID_RE = (() => {
+    try { return new RegExp('^[\\p{ID_Start}$_][\\p{ID_Continue}$\\u200c\\u200d]*$', 'u'); } catch (e) { return /^[A-Za-z_$\u0080-\uffff][\w$\u0080-\uffff]*$/; }
+  })();
+  const validPath = (p) => (Array.isArray(p) ? p.length > 0 && p.every((x) => validPath(x)) : p === '' || p.split('.').every((x) => ID_RE.test(x)));
+  function cyclic(a, seen = []) {
+    if (!Array.isArray(a)) return false;
+    if (seen.includes(a)) return true;
+    const next = seen.concat([a]);
+    for (let i = 0; i < a.length; i++) if (cyclic(a[i], next)) return true;
+    return false;
+  }
+  // WebIDL (DOMString or sequence<DOMString>) conversion.
+  function toKeyPath(v) {
+    if (v !== null && typeof v === 'object' && typeof v[Symbol.iterator] === 'function') {
+      if (cyclic(v)) throw new RangeError('Maximum call stack size exceeded.');
+      return Array.from(v, (x) => String(x));
+    }
+    return String(v);
+  }
 
   // ------------------------------------------------------------- key ranges
   class IDBKeyRange {
@@ -90,6 +164,7 @@
     get lowerOpen() { return this[S].lowerOpen; }
     get upperOpen() { return this[S].upperOpen; }
     includes(key) {
+      brand(this, 'IDBKeyRange');
       if (arguments.length < 1) throw new TypeError('IDBKeyRange.includes requires a key.');
       key = toKey(key);
       const st = this[S];
@@ -122,7 +197,7 @@
   function range(lower, upper, lowerOpen, upperOpen) { return make(IDBKeyRange, { lower, upper, lowerOpen, upperOpen }); }
   function toRange(q) {
     if (q === undefined || q === null) return null;
-    if (q instanceof IDBKeyRange) return q;
+    if (isKind(q, 'IDBKeyRange')) return q;
     const k = toKey(q);
     return range(k, k, false, false);
   }
@@ -161,6 +236,13 @@
     }
   });
   const deepCopy = (v) => g.structuredClone(v);
+  // Structured clone with the transaction inactive, as the spec requires.
+  function cloneInactive(tx, v) {
+    const st = tx[S];
+    const was = st.active;
+    st.active = false;
+    try { return deepCopy(v); } finally { st.active = was; }
+  }
   function lowerBoundIdx(list, key, field = 'key') {
     let lo = 0, hi = list.length;
     while (lo < hi) { const mid = (lo + hi) >> 1; if (cmp(list[mid][field], key) < 0) lo = mid + 1; else hi = mid; }
@@ -170,11 +252,24 @@
     const k = evalPath(value, idx.keyPath);
     if (k === undefined) return [];
     if (idx.multiEntry && Array.isArray(k)) {
+      const keys = [];
+      for (const x of k) { try { append(keys, toKey(x)); } catch (e) { /* invalid items are ignored */ } }
+      keys.sort(cmp);
       const out = [];
-      for (const x of k) if (validKey(x) && !out.some((o) => cmp(o, x) === 0)) out.push(toKey(x));
-      return out.map((key) => ({ key, primaryKey }));
+      for (const key of keys) if (!out.length || cmp(out[out.length - 1].key, key) !== 0) append(out, { key, primaryKey });
+      return out;
     }
     return validKey(k) ? [{ key: toKey(k), primaryKey }] : [];
+  }
+  // Indexes still to be populated hold no data yet; indexes deleted while earlier
+  // requests are queued keep being maintained until the deletion is reached.
+  const dyingIndexes = new WeakMap();
+  function activeIndexes(s) {
+    const out = [];
+    for (const i of s.indexes.values()) if (!i.pending) out.push(i);
+    const d = dyingIndexes.get(s);
+    if (d) for (const i of d) if (!i.pending) out.push(i);
+    return out;
   }
   function indexInsert(idx, entries) {
     for (const e of entries) {
@@ -259,15 +354,21 @@
       }
       return st.storeObjs.get(name);
     }
-    commit() { const st = this[S]; if (st.finished) throw err('InvalidStateError', 'The transaction has finished.'); st.commitRequested = true; checkCommit(this); }
-    abort() { if (this[S].finished || this[S].committing) throw err('InvalidStateError', "Failed to execute 'abort' on 'IDBTransaction': The transaction has already been committed or aborted."); abortTx(this, null); }
+    commit() {
+      const st = brand(this, 'IDBTransaction');
+      if (st.finished || st.committing || st.commitRequested || !st.active) throw err('InvalidStateError', "Failed to execute 'commit' on 'IDBTransaction': The transaction is not active.");
+      st.commitRequested = true;
+      st.active = false;
+      checkCommit(this);
+    }
+    abort() { const st = brand(this, 'IDBTransaction'); if (st.finished || st.committing || st.commitRequested) throw err('InvalidStateError', "Failed to execute 'abort' on 'IDBTransaction': The transaction has already been committed or aborted."); abortTx(this, null); }
   }
   tag(IDBTransaction, 'IDBTransaction');
   N.installHandlers(IDBTransaction.prototype, ['abort', 'complete', 'error']);
   function newTx(db, scope, mode, durability) {
     const tx = make(IDBTransaction, { db, scope, mode, durability: durability || 'default', active: true,
       started: false, finished: false, committing: false, runningRequest: false, queue: [],
-      storeObjs: new Map(), stores: new Map(), dirtyStores: new Set(), error: null, commitRequested: false });
+      storeObjs: new Map(), stores: new Map(), dirtyStores: new Set(), error: null, commitRequested: false, task });
     db[S].txs.add(tx);
     const st = tx[S];
     st.ticket = N.idb('queueTx', stringify(db[S].name), db[S].connection,
@@ -305,10 +406,17 @@
     const st = tx[S];
     if (!st.started || st.finished || st.runningRequest || !st.queue.length) return;
     st.runningRequest = true;
-    task(() => {
+    (st.task || task)(() => {
       st.runningRequest = false;
       if (st.finished) return;
       const { req, op } = st.queue.shift();
+      if (!req) {
+        // Internal step ordered among the requests (index population, index removal).
+        try { op(); } catch (e) { abortTx(tx, e instanceof g.DOMException ? e : err('UnknownError', String(e && e.message || e))); return; }
+        runNextRequest(tx);
+        checkCommit(tx);
+        return;
+      }
       let result;
       try { result = op(); }
       catch (e) {
@@ -324,7 +432,7 @@
     const st = tx[S];
     if (!st.started || st.finished || st.committing || st.active || st.queue.length) return;
     st.committing = true;
-    task(() => {
+    (st.task || task)(() => {
       if (st.finished) return;
       const name = st.db[S].name;
       try {
@@ -345,6 +453,7 @@
         return;
       }
       st.finished = true;
+      if (st.upgrade) st.db[S].upgradeTx = null;
       N.dispatchIdbEvent(tx, new Event('complete'), st.db);
       const r = st.onFinish; if (r) r(true);
       releaseTransaction(tx);
@@ -357,13 +466,15 @@
     st.active = false;
     st.error = e;
     if (st.upgrade) restoreUpgradeMetadata(st);
-    task(() => {
+    (st.task || task)(() => {
       for (const { req } of st.queue.splice(0)) {
+        if (!req) continue;
         req[S].readyState = 'done';
         req[S].result = undefined;
         req[S].error = err('AbortError', 'The transaction was aborted.');
         dispatchRequest(req, new Event('error', { bubbles: true, cancelable: true }));
       }
+      if (st.upgrade) st.db[S].upgradeTx = null;
       N.dispatchIdbEvent(tx, new Event('abort', { bubbles: true }), st.db);
       const r = st.onFinish; if (r) r(false);
       releaseTransaction(tx);
@@ -407,23 +518,34 @@
       return g.__rhDOMStringList(Array.from(stores.keys()).sort());
     }
     transaction(names, mode = 'readonly', options = {}) {
-      const st = this[S];
-      if (st.closed) throw err('InvalidStateError', "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.");
+      const st = brand(this, 'IDBDatabase');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'transaction' on 'IDBDatabase': 1 argument required, but only 0 present.");
       if (st.upgradeTx && !st.upgradeTx[S].finished) throw err('InvalidStateError', "Failed to execute 'transaction' on 'IDBDatabase': A version change transaction is running.");
-      const list = typeof names === 'string' ? [names] : Array.from(names);
+      if (st.closed) throw err('InvalidStateError', "Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.");
+      const list = names !== null && typeof names === 'object' && typeof names[Symbol.iterator] === 'function' ? Array.from(names, (x) => String(x)) : [String(names)];
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError("Failed to execute 'transaction' on 'IDBDatabase': The optional options argument must be an object.");
+      const durability = options === undefined || options === null || options.durability === undefined ? 'default' : String(options.durability);
       if (!list.length) throw err('InvalidAccessError', "Failed to execute 'transaction' on 'IDBDatabase': The storeNames parameter was empty.");
-      if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`Failed to execute 'transaction' on 'IDBDatabase': The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
       for (const n of list) if (!st.metadata.has(n)) throw err('NotFoundError', "Failed to execute 'transaction' on 'IDBDatabase': One of the specified object stores was not found.");
-      return newTx(this, Array.from(new Set(list)), mode, options.durability);
+      mode = String(mode);
+      if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`Failed to execute 'transaction' on 'IDBDatabase': The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
+      if (!['default', 'strict', 'relaxed'].includes(durability)) throw new TypeError(`Failed to execute 'transaction' on 'IDBDatabase': The provided value '${durability}' is not a valid enum value of type IDBTransactionDurability.`);
+      return newTx(this, Array.from(new Set(list)), mode, durability);
     }
     createObjectStore(name, options = {}) {
-      const tx = versionTx(this, 'createObjectStore');
+      brand(this, 'IDBDatabase');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'createObjectStore' on 'IDBDatabase': 1 argument required, but only 0 present.");
       name = String(name);
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError("Failed to execute 'createObjectStore' on 'IDBDatabase': The optional options argument must be an object.");
+      options = options || {};
+      const rawPath = options.keyPath;
+      const autoIncrement = !!options.autoIncrement;
+      const keyPath = rawPath === undefined || rawPath === null ? null : toKeyPath(rawPath);
+      const tx = versionTx(this, 'createObjectStore');
       const stores = tx[S].stores;
-      if (stores.has(name)) throw err('ConstraintError', "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.");
-      const keyPath = options.keyPath === undefined || options.keyPath === null ? null : options.keyPath;
       if (keyPath !== null && !validPath(keyPath)) throw err('SyntaxError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The keyPath option is not a valid key path.");
-      if (options.autoIncrement && (keyPath === '' || Array.isArray(keyPath))) throw err('InvalidAccessError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The autoIncrement option was set but the keyPath option was empty or an array.");
+      if (stores.has(name)) throw err('ConstraintError', "Failed to execute 'createObjectStore' on 'IDBDatabase': An object store with the specified name already exists.");
+      if (autoIncrement && (keyPath === '' || Array.isArray(keyPath))) throw err('InvalidAccessError', "Failed to execute 'createObjectStore' on 'IDBDatabase': The autoIncrement option was set but the keyPath option was empty or an array.");
       stores.set(name, { name, keyPath, autoIncrement: !!options.autoIncrement, gen: 1, records: [], indexes: new Map() });
       tx[S].scope.push(name);
       return tx.objectStore(name);
@@ -441,9 +563,18 @@
   }
   tag(IDBDatabase, 'IDBDatabase');
   N.installHandlers(IDBDatabase.prototype, ['abort', 'close', 'error', 'versionchange']);
-  function versionTx(db, what) {
+  // Checks shared by the schema-changing methods. Through a store or index handle the
+  // handle's own transaction decides (it stays an upgrade transaction after it finished).
+  function versionTx(db, what, store) {
+    if (store) {
+      const tx = store[S].tx, st = tx[S];
+      if (st.mode !== 'versionchange') throw err('InvalidStateError', `Failed to execute '${what}': The database is not running a version change transaction.`);
+      if (store[S].deleted) throw err('InvalidStateError', `Failed to execute '${what}': The object store has been deleted.`);
+      if (!st.active) throw err('TransactionInactiveError', `Failed to execute '${what}': The transaction is not active.`);
+      return tx;
+    }
     const tx = db[S].upgradeTx;
-    if (!tx || tx[S].finished) throw err('InvalidStateError', `Failed to execute '${what}' on 'IDBDatabase': The database is not running a version change transaction.`);
+    if (!tx) throw err('InvalidStateError', `Failed to execute '${what}' on 'IDBDatabase': The database is not running a version change transaction.`);
     if (!tx[S].active) throw err('TransactionInactiveError', `Failed to execute '${what}' on 'IDBDatabase': The transaction is not active.`);
     return tx;
   }
@@ -455,11 +586,17 @@
   }
 
   // ------------------------------------------------------------ factory
+  // Opaque origins (sandboxed documents, data: workers) may not use IndexedDB.
+  function checkOrigin(what) {
+    if (g.origin === 'null' && (!g.location || g.location.protocol !== 'file:')) throw err('SecurityError', `Failed to execute '${what}' on 'IDBFactory': access to the Indexed Database API is denied in this context.`);
+  }
   class IDBFactory {
     constructor() { ILLEGAL(); }
     open(name, version) {
+      brand(this, 'IDBFactory');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'open' on 'IDBFactory': 1 argument required, but only 0 present.");
       name = String(name);
+      checkOrigin('open');
       if (version !== undefined) {
         version = Number(version);
         if (!(version >= 1) || !Number.isFinite(version) || version > Number.MAX_SAFE_INTEGER) throw new TypeError("Failed to execute 'open' on 'IDBFactory': The optional version provided (" + version + ") is not a valid integer version.");
@@ -470,15 +607,20 @@
       return req;
     }
     deleteDatabase(name) {
+      brand(this, 'IDBFactory');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteDatabase' on 'IDBFactory': 1 argument required, but only 0 present.");
       name = String(name);
+      checkOrigin('deleteDatabase');
       const req = newRequest(IDBOpenDBRequest, null, null);
       enqueueConnectionRequest(req, name, null, true);
       return req;
     }
     databases() {
+      try { brand(this, 'IDBFactory'); checkOrigin('databases'); } catch (e) { return Promise.reject(e); }
       return Promise.resolve(N.idb('catalog', '').map(([name, version]) => ({ name: parse(name), version })));
     }
     cmp(a, b) {
+      brand(this, 'IDBFactory');
       if (arguments.length < 2) throw new TypeError('IDBFactory.cmp requires two keys.');
       return cmp(toKey(a), toKey(b));
     }
@@ -550,7 +692,7 @@
     // completes. The original schema stays intact on abort.
     const tx = make(IDBTransaction, { db, scope, mode: 'versionchange', durability: 'default', active: true,
       started: true, finished: false, committing: false, runningRequest: false, queue: [], storeObjs: new Map(),
-      error: null, stores: upgradeStores, openTicket: ticket, commitRequested: false,
+      error: null, stores: upgradeStores, openTicket: ticket, commitRequested: false, task,
       upgrade: { oldVersion, originals, stores: new Set(), indexes: new Set() } });
     db[S].upgradeTx = tx;
     db[S].txs.add(tx);
@@ -584,10 +726,12 @@
     if (st.tx[S].finished) throw err('TransactionInactiveError', 'The transaction has finished.');
     return st.record;
   }
+  // Data of a store for a request that is already queued: it keeps working on a
+  // store deleted by a later call of the same upgrade transaction.
   function storeData(store) {
-    const record = storeMetadata(store);
-    const { name, tx, db } = store[S];
+    const { name, tx, db, record } = store[S];
     const st = tx[S];
+    if (st.finished) throw err('TransactionInactiveError', 'The transaction has finished.');
     if (st.upgrade) return record;
     if (st.stores.has(name)) return st.stores.get(name);
     let error;
@@ -625,12 +769,12 @@
   // getAll()/getAllKeys() take (query, count) or an IDBGetAllOptions
   // dictionary { query, count, direction }.
   function getAllArgs(query, count) {
-    if (query !== null && typeof query === 'object' && !(query instanceof IDBKeyRange) && !Array.isArray(query) && !(query instanceof Date) && !(query instanceof ArrayBuffer) && !ArrayBuffer.isView(query)) {
+    if (query !== null && typeof query === 'object' && !isKind(query, 'IDBKeyRange') && !Array.isArray(query) && !(query instanceof Date) && !(query instanceof ArrayBuffer) && !ArrayBuffer.isView(query)) {
       const direction = query.direction === undefined ? 'next' : String(query.direction);
       if (!['next', 'nextunique', 'prev', 'prevunique'].includes(direction)) throw new TypeError(`Failed to read the 'direction' property from 'IDBGetAllOptions': The provided value '${direction}' is not a valid enum value of type IDBCursorDirection.`);
-      return { query: query.query, count: query.count, direction };
+      return { query: query.query, count: query.count === undefined ? undefined : enforceRange(query.count, 'count'), direction };
     }
-    return { query, count, direction: 'next' };
+    return { query, count: count === undefined ? undefined : enforceRange(count, 'count'), direction: 'next' };
   }
   // Records in `direction` order; the unique directions keep the first
   // record (lowest primary key) of each key.
@@ -656,29 +800,34 @@
     }
     return out;
   }
+  // The generator's current number after `key` was used; past 2^53 it can no longer
+  // produce keys (2^53 + 1 is not representable, so it is marked with Infinity).
+  const nextGenerated = (key) => (key >= 9007199254740992 ? Infinity : key + 1);
+  function deleteRange(store, r) {
+    const s = storeData(store);
+    const matches = recordsIn(s.records, r);
+    for (const rec of matches) {
+      s.records.splice(s.records.indexOf(rec), 1);
+      for (const idx of activeIndexes(s)) indexRemovePrimary(idx, rec.key);
+    }
+    if (matches.length) markStoreDirty(store);
+  }
+  // `value` is already a clone. `key` is undefined when the key generator has to supply it.
   function putRecord(store, value, key, noOverwrite) {
     const s = storeData(store);
-    value = deepCopy(value);
     let generator = s.gen;
-    if (s.keyPath !== null) {
-      if (key !== undefined) throw err('DataError', 'The object store uses in-line keys and the key parameter was provided.');
-      let k = evalPath(value, s.keyPath);
-      if (k === undefined) {
-        if (!s.autoIncrement) throw err('DataError', 'Evaluating the object store\'s key path did not yield a value.');
-        k = generator++;
-        injectKey(value, s.keyPath, k);
-      } else k = toKey(k);
-      key = k;
-    } else if (key === undefined) {
-      if (!s.autoIncrement) throw err('DataError', 'The object store uses out-of-line keys and has no key generator and the key parameter was not provided.');
-      key = generator++;
-    } else key = toKey(key);
-    if (s.autoIncrement && typeof key === 'number' && key >= generator) generator = Math.floor(key) + 1;
+    if (key === undefined) {
+      if (generator > 9007199254740992) throw err('ConstraintError', 'The key generator has reached its maximum value.');
+      key = generator;
+      generator = nextGenerated(key);
+      if (s.keyPath !== null) injectKey(value, s.keyPath, key);
+    }
+    if (s.autoIncrement && typeof key === 'number' && key >= generator) generator = nextGenerated(Math.min(Math.floor(key), 9007199254740992));
     const i = lowerBoundIdx(s.records, key);
     const exists = i < s.records.length && cmp(s.records[i].key, key) === 0;
     if (exists && noOverwrite) throw err('ConstraintError', 'Key already exists in the object store.');
     // Unique index constraints.
-    const indexes = Array.from(s.indexes.values(), (idx) => [idx, indexEntries(idx, value, key)]);
+    const indexes = activeIndexes(s).map((idx) => [idx, indexEntries(idx, value, key)]);
     for (const [idx, entries] of indexes) {
       if (!idx.unique) continue;
       for (const e of entries) {
@@ -686,7 +835,7 @@
         if (j < idx.records.length && cmp(idx.records[j].key, e.key) === 0 && cmp(idx.records[j].primaryKey, key) !== 0) throw err('ConstraintError', `Unable to add key to index '${idx.name}': at least one key does not satisfy the uniqueness requirements.`);
       }
     }
-    if (exists) { s.records[i] = { key, value }; for (const idx of s.indexes.values()) indexRemovePrimary(idx, key); }
+    if (exists) { s.records[i] = { key, value }; for (const idx of activeIndexes(s)) indexRemovePrimary(idx, key); }
     else s.records.splice(i, 0, { key, value });
     for (const [idx, entries] of indexes) indexInsert(idx, entries);
     s.gen = generator;
@@ -698,7 +847,7 @@
     get name() { return this[S].name; }
     set name(v) {
       storeMetadata(this);
-      const tx = versionTx(this[S].db, 'name');
+      const tx = versionTx(this[S].db, 'name', this);
       const stores = tx[S].stores;
       v = String(v);
       if (v === this[S].name) return;
@@ -710,40 +859,51 @@
       tx[S].storeObjs.set(v, this);
       this[S].name = v;
     }
-    get keyPath() { return copyKeyPath(this[S].record.keyPath); }
+    get keyPath() { const st = this[S]; if (st.kp === undefined) st.kp = copyKeyPath(st.record.keyPath); return st.kp; }
     get indexNames() { return g.__rhDOMStringList(this[S].deleted ? [] : Array.from(this[S].record.indexes.keys()).sort()); }
     get transaction() { return this[S].tx; }
     get autoIncrement() { return this[S].record.autoIncrement; }
-    put(value, key) { return this._write('put', value, key, false); }
-    add(value, key) { return this._write('add', value, key, true); }
-    _write(what, value, key, noOverwrite) {
+    put(value, key) { return this._write('put', arguments, false); }
+    add(value, key) { return this._write('add', arguments, true); }
+    _write(what, args, noOverwrite) {
+      brand(this, 'IDBObjectStore');
+      if (args.length < 1) throw new TypeError(`Failed to execute '${what}' on 'IDBObjectStore': 1 argument required, but only 0 present.`);
+      const value = args[0];
+      let key = args[1];
       const s = storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, what); checkWritable(tx, what);
       if (s.keyPath !== null && key !== undefined) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': The object store uses in-line keys and the key parameter was provided.`);
+      if (s.keyPath === null && key === undefined && !s.autoIncrement) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': The object store uses out-of-line keys and has no key generator and the key parameter was not provided.`);
       if (key !== undefined) key = toKey(key);
-      const copy = deepCopy(value);
+      const copy = cloneInactive(tx, value);
+      if (s.keyPath !== null) {
+        const k = evalPath(copy, s.keyPath);
+        if (k !== undefined) key = toKey(k);
+        else if (!s.autoIncrement) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': Evaluating the object store's key path did not yield a value.`);
+        else if (!canInject(copy, s.keyPath)) throw err('DataError', `Failed to execute '${what}' on 'IDBObjectStore': A value could not be injected for the object store's key path.`);
+      }
       const req = newRequest(IDBRequest, this, tx);
       schedule(tx, req, () => putRecord(this, copy, key, noOverwrite));
       return req;
     }
     delete(query) {
+      brand(this, 'IDBObjectStore');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'delete' on 'IDBObjectStore': 1 argument required, but only 0 present.");
+      return this._delete(query);
+    }
+    // The queued work runs through the realm that created the handle, so
+    // these are reached through `this` (methods can come from another realm).
+    _delete(query) {
       storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, 'delete'); checkWritable(tx, 'delete');
       const r = toRange(query);
       if (!r) throw err('DataError', 'No key or key range specified.');
       const req = newRequest(IDBRequest, this, tx);
-      schedule(tx, req, () => {
-        const s = storeData(this);
-        const matches = recordsIn(s.records, r);
-        for (const rec of matches) {
-          s.records.splice(s.records.indexOf(rec), 1);
-          for (const idx of s.indexes.values()) indexRemovePrimary(idx, rec.key);
-        }
-        if (matches.length) markStoreDirty(this);
-      });
+      schedule(tx, req, () => deleteRange(this, r));
       return req;
     }
-    clear() {
+    clear() { brand(this, 'IDBObjectStore'); return this._clear(); }
+    _clear() {
       storeMetadata(this);
       const tx = this[S].tx; checkActive(tx, 'clear'); checkWritable(tx, 'clear');
       const req = newRequest(IDBRequest, this, tx);
@@ -751,13 +911,13 @@
         const s = storeData(this);
         if (!s.records.length) return;
         s.records = [];
-        for (const idx of s.indexes.values()) idx.records = [];
+        for (const idx of activeIndexes(s)) idx.records = [];
         markStoreDirty(this);
       });
       return req;
     }
-    get(query) { return this._read('get', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? deepCopy(rec.value) : undefined; }, true); }
-    getKey(query) { return this._read('getKey', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? rec.key : undefined; }, true); }
+    get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? deepCopy(rec.value) : undefined; }, true); }
+    getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, r) => { const rec = recordsIn(s.records, r)[0]; return rec ? rec.key : undefined; }, true); }
     getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => deepCopy(x.value))); }
     getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => x.key)); }
     getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, r) => limit(ordered(recordsIn(s.records, r), a.direction), a.count).map((x) => make(IDBRecord, { key: x.key, primaryKey: x.key, value: deepCopy(x.value) }))); }
@@ -771,8 +931,9 @@
       schedule(tx, req, () => fn(storeData(this), r));
       return req;
     }
-    openCursor(query, direction = 'next') { return openCursor(this, query, direction, false); }
-    openKeyCursor(query, direction = 'next') { return openCursor(this, query, direction, true); }
+    openCursor(query, direction = 'next') { brand(this, 'IDBObjectStore'); return this._openCursor(query, direction, false); }
+    openKeyCursor(query, direction = 'next') { brand(this, 'IDBObjectStore'); return this._openCursor(query, direction, true); }
+    _openCursor(query, direction, keyOnly) { return openCursor(this, query, direction, keyOnly); }
     index(name) {
       name = String(name);
       if (this[S].tx[S].finished) throw err('InvalidStateError', 'The transaction has finished.');
@@ -781,25 +942,48 @@
       return storeIndex(this, name, record);
     }
     createIndex(name, keyPath, options = {}) {
-      versionTx(this[S].db, 'createIndex');
-      const s = storeData(this);
+      brand(this, 'IDBObjectStore');
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'createIndex' on 'IDBObjectStore': 2 arguments required, but only ${arguments.length} present.`);
       name = String(name);
+      keyPath = toKeyPath(keyPath);
+      if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') throw new TypeError("Failed to execute 'createIndex' on 'IDBObjectStore': The optional options argument must be an object.");
+      options = options || {};
+      const unique = !!options.unique, multiEntry = !!options.multiEntry;
+      versionTx(this[S].db, 'createIndex', this);
+      const s = storeData(this);
       if (s.indexes.has(name)) throw err('ConstraintError', "Failed to execute 'createIndex' on 'IDBObjectStore': An index with the specified name already exists.");
       if (!validPath(keyPath)) throw err('SyntaxError', "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument contains an invalid key path.");
-      if (Array.isArray(keyPath) && options.multiEntry) throw err('InvalidAccessError', "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument was an array and the multiEntry option is true.");
-      const idx = { name, keyPath, unique: !!options.unique, multiEntry: !!options.multiEntry, records: [] };
-      for (const rec of s.records) {
-        const entries = indexEntries(idx, rec.value, rec.key);
-        if (idx.unique) for (const e of entries) if (idx.records.some((x) => cmp(x.key, e.key) === 0)) { const tx = this[S].tx; task(() => abortTx(tx, err('ConstraintError', 'Unique index constraint failed.'))); }
-        indexInsert(idx, entries);
-      }
+      if (Array.isArray(keyPath) && multiEntry) throw err('InvalidAccessError', "Failed to execute 'createIndex' on 'IDBObjectStore': The keyPath argument was an array and the multiEntry option is true.");
+      const idx = { name, keyPath, unique, multiEntry, records: [] };
+      idx.pending = true;
       s.indexes.set(name, idx);
-      return storeIndex(this, name, idx);
+      const handle = storeIndex(this, name, idx);
+      // The index is populated once the requests queued before it have run.
+      schedule(this[S].tx, null, () => {
+        for (const rec of s.records) {
+          const entries = indexEntries(idx, rec.value, rec.key);
+          if (idx.unique) for (const e of entries) {
+            const j = lowerBoundIdx(idx.records, e.key);
+            if (j < idx.records.length && cmp(idx.records[j].key, e.key) === 0) throw err('ConstraintError', `Unable to add key to index '${name}': at least one key does not satisfy the uniqueness requirements.`);
+          }
+          indexInsert(idx, entries);
+        }
+        delete idx.pending;
+      });
+      return handle;
     }
     deleteIndex(name) {
-      versionTx(this[S].db, 'deleteIndex');
+      brand(this, 'IDBObjectStore');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'deleteIndex' on 'IDBObjectStore': 1 argument required, but only 0 present.");
       name = String(name);
-      if (!storeData(this).indexes.delete(name)) throw err('NotFoundError', "Failed to execute 'deleteIndex' on 'IDBObjectStore': The specified index was not found.");
+      versionTx(this[S].db, 'deleteIndex', this);
+      const s = storeData(this);
+      const dead = s.indexes.get(name);
+      if (!dead) throw err('NotFoundError', "Failed to execute 'deleteIndex' on 'IDBObjectStore': The specified index was not found.");
+      s.indexes.delete(name);
+      if (!dyingIndexes.has(s)) dyingIndexes.set(s, new Set());
+      dyingIndexes.get(s).add(dead);
+      schedule(this[S].tx, null, () => dyingIndexes.get(s).delete(dead));
       const index = this[S].indexes.get(name);
       if (index) index[S].deleted = true;
       this[S].indexes.delete(name);
@@ -814,7 +998,7 @@
     set name(v) {
       const state = this[S];
       const idx = indexRecord(this);
-      versionTx(state.store[S].db, 'name');
+      versionTx(state.store[S].db, 'name', state.store);
       const s = storeData(state.store);
       v = String(v);
       if (v === state.name) return;
@@ -828,11 +1012,11 @@
       state.name = v;
     }
     get objectStore() { return this[S].store; }
-    get keyPath() { return copyKeyPath(this[S].record.keyPath); }
+    get keyPath() { const st = this[S]; if (st.kp === undefined) st.kp = copyKeyPath(st.record.keyPath); return st.kp; }
     get multiEntry() { return this[S].record.multiEntry; }
     get unique() { return this[S].record.unique; }
-    get(query) { return this._read('get', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; if (!e) return undefined; const rec = s.records[lowerBoundIdx(s.records, e.primaryKey)]; return deepCopy(rec.value); }, true); }
-    getKey(query) { return this._read('getKey', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; return e ? e.primaryKey : undefined; }, true); }
+    get(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('get', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; if (!e) return undefined; const rec = s.records[lowerBoundIdx(s.records, e.primaryKey)]; return deepCopy(rec.value); }, true); }
+    getKey(query) { if (arguments.length < 1) throw new TypeError("1 argument required, but only 0 present."); return this._read('getKey', query, (s, idx, r) => { const e = recordsIn(idx.records, r)[0]; return e ? e.primaryKey : undefined; }, true); }
     getAll(query, count) { const a = getAllArgs(query, count); return this._read('getAll', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value))); }
     getAllKeys(query, count) { const a = getAllArgs(query, count); return this._read('getAllKeys', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => e.primaryKey)); }
     getAllRecords(options = {}) { const a = getAllArgs(options || {}); return this._read('getAllRecords', a.query, (s, idx, r) => limit(ordered(recordsIn(idx.records, r), a.direction), a.count).map((e) => make(IDBRecord, { key: e.key, primaryKey: e.primaryKey, value: deepCopy(s.records[lowerBoundIdx(s.records, e.primaryKey)].value) }))); }
@@ -846,14 +1030,25 @@
       const req = newRequest(IDBRequest, this, tx);
       schedule(tx, req, () => {
         const s = storeData(store);
-        return fn(s, indexRecord(this, s), r);
+        return fn(s, indexData(this, s), r);
       });
       return req;
     }
-    openCursor(query, direction = 'next') { return openCursor(this, query, direction, false); }
-    openKeyCursor(query, direction = 'next') { return openCursor(this, query, direction, true); }
+    openCursor(query, direction = 'next') { brand(this, 'IDBIndex'); return this._openCursor(query, direction, false); }
+    openKeyCursor(query, direction = 'next') { brand(this, 'IDBIndex'); return this._openCursor(query, direction, true); }
+    _openCursor(query, direction, keyOnly) { return openCursor(this, query, direction, keyOnly); }
   }
   tag(IDBIndex, 'IDBIndex');
+  // The index holding the data a queued request reads: after the upgrade
+  // transaction the store snapshot carries the indexes; during it the handle's
+  // own record does, even if the index has been deleted since the request was queued.
+  function indexData(index, s) {
+    const st = index[S];
+    if (st.store[S].tx[S].upgrade) return st.record;
+    const idx = s.indexes.get(st.name);
+    if (!idx) throw err('InvalidStateError', 'The index has been deleted.');
+    return idx;
+  }
   function indexRecord(index, storeRecord) {
     const st = index[S];
     if (st.deleted) throw err('InvalidStateError', 'The index has been deleted.');
@@ -866,6 +1061,12 @@
   tag(IDBRecord, 'IDBRecord');
 
   // --------------------------------------------------------------- cursors
+  const isIndexSource = (source) => source[S].kind === 'IDBIndex';
+  // The cursor's source or effective object store may have been deleted.
+  function checkCursorSource(st) {
+    if (isIndexSource(st.source)) indexRecord(st.source);
+    else storeMetadata(st.source);
+  }
   class IDBCursor {
     constructor() { ILLEGAL(); }
     get source() { return this[S].source; }
@@ -874,93 +1075,132 @@
     get primaryKey() { return this[S].primaryKey; }
     get request() { return this[S].request; }
     advance(count) {
-      count = Number(count) >>> 0;
+      const st = brand(this, 'IDBCursor');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'advance' on 'IDBCursor': 1 argument required, but only 0 present.");
+      count = enforceRange(count, 'The count argument');
       if (count === 0) throw new TypeError("Failed to execute 'advance' on 'IDBCursor': A count argument with value 0 (zero) was supplied, must be greater than 0.");
-      this._step(count, undefined, undefined);
+      this._step(st, 'advance', count, undefined, undefined);
     }
-    continue(key) { this._step(1, key === undefined ? undefined : toKey(key), undefined); }
-    continuePrimaryKey(key, primaryKey) { this._step(1, toKey(key), toKey(primaryKey)); }
-    _step(count, target, targetPrimary) {
-      const st = this[S];
-      const tx = st.tx;
-      checkActive(tx, 'continue');
-      if (!st.gotValue) throw err('InvalidStateError', "Failed to execute 'continue' on 'IDBCursor': The cursor is being iterated or has iterated past its end.");
+    continue(key) {
+      const st = brand(this, 'IDBCursor');
+      this._step(st, 'continue', 1, key, undefined);
+    }
+    continuePrimaryKey(key, primaryKey) {
+      const st = brand(this, 'IDBCursor');
+      if (arguments.length < 2) throw new TypeError(`Failed to execute 'continuePrimaryKey' on 'IDBCursor': 2 arguments required, but only ${arguments.length} present.`);
+      checkActive(st.tx, 'continuePrimaryKey');
+      checkCursorSource(st);
+      if (!isIndexSource(st.source)) throw err('InvalidAccessError', "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor's source is not an index.");
+      if (st.direction !== 'next' && st.direction !== 'prev') throw err('InvalidAccessError', "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor's direction is 'nextunique' or 'prevunique'.");
+      if (!st.gotValue) throw err('InvalidStateError', "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The cursor is being iterated or has iterated past its end.");
+      key = toKey(key); primaryKey = toKey(primaryKey);
+      const c = cmp(key, st.position);
+      if (st.direction === 'next' ? (c < 0 || (c === 0 && cmp(primaryKey, st.objectPosition) <= 0)) : (c > 0 || (c === 0 && cmp(primaryKey, st.objectPosition) >= 0))) throw err('DataError', "Failed to execute 'continuePrimaryKey' on 'IDBCursor': The key and primary key are not beyond the cursor's position.");
+      this._queue(st, 1, key, primaryKey);
+    }
+    _step(st, what, count, key, primaryKey) {
+      checkActive(st.tx, what);
+      checkCursorSource(st);
+      if (!st.gotValue) throw err('InvalidStateError', `Failed to execute '${what}' on 'IDBCursor': The cursor is being iterated or has iterated past its end.`);
+      if (what === 'continue' && key !== undefined) {
+        key = toKey(key);
+        const c = cmp(key, st.position);
+        if (st.direction.startsWith('next') ? c <= 0 : c >= 0) throw err('DataError', "Failed to execute 'continue' on 'IDBCursor': The parameter is less than or equal to this cursor's position.");
+      }
+      this._queue(st, count, key, primaryKey);
+    }
+    _queue(st, count, target, targetPrimary) {
       st.gotValue = false;
       const req = st.request;
       req[S].readyState = 'pending';
-      schedule(tx, req, () => iterate(this, count, target, targetPrimary));
+      schedule(st.tx, req, () => iterate(this, count, target, targetPrimary));
     }
     update(value) {
-      const st = this[S];
+      const st = brand(this, 'IDBCursor');
+      if (arguments.length < 1) throw new TypeError("Failed to execute 'update' on 'IDBCursor': 1 argument required, but only 0 present.");
       checkActive(st.tx, 'update'); checkWritable(st.tx, 'update');
-      if (st.keyOnly || !st.gotValue) throw err('InvalidStateError', "Failed to execute 'update' on 'IDBCursor': The cursor is a key cursor or is being iterated.");
-      const store = st.source instanceof IDBIndex ? st.source[S].store : st.source;
+      checkCursorSource(st);
+      if (!st.gotValue) throw err('InvalidStateError', "Failed to execute 'update' on 'IDBCursor': The cursor is being iterated or has iterated past its end.");
+      if (st.keyOnly) throw err('InvalidStateError', "Failed to execute 'update' on 'IDBCursor': The cursor is a key cursor.");
+      const store = isIndexSource(st.source) ? st.source[S].store : st.source;
       const s = storeMetadata(store);
-      const copy = deepCopy(value);
-      if (s.keyPath !== null && cmp(toKey(evalPath(copy, s.keyPath)), st.primaryKey) !== 0) throw err('DataError', 'The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor\'s effective key.');
-      const key = s.keyPath === null ? toKey(st.primaryKey) : undefined;
+      const copy = cloneInactive(st.tx, value);
+      let key = st.primaryKey;
+      if (s.keyPath !== null) {
+        const k = evalPath(copy, s.keyPath);
+        if (k === undefined || cmp(toKey(k), st.primaryKey) !== 0) throw err('DataError', 'The effective object store of this cursor uses in-line keys and evaluating the key path of the value parameter results in a different value than the cursor\'s effective key.');
+      }
       const req = newRequest(IDBRequest, this, st.tx);
       schedule(st.tx, req, () => putRecord(store, copy, key, false));
       return req;
     }
     delete() {
-      const st = this[S];
+      const st = brand(this, 'IDBCursor');
       checkActive(st.tx, 'delete'); checkWritable(st.tx, 'delete');
-      if (st.keyOnly || !st.gotValue) throw err('InvalidStateError', "Failed to execute 'delete' on 'IDBCursor': The cursor is a key cursor or is being iterated.");
-      const store = st.source instanceof IDBIndex ? st.source[S].store : st.source;
-      return store.delete(st.primaryKey);
+      checkCursorSource(st);
+      if (!st.gotValue) throw err('InvalidStateError', "Failed to execute 'delete' on 'IDBCursor': The cursor is being iterated or has iterated past its end.");
+      if (st.keyOnly) throw err('InvalidStateError', "Failed to execute 'delete' on 'IDBCursor': The cursor is a key cursor.");
+      const store = isIndexSource(st.source) ? st.source[S].store : st.source;
+      const r = range(st.primaryKey, st.primaryKey, false, false);
+      const req = newRequest(IDBRequest, this, st.tx);
+      schedule(st.tx, req, () => deleteRange(store, r));
+      return req;
     }
   }
   tag(IDBCursor, 'IDBCursor');
   class IDBCursorWithValue extends IDBCursor { get value() { return this[S].value; } }
   tag(IDBCursorWithValue, 'IDBCursorWithValue');
   function openCursor(source, query, direction, keyOnly) {
+    direction = String(direction);
     if (!['next', 'nextunique', 'prev', 'prevunique'].includes(direction)) throw new TypeError(`The provided value '${direction}' is not a valid enum value of type IDBCursorDirection.`);
-    const store = source instanceof IDBIndex ? source[S].store : source;
+    const index = isIndexSource(source);
+    const store = index ? source[S].store : source;
     const tx = store[S].tx;
+    if (index) indexRecord(source); else storeMetadata(store);
     checkActive(tx, 'openCursor');
-    storeMetadata(store);
     const r = toRange(query);
     const req = newRequest(IDBRequest, source, tx);
     const cur = make(keyOnly ? IDBCursor : IDBCursorWithValue, { source, direction, range: r, keyOnly, tx, request: req, key: undefined, primaryKey: undefined, value: undefined, gotValue: false, position: undefined, objectPosition: undefined });
     schedule(tx, req, () => iterate(cur, 1, undefined, undefined));
     return req;
   }
+  // Moves the cursor `count` records on from its position (or to the record
+  // at/after `target`), by binary search over the sorted records.
   function iterate(cur, count, target, targetPrimary) {
     const st = cur[S];
-    const isIndex = st.source instanceof IDBIndex;
+    const isIndex = isIndexSource(st.source);
     const store = isIndex ? st.source[S].store : st.source;
     const s = storeData(store);
-    const list = isIndex ? recordsIn(indexRecord(st.source, s).records, st.range).map((e) => ({ key: e.key, primaryKey: e.primaryKey })) : recordsIn(s.records, st.range).map((e) => ({ key: e.key, primaryKey: e.key }));
+    const arr = isIndex ? indexData(st.source, s).records : s.records;
+    const pkOf = isIndex ? (e) => e.primaryKey : (e) => e.key;
     const forward = st.direction.startsWith('next');
     const unique = st.direction.endsWith('unique');
-    const ordered = forward ? list : list.slice().reverse();
-    let found = null;
-    for (const e of ordered) {
-      if (st.position !== undefined) {
-        const c = cmp(e.key, st.position);
-        if (forward ? c < 0 : c > 0) continue;
-        if (c === 0) {
-          if (unique) continue;
-          const pc = cmp(e.primaryKey, st.objectPosition);
-          if (forward ? pc <= 0 : pc >= 0) continue;
-        }
-      }
-      if (target !== undefined) { const c = cmp(e.key, target); if (forward ? c < 0 : c > 0) continue; if (targetPrimary !== undefined && c === 0) { const pc = cmp(e.primaryKey, targetPrimary); if (forward ? pc < 0 : pc > 0) continue; } }
-      if (unique && found === null && st.position !== undefined && cmp(e.key, st.position) === 0) continue;
-      if (--count > 0) { st.position = e.key; st.objectPosition = e.primaryKey; continue; }
-      found = e;
-      break;
+    const at = (i, key, pk) => { const e = arr[i]; const c = cmp(e.key, key); return c || (pk === undefined ? 0 : cmp(pkOf(e), pk)); };
+    // First index at or after (key, pk) / strictly after it; pk undefined compares keys only.
+    const lowerB = (key, pk) => { let lo = 0, hi = arr.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (at(mid, key, pk) < 0) lo = mid + 1; else hi = mid; } return lo; };
+    const upperB = (key, pk) => { let lo = 0, hi = arr.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (at(mid, key, pk) <= 0) lo = mid + 1; else hi = mid; } return lo; };
+    const r = st.range ? st.range[S] : null;
+    const lowIdx = !r || r.lower === undefined ? 0 : r.lowerOpen ? upperB(r.lower) : lowerB(r.lower);
+    const highIdx = !r || r.upper === undefined ? arr.length : r.upperOpen ? lowerB(r.upper) : upperB(r.upper);
+    let i;
+    if (forward) {
+      i = lowIdx;
+      if (st.position !== undefined) i = Math.max(i, unique ? upperB(st.position) : upperB(st.position, st.objectPosition));
+      if (target !== undefined) i = Math.max(i, targetPrimary !== undefined ? lowerB(target, targetPrimary) : lowerB(target));
+      for (let n = count; n > 1 && i < highIdx; n--) i = unique ? upperB(arr[i].key) : i + 1;
+    } else {
+      i = highIdx - 1;
+      if (st.position !== undefined) i = Math.min(i, (unique ? lowerB(st.position) : lowerB(st.position, st.objectPosition)) - 1);
+      if (target !== undefined) i = Math.min(i, (targetPrimary !== undefined ? upperB(target, targetPrimary) : upperB(target)) - 1);
+      for (let n = count; n > 1 && i >= lowIdx; n--) i = unique ? lowerB(arr[i].key) - 1 : i - 1;
+      // prevunique reports the first record (lowest primary key) of the key.
+      if (unique && i >= lowIdx) i = Math.max(lowIdx, lowerB(arr[i].key));
     }
-    if (!found) { st.key = undefined; st.primaryKey = undefined; st.value = undefined; st.gotValue = false; return null; }
-    if (unique && !forward) {
-      // prevunique: the first record (lowest primary key) of that key.
-      const first = list.find((e) => cmp(e.key, found.key) === 0);
-      found = first;
-    }
-    st.position = found.key; st.objectPosition = found.primaryKey;
-    st.key = found.key; st.primaryKey = found.primaryKey;
-    if (!st.keyOnly) { const rec = s.records[lowerBoundIdx(s.records, found.primaryKey)]; st.value = rec ? deepCopy(rec.value) : undefined; }
+    if (i < lowIdx || i >= highIdx) { st.key = undefined; st.primaryKey = undefined; st.value = undefined; st.gotValue = false; return null; }
+    const found = arr[i];
+    st.position = found.key; st.objectPosition = pkOf(found);
+    st.key = found.key; st.primaryKey = pkOf(found);
+    if (!st.keyOnly) { const rec = isIndex ? s.records[lowerBoundIdx(s.records, found.primaryKey)] : found; st.value = rec ? deepCopy(rec.value) : undefined; }
     st.gotValue = true;
     return cur;
   }
@@ -978,5 +1218,14 @@
   define('IDBOpenDBRequest', IDBOpenDBRequest);
   define('IDBRecord', IDBRecord);
   const factory = make(IDBFactory, {});
-  defineProperty(exports, 'indexedDB', { get() { return factory; }, configurable: true, enumerable: true });
+  const factoryAccessor = { get indexedDB() {
+    if (this !== undefined && this !== null && this !== g && this !== exports && !/^\[object (Window|\w*WorkerGlobalScope)\]$/.test(Object.prototype.toString.call(this))) throw new TypeError('Illegal invocation');
+    return factory;
+  } };
+  defineProperty(exports, 'indexedDB', { get: Object.getOwnPropertyDescriptor(factoryAccessor, 'indexedDB').get, configurable: true, enumerable: true });
+  lengths(IDBFactory, { open: 1, deleteDatabase: 1, databases: 0, cmp: 2 });
+  lengths(IDBObjectStore, { put: 1, add: 1, delete: 1, clear: 0, get: 1, getKey: 1, getAll: 0, getAllKeys: 0, getAllRecords: 0, count: 0, openCursor: 0, openKeyCursor: 0, index: 1, createIndex: 2, deleteIndex: 1 });
+  lengths(IDBIndex, { get: 1, getKey: 1, getAll: 0, getAllKeys: 0, getAllRecords: 0, count: 0, openCursor: 0, openKeyCursor: 0 });
+  lengths(IDBCursor, { advance: 1, continue: 0, continuePrimaryKey: 2, update: 1, delete: 0 });
+  lengths(IDBDatabase, { transaction: 1, createObjectStore: 1, deleteObjectStore: 1, close: 0 });
 })

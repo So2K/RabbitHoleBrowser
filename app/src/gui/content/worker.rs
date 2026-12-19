@@ -19,7 +19,7 @@ use super::frame::{Frame, Pixels, VideoLayer};
 use super::tiled;
 use super::tiled_layers;
 use rabbithole_engine::layout::paint::{paint_items, paint_items_region, LayerMotion, PageLayer};
-use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, ViewSize};
+use super::{now_ms, ContentConfig, ContentSettings, DomRow, FromContent, Inbox, KeyInput, NodeDetails, OrientationLock, PageState, Sink, ToContent, TouchPhase as ToContentTouch, ViewSize};
 use crate::gui::chrome::{ACCENT, FIND_CURRENT, FIND_MATCH, SELECTION, TEXT};
 use crate::gui::input::TextBuffer;
 use crate::gui::loader::{self, DownloadPrefs, LoadJob, LoadOutcome, LoadResult};
@@ -106,6 +106,8 @@ fn is_user_input(m: &ToContent) -> bool {
             | ToContent::PointerUp { .. }
             | ToContent::Wheel { .. }
             | ToContent::TouchScroll { .. }
+            | ToContent::Touch { .. }
+            | ToContent::TouchPointerCancel { .. }
             | ToContent::Key(_)
             | ToContent::Text(_)
     )
@@ -275,6 +277,27 @@ pub(crate) struct PaintStats {
     pub layer_tiles_rastered: u64,
     pub layer_tiles_reused: u64,
     pub tiled_layer_paints: u64,
+    /// With a compositor: animation ticks that only sent new layer properties
+    /// (no display list comparison against a raster, no tiles), those among them
+    /// that sent nothing (the properties had not changed), and paints (frames)
+    /// made while some element's animation was promoted to a layer.
+    pub props_ticks: u64,
+    pub props_unchanged: u64,
+    pub raster_ticks: u64,
+}
+
+/// What a tick may follow with new layer properties: the last frame sent
+/// that had animated layers, and the paint it was made for.
+struct AnimFollow {
+    seq: u64,
+    /// (layer id of the frame's tree, index into the display list's animated runs).
+    layers: Vec<(u16, usize)>,
+    /// Properties the UI has now, per layer.
+    props: Vec<super::tiles::LayerProps>,
+    scroll: (f32, f32),
+    scale: f32,
+    size: (u32, u32),
+    remote_revision: u64,
 }
 
 /// Partial (incremental) paints done by all content threads.
@@ -302,7 +325,7 @@ struct LastSent {
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
-    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32))>)>,
+    tiles: Option<(u64, u64, (i32, i32), (u32, u32), Vec<((i32, i32), (u32, u32), Option<super::tiles::LayerProps>)>)>,
 }
 
 /// What the last frame covered.
@@ -437,6 +460,10 @@ struct Worker {
     /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
     tiled_layers_on: bool,
     layer_tiles: tiled_layers::TiledLayers,
+    /// The UI shows pages through a compositor that moves and fades animated layers itself
+    /// (`ToContent::Compositor`; tests and benchmarks may force it with `RH_GPU_FAKE_COMPOSITOR=1`).
+    compositor: bool,
+    anim_follow: Option<AnimFollow>,
     layer_cache: Vec<CachedLayer>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
@@ -553,6 +580,8 @@ impl Worker {
             tile_transport: tiled::transport_on(),
             tiled_layers_on: tiled_layers::layers_on(),
             layer_tiles: tiled_layers::TiledLayers::new(),
+            compositor: fake_compositor(),
+            anim_follow: None,
             layer_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
@@ -945,6 +974,10 @@ impl Worker {
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
         let embedded = false;
         page.anim.pace_ms = anim_pace_ms(embedded, self.interacted, embed_anim_fps());
+        // A tick that only sends layer properties costs no raster, so nothing slows it: cap it at the UI's frame rate.
+        if self.compositor && self.anim_follow.is_some() {
+            page.anim.pace_ms = page.anim.pace_ms.max(1000.0 / 60.0);
+        }
         let out = self.engine.tick(page);
         self.apply_outcome(out);
         if st.is_some() {
@@ -999,6 +1032,8 @@ impl Worker {
         let favicon = page.favicon();
         let key_listeners = page.script.host.as_ref().map(|h| h.any_listener_for("keydown") || h.any_listener_for("keyup") || h.any_listener_for("keypress")).unwrap_or(false);
         let (wheel_listeners, wheel_blocking) = self.engine.wheel_listeners(page);
+        let (touch_blocking, touch_listeners) = self.engine.touch_listeners(page);
+        let touch_blocking = touch_blocking || self.engine.uses_touch_action(page);
         // Focus inside a frame: keys belong to the page, not to UI scrolling.
         let frame_focus = self.engine.keyboard_goes_to_frame(page);
         let key = (page.pointer.scroll_target, page.incr.generation());
@@ -1019,7 +1054,7 @@ impl Worker {
             editing: self.edit.is_some(), key_listeners, focused: self.focus.is_some() || frame_focus,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             focus_control: self.embedded_control(),
-            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, scroll_lock_x, scroll_lock_y,
+            has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
         };
         if !console_lines.is_empty() {
@@ -1072,15 +1107,29 @@ impl Worker {
     fn handle(&mut self, msg: ToContent) {
         // Whatever the UI asked, it gets a fresh frame for the next paint.
         self.last_sent = None;
+        // (A pointer that moves without changing the page leaves its animated layers to the compositor.)
+        if !matches!(msg, ToContent::PointerMove { .. } | ToContent::PointerLeave { .. }) {
+            self.anim_follow = None;
+        }
         // Input and navigation end the throttling of animations at once.
         if matches!(msg, ToContent::Scroll { .. } | ToContent::PointerMove { .. } | ToContent::PointerLeave { .. } | ToContent::PointerDown { .. }
-            | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Key(_) | ToContent::Text(_)
+            | ToContent::PointerUp { .. } | ToContent::Wheel { .. } | ToContent::TouchScroll { .. } | ToContent::Touch { .. }
+            | ToContent::TouchPointerCancel { .. } | ToContent::Key(_) | ToContent::Text(_)
             | ToContent::Find(_) | ToContent::FindStep(_) | ToContent::SelectOption { .. } | ToContent::Resize(_) | ToContent::SetActive(_)
             | ToContent::Navigate { .. } | ToContent::LoadHtml { .. } | ToContent::TraverseSameDocument(_) | ToContent::Eval(_)) {
             self.quiet_paints = 0;
             if let Some(page) = self.page.as_mut() { page.anim.throttle_ms = 0.0; }
         }
         match msg {
+            ToContent::Compositor(on) => {
+                let on = on || fake_compositor();
+                if self.compositor != on {
+                    self.compositor = on;
+                    // The animated layers appear or go away: paint the page again.
+                    self.drop_paint_cache();
+                    self.layer_tiles.reset();
+                }
+            }
             ToContent::Navigate { request, push_history } => self.navigate(request, push_history),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => {
@@ -1192,6 +1241,14 @@ impl Worker {
                 self.scroll_under(x, y, dx, dy);
             }
             ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
+            ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => self.touch(seq, phase, id, x, y, mods, cancelable),
+            ToContent::TouchPointerCancel { id, mods } => {
+                self.page_op(|engine, page| ((), engine.touch_pointer_cancel(page, id, mods)));
+            }
+            #[cfg(test)]
+            ToContent::TestTouchCompat => {
+                if let Some(page) = self.page.as_mut() { page.pointer.touch_compat = true; }
+            }
             ToContent::Key(k) => self.key(&k),
             ToContent::Text(text) => {
                 // This message carries committed text, not IME preedit.
@@ -1675,6 +1732,7 @@ impl Worker {
     }
 
     fn drop_paint_cache(&mut self) {
+        self.anim_follow = None;
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
@@ -1740,6 +1798,15 @@ impl Worker {
 
     /// A new document replaces the old one.
     fn install(&mut self, page: Page, push_history: bool) {
+        // Android sends touch gestures as touch events; the engine then
+        // keeps the pointer calls for hover and the compatibility mouse
+        // events of a tap.
+        #[cfg(target_os = "android")]
+        let page = {
+            let mut page = page;
+            page.pointer.touch_compat = true;
+            page
+        };
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -2104,8 +2171,89 @@ impl Worker {
         debug_time("paint", t);
     }
 
+    /// May promoted animations (a compositor shows them as layers) be used? Only where the
+    /// frame can carry tile layers.
+    fn animated_layers_possible(&self) -> bool {
+        self.compositor && self.tiled_layers_on && self.tiled_base && self.tile_transport
+    }
+
+    /// With a compositor: when nothing but the properties of the frame's animated layers changed
+    /// since it was painted, send them and nothing else. True when it took the paint.
+    /// `RH_ANIM_FOLLOW_TRACE=1`: why a tick painted instead of following (a number per refusal site).
+    fn follow_refused(tab: u64, site: u32) -> bool {
+        if std::env::var_os("RH_ANIM_FOLLOW_TRACE").is_some() {
+            eprintln!("anim_follow refused at {site} tab={tab}");
+        }
+        false
+    }
+
+    fn follow_animation(&mut self) -> bool {
+        let Some(fol) = self.anim_follow.as_ref() else { return if self.compositor { Self::follow_refused(self.tab_id, 0) } else { false } };
+        if !self.compositor || !self.active || self.fast_images_active || self.scale_anim_until.is_some() {
+            return Self::follow_refused(self.tab_id, 1);
+        }
+        let Some(page) = self.page.as_mut() else { return Self::follow_refused(self.tab_id, 99) };
+        let same_view = self.scroll == fol.scroll && (self.view.scale - fol.scale).abs() < 1e-4 && (self.view.width, self.view.height) == (fol.size.0, fol.size.1)
+            && self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty();
+        if !same_view || Self::ring_node(self.focus, None, page).is_some() {
+            return Self::follow_refused(self.tab_id, 2);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.remote.revision != fol.remote_revision {
+            return Self::follow_refused(self.tab_id, 3);
+        }
+        if page.frames_video_pending() || !self.engine.only_animation_changed(page) {
+            return Self::follow_refused(self.tab_id, 4);
+        }
+        // Every animated run must be a layer the compositor moves: the pixels of another one are in tiles that follow its values.
+        if page.display_list.animated.len() != fol.layers.len() {
+            return Self::follow_refused(self.tab_id, 5);
+        }
+        let s = fol.scale;
+        let mut changed = Vec::new();
+        let mut now = Vec::with_capacity(fol.layers.len());
+        for (k, &(id, n)) in fol.layers.iter().enumerate() {
+            let Some(run) = page.display_list.animated.get(n) else { return Self::follow_refused(self.tab_id, 99) };
+            let Some((m, opacity)) = run.values(&page.display_list.items) else { return Self::follow_refused(self.tab_id, 99) };
+            let props = super::tiles::LayerProps { transform: [m[0], m[1], m[2], m[3], m[4] * s, m[5] * s], opacity };
+            if !props.valid() || (m[0] * m[3] - m[1] * m[2]).abs() < 1e-9 {
+                return Self::follow_refused(self.tab_id, 6);
+            }
+            if props != fol.props[k] {
+                changed.push((id, props));
+            }
+            now.push(props);
+        }
+        let seq = fol.seq;
+        self.dirty = false;
+        // Nothing here costs a raster: the animation runs at its own pace.
+        self.quiet_paints = 0;
+        page.anim.throttle_ms = 0.0;
+        self.paint_stats.props_ticks += 1;
+        #[cfg(test)]
+        {
+            let mut all = TEST_PAINT_STATS.lock().unwrap();
+            all.retain(|e| e.0 != self.tab_id);
+            all.push((self.tab_id, self.paint_stats));
+        }
+        if changed.is_empty() {
+            self.paint_stats.props_unchanged += 1;
+        } else {
+            if let Some(f) = self.anim_follow.as_mut() {
+                f.props = now;
+            }
+            self.send(FromContent::LayerProps { seq, props: changed });
+        }
+        true
+    }
+
     fn paint_frame(&mut self) {
         let paint_start = Instant::now();
+        let want_layers = self.animated_layers_possible();
+        let from_dirty = self.dirty;
+        if let Some(page) = self.page.as_mut() {
+            self.engine.set_compositor_layers(page, want_layers);
+        }
         let pp_on = paint_prof_level() > 0;
         let pp_items = paint_prof_level() > 1;
         let mut pp = PaintProf::default();
@@ -2117,6 +2265,10 @@ impl Worker {
         scrollstats::end(Stat::LayoutUs, st);
         pp.layout_us = paint_start.elapsed().as_micros() as u64;
         self.adopt_anchor_scroll();
+        // (Not after a tile arrived from the background: that paint sends it.)
+        if from_dirty && self.follow_animation() {
+            return;
+        }
         let Some(page) = self.page.as_mut() else { return };
         // Images whose drawn size is changing (an animated scale) are drawn with the quicker
         // bilinear scaling until their size has stayed put for SCALE_SETTLE; the paint after
@@ -2128,13 +2280,14 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
-            // Tiles drawn with the quicker scaling must not outlive it either.
+            // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
+            // must not outlive it either: they are rastered exact again.
             self.tiles.reset();
             self.layer_tiles.reset();
         }
         self.fast_images_active = fast_now;
         self.scale_anim_until = until;
-        rabbithole_engine::layout::paint::set_fast_images(fast_now.then(|| std::rc::Rc::new(fast_set)));
+        rabbithole_engine::layout::paint::set_fast_images(fast_now.then(|| std::sync::Arc::new(fast_set)));
         struct FastImages;
         impl Drop for FastImages { fn drop(&mut self) { rabbithole_engine::layout::paint::set_fast_images(None); } }
         let _fast_images = FastImages;
@@ -2192,12 +2345,16 @@ impl Worker {
         // Fixed and sticky boxes (and what is painted above them) become
         // layers the UI can keep in place while it scrolls the canvas.
         // (`RH_NO_PAGE_LAYERS` paints a single canvas, for comparisons.)
-        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()))
+        let layered = (!page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none()) || !page.display_list.animated.is_empty())
             && !no_page_layers();
         let plan_t = scrollstats::start();
         // Layers that are tiles cost no raster per run and frame: such a page may be cut finer.
-        let plan_limit = if self.tiled_layers_on && self.tiled_base && !cfg!(target_os = "android") { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
+        let plan_limit = if self.tiled_layers_on && self.tiled_base { tiled_layers::MAX_PIECES } else { LayerPlan::MAX_LAYERS };
         let plan = if layered { page.display_list.layer_plan_with_limit(plan_limit) } else { Err("no-fixed") };
+        let nested_sticky = has_nested_sticky(&page.display_list);
+        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
+        // The canvas origin is on a whole device pixel: tiles can be cut at it.
+        let whole_origin = ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3;
         // A transparent, viewport-sized container says little about the
         // ink in it. Stage its fixed runs before splitting the base. This
         // lets a separate sticky bar keep its motion on a sparse page.
@@ -2214,7 +2371,15 @@ impl Worker {
                 if self.remote.has_sticky_child() && !layers_are_scroll_free(&page.display_list, &plan) {
                     return Err("nested-sticky-frame");
                 }
-                staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                // Layers that are tiles are bounded by the tile budgets, not by this one: only a
+                // plan the layer tiles decline is staged (and flattened when it does not fit).
+                let tiled = self.tiled_layers_on && self.tiled_base && scroll_free && whole_origin && !nested_sticky
+                    && layers_are_scroll_free(&page.display_list, &plan)
+                    && !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)))
+                    && self.layer_tiles.would_take(&tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None));
+                if !tiled {
+                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                }
             }
             Ok(plan)
         });
@@ -2251,8 +2416,6 @@ impl Worker {
         // scroll position) or fixed / sticky content outside its own layer
         // (it would be painted for one scroll position inside the canvas).
         let has_page_fixed = !page.display_list.fixed_bounds.is_empty() || page.display_list.sticky.iter().any(|p| p.port.is_none());
-        let nested_sticky = has_nested_sticky(&page.display_list);
-        let scroll_free = !page.layout.depends_on_page_scroll() && !self.legacy_scroll && !legacy_scroll_paint();
         let reusable = scroll_free && match &plan {
             Some(_) => independent,
             None => !has_page_fixed,
@@ -2281,7 +2444,7 @@ impl Worker {
         if pp_items { rabbithole_engine::layout::paint::start_item_profile(); }
         pp.items = page.display_list.items.len() as u32;
         if pp_items {
-            pp.head = page.display_list.items.iter().take(8).map(|i| format!("{i:?}").chars().take_while(|c| c.is_alphanumeric()).collect::<String>()).collect::<Vec<_>>().join(",");
+            pp.head = page.display_list.items.iter().take(8).map(rabbithole_engine::layout::paint::item_kind_name).collect::<Vec<_>>().join(",");
             pp.fixed_pushes = page.display_list.items.iter().filter(|i| matches!(i, DisplayItem::PushFixed)).count() as u32;
             pp.head += &format!(" first_rect={:?}", page.display_list.items.get(1).map(|i| match i { DisplayItem::Rect { rect, color, .. } => format!("{}x{}@{},{} a={}", rect.w, rect.h, rect.x, rect.y, color.a), _ => "-".into() }));
         }
@@ -2294,26 +2457,13 @@ impl Worker {
         let mut old_origin = None;
         // The plan's runs from tiles: each is a transparent layer with its own tile grid.
         let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
-        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && !cfg!(target_os = "android")
-            && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3)
-        {
-            let input = tiled_layers::LayerInput {
-                items: &page.display_list.items,
-                sticky: &page.display_list.sticky,
-                runs: &p.layers,
-                fonts: &page.fonts,
-                font_generation: page.fonts.selection_generation(),
-                scale: s,
-                viewport_dev: (w, self.view.height),
-                canvas: tiled_layers::Window { origin: ((origin.0 * s).round() as i32, (origin.1 * s).round() as i32), size: (w, h) },
-                scrollers: &page.display_list.scrollers,
-                content: (page.content_width(), page.content_height()),
-                page_scroll: page.page_scroll,
-                viewport_css: (page.viewport.width, page.viewport.height),
-            };
+        if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && whole_origin) {
+            // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
+            let animated = (want_layers && !tiled::needs_whole_paint(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
+            let input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
             if self.layer_tiles.check(&input).is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
-                tile_layers = Some(self.layer_tiles.update(&input, &mut work));
+                let frames = self.layer_tiles.update(&input, &mut work);
                 self.paint_stats.layer_tiles_rastered += work.rastered as u64;
                 self.paint_stats.layer_tiles_reused += work.reused as u64;
                 self.paint_stats.layer_rasters += work.runs_rastered as u64;
@@ -2322,6 +2472,12 @@ impl Worker {
                 scrollstats::add(Stat::TilesRastered, work.rastered as u64);
                 scrollstats::add(Stat::TilesReused, work.reused as u64);
                 scrollstats::add(Stat::TileRasterUs, work.raster_ns / 1000);
+                // Holding more pixels than the budget allows: the layers are painted the old way for a while.
+                if self.layer_tiles.over_budget() {
+                    if scrollstats::on() { scrollstats::trace("layer tiles over budget"); }
+                } else {
+                    tile_layers = Some(frames);
+                }
             }
         }
         if tile_layers.is_none() {
@@ -2341,8 +2497,9 @@ impl Worker {
         // The base goes out as tiles, not composited into a canvas: nothing
         // below reads those pixels (no backdrop layer) or draws over them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
-        // tiles do not hold: a page with such layers is sent as a canvas.
-        let merges_into_base = cfg!(target_os = "android") && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| l.0 == LayerKind::Scroll));
+        // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
+        // are tiles travel in the frame and need no merge).
+        let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
         let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !merges_into_base;
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
@@ -2630,7 +2787,7 @@ impl Worker {
                 }
                 let (motion, key) = match kind {
                     LayerKind::Fixed | LayerKind::FixedBackdrop => (LayerMotion::Fixed, (w, self.view.height, s, fonts, (0.0, 0.0), (0.0, 0.0))),
-                    LayerKind::Scroll => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
+                    LayerKind::Scroll | LayerKind::Animated(_) => (LayerMotion::Scroll, (w, h, s, fonts, origin, fixed_origin)),
                     LayerKind::Sticky(n) | LayerKind::StickyBackdrop(n) => (LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll }, (w, h, s, fonts, origin, fixed_origin)),
                 };
                 // Consume each budgeted fixed run exactly once, including
@@ -2737,13 +2894,15 @@ impl Worker {
         // frame's pixels: the same picture at every scroll, with fewer
         // layer pixels to send and to composite on each UI frame.
         #[cfg(target_os = "android")]
-        let no_layers = layers.is_empty();
+        let no_layers = layers.is_empty() && tile_layers.is_none();
         // Layers beyond the mobile budget are flattened into the base's pixels (below). A tile
         // frame has none: compose them from the tiles this once, and send the frame as a canvas.
+        // (Not when the plan's layers are tiles, animated ones included: they travel in the frame,
+        // and their budget is the layer pixel budget.)
         #[cfg(target_os = "android")]
         let mut frame_pixels = frame_pixels;
         #[cfg(target_os = "android")]
-        if exported.is_some() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
+        if exported.is_some() && tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
             if let Some((updates, dev_origin)) = exported.take() {
                 let background = if background.a > 0 { background } else { Color::WHITE };
                 let composed = super::tiles::TiledFrame::new(tile_tree(dev_origin, (w, h), s, background), updates).compose(0, Color { a: 255, ..background }.to_u32());
@@ -2789,11 +2948,11 @@ impl Worker {
         // the base cache clean and force repaint when the viewport moves.
         // Narrower bands may still fit.
         #[cfg(target_os = "android")]
-        if crate::lab::isolated() && !mobile_layers_fit(&layers) {
+        if tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers) {
             layers = layers.iter().map(|l| Arc::new(l.cropped())).collect();
         }
         #[cfg(target_os = "android")]
-        let flattened = crate::lab::isolated() && !mobile_layers_fit(&layers);
+        let flattened = tile_layers.is_none() && crate::lab::isolated() && !mobile_layers_fit(&layers);
         #[cfg(target_os = "android")]
         if flattened { pure_frame = false; }
         #[cfg(target_os = "android")]
@@ -2897,7 +3056,7 @@ impl Worker {
             seq: self.frame_seq,
             canvas,
             tiles: exported.take().map(|(mut updates, dev_origin)| {
-                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None }];
+                let mut infos = vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None }];
                 for (i, f) in tile_layers.iter().flatten().enumerate() {
                     infos.push(self.layer_tiles.info(f, i as u16 + 1));
                     updates.extend(self.layer_tiles.updates(f, i as u16 + 1));
@@ -2933,7 +3092,7 @@ impl Worker {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
             remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
-            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev)).collect())),
+            tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
@@ -2970,6 +3129,18 @@ impl Worker {
             }
         }
         self.last_sent = Some(sig);
+        // A frame whose animated layers a compositor moves: later ticks may follow it with properties alone.
+        self.anim_follow = None;
+        if want_layers && !page.display_list.animated.is_empty() {
+            self.paint_stats.raster_ticks += 1;
+        }
+        if let (Some(t), Some(frames)) = (frame.tiles.as_ref(), tile_layers.as_ref()) {
+            let layers: Vec<(u16, usize)> = frames.iter().enumerate().filter_map(|(i, f)| f.animated.map(|n| (i as u16 + 1, n))).collect();
+            let props: Vec<super::tiles::LayerProps> = layers.iter().filter_map(|(id, _)| t.tree.layers.get(*id as usize).and_then(|l| l.props)).collect();
+            if !layers.is_empty() && props.len() == layers.len() {
+                self.anim_follow = Some(AnimFollow { seq: frame.seq, layers, props, scroll: (sx, sy), scale: s, size: (self.view.width, self.view.height), remote_revision: frame_remote_revision(&frame) });
+            }
+        }
         let pp_send_t = Instant::now();
         self.send(FromContent::Frame(frame));
         pp.send_us = pp_send_t.elapsed().as_micros() as u64;
@@ -3205,6 +3376,30 @@ impl Worker {
         if (cursor, &link) != (self.sent_hover.0, &self.sent_hover.1) {
             self.sent_hover = (cursor, link.clone());
             self.send(FromContent::Hover { cursor, link });
+        }
+    }
+
+    /// One finger event (see `ToContent::Touch`). A cancelable `Start` or
+    /// `Move` is always answered, even without a page, so the UI never has
+    /// to wait for its timeout on a page that is gone.
+    #[allow(clippy::too_many_arguments)]
+    fn touch(&mut self, seq: u32, phase: ToContentTouch, id: u32, x: f32, y: f32, mods: Modifiers, cancelable: bool) {
+        use rabbithole_engine::TouchPhase as P;
+        let engine_phase = match phase {
+            ToContentTouch::Start => P::Start,
+            ToContentTouch::Move => P::Move,
+            ToContentTouch::End => P::End,
+            ToContentTouch::Cancel => P::Cancel,
+        };
+        let answer = cancelable && matches!(phase, ToContentTouch::Start | ToContentTouch::Move);
+        let result = self.page_op(|engine, page| {
+            let mut r = engine.touch(page, engine_phase, id, x, y, mods, cancelable);
+            let out = std::mem::take(&mut r.outcome);
+            ((r.prevented, crate::gui::touch::action_bits(r.touch_action)), out)
+        });
+        if answer {
+            let (prevented, touch_action) = result.unwrap_or((false, crate::gui::touch::TOUCH_ACTION_AUTO));
+            self.send(FromContent::TouchAck { seq, prevented, touch_action });
         }
     }
 
@@ -3994,10 +4189,30 @@ const FLATTENED_CACHE_BYTES: usize = 64 << 20;
 /// The layer tree of a frame whose base layer is tiles: the base layer's window.
 fn tile_tree(dev_origin: (i32, i32), size: (u32, u32), scale: f32, background: Color) -> Arc<super::tiles::LayerTree> {
     Arc::new(super::tiles::LayerTree {
-        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None }],
+        layers: vec![super::tiles::LayerInfo { id: 0, kind: super::tiles::TileLayerKind::Base, origin_dev: dev_origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
         scale,
         background,
     })
+}
+
+/// The inputs of the layer tiles for a plan's runs: the page, the window of the canvas
+/// (`size` device px at `origin` CSS px) and the viewport in device px.
+fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<usize>)], scale: f32, viewport_dev: (u32, u32), size: (u32, u32), origin: (f32, f32), animated: Option<&'a [rabbithole_engine::layout::AnimatedRun]>) -> tiled_layers::LayerInput<'a> {
+    tiled_layers::LayerInput {
+        items: &page.display_list.items,
+        sticky: &page.display_list.sticky,
+        runs,
+        fonts: &page.fonts,
+        font_generation: page.fonts.selection_generation(),
+        scale,
+        viewport_dev,
+        canvas: tiled_layers::Window { origin: ((origin.0 * scale).round() as i32, (origin.1 * scale).round() as i32), size },
+        scrollers: &page.display_list.scrollers,
+        animated,
+        content: (page.content_width(), page.content_height()),
+        page_scroll: page.page_scroll,
+        viewport_css: (page.viewport.width, page.viewport.height),
+    }
 }
 
 /// Does a sticky box sit inside another one? Its own travel then adds to
@@ -4457,23 +4672,33 @@ fn debug_time(what: &str, since: Instant) {
 /// them (pointer moves, scrolls, resizes): the content thread catches up
 /// with the latest state instead of replaying every step.
 fn coalesce(batch: Vec<Inbox>) -> Vec<Inbox> {
-    fn kind(m: &Inbox) -> u8 {
+    /// (kind, finger): kind 0 never coalesces.
+    fn kind(m: &Inbox) -> (u8, u32) {
         match m {
-            Inbox::Ui(ToContent::PointerMove { .. }) => 1,
-            Inbox::Ui(ToContent::Scroll { .. }) => 2,
-            Inbox::Ui(ToContent::Resize(_)) => 3,
-            _ => 0,
+            Inbox::Ui(ToContent::PointerMove { .. }) => (1, 0),
+            Inbox::Ui(ToContent::Scroll { .. }) => (2, 0),
+            Inbox::Ui(ToContent::Resize(_)) => (3, 0),
+            // Non-cancelable moves of one finger (the browser took the
+            // gesture): none is answered, the latest says it all. A
+            // cancelable one needs its own answer and always stays.
+            Inbox::Ui(ToContent::Touch { phase: ToContentTouch::Move, cancelable: false, id, .. }) => (4, *id),
+            _ => (0, 0),
         }
     }
     let mut out: Vec<Inbox> = Vec::with_capacity(batch.len());
     for m in batch {
         let k = kind(&m);
-        if k != 0 && out.last().map(kind) == Some(k) {
+        if k.0 != 0 && out.last().map(kind) == Some(k) {
             out.pop();
         }
         out.push(m);
     }
     out
+}
+
+#[cfg(test)]
+pub(super) fn is_user_input_for_tests(m: &ToContent) -> bool {
+    is_user_input(m)
 }
 
 #[cfg(test)]
@@ -4796,6 +5021,14 @@ fn embed_anim_fps() -> Option<f64> {
 
 /// Longest interval between animation steps while the paints they cause change nothing (ms).
 const ANIM_QUIET_MS: f64 = 100.0;
+
+/// `RH_GPU_FAKE_COMPOSITOR=1` (Android: `debug.rabbithole.ton_fakecomp` = 1, with the tiles on): act
+/// as if the UI had a compositor (benchmarks and tests; the frames then carry animated layers that
+/// only a compositor, or `Frame::present`, draws right).
+fn fake_compositor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_GPU_FAKE_COMPOSITOR").is_some_and(|v| v == "1") || rabbithole_engine::tiles::opt_in("FAKECOMP"))
+}
 
 fn anim_throttle_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

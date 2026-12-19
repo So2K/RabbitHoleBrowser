@@ -49,9 +49,13 @@ pub struct SseParser {
     data: String,
     event: String,
     pub last_event_id: String,
+    /// The "last event ID buffer": applied to `last_event_id` only when an event is dispatched.
+    id_buffer: Option<String>,
     /// New reconnection time requested by `retry:`.
     pub retry: Option<u64>,
     bom_checked: bool,
+    /// Leading bytes held back while they could still be a split byte order mark.
+    bom_pending: Vec<u8>,
 }
 
 /// One dispatched event from the parser.
@@ -67,14 +71,35 @@ impl SseParser {
         SseParser::default()
     }
 
+    /// Start a new response: pending lines, data and the id buffer are discarded.
+    pub fn reset_stream(&mut self) {
+        self.line.clear();
+        self.last_was_cr = false;
+        self.data.clear();
+        self.event.clear();
+        self.id_buffer = None;
+        self.bom_checked = false;
+        self.bom_pending.clear();
+    }
+
     /// Feed bytes; returns the events completed by them.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Vec<ParsedEvent> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<ParsedEvent> {
         let mut out = Vec::new();
+        let joined;
+        let mut bytes = bytes;
         if !self.bom_checked && !bytes.is_empty() {
-            if self.line.is_empty() && bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-                bytes = &bytes[3..];
+            const BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+            self.bom_pending.extend_from_slice(bytes);
+            if self.bom_pending.len() < 3 && BOM.starts_with(&self.bom_pending) {
+                return out;
             }
             self.bom_checked = true;
+            let mut pending = std::mem::take(&mut self.bom_pending);
+            if pending.starts_with(&BOM) {
+                pending.drain(..3);
+            }
+            joined = pending;
+            bytes = &joined;
         }
         for &b in bytes {
             if b == b'\n' && self.last_was_cr {
@@ -97,6 +122,9 @@ impl SseParser {
     fn process_line(&mut self, line: &str) -> Option<ParsedEvent> {
         if line.is_empty() {
             // Dispatch.
+            if let Some(id) = self.id_buffer.clone() {
+                self.last_event_id = id;
+            }
             if self.data.is_empty() {
                 self.event.clear();
                 return None;
@@ -126,7 +154,7 @@ impl SseParser {
             }
             "id" => {
                 if !value.contains('\0') {
-                    self.last_event_id = value.to_string();
+                    self.id_buffer = Some(value.to_string());
                 }
             }
             "retry" => {
@@ -216,7 +244,6 @@ fn emit(sh: &Shared, tx: &Sender<SseEvent>, ev: SseEvent) {
 fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url>, sh: Arc<Shared>, tx: Sender<SseEvent>) {
     let mut parser = SseParser::new();
     let mut retry_ms: u64 = 3000;
-    let origin = url.origin();
     let mut current = url.clone();
     loop {
         if sh.closed.load(Ordering::SeqCst) {
@@ -226,8 +253,9 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
             .with_dest(Destination::Empty)
             .with_mode(RequestMode::Cors, if with_credentials { CredentialsMode::Include } else { CredentialsMode::SameOrigin })
             .with_cache_mode(CacheMode::NoStore)
-            .with_header("Accept", "text/event-stream")
-            .with_header("Cache-Control", "no-cache");
+            // `Cache-Control: no-cache` comes with the no-store cache mode; as an author
+            // header it would be a non-safelisted one and force a CORS preflight.
+            .with_header("Accept", "text/event-stream");
         req.referer = initiator.clone();
         if !parser.last_event_id.is_empty() {
             req = req.with_header("Last-Event-ID", &parser.last_event_id);
@@ -249,6 +277,7 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
                     return;
                 }
                 sh.state.store(OPEN, Ordering::SeqCst);
+                parser.reset_stream();
                 emit(&sh, &tx, SseEvent::Open);
                 let mut reader = resp.reader;
                 let mut buf = [0u8; 16 * 1024];
@@ -260,7 +289,7 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             for ev in parser.feed(&buf[..n]) {
-                                emit(&sh, &tx, SseEvent::Message { event: ev.event, data: ev.data, last_event_id: ev.id, origin: origin.clone() });
+                                emit(&sh, &tx, SseEvent::Message { event: ev.event, data: ev.data, last_event_id: ev.id, origin: current.origin() });
                             }
                             if let Some(r) = parser.retry.take() {
                                 retry_ms = r;
@@ -271,11 +300,19 @@ fn run(fetcher: Fetcher, url: Url, with_credentials: bool, initiator: Option<Url
                 true
             }
             Err(crate::fetch::FetchError::Cors(m)) => {
+                if std::env::var_os("RH_DEBUG_NET").is_some() {
+                    eprintln!("[eventsource] {current}: CORS failure: {m}");
+                }
                 sh.state.store(CLOSED, Ordering::SeqCst);
                 emit(&sh, &tx, SseEvent::Error { reconnecting: false, message: m });
                 return;
             }
-            Err(_) => true,
+            Err(e) => {
+                if std::env::var_os("RH_DEBUG_NET").is_some() {
+                    eprintln!("[eventsource] {current}: {e}");
+                }
+                true
+            }
         };
         if !reconnect || sh.closed.load(Ordering::SeqCst) {
             return;
@@ -316,5 +353,16 @@ mod tests {
         assert!(p.feed(b"event: x\n\n").is_empty());
         let evs = p.feed(b"data: y\n\n");
         assert_eq!(evs[0].event, "message");
+        // A byte order mark split across chunks is still dropped.
+        let mut p = SseParser::new();
+        assert!(p.feed(b"\xef").is_empty());
+        let evs = p.feed(b"\xbb\xbfdata:1\n\n");
+        assert_eq!(evs[0].data, "1");
+        // An id with no dispatch after it does not become the last event ID.
+        let mut p = SseParser::new();
+        let evs = p.feed(b"data:a\n\nid:t\ndata:b");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].id, "");
+        assert_eq!(p.last_event_id, "");
     }
 }

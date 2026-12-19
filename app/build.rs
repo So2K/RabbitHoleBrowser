@@ -10,9 +10,10 @@ fn main() {
     let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if windows && msvc {
         // The renderer starts with Win32k disabled. GUI DLL initialization
-        // must wait until the browser actually calls a windowing function.
+        // must wait until the browser actually calls a windowing function
+        // (OpenGL too: the GPU presenter links it through WGL).
         println!("cargo:rustc-link-lib=delayimp");
-        for dll in ["user32", "gdi32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi"] {
+        for dll in ["user32", "gdi32", "opengl32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi"] {
             println!("cargo:rustc-link-arg-bin=rabbithole=/DELAYLOAD:{dll}.dll");
         }
         let res = res.canonicalize().expect("assets/icon/rabbithole.res is missing");

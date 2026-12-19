@@ -107,8 +107,15 @@ pub fn parse_reporting_endpoints(value: &str, base: &Url) -> Vec<(String, Url)> 
 /// The `CSPViolationReportBody` of a violation as a JSON object (the
 /// camelCase attribute names; unknown values are `null`).
 pub fn csp_violation_body_json(violation: &Violation, document_url: &str, blocked_url: &str, sample: &str, status: u16) -> String {
+    csp_violation_body_json_at(violation, document_url, blocked_url, sample, status, None)
+}
+
+/// [`csp_violation_body_json`] for a violation raised at `at`.
+pub fn csp_violation_body_json_at(violation: &Violation, document_url: &str, blocked_url: &str, sample: &str, status: u16, at: Option<&crate::csp::Location>) -> String {
+    let (line, column) = at.map_or(("null".to_string(), "null".to_string()), |l| (l.line.to_string(), l.column.to_string()));
+    let file = at.filter(|l| !l.file.is_empty()).map_or("null".to_string(), |l| json_string(&l.file));
     format!(
-        "{{\"blockedURL\":{},\"columnNumber\":null,\"disposition\":{},\"documentURL\":{},\"effectiveDirective\":{},\"lineNumber\":null,\"originalPolicy\":{},\"referrer\":\"\",\"sample\":{},\"sourceFile\":null,\"statusCode\":{status}}}",
+        "{{\"blockedURL\":{},\"columnNumber\":{column},\"disposition\":{},\"documentURL\":{},\"effectiveDirective\":{},\"lineNumber\":{line},\"originalPolicy\":{},\"referrer\":\"\",\"sample\":{},\"sourceFile\":{file},\"statusCode\":{status}}}",
         json_string(blocked_url),
         json_string(if violation.report_only { "report" } else { "enforce" }),
         json_string(document_url),

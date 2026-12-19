@@ -333,7 +333,7 @@ fn pump(realm: &mut Realm, d: u32, ap: &Shared) {
                     ScriptKind::Deferred => {
                         ap.borrow_mut().deferred.push(node);
                     }
-                    ScriptKind::Async => crate::node::run_script_element(realm, NodeRef { doc: d, node }),
+                    ScriptKind::Async => crate::node::run_script_element_parser_async(realm, NodeRef { doc: d, node }),
                     ScriptKind::Blocking if ap.borrow().nesting > 0 => {
                         // Run by the outermost invocation, after the
                         // script that wrote it returns.

@@ -154,6 +154,10 @@ pub struct HostState {
     pub grace_until: f64,
     /// Time (ms) of the last `run_timers` call.
     pub last_tick: f64,
+    /// The page visibility `visibilitychange` was last fired for.
+    pub last_hidden: bool,
+    /// `pagehide` ran: the document is unloading and no longer visible.
+    pub unload_hidden: bool,
     pub dirty: bool,
     pub ready_state: &'static str,
     pub loading: bool,

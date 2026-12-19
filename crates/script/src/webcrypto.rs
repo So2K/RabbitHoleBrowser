@@ -392,8 +392,27 @@ pub fn integrity_matches(metadata: &str, data: &[u8]) -> bool {
         let rank = match alg.to_ascii_lowercase().as_str() { "sha256" => 1, "sha384" => 2, "sha512" => 3, _ => return None };
         Some((rank, value))
     }).collect();
+    // base64url digests are accepted as well as base64.
+    let items: Vec<(usize, String)> = items.into_iter().map(|(rank, value)| (rank, value.replace('-', "+").replace('_', "/"))).collect();
     let Some(best) = items.iter().map(|(r, _)| *r).max() else { return true };
     let alg = match best { 1 => &digest::SHA256, 2 => &digest::SHA384, _ => &digest::SHA512 };
     let actual = encode(digest::digest(alg, data).as_ref());
     items.iter().filter(|(r, _)| *r == best).any(|(_, v)| v.trim_end_matches('=') == actual.trim_end_matches('='))
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::integrity_matches;
+
+    #[test]
+    fn base64url_digests_and_the_strongest_algorithm() {
+        let data = b"hello";
+        // sha256("hello") in base64 and in base64url (this one has no + or /, so use sha512 too).
+        let sha256 = "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=";
+        assert!(integrity_matches(sha256, data));
+        assert!(integrity_matches("sha256-LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ", data));
+        assert!(!integrity_matches("sha256-dKUcPOn/AlUjWIwcHeHNqYXPlvyGiq+2dWOdFcE+24I=", data));
+        // The strongest algorithm decides: a wrong sha512 beats a right sha256.
+        assert!(!integrity_matches(&format!("{sha256} sha512-oUceBRNxPxnY60g/VtPCj2syT4wo4EZh2CgYdWy9veW8+OsReTXoh7dizMGZafvx9+QhMS39L/gIkxnPIn41Zg=="), data));
+    }
 }

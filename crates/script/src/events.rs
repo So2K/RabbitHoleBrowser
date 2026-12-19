@@ -112,42 +112,60 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
         Some((m, _, _)) => Some(m),
         None => init.detail.as_ref(),
     };
-    match detail {
-        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta })
-        | Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, .. }) => {
-            let count = match detail { Some(EventDetail::MouseClick { count, .. }) => *count as f64, _ => 1.0 };
+    // Mouse, wheel and touch-pointer events share their member set.
+    let mouse_like = match detail {
+        Some(EventDetail::Mouse { x, y, button, ctrl, shift, alt, meta }) => Some(MouseFields {
+            x: *x, y: *y, button: *button as i32, buttons: if wheel.is_some() { 0 } else if *button == 0 { 1 } else if *button == 1 { 4 } else { 2 },
+            mods: (*ctrl, *shift, *alt, *meta), count: 1.0, pointer_id: MOUSE_POINTER_ID, pointer_type: "mouse", primary: true, pressure: 0.5, width: 1.0, height: 1.0,
+        }),
+        Some(EventDetail::MouseClick { x, y, button, ctrl, shift, alt, meta, count }) => Some(MouseFields {
+            x: *x, y: *y, button: *button as i32, buttons: if *button == 0 { 1 } else if *button == 1 { 4 } else { 2 },
+            mods: (*ctrl, *shift, *alt, *meta), count: *count as f64, pointer_id: MOUSE_POINTER_ID, pointer_type: "mouse", primary: true, pressure: 0.5, width: 1.0, height: 1.0,
+        }),
+        Some(EventDetail::Pointer(p)) => Some(MouseFields {
+            x: p.x, y: p.y, button: p.button as i32, buttons: p.buttons as u32,
+            mods: (p.ctrl, p.shift, p.alt, p.meta), count: f64::from(p.count), pointer_id: p.pointer_id, pointer_type: p.pointer_type, primary: p.primary, pressure: p.pressure, width: p.width, height: p.height,
+        }),
+        _ => None,
+    };
+    if let Some(f) = mouse_like {
+        {
             let (sx, sy) = with_env(|env| env.scroll());
+            let (ctrl, shift, alt, meta) = f.mods;
             for (k, v) in [
-                ("clientX", Value::Number(*x as f64)),
-                ("clientY", Value::Number(*y as f64)),
-                ("pageX", Value::Number((*x + sx) as f64)),
-                ("pageY", Value::Number((*y + sy) as f64)),
-                ("screenX", Value::Number(*x as f64)),
-                ("screenY", Value::Number(*y as f64)),
-                ("x", Value::Number(*x as f64)),
-                ("y", Value::Number(*y as f64)),
+                ("clientX", Value::Number(f.x as f64)),
+                ("clientY", Value::Number(f.y as f64)),
+                ("pageX", Value::Number((f.x + sx) as f64)),
+                ("pageY", Value::Number((f.y + sy) as f64)),
+                ("screenX", Value::Number(f.x as f64)),
+                ("screenY", Value::Number(f.y as f64)),
+                ("x", Value::Number(f.x as f64)),
+                ("y", Value::Number(f.y as f64)),
                 ("offsetX", Value::Number(0.0)),
                 ("offsetY", Value::Number(0.0)),
                 ("movementX", Value::Number(0.0)),
                 ("movementY", Value::Number(0.0)),
-                ("button", Value::Number(*button as f64)),
-                ("buttons", Value::Number(if wheel.is_some() { 0.0 } else if *button == 0 { 1.0 } else if *button == 1 { 4.0 } else { 2.0 })),
-                ("ctrlKey", Value::Bool(*ctrl)),
-                ("shiftKey", Value::Bool(*shift)),
-                ("altKey", Value::Bool(*alt)),
-                ("metaKey", Value::Bool(*meta)),
+                ("button", Value::Number(f.button as f64)),
+                ("buttons", Value::Number(f.buttons as f64)),
+                ("ctrlKey", Value::Bool(ctrl)),
+                ("shiftKey", Value::Bool(shift)),
+                ("altKey", Value::Bool(alt)),
+                ("metaKey", Value::Bool(meta)),
                 ("relatedTarget", Value::Null),
-                ("detail", Value::Number(if wheel.is_some() { 0.0 } else { count })),
-                ("pointerId", Value::Number(f64::from(MOUSE_POINTER_ID))),
-                ("pointerType", Value::str("mouse")),
-                ("isPrimary", Value::Bool(true)),
-                ("width", Value::Number(1.0)),
-                ("height", Value::Number(1.0)),
-                ("pressure", Value::Number(0.5)),
+                ("detail", Value::Number(if wheel.is_some() { 0.0 } else { f.count })),
+                ("pointerId", Value::Number(f64::from(f.pointer_id))),
+                ("pointerType", Value::str(f.pointer_type)),
+                ("isPrimary", Value::Bool(f.primary)),
+                ("width", Value::Number(f.width as f64)),
+                ("height", Value::Number(f.height as f64)),
+                ("pressure", Value::Number(f.pressure as f64)),
             ] {
                 realm.define_property(id, k, v, ACC);
             }
         }
+    }
+    match detail {
+        Some(EventDetail::Touch(t)) => create_touch_lists(realm, id, t),
         Some(EventDetail::Key { key, code, ctrl, shift, alt, meta, repeat }) => {
             let key_code = key_code_for(key);
             for (k, v) in [
@@ -191,9 +209,61 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             realm.define_property(id, "__elapsedTime", Value::Number(*elapsed as f64), HIDDEN);
             realm.define_property(id, "__pseudoElement", Value::str(pseudo), HIDDEN);
         }
-        Some(EventDetail::Wheel { .. }) | Some(EventDetail::None) | None => {}
+        Some(EventDetail::Wheel { .. }) | Some(EventDetail::Mouse { .. }) | Some(EventDetail::MouseClick { .. }) | Some(EventDetail::Pointer(_)) | Some(EventDetail::None) | None => {}
     }
     id
+}
+
+struct MouseFields {
+    x: f32,
+    y: f32,
+    button: i32,
+    buttons: u32,
+    mods: (bool, bool, bool, bool),
+    count: f64,
+    pointer_id: i32,
+    pointer_type: &'static str,
+    primary: bool,
+    pressure: f32,
+    width: f32,
+    height: f32,
+}
+
+/// `touches`, `targetTouches`, `changedTouches` and the modifier keys of a
+/// native `TouchEvent`; the `Touch` objects come from the JS factory.
+fn create_touch_lists(realm: &mut Realm, id: ObjectId, t: &crate::TouchDetail) {
+    let _event = realm.root_object(id);
+    let (sx, sy) = with_env(|env| env.scroll());
+    realm.define_property(id, "detail", Value::Number(0.0), ACC);
+    let mut roots = Vec::new();
+    let mut lists = Vec::new();
+    for list in [&t.touches, &t.target_touches, &t.changed_touches] {
+        let mut items = Vec::new();
+        for p in list.iter() {
+            let target = wrap_opt(realm, 0, Some(p.target));
+            let row = vec![
+                Value::Number(f64::from(p.id)), target,
+                Value::Number(p.x as f64), Value::Number(p.y as f64),
+                Value::Number((p.x + sx) as f64), Value::Number((p.y + sy) as f64),
+                Value::Number(p.x as f64), Value::Number(p.y as f64),
+                Value::Number(p.radius_x as f64), Value::Number(p.radius_y as f64),
+                Value::Number(0.0), Value::Number(p.force as f64),
+            ];
+            let row = realm.new_array(row);
+            roots.push(realm.root_object(row));
+            items.push(Value::Object(row));
+        }
+        let array = realm.new_array(items);
+        roots.push(realm.root_object(array));
+        lists.push(Value::Object(array));
+    }
+    let mods = realm.new_array(vec![Value::Bool(t.ctrl), Value::Bool(t.shift), Value::Bool(t.alt), Value::Bool(t.meta)]);
+    roots.push(realm.root_object(mods));
+    lists.push(Value::Object(mods));
+    let factory = state().borrow().factories.get("touchEvent").cloned();
+    if let Some(factory) = factory {
+        let _ = realm.call(factory, Value::Object(id), &lists);
+    }
 }
 
 fn key_get_modifier_state(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -203,9 +273,29 @@ fn key_get_modifier_state(realm: &mut Realm, this: Value, args: &[Value]) -> JsR
         "Shift" => "shiftKey",
         "Alt" => "altKey",
         "Meta" => "metaKey",
-        _ => return Ok(Value::Bool(false)),
+        _ => {
+            let mods = realm.get_str(this, "__modifiers")?;
+            if mods.is_object() {
+                let v = realm.get_str(mods, &name)?;
+                return Ok(Value::Bool(realm.to_boolean(&v)));
+            }
+            return Ok(Value::Bool(false));
+        }
     };
     realm.get_str(this, prop)
+}
+
+/// EventModifierInit's `modifierAltGraph` / `modifierCapsLock`: kept in a
+/// hidden `__modifiers` object read by `getModifierState()`.
+fn define_extra_modifiers(realm: &mut Realm, id: ObjectId, dict: &Value) -> JsResult<()> {
+    let mods = realm.new_object_with_proto(None);
+    for (member, key) in [("modifierAltGraph", "AltGraph"), ("modifierCapsLock", "CapsLock")] {
+        if dict_bool(realm, dict, member)? == Some(true) {
+            realm.define_property(mods, key, Value::Bool(true), ACC);
+        }
+    }
+    realm.define_property(id, "__modifiers", Value::Object(mods), HIDDEN);
+    Ok(())
 }
 
 /// Legacy `keyCode` for a `key` value.
@@ -366,8 +456,17 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     // x/y aliases
     let cx = realm.get_str(Value::Object(id), "clientX")?;
     let cy = realm.get_str(Value::Object(id), "clientY")?;
+    // An untrusted event has no scroll offset or target box of its own:
+    // pageX/offsetX follow clientX (doubles for every mouse event).
+    for name in ["pageX", "offsetX"] {
+        realm.define_property(id, name, cx.clone(), ACC);
+    }
+    for name in ["pageY", "offsetY"] {
+        realm.define_property(id, name, cy.clone(), ACC);
+    }
     realm.define_property(id, "x", cx, ACC);
     realm.define_property(id, "y", cy, ACC);
+    define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
 
@@ -400,6 +499,7 @@ fn keyboard_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsRes
     let which = dict_value(realm, &dict, "which")?;
     realm.define_property(id, "which", if which.is_undefined() { kc } else { which }, ACC);
     realm.define_method(id, "getModifierState", 1, key_get_modifier_state);
+    define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
 
@@ -879,6 +979,11 @@ pub(crate) fn has_event_listener(realm: &mut Realm, _this: Value, args: &[Value]
     let st = state();
     let st = st.borrow();
     Ok(Value::Bool(st.listeners.get(&key).is_some_and(|list| list.iter().any(|l| l.ty == ty))))
+}
+
+/// Whether `target` has any listener or event handler at all.
+pub(crate) fn has_any_listener(target: ObjectId) -> bool {
+    state().borrow().listeners.get(&TargetKey::Object(target)).is_some_and(|list| !list.is_empty())
 }
 
 /// Resolve `this` of an EventTarget method to a key.
@@ -1378,6 +1483,7 @@ pub(crate) fn dispatch(realm: &mut Realm, key: TargetKey, event_type: &str, init
 fn set_mouse_offset(realm: &mut Realm, key: TargetKey, eid: ObjectId, event_type: &str, init: &EventInit) {
     let (x, y) = match &init.detail {
         Some(EventDetail::Mouse { x, y, .. }) | Some(EventDetail::MouseClick { x, y, .. }) | Some(EventDetail::Wheel { x, y, .. }) => (x, y),
+        Some(EventDetail::Pointer(p)) => (&p.x, &p.y),
         _ => return,
     };
     let TargetKey::Node(n) = key else { return };
@@ -1405,6 +1511,8 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
                 "MouseEvent"
             }
         }
+        Some(EventDetail::Pointer(_)) => "PointerEvent",
+        Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
         Some(EventDetail::Key { .. }) => "KeyboardEvent",
         Some(EventDetail::Input { .. }) => "InputEvent",
@@ -1416,6 +1524,7 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             "input" | "beforeinput" => "InputEvent",
             "scroll" | "resize" | "load" | "unload" | "abort" | "error" | "select" => "UIEvent",
             "popstate" => "PopStateEvent",
+            "pageshow" | "pagehide" => "PageTransitionEvent",
             "hashchange" => "HashChangeEvent",
             "message" => "MessageEvent",
             _ => "Event",
@@ -1972,6 +2081,12 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         // Null: deactivated by document.open until the attribute changes.
         return (!c.is_null()).then_some(c);
     }
+    if crate::csp::blocks_inline_handler(realm, n, &attr, &body) {
+        // Blocked handlers stay uncompiled (and unreported again) until
+        // the attribute changes.
+        state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
+        return None;
+    }
     let src = if window_error {
         format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
     } else {
@@ -2393,6 +2508,52 @@ pub(crate) fn activate_button_command(realm: &mut Realm, source: NodeRef) -> boo
     true
 }
 
+/// The `target` of the first `<base>` element with one: the default
+/// browsing context name of links and forms.
+fn base_target(doc: &Document) -> Option<String> {
+    doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "base") && doc.attr(n, "target").is_some()).and_then(|n| doc.attr(n, "target")).map(str::to_owned)
+}
+
+/// Navigate the browsing context a link's `target` selects (HTML "rules for
+/// choosing a navigable"): the current one, a frame ancestor, a named frame
+/// or popup, or a new popup when the embedder keeps them.
+fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
+    let name = target.unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    if name.is_empty() || lower == "_self" {
+        crate::window::navigate_to(realm, url, false);
+        return;
+    }
+    if lower == "_parent" || lower == "_top" {
+        let own = with_env(|env| env.frame_id());
+        let mut id = own;
+        for _ in 0..32 {
+            let Some(parent) = with_env(|env| env.frame_parent(id)) else { break };
+            id = parent;
+            if lower == "_parent" { break; }
+        }
+        if id == own { crate::window::navigate_to(realm, url, false); } else { with_env(|env| env.navigate_frame(id, &url.to_string())); }
+        return;
+    }
+    if lower != "_blank" && !noopener {
+        if let Some(id) = crate::frames::named_child_target(&name) {
+            with_env(|env| env.navigate_frame(id, &url.to_string()));
+            return;
+        }
+    }
+    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
+    if with_env(|env| env.open_aux_window(request)).is_some() {
+        return;
+    }
+    // The embedder keeps no popups: stay in this context (an embedder
+    // handles user clicks on `_blank` links itself).
+    if let Some(id) = (!noopener).then(|| crate::frames::named_child_target(&name)).flatten() {
+        with_env(|env| env.navigate_frame(id, &url.to_string()));
+    } else {
+        crate::window::navigate_to(realm, url, false);
+    }
+}
+
 /// After the dispatch: the activation behavior, or (canceled) the
 /// legacy-canceled-activation behavior.
 fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target: Option<NodeRef>) {
@@ -2448,19 +2609,28 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let (href, target) = with_doc(0, |doc| {
+            let (href, target, noopener, noreferrer) = with_doc(0, |doc| {
                 let href = link_href(doc, n.node).map(str::to_owned);
-                let noopener = doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("noopener") || token.eq_ignore_ascii_case("noreferrer")));
-                let target = if noopener { None } else { doc.attr(n.node, "target").map(str::to_owned) };
-                (href, target)
+                let rel = |token: &str| doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
+                let target = doc.attr(n.node, "target").map(str::to_owned).or_else(|| base_target(doc));
+                let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+                // A `_blank` link opens without an opener unless `rel=opener` asks for one.
+                let noreferrer = rel("noreferrer");
+                let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
+                (href, target, noopener, noreferrer)
             });
-            if let Some(url) = href.and_then(|href| resolve_url(&href)) {
-                if let Some(id) = target.as_deref().and_then(crate::frames::named_child_target) {
-                    with_env(|env| env.navigate_frame(id, &url.to_string()));
-                } else {
-                    crate::window::navigate_to(realm, url, false);
+            if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
+                // A javascript: URL runs in the page, unless a policy refuses it.
+                if !crate::csp::blocks_javascript_url(realm, n, href) && target.is_none() {
+                    let code = rabbithole_net::url::percent_decode(&href[11..]);
+                    if let Err(e) = realm.eval(&code, "javascript-url") {
+                        report_error(realm, &e, "javascript-url");
+                    }
                 }
+                return;
+            }
+            if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                follow_hyperlink(realm, url, target, noopener, noreferrer);
             }
         }
         Activation::Summary => {

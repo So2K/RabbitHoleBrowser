@@ -49,13 +49,20 @@ pub fn lookup(name: &str) -> Option<Registration> {
 /// rule for a name replaces an earlier one).
 pub fn build(author: &[rabbithole_css::Stylesheet], env: &rabbithole_css::MediaEnv) -> Registry {
     let mut out = HashMap::new();
-    for sheet in author.iter().filter(|s| s.shadow_scopes.is_empty()) {
-        let mut rules = Vec::new();
-        sheet.properties(env, &mut rules);
-        for (name, declarations) in rules {
-            if let Some(r) = from_descriptors(declarations) {
-                out.insert(name.to_string(), r);
-            }
+    // Layers order across the sheets by first appearance; a rule in a later
+    // layer (or outside any layer) replaces an earlier one.
+    let sheets: Vec<&rabbithole_css::Stylesheet> = author.iter().filter(|s| s.shadow_scopes.is_empty()).collect();
+    let mut found = Vec::new();
+    let mut appearance = Vec::new();
+    for sheet in &sheets {
+        sheet.layer_appearance(&mut appearance);
+        sheet.properties(env, &mut found);
+    }
+    let ranks = rabbithole_css::rank_layers(appearance);
+    found.sort_by_key(|(layer, ..)| layer.map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(0)));
+    for (_, name, declarations) in found {
+        if let Some(r) = from_descriptors(declarations) {
+            out.insert(name.to_string(), r);
         }
     }
     Rc::new(out)

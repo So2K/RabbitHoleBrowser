@@ -64,6 +64,7 @@ props! {
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
     32 "view-transition-group", false, "normal";
+    33 "font-optical-sizing", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -105,6 +106,21 @@ fn some_of(comps: &[&[Token]], groups: &[&[&str]]) -> Option<String> {
         picked[g] = Some(k);
     }
     Some(picked.into_iter().flatten().collect::<Vec<_>>().join(" "))
+}
+
+/// `touch-action`: `auto | none | manipulation | [ [ pan-x | pan-left |
+/// pan-right ] || [ pan-y | pan-up | pan-down ] || pinch-zoom ]`, in canonical
+/// order. The keywords `auto`, `none` and `manipulation` stand alone, and
+/// `pan-x pan-y pinch-zoom` is what `manipulation` means, so it takes that
+/// name.
+pub fn touch_action(comps: &[&[Token]]) -> Option<String> {
+    if let [a] = comps {
+        if values::is_ident(a, "auto") || values::is_ident(a, "none") || values::is_ident(a, "manipulation") {
+            return values::ident(a);
+        }
+    }
+    let v = some_of(comps, &[&["pan-x", "pan-left", "pan-right"], &["pan-y", "pan-up", "pan-down"], &["pinch-zoom"]])?;
+    Some(if v == "pan-x pan-y pinch-zoom" { "manipulation".into() } else { v })
 }
 
 fn single(comps: &[&[Token]], set: &[&str]) -> Option<String> {
@@ -151,6 +167,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
+        "font-optical-sizing" => single(comps, &["auto", "none"])?,
         "hanging-punctuation" => match comps {
             [c] if values::is_ident(c, "none") => "none".into(),
             _ => some_of(comps, &[&["first"], &["force-end", "allow-end"], &["last"]])?,
@@ -226,10 +243,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "text-group-align" => single(comps, &["none", "start", "end", "left", "right", "center"])?,
         "text-rendering" => single(comps, &["auto", "optimizespeed", "optimizelegibility", "geometricprecision"])?,
         "text-spacing-trim" => single(comps, &["normal", "space-all", "space-first", "trim-start", "trim-both", "trim-all", "auto"])?,
-        "touch-action" => match comps {
-            [a] if values::is_ident(a, "auto") || values::is_ident(a, "none") || values::is_ident(a, "manipulation") => values::ident(a)?,
-            _ => some_of(comps, &[&["pan-x", "pan-left", "pan-right"], &["pan-y", "pan-up", "pan-down"], &["pinch-zoom"]])?,
-        },
+        "touch-action" => touch_action(comps)?,
         "view-transition-name" => match comps {
             [a] if values::is_ident(a, "none") || values::is_ident(a, "auto") || values::is_ident(a, "match-element") => values::ident(a)?,
             [a] => custom_ident(a)?,
@@ -279,6 +293,11 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
     }
 }
 
+/// The canonical specified value of `name`, or `None` when invalid.
+pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
+    parse(canonical(name), comps, &|_| None)
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
@@ -288,6 +307,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
         store(style, i, Some(Rc::from(v)));
     }
     true
+}
+
+/// Reset `name` to its initial value (the `font` shorthand resets some).
+pub fn reset(name: &str, style: &mut ComputedStyle) {
+    if let Some(i) = index(canonical(name)) {
+        store(style, i, None);
+    }
 }
 
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).
@@ -312,6 +338,13 @@ pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
     let i = index(canonical(name))?;
     let p = &PROPS[i as usize];
     Some(list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map_or_else(|| p.initial.to_string(), |(_, v)| v.to_string()))
+}
+
+/// The computed value of `name` when the element declares a value other
+/// than the initial one (no allocation), `None` otherwise.
+pub fn declared<'a>(style: &'a ComputedStyle, name: &str) -> Option<&'a str> {
+    let i = index(canonical(name))?;
+    list(style, PROPS[i as usize].inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map(|(_, v)| &**v)
 }
 
 /// The names of these properties.

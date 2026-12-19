@@ -526,6 +526,8 @@ fn load_module(realm: &mut Realm, referrer: &str, request: &str) -> Result<Modul
 /// top-level module's source, or null when a request is blocked or fails.
 pub(crate) fn worklet_load_native(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     const MAX_MODULES: usize = 64;
+    // (A blocked import is reported without the position of the addModule call.)
+    let _no_source = crate::csp::no_source_scope();
     let href = host::arg_str(realm, args, 0)?;
     // Worklet module requests: CORS, with credentials for the same origin.
     let destination = if host::arg_str(realm, args, 1)? == "audio" { rabbithole_net::Destination::AudioWorklet } else { rabbithole_net::Destination::PaintWorklet };
@@ -601,12 +603,18 @@ fn module_request(url: &Url, referer: Url, kind: ModuleKind) -> rabbithole_net::
     // The request's destination follows the module type: JSON and text
     // modules are not scripts (their responses are not refused for an
     // image, audio or video MIME type), CSS modules are style requests.
-    let dest = match kind {
-        ModuleKind::JavaScript => rabbithole_net::Destination::Script,
-        ModuleKind::Css => rabbithole_net::Destination::Style,
-        ModuleKind::Json | ModuleKind::Text => rabbithole_net::Destination::Empty,
+    let (dest, name) = match kind {
+        ModuleKind::JavaScript => (rabbithole_net::Destination::Script, None),
+        ModuleKind::Css => (rabbithole_net::Destination::Style, None),
+        ModuleKind::Json => (rabbithole_net::Destination::Empty, Some("json")),
+        ModuleKind::Text => (rabbithole_net::Destination::Empty, Some("text")),
     };
-    rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy)
+    // Module scripts are fetched in `cors` mode with `same-origin` credentials.
+    let mut request = rabbithole_net::Request::get(url.clone()).with_dest(dest).with_referer(referer).with_referrer_policy(policy);
+    request.metadata_dest = name;
+    request.metadata_mode = Some("cors");
+    request.credentials = rabbithole_net::CredentialsMode::SameOrigin;
+    request
 }
 
 /// Both import paths use the importing script's referrer policy and

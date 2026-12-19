@@ -444,7 +444,7 @@ fn window_proxy_keeps_identity_across_navigation_while_its_document_changes() {
 
     eval(&e, &mut page, "frame.removeAttribute('srcdoc'); frame.src = 'data:text/html,<script>var state = {revision: 3};</script>';");
     settle(&e, &mut page);
-    assert_eq!(eval(&e, &mut page, "[saved === frame.contentWindow, saved.document === null, typeof saved.state, first.revision].join()"), "true,true,undefined,first");
+    assert_eq!(eval(&e, &mut page, "[saved === frame.contentWindow, (function () { try { saved.document; return 'readable'; } catch (e) { return e.name; } })(), (function () { try { return typeof saved.state; } catch (e) { return e.name; } })(), first.revision].join()"), "true,SecurityError,SecurityError,first");
 }
 
 #[test]

@@ -19,6 +19,7 @@ mod tiled;
 mod tiled_layers;
 mod tiled_scrollers;
 pub(crate) mod tiles;
+pub(crate) mod animated;
 mod worker;
 #[cfg(target_os = "android")]
 pub(in crate::gui) use worker::embedded_keyboard_scroll;
@@ -34,6 +35,7 @@ pub(crate) fn disable_tile_transport() {
 
 pub use tile_store::{Delta as TileDelta, TileDamage, TileStore};
 pub use tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+pub(crate) use frame::clip_ints;
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 #[cfg(any(test, target_os = "android"))]
@@ -162,6 +164,13 @@ pub enum ToContent {
     /// an empty clip does not throttle.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     Throttle(bool),
+    /// The UI shows pages through a compositor (the GPU one, `RH_GPU`) that
+    /// moves and fades animated layers by itself: the content thread may
+    /// rasterize an element whose animation changes only its transform and
+    /// opacity once, into a layer of its own, and send
+    /// [`FromContent::LayerProps`] on each tick instead of frames. Off by
+    /// default; off again, the content repaints such elements normally.
+    Compositor(bool),
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
     /// A real top-level proxy command; only its owning context may consume it.
@@ -210,6 +219,13 @@ pub enum ToContent {
     /// (x, y) scrolls by (dx, dy) CSS px, or `ScrollBy` goes back to the
     /// UI when it cannot move.
     TouchScroll { x: f32, y: f32, dx: f32, dy: f32 },
+    /// One finger event at viewport CSS point (x, y): the page sees pointer
+    /// and touch events. `seq` numbers the finger's messages; a cancelable
+    /// `Start` or `Move` is answered with `FromContent::TouchAck`.
+    Touch { seq: u32, phase: TouchPhase, id: u32, x: f32, y: f32, mods: Modifiers, cancelable: bool },
+    /// The browser took the finger's gesture (a pan): the page sees
+    /// `pointercancel`; touch events go on without a way to cancel them.
+    TouchPointerCancel { id: u32, mods: Modifiers },
     Key(KeyInput),
     /// Text typed through the IME.
     Text(String),
@@ -248,10 +264,22 @@ pub enum ToContent {
     /// compare what the UI shows ahead of a repaint with the repaint.
     #[cfg(test)]
     RepaintEveryScroll,
+    /// Tests: the page takes touch input as on Android (`touch_compat`).
+    #[cfg(test)]
+    TestTouchCompat,
     /// Tests: hand a picture to the video with this id (in the first frame
     /// when `in_frame`), as a decoder would.
     #[cfg(test)]
     TestVideoFrame { id: String, in_frame: bool, phase: u8 },
+}
+
+/// The step of a finger a `ToContent::Touch` message reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
 }
 
 /// What the UI should know about the page to route input.
@@ -271,6 +299,13 @@ pub struct PageState {
     /// may cancel it, so the UI must let the page decide before scrolling).
     pub wheel_listeners: bool,
     pub wheel_blocking: bool,
+    /// A touch listener that may cancel (or a `touch-action` other than
+    /// `auto`) decides who owns a gesture, so the UI waits for the page's
+    /// answer (`FromContent::TouchAck`) before it scrolls.
+    pub touch_blocking: bool,
+    /// Scripts listen for touch or pointer events: a browser-owned pan still
+    /// reports its moves.
+    pub touch_listeners: bool,
     /// The root or body has `overflow: hidden` (or `clip`) along x / y:
     /// the user cannot scroll the page that way (scripts still can).
     pub scroll_lock_x: bool,
@@ -340,10 +375,17 @@ pub enum FromContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
+    /// New compositor properties for the `Animated` layers of frame `seq`
+    /// (layer ids of its tile tree). Nothing else changed since that frame.
+    LayerProps { seq: u64, props: Vec<(u16, tiles::LayerProps)> },
     VideoReady,
     /// A release on the play button of a blocked video was handled by the
     /// page without starting the video: the UI drops its pressed state.
     PressRejected,
+    /// The page's answer to a cancelable `Touch` `Start` or `Move`:
+    /// whether a listener cancelled it, and the effective `touch-action`
+    /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
+    TouchAck { seq: u32, prevented: bool, touch_action: u8 },
     /// A new document replaced the old one (first paint follows).
     Committed { url: Url, title: String, push_history: bool },
     /// Load progress after the commit (None = finished).

@@ -122,12 +122,12 @@ fn d_referrer(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 /// `document.hidden`: documents of this host are always visible.
 fn d_hidden(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let _ = this_doc(realm, &this)?;
-    Ok(Value::Bool(false))
+    Ok(Value::Bool(crate::document_hidden()))
 }
 
 fn d_visibility_state(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let _ = this_doc(realm, &this)?;
-    Ok(Value::str("visible"))
+    Ok(Value::str(if crate::document_hidden() { "hidden" } else { "visible" }))
 }
 
 fn d_domain(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -142,12 +142,18 @@ fn d_domain(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
 fn d_domain_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     this_doc(realm, &this)?;
     let _ = arg_str(realm, args, 0)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     // Browsing contexts retain their original origin after this legacy setter.
     Ok(Value::Undefined)
 }
 
 fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     if d != 0 {
         return Ok(Value::str(""));
     }
@@ -157,6 +163,9 @@ fn d_cookie_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> 
 fn d_cookie_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let v = arg_str(realm, args, 0)?;
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "The document is sandboxed and lacks the 'allow-same-origin' flag."));
+    }
     if d == 0 {
         with_env(|env| env.set_cookie(&v));
     }
@@ -200,7 +209,8 @@ fn d_active_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 }
 
 fn d_scrolling_element(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    d_document_element(realm, this, &[])
+    let d = this_doc(realm, &this)?;
+    Ok(wrap_opt(realm, d, crate::element::scrolling_element(d)))
 }
 
 fn d_current_script(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
@@ -1136,6 +1146,8 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "styleSheets", d_style_sheets, None);
     acc(realm, "implementation", d_implementation, None);
     acc(realm, "hidden", d_hidden, None);
+    acc(realm, "prerendering", d_hidden, None);
+    acc(realm, "wasDiscarded", d_hidden, None);
     acc(realm, "pointerLockElement", d_null, None);
     acc(realm, "pictureInPictureElement", d_null, None);
     acc(realm, "fonts", d_fonts, None);
@@ -1187,7 +1199,7 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "exitFullscreen", 0, fonts_load);
     m(realm, "exitPointerLock", 0, d_null);
     m(realm, "getAnimations", 0, impl_empty_array);
-    crate::events::install_handler_props(realm, d, &["readystatechange", "DOMContentLoaded", "visibilitychange", "selectionchange", "fullscreenchange", "pointerlockchange"]);
+    crate::events::install_handler_props(realm, d, &["readystatechange", "DOMContentLoaded", "visibilitychange", "prerenderingchange", "freeze", "resume", "selectionchange", "fullscreenchange", "pointerlockchange"]);
     crate::events::install_handler_props(realm, d, crate::element::EVENT_HANDLER_NAMES);
 }
 

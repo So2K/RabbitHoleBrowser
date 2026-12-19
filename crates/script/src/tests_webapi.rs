@@ -1533,6 +1533,77 @@ fn intersection_and_resize_observers_follow_layout_and_scroll() {
 }
 
 #[test]
+fn intersection_observer_margins_options_and_exceptions() {
+    let (mut env, mut host) = setup("<html><body><div id=a></div></body></html>");
+    let out = run(
+        &mut env,
+        &mut host,
+        r#"
+        const margin = (m) => new IntersectionObserver(() => {}, { rootMargin: m, scrollMargin: m });
+        const o = margin('10cm 1in 6pt 0');
+        console.log(o.rootMargin, '|', o.scrollMargin);
+        console.log(margin('5% 10px').rootMargin, margin('1px 2px 3px').rootMargin, margin('').rootMargin);
+        const err = (f) => { try { f(); return 'none'; } catch (e) { return e.constructor.name + ':' + e.name; } };
+        console.log(err(() => margin('1')), err(() => margin('2em')), err(() => margin('auto')),
+          err(() => margin('calc(1px + 2px)')), err(() => margin('1px !important')), err(() => margin('1px 1px 1px 1px 1px')));
+        console.log(err(() => new IntersectionObserver(() => {}, { threshold: ['foo'] })),
+          err(() => new IntersectionObserver(() => {}, { threshold: [1.1] })),
+          err(() => new IntersectionObserver(() => {}, { threshold: NaN })),
+          err(() => new IntersectionObserver(() => {}).unobserve()));
+        const v = new IntersectionObserver(() => {}, { trackVisibility: true, delay: 10 });
+        const w = new IntersectionObserver(() => {}, { trackVisibility: true, delay: 250 });
+        const x = new IntersectionObserver(() => {}, { delay: 30 });
+        console.log(v.trackVisibility, v.delay, w.delay, x.trackVisibility, x.delay);
+        const ro = new ResizeObserver(() => {});
+        console.log(ResizeObserver.prototype.observe.length, err(() => ro.unobserve()), err(() => ro.observe(document.body, { box: 'nope' })));
+        "#,
+    );
+    assert_eq!(out[0], "377px 96px 8px 0px | 377px 96px 8px 0px");
+    assert_eq!(out[1], "5% 10px 5% 10px 1px 2px 3px 2px 0px 0px 0px 0px");
+    assert_eq!(out[2], ["DOMException:SyntaxError"; 6].join(" "));
+    assert_eq!(out[3], "TypeError:TypeError RangeError:RangeError TypeError:TypeError TypeError:TypeError");
+    assert_eq!(out[4], "true 100 250 false 30");
+    assert_eq!(out[5], "1 TypeError:TypeError TypeError:TypeError");
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn intersection_observer_thresholds_decide_is_intersecting_and_root_bounds() {
+    use rabbithole_gfx::Rect;
+    let (mut env, mut host) = setup("<html><body><div id=half></div><div id=line></div><div id=detached></div></body></html>");
+    let half = env.doc.element_by_id("half").unwrap();
+    let line = env.doc.element_by_id("line").unwrap();
+    // Half below the 800px viewport bottom; a zero-height box on its edge.
+    env.rects.insert(half, Rect::new(0.0, 700.0, 100.0, 200.0));
+    env.rects.insert(line, Rect::new(0.0, 800.0, 100.0, 0.0));
+    run(
+        &mut env,
+        &mut host,
+        r#"
+        window.log = [];
+        const entry = (e) => `${e.target.id}:${e.intersectionRatio.toFixed(2)}:${e.isIntersecting}:${e.rootBounds.width}x${e.rootBounds.height}:${e.intersectionRect.height}`;
+        new IntersectionObserver((es) => es.forEach((e) => log.push('t1 ' + entry(e))), { threshold: 1 }).observe(document.getElementById('half'));
+        const any = new IntersectionObserver((es) => es.forEach((e) => log.push('t0 ' + entry(e))));
+        any.observe(document.getElementById('half'));
+        any.observe(document.getElementById('line'));
+        // A target that was never connected is not reported.
+        any.observe(document.createElement('div'));
+        new IntersectionObserver((es) => es.forEach((e) => log.push('m ' + entry(e))), { rootMargin: '-90% 0px 0px 0px' }).observe(document.getElementById('half'));
+        "#,
+    );
+    host.run_timers(&mut env, 1100.0);
+    host.run_jobs(&mut env);
+    let out = run(&mut env, &mut host, "console.log(log.join('\\n'))");
+    // Below its only threshold: not intersecting; any overlap with threshold 0
+    // is, even an edge-adjacent empty box; a negative root margin shrinks the root.
+    assert_eq!(
+        out[0],
+        "t1 half:0.50:false:1000x800:100\nt0 half:0.50:true:1000x800:100\nt0 line:1.00:true:1000x800:0\nm half:0.40:true:1000x80:80"
+    );
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
 fn resize_observer_delivers_deeper_changes_in_the_same_rendering_update() {
     // A callback that resizes a deeper target is followed by that target's
     // notification before the update ends (browsers paint only then); a
@@ -1915,6 +1986,136 @@ fn tee_byte_streams_preserve_byob_remainders() {
         })();
     "#);
     assert_eq!(out, ["before reads 0", "1 2,3,4 1,2,3,4 true 0 1"]);
+}
+
+#[test]
+fn byte_streams_follow_the_byob_request_rules() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            // read({ min }) waits for the requested number of elements and respond()
+            // invalidates the previous byobRequest.
+            let controller;
+            const rs = new ReadableStream({ type: 'bytes', start(c) { controller = c; } });
+            const reader = rs.getReader({ mode: 'byob' });
+            const pending = reader.read(new Uint16Array(4), { min: 2 });
+            await Promise.resolve();
+            const first = controller.byobRequest;
+            first.view[0] = 1; first.view[1] = 0;
+            first.respond(2);
+            log.push('stale ' + (first.view === null));
+            const second = controller.byobRequest;
+            log.push('offset ' + second.view.byteOffset);
+            second.view[0] = 2;
+            second.respond(2);
+            const { value, done } = await pending;
+            log.push(`${value.constructor.name} ${value.length} ${value[0]},${value[1]} ${done}`);
+            try { await reader.read(new Uint8Array(2), { min: 0 }); } catch (e) { log.push(e.name); }
+            try { await reader.read(new Uint8Array(2), { min: 3 }); } catch (e) { log.push(e.name); }
+            // enqueue() detaches the chunk's buffer.
+            const chunk = new Uint8Array([9, 8, 7]);
+            const before = chunk.buffer;
+            controller.enqueue(chunk);
+            log.push('detached ' + before.detached + ' ' + chunk.byteLength);
+            try { controller.enqueue(chunk); } catch (e) { log.push(e.name); }
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["stale true | offset 2 | Uint16Array 2 1,2 false | TypeError | RangeError | detached true 0 | TypeError"]);
+}
+
+#[test]
+fn piping_follows_the_specified_option_and_error_rules() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const rs = new ReadableStream({ start(c) { c.enqueue(1); c.close(); } });
+            // Dictionary members are read in order and a bad signal is a TypeError.
+            const order = [];
+            const options = { get preventAbort() { order.push('abort'); }, get preventCancel() { order.push('cancel'); }, get preventClose() { order.push('close'); }, get signal() { order.push('signal'); } };
+            await rs.pipeTo(new WritableStream(), { ...options, signal: undefined }).catch(() => {});
+            for (const bad of [null, true, {}]) {
+                try { rs.pipeThrough({ readable: new ReadableStream(), writable: new WritableStream() }, { signal: bad }); log.push('no throw'); } catch (e) { log.push(e.name); }
+            }
+            try { new ReadableStream().pipeThrough({ readable: {}, writable: new WritableStream() }); } catch (e) { log.push('brand ' + e.name); }
+            // An errored source aborts the destination with its error.
+            const events = [];
+            const source = new ReadableStream({ start(c) { c.error('boom'); } });
+            const sink = new WritableStream({ abort(r) { events.push('abort ' + r); } });
+            await source.pipeTo(sink).catch((e) => events.push('rejected ' + e));
+            log.push(events.join(','));
+            // enqueue() does not call the write algorithm synchronously.
+            let synchronous = false;
+            let ctl;
+            new ReadableStream({ start(c) { ctl = c; } }, { highWaterMark: 0 }).pipeTo(new WritableStream({ write() { synchronous = true; } }));
+            await Promise.resolve();
+            ctl.enqueue(1);
+            log.push('sync ' + synchronous);
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["TypeError | TypeError | TypeError | brand TypeError | abort boom,rejected boom | sync false"]);
+}
+
+#[test]
+fn transform_stream_cancel_and_terminate_follow_the_current_specification() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const events = [];
+            const ts = new TransformStream({
+                transform(chunk, c) { c.enqueue(chunk + 1); },
+                cancel(reason) { events.push('cancel ' + reason); },
+                flush() { events.push('flush'); },
+            });
+            const writer = ts.writable.getWriter();
+            const written = writer.write(1);
+            const reader = ts.readable.getReader();
+            log.push((await reader.read()).value);
+            await written;
+            await reader.cancel('why');
+            log.push(events.join());
+            await writer.closed.catch((e) => log.push('closed ' + e));
+            // terminate() closes the readable and errors the writable.
+            let controller;
+            const t2 = new TransformStream({ start(c) { controller = c; } });
+            controller.terminate();
+            log.push((await t2.readable.getReader().read()).done);
+            await t2.writable.getWriter().closed.catch((e) => log.push(e.name));
+            // A null underlying source is not an object.
+            try { new ReadableStream(null); } catch (e) { log.push(e.name); }
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["2 | cancel why | closed why | true | TypeError | TypeError"]);
+}
+
+#[test]
+fn streams_are_transferable_through_structured_clone() {
+    let out = logs_of("<body></body>", r#"
+        (async () => {
+            const log = [];
+            const rs = new ReadableStream({ start(c) { c.enqueue('a'); c.enqueue({ n: 1 }); c.close(); } });
+            const moved = structuredClone(rs, { transfer: [rs] });
+            log.push(moved instanceof ReadableStream);
+            const reader = moved.getReader();
+            log.push((await reader.read()).value);
+            log.push(JSON.stringify((await reader.read()).value));
+            log.push((await reader.read()).done);
+            const locked = new ReadableStream();
+            locked.getReader();
+            try { structuredClone(locked, { transfer: [locked] }); } catch (e) { log.push(e.name); }
+            const seen = [];
+            const ws = new WritableStream({ write(c) { seen.push(c); } });
+            const movedWs = structuredClone(ws, { transfer: [ws] });
+            const w = movedWs.getWriter();
+            await w.write('x');
+            await w.close();
+            log.push('written ' + seen.join());
+            console.log(log.join(' | '));
+        })();
+    "#);
+    assert_eq!(out, ["true | a | {\"n\":1} | true | DataCloneError | written x"]);
 }
 
 #[test]
@@ -2628,6 +2829,24 @@ fn indexeddb_upgrade_waits_for_the_connection_to_close() {
 }
 
 #[test]
+fn indexeddb_reports_blocked_when_a_connection_closes_after_its_versionchange_handler() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const first = indexedDB.open('blocked-late', 1);
+        first.onsuccess = () => {
+          const db = first.result;
+          db.onversionchange = () => { console.log('versionchange'); setTimeout(() => db.close(), 0); };
+          const del = indexedDB.deleteDatabase('blocked-late');
+          del.onblocked = () => console.log('blocked');
+          del.onsuccess = () => console.log('deleted');
+        };
+        "#,
+    );
+    assert_eq!(out, ["versionchange", "blocked", "deleted"]);
+}
+
+#[test]
 fn indexeddb_abort_restores_renamed_handles_without_reusing_deleted_wrappers() {
     let out = logs_of(
         "<html><body></body></html>",
@@ -2727,6 +2946,136 @@ fn indexeddb_distinguishes_detached_buffer_sources_from_empty_keys() {
 }
 
 #[test]
+fn indexeddb_put_checks_keys_and_key_paths_before_queueing() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('sync-checks', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          const plain = db.createObjectStore('plain');
+          const gen = db.createObjectStore('gen', { keyPath: 'a.b', autoIncrement: true });
+          const t = (label, f) => { try { f(); console.log(label, 'no throw'); } catch (e) { console.log(label, e.name); } };
+          t('missing', () => plain.put('v'));
+          t('sparse', () => plain.put('v', [1, , 3]));
+          t('proxy', () => plain.put('v', new Proxy([1], {})));
+          t('inject', () => gen.put({ a: 5 }));
+          t('prim', () => gen.put(7));
+          t('ok', () => gen.put({}));
+          t('args', () => plain.put());
+          const big = db.createObjectStore('big', { autoIncrement: true });
+          big.put('x', 9007199254740992).onsuccess = () => {
+            const next = big.add('y');
+            next.onerror = (e) => { console.log('generator', next.error.name); e.preventDefault(); };
+          };
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "missing DataError", "sparse DataError", "proxy DataError", "inject DataError",
+        "prim DataError", "ok no throw", "args TypeError", "generator ConstraintError",
+    ]);
+}
+
+#[test]
+fn indexeddb_cursor_checks_arguments_and_state_in_spec_order() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const open = indexedDB.open('cursor-checks', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result;
+          const s = db.createObjectStore('s');
+          s.put('a', 1); s.put('b', 2);
+          const r = s.openCursor();
+          r.onsuccess = () => {
+            r.onsuccess = null;
+            const c = r.result;
+            const t = (label, f) => { try { f(); console.log(label, 'no throw'); } catch (e) { console.log(label, e.name); } };
+            t('back', () => c.continue(0));
+            t('invalid', () => c.continue({}));
+            t('negative', () => c.advance(-1));
+            t('zero', () => c.advance(0));
+            t('source', () => c.continuePrimaryKey(2, 2));
+            const del = c.delete();
+            console.log('delete source', del.source === c);
+            c.continue();
+            t('twice', () => c.continue());
+          };
+        };
+        "#,
+    );
+    assert_eq!(out, [
+        "back DataError", "invalid DataError", "negative TypeError", "zero TypeError",
+        "source InvalidAccessError", "delete source true", "twice InvalidStateError",
+    ]);
+}
+
+#[test]
+fn indexeddb_index_population_is_ordered_among_the_requests() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const events = [];
+        const open = indexedDB.open('index-order', 1);
+        open.onupgradeneeded = () => {
+          const db = open.result, tx = open.transaction;
+          tx.onabort = () => events.push('abort ' + tx.error.name);
+          const s = db.createObjectStore('s');
+          const add = (n, k) => {
+            const r = s.add({ animal: 'Unicorn' }, k);
+            r.onsuccess = () => events.push(n + ' ok');
+            r.onerror = () => events.push(n + ' ' + r.error.name);
+          };
+          add('add1', 1); add('add2', 2);
+          s.createIndex('i', 'animal', { unique: true });
+          add('add3', 3);
+        };
+        open.onerror = () => console.log(events.join(','));
+        "#,
+    );
+    assert_eq!(out, ["add1 ok,add2 ok,add3 AbortError,abort ConstraintError"]);
+}
+
+#[test]
+fn indexeddb_interfaces_expose_idl_lengths_and_brand_checks() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        console.log(IDBObjectStore.prototype.put.length, IDBObjectStore.prototype.getAll.length,
+          IDBFactory.prototype.open.length, IDBCursor.prototype.continue.length,
+          IDBVersionChangeEvent.length, new IDBVersionChangeEvent('x').oldVersion,
+          new IDBVersionChangeEvent('x', { newVersion: 9007199254740991 }).newVersion);
+        for (const f of [() => IDBFactory.prototype.cmp.call(null, 1, 2),
+            () => IDBCursor.prototype.continuePrimaryKey.call({}, 1, 2),
+            () => Object.getOwnPropertyDescriptor(window, 'indexedDB').get.call({})]) {
+          try { f(); } catch (e) { console.log(e.name); }
+        }
+        "#,
+    );
+    assert_eq!(out, ["1 0 1 0 1 0 9007199254740991", "TypeError", "TypeError", "TypeError"]);
+}
+
+#[test]
+fn structured_clone_keeps_holes_extra_array_properties_and_geometry_objects() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const a = ['x', , 'z']; a.extra = 1;
+        const c = structuredClone(a);
+        console.log(1 in c, c.length, Object.keys(c).join());
+        const b = structuredClone(Object(5n));
+        console.log(typeof b, b.valueOf() === 5n);
+        try { structuredClone(new Event('x')); } catch (e) { console.log(e.name); }
+        const p = structuredClone(new DOMPoint(1, 2, 3, 4));
+        const m = structuredClone(new DOMMatrix([1, 0, 0, 1, 5, 6]));
+        console.log(p instanceof DOMPoint, p.z, m instanceof DOMMatrix, m.e, m.is2D);
+        "#,
+    );
+    assert_eq!(out, ["false 3 0,2,extra", "object true", "DataCloneError", "true 3 true 5 true"]);
+}
+
+#[test]
 fn web_crypto_digest_hmac_aes_pbkdf2() {
     let out = logs_of(
         "<html><body></body></html>",
@@ -2770,6 +3119,25 @@ fn web_crypto_digest_hmac_aes_pbkdf2() {
             "ec private public true true true",
         ]
     );
+}
+
+/// Presenting a dirty canvas happens in a microtask. A canvas that is no
+/// longer a node of a live document (its frame went away) must be treated
+/// as disconnected there, never turn the job into an uncaught error.
+#[test]
+fn canvas_present_job_survives_an_owner_that_is_not_a_node() {
+    let out = logs_of(
+        "<html><body><canvas id=c width=4 height=4></canvas></body></html>",
+        r#"
+        const dead = document.createElement('canvas');
+        Object.defineProperty(dead, 'isConnected', { get() { throw new TypeError('Illegal invocation: isConnected called on a non-Node'); } });
+        dead.getContext('2d').fillRect(0, 0, 1, 1);
+        const live = document.getElementById('c');
+        live.getContext('2d').fillRect(0, 0, 1, 1);
+        Promise.resolve().then(() => 0).then(() => 0).then(() => console.log('done', live.getContext('2d').getImageData(0, 0, 1, 1).data[3]));
+        "#,
+    );
+    assert_eq!(out, ["done 255"]);
 }
 
 #[test]
@@ -3074,7 +3442,7 @@ fn websocket_over_network_client() {
           if (++n === 2) ws.close(1000, 'bye');
         }};
         ws.onerror = () => console.log('error');
-        ws.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, ws.readyState, e instanceof CloseEvent);
+        ws.onclose = (e) => console.log('close', e.code, e.reason, e.wasClean, ws.readyState, e instanceof CloseEvent, e.isTrusted);
         "#
     );
     let mut out = run(&mut env, &mut host, &src);
@@ -3095,7 +3463,7 @@ fn websocket_over_network_client() {
             "open 1 chat".to_string(),
             "message hello ws://127.0.0.1:".to_string() + &port.to_string(),
             "message 1,2,3 ws://127.0.0.1:".to_string() + &port.to_string(),
-            "close 1000 bye true 3 true".to_string(),
+            "close 1000 bye true 3 true true".to_string(),
         ]
     );
 }
@@ -5069,6 +5437,26 @@ fn csp_unsafe_eval_governs_string_compilation() {
     assert_eq!(result_of(html, "window.result = eval('1 + 1') + new Function('return 3')();"), "'5'");
 }
 
+/// WebAssembly compilation needs 'unsafe-eval' or 'wasm-unsafe-eval' under
+/// a policy with script-src (CompileError and a `wasm-eval` violation).
+#[test]
+fn csp_wasm_unsafe_eval_governs_webassembly_compilation() {
+    let script = r#"
+        const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.blockedURI));
+        let sync;
+        try { new WebAssembly.Module(bytes); sync = 'ok'; } catch (e) { sync = e instanceof WebAssembly.CompileError ? 'CompileError' : e.name; }
+        WebAssembly.compile(bytes).then(() => log.push('async ok'), e => log.push('async ' + (e instanceof WebAssembly.CompileError)));
+        window.result = log;
+        Promise.resolve().then(() => Promise.resolve()).then(() => { log.unshift(sync); });
+    "#;
+    let blocked = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'\"></head>";
+    assert_eq!(result_of(blocked, script), "'CompileError,wasm-eval,wasm-eval,async true'");
+    let allowed = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'\"></head>";
+    assert_eq!(result_of(allowed, script), "'ok,async ok'");
+}
+
 /// Content Security Policy from <meta>: script-src blocks a cross-origin
 /// script element and connect-src a fetch, each with a
 /// securitypolicyviolation event; same-origin requests are not reported.
@@ -5108,6 +5496,111 @@ fn csp_style_attribute_set_by_script_is_refused_and_reported() {
     assert_eq!(out, "'style-src-attr style-src-attr inline,color: red,0,1,blue'");
 }
 
+/// Inline event handler attributes are governed by `script-src-attr`: an
+/// inline handler is not compiled under `script-src 'self'` (reported once,
+/// with a sample under `'report-sample'`), a nonce never allows one and
+/// `'unsafe-inline'` does.
+#[test]
+fn csp_inline_event_handlers_follow_script_src_attr() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline' 'nonce-abc'; script-src-attr 'self' 'report-sample'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.violatedDirective, e.blockedURI, e.sample, e.target.id].join(' ')));
+        window.ran = 0;
+        const a = document.createElement('a');
+        a.id = 'a';
+        document.body.appendChild(a);
+        a.setAttribute('onclick', 'window.ran++');
+        a.click();
+        a.click();
+        window.result = log.join(',') + '|' + window.ran;
+    "#);
+    assert_eq!(out, "'script-src-attr inline window.ran++ a|0'");
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'unsafe-inline'\"></head>";
+    let out = result_of(html, r#"
+        window.ran = 0;
+        const a = document.createElement('a');
+        a.setAttribute('onclick', 'window.ran++');
+        document.body.appendChild(a);
+        a.click();
+        window.result = window.ran;
+    "#);
+    assert_eq!(out, "'1'");
+}
+
+/// A blocked WebSocket is reported under its HTTP counterpart's scheme, and
+/// a violation raised by running script carries its file, line and column.
+#[test]
+fn csp_reports_name_websockets_by_http_scheme_and_carry_the_script_position() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'none'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push([e.blockedURI, e.sourceFile, e.lineNumber > 0, e.columnNumber > 0].join(' ')));
+        try { new WebSocket('wss://example.test/socket'); } catch (e) {}
+        try { new WebSocket('wss://example.test:444/s'); } catch (e) {}
+        window.result = log.join('|');
+    "#);
+    assert_eq!(out, "'https://example.test/socket https://example.test/dir/page.html true true|https://example.test:444/s https://example.test/dir/page.html true true'");
+}
+
+/// `navigator.sendBeacon` is governed by connect-src.
+#[test]
+fn csp_connect_src_governs_send_beacon() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"connect-src 'self'\"></head>";
+    let out = result_of(html, r#"
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.violatedDirective + ' ' + e.blockedURI));
+        const a = navigator.sendBeacon('https://other.test/b', 'x');
+        const b = navigator.sendBeacon('/same-origin', 'x');
+        window.result = [a, b, log.join()].join('|');
+    "#);
+    assert_eq!(out, "'false|true|connect-src https://other.test/b'");
+}
+
+/// A click on a `javascript:` link is an inline check of the URL against
+/// `script-src-elem`: refused (and reported) without `'unsafe-inline'`,
+/// allowed by its hash only with `'unsafe-hashes'`.
+#[test]
+fn csp_javascript_urls_are_checked_on_link_activation() {
+    let script = r#"
+        window.ran = 0;
+        const log = [];
+        document.addEventListener('securitypolicyviolation', e => log.push(e.violatedDirective + ' ' + e.blockedURI));
+        const a = document.createElement('a');
+        a.setAttribute('href', 'javascript:window.ran++');
+        document.body.appendChild(a);
+        a.click();
+        window.result = window.ran + '|' + log.join();
+    "#;
+    let page = |csp: &str| format!("<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"{csp}\"></head>");
+    assert_eq!(result_of(&page("script-src 'self'"), script), "'0|script-src-elem inline'");
+    assert_eq!(result_of(&page("script-src 'unsafe-inline'"), script), "'1|'");
+    // sha256 of "javascript:window.ran++"
+    let hash = rabbithole_net::transport::base64_encode(ring::digest::digest(&ring::digest::SHA256, b"javascript:window.ran++").as_ref());
+    assert_eq!(result_of(&page(&format!("script-src 'unsafe-hashes' 'sha256-{hash}'")), script), "'1|'");
+    assert_eq!(result_of(&page(&format!("script-src 'sha256-{hash}'")), script), "'0|script-src-elem inline'");
+}
+
+/// A script element with an attribute containing "<script" is not
+/// nonceable: its nonce does not allow it.
+#[test]
+fn csp_nonce_is_ignored_on_elements_with_injected_markup_attributes() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-abc'\"></head>";
+    let out = result_of(html, r#"
+        window.ran = [];
+        const mk = (extra) => {
+            const s = document.createElement('script');
+            s.setAttribute('nonce', 'abc');
+            if (extra) s.setAttribute('data-x', extra);
+            s.textContent = 'window.ran.push(' + JSON.stringify(extra || 'plain') + ')';
+            document.head.appendChild(s);
+        };
+        mk(''); mk('<script'); mk('a<STYLE b'); mk('x<link');
+        window.result = window.ran.join();
+    "#);
+    assert_eq!(out, "'plain'");
+}
+
 /// CSP violations reach ReportingObservers as `csp-violation` reports; the
 /// interfaces exist without loading anything first.
 #[test]
@@ -5135,11 +5628,11 @@ fn reporting_observers_receive_csp_violation_reports() {
         live.observe();
         setTimeout(() => { fetch('/two').catch(() => {}); }, 10);
     "#);
-    let line = |path: &str| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 null null connect-src 'none'");
+    let line = |path: &str, at: u32| format!("csp-violation https://example.test/dir/page.html?q=1 connect-src enforce https://example.test/{path} 200 {at} https://example.test/dir/page.html connect-src 'none'");
     assert_eq!(out[0], "function,undefined,undefined,undefined,false");
-    assert_eq!(out[1], format!("buffered 1 true {}", line("one")));
-    assert_eq!(out[2], format!("buffered 1 true {}", line("two")));
-    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two")));
+    assert_eq!(out[1], format!("buffered 1 true {}", line("one", 4)));
+    assert_eq!(out[2], format!("buffered 1 true {}", line("two", 21)));
+    assert_eq!(out[3], format!("live 1 true {} true blockedURL,columnNumber,disposition,documentURL,effectiveDirective,lineNumber,originalPolicy,referrer,sample,sourceFile,statusCode", line("two", 21)));
     assert_eq!(out[4..], ["take 1", "again 0", "end"]);
 }
 
@@ -5467,4 +5960,447 @@ fn transition_shorthand_expands_and_validates_in_the_cssom() {
     assert_eq!(out[4], "steps(1, start), steps(2)");
     assert_eq!(out[5], "");
     assert!(out[6].starts_with("all, Foo |"), "{}", out[6]);
+}
+
+#[test]
+fn document_prerendering_and_was_discarded() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const d = Object.getOwnPropertyDescriptor(Document.prototype, 'prerendering');
+        console.log(document.prerendering, document.wasDiscarded, typeof d.get, d.enumerable, 'onprerenderingchange' in document, document.onprerenderingchange);
+        let n = 0;
+        document.onprerenderingchange = () => n++;
+        document.dispatchEvent(new Event('prerenderingchange'));
+        console.log(n);
+        "#,
+    );
+    assert_eq!(out, vec!["false false function true true null", "1"]);
+}
+
+#[test]
+fn event_timing_interfaces() {
+    let out = logs_of(
+        "<html><body><button id=b>x</button></body></html>",
+        r#"
+        const types = PerformanceObserver.supportedEntryTypes;
+        console.log(types.includes('event'), types.includes('first-input'), types.indexOf('first-input') > types.indexOf('event'));
+        const ec = performance.eventCounts;
+        console.log(ec instanceof EventCounts, ec.size, ec.get('click'), ec.has('keydown'), ec.has('mousemove'), [...ec.keys()].length === ec.size, Object.prototype.toString.call(ec));
+        console.log(typeof PerformanceEventTiming, PerformanceEventTiming.prototype instanceof PerformanceEntry, performance.interactionCount);
+        try { new PerformanceEventTiming(); } catch (e) { console.log(e.constructor.name); }
+        try { new EventCounts(); } catch (e) { console.log(e.constructor.name); }
+        const seen = [];
+        new PerformanceObserver((l) => { for (const e of l.getEntries()) seen.push(e.entryType + ':' + e.name); }).observe({ type: 'event', durationThreshold: 0 });
+        document.getElementById('b').dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        console.log('untrusted', performance.eventCounts.get('click'), seen.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true true",
+            "true 36 0 true false true [object EventCounts]",
+            "function true 0",
+            "TypeError",
+            "TypeError",
+            "untrusted 0 0",
+        ]
+    );
+}
+
+#[test]
+fn event_timing_counts_trusted_events() {
+    use crate::tests::find;
+    let (mut env, mut host) = setup("<button>go</button>");
+    let button = find(&env, "button");
+    run(
+        &mut env,
+        &mut host,
+        "globalThis.fi = []; globalThis.ev = [];
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) fi.push(e.entryType + ':' + e.name + ':' + e.interactionId + ':' + (e.target ? e.target.localName : 'null') + ':' + e.cancelable); }).observe({ type: 'first-input' });
+         new PerformanceObserver((l) => { for (const e of l.getEntries()) ev.push(e.name); }).observe({ type: 'event', durationThreshold: 16 });",
+    );
+    host.dispatch_event(&mut env, button, "click", crate::EventInit::simple(true, true));
+    for t in [500.0, 1000.0, 1500.0, 2000.0, 3000.0] {
+        env.now = t;
+        host.run_timers(&mut env, t);
+        host.run_jobs(&mut env);
+    }
+    let out = run(&mut env, &mut host, "console.log(performance.eventCounts.get('click')); console.log(fi.join()); console.log(ev.join()); console.log(performance.getEntriesByType('first-input').length, performance.getEntriesByType('event').length)");
+    assert_eq!(out[0], "1");
+    assert_eq!(out[1], "first-input:click:0:button:true");
+    // The mock clock jumps between the event and its frame: the long
+    // duration reaches the observer.
+    assert_eq!(out[2], "click", "{out:?}");
+    assert_eq!(out[3], "1 0");
+}
+
+#[test]
+fn media_session_api() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const ms = navigator.mediaSession;
+        console.log(ms instanceof MediaSession, ms === navigator.mediaSession, ms.metadata, ms.playbackState);
+        const md = new MediaMetadata({ title: 't', artist: 'a', album: 'b', artwork: [{ src: 'cover.png', sizes: '64x64', type: 'image/png' }] });
+        ms.metadata = md;
+        console.log(ms.metadata === md, md.title, md.artwork.length, md.artwork[0].src.endsWith('/cover.png'), Object.isFrozen(md.artwork), MediaMetadata.length, md.chapterInfo.length);
+        ms.playbackState = 'playing'; ms.playbackState = 'bogus';
+        console.log(ms.playbackState);
+        const thrown = (f) => { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } };
+        console.log(thrown(() => ms.setActionHandler('play', () => {})), thrown(() => ms.setActionHandler('nope', null)), thrown(() => ms.setActionHandler('pause', 5)), thrown(() => ms.metadata = {}));
+        console.log(thrown(() => ms.setPositionState({ duration: 10, position: 2, playbackRate: 1.5 })), thrown(() => ms.setPositionState({ duration: -1 })), thrown(() => ms.setPositionState({ duration: 10, position: 11 })), thrown(() => ms.setPositionState({ duration: 10, playbackRate: 0 })), thrown(() => ms.setPositionState({ position: 1 })), thrown(() => ms.setPositionState()), thrown(() => ms.setPositionState(null)));
+        console.log(thrown(() => new MediaMetadata({ artwork: [{}] })), thrown(() => new MediaMetadata('x')), MediaSession.prototype.setActionHandler.length, MediaSession.prototype.setPositionState.length);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "true true null none",
+            "true t 1 true true 0 0",
+            "playing",
+            "ok TypeError TypeError TypeError",
+            "ok TypeError TypeError TypeError TypeError ok ok",
+            "TypeError TypeError 2 0",
+        ]
+    );
+}
+
+#[test]
+fn request_init_priority_is_accepted_but_not_exposed() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const r = new Request('/x', { priority: 'high' });
+        console.log('priority' in r);
+        try { new Request('/x', { priority: 'urgent' }); } catch (e) { console.log(e.constructor.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["false", "TypeError"]);
+}
+
+#[test]
+fn canvas_filter_validation() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        const set = (v) => { ctx.filter = v; return ctx.filter; };
+        console.log(ctx.filter, set('blur(5px)'), set('BLUR( 2px )  brightness(150%)'), set('nonsense'), set('blur(5)'), set('drop-shadow(2px 3px 4px red)'), set('none'));
+        const oc = new OffscreenCanvas(4, 4).getContext('2d');
+        oc.filter = 'grayscale(1)';
+        console.log(oc.filter);
+        "#,
+    );
+    assert_eq!(out, vec!["none blur(5px) blur(2px) brightness(150%) blur(2px) brightness(150%) blur(2px) brightness(150%) drop-shadow(2px 3px 4px red) none", "grayscale(1)"]);
+}
+
+#[test]
+fn font_face_src_tech_parsing_and_supports() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url(a.ttf) tech(color-COLRv0, Variations)'));
+        console.log(JSON.stringify([src('url(a.ttf) tech()'), src('url(a.ttf) tech("variations")'), src('url(a.ttf) tech(bogus)'), src('url(a.ttf) tech(variations) format(woff)')]));
+        console.log(src('url(a.ttf) format(woff2) tech(variations), url(b.ttf) tech(bogus)'));
+        console.log(CSS.supports('font-tech(variations)'), CSS.supports('font-tech(palettes)'), CSS.supports('font-tech(features-opentype)'), CSS.supports('font-tech(bogus)'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(\"a.ttf\") tech(color-colrv0, variations)",
+            r#"["","","",""]"#,
+            "url(\"a.ttf\") format(woff2) tech(variations)",
+            "true true true false",
+        ]
+    );
+}
+
+#[test]
+fn url_request_modifiers_in_font_face_and_import_and_random_in_scale() {
+    let out = logs_of(
+        "<html><head><style id=s></style></head><body><div id=d></div></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        const src = (v) => { sheet.insertRule('@font-face { src: ' + v + ' }'); const r = sheet.cssRules[0].style.getPropertyValue('src'); sheet.deleteRule(0); return r; };
+        console.log(src('url("a.ttf" referrer-policy(no-referrer) cross-origin(anonymous))'));
+        console.log(JSON.stringify([src('url("a.ttf" cross-origin(anonymous) cross-origin(anonymous))'), src('url("a.ttf" foobar(baz))')]));
+        sheet.insertRule('@import url("b.css" referrer-policy(no-referrer) cross-origin(anonymous));', 0);
+        console.log(sheet.cssRules.length, sheet.cssRules[0].cssText);
+        const d = document.getElementById('d');
+        d.style.scale = 'random(--foo, 0.5, 2.5)';
+        console.log(d.style.scale);
+        console.log(['-moz-perspective', '-moz-backface-visibility', '-moz-transform-style', '-moz-perspective-origin'].map((p) => p in d.style).join());
+        d.style.containerType = 'size anchored';
+        console.log(d.style.containerType);
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "url(\"a.ttf\" cross-origin(anonymous) referrer-policy(no-referrer))",
+            r#"["",""]"#,
+            "1 @import url(\"b.css\" cross-origin(anonymous) referrer-policy(no-referrer));",
+            "random(--foo, 0.5, 2.5)",
+            "false,false,false,false",
+            "size anchored",
+        ]
+    );
+}
+
+#[test]
+fn mouse_event_page_and_offset_follow_client_for_untrusted_events() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const e = new PointerEvent('pointerdown', { clientX: 0.25, clientY: 1.5, screenX: 3.75 });
+        console.log(e.pageX, e.pageY, e.offsetX, e.offsetY, e.screenX, UIEvent.length, MouseEvent.length, PointerEvent.length, KeyboardEvent.length);
+        "#,
+    );
+    assert_eq!(out, vec!["0.25 1.5 0.25 1.5 3.75 1 1 1 1"]);
+}
+
+#[test]
+fn canvas_font_kerning_none_changes_measure() {
+    let out = logs_of(
+        "<html><body><canvas id=c></canvas></body></html>",
+        r#"
+        const ctx = document.getElementById('c').getContext('2d');
+        ctx.font = '40px sans-serif';
+        const normal = ctx.measureText('AVAVAV To').width;
+        ctx.fontKerning = 'none';
+        const none = ctx.measureText('AVAVAV To').width;
+        console.log(ctx.fontKerning, none >= normal);
+        "#,
+    );
+    assert_eq!(out, vec!["none true"]);
+}
+
+#[test]
+fn dommatrix_follows_the_geometry_spec() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const out = [];
+        const threw = (f, C) => { try { f(); return false; } catch (e) { return e instanceof C || e.name; } };
+        const m2 = new DOMMatrix().translate(10, 20).scale(2);
+        out.push(m2.is2D, String(m2), String(m2.inverse()), m2.inverse().is2D);
+        out.push(DOMMatrix.fromMatrix({ is2D: false }).toString());
+        out.push(threw(() => DOMMatrix.fromMatrix({ a: 1, m11: 2 }), TypeError));
+        out.push(threw(() => DOMMatrix.fromMatrix({ m13: 1, is2D: true }), TypeError));
+        out.push(DOMMatrix.fromMatrix({ m33: 2 }).is2D);
+        out.push(threw(() => String(new DOMMatrix([1, 0, 0, 1, 0, NaN])), DOMException));
+        const m = new DOMMatrix();
+        m.m13 = 0; m.m33 = 1;
+        out.push(m.is2D);
+        m.m33 = 5;
+        out.push(m.is2D);
+        out.push(new DOMMatrix().rotate(0, 0, 90).is2D, new DOMMatrix().rotate(90, 0, 0).is2D, new DOMMatrix().rotateFromVector(1, 0).is2D);
+        out.push(new DOMMatrix(new DOMMatrix([1, 0, 0, 1, 5, 6])).e);
+        out.push(threw(() => new DOMMatrix(null), DOMException));
+        out.push(Object.getOwnPropertyDescriptor(DOMMatrixReadOnly.prototype, 'm11').get.name);
+        out.push(DOMMatrixReadOnly.prototype.multiply.length, DOMMatrixReadOnly.prototype.skewX.length);
+        out.push(threw(() => DOMMatrixReadOnly.prototype.toJSON.call({}), TypeError));
+        out.push(Object.getOwnPropertyNames(DOMMatrix).includes('fromMatrix'), Object.getOwnPropertyNames(DOMPoint).includes('fromPoint'));
+        out.push(threw(() => new DOMQuad(1), TypeError), new DOMQuad(null, undefined, {}, {}).p1.x);
+        window.result = out.join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'true|matrix(2, 0, 0, 2, 10, 20)|matrix(0.5, 0, 0, 0.5, -5, -10)|true|matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)|true|true|false|true|true|false|true|false|true|5|true|get m11|0|0|true|true|true|true|0'"
+    );
+}
+
+#[test]
+fn geometry_objects_survive_structured_clone() {
+    let out = result_of(
+        "<html><body></body></html>",
+        r#"
+        const p = structuredClone(new DOMPoint(1, -0, Infinity, NaN));
+        const r = structuredClone(DOMRectReadOnly.fromRect({ x: 1, y: 2, width: 3, height: 4 }));
+        const mo = new DOMMatrix([1, 2, 3, 4, 5, 6]);
+        mo.foo = 'bar';
+        const m = structuredClone(mo);
+        const q = structuredClone(new DOMQuad({ x: 1 }, { y: 2 }, {}, {}));
+        let listError = '';
+        try { structuredClone(document.body.getClientRects()); } catch (e) { listError = e.name; }
+        let brand = '';
+        try { DOMPoint.prototype.matrixTransform.call(null); } catch (e) { brand = e.name; }
+        window.result = [Object.prototype.toString.call(p), p.x, Object.is(p.y, -0), p.z, p.w, Object.prototype.toString.call(r), r.right,
+          Object.prototype.toString.call(m), m.e, m.is2D, 'foo' in m, Object.prototype.toString.call(q), q.p1.x, q.p2.y, listError, brand].join('|');
+        "#,
+    );
+    assert_eq!(out, "'[object DOMPoint]|1|true|Infinity|NaN|[object DOMRectReadOnly]|4|[object DOMMatrix]|5|true|false|[object DOMQuad]|1|2|DataCloneError|TypeError'");
+}
+
+#[test]
+fn transform_properties_validate_and_serialize_canonically() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (p, v) => { e.style.cssText = ''; e.style[p] = v; return e.style[p]; };
+        window.result = [
+          set('transform', 'scale(250%, 1)'), set('transform', 'scaleX(7)'), set('transform', 'rotate(0) skew(90deg, 0)'),
+          set('transform', 'matrix(1, 2)'), set('transform', 'none scale(2)'), set('transform', 'perspective(1000)'),
+          set('scale', '100% 100% 1'), set('scale', '100 200 1'), set('translate', '100px 0px 0px'), set('translate', '0'),
+          set('rotate', '400grad y'), set('rotate', '0 0 -1 400grad'), set('rotate', '45deg x y'),
+          set('transform-origin', 'top'), set('transform-origin', 'bottom right 7px'), set('transform-origin', 'right left'),
+          set('perspective-origin', 'bottom 10% right 20%'), set('perspective-origin', 'auto'),
+          set('perspective', '1000'), set('perspective', '10px'), set('transform-box', 'margin-box'), set('backface-visibility', 'auto'),
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'scale(2.5, 1)|scalex(7)|rotate(0deg) skew(90deg)||||1|100 200|100px|0px|y 400grad|-400grad||center top|right bottom 7px||right 20% bottom 10%|||10px||'"
+    );
+}
+
+#[test]
+fn offset_shorthand_expands_and_serializes() {
+    let out = result_of(
+        "<html><body><div id=a></div></body></html>",
+        r#"
+        const e = document.getElementById('a');
+        const set = (v) => { e.style.cssText = ''; e.style.offset = v; return e.style.offset + '#' + [e.style.offsetPosition, e.style.offsetPath, e.style.offsetDistance, e.style.offsetRotate, e.style.offsetAnchor].join(','); };
+        window.result = [
+          set('left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom'),
+          set('top right / top left'),
+          set('path("M 0 0 H 2") reverse 50%'),
+          set('100px none auto 90deg'),
+          set('path("m 0 0 h 100") 100px 200px'),
+          set('30deg'),
+          set("path('m 1 2   v 3.00 z')"),
+          getComputedStyle(e).offsetDistance,
+        ].join('|');
+        "#,
+    );
+    assert_eq!(
+        out,
+        "'left bottom ray(0rad closest-corner) 10px auto 30deg / right bottom#left bottom,ray(0rad closest-corner),10px,auto 30deg,right bottom|right top / left top#right top,none,0px,auto,left top|path(\"M 0 0 H 2\") 50% reverse#normal,path(\"M 0 0 H 2\"),50%,reverse,auto|100px center none auto 90deg#100px center,none,0px,auto 90deg,auto|#,,,,|#,,,,|path(\"m 1 2 v 3 Z\")#normal,path(\"m 1 2 v 3 Z\"),0px,auto,auto|0px'"
+    );
+}
+
+#[test]
+fn cssom_sheet_api_arguments_identity_and_detach() {
+    let out = logs_of(
+        "<html><head><style id=s>#a { color: red } @media all { #b { color: blue } }</style></head><body></body></html>",
+        r#"
+        const sheet = document.getElementById('s').sheet;
+        let threw = [];
+        try { sheet.insertRule(); } catch (e) { threw.push(e.name); }
+        try { sheet.deleteRule(); } catch (e) { threw.push(e.name); }
+        console.log(threw.join(','), sheet.cssRules.length, sheet.cssRules === sheet.cssRules, sheet.rules === sheet.cssRules);
+        sheet.addRule();
+        console.log(sheet.cssRules[2].cssText);
+        const old = sheet.cssRules[0], oldMedia = sheet.cssRules[1];
+        const c = new CSSStyleSheet();
+        c.replaceSync('.x { color: red } @media all { .y { color: blue } }');
+        const x = c.cssRules[0], m = c.cssRules[1];
+        c.replaceSync('');
+        console.log(x.parentStyleSheet === null, m.parentStyleSheet === null, m.cssRules[0].parentStyleSheet === null);
+        sheet.deleteRule(0);
+        console.log(old.parentStyleSheet === null, oldMedia.parentStyleSheet === sheet);
+        console.log(CSS.escape('-'), CSS.escape('-0a'), CSS.escape('0a'), CSS.escape('a b'));
+        try { CSS.escape(); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["TypeError,TypeError 2 true true", "undefined { }", "true true true", "true true", "\\- -\\30 a \\30 a a\\ b", "TypeError"]);
+}
+
+#[test]
+fn cssom_style_serializes_overflow_outline_and_list_style_shorthands() {
+    let out = logs_of(
+        "<html><body><div id=t></div></body></html>",
+        r#"
+        const d = document.getElementById('t');
+        const cases = [
+          'overflow-x: scroll; overflow-y: hidden;',
+          'overflow-x: scroll; overflow-y: scroll;',
+          'outline-width: 2px; outline-style: dotted; outline-color: blue;',
+          'list-style-type: circle; list-style-position: inside; list-style-image: none;',
+          'list-style-type: lower-alpha;',
+        ];
+        for (const c of cases) { d.style.cssText = c; console.log(d.style.cssText); }
+        d.style.cssText = 'overflow-x: scroll; overflow-y: hidden;';
+        console.log(d.style.getPropertyValue('overflow'));
+        "#,
+    );
+    assert_eq!(
+        out,
+        vec![
+            "overflow: scroll hidden;",
+            "overflow: scroll;",
+            "outline: 2px dotted blue;",
+            "list-style: inside circle;",
+            "list-style-type: lower-alpha;",
+            "scroll hidden",
+        ]
+    );
+}
+
+#[test]
+fn computed_style_is_read_only() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const cs = getComputedStyle(document.body);
+        const names = [];
+        for (const f of [() => { cs.color = 'blue'; }, () => cs.setProperty('color', 'blue'), () => cs.removeProperty('color')]) {
+          try { f(); names.push('none'); } catch (e) { names.push(e.name); }
+        }
+        console.log(names.join(','), cs.parentRule);
+        "#,
+    );
+    assert_eq!(out, vec!["NoModificationAllowedError,NoModificationAllowedError,NoModificationAllowedError null"]);
+}
+
+#[test]
+fn style_declarations_are_iterable_and_page_rules_serialize() {
+    let out = logs_of(
+        "<html><head><style id=s>@page :left { } @font-face { }</style></head><body><div id=t style='color: red; width: 5px'></div></body></html>",
+        r#"
+        const names = [...document.getElementById('t').style];
+        const cs = [...getComputedStyle(document.body)].length > 10;
+        const sheet = document.getElementById('s').sheet;
+        console.log(names.join(','), cs, sheet.cssRules[0].cssText, sheet.cssRules[1].cssText);
+        const page = sheet.cssRules[0];
+        page.selectorText = 'named:First';
+        console.log(page.selectorText);
+        page.selectorText = 'named :first';
+        console.log(page.selectorText);
+        const rule = (sel) => { sheet.insertRule(sel + ' { }', 0); const r = sheet.cssRules[0]; return r.selectorText; };
+        console.log(rule('a:after'), rule('p:first-line'));
+        document.adoptedStyleSheets = [];
+        try { document.adoptedStyleSheets.push(sheet); console.log('pushed'); } catch (e) { console.log(e.name); }
+        "#,
+    );
+    assert_eq!(out, vec!["color,width true @page :left { } @font-face { }", "named:first", "named:first", "a::after p::first-line", "NotAllowedError"]);
+}
+
+#[test]
+fn typed_om_color_values() {
+    let out = logs_of(
+        "<html><body></body></html>",
+        r#"
+        const c = new CSSRGB(0.5, CSS.number(73), CSS.percent(91));
+        console.log(c.r.value, c.r.unit, c.g.unit, c.alpha.value, c.alpha.unit, c instanceof CSSColorValue, c.constructor.name);
+        let err = [];
+        for (const f of [() => new CSSRGB(CSS.deg(1), 0, 0), () => new CSSHSL(CSS.deg(0), CSS.number(1), 0), () => new CSSLab(CSS.px(1), 0, 0)]) {
+          try { f(); err.push('none'); } catch (e) { err.push(e.name); }
+        }
+        console.log(err.join(','));
+        const h = new CSSHSL(180, 0.5, 0.5);
+        console.log(h.h.value, h.h.unit, h.s.value);
+        const p = CSSColorValue.parse('hsl(195, 100%, 50%)');
+        console.log(p.constructor.name, p.h.value, p.h.unit, p.s.value);
+        "#,
+    );
+    assert_eq!(out, vec!["50 percent number 100 percent true CSSRGB", "SyntaxError,SyntaxError,SyntaxError", "180 deg 50", "CSSHSL 195 deg 100"]);
 }

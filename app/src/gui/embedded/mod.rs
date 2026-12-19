@@ -263,6 +263,12 @@ fn frame_view(frame: &RemoteFrame, scale: f32) -> Option<ViewSize> {
 }
 
 impl Tree {
+    /// Is any cross-site child frame known? (The GPU compositor leaves the
+    /// page to the CPU then: the children are found by marker pixels.)
+    pub(in crate::gui) fn has_nodes(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
     /// The session driver can verify process separation without exposing
     /// any child DOM, storage, request URL or pixels to the parent document.
     pub(super) fn live_frames(&self) -> impl Iterator<Item = (&ContentHandle, bool)> {
@@ -799,6 +805,16 @@ impl Tree {
             }
             FromContent::VideoReady => {}
             FromContent::State(state) => doc.state = state,
+            FromContent::TouchAck { seq, prevented, touch_action } => {
+                // Only the document that took the finger can answer for it.
+                #[cfg(target_os = "android")]
+                if active && self.accepts_touch_ack(Some(sender)) {
+                    app.touch_ack(seq, prevented, touch_action);
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = (seq, prevented, touch_action);
+                return;
+            }
             FromContent::SelectDropdown { node, options, rect } if active => {
                 self.open_select(app, sender, node, options, rect);
             }

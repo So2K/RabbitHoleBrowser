@@ -269,6 +269,9 @@ struct OpenRequest {
     refreshed: bool,
     awaiting: Option<BTreeSet<Ticket>>,
     blocked: bool,
+    /// Every connection was told about the change and one stayed open: the
+    /// request reports `blocked` even if that connection closes before the next poll.
+    blocked_due: bool,
     upgrade_connection: Option<Ticket>,
 }
 
@@ -533,11 +536,13 @@ pub(crate) fn deliver_notices(realm: &mut Realm) -> bool {
         realm.run_jobs();
         let Notice::VersionChange { name, request, connection, .. } = notice else { continue; };
         let mut registry = registry.0.lock().unwrap();
-        if let Some(request) = registry.databases.get_mut(&(origin.clone(), name))
-            .and_then(|db| db.opens.front_mut()).filter(|op| op.id == request)
-        {
-            if let Some(awaiting) = &mut request.awaiting {
-                awaiting.remove(&connection);
+        if let Some(db) = registry.databases.get_mut(&(origin.clone(), name)) {
+            let still_open = !db.connections.is_empty();
+            if let Some(request) = db.opens.front_mut().filter(|op| op.id == request) {
+                if let Some(awaiting) = &mut request.awaiting {
+                    awaiting.remove(&connection);
+                    if awaiting.is_empty() && still_open { request.blocked_due = true; }
+                }
             }
         }
     }
@@ -625,6 +630,10 @@ fn poll_connection(registry: &mut Registry, key: &(String, String), owner: Ticke
     }
 
     let new_version = (!op.deleting).then_some(version);
+    if op.blocked_due && !op.blocked {
+        op.blocked = true;
+        return ConnectionState::Blocked(old, new_version);
+    }
     if !db.connections.is_empty() {
         if op.awaiting.is_none() {
             op.awaiting = Some(db.connections.keys().copied().collect());
@@ -760,7 +769,7 @@ pub(crate) fn operation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult
             let version = (ticket != 0).then_some(ticket);
             let deleting = matches!(arg(args, 3).v(), V::Bool(true));
             state.databases.entry(key).or_default().opens.push_back(OpenRequest {
-                id, owner, version, deleting, refreshed: false, awaiting: None, blocked: false, upgrade_connection: None,
+                id, owner, version, deleting, refreshed: false, awaiting: None, blocked: false, blocked_due: false, upgrade_connection: None,
             });
             Ok(number(id))
         }

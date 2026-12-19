@@ -70,6 +70,16 @@ impl Fixture {
         build_display_list(&t, &ctx)
     }
 
+    /// The display list with the elements `ids` promoted to animated runs.
+    fn display_list_promoting(&self, ids: &[&str]) -> crate::DisplayList {
+        let images = HashMap::new();
+        let bgs = HashMap::new();
+        let ctx = self.ctx(&images, &bgs);
+        let t = layout(&ctx);
+        let promoted: std::collections::HashSet<_> = ids.iter().map(|i| self.doc.element_by_id(i).unwrap()).collect();
+        crate::build_display_list_promoting(&t, &ctx, None, None, &promoted)
+    }
+
     fn find<'t>(&self, tree: &'t LayoutTree, tag: &str) -> Vec<&'t LayoutBox> {
         let mut out = Vec::new();
         fn walk<'t>(b: &'t LayoutBox, doc: &Document, tag: &str, out: &mut Vec<&'t LayoutBox>) {
@@ -402,6 +412,65 @@ fn overflow_clip_propagates_visible_axis_scrollable_overflow() {
         let tree = fx.layout();
         assert_eq!((tree.width, tree.height), expected, "{overflow}");
     }
+}
+
+#[test]
+fn scrollable_overflow_counts_child_margins_but_not_nested_ones() {
+    // A flex item's margin counts once: the margin of the box inside it
+    // does not add to the scroll container's overflow again.
+    let fx = Fixture::new(
+        "<div id=s><div id=a><div id=b></div></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:200px} #a{height:20px;margin:20px 10px;min-width:20px} #b{height:20px;margin:20px 10px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.rect.h, scroller.scroll_height), (60.0, 60.0));
+    // A negative margin never shrinks the border box's contribution.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{overflow:hidden;width:80px;height:80px;display:flow-root} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_width, scroller.scroll_height), (200.0, 200.0));
+}
+
+#[test]
+fn scrollable_overflow_ends_at_the_margin_of_a_descendant_in_the_same_formatting_context() {
+    let mut fx = Fixture::new(
+        "<div id=s><div id=r><div id=f></div><p></div></div>",
+        "html,body{margin:0} #s{font-size:100px;overflow:hidden;height:200px} div{height:200px} #r>p{height:1px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!(scroller.scroll_height, 401.0, "{}", tree.dump());
+    // (Also once scrolled: the measure is repeated with the contents moved.)
+    let node = scroller.node.unwrap();
+    fx.scrolls.insert(node, (0.0, 200.0));
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    assert_eq!((scroller.scroll_height, scroller.scroll_offset.1), (401.0, 200.0), "{}", tree.dump());
+}
+
+#[test]
+fn turned_flex_items_overflowing_towards_the_far_origin_side_are_cut() {
+    // The scroll origin is at the right edge (reversed in a vertical, rtl
+    // flex container): what overflows to the right is not scrollable.
+    let fx = Fixture::new(
+        "<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{display:flex;overflow:hidden;width:80px;height:80px;writing-mode:vertical-lr;direction:rtl;flex-direction:column-reverse} #i{margin:-100px;width:300px;height:300px}",
+    );
+    let tree = fx.layout();
+    let scroller = fx.find(&tree, "div")[0];
+    let area = crate::scrolling_area(scroller);
+    assert_eq!(scroller.scroll_width.max(area.0), area.0, "{}", tree.dump());
+}
+
+#[test]
+fn document_width_is_not_capped_to_a_multiple_of_the_viewport() {
+    let fx = Fixture::new("<div id=wide></div>", "html,body{margin:0} #wide{width:9000px;height:10px}");
+    let tree = fx.layout();
+    assert!(tree.width >= 9000.0, "width={}", tree.width);
 }
 
 #[test]
@@ -2717,5 +2786,151 @@ fn raster_fonts_paint_like_the_context_from_four_threads() {
         eprintln!("scale {scale}: context band vs context whole page: {band_diff} px");
         // Something was drawn.
         assert!(full.iter().any(|&p| p != 0x00ff_ffff && p != 0xffff_ffff));
+    }
+}
+
+const ANIMATED_CSS: &str = "body{margin:0} #above{height:30px;background:blue} #a{position:relative;width:50px;height:50px;background:red;transform:translateX(10px);opacity:.5} #below{position:relative;z-index:2;height:30px;background:green}";
+
+#[test]
+fn promoted_elements_are_recorded_as_animated_runs() {
+    let fx = Fixture::new("<div id=above></div><div id=a></div><div id=below></div>", ANIMATED_CSS);
+    let plain = fx.display_list();
+    assert!(plain.animated.is_empty());
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated.len(), 1);
+    let run = list.animated[0];
+    assert_eq!(run.node, fx.doc.element_by_id("a").unwrap());
+    assert_eq!(run.start, run.transform);
+    assert!(matches!(list.items[run.start], DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 0.0])));
+    assert!(matches!(list.items[run.end - 1], DisplayItem::PopTransform));
+    assert!(matches!(list.items[run.layer], DisplayItem::PushLayer(_)));
+    assert_eq!(run.values(&list.items), Some(([1.0, 0.0, 0.0, 1.0, 10.0, 0.0], 0.5)));
+    // The neutral painting has no transform and full opacity.
+    let neutral = run.neutral_items(&list.items);
+    assert!(matches!(neutral[0], DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+    assert!(matches!(neutral[run.pop_layer - run.start], DisplayItem::PopLayer(o) if o == 1.0));
+    assert_eq!(neutral.len(), run.end - run.start);
+}
+
+#[test]
+fn promoted_elements_keep_their_shape_at_identity_and_full_opacity() {
+    let css = "body{margin:0} #a{position:relative;width:50px;height:50px;background:red}";
+    let fx = Fixture::new("<div id=a></div>", css);
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated.len(), 1, "no transform and opacity 1 still make a run");
+    assert_eq!(list.animated[0].values(&list.items), Some(([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0)));
+    // Fully transparent: still painted (and hit-testable) inside its group.
+    let fx = Fixture::new("<div id=a></div>", &format!("{css} #a{{opacity:0}}"));
+    let list = fx.display_list_promoting(&["a"]);
+    assert_eq!(list.animated[0].values(&list.items).map(|v| v.1), Some(0.0));
+    assert!(fx.display_list().items.len() < list.items.len());
+}
+
+#[test]
+fn only_simple_elements_are_promoted() {
+    for extra in ["filter:blur(2px)", "mix-blend-mode:multiply", "clip-path:circle(20px)", "backdrop-filter:blur(2px)", "position:sticky;top:0"] {
+        let fx = Fixture::new("<div id=a></div>", &format!("body{{margin:0}} #a{{width:50px;height:50px;background:red;{extra}}}"));
+        assert!(fx.display_list_promoting(&["a"]).animated.is_empty(), "{extra}");
+    }
+}
+
+#[test]
+fn promoted_elements_inside_clips_groups_and_fixed_boxes_are_not_layers() {
+    // Only an element outside every clip, group, transform and fixed box can be a layer
+    // of its own: the others are painted with their ancestors, values and all.
+    for (name, html, css) in [
+        ("clip", "<div id=w><div id=a></div></div>", "body{margin:0} #w{overflow:hidden;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("group", "<div id=w><div id=a></div></div>", "body{margin:0} #w{opacity:.5;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("transform", "<div id=w><div id=a></div></div>", "body{margin:0} #w{transform:translateX(5px);width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+        ("fixed", "<div id=w><div id=a></div></div>", "body{margin:0} #w{position:fixed;top:0;width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}"),
+    ] {
+        let fx = Fixture::new(html, css);
+        let list = fx.display_list_promoting(&["a"]);
+        assert!(list.animated.is_empty(), "{name}: {:?}", list.animated);
+    }
+    // The same element in the page's own flow is one.
+    let fx = Fixture::new("<div id=w><div id=a></div></div>", "body{margin:0} #w{width:200px;height:100px} #a{position:relative;z-index:1;width:50px;height:50px;background:red}");
+    assert_eq!(fx.display_list_promoting(&["a"]).animated.len(), 1);
+}
+
+#[test]
+fn layer_plan_gives_an_animated_run_its_own_layer() {
+    use crate::LayerKind::{Animated, Scroll};
+    let fx = Fixture::new("<div id=above></div><div id=a></div><div id=below></div>", ANIMATED_CSS);
+    let list = fx.display_list_promoting(&["a"]);
+    let plan = list.layer_plan().unwrap();
+    assert_eq!(layer_kinds(&plan), [Animated(0), Scroll]);
+    let run = list.animated[0];
+    assert_eq!(plan.base, run.start);
+    assert_eq!(plan.layers[0].1, run.start..run.end);
+    assert_eq!(plan.layers[1].1.end, list.items.len());
+    assert!(list.plan_is_scroll_independent(&plan));
+    // Without promotion there is nothing to split.
+    assert_eq!(fx.display_list().layer_plan(), Err("no-layers"));
+}
+
+#[test]
+fn animation_only_changes_are_recognized() {
+    let html = "<div id=above></div><div id=a></div><div id=below></div>";
+    let before = Fixture::new(html, ANIMATED_CSS).display_list_promoting(&["a"]);
+    let moved = ANIMATED_CSS.replace("translateX(10px)", "translateX(40px) rotate(3deg)").replace("opacity:.5", "opacity:.25");
+    let after = Fixture::new(html, &moved).display_list_promoting(&["a"]);
+    assert!(after.same_but_animation(&before));
+    assert!(before.same_but_animation(&before));
+    // Anything else differs: another color, size or a changed shape.
+    let recolored = ANIMATED_CSS.replace("background:green", "background:black");
+    assert!(!Fixture::new(html, &recolored).display_list_promoting(&["a"]).same_but_animation(&before));
+    let taller = ANIMATED_CSS.replace("width:50px;height:50px", "width:50px;height:60px");
+    assert!(!Fixture::new(html, &taller).display_list_promoting(&["a"]).same_but_animation(&before));
+    let unpromoted = Fixture::new(html, ANIMATED_CSS).display_list();
+    assert!(!unpromoted.same_but_animation(&before));
+}
+
+#[test]
+fn scroll_independent_plans_exclude_nested_fixed_and_backdrops() {
+    // A fixed header and a sticky heading are layers: the base does not move.
+    let fx = Fixture::new("<header></header><section><h2>S</h2></section><main></main>",
+        "body{margin:0} header{position:fixed;top:0;width:100%;height:20px} section{height:500px} h2{position:sticky;top:0;height:20px;margin:0} main{height:2000px}");
+    let list = fx.display_list();
+    let plan = list.layer_plan().unwrap();
+    assert!(list.plan_is_scroll_independent(&plan));
+    // A fixed layer that blends with the page keeps a snapshot of it.
+    let fx = Fixture::new("<main></main><header></header>",
+        "body{margin:0} main{height:2000px} header{position:fixed;top:0;width:100%;height:20px;backdrop-filter:blur(4px)}");
+    let list = fx.display_list();
+    let plan = list.layer_plan().unwrap();
+    assert!(!list.plan_is_scroll_independent(&plan));
+}
+
+#[test]
+fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
+    let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima";
+    let last_line = |wrap: &str, width: u32| {
+        let fx = Fixture::new(&format!("<div style='width:{width}px;text-wrap:{wrap}'>{words}</div>"), "");
+        let tree = fx.layout();
+        let div = &fx.find(&tree, "div")[0];
+        let lines: Vec<String> = div
+            .lines
+            .iter()
+            .map(|l| l.fragments.iter().filter_map(|f| match &f.kind { FragmentKind::Text { text, .. } => Some(text.to_string()), _ => None }).collect::<String>())
+            .collect();
+        assert_eq!(lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" "), words);
+        (lines.len(), lines.last().cloned().unwrap_or_default())
+    };
+    let mut lifted = false;
+    for width in (150..420).step_by(6) {
+        let (plain_lines, plain_last) = last_line("wrap", width);
+        if plain_lines < 2 || plain_last.trim().contains(' ') {
+            continue;
+        }
+        let (pretty_lines, pretty_last) = last_line("pretty", width);
+        assert_eq!(pretty_lines, plain_lines, "width {width}");
+        // (Only a word of at most a third of the width counts as an orphan.)
+        lifted |= pretty_last.trim().contains(' ');
+    }
+    assert!(lifted, "no width produced a lone last word");
+    // The other values keep the plain layout.
+    for width in (150..420).step_by(6) {
+        assert_eq!(last_line("wrap", width), last_line("stable", width));
     }
 }

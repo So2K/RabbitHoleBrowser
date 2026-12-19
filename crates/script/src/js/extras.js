@@ -109,6 +109,12 @@
     tag(CSSStyleProperties, 'CSSStyleProperties');
     acc(CSSStyleProperties, 'cssFloat', function () { return this.getPropertyValue('float'); }, function (v) { this.setProperty('float', v); });
     define('CSSStyleProperties', CSSStyleProperties);
+    if (!Object.prototype.hasOwnProperty.call(CSD.prototype, Symbol.iterator)) {
+      Object.defineProperty(CSD.prototype, Symbol.iterator, {
+        value: function values() { const out = []; for (let i = 0, n = this.length; i < n; i++) out.push(this.item(i)); return out[Symbol.iterator](); },
+        writable: true, configurable: true,
+      });
+    }
     class CSSPageDescriptors extends CSD { constructor() { super(); ILLEGAL(); } }
     Object.defineProperty(CSSPageDescriptors, 'name', { value: 'CSSPageDescriptors' });
     tag(CSSPageDescriptors, 'CSSPageDescriptors');

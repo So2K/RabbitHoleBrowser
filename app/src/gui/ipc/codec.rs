@@ -42,7 +42,7 @@ use rabbithole_engine::{Modifiers, Viewport};
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
 use crate::autocookies::{ConsentMode, ConsentPolicy, ConsentEvent, SiteRule};
 use crate::gui::browsing_context::BlankOrigin;
-use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, ViewSize};
+use crate::gui::content::{ContentSettings, DomRow, Frame, FromContent, KeyInput, NodeDetails, PageState, Pixels, ToContent, TouchPhase, ViewSize};
 use crate::gui::shortcut::{IconCandidate, PageLinks};
 
 #[cfg(any(test, target_os = "android"))]
@@ -238,6 +238,8 @@ impl Encode for Request {
         self.referrer_policy.encode(w);
         self.cache.encode(w);
         self.priority.encode(w);
+        self.user_activation.encode(w);
+        self.opaque_client.encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -263,9 +265,13 @@ impl Decode for Request {
             referrer_policy: ReferrerPolicy::decode(r)?,
             cache: CacheMode::decode(r)?,
             priority: Option::<Priority>::decode(r)?,
+            user_activation: bool::decode(r)?,
+            opaque_client: bool::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
             cancel: None,
+            metadata_dest: None,
+            metadata_mode: None,
         };
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate
@@ -549,6 +555,8 @@ impl Encode for PageState {
         self.focus_control.encode(w);
         self.wheel_listeners.encode(w);
         self.wheel_blocking.encode(w);
+        self.touch_blocking.encode(w);
+        self.touch_listeners.encode(w);
         self.scroll_lock_x.encode(w);
         self.scroll_lock_y.encode(w);
         self.has_selection.encode(w);
@@ -569,6 +577,8 @@ impl Decode for PageState {
             focus_control: Option::decode(r)?,
             wheel_listeners: bool::decode(r)?,
             wheel_blocking: bool::decode(r)?,
+            touch_blocking: bool::decode(r)?,
+            touch_listeners: bool::decode(r)?,
             scroll_lock_x: bool::decode(r)?,
             scroll_lock_y: bool::decode(r)?,
             has_selection: bool::decode(r)?,
@@ -898,7 +908,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
 
 // ------------------------------------------------------------------- tiles
 
-use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
+use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerProps, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
 
 /// What a tile is on the wire: nothing new (the browser holds this
 /// generation), one colour, or a slot of a tile buffer the browser granted.
@@ -919,7 +929,7 @@ pub struct WireTile {
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
 const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1;
 /// Bytes a layer takes on the wire.
-const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1;
+const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1;
 
 /// Write the tile part of a tile frame: the layer tree and one entry per tile.
 pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
@@ -928,11 +938,19 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
     w.len(tree.layers.len());
     for l in &tree.layers {
         w.bytes(&l.id.to_le_bytes());
-        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3 });
+        w.u8(match l.kind { TileLayerKind::Base => 0, TileLayerKind::Fixed => 1, TileLayerKind::Sticky => 2, TileLayerKind::Scroller => 3, TileLayerKind::Animated => 4 });
         l.origin_dev.encode(w);
         l.size_dev.encode(w);
         l.offset_dev.encode(w);
         l.opaque.encode(w);
+        match &l.props {
+            None => w.u8(0),
+            Some(p) => {
+                w.u8(1);
+                for v in p.transform { v.encode(w); }
+                p.opacity.encode(w);
+            }
+        }
         match &l.sticky {
             None => w.u8(0),
             Some(a) => {
@@ -977,9 +995,19 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             1 => TileLayerKind::Fixed,
             2 => TileLayerKind::Sticky,
             3 => TileLayerKind::Scroller,
+            4 => TileLayerKind::Animated,
             t => return Err(WireError::Tag("TileLayerKind", t as u32)),
         };
         let (origin_dev, size_dev, offset_dev, opaque) = (<(i32, i32)>::decode(r)?, <(u32, u32)>::decode(r)?, <(i32, i32)>::decode(r)?, bool::decode(r)?);
+        let props = match r.u8()? {
+            0 => None,
+            1 => {
+                let mut transform = [0.0f32; 6];
+                for v in &mut transform { *v = f32::decode(r)?; }
+                Some(LayerProps { transform, opacity: f32::decode(r)? })
+            }
+            t => return Err(WireError::Tag("LayerProps", t as u32)),
+        };
         let sticky = match r.u8()? {
             0 => None,
             1 => {
@@ -989,7 +1017,7 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             }
             t => return Err(WireError::Tag("StickyAnchor", t as u32)),
         };
-        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky });
+        layers.push(LayerInfo { id, kind, origin_dev, size_dev, offset_dev, opaque, sticky, props });
     }
     let tree = LayerTree { layers, scale, background };
     if !tree_valid(&tree) { return Err(WireError::Invalid("tile layer tree")); }
@@ -1304,9 +1332,28 @@ impl Encode for ToContent {
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
+            ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => {
+                w.tag(43);
+                seq.encode(w);
+                w.tag(match phase {
+                    TouchPhase::Start => 0,
+                    TouchPhase::Move => 1,
+                    TouchPhase::End => 2,
+                    TouchPhase::Cancel => 3,
+                });
+                id.encode(w);
+                x.encode(w);
+                y.encode(w);
+                mods.encode(w);
+                cancelable.encode(w);
+            }
+            ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
+            ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
+            #[cfg(test)]
+            ToContent::TestTouchCompat => w.tag(253),
             #[cfg(test)]
             ToContent::TestVideoFrame { .. } => w.tag(254),
         }
@@ -1391,6 +1438,23 @@ impl Decode for ToContent {
             },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             42 => ToContent::Throttle(bool::decode(r)?),
+            43 => ToContent::Touch {
+                seq: u32::decode(r)?,
+                phase: match r.tag()? {
+                    0 => TouchPhase::Start,
+                    1 => TouchPhase::Move,
+                    2 => TouchPhase::End,
+                    3 => TouchPhase::Cancel,
+                    t => return Err(WireError::Tag("TouchPhase", t)),
+                },
+                id: u32::decode(r)?,
+                x: f32::decode(r)?,
+                y: f32::decode(r)?,
+                mods: Modifiers::decode(r)?,
+                cancelable: bool::decode(r)?,
+            },
+            44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
+            45 => ToContent::Compositor(bool::decode(r)?),
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1438,6 +1502,17 @@ impl Encode for FromContent {
             FromContent::Consent(event) => { w.tag(32); event.encode(w); }
             FromContent::Crashed(text) => { w.tag(33); text.encode(w); }
             FromContent::PressRejected => w.tag(37),
+            FromContent::TouchAck { seq, prevented, touch_action } => { w.tag(38); seq.encode(w); prevented.encode(w); touch_action.encode(w); }
+            FromContent::LayerProps { seq, props } => {
+                w.tag(39);
+                seq.encode(w);
+                w.len(props.len());
+                for (layer, p) in props {
+                    layer.encode(w);
+                    for v in p.transform { v.encode(w); }
+                    p.opacity.encode(w);
+                }
+            }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
@@ -1493,6 +1568,22 @@ impl FromContent {
             32 => FromContent::Consent(ConsentEvent::decode(r)?),
             33 => FromContent::Crashed(String::decode(r)?),
             37 => FromContent::PressRejected,
+            38 => FromContent::TouchAck { seq: u32::decode(r)?, prevented: bool::decode(r)?, touch_action: u8::decode(r)? },
+            39 => {
+                let seq = u64::decode(r)?;
+                let n = r.len(2 + 7 * 4)?;
+                if n > MAX_LAYERS { return Err(WireError::Invalid("layer props count")); }
+                let mut props = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let layer = u16::decode(r)?;
+                    let mut transform = [0.0f32; 6];
+                    for v in &mut transform { *v = f32::decode(r)?; }
+                    let p = LayerProps { transform, opacity: f32::decode(r)? };
+                    if !p.valid() { return Err(WireError::Invalid("layer props")); }
+                    props.push((layer, p));
+                }
+                FromContent::LayerProps { seq, props }
+            }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
@@ -1557,11 +1648,14 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
+            T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
+            T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
+            #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 43 } else { 40 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 46 } else { 43 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1578,11 +1672,12 @@ mod tests {
             F::ShortcutLinks(_) => 34,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
-            F::PressRejected => 37,
+            F::PressRejected => 37, F::TouchAck { .. } => 38,
+            F::LayerProps { .. } => 39,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 38 } else { 36 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 40 } else { 38 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1636,6 +1731,9 @@ mod tests {
             T::RemoteMessage { message: remote_message(), origin: "https://parent.test".into() },
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             T::Throttle(true),
+            T::Touch { seq: 7, phase: TouchPhase::Start, id: 2, x: 1.5, y: 2.5, mods: mods(), cancelable: true },
+            T::TouchPointerCancel { id: 2, mods: mods() },
+            T::Compositor(true),
         ]
     }
 
@@ -1699,7 +1797,7 @@ mod tests {
                 editing: true, key_listeners: false, focused: true,
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 focus_control: Some((7, Rect::new(1.0, 3.0, 64.0, 16.0))),
-                wheel_listeners: true, wheel_blocking: false, scroll_lock_x: true, scroll_lock_y: false,
+                wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
             }),
@@ -1739,6 +1837,8 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,
+            F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
+            F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
         ]
     }
 
@@ -1778,6 +1878,15 @@ mod tests {
         assert_eq!(to, (0..TO_COUNT).collect::<Vec<_>>());
         let from: Vec<usize> = from_samples().iter().map(from_index).collect();
         assert_eq!(from, (0..FROM_COUNT).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_touch_phase_round_trips() {
+        for (seq, phase) in [(8, TouchPhase::Move), (9, TouchPhase::End), (10, TouchPhase::Cancel)] {
+            let m = ToContent::Touch { seq, phase, id: 2, x: 3.0, y: -4.0, mods: mods(), cancelable: seq == 8 };
+            let back: ToContent = from_bytes(&to_bytes(&m)).unwrap();
+            assert_eq!(format!("{m:?}"), format!("{back:?}"));
+        }
     }
 
     #[test]
@@ -2169,10 +2278,40 @@ mod tests {
     }
 
     #[test]
+    fn animated_layers_carry_their_properties_and_hostile_ones_are_refused() {
+        use crate::gui::content::tiles::{LayerInfo, LayerProps, LayerTree, TileLayerKind};
+        let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+        let anim = |id: u16, props: Option<LayerProps>| LayerInfo { id, kind: TileLayerKind::Animated, origin_dev: (0, 256), size_dev: (300, 300), offset_dev: (0, 0), opaque: false, sticky: None, props };
+        let p = LayerProps { transform: [0.5, 0.25, -0.25, 0.5, 31.5, -8.0], opacity: 0.4 };
+        let tree = LayerTree { layers: vec![base.clone(), anim(1, Some(p)), anim(2, Some(LayerProps::IDENTITY))], scale: 2.0, background: Color::WHITE };
+        let mut w = Writer::new();
+        encode_tiles(&tree, &[], &mut w);
+        let (t2, _) = decode_tiles(&mut Reader::new(&w.buf)).unwrap();
+        assert_eq!(t2, tree);
+        let refuse = |layers: Vec<LayerInfo>, what: &str| {
+            let mut w = Writer::new();
+            encode_tiles(&LayerTree { layers, scale: 2.0, background: Color::WHITE }, &[], &mut w);
+            assert!(decode_tiles(&mut Reader::new(&w.buf)).is_err(), "{what}");
+        };
+        refuse(vec![base.clone(), anim(1, None)], "an animated layer without properties");
+        let mut plain = anim(1, Some(p));
+        plain.kind = TileLayerKind::Scroller;
+        refuse(vec![base.clone(), plain], "properties on a layer that is not animated");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 }))], "not a number");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 1e12, 0.0], opacity: 1.0 }))], "out of range");
+        refuse(vec![base.clone(), anim(1, Some(LayerProps { transform: LayerProps::IDENTITY.transform, opacity: 1.5 }))], "opacity out of range");
+        // A property message with a hostile number is refused too.
+        let msg = |props: Vec<(u16, LayerProps)>| { let mut w = Writer::new(); FromContent::LayerProps { seq: 1, props }.encode(&mut w); w.buf };
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, p)]))).is_ok());
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: [1.0, 0.0, 0.0, 1.0, f32::INFINITY, 0.0], opacity: 1.0 })]))).is_err());
+        assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: LayerProps::IDENTITY.transform, opacity: -0.1 })]))).is_err());
+    }
+
+    #[test]
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
         let tree = LayerTree {
-            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None }],
+            layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (-5, 300), size_dev: (700, 600), offset_dev: (0, 0), opaque: true, sticky: None, props: None }],
             scale: 2.625,
             background: Color::rgb(1, 2, 3),
         };

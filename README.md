@@ -11,6 +11,8 @@ agents, and as an Android app.
 
 [Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
 
+[See how it renders compared with Chrome](#rendering-compared-with-chrome).
+
 ![RabbitHole 0.2.69 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
@@ -140,13 +142,13 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.76)
+## Status (v0.2.77)
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
 | 1. Engines and web compatibility | HTML, CSS, layout, JS, Wasm, web APIs | Mostly done | Conformance suites at the levels below and the smoke-site list usable; remaining work is long-tail |
 | 2. Usability | Android app and mobile UI, memory use, media, optional ad blocking | In progress | Daily browsing of the smoke sites on both test phones without crashes or memory kills |
-| 3. GPU compositing | GPU composition of scroll, layers and animations | Design written, milestone 1 in progress (behind a flag, off by default) | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
+| 3. GPU compositing | GPU composition of scroll, layers and animations | Milestone 1 done: tiles painted by the CPU and composed on the GPU, on by default on Android; desktop presenter off by default. GPU rasterization not started | Scrolling and transform/opacity animations composited on the GPU on desktop and Android, pixel-identical to the software path, with measured gains; software fallback always available |
 | 4. Multiprocess and sandboxing | Renderer processes, site isolation, OS sandboxes | Default on Linux, macOS and Windows x64 MSVC (`RH_MULTIPROCESS=0` selects threads). Android uses isolated services by default in this tree | Site-isolated renderer processes with an OS sandbox on each desktop platform and Android |
 | 5. Optimizing JIT and JIT hardening | Optimizing tier, constant blinding, W^X audit, fuzzing | Baseline hardening in progress. Optimizing tier planned | Measured Speedometer speedups over the baseline JIT, plus hardening |
 | 6. Embeddable engine | Public API of the engine | Not started | A stable Rust API to embed the engine in other applications |
@@ -193,6 +195,64 @@ The complete earlier table and historical figures are in
 [tools/metrics/README.md](tools/metrics/README.md). The built-in `about:home`
 page shows the compiled version and the latest dated results from the
 committed records.
+
+## Rendering compared with Chrome
+
+Four public pages, from easiest to hardest to render, captured above the fold
+in Google Chrome and in RabbitHole at the same viewport. The pairs show
+rendering capability, not speed: RabbitHole was given 25 s after load and
+Chrome a 30 s virtual-time budget, so images, fonts and late scripts had
+settled in both. Pages are live and change over time; the captures are single
+snapshots, not a conformance measure.
+
+Conditions: 2026-12-18, RabbitHole 0.2.76 (`d6eddede`) and Chrome 158.0.8127.108
+headless on Windows 11 x64, viewport 1280 × 800, device scale 1, same
+desktop Chrome user agent, from a network in Spain. Chrome was set to Spanish
+only for the Amazon capture, because RabbitHole receives a Spanish page there.
+Images are palette-reduced PNGs.
+
+**1. Wikipedia, article "Rabbit"** (static HTML, server-rendered, large CSS)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Wikipedia in Chrome](docs/images/compare/wikipedia-chrome.png) | ![Wikipedia in RabbitHole](docs/images/compare/wikipedia-rabbithole.png) |
+
+Layout, text, infobox and photograph match, including the fundraising banner
+that both browsers receive. Differences: several small icons in the header
+and tab row (menu, language, bookmark, overflow) are missing or replaced by
+placeholder marks, and some lines wrap at different words.
+
+**2. GitHub, repository rust-lang/rust** (server-rendered with a scripted shell)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![GitHub in Chrome](docs/images/compare/github-chrome.png) | ![GitHub in RabbitHole](docs/images/compare/github-rabbithole.png) |
+
+Header, tabs, file list, sidebar and icons match. Only text anti-aliasing and
+a few truncation points differ.
+
+**3. Apple, home page** (large responsive layout, web fonts, SVG, CSS animation)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Apple in Chrome](docs/images/compare/apple-chrome.png) | ![Apple in RabbitHole](docs/images/compare/apple-rabbithole.png) |
+
+Navigation, artwork and typography match. Differences: the hero background is
+light pink in Chrome and light grey in RabbitHole, and the icons in the
+country selector at the top render as empty boxes in RabbitHole.
+
+**4. Amazon, home page** (script-built carousel, many images, dense cards)
+
+| Chrome | RabbitHole |
+|---|---|
+| ![Amazon in Chrome](docs/images/compare/amazon-chrome.png) | ![Amazon in RabbitHole](docs/images/compare/amazon-rabbithole.png) |
+
+Header, search bar, delivery notice, carousel and product cards render in the
+same positions. Text uses slightly different fonts and spacing; the area below
+the fold was not compared.
+
+YouTube and a news front page were tried first and replaced: both show a
+cookie-consent wall in this region, which hides the page in both browsers.
 
 ## Known limitations
 
@@ -283,8 +343,12 @@ Keyboard shortcuts, all CLI commands and the MCP tool list are in
 - **Performance overlay.** Settings has a switch, off by default, that shows
   the memory, CPU and frame rate of the browser and each renderer over the
   page. See [diagnostics](docs/diagnostics.md).
-- **Touch scrolling.** A fling coasts longer, and menus and sheets glide
-  instead of stopping at once.
+- **Touch input.** Pages get touch and pointer events, so drag and swipe
+  gestures work (sliders, carousels, canvas drawing); `touch-action` decides
+  between the page and scrolling. A fling coasts longer, and menus and sheets
+  glide instead of stopping at once.
+- **GPU composition on Android.** On by default; the "GPU compositing" switch
+  in Settings turns it off.
 
 ## Dependencies
 

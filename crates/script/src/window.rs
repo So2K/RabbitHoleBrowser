@@ -476,19 +476,26 @@ fn nav_vendor(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
 /// Bytes of beacons still in flight, against the keepalive quota.
 const BEACON_QUOTA: usize = 64 * 1024;
 rabbithole_tls::thread_local! {
-    static BEACONS: std::cell::RefCell<Vec<(std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BEACONS: std::cell::RefCell<Vec<(u64, std::sync::mpsc::Receiver<Result<rabbithole_net::Response, String>>, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `navigator.sendBeacon(url, data)`: queue a credentialed keepalive POST
 /// in the background. Returns false when the body exceeds what is left of
-/// the 64 KiB keepalive quota shared by beacons still in flight.
+/// the 64 KiB keepalive quota shared by the frame's beacons still in flight.
 fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if args.is_empty() {
+        return Err(realm.throw_type_error("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present."));
+    }
     let url = arg_str(realm, args, 0)?;
     let Some(u) = resolve_url(&url) else {
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Invalid URL '{url}'")));
     };
     if !u.is_http() {
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S), not '{url}'")));
+    }
+    // connect-src governs beacons; a blocked one is reported and refused.
+    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+        return Ok(Value::Bool(false));
     }
     let data = arg(args, 1);
     let (bytes, content_type) = if data.is_undefined() || data.is_null() {
@@ -497,10 +504,11 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         crate::fetch::body_bytes_from_value(realm, &data)?
     };
     let size = bytes.len();
+    let frame = with_env(|env| env.frame_id());
     let in_flight = BEACONS.with(|b| {
         let mut b = b.borrow_mut();
-        b.retain(|(rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-        b.iter().map(|(_, n)| n).sum::<usize>()
+        b.retain(|(_, rx, _)| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        b.iter().filter(|(f, _, _)| *f == frame).map(|(_, _, n)| n).sum::<usize>()
     });
     if size > BEACON_QUOTA.saturating_sub(in_flight) {
         return Ok(Value::Bool(false));
@@ -519,7 +527,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
     let req = req.with_dest(rabbithole_net::Destination::Empty).with_referer(referrer_source(referer)).with_referrer_policy(policy).with_mode(mode, rabbithole_net::CredentialsMode::Include);
     match with_env(|env| env.fetch_background(req.clone())) {
-        Some(rx) => BEACONS.with(|b| b.borrow_mut().push((rx, size))),
+        Some(rx) => BEACONS.with(|b| b.borrow_mut().push((frame, rx, size))),
         // Environments without background requests (tests, embedders).
         None => {
             let _ = with_env(|env| env.fetch(req));
@@ -541,7 +549,29 @@ fn resolved_empty_string(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResu
 }
 
 fn nav_languages(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(realm.new_array_value(vec![Value::str("en-US"), Value::str("en")]))
+    let tags = accepted_languages().into_iter().map(|t| Value::str(&t)).collect();
+    Ok(realm.new_array_value(tags))
+}
+
+fn nav_language(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::str(&accepted_languages()[0]))
+}
+
+/// The language tags of the `Accept-Language` the page's requests carry,
+/// in order and without weights (never empty).
+fn accepted_languages() -> Vec<String> {
+    let header = with_env(|env| env.accept_language());
+    let mut tags: Vec<String> = header
+        .split(',')
+        .filter_map(|part| {
+            let tag = part.split(';').next()?.trim();
+            (!tag.is_empty() && tag != "*" && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| tag.to_string())
+        })
+        .collect();
+    if tags.is_empty() {
+        tags.push("en-US".to_string());
+    }
+    tags
 }
 
 fn nav_get_battery(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -676,8 +706,8 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
     realm.define_accessor(o, "appVersion", Some(nav_app_version), None, ACC);
     realm.define_accessor(o, "vendor", Some(nav_vendor), None, ACC);
     realm.define_accessor(o, "languages", Some(nav_languages), None, ACC);
+    realm.define_accessor(o, "language", Some(nav_language), None, ACC);
     for (k, v) in [
-        ("language", Value::str("en-US")),
         ("platform", Value::str(if cfg!(target_os = "android") { "Linux armv8l" } else if cfg!(windows) { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" })),
         ("appName", Value::str("Netscape")),
         ("appCodeName", Value::str("Mozilla")),
@@ -737,7 +767,7 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
     let storage = realm.new_object();
     realm.define_method(storage, "estimate", 0, resolved_undefined);
     realm.define_property(o, "storage", Value::Object(storage), ACC);
-    realm.define_method(o, "sendBeacon", 2, nav_send_beacon);
+    realm.define_method(o, "sendBeacon", 1, nav_send_beacon);
     realm.define_method(o, "javaEnabled", 0, ret_false);
     realm.define_method(o, "vibrate", 1, ret_false);
     realm.define_method(o, "getBattery", 0, nav_get_battery);
@@ -798,11 +828,11 @@ fn this_screen(realm: &mut Realm, this: &Value) -> JsResult<()> {
 }
 
 fn viewport_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().0) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().0) as f64))
 }
 
 fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().1) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
 fn screen_width(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
@@ -859,12 +889,20 @@ fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Val
     viewport_height(realm, this, a)
 }
 
+fn win_screen_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(with_env(|env| env.window_screen_position().0) as f64))
+}
+
+fn win_screen_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Number(with_env(|env| env.window_screen_position().1) as f64))
+}
+
 fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().0) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().0))))
 }
 
 fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().1) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().1))))
 }
 
 fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
@@ -1091,7 +1129,7 @@ fn post_message_deliver(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResul
     let init = crate::EventInit::simple(false, false);
     let id = crate::events::create_event(realm, "MessageEvent", "message", &init, true);
     realm.define_property(id, "data", data.clone(), ACC);
-    realm.define_property(id, "origin", Value::str(&current_url().origin()), ACC);
+    realm.define_property(id, "origin", Value::str(&with_env(|env| env.security_origin())), ACC);
     let w = crate::events::window_value(realm);
     realm.define_property(id, "source", w, ACC);
     let ports = realm.new_array_value(vec![]);
@@ -1616,6 +1654,21 @@ fn replaceable_value(realm: &mut Realm, name: &str, value: Value) {
 
 /// A read-only attribute of the global object holding a fixed value: an
 /// accessor, as Web IDL defines attributes (scripts read its getter).
+/// `localStorage` and `sessionStorage`: the getter throws a SecurityError
+/// in a document whose origin is opaque (sandbox without allow-same-origin).
+fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
+    let g = realm.global();
+    let get = realm.new_native_function_full(&format!("get {name}"), 0, win_storage_getter, None, vec![value], false);
+    realm.define_accessor_values(g, name, Some(Value::Object(get)), None, ACC);
+}
+
+fn win_storage_getter(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    if with_env(|env| env.opaque_origin()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
+    }
+    Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
+}
+
 fn readonly_value(realm: &mut Realm, name: &str, value: Value) {
     let g = realm.global();
     let get = realm.new_native_function_full(&format!("get {name}"), 0, win_replaceable_value, None, vec![value], false);
@@ -1668,10 +1721,10 @@ pub(crate) fn install(realm: &mut Realm) {
     replaceable_value(realm, "length", Value::Number(0.0));
     replaceable_value(realm, "opener", Value::Null);
     realm.define_accessor(g, "frameElement", Some(win_frame_element), None, ACC);
-    replaceable_value(realm, "screenX", Value::Number(0.0));
-    replaceable_value(realm, "screenY", Value::Number(0.0));
-    replaceable_value(realm, "screenLeft", Value::Number(0.0));
-    replaceable_value(realm, "screenTop", Value::Number(0.0));
+    replaceable_native(realm, "screenX", win_screen_x);
+    replaceable_native(realm, "screenY", win_screen_y);
+    replaceable_native(realm, "screenLeft", win_screen_x);
+    replaceable_native(realm, "screenTop", win_screen_y);
     realm.define_property(g, "speechSynthesis", Value::Undefined, ALL);
     realm.define_method(g, "scrollTo", 2, win_scroll_to);
     realm.define_method(g, "scroll", 2, win_scroll_to);
@@ -1711,8 +1764,8 @@ pub(crate) fn install(realm: &mut Realm) {
     define_class_storage(realm);
     let ls = make_storage(realm, true);
     let ss = make_storage(realm, false);
-    readonly_value(realm, "localStorage", ls);
-    readonly_value(realm, "sessionStorage", ss);
+    storage_accessor(realm, "localStorage", ls);
+    storage_accessor(realm, "sessionStorage", ss);
     let perf = make_performance(realm);
     replaceable_value(realm, "performance", Value::Object(perf));
     let crypto = make_crypto(realm);

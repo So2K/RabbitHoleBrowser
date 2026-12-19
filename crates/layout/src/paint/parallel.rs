@@ -77,6 +77,9 @@ pub struct TileSource<'a> {
     /// An index built over `items` (`None`: walk all of them for each tile).
     pub index: Option<&'a ItemIndex>,
     pub view: TileView,
+    /// Images drawn with the quicker scaling in this frame (see `paint::set_fast_images`): installed
+    /// around every tile, so pool and calling threads agree. `None`: exact scaling.
+    pub fast: Option<&'a super::FastImageSet>,
 }
 
 /// Test hooks: a tile at this `x` panics when rastered on a pool thread
@@ -86,14 +89,14 @@ pub static INJECT_PANIC_X: std::sync::atomic::AtomicI32 = std::sync::atomic::Ato
 #[doc(hidden)]
 pub static INJECT_PANIC_ALWAYS: AtomicBool = AtomicBool::new(false);
 
-fn raster_pixels(items: &[DisplayItem], index: Option<&ItemIndex>, rect: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Vec<u32> {
+fn raster_pixels(items: &[DisplayItem], index: Option<&ItemIndex>, rect: TileRect, view: &TileView, fast: Option<&super::FastImageSet>, fonts: &dyn TextRaster) -> Vec<u32> {
     if rect.x == INJECT_PANIC_X.load(Ordering::Relaxed) && (INJECT_PANIC_ALWAYS.load(Ordering::Relaxed) || std::thread::current().name().is_some_and(|n| n.starts_with("rh-raster"))) {
         panic!("injected tile panic");
     }
-    let canvas = match index {
+    let canvas = super::with_fast_images(fast, || match index {
         Some(ix) => raster_tile_indexed(items, ix, rect, view, fonts),
         None => raster_tile(items, rect, view, fonts),
-    };
+    });
     canvas.data
 }
 
@@ -146,7 +149,7 @@ pub fn raster_tiles_checked(pool: &RasterPool, src: &TileSource, fonts: &FontCon
 }
 
 fn redo(src: &TileSource, rect: TileRect, fonts: &dyn TextRaster, report: &mut RasterReport) -> Result<TilePixels, TileFailed> {
-    match catch_unwind(AssertUnwindSafe(|| raster_pixels(src.items, src.index, rect, &src.view, fonts))) {
+    match catch_unwind(AssertUnwindSafe(|| raster_pixels(src.items, src.index, rect, &src.view, src.fast, fonts))) {
         Ok(p) => Ok(Arc::new(p)),
         Err(_) => {
             report.failed += 1;
@@ -163,7 +166,7 @@ pub fn raster_tiles_prepared(pool: &RasterPool, src: &TileSource, fonts: &Raster
         for (job, slot) in jobs.iter().zip(&slots) {
             let (rect, src) = (job.rect, *src);
             scope.spawn(job.priority, move || {
-                let pixels = raster_pixels(src.items, src.index, rect, &src.view, fonts);
+                let pixels = raster_pixels(src.items, src.index, rect, &src.view, src.fast, fonts);
                 *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(pixels);
             });
         }
@@ -193,18 +196,20 @@ pub struct OwnedSource {
     pub index: Arc<ItemIndex>,
     pub view: TileView,
     pub fonts: Arc<RasterFonts>,
+    /// See [`TileSource::fast`].
+    pub fast: Option<super::FastImageSet>,
 }
 
 impl OwnedSource {
     /// Prepare fonts for `jobs` from `fonts` (on this thread, see the module docs).
     pub fn prepare(items: Arc<Vec<DisplayItem>>, index: Arc<ItemIndex>, view: TileView, fonts: &FontContext, jobs: &[TileJob]) -> OwnedSource {
         let rf = prepare_raster_fonts(&items, fonts, view.scroll.0, view.scroll.1, cull_union(jobs, &view), view.fixed_origin);
-        OwnedSource { items, index, view, fonts: Arc::new(rf) }
+        OwnedSource { items, index, view, fonts: Arc::new(rf), fast: None }
     }
 
     /// Raster one tile on this thread, with any fonts.
     pub fn raster_with(&self, rect: TileRect, fonts: &dyn TextRaster) -> Result<TilePixels, TileFailed> {
-        catch_unwind(AssertUnwindSafe(|| raster_pixels(&self.items, Some(&self.index), rect, &self.view, fonts))).map(Arc::new).map_err(|_| TileFailed)
+        catch_unwind(AssertUnwindSafe(|| raster_pixels(&self.items, Some(&self.index), rect, &self.view, self.fast.as_ref(), fonts))).map(Arc::new).map_err(|_| TileFailed)
     }
 }
 
@@ -243,7 +248,7 @@ pub fn spawn_tiles_notify(pool: &RasterPool, source: Arc<OwnedSource>, jobs: Vec
                 return;
             }
             // A panic leaves no pixels: `take_done` rasters that tile again on the caller's thread.
-            let pixels = catch_unwind(AssertUnwindSafe(|| raster_pixels(&src.items, Some(&src.index), rect, &src.view, &*src.fonts))).ok();
+            let pixels = catch_unwind(AssertUnwindSafe(|| raster_pixels(&src.items, Some(&src.index), rect, &src.view, src.fast.as_ref(), &*src.fonts))).ok();
             results.lock().unwrap_or_else(|e| e.into_inner()).push((i, pixels));
             if left.fetch_sub(1, Ordering::AcqRel) == 1 {
                 if let Some(n) = &notify {
@@ -374,7 +379,7 @@ mod tests {
         let fonts = FontContext::new();
         let items = items();
         let index = ItemIndex::build_items(&items, &[]);
-        let src = TileSource { items: &items, index: Some(&index), view: TileView::new(1.5) };
+        let src = TileSource { items: &items, index: Some(&index), view: TileView::new(1.5), fast: None };
         let jobs = jobs();
         let reference: Vec<Vec<u32>> = jobs.iter().map(|j| raster_tile_indexed(&items, &index, j.rect, &src.view, &fonts).data).collect();
         let pool = RasterPool::new(2);
@@ -490,5 +495,74 @@ mod tests {
         batch.wait_through(Priority::Behind);
         assert_eq!(batch.take_done(&fonts).len(), jobs.len());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A smooth image drawn smaller than it is: the quicker bilinear scaling and the exact one differ.
+    fn scaled_image() -> (Vec<DisplayItem>, usize) {
+        let (w, h) = (200u32, 200u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let (fx, fy) = (x as f32 / w as f32, y as f32 / h as f32);
+                rgba.extend_from_slice(&[(fx * 255.0) as u8, (fy * 255.0) as u8, (((fx * 40.0).sin() * 0.5 + 0.5) * 255.0) as u8, 255]);
+            }
+        }
+        let image = Arc::new(rabbithole_gfx::image::Image::new(w, h, rgba));
+        let key = Arc::as_ptr(&image) as usize;
+        let rect = Rect::new(0.0, 0.0, 130.0, 130.0);
+        let src = Rect::new(0.0, 0.0, w as f32, h as f32);
+        (vec![DisplayItem::Image { rect, src, image, opacity: 1.0, pixelated: false }], key)
+    }
+
+    fn grid_jobs() -> Vec<TileJob> {
+        (0..3).flat_map(|ty| (0..3).map(move |tx| TileJob { rect: TileRect::new(tx * 64, ty * 64, 64, 64), priority: Priority::Visible })).collect()
+    }
+
+    #[test]
+    fn pool_tiles_use_the_fast_images_of_their_job() {
+        let _serial = serial();
+        let fonts = FontContext::new();
+        let (items, key) = scaled_image();
+        let index = ItemIndex::build_items(&items, &[]);
+        let jobs = grid_jobs();
+        let view = TileView::new(1.0);
+        let set: crate::paint::FastImageSet = Arc::new(std::iter::once(key).collect());
+        // The tab thread never has the set: only the jobs carry it.
+        assert!(crate::paint::fast_images().is_none());
+        let exact: Vec<Vec<u32>> = jobs.iter().map(|j| raster_tile_indexed(&items, &index, j.rect, &view, &fonts).data).collect();
+        let fast: Vec<Vec<u32>> = crate::paint::with_fast_images(Some(&set), || jobs.iter().map(|j| raster_tile_indexed(&items, &index, j.rect, &view, &fonts).data).collect());
+        assert!(crate::paint::fast_images().is_none(), "the set is put back");
+        assert_ne!(exact, fast, "the test image must scale differently when fast");
+
+        let pool = RasterPool::new(2);
+        let run = |fast_set: Option<&crate::paint::FastImageSet>| {
+            let src = TileSource { items: &items, index: Some(&index), view, fast: fast_set };
+            let (done, report) = raster_tiles(&pool, &src, &fonts, &jobs);
+            assert_eq!((report.retried, report.failed), (0, 0));
+            done.into_iter().map(|d| (*d.pixels.unwrap()).clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(Some(&set)), fast, "pool tiles are drawn fast when the job says so");
+        assert_eq!(run(None), exact, "and exact afterwards: nothing is left installed on pool threads");
+        assert_eq!(run(Some(&set)), fast);
+        assert_eq!(run(None), exact);
+
+        // Background batches: wait without helping, so pool threads raster every tile.
+        let items = Arc::new(items);
+        let index = Arc::new(index);
+        for (fast_set, want) in [(Some(set.clone()), &fast), (None, &exact)] {
+            let mut source = OwnedSource::prepare(Arc::clone(&items), Arc::clone(&index), view, &fonts, &jobs);
+            source.fast = fast_set;
+            let mut batch = spawn_tiles(&pool, Arc::new(source), jobs.clone());
+            let start = std::time::Instant::now();
+            while batch.pending() > 0 && start.elapsed() < std::time::Duration::from_secs(20) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let mut done = batch.take_done(&fonts);
+            done.sort_by_key(|d| d.job);
+            assert_eq!(done.len(), jobs.len());
+            for d in done {
+                assert_eq!(*d.pixels.unwrap(), want[d.job]);
+            }
+        }
     }
 }
