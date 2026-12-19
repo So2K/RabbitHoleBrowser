@@ -1013,8 +1013,31 @@
 
   // `url("x") layer(a) supports(display: grid) screen` -> its parts, or null.
   function parseImportPrelude(text) {
-    const m = /^(?:url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"')]*))\s*\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/i.exec(text);
-    if (!m) return null;
+    let m = /^(?:url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"')]*))\s*\)|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/i.exec(text);
+    let modifiers = '';
+    if (!m) {
+      // `url("x" cross-origin(anonymous) integrity("...") referrer-policy(origin))`
+      const q = /^url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')\s+(?=[a-z])/i.exec(text);
+      if (!q) return null;
+      const close = matchParen(text, 3);
+      if (close < 0) return null;
+      const slots = [null, null, null];
+      let mods = text.slice(q[0].length, close).trim();
+      while (mods) {
+        const mm = /^(cross-origin|integrity|referrer-policy)\(\s*("(?:[^"\\]|\\.)*"|[a-z-]+)\s*\)\s*/i.exec(mods);
+        if (!mm) return null;
+        const kind = mm[1].toLowerCase(), arg = mm[2];
+        const slot = kind === 'cross-origin' ? 0 : kind === 'integrity' ? 1 : 2;
+        if (slots[slot] !== null) return null;
+        if (slot === 1 ? arg[0] !== '"' : arg[0] === '"') return null;
+        if (slot === 0 && !/^(anonymous|use-credentials)$/i.test(arg)) return null;
+        if (slot === 2 && !/^(no-referrer|no-referrer-when-downgrade|same-origin|origin|strict-origin|origin-when-cross-origin|strict-origin-when-cross-origin|unsafe-url)$/i.test(arg)) return null;
+        slots[slot] = `${kind}(${slot === 1 ? arg : arg.toLowerCase()})`;
+        mods = mods.slice(mm[0].length);
+      }
+      modifiers = slots.filter((x) => x !== null).map((x) => ' ' + x).join('');
+      m = [text.slice(0, close + 1), q[1], q[2]];
+    }
     const href = (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]).replace(/\\(.)/g, '$1');
     let rest = text.slice(m[0].length).trim();
     let layer = null, supports = null;
@@ -1029,9 +1052,9 @@
       const close = matchParen(rest, 8);
       if (close >= 0) { supports = rest.slice(9, close).trim(); rest = rest.slice(close + 1).trim(); }
     }
-    return { href, layer, supports, media: rest };
+    return { href, modifiers, layer, supports, media: rest };
   }
-  const importText = (i) => '@import url("' + i.href.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ') + '")'
+  const importText = (i) => '@import url("' + i.href.replace(/["\\]/g, '\\$&').replace(/\n/g, '\\a ') + '"' + (i.modifiers || '') + ')'
     + (i.layer === null ? '' : i.layer === '' ? ' layer' : ` layer(${i.layer})`)
     + (i.supports === null ? '' : ` supports(${i.supports})`)
     + (i.media ? ' ' + i.media : '') + ';';

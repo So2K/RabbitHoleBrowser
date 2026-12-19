@@ -134,10 +134,9 @@ fn canonical_property_name(name: String) -> String {
         // (-webkit-transform and -webkit-perspective keep their name: they take unitless perspective.)
         "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
         "-webkit-transform-origin" | "-moz-transform-origin" | "-ms-transform-origin" => "transform-origin".into(),
-        "-moz-perspective" => "perspective".into(),
-        "-webkit-perspective-origin" | "-moz-perspective-origin" => "perspective-origin".into(),
-        "-webkit-transform-style" | "-moz-transform-style" => "transform-style".into(),
-        "-webkit-backface-visibility" | "-moz-backface-visibility" => "backface-visibility".into(),
+        "-webkit-perspective-origin" => "perspective-origin".into(),
+        "-webkit-transform-style" => "transform-style".into(),
+        "-webkit-backface-visibility" => "backface-visibility".into(),
         // Legacy grid names of the gap properties.
         "grid-gap" => "gap".into(),
         "grid-row-gap" => "row-gap".into(),

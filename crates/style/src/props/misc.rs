@@ -358,11 +358,17 @@ pub fn take_containers_seen() -> bool {
 /// `container-type`: `normal | [ [ size | inline-size ] || scroll-state ]`
 /// as (size container, inline-size query container, scroll-state container).
 pub fn container_type(comps: &[&[Token]]) -> Option<(bool, bool, bool)> {
-    let (mut size, mut inline, mut scroll) = (false, false, false);
+    container_type_anchored(comps).map(|(s, i, c, _)| (s, i, c))
+}
+
+/// `container-type` including the `anchored` keyword (it has no layout effect
+/// here; only the specified text keeps it).
+pub fn container_type_anchored(comps: &[&[Token]]) -> Option<(bool, bool, bool, bool)> {
+    let (mut size, mut inline, mut scroll, mut anchored) = (false, false, false, false);
     let mut seen_axis = false;
     for (i, c) in comps.iter().enumerate() {
         if values::is_ident(c, "normal") {
-            return (comps.len() == 1).then_some((false, false, false));
+            return (comps.len() == 1).then_some((false, false, false, false));
         } else if values::is_ident(c, "size") || values::is_ident(c, "inline-size") {
             if seen_axis {
                 return None;
@@ -375,18 +381,28 @@ pub fn container_type(comps: &[&[Token]]) -> Option<(bool, bool, bool)> {
                 return None;
             }
             scroll = true;
+        } else if values::is_ident(c, "anchored") {
+            if anchored {
+                return None;
+            }
+            anchored = true;
         } else {
             return None;
         }
-        if i >= 2 {
+        if i >= 3 {
             return None;
         }
     }
-    (!comps.is_empty()).then_some((size, inline, scroll))
+    (!comps.is_empty()).then_some((size, inline, scroll, anchored))
 }
 
 /// The canonical text of a `container-type` value.
 pub fn container_type_css(size: bool, inline: bool, scroll: bool) -> String {
+    container_type_anchored_css(size, inline, scroll, false)
+}
+
+/// As `container_type_css`, with the specified `anchored` keyword.
+pub fn container_type_anchored_css(size: bool, inline: bool, scroll: bool, anchored: bool) -> String {
     let mut parts = Vec::new();
     if size {
         parts.push("size");
@@ -395,6 +411,9 @@ pub fn container_type_css(size: bool, inline: bool, scroll: bool) -> String {
     }
     if scroll {
         parts.push("scroll-state");
+    }
+    if anchored {
+        parts.push("anchored");
     }
     if parts.is_empty() { "normal".into() } else { parts.join(" ") }
 }
@@ -433,7 +452,7 @@ pub fn container_names_css(names: Option<&Vec<String>>) -> String {
 pub fn container_specified(name: &str, tokens: &[Token]) -> Option<String> {
     let comps = values::components(tokens);
     match name {
-        "container-type" => container_type(&comps).map(|(s, i, c)| container_type_css(s, i, c)),
+        "container-type" => container_type_anchored(&comps).map(|(s, i, c, a)| container_type_anchored_css(s, i, c, a)),
         "container-name" => container_names(&comps).map(|n| container_names_css(n.as_deref())),
         "container" => {
             let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
@@ -444,10 +463,10 @@ pub fn container_specified(name: &str, tokens: &[Token]) -> Option<String> {
             let names = container_names(names)?;
             let mut out = container_names_css(names.as_deref());
             if let Some(ty) = ty {
-                let (s, i, c) = container_type(ty)?;
-                if s || i || c {
+                let (s, i, c, a) = container_type_anchored(ty)?;
+                if s || i || c || a {
                     out.push_str(" / ");
-                    out.push_str(&container_type_css(s, i, c));
+                    out.push_str(&container_type_anchored_css(s, i, c, a));
                 }
             }
             Some(out)

@@ -13,7 +13,7 @@ pub(super) fn handles(name: &str) -> bool {
 }
 
 fn substituted(tokens: &[Token]) -> bool {
-    tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if", "random"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
 }
 
 /// A parsed component: its canonical text and what it is.

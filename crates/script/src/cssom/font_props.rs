@@ -511,13 +511,8 @@ fn src_entry(item: &[&[Token]]) -> Option<String> {
     let mut out = match first {
         [Token::Url(_)] => tokens_to_css(first),
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("url") => {
-            let (_, inner) = function_args(first)?;
-            let parts = components(inner);
-            let [[Token::String(_)], ..] = parts.as_slice() else { return None };
-            if parts.len() > 1 {
-                return None;
-            }
-            tokens_to_css(first)
+            // `url("x" <request-modifier>*)`.
+            rabbithole_style::specified_math::url_css(first, &tokens_to_css)?
         }
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("local") => {
             let (_, inner) = function_args(first)?;
