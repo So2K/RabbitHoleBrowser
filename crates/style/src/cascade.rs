@@ -4409,7 +4409,11 @@ pub(crate) fn display_spec(comps: &[&[Token]]) -> Option<DisplaySpec> {
     let inner = inner.unwrap_or(Inner::Flow);
     let (display, text): (Display, Option<&'static str>) = if item {
         let root = inner == Inner::FlowRoot;
-        (Display::ListItem, match (outer, root) {
+        // An inline-level flow-root list item is an atomic inline: the engine
+        // lays it out as an inline-block (it has no inline list-item box), so
+        // `::first-letter` and line layout do not reach into it.
+        let kind = if outer == Outer::Inline && root { Display::InlineBlock } else { Display::ListItem };
+        (kind, match (outer, root) {
             (Outer::Block, false) => None,
             (Outer::Block, true) => Some("flow-root list-item"),
             (Outer::Inline, false) => Some("inline list-item"),

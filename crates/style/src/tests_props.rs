@@ -1742,6 +1742,10 @@ fn display_multi_keyword_values_compute_canonically() {
     assert_eq!(t("flex inline").display, Display::InlineFlex);
     assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
     assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    // An inline flow-root list item is atomic: it computes to an inline-block box
+    // and still serializes as written.
+    assert_eq!(t("inline flow-root list-item").display, Display::InlineBlock);
+    assert_eq!(t("inline flow-root list-item").display_text, Some((Display::InlineBlock, "inline flow-root list-item")));
     assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
     assert_eq!(t("run-in flex").display, Display::Flex);
     // Invalid combinations leave the UA value (block).
