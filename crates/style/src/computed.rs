@@ -3195,7 +3195,7 @@ impl ComputedStyle {
     }
 
     pub fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
-        ComputedStyle {
+        let mut s = ComputedStyle {
             effective_zoom: parent.effective_zoom,
             justify_items: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items } else { ItemAlign::Normal },
             justify_items_flags: if parent.justify_items_flags.has(AlignFlags::LEGACY) { parent.justify_items_flags } else { AlignFlags(AlignFlags::NORMAL) },
@@ -3283,7 +3283,15 @@ impl ComputedStyle {
             widows: parent.widows,
             interpolate_size_keywords: parent.interpolate_size_keywords,
             ..ComputedStyle::initial()
+        };
+        // (The initial `medium` widths are zoomed with the element.)
+        let z = s.effective_zoom;
+        if z != 1.0 && z > 0.0 {
+            for v in [&mut s.computed_border_width.top, &mut s.computed_border_width.right, &mut s.computed_border_width.bottom, &mut s.computed_border_width.left, &mut s.column_rule_width, &mut s.outline_width] {
+                *v *= z;
+            }
         }
+        s
     }
 
     /// Resolve percentage letter / word spacings against the font size
@@ -3689,6 +3697,26 @@ impl ComputedStyle {
             sh.blur *= ratio;
             sh.spread *= ratio;
         }
+        for v in [&mut s.contain_intrinsic_width, &mut s.contain_intrinsic_height].into_iter().flatten() {
+            *v *= ratio;
+        }
+        s.overflow_clip_margin.1 *= ratio;
+        l(&mut s.object_position.0);
+        l(&mut s.object_position.1);
+        for t in s.grid_auto_columns.iter_mut().chain(s.grid_auto_rows.iter_mut()) {
+            zoom_track(t, ratio);
+        }
+        for item in s.grid_template_columns.iter_mut().chain(s.grid_template_rows.iter_mut()) {
+            zoom_track_item(item, ratio);
+        }
+        for layer in s.mask_layers.iter_mut() {
+            if let BackgroundSize::Explicit(a, b) = &mut layer.size {
+                l(a);
+                l(b);
+            }
+            l(&mut layer.position.0);
+            l(&mut layer.position.1);
+        }
         for fl in s.filters.iter_mut().chain(s.backdrop_filters.iter_mut()) {
             match fl {
                 FilterOp::Blur(v) => *v *= ratio,
@@ -3730,5 +3758,41 @@ impl ComputedStyle {
     /// Does the element ask for the link (hand) cursor?
     pub fn cursor_pointer(&self) -> bool {
         self.cursor == "pointer"
+    }
+}
+
+fn zoom_length(v: &mut Length, ratio: f32) {
+    match v {
+        Length::Px(x) => *x *= ratio,
+        Length::Calc(x, _) => *x *= ratio,
+        _ => {}
+    }
+}
+
+fn zoom_track(t: &mut TrackSize, ratio: f32) {
+    match t {
+        TrackSize::Length(l) | TrackSize::FitContent(l) => zoom_length(l, ratio),
+        TrackSize::MinMax(a, b) => {
+            zoom_track(a, ratio);
+            zoom_track(b, ratio);
+        }
+        TrackSize::Calc(_, terms) => {
+            for term in terms.iter_mut() {
+                term.0 *= ratio;
+            }
+        }
+        TrackSize::Fr(_) => {}
+    }
+}
+
+fn zoom_track_item(item: &mut TrackListItem, ratio: f32) {
+    match item {
+        TrackListItem::Track { size, .. } => zoom_track(size, ratio),
+        TrackListItem::Repeat { tracks, .. } => {
+            for t in tracks.iter_mut() {
+                zoom_track_item(t, ratio);
+            }
+        }
+        _ => {}
     }
 }

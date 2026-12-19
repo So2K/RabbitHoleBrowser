@@ -2234,8 +2234,11 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
         None => None,
     };
     // (SVG presentation values are the declared tokens, not zoomed lengths.)
-    let svg_declared = n.doc == 0 && (svg::handles(prop) || matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height"))
-        && with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg));
+    let svg_declared = n.doc == 0
+        && (svg::handles(prop)
+            || matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y")
+            || (matches!(prop, "width" | "height")
+                && with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg))));
     Some(match style {
         Some(s) if s.effective_zoom != 1.0 && !svg_declared => unzoom_css(&value, s.effective_zoom),
         _ => value,

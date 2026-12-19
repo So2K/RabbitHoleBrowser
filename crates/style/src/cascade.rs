@@ -5086,12 +5086,14 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         };
         let from = if use_parent { parent } else { &initial };
         if name == "all" {
-            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { ComputedStyle::initial() };
+            let mut fresh = if use_parent { ComputedStyle::inherit_from(parent) } else { initial.clone() };
+            let own_zoom = (style.zoom, style.effective_zoom);
             if w == Wide::Inherit {
                 fresh = parent.clone();
             }
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
+            (fresh.zoom, fresh.effective_zoom) = own_zoom;
             fresh.display_before_blockification = fresh.display;
             fresh.transform_specified = true;
             *style = fresh;

@@ -25,12 +25,14 @@ pub(crate) fn oriented(img: &Arc<Image>, style: &ComputedStyle) -> Arc<Image> {
 /// region in natural CSS px (None: the whole image).
 pub(crate) fn object_view_box(style: &ComputedStyle, natural: (f32, f32)) -> Option<Rect> {
     let [t, r, b, l] = style.object_view_box?;
-    let (w, h) = natural;
+    // (The insets are zoomed lengths: measure them against the zoomed image.)
+    let z = if style.effective_zoom > 0.0 { style.effective_zoom } else { 1.0 };
+    let (w, h) = (natural.0 * z, natural.1 * z);
     let at = |v: Length, base: f32| if v.is_auto() { 0.0 } else { v.resolve_or_zero(base) };
     let (top, right, bottom, left) = (at(t, h), at(r, w), at(b, h), at(l, w));
     // An empty view box is ignored.
     let (vw, vh) = (w - left - right, h - top - bottom);
-    (vw > 0.0 && vh > 0.0).then(|| Rect::new(left, top, vw, vh))
+    (vw > 0.0 && vh > 0.0).then(|| Rect::new(left / z, top / z, vw / z, vh / z))
 }
 
 /// The three boxes of an element plus its radii.
