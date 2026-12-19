@@ -239,6 +239,7 @@ impl Encode for Request {
         self.cache.encode(w);
         self.priority.encode(w);
         self.user_activation.encode(w);
+        self.opaque_client.encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -265,6 +266,7 @@ impl Decode for Request {
             cache: CacheMode::decode(r)?,
             priority: Option::<Priority>::decode(r)?,
             user_activation: bool::decode(r)?,
+            opaque_client: bool::decode(r)?,
             redirect_check: None,
             redirect_handoff: None,
             cancel: None,
