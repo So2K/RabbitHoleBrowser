@@ -362,7 +362,6 @@
           set(p.startsWith('--') ? p : p.toLowerCase(), value, priority === 'important');
       },
       removeProperty: (p) => { p = String(p).toLowerCase(); const old = get(p); st.decls = dropDeclaration(st.decls,p); changed(); return old; },
-      getPropertyCSSValue: () => null,
       item: (i) => (st.decls[i] ? st.decls[i][0] : ''),
       toString: () => '[object CSSStyleDeclaration]',
     };
