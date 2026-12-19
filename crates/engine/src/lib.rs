@@ -772,7 +772,10 @@ impl Loader {
             return Ok(Loaded::Download(stream));
         }
         let resp = stream.into_response(self.fetcher.max_body)?;
-        if resp.status >= 400 && resp.body.is_empty() {
+        // An empty HTTP error in a frame is still a response. Keep its
+        // final URL, status and embedding headers for the frame installer.
+        if resp.status >= 400 && resp.body.is_empty()
+            && !matches!(req.dest, Destination::Frame | Destination::IFrame) {
             return Err(EngineError::Fetch(format!("HTTP {}", resp.status)));
         }
         let mut page = self.load_response(resp, viewport);
