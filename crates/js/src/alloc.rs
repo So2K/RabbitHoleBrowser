@@ -15,7 +15,8 @@
 //! * A thread frees into its own lists (blocks of one class are
 //!   interchangeable). Threads that did not opt in hand freed blocks to a
 //!   global pool, which opted-in threads drain before carving new memory.
-//! * Chunk memory is reused, never returned to the operating system.
+//! * Free blocks are reused. The reclaim passes below can also release
+//!   whole chunks and, on Linux and Android, decommit individual pages.
 //!
 //! Install it in a binary with
 //! `#[global_allocator] static A: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;`.
@@ -1250,29 +1251,186 @@ mod bg {
 
     type Lists = [[*mut u8; NCLASS]; 3];
 
-    /// Rebuild every list without the blocks `gone` names; the others go to
-    /// `kept` (block, class). Returns nothing: `heads` and `tails` are updated.
-    unsafe fn filter(heads: &mut Lists, tails: &mut Lists, gone: &mut dyn FnMut(usize, usize) -> bool, kept: &mut dyn FnMut(usize, usize)) {
+    /// One row per live chunk at the start of this job. Only this reclaim
+    /// can remove those chunks. A chunk registered later cannot own a block
+    /// in our detached lists. Allocate the rows before walking the lists so
+    /// the first walk can count both chunk and page coverage.
+    struct PageCoverage {
+        row: Arr<u32>, // index + 1, zero for slots absent at the start
+        bytes: Arr<u32>,
+        masks: Arr<u64>,
+        page: usize,
+        npages: usize,
+    }
+
+    impl PageCoverage {
+        fn new() -> Option<Self> {
+            if !cfg!(any(target_os = "linux", target_os = "android")) {
+                return None;
+            }
+            let row = Arr::zeroed(CHUNKS.len())?;
+            let mut rows = 0;
+            for (slot, atom) in CHUNKS.iter().enumerate() {
+                let base = atom.load(Ordering::Relaxed);
+                if base != 0 && base != TOMB {
+                    rows += 1;
+                    row.set(slot, rows as u32);
+                }
+            }
+            let page = page_size();
+            let npages = CHUNK / page;
+            Some(Self { row, bytes: Arr::zeroed(rows * npages)?, masks: Arr::zeroed(rows)?, page, npages })
+        }
+
+        #[inline]
+        fn add(&self, slot: usize, p: usize, size: usize) {
+            let row = self.row.get(slot) as usize;
+            if row == 0 {
+                return;
+            }
+            let off = p & (CHUNK - 1);
+            // The allocator never carves a block across a chunk boundary.
+            let end = off + size;
+            debug_assert!(end <= CHUNK);
+            for pi in off / self.page..=(end - 1) / self.page {
+                let idx = (row - 1) * self.npages + pi;
+                let n = end.min((pi + 1) * self.page) - off.max(pi * self.page);
+                self.bytes.set(idx, self.bytes.get(idx) + n as u32);
+            }
+        }
+
+        /// Reuse the whole-chunk work list for slots needing madvise.
+        fn mark(&self, current: Option<usize>, whole: &Arr<u8>, free: &Arr<usize>, slots: &Arr<u32>) -> usize {
+            let mut count = 0;
+            for slot in 0..CHUNKS.len() {
+                let row = self.row.get(slot) as usize;
+                if row == 0 || Some(slot) == current || whole.get(slot) != 0 || free.get(slot) < self.page {
+                    continue;
+                }
+                let mut mask = 0;
+                for pi in 0..self.npages {
+                    if self.bytes.get((row - 1) * self.npages + pi) as usize == self.page {
+                        mask |= 1u64 << pi;
+                    }
+                }
+                if mask != 0 {
+                    self.masks.set(row - 1, mask);
+                    slots.set(count, slot as u32);
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        #[inline]
+        fn touches_marked_page(&self, slot: usize, p: usize, size: usize) -> bool {
+            let row = self.row.get(slot) as usize;
+            if row == 0 {
+                return false;
+            }
+            let mask = self.masks.get(row - 1);
+            let off = p & (CHUNK - 1);
+            (off / self.page..=(off + size - 1) / self.page).any(|pi| mask & (1u64 << pi) != 0)
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe fn decommit(&self, slots: &Arr<u32>, count: usize, st: &mut ReclaimStats) {
+            // The pages go back to the OS outside the lock. Only after
+            // successful madvise may the pool carve from them again.
+            extern "C" {
+                fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+            }
+            const MADV_DONTNEED: i32 = 4;
+            for i in 0..count {
+                let slot = slots.get(i) as usize;
+                let row = self.row.get(slot) as usize - 1;
+                let mask = self.masks.get(row);
+                let base = CHUNKS[slot].load(Ordering::Relaxed);
+                let mut done = 0u64;
+                for pi in 0..self.npages {
+                    if mask & (1u64 << pi) != 0 && madvise((base + pi * self.page) as *mut std::ffi::c_void, self.page, MADV_DONTNEED) == 0 {
+                        done |= 1u64 << pi;
+                        st.decommitted_pages += 1;
+                        DECOMMITTED_BYTES.fetch_add(self.page, Ordering::Relaxed);
+                    }
+                }
+                self.masks.set(row, done);
+            }
+            POOL.with(|_pool| {
+                for i in 0..count {
+                    let slot = slots.get(i) as usize;
+                    let done = self.masks.get(self.row.get(slot) as usize - 1);
+                    if done != 0 {
+                        DECOMMITTED[slot].fetch_or(done, Ordering::Relaxed);
+                    }
+                }
+                DEC_PENDING.store(true, Ordering::Relaxed);
+            });
+        }
+    }
+
+    #[test]
+    fn coverage_counts_both_sides_of_a_page_boundary() {
+        for page in [4096, 16384, 65536] {
+            let npages = CHUNK / page;
+            let c = PageCoverage {
+                row: Arr::zeroed(CHUNKS.len()).unwrap(),
+                bytes: Arr::zeroed(3 * npages).unwrap(),
+                masks: Arr::zeroed(3).unwrap(),
+                page,
+                npages,
+            };
+            let free = Arr::zeroed(CHUNKS.len()).unwrap();
+            let whole = Arr::zeroed(CHUNKS.len()).unwrap();
+            let slots = Arr::zeroed(3).unwrap();
+            let start = CHUNK - page;
+            for slot in 1..=3 {
+                c.row.set(slot, slot as u32);
+                // One block crosses into the final page. The preceding
+                // page stays live. Only the final page is fully covered.
+                c.add(slot, start - 128, 256);
+                for off in (start + 128..CHUNK).step_by(128) {
+                    c.add(slot, off, 128);
+                }
+                free.set(slot, page + 128);
+            }
+            // Skip a chunk released in full and the one being carved.
+            whole.set(2, 1);
+            assert_eq!(c.mark(Some(3), &whole, &free, &slots), 1);
+            assert_eq!(slots.get(0), 1);
+            assert!(!c.touches_marked_page(1, start - 128, 128));
+            assert!(c.touches_marked_page(1, start - 128, 256));
+            assert!(c.touches_marked_page(1, CHUNK - 128, 128));
+            assert!(!c.touches_marked_page(2, CHUNK - 128, 128));
+            assert!(!c.touches_marked_page(3, CHUNK - 128, 128));
+        }
+    }
+
+    /// Rebuild every list without the blocks `gone` names.
+    unsafe fn filter(heads: &mut Lists, tails: &mut Lists, mut gone: impl FnMut(usize, usize) -> bool) {
         for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
                 let mut head: *mut u8 = null_mut();
                 let mut tail: *mut u8 = null_mut();
                 let mut p = heads[g][k];
+                let mut skipped = false;
                 while !p.is_null() {
                     let next = next_of(p);
-                    if !gone(p as usize, size) {
-                        kept(p as usize, size);
+                    if gone(p as usize, size) {
+                        skipped = true;
+                    } else {
                         if tail.is_null() {
                             head = p;
-                        } else {
+                        } else if skipped {
                             set_next(tail, p);
                         }
                         tail = p;
+                        skipped = false;
                     }
                     p = next;
                 }
-                if !tail.is_null() {
+                if skipped && !tail.is_null() {
                     set_next(tail, null_mut());
                 }
                 heads[g][k] = head;
@@ -1281,7 +1439,43 @@ mod bg {
         }
     }
 
-    #[allow(unused_variables, unused_mut)]
+    #[test]
+    fn filtered_lists_keep_the_surviving_links_and_tail() {
+        let mut blocks = [[0usize; 2]; 6];
+        let ptrs = blocks.each_mut().map(|b| b.as_mut_ptr().cast::<u8>());
+        for mask in 0..1 << ptrs.len() {
+            let mut heads: Lists = [[null_mut(); NCLASS]; 3];
+            let mut tails = heads;
+            heads[1][0] = ptrs[0];
+            tails[1][0] = ptrs[ptrs.len() - 1];
+            // SAFETY: Each block holds a pointer-aligned link, and all
+            // six remain in place throughout the walk.
+            unsafe {
+                for (i, &ptr) in ptrs.iter().enumerate() {
+                    set_next(ptr, ptrs.get(i + 1).copied().unwrap_or(null_mut()));
+                }
+                let mut seen = 0;
+                filter(&mut heads, &mut tails, |p, _| {
+                    assert_eq!(p, ptrs[seen] as usize);
+                    seen += 1;
+                    mask & (1 << (seen - 1)) != 0
+                });
+                assert_eq!(seen, ptrs.len());
+                let mut head = heads[1][0];
+                let mut tail = null_mut();
+                for (i, &ptr) in ptrs.iter().enumerate() {
+                    if mask & (1 << i) == 0 {
+                        assert_eq!(head, ptr);
+                        tail = head;
+                        head = next_of(head);
+                    }
+                }
+                assert!(head.is_null());
+                assert_eq!(tails[1][0], tail);
+            }
+        }
+    }
+
     unsafe fn reclaim_job(job: &[[usize; NCLASS]; 3]) -> ReclaimStats {
         let mut st = ReclaimStats::default();
         let n = 1usize << TABLE_BITS;
@@ -1292,11 +1486,13 @@ mod bg {
             }
         }
         let mut tails: Lists = [[null_mut(); NCLASS]; 3];
-        let (Some(free), Some(whole), Some(maybe), Some(cand)) = (Arr::<usize>::zeroed(n), Arr::<u8>::zeroed(n), Arr::<u32>::zeroed(n), Arr::<u32>::zeroed(n)) else {
+        let (Some(free), Some(whole), Some(maybe)) = (Arr::<usize>::zeroed(n), Arr::<u8>::zeroed(n), Arr::<u32>::zeroed(n)) else {
             restore(job);
             return st;
         };
-        // Pass 1: free bytes per chunk.
+        // Whole chunks can still be returned if page accounting cannot allocate.
+        let pages = if heads.iter().flatten().any(|p| !p.is_null()) { PageCoverage::new() } else { None };
+        // Pass 1: count free bytes and remember tails for unchanged lists.
         for g in 0..3 {
             for k in 0..NCLASS {
                 let size = class_size(k);
@@ -1306,7 +1502,11 @@ mod bg {
                     if let Some(slot) = find_slot(p as usize & !(CHUNK - 1)) {
                         free.set(slot, free.get(slot) + size);
                         total += size;
+                        if let Some(pages) = &pages {
+                            pages.add(slot, p as usize, size);
+                        }
                     }
+                    tails[g][k] = p;
                     p = next_of(p);
                 }
                 if g < 2 { st.thread_free += total } else { st.pool_free += total }
@@ -1366,50 +1566,18 @@ mod bg {
             }
             current
         });
-        // Pages to decommit: free blocks of the other chunks, except the one
-        // being carved, may cover whole pages.
-        let page = page_size();
-        let mut ncand = 0usize;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            for slot in 0..n {
-                if live(slot) && whole.get(slot) == 0 && Some(slot) != current && free.get(slot) >= page {
-                    ncand += 1;
-                    cand.set(slot, ncand as u32);
-                    // (`maybe` is free again: candidate number -> slot.)
-                    maybe.set(ncand - 1, slot as u32);
+        let marked = pages.as_ref().map_or(0, |p| p.mark(current, &whole, &free, &maybe));
+        if nwhole > 0 || marked > 0 {
+            // Pass 2: remove both kinds of blocks in one walk, before
+            // releasing anything. Tombstoned chunks are still mapped.
+            filter(&mut heads, &mut tails, |p, size| {
+                let Some(slot) = find_slot(p & !(CHUNK - 1)) else { return true };
+                let hit = marked != 0 && pages.as_ref().is_some_and(|c| c.touches_marked_page(slot, p, size));
+                if hit {
+                    USED[slot].fetch_sub(size, Ordering::Relaxed);
                 }
-            }
-        }
-        let npages = CHUNK / page;
-        let cover = Arr::<u32>::zeroed(ncand * MAX_PAGES);
-        let masks = Arr::<u64>::zeroed(ncand);
-        if ncand > 0 && (cover.is_none() || masks.is_none()) {
-            ncand = 0;
-        }
-        // Pass 2: unlink the blocks of the tombstoned chunks (their chunks
-        // are still mapped) and count what covers the candidate pages.
-        {
-            let mut gone = |p: usize, _size: usize| find_slot(p & !(CHUNK - 1)).is_none();
-            let mut kept = |p: usize, size: usize| {
-                if ncand == 0 {
-                    return;
-                }
-                let base = p & !(CHUNK - 1);
-                let Some(slot) = find_slot(base) else { return };
-                let c = cand.get(slot) as usize;
-                if c != 0 {
-                    let cover = cover.as_ref().unwrap();
-                    let (off, end) = (p - base, p - base + size);
-                    let mut pi = off / page;
-                    while pi * page < end && pi < npages {
-                        let ov = end.min((pi + 1) * page) - off.max(pi * page);
-                        cover.set((c - 1) * MAX_PAGES + pi, cover.get((c - 1) * MAX_PAGES + pi) + ov as u32);
-                        pi += 1;
-                    }
-                }
-            };
-            filter(&mut heads, &mut tails, &mut gone, &mut kept);
+                hit
+            });
         }
         for i in 0..nwhole {
             release_chunk(bases.get(i));
@@ -1419,73 +1587,8 @@ mod bg {
             RECLAIMED.fetch_add(nwhole, Ordering::Relaxed);
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            if ncand > 0 {
-                let (cover, masks) = (cover.as_ref().unwrap(), masks.as_ref().unwrap());
-                let mut any = false;
-                for slot in 0..n {
-                    let c = cand.get(slot) as usize;
-                    if c == 0 {
-                        continue;
-                    }
-                    for pi in 0..npages {
-                        if cover.get((c - 1) * MAX_PAGES + pi) as usize == page {
-                            masks.set(c - 1, masks.get(c - 1) | (1u64 << pi));
-                            any = true;
-                        }
-                    }
-                }
-                if any {
-                    // Remove every block that touches a page to decommit.
-                    let mut gone = |p: usize, size: usize| -> bool {
-                        let base = p & !(CHUNK - 1);
-                        let Some(slot) = find_slot(base) else { return false };
-                        let c = cand.get(slot) as usize;
-                        if c == 0 {
-                            return false;
-                        }
-                        let m = masks.get(c - 1);
-                        let (off, end) = (p - base, p - base + size);
-                        let hit = (off / page..=((end - 1) / page).min(npages - 1)).any(|pi| m & (1u64 << pi) != 0);
-                        if hit {
-                            USED[slot].fetch_sub(size, Ordering::Relaxed);
-                        }
-                        hit
-                    };
-                    filter(&mut heads, &mut tails, &mut gone, &mut |_, _| {});
-                    // The pages go back to the OS outside the lock; only then
-                    // may they be carved again.
-                    extern "C" {
-                        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-                    }
-                    const MADV_DONTNEED: i32 = 4;
-                    for slot in 0..n {
-                        let c = cand.get(slot) as usize;
-                        if c == 0 {
-                            continue;
-                        }
-                        let m = masks.get(c - 1);
-                        let base = CHUNKS[slot].load(Ordering::Relaxed);
-                        let mut done = 0u64;
-                        for pi in 0..npages {
-                            if m & (1u64 << pi) != 0 && madvise((base + pi * page) as *mut std::ffi::c_void, page, MADV_DONTNEED) == 0 {
-                                done |= 1u64 << pi;
-                                st.decommitted_pages += 1;
-                                DECOMMITTED_BYTES.fetch_add(page, Ordering::Relaxed);
-                            }
-                        }
-                        masks.set(c - 1, done);
-                    }
-                    POOL.with(|_pool| {
-                        for c in 0..ncand {
-                            if masks.get(c) != 0 {
-                                DECOMMITTED[maybe.get(c) as usize].fetch_or(masks.get(c), Ordering::Relaxed);
-                            }
-                        }
-                        DEC_PENDING.store(true, Ordering::Relaxed);
-                    });
-                }
-            }
+        if let Some(pages) = pages.as_ref().filter(|_| marked != 0) {
+            pages.decommit(&maybe, marked, &mut st);
         }
         // Give the surviving blocks back.
         POOL.with(|pool| {
