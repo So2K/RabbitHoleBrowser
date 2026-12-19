@@ -439,6 +439,12 @@ impl SvgTree {
         self.rasterize_mode(fonts, pw, ph, Some((width, height)))
     }
 
+    /// Rasterize as an image of the CSS size `width`×`height` into exactly
+    /// `pw`×`ph` pixels (each axis scaled on its own).
+    pub fn rasterize_viewport_px(&self, fonts: &FontContext, width: f32, height: f32, pw: u32, ph: u32) -> Image {
+        self.rasterize_mode(fonts, pw, ph, Some((width, height)))
+    }
+
     /// `viewport`: render as an image of that CSS size scaled to the pixels.
     fn rasterize_mode(&self, fonts: &FontContext, width: u32, height: u32, viewport: Option<(f32, f32)>) -> Image {
         let width = width.max(1);
