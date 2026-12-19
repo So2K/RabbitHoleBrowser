@@ -2903,6 +2903,12 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
 fn first_strong_rtl(s: &str) -> Option<bool> {
     for c in s.chars() {
         let cp = c as u32;
+        // The directional marks are strong themselves (LRM; RLM, ALM).
+        match cp {
+            0x200E => return Some(false),
+            0x200F | 0x061C => return Some(true),
+            _ => {}
+        }
         if matches!(cp, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF) && c.is_alphabetic() {
             return Some(true);
         }
@@ -3589,7 +3595,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "ruby-position" => to.ruby_under = from.ruby_under,
         "text-wrap-style" => to.text_wrap_style = from.text_wrap_style,
-        "text-autospace" => to.text_autospace = from.text_autospace,
+        "text-autospace" => {
+            to.text_autospace = from.text_autospace;
+            props::keyword_props::copy(prop, from, to);
+        }
         "wrap-inside" => to.wrap_inside_avoid = from.wrap_inside_avoid,
         "text-wrap" => {
             to.text_wrap_style = from.text_wrap_style;

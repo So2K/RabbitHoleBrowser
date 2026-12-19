@@ -2443,6 +2443,14 @@ mod tests {
     use super::*;
     use crate::tokenizer::Tokenizer;
 
+    #[test]
+    fn directional_marks_are_strong_for_dir_auto() {
+        assert_eq!(first_strong_rtl("\u{200F}TES"), Some(true));
+        assert_eq!(first_strong_rtl("\u{061C}1"), Some(true));
+        assert_eq!(first_strong_rtl("\u{200E}\u{05D0}"), Some(false));
+        assert_eq!(first_strong_rtl("123"), None);
+    }
+
     fn parse(s: &str) -> Vec<Selector> {
         let toks = Tokenizer::tokenize(s);
         SelectorParser::new(&toks).parse_list().expect("valid selector")
@@ -2783,6 +2791,12 @@ pub fn lang_range_matches(range: &str, tag: &str) -> bool {
 pub fn first_strong_rtl(s: &str) -> Option<bool> {
     for c in s.chars() {
         let cp = c as u32;
+        // The directional marks are strong themselves (LRM; RLM, ALM).
+        match cp {
+            0x200E => return Some(false),
+            0x200F | 0x061C => return Some(true),
+            _ => {}
+        }
         if matches!(cp, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF) && c.is_alphabetic() {
             return Some(true);
         }

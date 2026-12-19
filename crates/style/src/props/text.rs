@@ -178,6 +178,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     "keep-all" => WordBreak::KeepAll,
                     "auto-phrase" => WordBreak::AutoPhrase,
                     "break-word" => WordBreak::BreakWord,
+                    "manual" => WordBreak::Manual,
                     _ => return true,
                 };
             }
@@ -672,11 +673,10 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             _ => return true,
         },
         "text-autospace" => {
-            let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
-            if kws.len() != comps.len() {
-                return true;
+            if matches!(super::keyword_props::specified_checked(name, comps), Some(Some(_))) {
+                super::keyword_props::apply(name, comps, style, &|_| None);
+                style.text_autospace = super::keyword_props::autospace_on(style);
             }
-            style.text_autospace = !kws.iter().any(|k| k == "no-autospace");
         }
         "text-wrap-style" => match values::ident(c0).as_deref() {
             Some("auto") => style.text_wrap_style = 0,

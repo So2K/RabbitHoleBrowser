@@ -35,6 +35,7 @@ pub(crate) fn line_rules(style: &ComputedStyle) -> lb::Rules {
             WordBreak::KeepAll => 1,
             WordBreak::AutoPhrase => 2,
             WordBreak::BreakAll => 3,
+            WordBreak::Manual => 4,
             _ => 0,
         },
         cjk: matches!(style.lang, rabbithole_style::LANG_JA | rabbithole_style::LANG_ZH),

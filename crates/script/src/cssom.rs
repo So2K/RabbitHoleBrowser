@@ -18,6 +18,7 @@ mod images;
 mod svg;
 mod keywords;
 mod shapes;
+mod textprops;
 mod transforms;
 
 /// Serialize CSS tokens back to text.
@@ -949,7 +950,8 @@ fn scroll_edge_property(name: &str) -> bool {
 }
 
 fn checked_property(name: &str) -> bool {
-    wrap_property(name)
+    textprops::handles(name)
+        || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
@@ -1081,6 +1083,9 @@ fn wrap_property(name: &str) -> bool {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if let Some(result) = textprops::specified(name, tokens) {
+        return result;
+    }
     if transforms::handles(name) {
         return transforms::specified(name, tokens);
     }
@@ -3110,13 +3115,18 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             v
         }
         "text-transform" if s.text_transform_extra & 4 != 0 => "math-auto".to_string(),
-        "text-transform" => match s.text_transform {
-            rabbithole_style::TextTransform::None => "none",
-            rabbithole_style::TextTransform::Uppercase => "uppercase",
-            rabbithole_style::TextTransform::Lowercase => "lowercase",
-            rabbithole_style::TextTransform::Capitalize => "capitalize",
+        "text-transform" => {
+            let case = match s.text_transform {
+                rabbithole_style::TextTransform::None => "",
+                rabbithole_style::TextTransform::Uppercase => "uppercase",
+                rabbithole_style::TextTransform::Lowercase => "lowercase",
+                rabbithole_style::TextTransform::Capitalize => "capitalize",
+            };
+            let mut parts: Vec<&str> = if case.is_empty() { Vec::new() } else { vec![case] };
+            if s.text_transform_extra & 1 != 0 { parts.push("full-width"); }
+            if s.text_transform_extra & 2 != 0 { parts.push("full-size-kana"); }
+            if parts.is_empty() { "none".to_string() } else { parts.join(" ") }
         }
-        .to_string(),
         "vertical-align" => match s.vertical_align {
             rabbithole_style::VerticalAlign::Baseline => "baseline".into(),
             rabbithole_style::VerticalAlign::Middle => "middle".into(),
