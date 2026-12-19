@@ -682,6 +682,7 @@ impl Engine {
         } else {
             rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces))
         };
+        let mut check_css_images = page.has_css_images();
         let incr = &mut page.incr;
         let mut anim_changes: Vec<crate::animations::Change> = Vec::new();
         let mut anim_full = fresh;
@@ -722,6 +723,10 @@ impl Engine {
                 }
             }
             anim_full = out.full;
+            // A removed subtree can disappear without per-element changes.
+            check_css_images = check_css_images && (out.full || !out.flat_changed.is_empty()
+                || out.changes.iter().any(crate::images::css_images_changed)
+                || log.entries.iter().any(|m| matches!(m, Mutation::Children { child, .. } if !page.doc.is_connected(*child))));
             damaged |= out.full || !out.changes.is_empty() || !out.flat_changed.is_empty();
             if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().map(|s| !s.transitions.is_empty() || !s.animations.is_empty()).unwrap_or(false))) {
                 anim_changes = out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone())).collect();
@@ -933,6 +938,9 @@ impl Engine {
         }
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
+        }
+        if check_css_images {
+            page.release_unused_css_images();
         }
         // A synchronous style read can make :focus hide the focused node.
         // Retain focus until script has finished and the task can dispatch blur.

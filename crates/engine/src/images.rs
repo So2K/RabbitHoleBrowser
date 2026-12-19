@@ -841,6 +841,46 @@ impl ImageState {
     }
 }
 
+/// The URLs backed by the page's CSS image map, in prefetch order.
+pub(crate) fn for_each_css_image(styles: &rabbithole_style::StyledTree, mut visit: impl FnMut(NodeId, &String)) {
+    for group in [&styles.styles, &styles.before, &styles.after, &styles.marker, &styles.first_letter, &styles.first_line] {
+        for (node, style) in group.iter().enumerate() {
+            if let Some(style) = style {
+                style_image_urls(style, &mut |u| visit(node, u));
+            }
+        }
+    }
+}
+
+fn style_images(style: &rabbithole_style::ComputedStyle) -> impl Iterator<Item = &rabbithole_style::BackgroundImage> {
+    let border = style.border_image.as_deref().map(|b| &b.source);
+    let list = style.list_style_image.as_deref().filter(|_| style.display == rabbithole_style::Display::ListItem);
+    style.background_layers.iter().chain(style.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list)
+}
+
+/// Avoid scanning the styled tree for a color, size or position change.
+pub(crate) fn css_images_changed(change: &rabbithole_style::StyleChange) -> bool {
+    if change.pseudo_changed {
+        return true;
+    }
+    let Some(old) = &change.old else { return false };
+    let Some(new) = &change.new else { return true };
+    old.content != new.content || style_images(old).ne(style_images(new))
+}
+
+pub(crate) fn style_image_urls(style: &rabbithole_style::ComputedStyle, visit: &mut dyn FnMut(&String)) {
+    for image in style_images(style) {
+        image.for_each_url(visit);
+    }
+    if let rabbithole_style::Content::Items(items) = &style.content {
+        for item in items {
+            if let rabbithole_style::ContentItem::Url(u) | rabbithole_style::ContentItem::ScaledUrl(u, _) = item {
+                visit(u);
+            }
+        }
+    }
+}
+
 fn collect_backgrounds(b: &LayoutBox, view: &Rect, have: &HashMap<String, Arc<Image>>, out: &mut Vec<String>) {
     if out.len() >= 64 {
         return;
@@ -894,6 +934,40 @@ fn collect_rects(b: &LayoutBox, want: &HashSet<NodeId>, out: &mut HashMap<NodeId
 }
 
 impl Page {
+    pub(crate) fn has_css_images(&self) -> bool {
+        !self.background_images.is_empty() || !self.image_state.bg_pending.is_empty()
+    }
+
+    /// Drop page references to replaced CSS images so the loader's normal
+    /// cache budget can reclaim them. Check all styles, even offscreen and
+    /// generated boxes. A detached node can still have an old style slot.
+    pub(crate) fn release_unused_css_images(&mut self) {
+        let mut unused: HashSet<&String> = self.background_images.keys().chain(self.image_state.bg_pending.iter()).collect();
+        for_each_css_image(&self.styles, |node, url| {
+            if unused.contains(url) && self.doc.is_connected(node) {
+                unused.remove(url);
+            }
+        });
+        if unused.is_empty() {
+            return;
+        }
+        self.anim.for_each_image_url(&mut |url| {
+            // Keyframes computed over an existing style can still carry
+            // relative URLs. The loader keys images by absolute URL.
+            if !unused.remove(url) && !unused.is_empty() && !url.starts_with("data:") {
+                if let Some(absolute) = self.base_url.join(url) {
+                    unused.remove(&absolute.to_string());
+                }
+            }
+        });
+        // Leave the actual request in flight. Another element may need
+        // it, or this URL may become active again before the reply.
+        for url in unused.into_iter().cloned().collect::<Vec<_>>() {
+            self.background_images.remove(&url);
+            self.image_state.bg_pending.remove(&url);
+        }
+    }
+
     /// Eager image requests and their queued events finish before `load`.
     pub(crate) fn has_load_delaying_image(&self) -> bool {
         let state = &self.image_state;
@@ -1182,7 +1256,7 @@ impl Engine {
                 collect_backgrounds(&page.layout.root, &region, &page.background_images, &mut bg);
             }
             for key in bg {
-                if page.image_state.bg_pending.contains(&key) || to_fetch.iter().any(|x| x.to_string() == key) {
+                if page.image_state.bg_pending.contains(&key) {
                     continue;
                 }
                 let Some(u) = Url::parse_absolute(&key).filter(|u| u.scheme != "javascript") else { continue };
@@ -1193,8 +1267,10 @@ impl Engine {
                     }
                     Some(None) => {}
                     None => {
+                        // A pending <img> can share this request with CSS.
+                        let queued = page.image_state.in_flight.contains(&key) || to_fetch.iter().any(|x| *x == u);
                         page.image_state.bg_pending.insert(key);
-                        if !page.image_state.in_flight.contains(&u.to_string()) {
+                        if !queued {
                             to_fetch.push(u);
                         }
                     }

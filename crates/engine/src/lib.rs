@@ -1496,38 +1496,11 @@ impl Loader {
     fn load_background_images(&self, styles: &StyledTree) -> Vec<(String, Arc<Image>)> {
         let mut keys: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
-        let mut consider = |s: &rabbithole_style::ComputedStyle| {
-            let border = s.border_image.as_deref().map(|b| &b.source);
-            for image in s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border) {
-                image.for_each_url(&mut |u| {
-                    if seen.insert(u.clone()) {
-                        keys.push(u.clone());
-                    }
-                });
+        images::for_each_css_image(styles, |_, u| {
+            if seen.insert(u.clone()) {
+                keys.push(u.clone());
             }
-            if let Some(image) = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem) {
-                image.for_each_url(&mut |u| {
-                    if seen.insert(u.clone()) {
-                        keys.push(u.clone());
-                    }
-                });
-            }
-            if let rabbithole_style::Content::Items(items) = &s.content {
-                for it in items {
-                    if let rabbithole_style::ContentItem::Url(u) | rabbithole_style::ContentItem::ScaledUrl(u, _) = it {
-                        if seen.insert(u.clone()) {
-                            keys.push(u.clone());
-                        }
-                    }
-                }
-            }
-        };
-        for s in styles.styles.iter().flatten() {
-            consider(s);
-        }
-        for s in styles.before.iter().flatten().chain(styles.after.iter().flatten()).chain(styles.marker.iter().flatten()).chain(styles.first_letter.iter().flatten()).chain(styles.first_line.iter().flatten()) {
-            consider(s);
-        }
+        });
         // With deferral, only the first ones are fetched before layout; the
         // engine loads those whose boxes are near the viewport afterwards.
         let cap = if self.defer_offscreen_images { self.max_background_images.min(images::PREFETCH_DEFER_BACKGROUNDS) } else { self.max_background_images };
