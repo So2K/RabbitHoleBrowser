@@ -527,8 +527,14 @@ fn css_animation_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResul
     let start = opt(realm, arg(args, 1))?;
     let hold = opt(realm, arg(args, 2))?;
     let rate = num(realm, arg(args, 3))?;
-    let origin = state().borrow().time_origin;
-    with_env(|env| env.set_css_animation(id, start.map(|s| s + origin), hold, rate));
+    // A seek and a cancellation in the same task use the same timeline
+    // sample. Reading the wall clock here would add time to elapsedTime.
+    let (origin, sample) = {
+        let st = state();
+        let st = st.borrow();
+        (st.time_origin, st.time_origin + st.webanim.timeline)
+    };
+    with_env(|env| env.set_css_animation_at(id, start.map(|s| s + origin), hold, rate, sample));
     Ok(Value::Undefined)
 }
 

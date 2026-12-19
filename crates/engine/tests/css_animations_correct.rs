@@ -61,6 +61,73 @@ fn vertical_align_baseline_interpolates_as_zero() {
     assert_eq!(logs(&mut p), vec!["30px"]);
 }
 
+fn pending_css_pair(listeners: &str) -> (Engine, Page) {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><style>
+         @keyframes slide { from { left: 0 } to { left: 10px } }
+         #t { position: relative; opacity: 1; transition: opacity 60s }
+         #t.go { animation: slide 60s; opacity: 0 }
+         </style><div id=t></div>",
+    );
+    let js = format!("const t = document.getElementById('t');
+        {listeners}
+        getComputedStyle(t).opacity;
+        t.classList.add('go');
+        const pending = t.getAnimations();
+        pending.length");
+    assert_eq!(e.eval_in_page(&mut p, &js), "2");
+    (e, p)
+}
+
+#[test]
+fn css_start_events_see_the_timeline_that_sampled_them() {
+    let (e, mut p) = pending_css_pair(
+        "function sample(e) {
+            const a = t.getAnimations().find(x => e.type === 'animationstart'
+                ? x instanceof CSSAnimation : x instanceof CSSTransition);
+            console.log(e.type, a.currentTime, document.timeline.currentTime - a.startTime);
+        }
+        t.addEventListener('animationstart', sample);
+        t.addEventListener('transitionstart', sample);",
+    );
+    // Simulate a busy task between requesting the animations and sampling
+    // them. The elapsed time must still be zero on that first frame.
+    std::thread::sleep(std::time::Duration::from_millis(32));
+    let _ = e.tick(&mut p);
+    let mut out = logs(&mut p);
+    out.sort();
+    assert_eq!(out, ["animationstart 0 0", "transitionstart 0 0"]);
+    // Explicitly seeking a paused animation to a negative time remains valid.
+    let seek = "const a = t.getAnimations()[0]; a.pause(); a.currentTime = -25; a.currentTime";
+    assert_eq!(e.eval_in_page(&mut p, seek), "-25");
+}
+
+#[test]
+fn css_cancel_events_use_the_timeline_of_the_synchronous_seek() {
+    let (e, mut p) = pending_css_pair(
+        "t.style.transitionDelay = '1s';
+        function canceled(e) { console.log(e.type, Math.round(e.elapsedTime * 1e6)); }
+        t.addEventListener('animationcancel', canceled);
+        t.addEventListener('transitioncancel', canceled);",
+    );
+    let _ = e.tick(&mut p);
+    // The wall clock moves between animation frames. A synchronous seek
+    // and cancellation still share the same document timeline sample.
+    std::thread::sleep(std::time::Duration::from_millis(32));
+    let js = "for (const a of t.getAnimations()) {
+        a.currentTime = a instanceof CSSAnimation ? 250 : 1000;
+        a.timeline = null;
+    }";
+    e.eval_in_page(&mut p, js);
+    let _ = e.tick(&mut p);
+    let mut out = logs(&mut p);
+    out.sort();
+    // Compare in microseconds, ignoring only rounding in the timeline subtraction.
+    assert_eq!(out, ["animationcancel 250000", "transitioncancel 0"]);
+}
+
 #[test]
 fn animation_and_transition_events_follow_their_init_dictionaries() {
     let mut e = engine();
