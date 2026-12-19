@@ -1470,6 +1470,16 @@ pub(crate) struct PendingScriptFetch {
     result: Option<Result<rabbithole_net::Response, String>>,
 }
 
+pub(crate) fn poll_script_fetches(fetches: &mut [PendingScriptFetch]) {
+    for fetch in fetches.iter_mut().filter(|f| f.result.is_none()) {
+        fetch.result = match fetch.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("download failed".into())),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        };
+    }
+}
+
 /// Run dynamically inserted scripts whose background download finished.
 /// Returns whether any ran.
 pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
@@ -1477,13 +1487,6 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
         let st = state();
         let mut st = st.borrow_mut();
         let mut ready = Vec::new();
-        for fetch in st.pending_script_fetches.iter_mut().filter(|f| f.result.is_none()) {
-            fetch.result = match fetch.rx.try_recv() {
-                Ok(result) => Some(result),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("download failed".into())),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            };
-        }
         // Ordered scripts wait for every earlier ordered script.
         let mut ordered_blocked = false;
         let mut i = 0;

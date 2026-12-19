@@ -2439,6 +2439,11 @@ impl Engine {
     }
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
+        // A script's load/error handler can read its timing. Poll responses
+        // first so none arriving after the timing drain can run this tick.
+        if let Some(host) = page.script.host.as_mut() {
+            host.poll_script_fetches();
+        }
         TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
@@ -2592,7 +2597,7 @@ impl Engine {
                 eprintln!("[tick] run_timers start");
             }
             let timers = std::time::Instant::now();
-            let ran = host.run_timers(&mut env, now);
+            let ran = host.run_timers_after_script_poll(&mut env, now);
             if std::env::var_os("RH_DEBUG_SCRIPTS").is_some() {
                 eprintln!("[tick] run_timers done (ran={ran})");
             }
