@@ -289,6 +289,65 @@ fn empty_css_imports_do_not_request_the_document() {
 }
 
 #[test]
+fn nested_css_images_follow_the_elements_color_scheme() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", "<!doctype html><div></div>", false);
+    let (origin, _) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    let a = "light-dark(url(light-a.png), url(dark-a.png))";
+    let b = "light-dark(url(light-b.png), url(dark-b.png))";
+    for image in [
+        format!("image-set({a} 1x)"),
+        format!("-webkit-cross-fade({a}, {b}, 25%)"),
+        format!("image-set(-webkit-cross-fade({a}, {b}, 25%) 1x)"),
+    ] {
+        let specified = eval(&engine, &mut page, &format!(
+            "var box = document.querySelector('div'); box.style.backgroundImage = ''; box.style.backgroundImage = '{image}'; box.style.backgroundImage"
+        ));
+        assert!(specified.contains("light-a.png") && specified.contains("dark-a.png"), "{image}: {specified}");
+        for (scheme, other) in [("dark", "light"), ("light", "dark")] {
+            let computed = eval(&engine, &mut page, &format!(
+                "box.style.colorScheme = '{scheme}'; getComputedStyle(box).backgroundImage"
+            ));
+            assert!(computed.contains(&format!("{scheme}-a.png")) && !computed.contains(other), "{image}: {computed}");
+            if image.contains("cross-fade") {
+                assert!(computed.contains(&format!("{scheme}-b.png")), "{image}: {computed}");
+            }
+        }
+    }
+    let specified = eval(&engine, &mut page,
+        "box.style.backgroundImage = 'none'; box.style.backgroundImage = 'image-set(light-dark(url(a.png), image-set(url(b.png) 1x)) 1x)'; box.style.backgroundImage"
+    );
+    assert_eq!(specified, "none", "an indirect image-set() must not replace the previous value");
+}
+
+#[test]
+fn nested_css_fade_fetches_only_selected_images_and_paints_their_blend() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", r#"<!doctype html><body style="margin:0">
+        <div style="width:40px;height:20px;color-scheme:dark;
+            background-image:image-set(-webkit-cross-fade(
+                light-dark(url(light-a.png), url(red.png)),
+                light-dark(url(light-b.png), url(blue.png)), 25%) 1x)"></div>"#, false);
+    route(&mut routes, "/red.png", "image/png", include_bytes!("fixtures/images/red_20x10.png").to_vec(), false);
+    route(&mut routes, "/blue.png", "image/png", include_bytes!("fixtures/images/blue_40x20.png").to_vec(), false);
+    let (origin, _) = serve(routes);
+    let mut engine = Engine::new_bundled_fonts_only();
+    let vp = Viewport { width: 80.0, height: 40.0 };
+    let loaded = engine.loader.load(&format!("{origin}/"), vp).unwrap();
+    let mut images: Vec<_> = engine.loader.resource_timings.lock().unwrap().iter()
+        .map(|e| e.request_url.to_string())
+        .filter(|url| url.ends_with(".png"))
+        .collect();
+    images.sort();
+    assert_eq!(images, [format!("{origin}/blue.png"), format!("{origin}/red.png")]);
+    let page = engine.build_page(loaded, vp);
+    let mut canvas = Canvas::new(80, 40);
+    engine.render(&page, &mut canvas, 0.0, 0.0);
+    assert_eq!(canvas.data[5 * 80 + 5], 0xbf0040); // 75% red, 25% blue
+}
+
+#[test]
 fn script_inserted_stylesheet_loads_in_the_background() {
     let mut routes = Routes::new();
     route(&mut routes, "/", "text/html", r#"<!doctype html><body><div id="t" style="height:10px">box</div></body>"#, false);

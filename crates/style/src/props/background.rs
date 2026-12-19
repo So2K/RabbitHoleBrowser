@@ -315,8 +315,7 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
     }
 }
 
-/// Parse a `<bg-image>` component: `none`, `url()`, a gradient, or
-/// `image-set()`/`-webkit-image-set()` (first url).
+/// Parse a `<bg-image>` component, resolving image choices for this element.
 pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if values::is_ident(c, "none") {
         return Some(BackgroundImage::None);
@@ -328,7 +327,7 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
         return Some(g);
     }
     if let Some(f) = super::fn_name(c) {
-        if f.ends_with("image-set") {
+        if f == "image-set" || f == "-webkit-image-set" {
             return parse_image_set_value(c, current, ctx);
         }
         if f == "light-dark" {
@@ -361,6 +360,21 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
                 1 => list.pop(),
                 _ => Some(BackgroundImage::Fallback(list)),
             };
+        }
+        if f == "-webkit-cross-fade" {
+            // The legacy syntax gives the weight of the second image as
+            // either a fraction or a percentage. Reuse the standard fade.
+            let args = super::fn_args(c);
+            let [from, to, amount] = args.as_slice() else { return None };
+            let ([from], [to], [amount]) = (from.as_slice(), to.as_slice(), amount.as_slice()) else { return None };
+            let pct = match amount {
+                [Token::Percentage(p)] => *p,
+                [Token::Number(n)] => *n * 100.0,
+                _ => return None,
+            }.clamp(0.0, 100.0);
+            let from = parse_image(from, current, ctx)?;
+            let to = parse_image(to, current, ctx)?;
+            return Some(BackgroundImage::CrossFade(vec![(from, Some(100.0 - pct)), (to, Some(pct))]));
         }
         if f == "cross-fade" {
             // cross-fade(<cf-image>#) with <cf-image> = <image> | <color>
@@ -439,9 +453,28 @@ impl<T> ImageSetPicker<T> {
     }
 }
 
-/// `image-set()` as an image: candidates are URLs, strings or gradients
-/// with an optional resolution (`<number>x`, `dppx`, `dpi`, `dpcm`) and
-/// `type()`. A negative or zero resolution invalidates the whole value.
+/// CSS Images 4 §2.4: an option accepts a string or any `<image>` except
+/// another `image-set()`, even indirectly through an image function.
+fn image_set_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
+    if let [Token::String(s)] = c {
+        return Some(BackgroundImage::Url(ctx.url(s)));
+    }
+    if values::is_ident(c, "none") || c.iter().any(|t| matches!(t, Token::Function(f)
+        if f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set"))) {
+        return None;
+    }
+    parse_image(c, current, ctx)
+}
+
+/// Validate an image option for CSSOM without resolving its URLs or
+/// replacing its specified value with the current color scheme's choice.
+pub fn valid_image_set_image(c: &[Token]) -> bool {
+    let ctx = ApplyCtx { len: values::calc_context(), pseudo: false, base: None, document_base: "", resolve: &|_, _| None };
+    image_set_image(c, Color::BLACK, &ctx).is_some()
+}
+
+/// `image-set()` options have an optional resolution (`<number>x`, `dppx`,
+/// `dpi`, `dpcm`) and `type()`. Negative resolutions invalidate the value.
 /// The supported candidate for the display's device pixel ratio wins (see
 /// [`ImageSetPicker`]).
 fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
@@ -452,16 +485,8 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
         let mut supported = true;
         for t in arg {
             if image.is_none() {
-                if let Some(u) = crate::cascade::url_of(t) {
-                    image = Some(BackgroundImage::Url(ctx.url(&u)));
-                    continue;
-                }
-                if let [Token::String(s)] = t {
-                    image = Some(BackgroundImage::Url(ctx.url(s)));
-                    continue;
-                }
-                if let Some(g) = parse_gradient(t, current, ctx) {
-                    image = Some(g);
+                image = image_set_image(t, current, ctx);
+                if image.is_some() {
                     continue;
                 }
             }
