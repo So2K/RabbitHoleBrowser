@@ -1717,6 +1717,30 @@ fn zoom_scales_rem_viewport_and_border_keywords() {
 }
 
 #[test]
+fn zoomed_elements_zoom_their_initial_widths_and_keep_zoom_through_all_initial() {
+    let (doc, tree) = styled(
+        "<div id=a>x</div><p>y</p>",
+        "div {zoom: 10; border-style: solid} p {zoom: 2; all: initial}",
+    );
+    assert_eq!(style_of(&doc, &tree, "div").border_width.top, 30.0);
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!(p.effective_zoom, 2.0);
+    assert_eq!(p.font_size, 32.0);
+}
+
+#[test]
+fn explicit_inherit_across_zoom_scales_grid_tracks_and_intrinsic_sizes() {
+    let (doc, tree) = styled(
+        "<div id=a><p>x</p></div>",
+        "div {grid-auto-columns: 10px; contain-intrinsic-width: 10px} p {zoom: 2; grid-auto-columns: inherit; contain-intrinsic-width: inherit}",
+    );
+    let p = style_of(&doc, &tree, "p");
+    assert_eq!(p.contain_intrinsic_width, Some(20.0));
+    assert!(matches!(p.grid_auto_columns.as_slice(), [TrackSize::Length(Length::Px(v))] if *v == 20.0));
+    let _ = doc;
+}
+
+#[test]
 fn explicit_inherit_across_zoom_keeps_the_unzoomed_length() {
     let (doc, tree) = styled("<div id=a><p>x</p></div>", "div {width: 50px} p {zoom: 2; width: inherit}");
     assert_eq!(style_of(&doc, &tree, "p").width, Length::Px(100.0));
