@@ -110,6 +110,18 @@ fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
         if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
             frame = Some(f);
         }
+        // A quiet queue may mean the worker is still rastering. An
+        // existing frame can service a scroll within its overscan, but a
+        // jump beyond it needs a frame that actually reaches the new view.
+        let area = rabbithole_engine::gfx::Rect::new(0.0, 0.0, dev.0 as f32, dev.1 as f32);
+        let covers = |f: &Frame| f.covers_area(dev.0, dev.1, area, at, dev.2);
+        if matches!(step, Step::Scroll(_)) && !frame.as_ref().is_some_and(covers) {
+            let msg = wait_for(&rx, tab, Duration::from_secs(30), |msg| {
+                matches!(msg, FromContent::Frame(f) if f.scroll == at || covers(f))
+            });
+            let Some((_, FromContent::Frame(f))) = msg else { panic!("no frame for scroll {at:?}") };
+            frame = Some(f);
+        }
         shots.push(take(&frame, at, &mut before));
     }
     rabbithole_engine::tiles::set_test_override(None);

@@ -111,6 +111,10 @@ fn stats(tab: u64) -> super::super::worker::PaintStats {
 /// Scroll `kind` through `steps` and compare every composited viewport with
 /// a fresh paint. `quiet_inside`: steps that stay inside the overscan paint nothing.
 fn run(tab: u64, kind: &str, steps: &[f32], quiet_inside: bool) {
+    // This oracle uses the fixed 0.75/0.25 margins below. A velocity-aware
+    // worker also tops up the resting margins after a scroll, sometimes
+    // while the reference is painting. scroll_ahead tests that policy.
+    super::super::worker::NO_AHEAD_TABS.lock().unwrap().extend([tab, tab + 1000]);
     let html = page(kind);
     let (sink, rx) = sink();
     let h = spawn(tab, &sink);

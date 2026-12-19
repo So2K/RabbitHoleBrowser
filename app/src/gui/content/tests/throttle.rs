@@ -158,7 +158,9 @@ fn a_hidden_top_level_tab_is_throttled_and_resumes_when_shown() {
     if std::env::var("RH_BG_THROTTLE").as_deref() == Ok("0") { return; }
     let tab = unique_tab();
     let (sink, rx) = sink();
-    let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(800, 600, 1.0)), sink);
+    // Keep the entire moving box visible (x <= 260, y <= 90) while
+    // limiting the raster work competing with timers on a busy runner.
+    let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(320, 180, 1.0)), sink);
     h.send(ToContent::SetActive(true));
     load(&h, TOP_LEVEL);
     wait_for(&rx, tab, Duration::from_secs(30), is_frame).expect("first frame");
