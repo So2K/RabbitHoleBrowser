@@ -301,6 +301,9 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         "text-underline-offset" => {
             if values::is_ident(c0, "auto") {
                 style.text_underline_offset = UnderlineOffset::Auto;
+            } else if let Some(Length::Calc(_, p)) = super::len_no_auto(c0, ctx).filter(|l| matches!(l, Length::Calc(v, _) if *v == 0.0)) {
+                // (`calc(70% + 0em)` is `70%`.)
+                style.text_underline_offset = UnderlineOffset::Percent(p);
             } else if let Some(t) = super::px(c0, ctx) {
                 style.text_underline_offset = UnderlineOffset::Px(t);
             } else if let [Token::Percentage(p)] = c0 {
@@ -308,11 +311,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             } else if let Some(l) = super::len_no_auto(c0, ctx) {
                 // calc() mixing lengths and percentages: resolve against
                 // this element's font size.
-                style.text_underline_offset = match l {
-                    // (`calc(70% + 0em)` is `70%`.)
-                    Length::Calc(v, p) if v == 0.0 => UnderlineOffset::Percent(p),
-                    l => UnderlineOffset::Px(l.resolve_or_zero(style.font_size)),
-                };
+                style.text_underline_offset = UnderlineOffset::Px(l.resolve_or_zero(style.font_size));
             }
         }
         "text-underline-position" => {
