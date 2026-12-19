@@ -265,3 +265,22 @@ fn typed_box_calculations_keep_percentages_and_intrinsic_bases() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "calc-size(any, 10% + 20px)|calc-size(calc-size(96px, 2 * size), size)|calc-size(calc(25% + 10px), 5px)|repeat(2, 1fr)");
 }
+
+#[test]
+fn negative_box_calculations_apply_in_layout_and_typed_om() {
+    let (e, mut page) = load("<!doctype html><div style='width:300px'><div id=box style='height:20px'></div></div>");
+    let js = r#"
+      const box = document.getElementById('box'), map = box.attributeStyleMap, computed = box.computedStyleMap();
+      const out = [CSS.supports('width','-5px'), CSS.supports('width','calc(-5px)')];
+      box.style.width = 'calc(-5px)';
+      out.push(box.offsetWidth);
+      map.set('width', CSS.percent(-10));
+      map.set('min-height', CSS.em(-1));
+      map.set('padding-left', CSS.percent(-1));
+      out.push(map.get('width').constructor.name, computed.get('width'), computed.get('min-height'), computed.get('padding-left'), box.offsetWidth);
+      box.style.width = 'calc(50% - 25px)';
+      out.push(box.offsetWidth);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "false|true|0|CSSMathSum|0%|0px|0%|0|125");
+}
