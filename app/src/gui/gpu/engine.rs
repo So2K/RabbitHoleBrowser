@@ -9,6 +9,7 @@
 //! [`policy::MAX_RETRIES`] retries; after that the session stays on the CPU.
 
 use std::ffi::c_void;
+use std::time::{Duration, Instant};
 
 use super::compositor::{Compositor, WINDOW_TEXTURE};
 use super::egl::Egl;
@@ -44,7 +45,7 @@ pub struct FrameInput<'a> {
 struct SceneGl {
     array: ArrayBackend,
     cache: TileCache,
-    last_scene: std::time::Instant,
+    last_scene: Instant,
 }
 
 struct Gpu {
@@ -73,11 +74,11 @@ impl Gpu {
         let cfg = cache_config().for_scene(job.plan.needed.pinned(), current);
         if let Some(sc) = self.scene.as_mut() {
             sc.array.resize(&self.comp.backend, &mut sc.cache, cfg.capacity_slots)?;
-            sc.last_scene = std::time::Instant::now();
+            sc.last_scene = Instant::now();
         } else {
             let array = ArrayBackend::new(&self.comp.backend, cfg.capacity_slots as u32)?;
             log(&format!("tile array ready: {} slices", cfg.capacity_slots));
-            self.scene = Some(SceneGl { array, cache: TileCache::new(cfg), last_scene: std::time::Instant::now() });
+            self.scene = Some(SceneGl { array, cache: TileCache::new(cfg), last_scene: Instant::now() });
         }
         let window = self.comp.texture_id(WINDOW_TEXTURE).map(|id| self.comp.backend.raw_texture(id));
         let sc = self.scene.as_mut().expect("created above");
@@ -128,7 +129,7 @@ impl Engine {
     /// False when nothing was posted.
     pub fn present(&mut self, inp: &FrameInput, want_gpu: bool, cpu: impl FnOnce(Damage, &[u32]) -> bool) -> bool {
         let start_cpu = thread_cpu();
-        let t_present = std::time::Instant::now();
+        let t_present = Instant::now();
         let mut posted = false;
         if want_gpu && self.retry.allowed() && inp.window != self.cpu_window {
             match self.gpu_frame(inp) {
@@ -233,7 +234,7 @@ impl Engine {
             // A canvas-only page needs the window texture but no tiles.
             // Keep the shaders and a single slice across long gaps, while
             // tolerating brief overlays without flushing the scroll cache.
-            if sc.cache.config().capacity_slots > 1 && sc.last_scene.elapsed() >= std::time::Duration::from_secs(3) {
+            if sc.cache.config().capacity_slots > 1 && sc.last_scene.elapsed() >= Duration::from_secs(3) {
                 sc.array.resize(&gpu.comp.backend, &mut sc.cache, 1)?;
                 log("released idle tile storage");
             }

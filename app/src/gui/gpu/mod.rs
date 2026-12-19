@@ -1,7 +1,7 @@
-//! GPU presenter (experimental, off by default): the window canvas is
-//! uploaded as a texture and drawn as one quad through OpenGL ES 3, instead
-//! of being swizzled into the `ANativeWindow` buffer by the CPU. The
-//! software rasterizer still produces every pixel.
+//! GPU presentation is on by default on Android and opt-in on desktop.
+//! The software rasterizer paints the tiles. The GPU composes them with
+//! overlays, embedded frames and the browser UI. For unsupported scenes
+//! the CPU composes the window and the GPU presents it as a texture.
 //!
 //! Layers:
 //! - `policy`: flag (setting / `RH_GPU` / `debug.rabbithole.gpu`), forced
@@ -14,10 +14,7 @@
 //!   frame that shows it.
 //! - `egl` + `engine` (Android): the context and surface, and the present
 //!   thread's switch between GPU and CPU presenting with the fallback.
-//!
-//! Not compiled for use outside Android yet; everything but `egl` and
-//! `engine` builds and is tested on the host.
-// The compositor API is ahead of its users (tile and layer compositing).
+//! - `host` + `desktop`: presentation on desktop platforms.
 #![allow(dead_code)]
 
 pub mod backend;

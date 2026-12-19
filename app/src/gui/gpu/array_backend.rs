@@ -13,6 +13,7 @@ use glow::HasContext;
 use super::exec::{Batch, Instance, SceneBackend, Target};
 use super::gl::GlBackend;
 use super::scene::Blend;
+use super::tile_cache::{CacheConfig, TileCache};
 
 const VERTEX: &str = r#"
 uniform vec2 u_target;   // the surface
@@ -115,6 +116,30 @@ pub struct ArrayBackend {
 const UNIT_ARRAY: u32 = 3;
 const UNIT_WINDOW: u32 = 4;
 
+/// Allocate the tile storage using the same limits and format on the
+/// first frame and on later resizes. Unit 0 belongs to the compositor.
+fn define_array(ctx: &glow::Context, array: glow::Texture, slots: usize) -> Result<(), String> {
+    // SAFETY: the present thread owns the current context and the array.
+    // The uploads come later, so there is no client pixel buffer.
+    unsafe {
+        let max = ctx.get_parameter_i32(glow::MAX_ARRAY_TEXTURE_LAYERS).max(0) as usize;
+        if !(1..=max).contains(&slots) {
+            return Err(format!("invalid tile array size {slots} (limit {max})"));
+        }
+        let target = glow::TEXTURE_2D_ARRAY;
+        ctx.active_texture(glow::TEXTURE0 + UNIT_ARRAY);
+        ctx.bind_texture(target, Some(array));
+        ctx.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        ctx.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        ctx.tex_parameter_i32(target, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        ctx.tex_parameter_i32(target, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        ctx.tex_image_3d(target, 0, glow::RGBA8 as i32, 256, 256, slots as i32, 0,
+            glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+        ctx.active_texture(glow::TEXTURE0);
+    }
+    Ok(())
+}
+
 impl ArrayBackend {
     /// `capacity` slices are allocated at once. The context of `gl` must be
     /// current.
@@ -162,19 +187,8 @@ impl ArrayBackend {
                 ctx.vertex_attrib_divisor(i, 1);
             }
             let array = ctx.create_texture()?;
-            ctx.active_texture(glow::TEXTURE0 + UNIT_ARRAY);
-            ctx.bind_texture(glow::TEXTURE_2D_ARRAY, Some(array));
-            ctx.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            ctx.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            ctx.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            ctx.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            let layers = capacity.max(1) as i32;
-            let max_layers = ctx.get_parameter_i32(glow::MAX_ARRAY_TEXTURE_LAYERS);
-            if layers > max_layers {
-                return Err(format!("{layers} slices exceed the {max_layers} array layers of this GPU"));
-            }
-            ctx.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, 256, 256, layers, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            ctx.active_texture(glow::TEXTURE0);
+            let layers = capacity.max(1);
+            define_array(ctx, array, layers as usize)?;
             let ab = ArrayBackend {
                 program,
                 vao,
@@ -182,7 +196,7 @@ impl ArrayBackend {
                 array,
                 window: array,
                 slots: 0,
-                capacity: layers as u32,
+                capacity: layers,
                 u_target: ctx.get_uniform_location(program, "u_target"),
                 u_offset: ctx.get_uniform_location(program, "u_offset"),
                 u_mode: ctx.get_uniform_location(program, "u_mode"),
@@ -198,26 +212,14 @@ impl ArrayBackend {
 
     /// Redefining the texture discards every slice. Reset its cache at
     /// the same time so a reused generation still gets a full upload.
-    pub fn resize(&mut self, gl: &GlBackend, cache: &mut super::tile_cache::TileCache, slots: usize) -> Result<(), String> {
+    pub fn resize(&mut self, gl: &GlBackend, cache: &mut TileCache, slots: usize) -> Result<(), String> {
         if slots == self.capacity as usize {
             return Ok(());
         }
-        let ctx = gl.context();
-        // SAFETY: the present thread owns the current context and the
-        // array. No client pixel buffer is supplied.
-        unsafe {
-            let max = ctx.get_parameter_i32(glow::MAX_ARRAY_TEXTURE_LAYERS);
-            if slots == 0 || slots > max as usize {
-                return Err(format!("invalid tile array size {slots} (limit {max})"));
-            }
-            ctx.active_texture(glow::TEXTURE0 + UNIT_ARRAY);
-            ctx.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.array));
-            ctx.tex_image_3d(glow::TEXTURE_2D_ARRAY, 0, glow::RGBA8 as i32, 256, 256, slots as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            ctx.active_texture(glow::TEXTURE0);
-        }
+        define_array(gl.context(), self.array, slots)?;
         self.capacity = slots as u32;
         self.slots = 0;
-        *cache = super::tile_cache::TileCache::new(super::tile_cache::CacheConfig { capacity_slots: slots, ..cache.config() });
+        *cache = TileCache::new(CacheConfig { capacity_slots: slots, ..cache.config() });
         Ok(())
     }
 

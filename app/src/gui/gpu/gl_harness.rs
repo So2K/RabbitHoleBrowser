@@ -172,6 +172,11 @@ fn tile_array_resize_reuploads_the_same_generation() {
     let canvas = chrome(TARGET.0, TARGET.1);
     let (before, first, _) = gl.render(&scene, &mut cache, 1, &canvas, UploadPlan::Full);
     assert!(first.uploads > 0);
+    for slots in [0, usize::MAX] {
+        assert!(gl.array.resize(&gl.comp.backend, &mut cache, slots).is_err());
+        assert_eq!(cache.config().capacity_slots, 96);
+        assert!(cache.resident() > 0);
+    }
     for slots in [192, 1, 96] {
         gl.array.resize(&gl.comp.backend, &mut cache, slots).unwrap();
         assert_eq!(cache.resident(), 0);
