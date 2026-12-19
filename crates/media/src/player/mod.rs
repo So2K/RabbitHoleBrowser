@@ -7,7 +7,7 @@
 
 use crate::audio::AudioSink;
 use crate::decode::{Decoder, Pcm};
-use crate::demux::mp4::CompositionTimes;
+use crate::demux::mp4::VideoSampleTimes;
 use crate::demux::TrackInfo;
 use crate::mse::MseHandle;
 use crate::source::{ByteFetcher, RangedSource};
@@ -475,14 +475,23 @@ fn push_pcm(shared: &Shared, pts: f64, mut pcm: Pcm, from: f64) -> bool {
 
 // ------------------------------------------------------------ direct files
 
-fn file_video_times(tb: Option<TimeBase>, composition: Option<&CompositionTimes>, raw: i64) -> (f64, f64) {
+fn file_video_times(tb: Option<TimeBase>, times: Option<&VideoSampleTimes>, raw: i64) -> (f64, f64) {
     let seconds = |ticks: i64| tb.and_then(|tb| tb.calc_time(ticks.into())).map(secs).unwrap_or(0.0);
-    if let Some((pts, dts)) = composition.and_then(|c| c.timestamps(raw)) {
+    if let Some((pts, dts)) = times.and_then(|c| c.timestamps(raw)) {
         (seconds(pts), seconds(dts))
     } else {
         let pts = seconds(raw);
         (pts, pts)
     }
+}
+
+fn file_seek_target(time: Time, audio_id: Option<u32>, video_id: Option<u32>, tb: Option<TimeBase>, times: Option<&VideoSampleTimes>) -> SeekTo {
+    if let (Some(track_id), Some(tb), Some(times)) = (video_id, tb, times) {
+        if let Some(raw) = tb.calc_timestamp(time).and_then(|t| times.sync_at_or_before(t.get())) {
+            return SeekTo::Timestamp { ts: raw.into(), track_id };
+        }
+    }
+    SeekTo::Time { time, track_id: audio_id }
 }
 
 fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: bool) {
@@ -526,8 +535,8 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         shared.fail(ERR_SRC_NOT_SUPPORTED, format!("unsupported video track ({vcodec})"));
         return;
     }
-    let composition = if vtx.is_some() && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
-        video_id.and_then(|id| CompositionTimes::read(&src, id))
+    let sample_times = if vtx.is_some() && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_ISOMP4 {
+        video_id.and_then(|id| VideoSampleTimes::read(&src, id))
     } else {
         None
     };
@@ -617,7 +626,8 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 format = f;
             }
             let to = Time::try_from_secs_f64(t).unwrap_or(Time::ZERO);
-            match format.seek(SeekMode::Accurate, SeekTo::Time { time: to, track_id: audio_id }) {
+            let position = file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref());
+            match format.seek(SeekMode::Accurate, position) {
                 Ok(_) => {}
                 Err(e) => {
                     if t > 0.0 {
@@ -681,7 +691,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                             shared.fail(ERR_DECODE, "video sample exceeds the decoder limit".into());
                             return;
                         }
-                        let (pts, dts) = file_video_times(video_tb, composition.as_ref(), p.pts.get());
+                        let (pts, dts) = file_video_times(video_tb, sample_times.as_ref(), p.pts.get());
                         if infer_video_duration {
                             let span = video_tb.and_then(|tb| tb.calc_duration(p.dur)).map(secs).unwrap_or(0.0);
                             // B pictures can be read after a later presentation time.

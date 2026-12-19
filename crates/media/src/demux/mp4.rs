@@ -102,20 +102,73 @@ fn edit_offset(trak: &[u8]) -> i64 {
     0
 }
 
-/// Symphonia 0.6.1 returns the unedited decode timestamp as packet PTS
-/// for MP4. Join the progressive track's stts and ctts runs once, keeping
-/// only the exclusive decode-time end and composition offset of each run.
-pub(crate) struct CompositionTimes {
-    runs: Vec<(i64, i64)>,
-    edit: i64,
+/// Bounded entries of a full-box sample table. Headers declare the number
+/// of records, which must fit in the table before any allocation.
+fn sample_table(table: &[u8], stride: usize) -> Option<std::slice::ChunksExact<'_, u8>> {
+    let data = table.get(8..)?;
+    let n = be32(table, 4) as usize;
+    if n == 0 || n > 1 << 20 {
+        return None;
+    }
+    Some(data.get(..n.checked_mul(stride)?)?.chunks_exact(stride))
 }
 
-impl CompositionTimes {
+/// Translate one-based sync sample numbers to the raw timestamps accepted
+/// by the demuxer. Walk duration runs once, even for long variable-rate files.
+fn sync_times(stss: &[u8], stts: &[u8]) -> Option<Vec<i64>> {
+    let samples = sample_table(stss, 4)?;
+    let mut durations = sample_table(stts, 8)?;
+    if stss[0] != 0 || stts[0] != 0 {
+        return None;
+    }
+    let mut times = Vec::with_capacity(samples.len());
+    let (mut index, mut at, mut left, mut step) = (0u32, 0i64, 0u32, 0i64);
+    for entry in samples {
+        let target = be32(entry, 0).checked_sub(1)?;
+        if target < index {
+            return None;
+        }
+        loop {
+            if left == 0 {
+                let run = durations.next()?;
+                left = be32(run, 0);
+                step = be32(run, 4) as i64;
+                if left == 0 || step == 0 {
+                    return None;
+                }
+            }
+            if target == index {
+                times.push(at);
+                index += 1;
+                at = at.checked_add(step)?;
+                left -= 1;
+                break;
+            }
+            let n = (target - index).min(left);
+            at = at.checked_add(step.checked_mul(n as i64)?)?;
+            index += n;
+            left -= n;
+        }
+    }
+    Some(times)
+}
+
+/// Symphonia 0.6.1 returns the unedited decode timestamp as packet PTS
+/// and seeks to individual packets. Keep the end and composition offset
+/// of each progressive MP4 run, plus the raw decode times of sync samples.
+pub(crate) struct VideoSampleTimes {
+    runs: Vec<(i64, i64)>,
+    edit: i64,
+    sync: Vec<i64>,
+}
+
+impl VideoSampleTimes {
     pub(crate) fn read(src: &crate::source::RangedSource, track_id: u32) -> Option<Self> {
         // The probe has traversed these headers. Skip mdat by its declared
         // length, including for a trailing moov with a gap in the download.
         let mut pos = 0;
-        while let Some((ty, Some(size), hl)) = src.with_buffered(pos, box_header)? {
+        while let Some((ty, declared, hl)) = src.with_buffered(pos, box_header)? {
+            let size = declared.or_else(|| src.total()?.checked_sub(pos))?;
             if size < hl as u64 {
                 return None;
             }
@@ -142,15 +195,6 @@ impl CompositionTimes {
     }
 
     fn parse(moov: &[u8], track_id: u32) -> Option<Self> {
-        fn entries(table: &[u8]) -> Option<std::slice::ChunksExact<'_, u8>> {
-            let data = table.get(8..)?;
-            let n = be32(table, 4) as usize;
-            if n == 0 || n > 1 << 20 {
-                return None;
-            }
-            Some(data.get(..n * 8)?.chunks_exact(8))
-        }
-
         let (_, trak) = boxes(moov).find(|(ty, trak)| {
             ty == b"trak" && find(trak, b"tkhd").is_some_and(|t| {
                 let at = if t.first() == Some(&1) { 20 } else { 12 };
@@ -159,10 +203,13 @@ impl CompositionTimes {
         })?;
         let mdia = find(trak, b"mdia")?;
         let stbl = find(find(mdia, b"minf")?, b"stbl")?;
-        let ctts = find(stbl, b"ctts")?;
         let stts = find(stbl, b"stts")?;
-        let offsets = entries(ctts)?;
-        let mut durations = entries(stts)?;
+        let sync = find(stbl, b"stss").and_then(|s| sync_times(s, stts)).unwrap_or_default();
+        let Some(ctts) = find(stbl, b"ctts") else {
+            return (!sync.is_empty()).then_some(Self { runs: Vec::new(), edit: 0, sync });
+        };
+        let offsets = sample_table(ctts, 8)?;
+        let mut durations = sample_table(stts, 8)?;
         if ctts[0] > 1 || stts[0] != 0 {
             return None;
         }
@@ -193,7 +240,16 @@ impl CompositionTimes {
         if left != 0 || durations.len() != 0 {
             return None;
         }
-        Some(Self { runs, edit: edit_offset(trak) })
+        Some(Self { runs, edit: edit_offset(trak), sync })
+    }
+
+    /// Seeking moves the audio track too. Start decoding early enough for
+    /// both tracks, and discard preroll up to the original requested time.
+    pub(crate) fn sync_at_or_before(&self, target: i64) -> Option<i64> {
+        let end = self.sync.partition_point(|&t| t <= target);
+        self.sync[..end].iter().rev().copied().find(|&raw| {
+            self.timestamps(raw).is_none_or(|(pts, _)| pts <= target)
+        })
     }
 
     /// Stateless lookup also works after a seek or a reopened demuxer.

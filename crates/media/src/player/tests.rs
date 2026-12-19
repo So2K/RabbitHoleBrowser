@@ -23,6 +23,10 @@ fn wait_for(p: &Player, secs: f64, what: &str, f: impl Fn(&Status) -> bool) -> S
 /// Four one-byte samples. The media data precedes the movie metadata so
 /// looking up composition times has to skip it without moving the demuxer.
 fn progressive_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32) -> RangedSource {
+    progressive_mp4_with_sync(version, ctts, stts, edit, &[])
+}
+
+fn progressive_mp4_with_sync(version: u8, ctts: &[u32], stts: &[u32], edit: u32, sync: &[u32]) -> RangedSource {
     use crate::demux::mp4::build::{bx, full};
     fn words(v: &[u32]) -> Vec<u8> {
         v.iter().flat_map(|x| x.to_be_bytes()).collect()
@@ -32,7 +36,8 @@ fn progressive_mp4(version: u8, ctts: &[u32], stts: &[u32], edit: u32) -> Ranged
     let stbl = bx(b"stbl", &[
         full(b"stsd", 0, 0, &[words(&[1]), bx(b"avc1", &[0; 78])].concat()),
         full(b"stts", 0, 0, &words(stts)),
-        full(b"ctts", version, 0, &words(ctts)),
+        if ctts.is_empty() { Vec::new() } else { full(b"ctts", version, 0, &words(ctts)) },
+        if sync.is_empty() { Vec::new() } else { full(b"stss", 0, 0, &words(sync)) },
         full(b"stsc", 0, 0, &words(&[1, 1, 4, 1])),
         full(b"stsz", 0, 0, &words(&[1, 4])),
         full(b"stco", 0, 0, &words(&[1, ftyp.len() as u32 + 8])),
@@ -61,8 +66,8 @@ fn progressive_mp4_presents_b_frames_in_order_after_seek() {
         let mut f = symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
         let track = &f.tracks()[0];
         let (id, tb) = (track.id, track.time_base);
-        let times = CompositionTimes::read(&src, id).unwrap();
-        assert!(CompositionTimes::read(&src, 1).is_none());
+        let times = VideoSampleTimes::read(&src, id).unwrap();
+        assert!(VideoSampleTimes::read(&src, 1).is_none());
         for start in [0u32, 2, 0, 1] {
             f.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: (start * 40).into(), track_id: id }).unwrap();
             for index in start..4 {
@@ -76,14 +81,59 @@ fn progressive_mp4_presents_b_frames_in_order_after_seek() {
 }
 
 #[test]
+fn progressive_mp4_seeks_back_to_the_required_sync_sample() {
+    // The third sample starts at tick 60, and is displayed at 70 when
+    // using the composition offset. A seek to 65 must use the earlier key.
+    for ctts in [&[1, 4, 10][..], &[]] {
+        let src = progressive_mp4_with_sync(0, ctts, &[2, 2, 30, 2, 50], 0, &[2, 1, 3]);
+        let mss = MediaSourceStream::new(Box::new(src.reader()), MediaSourceStreamOptions::default());
+        let mut f = symphonia::default::get_probe().probe(&Hint::new(), mss, FormatOptions::default(), MetadataOptions::default()).unwrap();
+        let (id, tb) = (f.tracks()[0].id, f.tracks()[0].time_base);
+        let times = VideoSampleTimes::read(&src, id).unwrap();
+        for (ms, expected) in [(45, 0), (111, 60), (65, if ctts.is_empty() { 60 } else { 0 }), (70, 60), (0, 0)] {
+            let time = Time::try_from_secs_f64(ms as f64 / 1000.0).unwrap();
+            let position = file_seek_target(time, None, Some(id), tb, Some(&times));
+            f.seek(SeekMode::Accurate, position).unwrap();
+            let first = f.next_packet().unwrap().unwrap();
+            assert_eq!(first.pts.get(), expected, "target {ms}, offsets {ctts:?}");
+        }
+    }
+}
+
+#[test]
+fn the_last_movie_box_can_extend_to_the_end_of_the_resource() {
+    use std::io::Read;
+    let src = progressive_mp4_with_sync(0, &[1, 4, 40], &[1, 4, 40], 40, &[2, 1, 4]);
+    let mut bytes = Vec::new();
+    src.reader().read_to_end(&mut bytes).unwrap();
+    let pos = bytes.windows(4).position(|k| k == b"moov").unwrap();
+    bytes[pos - 4..pos].fill(0);
+    let src = RangedSource::from_bytes(bytes, "video/mp4");
+    let times = VideoSampleTimes::read(&src, 7).unwrap();
+    assert_eq!(times.sync_at_or_before(119), Some(0));
+    assert_eq!(times.sync_at_or_before(120), Some(120));
+    assert_eq!(times.timestamps(120), Some((120, 80)));
+}
+
+#[test]
+fn a_bad_sync_table_cannot_break_composition_times() {
+    for sync in [&[0][..], &[1, 0], &[2, 1], &[2, 3, 2], &[2, 1, 1], &[1, 5], &[u32::MAX, 1]] {
+        let src = progressive_mp4_with_sync(0, &[1, 4, 40], &[1, 4, 40], 40, sync);
+        let times = VideoSampleTimes::read(&src, 7).unwrap();
+        assert_eq!(times.sync_at_or_before(120), None);
+        assert_eq!(times.timestamps(80), Some((80, 40)));
+    }
+}
+
+#[test]
 fn progressive_mp4_joins_variable_duration_runs_and_ignores_bad_tables() {
     let src = progressive_mp4(1, &[2, 3, 10, 1, 0], &[2, 2, 30, 2, 50], 0);
-    let times = CompositionTimes::read(&src, 7).unwrap();
+    let times = VideoSampleTimes::read(&src, 7).unwrap();
     assert_eq!(times.timestamps(60), Some((70, 60)));
     assert_eq!(times.timestamps(110), Some((110, 110)));
     assert_eq!(times.timestamps(160), None);
     for ctts in [&[0][..], &[1, 0, 5], &[1, 3, 1], &[1, 5, 1], &[u32::MAX, 4, 0]] {
-        assert!(CompositionTimes::read(&progressive_mp4(0, ctts, &[1, 4, 40], 0), 7).is_none());
+        assert!(VideoSampleTimes::read(&progressive_mp4(0, ctts, &[1, 4, 40], 0), 7).is_none());
     }
     assert_eq!(file_video_times(TimeBase::try_new(1, 1000), None, 100), (0.1, 0.1));
 }
