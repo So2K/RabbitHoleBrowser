@@ -329,6 +329,15 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     }
 }
 
+fn duration(c: &[Token]) -> Option<f32> {
+    let seconds = super::seconds(c)?;
+    match c {
+        [Token::Function(_), ..] => Some(seconds.max(0.0)),
+        [Token::Dimension(..)] if seconds >= 0.0 => Some(seconds),
+        _ => None,
+    }
+}
+
 fn single_list<'a, T>(comps: &[&'a [Token]], f: impl Fn(&'a [Token]) -> Option<T>) -> Option<Vec<T>> {
     values::split_commas(comps).iter().map(|l| if l.len() == 1 { f(l[0]) } else { None }).collect()
 }
@@ -685,7 +694,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "transition-duration" => {
-            if let Some(v) = single_list(comps, |c| super::seconds(c).filter(|s| *s >= 0.0)) {
+            if let Some(v) = single_list(comps, duration) {
                 each_transition(style, v, |t, d| t.duration = d);
             }
         }
@@ -711,7 +720,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
             // (`auto` is the initial duration; it is 0s for time-based animations.)
-            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { super::seconds(c).filter(|s| *s >= 0.0) }) {
+            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { duration(c) }) {
                 each_animation(style, v, |a, d| a.duration = d);
             }
         }

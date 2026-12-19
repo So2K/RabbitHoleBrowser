@@ -468,7 +468,7 @@ impl MediaValue {
 }
 
 /// CSSOM "serialize an identifier".
-pub(crate) fn escape_ident(s: &str) -> String {
+pub fn escape_ident(s: &str) -> String {
     let mut out = String::new();
     let chars: Vec<char> = s.chars().collect();
     for (i, &c) in chars.iter().enumerate() {

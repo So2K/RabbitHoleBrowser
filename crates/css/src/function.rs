@@ -107,6 +107,13 @@ pub fn unbrace(tokens: &[Token]) -> &[Token] {
 pub fn valid_calls(value: &[Token]) -> bool {
     value.iter().enumerate().all(|(index, token)| {
         let Token::Function(name) = token else { return true };
+        if name.eq_ignore_ascii_case("ident") {
+            // The individual pieces are checked after substitution, e.g.
+            // the comma inside rgb() is not an argument separator here.
+            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return false };
+            let arg = trim(inner);
+            return split_at_first(arg, &Token::Comma).is_none() && valid_argument(arg);
+        }
         if name.eq_ignore_ascii_case("var") {
             // var( <name> [, <declaration-value>?]? ): the name is not empty and
             // is not followed by a block of its own.

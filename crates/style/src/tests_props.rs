@@ -1811,6 +1811,8 @@ fn transition_and_animation_longhands_are_validated() {
         ("transition-timing-function", "auto"), ("transition-timing-function", "cubic-bezier(-0.1, 0.1, 0.5, 0.9)"),
         ("transition-timing-function", "cubic-bezier(1, 2, 3)"), ("transition-timing-function", "steps(0, jump-end)"),
         ("transition-timing-function", "steps(1, jump-none)"), ("transition-timing-function", "steps(2, ())"),
+        ("animation-duration", "-1s"), ("animation-duration", "calc(1px * sibling-count())"),
+        ("transition-delay", "calc(1deg * sibling-index())"), ("animation-duration", "calc(1s * sibling-count(1))"),
         ("transition-duration", "-500ms"), ("transition-duration", "1s 2s"), ("transition-delay", "0"),
         ("transition", "none top"), ("transition", "initial 1s"), ("transition", "1s 2s 3s"), ("transition", "steps(1) steps(2)"),
         ("animation-iteration-count", "-2"), ("animation-direction", "auto"), ("animation-fill-mode", "forwards backwards"),
@@ -1821,12 +1823,46 @@ fn transition_and_animation_longhands_are_validated() {
     for (n, val) in [
         ("transition-property", "none"), ("transition-property", "all, top"), ("transition-timing-function", "cubic-bezier(0, -2, 1, 3)"),
         ("transition-timing-function", "steps(2, jump-none)"), ("transition-timing-function", "linear(0 0%, 1 100%)"),
+        ("animation-duration", "calc(1s * sibling-count())"), ("animation-duration", "calc(1s * -infinity)"),
+        ("transition-delay", "calc(1ms * sibling-index())"), ("transition-duration", "calc(-1s)"),
         ("transition-duration", "calc(2 * 3s)"), ("transition-delay", "-500ms, 1s"), ("transition", "1s -3s cubic-bezier(0, -2, 1, 3) top"),
         ("transition", "none 1s"), ("transition", "allow-discrete display 3s ease-in-out 1s"), ("animation-name", "\"none\", both"),
         ("animation-name", "NONE"), ("animation-iteration-count", "infinite, 2.5"), ("animation-composition", "add, accumulate"),
     ] {
         assert_eq!(v(n, val), Some(true), "{n}: {val}");
     }
+}
+
+#[test]
+fn view_transition_ident_resolves_parts_on_the_element() {
+    use crate::cascade::supports_declaration as check;
+    let valid = |v| check("view-transition-name", &rabbithole_css::Tokenizer::tokenize(v));
+    for v in ["ident()", "ident( )", "ident({})", "ident(x, y)"] {
+        assert_eq!(valid(v), Some(false), "{v}");
+    }
+    for v in ["ident(27px)", "ident(rgb(1,2,3))", "ident(abc 1)", "ident(ident(a) b)"] {
+        assert_eq!(valid(v), Some(true), "{v}");
+    }
+    let get = |s: &ComputedStyle| crate::props::keyword_props::computed(s, "view-transition-name").unwrap();
+    let (doc, t) = styled("<div><p></p><span></span></div>",
+        r#"span { --prefix: ident("item" "-"); view-transition-name: ident(var(--prefix) calc(2 * sibling-index())) }"#);
+    assert_eq!(get(style_of(&doc, &t, "span")), "item-4");
+    assert_eq!(get(&one(r#"view-transition-name: ident(4 "north")"#)), r"\34 north");
+    assert_eq!(get(&one("view-transition-name: ident(a calc(-1.5))")), "a-1");
+    assert_eq!(get(&one("view-transition-name: ident(1.25)")), "none");
+    assert_eq!(get(&one("view-transition-name: outer; view-transition-name: ident(27px)")), "none");
+    assert_eq!(get(&one("view-transition-name: ident(ident(side) bar)")), "sidebar");
+    assert_eq!(one("width: 10px; width: ident(wid th)").width, Length::Auto);
+    let source = format!("view-transition-name: ident({})", "z".repeat(66_000));
+    assert_eq!(get(&one(&source)), "none", "a single identifier cannot bypass the expansion budget");
+}
+
+#[test]
+fn computed_duration_clamps_calculations_but_delay_keeps_the_sign() {
+    let s = one("animation: a 4s; animation-duration: calc(2s - 3s); animation-delay: calc(2s - 3s); transition: opacity 2s; transition-duration: calc(-1s)");
+    assert_eq!(s.animations[0].duration, 0.0);
+    assert_eq!(s.animations[0].delay, -1.0);
+    assert_eq!(s.transitions[0].duration, 0.0);
 }
 
 #[test]

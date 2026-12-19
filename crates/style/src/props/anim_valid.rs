@@ -22,18 +22,22 @@ fn custom_ident(c: &[Token]) -> Option<&str> {
 
 /// A `<time>`: a dimension or a math function (a bare `0` is not one).
 pub fn is_time(c: &[Token]) -> bool {
-    time(c).is_some()
+    match c {
+        [Token::Function(_), ..] => crate::color_calc::parse_tree(c)
+            .is_some_and(|node| crate::specified_math::Expect::Time.accepts(&node)),
+        [Token::Dimension(..)] => super::seconds(c).is_some(),
+        _ => false,
+    }
 }
 
 pub fn is_easing(c: &[Token]) -> bool {
     easing(c)
 }
 
-fn time(c: &[Token]) -> Option<f32> {
-    match c {
-        [Token::Number(_)] => None,
-        _ => super::seconds(c),
-    }
+// A duration must be non-negative. Calculations are type-checked here,
+// then clamped only after per-element functions have been resolved.
+fn duration(c: &[Token]) -> bool {
+    is_time(c) && !matches!(c, [Token::Dimension(n, _)] if *n < 0.0)
 }
 
 /// Whether `c` is an `<easing-function>`.
@@ -116,7 +120,7 @@ fn transition_property(comps: &[&[Token]]) -> bool {
 fn single_transition(item: &[&[Token]]) -> bool {
     let (mut property, mut behavior, mut timing, mut times) = (false, false, false, 0);
     for c in item {
-        if time(c).is_some() {
+        if is_time(c) {
             times += 1;
             if times > 2 {
                 return false;
@@ -148,9 +152,9 @@ pub fn valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
     Some(match name {
         "transition-property" => transition_property(comps),
         "transition-behavior" => single(comps, |c| keywords(c, &["normal", "allow-discrete"])),
-        "transition-duration" => single(comps, |c| time(c).is_some_and(|v| v >= 0.0)),
-        "animation-duration" => single(comps, |c| values::is_ident(c, "auto") || time(c).is_some_and(|v| v >= 0.0)),
-        "transition-delay" | "animation-delay" => single(comps, |c| time(c).is_some()),
+        "transition-duration" => single(comps, duration),
+        "animation-duration" => single(comps, |c| values::is_ident(c, "auto") || duration(c)),
+        "transition-delay" | "animation-delay" => single(comps, is_time),
         "transition-timing-function" | "animation-timing-function" => single(comps, easing),
         "transition" => each(comps, single_transition),
         "animation-name" => single(comps, |c| values::is_ident(c, "none") || name_or_none(c)),
