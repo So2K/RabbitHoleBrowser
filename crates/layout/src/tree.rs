@@ -465,9 +465,9 @@ pub struct LayoutBox {
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
     /// A multi-column container's column rules (line boxes).
     pub(crate) col_rules: Option<Box<Vec<crate::gap_rules::RulePaint>>>,
-    /// A multi-column container broken by an enclosing one: its rows of
-    /// columns, one per fragment of the enclosing flow.
-    pub(crate) col_rows: Option<Box<crate::multicol::ColRows>>,
+    /// Break data for the enclosing column flow (nested column rows
+    /// or breaks propagated from flex lines).
+    pub(crate) column_groups: Option<Box<crate::multicol::ColumnGroups>>,
 }
 
 /// Orientation of a writing-mode wrapper's contents relative to the space
@@ -565,7 +565,7 @@ impl LayoutBox {
             wm_kind: WmKind::Cw,
             wm_background: None,
             col_pieces: None,
-            col_rows: None,
+            column_groups: None,
             col_rules: None,
         }
     }
@@ -966,7 +966,7 @@ impl LayoutBox {
                 *r = r.translate(dx, dy);
             }
         }
-        if let Some(rows) = &mut self.col_rows {
+        if let Some(crate::multicol::ColumnGroups::Rows(rows)) = self.column_groups.as_deref_mut() {
             for r in rows.rows.iter_mut() {
                 r.0 += dy;
             }

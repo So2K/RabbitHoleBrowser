@@ -295,3 +295,45 @@ fn the_inner_column_container_can_position_a_box_past_its_last_row() {
     assert!(fx.pieces(&tree, "inner").is_empty(), "{}", tree.dump());
     assert_eq!(fx.rect(&tree, "direct"), Rect::new(100.0, 10.0, 100.0, 20.0));
 }
+
+#[test]
+fn an_aligned_flex_item_can_force_a_break_before_its_entire_row() {
+    // The aligned item starts lower and is not the first in tree order.
+    // Its descendant requests a break despite the container's avoid.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:25px"></div>
+        <div id=f style="display:flex; flex-wrap:wrap; break-before:avoid">
+            <div style="width:60px; height:50px"></div>
+            <div style="align-self:end"><div id=a style="width:40px; height:20px; break-before:column"></div></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "f"), Rect::new(100.0, 0.0, 100.0, 50.0));
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(160.0, 30.0, 40.0, 20.0));
+}
+
+#[test]
+fn each_reversed_flex_column_contributes_to_the_trailing_break() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div id=f style="display:flex; flex-flow:column-reverse wrap; height:50px">
+            <div style="height:50px; width:50px; break-after:avoid"></div>
+            <div id=a style="height:20px; width:50px; break-after:column"></div>
+            <div style="height:30px; width:50px"></div>
+        </div><div id=b style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(50.0, 30.0, 50.0, 20.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 10.0));
+}
+
+#[test]
+fn interior_breaks_do_not_propagate_to_the_edges_of_a_flex_container() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="height:25px"></div>
+        <div style="display:flex; flex-wrap:wrap">
+            <div id=a style="height:30px; width:100px; break-after:column"></div>
+            <div id=b style="height:20px; width:100px; break-before:column"></div>
+        </div><div id=c style="height:15px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 25.0, 100.0, 30.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(100.0, 0.0, 100.0, 20.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 20.0, 100.0, 15.0));
+}

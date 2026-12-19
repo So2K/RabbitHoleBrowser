@@ -143,6 +143,8 @@ pub(crate) struct Layouter<'a> {
     /// height, their count). Nested multi-column containers break at its
     /// column ends.
     pub(crate) column_frame: Option<(f32, f32, u32)>,
+    /// Recording a flow to break into columns, including balanced ones.
+    pub(crate) in_column_flow: bool,
     /// The space really left for the first row of nested multi-column
     /// containers (by element), and whether such a correcting layout is
     /// in progress.
@@ -618,6 +620,7 @@ impl<'a> Layouter<'a> {
             float_band: None,
             refitting: false,
             column_frame: None,
+            in_column_flow: false,
             column_rooms: Vec::new(),
             column_retry: false,
             flex_scratch: Vec::new(),

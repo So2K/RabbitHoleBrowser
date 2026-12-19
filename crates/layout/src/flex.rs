@@ -758,6 +758,31 @@ impl<'a> Layouter<'a> {
             b.col_rules = None;
         }
 
+        // CSS Flexbox §10. Use the actual flex lines: alignment can
+        // put two items of the same line at different block offsets.
+        if self.in_column_flow && b.flow == Flow::InFlow {
+            let mut breaks = crate::multicol::FlexBreaks::default();
+            for start in [true, false] {
+                if axis == Axis::Row {
+                    if let Some(r) = if start ^ wrap_reverse { lines.first() } else { lines.last() } {
+                        for &i in &ids[r.clone()] {
+                            breaks.include(&b.children[items[i].idx], start);
+                        }
+                    }
+                } else {
+                    for r in &lines {
+                        let line = &ids[r.clone()];
+                        if let Some(&i) = if start ^ dir_reverse { line.first() } else { line.last() } {
+                            breaks.include(&b.children[items[i].idx], start);
+                        }
+                    }
+                }
+            }
+            breaks.store(b);
+        } else if b.column_groups.is_some() {
+            b.column_groups = None;
+        }
+
         // §8.5 the container's first / last baselines: those of the items
         // baseline-aligned in its first / last line, else of the line's
         // first / last item.
