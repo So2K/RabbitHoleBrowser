@@ -50,8 +50,24 @@ pub(crate) struct FlexFlow {
     gaps: Box<[FlexGap]>,
     /// Child indices in flex line order, marking the first box of
     /// each line. Empty for a single or sliceable flow.
-    order: Box<[(usize, bool)]>,
+    order: Box<[FlexMember]>,
     rows: Box<[FlexRow]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FlexMember {
+    pub item: usize,
+    pub first: bool,
+    /// Unused space from stretching to the line's cross size. Breaks
+    /// inside the item can consume it before enlarging the row.
+    reserve: f32,
+    stretch: bool,
+}
+
+impl FlexMember {
+    pub(crate) fn new(item: usize, first: bool, reserve: Option<f32>) -> Self {
+        Self { item, first, reserve: reserve.unwrap_or_default(), stretch: reserve.is_some() }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,11 +82,11 @@ pub(crate) struct FlexRow {
 }
 
 impl FlexRow {
-    pub(crate) fn new((top, height): (f32, f32), b: &LayoutBox, members: &[(usize, bool)]) -> Self {
+    pub(crate) fn new((top, height): (f32, f32), b: &LayoutBox, members: &[FlexMember]) -> Self {
         let mut edges = FlexBreaks::default();
         let mut keep = 0.0f32;
-        for &(i, _) in members {
-            let item = &b.children[i];
+        for m in members {
+            let item = &b.children[m.item];
             edges.include(item, true);
             edges.include(item, false);
             if mc::avoids_column_break(item.style.break_inside) || !can_fragment(item) {
@@ -89,7 +105,7 @@ impl LayoutBox {
         }
     }
 
-    fn flex_order(&self) -> Option<&[(usize, bool)]> {
+    fn flex_order(&self) -> Option<&[FlexMember]> {
         match self.column_groups.as_deref()? {
             ColumnGroups::Flex(flow) if !flow.order.is_empty() && flow.order.len() == self.children.len() => Some(&flow.order),
             _ => None,
@@ -107,12 +123,12 @@ impl LayoutBox {
     /// Each flex column starts an independent flow at the container's
     /// original offset. Its out-of-flow boxes are relative to that same
     /// origin, independent of the order of its flex items.
-    fn break_order(&self) -> impl Iterator<Item = (usize, bool)> {
+    fn break_order(&self) -> impl Iterator<Item = FlexMember> {
         let (columns, children) = match self.flex_order() {
             Some(columns) => (columns.to_vec(), Vec::new()),
             None => (Vec::new(), child_order(self)),
         };
-        columns.into_iter().chain(children.into_iter().map(|i| (i, false)))
+        columns.into_iter().chain(children.into_iter().map(|item| FlexMember::new(item, false, None)))
     }
 
     fn flex_gap_before(&self, item: usize) -> Option<(f32, f32)> {
@@ -440,7 +456,7 @@ impl FlexBreaks {
         }
     }
 
-    pub(crate) fn store(self, b: &mut LayoutBox, mut gaps: Vec<FlexGap>, columns: Vec<(usize, bool)>, rows: Vec<FlexRow>) {
+    pub(crate) fn store(self, b: &mut LayoutBox, mut gaps: Vec<FlexGap>, columns: Vec<FlexMember>, rows: Vec<FlexRow>) {
         gaps.sort_unstable_by_key(|g| g.item);
         b.column_groups = (self != Self::default() || !gaps.is_empty() || !columns.is_empty())
             .then(|| Box::new(ColumnGroups::Flex(FlexFlow { edges: self, gaps: gaps.into_boxed_slice(), order: columns.into_boxed_slice(), rows: rows.into_boxed_slice() })));
@@ -467,7 +483,7 @@ enum Ev {
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
     /// Restore the common origin of a group of parallel flows.
-    Resume { start: usize, previous: u32 },
+    Resume { start: usize, previous: u32, reserve: Option<f32> },
     /// End of a row: the greatest displacement of its parallel items.
     Join { last: u32 },
     /// A flex gap, truncated at the first fragmentainer boundary.
@@ -651,13 +667,13 @@ impl Collector {
         let start = self.evs.len().saturating_sub(1);
         let mut rows = b.flex_rows().iter();
         let mut current = None;
-        for (i, new_line) in b.break_order() {
+        for FlexMember { item: i, first: new_line, reserve, stretch } in b.break_order() {
             if new_line {
                 if let Some(row) = current.take() {
                     self.end_row(row);
                 }
                 if b.flex_rows().is_empty() {
-                    self.push(Ev::Resume { start, previous: NONE });
+                    self.push(Ev::Resume { start, previous: NONE, reserve: None });
                     prev = NONE;
                     previous = BreakBetween::Auto;
                 }
@@ -690,7 +706,7 @@ impl Collector {
             if let Some((_, last)) = &mut current {
                 let previous = *last;
                 *last = self.evs.len() as u32;
-                self.push(Ev::Resume { start: prev as usize, previous });
+                self.push(Ev::Resume { start: prev as usize, previous, reserve: stretch.then_some(reserve) });
             }
             let c = &b.children[i];
             if c.clamped || crate::table::is_column(c) {
@@ -734,7 +750,7 @@ impl Collector {
         if let Some(row) = current {
             self.end_row(row);
         } else if b.flex_order().is_some() {
-            self.push(Ev::Resume { start, previous: NONE });
+            self.push(Ev::Resume { start, previous: NONE, reserve: None });
         }
     }
 }
@@ -859,7 +875,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
     let mut violated = false;
     let mut orphaned = false;
     let mut locked = vec![false; n];
-    // End of each container, or parent of a leaf.
+    // Matching container boundary, or the parent of a leaf.
     let mut ends = vec![usize::MAX; n];
     {
         let mut stack = Vec::new();
@@ -870,6 +886,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 Ev::End { .. } => {
                     if let Some(s) = stack.pop() {
                         ends[s] = j;
+                        ends[j] = s;
                     }
                 }
                 _ => {}
@@ -941,8 +958,26 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     pushes.push((i, i, amount));
                     off += amount;
                 }
+                // Match every stretched item to the new row end,
+                // cancelling the extra strut before its next peer.
+                let (mut current, mut next) = (last, i);
+                while current != NONE && (current as usize) >= a {
+                    let at = current as usize;
+                    let Ev::Resume { previous, reserve, .. } = evs[at] else { break };
+                    if reserve.is_some() && next > at + 1 && matches!(evs[next - 1], Ev::End { .. }) {
+                        let amount = off - offsets[next];
+                        if amount > EPS {
+                            struts[next - 1] += amount;
+                            struts[next] -= amount;
+                            pushes.push((i, next - 1, amount));
+                            pushes.push((i, next, -amount));
+                        }
+                    }
+                    next = at;
+                    current = previous;
+                }
             }
-            Ev::Resume { start, previous } => {
+            Ev::Resume { start, previous, .. } => {
                 pos[i] = if previous == NONE { off } else { off.max(pos[previous as usize]) };
                 // A break in one flex item cannot move its peers or
                 // grow the definite block size of their container.
@@ -1110,6 +1145,21 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                         struts[i + 1] += amount;
                         pushes.push((i, i + 1, amount));
                         off += amount;
+                    }
+                }
+            }
+        }
+        // A stretched item already has room for part of its growth.
+        // Consume it before counting columns and joining the row.
+        if matches!(evs[i], Ev::End { .. }) {
+            let start = ends[i];
+            if start > a && start < i {
+                if let Ev::Resume { reserve: Some(space), .. } = evs[start - 1] {
+                    let amount = (off - offsets[start]).clamp(0.0, space);
+                    if amount > EPS {
+                        struts[i] -= amount;
+                        pushes.push((i, i, -amount));
+                        off -= amount;
                     }
                 }
             }
@@ -1321,15 +1371,19 @@ impl Mover<'_> {
     /// flow is fragmented by the columns where it lies (CSS Fragmentation
     /// 3 §4.1: no content moves past breaks inside it).
     fn move_abs(&mut self, c: &mut LayoutBox, overflow: Option<usize>) {
+        self.move_abs_at(c, overflow, self.off);
+    }
+
+    fn move_abs_at(&mut self, c: &mut LayoutBox, overflow: Option<usize>, off: f32) {
         if c.fixed || c.style.position == rabbithole_style::Position::Fixed {
             return;
         }
         let Some(owner) = self.positioned else {
             // The outside containing block lays out its descendants
             // later. Move just the static position of the placeholder.
-            let k = self.lock.or(overflow).unwrap_or_else(|| self.g.col(c.static_pos.1 + self.off));
+            let k = self.lock.or(overflow).unwrap_or_else(|| self.g.col(c.static_pos.1 + off));
             c.static_pos.0 += self.g.dx(k);
-            c.static_pos.1 += self.off + self.g.dy(k);
+            c.static_pos.1 += off + self.g.dy(k);
             return;
         };
         // Explicit top insets stay relative to the containing block.
@@ -1337,7 +1391,7 @@ impl Mover<'_> {
         // Grid descendants may be anchored to a later track instead.
         let top = !c.style.inset.top.is_auto();
         let bottom = !c.style.inset.bottom.is_auto();
-        let off = if !owner.grid && (top || (bottom && owner.definite)) { owner.off } else { self.off };
+        let off = if !owner.grid && (top || (bottom && owner.definite)) { owner.off } else { off };
         let start = c.rect.y + off;
         // A relayout can turn a fragmented positioned box into a single
         // piece. Rebuild its geometry to clear the old fragments too.
@@ -1440,11 +1494,11 @@ impl Mover<'_> {
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
         let mut gutters = Vec::new();
-        let anchor = b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
+        let anchor = self.positioned.is_some() && b.formatting != Formatting::Grid && crate::block::contains_positioned(&b.style);
         let mut aligned = Vec::new();
         let rows = !b.flex_rows().is_empty();
         let mut in_row = false;
-        for (i, new_line) in b.break_order() {
+        for FlexMember { item: i, first: new_line, .. } in b.break_order() {
             if new_line {
                 if in_row {
                     self.end_row();
@@ -1516,18 +1570,17 @@ impl Mover<'_> {
         // An automatic height can grow. Wait until all in-flow
         // children are placed to resolve bottom and flex alignment.
         for i in aligned {
+            // A stretched item can gain or release space at its End.
+            let end = self.off + self.struts.get(self.i).copied().unwrap_or_default();
             let c = &mut b.children[i];
             if let Some(a) = c.static_align.filter(|_| c.style.inset.bottom.is_auto()) {
-                let growth = if b.style.height.is_auto() { self.off - start } else { 0.0 };
+                let growth = if b.style.height.is_auto() { end - start } else { 0.0 };
                 let free = a.size.1 - c.margin_rect().h;
                 let align = |v: f32| (if a.safe.1 { v.max(0.0) } else { v }) * a.factor.1;
                 c.translate(0.0, align(free + growth) - align(free));
-                let end = self.off;
-                self.off = start;
-                self.move_abs(c, None);
-                self.off = end;
+                self.move_abs_at(c, None, start);
             } else {
-                self.move_abs(c, None);
+                self.move_abs_at(c, None, end);
             }
         }
         // Rules are painted in the unfragmented box, then clipped to

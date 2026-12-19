@@ -675,3 +675,32 @@ fn a_flex_static_position_uses_the_expanded_content_height() {
     let tree = fx.layout();
     assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 70.0, 20.0, 20.0));
 }
+
+#[test]
+fn stretched_peers_share_the_largest_fragmentation_growth() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div id=a style="width:50px; position:relative"><div id=bottom style="position:absolute; bottom:0; width:10px; height:10px"></div><div style="contain:size; height:80px"></div><div style="contain:size; height:30px"></div></div>
+            <div id=b style="width:50px"><div style="contain:size; height:70px"></div><div style="contain:size; height:40px"></div></div>
+            <div id=c style="width:100px; height:35px"></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a")[1], Rect::new(100.0, 0.0, 50.0, 40.0));
+    assert_eq!(fx.rect(&tree, "bottom"), Rect::new(100.0, 30.0, 10.0, 10.0));
+    assert_eq!(fx.pieces(&tree, "b")[1], Rect::new(150.0, 0.0, 50.0, 40.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 100.0, 35.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 75.0, 100.0, 10.0));
+}
+
+#[test]
+fn stretching_can_absorb_the_displacement_of_an_inner_break() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex">
+            <div style="width:50px; height:200px"></div>
+            <div id=a style="width:50px"><div style="contain:size; height:80px"></div><div id=b style="contain:size; height:30px"></div></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 50.0, 30.0));
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(50.0, 0.0, 50.0, 100.0), Rect::new(150.0, 0.0, 50.0, 100.0)]);
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(200.0, 0.0, 100.0, 10.0));
+}
