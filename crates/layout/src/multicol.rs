@@ -111,6 +111,28 @@ impl FlexRow {
 }
 
 impl LayoutBox {
+    /// Parallel items in a row lane move as a unit at a break between
+    /// tracks. Limit this to atomic contents contained in their own
+    /// track, so the row can be recovered from each item's position.
+    pub(crate) fn record_lane_rows(&mut self, rows: Vec<(f32, f32)>, mut items: impl Iterator<Item = (usize, usize)>) {
+        if self.flow != Flow::InFlow || !can_fragment(self) || !self.style.height.is_auto()
+            || mc::avoids_column_break(self.style.break_inside) || crate::gap_rules::has_rules(&self.style)
+            || rows.iter().any(|&(_, h)| h <= EPS)
+            || rows.windows(2).any(|p| p[0].0 + p[0].1 > p[1].0 + EPS)
+        {
+            return;
+        }
+        if items.all(|(i, r)| {
+            let item = &self.children[i];
+            let (top, h) = rows[r];
+            item.flow == Flow::InFlow && !item.clamped && item.children.is_empty() && item.lines.is_empty()
+                && item.breaks() == FlexBreaks::default()
+                && item.rect.y >= top - EPS && item.rect.y < top + h - EPS && item.rect.bottom() <= top + h + EPS
+        }) {
+            self.column_groups = Some(Box::new(ColumnGroups::Rows(ColRows { rows, ..ColRows::default() })));
+        }
+    }
+
     fn column_rows(&self) -> Option<&ColRows> {
         match self.column_groups.as_deref()? {
             ColumnGroups::Rows(rows) => Some(rows),
@@ -164,10 +186,9 @@ impl LayoutBox {
     }
 }
 
-/// The rows of columns of a multi-column container broken by an
-/// enclosing one: (top, height) in the enclosing flow, and whether it
-/// starts at the next enclosing fragmentainer (nothing fitted in the
-/// space left in the current one).
+/// Rows of a nested multi-column container or horizontal grid lanes.
+/// Each has (top, height) in the enclosing flow. The container either
+/// fits at the current position or starts at the next fragmentainer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ColRows {
     pub rows: Vec<(f32, f32)>,
@@ -337,6 +358,9 @@ fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBo
 /// cannot share the same break decisions.
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
+        // A small aligned item can look stacked with a peer in the
+        // same track. Preserve the track as the unit of fragmentation.
+        && (c.formatting != Formatting::Grid || c.column_rows().is_none())
         // A nested multicol item must expose its own row breaks.
         && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some())
             && (c.formatting != Formatting::Flex || i.column_rows().is_none()))
@@ -374,18 +398,23 @@ fn ends_with_margin(c: &LayoutBox) -> bool {
     // belong to the alignment area. Otherwise account for the final
     // margin explicitly, as a gap after the last item.
     c.style.height.resolve_definite(None).is_none()
-        && !last.style.margin.bottom.is_auto() && flex_trailing_margin(c).is_none()
+        && !last.style.margin.bottom.is_auto() && trailing_margin(c).is_none()
 }
 
-/// The final flex margin contributes to the container's auto height
-/// only as far as the column containing the preceding border edge.
-fn flex_trailing_margin(c: &LayoutBox) -> Option<(f32, f32)> {
-    if c.formatting != Formatting::Flex || !c.style.height.is_auto() || c.flex_order().is_some() {
+/// A final, enclosed margin contributes to auto height only as far
+/// as the column containing the preceding border edge. A flow root
+/// keeps the last child's margin from collapsing through its bottom.
+fn trailing_margin(c: &LayoutBox) -> Option<(f32, f32)> {
+    if !c.style.height.is_auto() {
         return None;
     }
     let bottom = c.content_rect.bottom();
-    let last = c.children.iter().filter(|i| i.flow == Flow::InFlow && !i.clamped)
-        .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))?;
+    let mut items = c.children.iter().filter(|i| i.flow == Flow::InFlow && !i.clamped);
+    let last = match c.formatting {
+        Formatting::Flex if c.flex_order().is_none() => items.max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))?,
+        Formatting::Block if c.bfc_root && !c.style.multicol && c.style.min_height.is_auto() => items.next_back()?,
+        _ => return None,
+    };
     (!last.style.margin.bottom.is_auto() && last.margin.bottom > EPS && (last.margin_rect().bottom() - bottom).abs() <= EPS)
         .then_some((last.rect.bottom(), bottom))
 }
@@ -662,8 +691,7 @@ impl Collector {
         self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed, compact });
     }
 
-    /// A multi-column container broken into rows of columns (one per
-    /// column of this flow): each row is an unbreakable piece.
+    /// Each row of columns or grid lane is an unbreakable piece.
     fn rows(&mut self, c: &LayoutBox, rows: &[(f32, f32)], forced: bool, avoid_before: bool, prev: u32) {
         let s = &c.style;
         self.push(Ev::Start {
@@ -814,7 +842,7 @@ impl Collector {
         } else if b.flex_order().is_some() {
             self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0, later_column: false });
         }
-        if let Some((top, bottom)) = flex_trailing_margin(b) {
+        if let Some((top, bottom)) = trailing_margin(b) {
             self.push(Ev::Gap { top, bottom });
         }
     }
@@ -1615,7 +1643,7 @@ impl Mover<'_> {
     fn block(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
         let mut overflow = None;
         let mut preceding_end = None;
-        let trailing_margin = flex_trailing_margin(b);
+        let trailing_margin = trailing_margin(b);
         let mut overflows = Vec::new();
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
@@ -1706,9 +1734,9 @@ impl Mover<'_> {
         if let Some((top, bottom)) = trailing_margin {
             let before = self.off;
             self.next();
-            // The margin stops advancing flow at the boundary, but
-            // the box still paints to its own unfragmented bottom.
-            if self.off < before - EPS {
+            // A flex box still paints to its unfragmented bottom.
+            // A block flow root discards the rest of the margin.
+            if b.formatting == Formatting::Flex && self.off < before - EPS {
                 overflows.push((top + before, bottom + before));
             }
         }
@@ -1779,8 +1807,7 @@ impl Mover<'_> {
         self.first = outer_first.or(self.first);
     }
 
-    /// A multi-column container broken into rows: each row moves to the
-    /// column of this flow it was placed in, with what lies in it.
+    /// A row moves to its assigned column along with its contents.
     fn rows(&mut self, c: &mut LayoutBox) {
         self.next();
         let start = c.rect.y + self.off;
@@ -1814,7 +1841,17 @@ impl Mover<'_> {
             }
             shifts.iter().rev().find(|r| y >= r.0 - EPS).or(shifts.first()).map_or((0.0, self.off), |r| r.2)
         };
-        move_rows(c, &shift_at);
+        if c.style.grid_lanes && !c.style.multicol {
+            // These are single-track items in disjoint, sorted rows.
+            // Avoid scanning all tracks for each interleaved item.
+            for child in &mut c.children {
+                let end = shifts.partition_point(|r| child.rect.y >= r.0 - EPS);
+                let (dx, dy) = shifts[end.saturating_sub(1)].2;
+                child.translate(dx, dy);
+            }
+        } else {
+            move_rows(c, &shift_at);
+        }
         if let Some(rules) = &mut c.col_rules {
             for r in rules.iter_mut() {
                 let (dx, dy) = shift_at(r.rect.y);

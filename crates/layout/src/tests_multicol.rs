@@ -1006,3 +1006,80 @@ fn the_next_flex_column_can_start_with_a_forced_margin() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(250.0, 0.0, 50.0, 50.0));
     assert_eq!(fx.rect(&tree, "c"), Rect::new(250.0, 50.0, 50.0, 50.0));
 }
+
+#[test]
+fn horizontal_grid_lanes_move_the_complete_track_to_the_next_column() {
+    // The third and sixth items form a track despite the intervening siblings.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:40px; column-fill:auto">
+          <div id=lanes style="display:grid-lanes; grid:20px 20px 20px / none; gap:0 5px; fit-tolerance:0">
+            <div id=a style="width:20px; min-height:10px"></div><div id=b style="width:20px; min-height:10px"></div><div id=c style="width:20px; min-height:10px"></div>
+            <div id=d style="width:20px; min-height:10px"></div><div id=e style="width:20px; min-height:10px"></div><div id=f style="width:20px; min-height:10px"></div>
+          </div>
+          <div id=after style="height:5px"></div>
+        </div>"#);
+    let tree = fx.layout();
+    for (id, x, y) in [("a",0.,0.), ("b",0.,20.), ("c",100.,0.), ("d",25.,0.), ("e",25.,20.), ("f",125.,0.)] {
+        assert_eq!(fx.rect(&tree, id), Rect::new(x, y, 20., 20.), "#{id}\n{}", tree.dump());
+    }
+    assert_eq!(fx.pieces(&tree, "lanes"), [Rect::new(0.,0.,100.,40.), Rect::new(100.,0.,100.,20.)]);
+    assert_eq!(fx.rect(&tree, "after"), Rect::new(100.,20.,100.,5.));
+}
+
+#[test]
+fn horizontal_grid_lanes_use_track_geometry_for_aligned_items() {
+    // The aligned boxes fit the space left in the column on their own.
+    // The second track starts after a gap and has to move as a unit.
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; column-gap:0; height:40px; column-fill:auto">
+        <div style="height:5px"></div>
+        <div id=g style="display:grid-lanes; grid:20px 20px / none; gap:5px 0">
+          <div style="grid-row:1; width:10px"></div>
+          <div id=a style="grid-row:2; width:20px; height:5px; align-self:start"></div>
+          <div id=b style="grid-row:2; width:20px; height:5px; align-self:end"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(100., 0., 20., 5.), "{}", tree.dump());
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(120., 15., 20., 5.));
+    assert_eq!(fx.pieces(&tree, "g"), [Rect::new(0., 5., 100., 35.), Rect::new(100., 0., 100., 20.)]);
+}
+
+#[test]
+fn horizontal_grid_lanes_do_not_detach_spanning_items_or_split_a_scroll_container() {
+    for (owner, first) in [("", "grid-row:1 / 3"), ("overflow:scroll", "grid-row:1")] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:200px; column-gap:0; height:25px; column-fill:auto">
+            <div id=g style="display:grid-lanes; grid:20px 20px / none; {owner}">
+                <div style="width:10px; {first}"></div>
+                <div style="width:10px; grid-row:1"></div>
+                <div id=b style="width:10px; grid-row:2"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert!(fx.pieces(&tree, "g").is_empty(), "{}", tree.dump());
+        assert_eq!(fx.rect(&tree, "b").y, 20.0);
+    }
+}
+
+#[test]
+fn the_margin_at_the_bottom_of_a_flow_root_stops_at_the_column_edge() {
+    for (owner, height, margin, parent_height) in [
+        ("display:flow-root", 70, 50, 100.),
+        ("display:flow-root", 70, 40, 100.),
+        ("display:flow-root", 50, 20, 70.),
+        ("display:flow-root;height:120px", 70, 50, 120.),
+        ("display:flow-root;min-height:120px", 70, 50, 120.),
+    ] {
+        let fx = Fx::new(&format!(r#"<div style="columns:3; column-gap:0; width:300px; height:100px; column-fill:auto">
+            <div id=b style="{owner}">
+                <div id=a style="height:{height}px; margin-bottom:{margin}px"></div>
+            </div>
+            <div id=c style="height:25px;break-before:column"></div>
+        </div>"#));
+        let tree = fx.layout();
+        let x = if parent_height > 100. { 200. } else { 100. };
+        assert_eq!(fx.rect(&tree, "c"), Rect::new(x, 0., 100., 25.), "{}", tree.dump());
+        if parent_height <= 100. {
+            assert_eq!(fx.rect(&tree, "b"), Rect::new(0., 0., 100., parent_height));
+            assert!(fx.pieces(&tree, "b").is_empty());
+        } else {
+            assert_eq!(fx.pieces(&tree, "b"), [Rect::new(0., 0., 100., 100.), Rect::new(100., 0., 100., 20.)]);
+        }
+    }
+}

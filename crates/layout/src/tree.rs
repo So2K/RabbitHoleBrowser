@@ -465,8 +465,8 @@ pub struct LayoutBox {
     pub(crate) col_pieces: Option<Box<crate::multicol::ColPieces>>,
     /// A multi-column container's column rules (line boxes).
     pub(crate) col_rules: Option<Box<Vec<crate::gap_rules::RulePaint>>>,
-    /// Break data for the enclosing column flow (nested column rows
-    /// or breaks propagated from flex lines).
+    /// Break data for the enclosing column flow (column rows, grid
+    /// lanes or breaks propagated from flex lines).
     pub(crate) column_groups: Option<Box<crate::multicol::ColumnGroups>>,
 }
 
