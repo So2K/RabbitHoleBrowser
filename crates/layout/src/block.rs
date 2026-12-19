@@ -2531,17 +2531,19 @@ impl<'a> Layouter<'a> {
         // `width`/`height` attributes arrive as presentational hints in the
         // computed style; an explicit `auto` (e.g. `height: auto`) must
         // keep the ratio instead of falling back to the attribute.
-        let sw = match style.width {
+        let mut sw = match style.width {
             Length::Px(v) => Some(adj_w(v)),
             Length::Percent(p) => cbw.map(|c| adj_w(c * p / 100.0)),
             l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cbw.map(stretch_w),
+            l if rabbithole_style::is_calc_size(l) => rabbithole_style::resolve_calc_size(l, cbw, None).map(|v| adj_w(v.max(0.0))),
             l @ (Length::Calc(..) | Length::Math(_)) => cbw.map(|c| adj_w(l.resolve_or_zero(c))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         };
-        let sh = match style.height {
+        let mut sh = match style.height {
             Length::Px(v) => Some(adj_h(v)),
             Length::Percent(p) => cb_h.map(|c| adj_h(c * p / 100.0)),
             l @ Length::Math(_) if rabbithole_style::is_stretch(l) => cb_h.map(stretch_h),
+            l if rabbithole_style::is_calc_size(l) => rabbithole_style::resolve_calc_size(l, cb_h, None).map(|v| adj_h(v.max(0.0))),
             l @ (Length::Calc(..) | Length::Math(_)) => cb_h.map(|c| adj_h(l.resolve_or_zero(c))),
             Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => None,
         };
@@ -2563,26 +2565,43 @@ impl<'a> Layouter<'a> {
             || b.image.as_ref().and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none())
                 && b.node.and_then(|n| self.ctx.doc.tag(n)).is_some_and(|t| matches!(t, "object" | "embed"))
             || b.image.as_ref().filter(|i| !i.broken).and_then(|i| i.vector.as_ref()).is_some_and(|v| v.width.is_none() && v.height.is_none() && v.ratio.is_some()));
-        let style_sw = sw;
-        let sw = match (sw, sh) {
-            (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
-            _ => sw,
+        let size_for = |sw: Option<f32>, sh: Option<f32>| {
+            let sw = match (sw, sh) {
+                (None, None) if fill_width => Some(cbw.map(|c| (c - pb_h).max(0.0)).unwrap_or(300.0)),
+                _ => sw,
+            };
+            match (sw, sh) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(ih)),
+                (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(iw), h),
+                // `aspect-ratio` without `auto` replaces the natural ratio: the
+                // natural width stays and the height follows (CSS Sizing 4 §2).
+                // (With `box-sizing: border-box` the ratio relates border boxes.)
+                (None, None) => match css_ratio.filter(|_| !style.aspect_ratio_auto) {
+                    Some(r) if iw > 0.0 && style.box_sizing == BoxSizing::BorderBox => (iw, ((iw + pb_h) / r - pb_v).max(0.0)),
+                    Some(r) if iw > 0.0 => (iw, iw / r),
+                    Some(r) if ih > 0.0 && style.box_sizing == BoxSizing::BorderBox => (((ih + pb_v) * r - pb_h).max(0.0), ih),
+                    Some(r) if ih > 0.0 => (ih * r, ih),
+                    _ => (iw, ih),
+                },
+            }
         };
-        let (mut w, mut h) = match (sw, sh) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(ih)),
-            (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(iw), h),
-            // `aspect-ratio` without `auto` replaces the natural ratio: the
-            // natural width stays and the height follows (CSS Sizing 4 §2).
-            // (With `box-sizing: border-box` the ratio relates border boxes.)
-            (None, None) => match css_ratio.filter(|_| !style.aspect_ratio_auto) {
-                Some(r) if iw > 0.0 && style.box_sizing == BoxSizing::BorderBox => (iw, ((iw + pb_h) / r - pb_v).max(0.0)),
-                Some(r) if iw > 0.0 => (iw, iw / r),
-                Some(r) if ih > 0.0 && style.box_sizing == BoxSizing::BorderBox => (((ih + pb_v) * r - pb_h).max(0.0), ih),
-                Some(r) if ih > 0.0 => (ih * r, ih),
-                _ => (iw, ih),
-            },
-        };
+        // An intrinsic calc-size() basis takes the automatic size, including
+        // a ratio transferred from a definite opposite axis. When both axes
+        // need it, use the same unmodified pair to avoid a sizing cycle.
+        let calc_w = sw.is_none() && rabbithole_style::is_calc_size(style.width);
+        let calc_h = sh.is_none() && rabbithole_style::is_calc_size(style.height);
+        if calc_w || calc_h {
+            let (w, h) = size_for(sw, sh);
+            if calc_w {
+                let basis = if style.box_sizing == BoxSizing::BorderBox { w + pb_h } else { w };
+                sw = rabbithole_style::resolve_calc_size(style.width, cbw, Some(basis)).map(|v| adj_w(v.max(0.0)));
+            }
+            if calc_h {
+                sh = rabbithole_style::resolve_calc_size(style.height, cb_h, Some(h + pb_v)).map(adj_h);
+            }
+        }
+        let (mut w, mut h) = size_for(sw, sh);
         let cbw_v = cbw.unwrap_or(0.0);
         // Intrinsic keywords of min/max-width: the width transferred from
         // a definite height, else the natural width (CSS Sizing §5.1).
@@ -2630,7 +2649,7 @@ impl<'a> Layouter<'a> {
         let clamp_w = |v: f32| min_w.map_or(max_w.map_or(v, |m| v.min(m)), |m| max_w.map_or(v, |x| v.min(x)).max(m));
         let clamp_h = |v: f32| min_h.map_or(max_h.map_or(v, |m| v.min(m)), |m| max_h.map_or(v, |x| v.min(x)).max(m));
         // (A width from the fill fallback is not an author-specified one.)
-        match (style_sw.or(sw.filter(|_| sh.is_some())), sh) {
+        match (sw, sh) {
             (Some(_), Some(_)) => {
                 w = clamp_w(w);
                 h = clamp_h(h);

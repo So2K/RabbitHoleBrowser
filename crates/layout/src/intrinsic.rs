@@ -5,6 +5,23 @@ use crate::inline::{item_style, Piece};
 use crate::tree::{BoxKind, Flow, Formatting, LayoutBox};
 use rabbithole_style::{BoxSizing, Clear, Length};
 
+/// A calc-size() is sized as its innermost basis. The math representation
+/// alone does not make a replaced element's min-content contribution zero.
+fn compressible_width(width: Length) -> bool {
+    use rabbithole_style::{CalcSizeBasis, MathNode};
+    let Some(node) = rabbithole_style::calc_size_of(width) else { return width.has_percent() };
+    let mut basis = &*node;
+    while let MathNode::CalcSize(c) = basis {
+        match &c.0 {
+            CalcSizeBasis::Nested(n) => basis = n,
+            CalcSizeBasis::Length(l) => return l.has_keywords(),
+            CalcSizeBasis::Keyword("stretch") => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[derive(Default)]
 struct FloatWidths {
     left: f32,
@@ -227,7 +244,7 @@ impl<'a> Layouter<'a> {
             // min-content contribution (CSS Sizing 3 §5.2.2).
             // (Not for a vertical one, whose width is its block size.)
             // (An intrinsic min-width, the element's own content size, stays.)
-            if (style.width.has_percent() || style.max_width.has_percent()) && !style.writing_mode.is_vertical() && !style.min_width.is_intrinsic() {
+            if (compressible_width(style.width) || compressible_width(style.max_width)) && !style.writing_mode.is_vertical() && !style.min_width.is_intrinsic() {
                 (0.0, w)
             } else {
                 (w, w)

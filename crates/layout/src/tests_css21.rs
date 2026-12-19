@@ -1104,3 +1104,38 @@ fn calc_size_with_a_calc_basis_is_not_auto() {
     let w = fx.styles.get(fx.doc.element_by_id("t").unwrap()).unwrap().width;
     assert!(!w.is_auto(), "{w:?}");
 }
+
+#[test]
+fn calc_size_uses_intrinsic_replaced_sizes_on_both_axes() {
+    let fx = Fx::new(
+        "<!doctype html><div id=shrink><img id=a width=60 height=20></div>
+        <div id=minimum><img id=g width=60 height=20></div>
+        <img id=b width=60 height=20><img id=c width=60 height=20>
+        <img id=d width=60 height=20><img id=e width=60 height=20><img id=f width=60 height=20>",
+        "body { margin: 0 }
+         img { display: block; width: auto; height: auto }
+         #shrink { width: max-content }
+         #minimum { width: min-content }
+         #g { width: calc-size(max-content, size * 2) }
+         #a { width: calc-size(calc-size(min-content, size * 2), size + 5px) }
+         #b { height: calc-size(auto, size + 5px) }
+         #c { width: calc-size(max-content, size * 2); box-sizing: border-box; padding: 0 6px }
+         #d { width: calc-size(auto, size / 2); height: 60px }
+         #e { width: calc-size(any, 30px); height: calc-size(40px, size + 5px) }
+         #f { width: calc-size(auto, size * 3); height: calc-size(auto, size * 2) }",
+    );
+    let t = fx.layout();
+    for (id, w, h) in [
+        ("a", 125.0, 125.0 / 3.0),
+        ("b", 75.0, 25.0),
+        ("c", 144.0, 44.0),
+        ("d", 90.0, 60.0),
+        ("e", 30.0, 45.0),
+        ("f", 180.0, 40.0),
+    ] {
+        let r = fx.rect(&t, id);
+        assert!(close(r.w, w) && close(r.h, h), "{id}: {r:?}");
+    }
+    assert!(close(fx.rect(&t, "shrink").w, 125.0), "{}", t.dump());
+    assert!(close(fx.rect(&t, "minimum").w, 120.0), "{}", t.dump());
+}
