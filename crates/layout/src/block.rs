@@ -414,7 +414,8 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
             // not push it down.)
             let start = if rtl { right_edge - outer } else { left_edge };
             let end = start + outer;
-            if start >= left_edge - 0.01 && end <= right_edge + 0.01 {
+            let fit_right = if right_float { right_edge } else { cb.x + cb.width - smr.min(0.0) };
+            if start >= left_edge - 0.01 && end <= fit_right + 0.01 {
                 x = start;
                 break;
             }
