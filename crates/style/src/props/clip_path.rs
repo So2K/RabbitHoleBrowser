@@ -314,6 +314,10 @@ fn from_far_edge(off: Length) -> Option<Length> {
         Length::Px(v) => Length::Calc(-v, 100.0),
         Length::Percent(p) => Length::Percent(100.0 - p),
         Length::Calc(px, p) => Length::Calc(-px, 100.0 - p),
+        Length::Math(id) if !is_calc_size(off) => {
+            let reverse = MathNode::Scale(Box::new((*math_node(id)?).clone()), -1.0);
+            Length::Math(intern_math(MathNode::Sum(vec![MathNode::Leaf(0.0, 100.0), reverse])))
+        }
         _ => return None,
     })
 }
@@ -321,6 +325,25 @@ fn from_far_edge(off: Length) -> Option<Length> {
 /// A `<position>` (1–4 values) as box-relative (x, y), edge offsets
 /// included (`right 10px` = `calc(100% - 10px)`).
 pub fn parse_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
+    position_on_axes(comps, ctx, false, false)
+}
+
+/// The object-position grammar excludes the three-value background
+/// syntax. Logical edges follow the flow of their physical axis.
+pub(crate) fn object_position(comps: &[&[Token]], ctx: &LengthContext, mode: WritingMode, direction: Direction) -> Option<(Length, Length)> {
+    if !matches!(comps.len(), 1 | 2 | 4) { return None; }
+    let rtl = direction == Direction::Rtl;
+    let (reverse_x, reverse_y) = match mode {
+        WritingMode::HorizontalTb => (rtl, false),
+        WritingMode::VerticalRl => (true, rtl),
+        WritingMode::VerticalLr => (false, rtl),
+        WritingMode::SidewaysLr => (false, !rtl),
+    };
+    let (x, y) = position_on_axes(comps, ctx, reverse_x, reverse_y)?;
+    (!is_calc_size(x) && !is_calc_size(y)).then_some((x, y))
+}
+
+fn position_on_axes(comps: &[&[Token]], ctx: &LengthContext, reverse_x: bool, reverse_y: bool) -> Option<(Length, Length)> {
     #[derive(Clone, Copy, PartialEq)]
     enum Kw {
         Left,
@@ -337,10 +360,12 @@ pub fn parse_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length
     for c in comps {
         if let Some(k) = values::ident(c) {
             vals.push(V::Kw(match k.as_str() {
-                "left" | "x-start" => Kw::Left,
-                "right" | "x-end" => Kw::Right,
-                "top" | "y-start" => Kw::Top,
-                "bottom" | "y-end" => Kw::Bottom,
+                "left" => Kw::Left,
+                "right" => Kw::Right,
+                "top" => Kw::Top,
+                "bottom" => Kw::Bottom,
+                "x-start" | "x-end" => if (k == "x-start") != reverse_x { Kw::Left } else { Kw::Right },
+                "y-start" | "y-end" => if (k == "y-start") != reverse_y { Kw::Top } else { Kw::Bottom },
                 "center" => Kw::Center,
                 _ => return None,
             }));

@@ -2505,3 +2505,31 @@ fn integer_properties_round_computed_values_then_clamp() {
     assert_eq!(s.counter_reset[0].value, Some(-1));
     assert_eq!((s.column_count, s.orphans, s.widows, s.line_clamp), (Some(1), 11, 1, Some(3)));
 }
+
+#[test]
+fn negative_box_literals_are_invalid_but_calculations_clamp_after_substitution() {
+    let literal = one("width:40px; width:-1px; min-height:20%; min-height:-1%; max-width:32px; max-width:-1em; padding:4px; padding:-1%");
+    assert_eq!(literal.width, Length::Px(40.0));
+    assert_eq!(literal.min_height, Length::Percent(20.0));
+    assert_eq!(literal.max_width, Length::Px(32.0));
+    assert_eq!(literal.padding.top, Length::Px(4.0));
+    let computed = one("--n:-1%; width:calc(1px - 3px); min-height:calc(var(--n)); max-width:min(-1em, 2em); padding:calc(-1%) calc(-1px); margin-left:calc(-4%)");
+    assert_eq!(computed.width, Length::Px(0.0));
+    assert_eq!(computed.min_height, Length::Percent(0.0));
+    assert_eq!(computed.max_width, Length::Px(0.0));
+    assert_eq!(computed.padding.top, Length::Percent(0.0));
+    assert_eq!(computed.padding.right, Length::Px(0.0));
+    assert_eq!(computed.margin.left, Length::Percent(-4.0));
+    assert_eq!(one("width:calc(50% - 25px)").width, Length::Calc(-25.0, 50.0));
+}
+
+#[test]
+fn object_position_axis_offsets_survive_until_the_free_space_is_known() {
+    let style = one("object-position:x-start min(25%, 10px) y-end 4px; direction:rtl");
+    let (x, y) = style.object_position;
+    assert_eq!(x.resolve(100.0), Some(90.0));
+    assert_eq!(x.resolve(20.0), Some(15.0));
+    assert_eq!(y.resolve(50.0), Some(46.0));
+    let physical = one("direction:rtl; object-position:left top; object-position:bottom right 5px");
+    assert_eq!(physical.object_position, (Length::Percent(0.0), Length::Percent(0.0)));
+}

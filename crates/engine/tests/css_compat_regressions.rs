@@ -265,3 +265,50 @@ fn typed_box_calculations_keep_percentages_and_intrinsic_bases() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "calc-size(any, 10% + 20px)|calc-size(calc-size(96px, 2 * size), size)|calc-size(calc(25% + 10px), 5px)|repeat(2, 1fr)");
 }
+
+#[test]
+fn negative_box_calculations_apply_in_layout_and_typed_om() {
+    let (e, mut page) = load("<!doctype html><div style='width:300px'><div id=box style='height:20px'></div></div>");
+    let js = r#"
+      const box = document.getElementById('box'), map = box.attributeStyleMap, computed = box.computedStyleMap();
+      const out = [CSS.supports('width','-5px'), CSS.supports('width','calc(-5px)')];
+      box.style.width = 'calc(-5px)';
+      out.push(box.offsetWidth);
+      map.set('width', CSS.percent(-10));
+      map.set('min-height', CSS.em(-1));
+      map.set('padding-left', CSS.percent(-1));
+      out.push(map.get('width').constructor.name, computed.get('width'), computed.get('min-height'), computed.get('padding-left'), box.offsetWidth);
+      box.style.width = 'calc(50% - 25px)';
+      out.push(box.offsetWidth);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "false|true|0|CSSMathSum|0%|0px|0%|0|125");
+}
+
+#[test]
+fn object_positions_validate_axis_order_and_resolve_logical_edges_late() {
+    let (e, mut page) = load("<!doctype html><style>#box { object-position: center; }</style><div id=box></div>");
+    let js = r#"
+      const box = document.getElementById('box'), rule = document.styleSheets[0].cssRules[0];
+      const out = [rule.style.objectPosition];
+      rule.style.objectPosition = 'top 20px x-start 10%';
+      out.push(rule.style.objectPosition, getComputedStyle(box).objectPosition);
+      box.style.direction = 'rtl';
+      out.push(getComputedStyle(box).objectPosition);
+      box.style.objectPosition = 'y-start';
+      out.push(box.style.objectPosition, getComputedStyle(box).objectPosition);
+      box.style.writingMode = 'vertical-rl';
+      out.push(getComputedStyle(box).objectPosition);
+      box.style.writingMode = 'sideways-lr';
+      out.push(getComputedStyle(box).objectPosition);
+      for (const bad of ['right left', 'left 10px top', 'bottom 20%', 'auto']) {
+        box.style.objectPosition = bad;
+        if (CSS.supports('object-position', bad) || box.style.objectPosition !== 'center y-start') throw new Error('accepted ' + bad);
+      }
+      box.style.objectPosition = 'var(--pos)';
+      box.style.setProperty('--pos','x-end 5px y-start 25%');
+      out.push(box.style.objectPosition, getComputedStyle(box).objectPosition);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "center center|x-start 10% top 20px|10% 20px|90% 20px|center y-start|50% 0%|50% 100%|50% 0%|var(--pos)|calc(100% - 5px) 25%");
+}

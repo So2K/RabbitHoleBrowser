@@ -821,7 +821,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "object-position" => {
-            if let Some(p) = super::parse_position(comps, ctx) {
+            if let Some(p) = super::clip_path::object_position(comps, ctx, style.writing_mode, style.direction) {
                 style.object_position = p;
             }
         }

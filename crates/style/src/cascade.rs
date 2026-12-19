@@ -4377,6 +4377,24 @@ fn fit_content_fn(c: &[Token], ctx: &LengthContext, width: bool) -> Option<Lengt
     Some(Length::Math(intern_math(MathNode::FitContent(Box::new(node)))))
 }
 
+/// Sizes and padding reject negative literals. Calculations can cross
+/// zero after substitution or unit conversion. Clamp a resolved value
+/// in its own unit and defer mixed calculations to layout.
+fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anchor: bool) -> Option<Length> {
+    if !non_negative(c) { return None; }
+    let length = if allow_anchor {
+        props::anchor_length::length(c, false, ctx)?
+    } else {
+        resolve_len_no_auto(c, ctx)?
+    };
+    Some(match length {
+        Length::Auto => return None,
+        Length::Px(px) => Length::Px(px.max(0.0)),
+        Length::Percent(p) => Length::Percent(p.max(0.0)),
+        other => other,
+    })
+}
+
 /// Resolve a length that may not be `auto` or negative-sensitive.
 fn resolve_len_no_auto(c: &[Token], ctx: &LengthContext) -> Option<Length> {
     let l = values::parse_length(c)?;
@@ -5398,12 +5416,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             } else if props::fn_name(c0).as_deref() == Some("fit-content") {
                 fit_content_fn(c0, ctx, name.ends_with("width")).unwrap_or(Length::FitContent)
             } else {
-                match props::anchor_length::length(c0, false, ctx) {
-                    // Negative sizes are invalid.
-                    Some(Length::Px(v)) | Some(Length::Percent(v)) if v < 0.0 => return,
-                    Some(l) => l,
-                    None => return,
-                }
+                let Some(l) = nonnegative_box_length(c0, ctx, true) else { return };
+                l
             };
             match name {
                 "width" => style.width = l,
@@ -5430,11 +5444,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             } else if props::fn_name(c0).as_deref() == Some("fit-content") {
                 fit_content_fn(c0, ctx, name == "max-width").unwrap_or(Length::FitContent)
             } else {
-                match props::anchor_length::length(c0, false, ctx).filter(|l| !l.is_auto()) {
-                    Some(Length::Px(v)) | Some(Length::Percent(v)) if v < 0.0 => return,
-                    Some(l) => l,
-                    None => return,
-                }
+                let Some(l) = nonnegative_box_length(c0, ctx, true) else { return };
+                l
             };
             if name == "max-width" {
                 style.max_width = l;
@@ -5471,13 +5482,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "padding" => {
-            if let Some(e) = parse_edges(&comps, |c| non_negative(c).then(|| resolve_len_no_auto(c, ctx)).flatten()) {
+            if let Some(e) = parse_edges(&comps, |c| nonnegative_box_length(c, ctx, false)) {
                 style.padding = e;
             }
         }
         "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
-            if comps.len() == 1 && non_negative(c0) {
-                if let Some(l) = resolve_len_no_auto(c0, ctx) {
+            if comps.len() == 1 {
+                if let Some(l) = nonnegative_box_length(c0, ctx, false) {
                     match name {
                         "padding-top" => style.padding.top = l,
                         "padding-right" => style.padding.right = l,
@@ -5488,7 +5499,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "padding-inline" | "padding-block" => {
-            if let Some(v) = two_values(&comps, |c| non_negative(c).then(|| resolve_len_no_auto(c, ctx)).flatten()) {
+            if let Some(v) = two_values(&comps, |c| nonnegative_box_length(c, ctx, false)) {
                 if name == "padding-inline" {
                     style.padding.left = v.0;
                     style.padding.right = v.1;
@@ -6181,6 +6192,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
+    }
+    if name == "object-position" {
+        return Some(crate::specified_math::pending_substitution(value) ||
+            props::clip_path::object_position(&values::components(value), &values::calc_context(), WritingMode::HorizontalTb, Direction::Ltr).is_some());
     }
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
