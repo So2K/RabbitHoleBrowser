@@ -392,7 +392,7 @@ fn drags_report_moves_and_wheels_reach_the_page() {
         wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))).expect("eval");
     }
     h.send(ToContent::PointerUp { x: 160.0, y: 20.0, button: 0, mods, inside: true });
-    h.send(ToContent::Wheel { x: 20.0, y: 20.0, dx: 0.0, dy: 120.0, mods, scrolled: false });
+    h.send(ToContent::Wheel { x: 20.0, y: 20.0, dx: 0.0, dy: 120.0, mods, scrolled: false, precise: false });
     h.send(ToContent::Eval("moves + ':' + wheels.join(',')".into()));
     let (_, r) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::EvalResult(_))).expect("eval");
     let FromContent::EvalResult(r) = r else { unreachable!() };
@@ -427,7 +427,7 @@ fn touch_scroll_skips_wheel_events_and_chains_to_the_page() {
     h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 40.0 });
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("chained to the page");
     match m {
-        FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+        FromContent::ScrollBy { dx, dy, precise: false } => assert_eq!((dx, dy), (0.0, 40.0)),
         _ => unreachable!(),
     }
     assert_eq!(eval_number(&h, &rx, "wheels"), 0.0);
@@ -451,6 +451,53 @@ fn frame_with(rx: &Received, pred: impl Fn(&Frame) -> bool) -> bool {
 
 /// A scrollable iframe document is reported as a scroll container, so a
 /// touch drag over it takes the content route.
+#[test]
+fn wheel_routing_preserves_device_steps_when_inner_scrolling_is_exhausted() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<body style='margin:0'><div style='overflow:auto;width:200px;height:80px'><div style='height:400px'></div></div></body>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    for precise in [true, false] {
+        h.send(ToContent::Wheel { x: 20., y: 20., dx: 0., dy: -12.5, mods: Modifiers::default(), scrolled: false, precise });
+        let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("chain");
+        let FromContent::ScrollBy { dx, dy, precise: returned } = m else { unreachable!() };
+        assert_eq!((dx, dy, returned), (0., -12.5, precise));
+    }
+}
+
+#[test]
+fn wheel_routing_only_advertises_user_scrollable_axes() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><style>section{width:200px;height:80px}section div{width:400px;height:200px}</style>\
+        <section style='overflow:hidden'><div></div></section>\
+        <section style='overflow-x:auto;overflow-y:hidden'><div></div></section>\
+        <section style='overflow-x:hidden;overflow-y:scroll'><div></div></section>\
+        <section style='overflow:auto'><div></div></section><div style='height:3000px'></div>");
+    let (_, FromContent::Frame(f)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame") else { unreachable!() };
+    for (y, x_scroll, y_scroll) in [(20., false, false), (100., true, false), (180., false, true), (260., true, true)] {
+        let over = |vertical| f.scroll_container_at_axis((20., y), (0., 0.), vertical);
+        assert_eq!((over(false), over(true)), (x_scroll, y_scroll), "y={y}");
+    }
+}
+
+#[test]
+fn wheel_routing_finds_the_outer_scroller_on_the_requested_axis() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><div id=outer style='width:250px;height:120px;overflow:auto'>\
+        <div id=rail style='overflow-x:auto;overflow-y:hidden;width:200px;height:100px'><div style='width:500px;height:500px'></div></div>\
+        <div style='height:800px'></div></div><div style='height:3000px'></div>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollTop=7; document.getElementById('rail').scrollTop"), 7.);
+    let movement = |dx, dy| h.send(ToContent::TouchScroll { x: 20., y: 20., dx, dy });
+    movement(31., 0.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollLeft"), 31.);
+    movement(0., 19.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('outer').scrollTop"), 19.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollTop"), 7.);
+}
+
 #[test]
 fn scrollable_frame_is_a_touch_scroll_container() {
     let (sink, rx) = sink();
@@ -485,7 +532,7 @@ fn touch_scroll_in_a_frame_scrolls_it_then_chains_to_the_page() {
     h.send(ToContent::TouchScroll { x: 20.0, y: 20.0, dx: 0.0, dy: 40.0 });
     let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("chained to the page");
     match m {
-        FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+        FromContent::ScrollBy { dx, dy, precise: false } => assert_eq!((dx, dy), (0.0, 40.0)),
         _ => unreachable!(),
     }
 }
@@ -503,7 +550,7 @@ fn touch_scroll_over_a_video_frame_scrolls_the_page() {
         h.send(ToContent::TouchScroll { x: 20.0, y: 50.0, dx: 0.0, dy: 40.0 });
         let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::ScrollBy { .. })).expect("page scrolls");
         match m {
-            FromContent::ScrollBy { dx, dy } => assert_eq!((dx, dy), (0.0, 40.0)),
+            FromContent::ScrollBy { dx, dy, precise: false } => assert_eq!((dx, dy), (0.0, 40.0)),
             _ => unreachable!(),
         }
     }

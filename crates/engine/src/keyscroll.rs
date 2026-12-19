@@ -118,9 +118,8 @@ impl Engine {
             // Only a container that scrolls on the key's axis takes part:
             // one clipping that axis neither scrolls nor stops the chain
             // there, whatever its overscroll-behavior.
-            use rabbithole_style::Overflow::{Auto, Scroll};
-            let axis_overflow = if vertical { b.style.overflow_y } else { b.style.overflow_x };
-            if !b.scroll_container || !matches!(axis_overflow, Auto | Scroll) {
+            let (can_x, can_y) = b.user_scroll_axes();
+            if !(if vertical { can_y } else { can_x }) {
                 continue;
             }
             let overscroll = if vertical { b.style.overscroll_y } else { b.style.overscroll_x };

@@ -3131,13 +3131,13 @@ impl Engine {
         if self.frame_scroll_at(page, x, y, dx, dy) == Some(true) {
             return true;
         }
-        let Some(info) = page.layout.scroll_container_under(&page.doc, doc, view) else {
+        let Some(info) = page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)) else {
             return false;
         };
         let max_x = (info.content_width - info.viewport.w).max(0.0);
         let max_y = (info.content_height - info.viewport.h).max(0.0);
-        let nx = (info.offset.0 + dx).clamp(0.0, max_x);
-        let ny = (info.offset.1 + dy).clamp(0.0, max_y);
+        let nx = if info.user_axes.0 { (info.offset.0 + dx).clamp(0.0, max_x) } else { info.offset.0 };
+        let ny = if info.user_axes.1 { (info.offset.1 + dy).clamp(0.0, max_y) } else { info.offset.1 };
         if (nx, ny) == info.offset {
             return false;
         }

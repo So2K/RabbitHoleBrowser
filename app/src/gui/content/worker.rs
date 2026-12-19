@@ -1089,11 +1089,11 @@ impl Worker {
 
     /// Scroll the container under viewport point (x, y) by (dx, dy); when
     /// it cannot move, the UI scrolls the page instead (`ScrollBy`).
-    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+    fn scroll_under(&mut self, x: f32, y: f32, dx: f32, dy: f32, precise: bool) {
         let doc = (x + self.scroll.0, y + self.scroll.1);
         let (scrolled, container) = match self.page.as_mut() {
             Some(page) => {
-                let container = page.layout.scroll_container_under(&page.doc, doc, (x, y)).map(|i| i.node);
+                let container = page.layout.scroll_container_under_axes(&page.doc, doc, (x, y), (dx != 0.0, dy != 0.0)).map(|i| i.node);
                 let moved = self.engine.scroll_at_view(page, doc, (x, y), dx, dy);
                 (moved, container)
             }
@@ -1108,7 +1108,7 @@ impl Worker {
                 self.after_script_activity();
             }
         } else {
-            self.send(FromContent::ScrollBy { dx, dy });
+            self.send(FromContent::ScrollBy { dx, dy, precise });
         }
     }
 
@@ -1333,16 +1333,16 @@ impl Worker {
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
             ToContent::PointerUp { x, y, button, mods, inside } => self.pointer_up(x, y, button, mods, inside),
-            ToContent::Wheel { x, y, dx, dy, mods, scrolled: ui_scrolled } => {
+            ToContent::Wheel { x, y, dx, dy, mods, scrolled: ui_scrolled, precise } => {
                 // Scripts see the wheel first and may cancel the scroll
                 // (custom zoom / pan widgets, carousels, maps).
                 let prevented = self.page_op(|engine, page| engine.wheel(page, x, y, dx, dy, mods)).unwrap_or(false);
                 if prevented || ui_scrolled {
                     return;
                 }
-                self.scroll_under(x, y, dx, dy);
+                self.scroll_under(x, y, dx, dy, precise);
             }
-            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy),
+            ToContent::TouchScroll { x, y, dx, dy } => self.scroll_under(x, y, dx, dy, false),
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => self.touch(seq, phase, id, x, y, mods, cancelable),
             ToContent::TouchPointerCancel { id, mods } => {
                 self.page_op(|engine, page| ((), engine.touch_pointer_cancel(page, id, mods)));
@@ -4978,7 +4978,10 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     let fixed = fixed || b.fixed;
     if b.scroll_container {
         let pr = b.padding_rect();
-        let (can_x, can_y) = (overflows(b.scroll_width, pr.w), overflows(b.scroll_height, pr.h));
+        // Clipping often gives a box large scroll dimensions. Only route
+        // gestures to axes that also accept user scrolling.
+        let (x, y) = b.user_scroll_axes();
+        let (can_x, can_y) = (x && overflows(b.scroll_width, pr.w), y && overflows(b.scroll_height, pr.h));
         if can_x || can_y {
             out.push((pr, fixed, can_x, can_y));
         }

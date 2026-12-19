@@ -700,11 +700,18 @@ impl App {
             self.set_zoom(z + if dy < 0.0 { 0.1 } else { -0.1 });
             return;
         }
+        let (mut dx, mut dy) = (dx, dy);
         if let Some(css) = self.to_css(self.cursor) {
             // Inner scroll containers scroll on the content thread, and so
             // does the page when a script may cancel the wheel; otherwise
             // the page scrolls right here (passive listeners are told).
-            let over_container = self.tab().and_then(|t| t.frame.as_ref().map(|f| f.scroll_container_at(css, t.scroll))).unwrap_or(false);
+            let over_container = self.tab().is_some_and(|t| t.frame.as_ref().is_some_and(|f| {
+                if dx != 0.0 && dy != 0.0 {
+                    f.scroll_container_at(css, t.scroll)
+                } else {
+                    f.scroll_container_at_axis(css, t.scroll, dy != 0.0)
+                }
+            }));
             // The child gets the first chance to cancel the wheel or move an
             // inner container, regardless of listeners in the root document.
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -713,13 +720,18 @@ impl App {
             let mods = self.pointer_modifiers();
             if over_container || state.wheel_blocking {
                 crash::event(format_args!("wheel to content {dx:.0},{dy:.0}"));
-                self.scroll_anim = None;
-                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: false });
+                // Keep the remaining target of consecutive wheel notches
+                // while the document decides whether to consume this one.
+                if !lines { self.scroll_anim = None; }
+                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: false, precise: !lines });
                 return;
             }
             if state.wheel_listeners {
-                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: true });
+                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: true, precise: !lines });
             }
+            if state.scroll_lock_x { dx = 0.0; }
+            if state.scroll_lock_y { dy = 0.0; }
+            if dx == 0.0 && dy == 0.0 { return; }
         }
         if lines {
             self.scroll_by_smooth(dx, dy);
@@ -1778,6 +1790,59 @@ mod scrollbar_tests {
         app.settings.performance_overlay = true;
         app.perf_snapshot = Some(Default::default());
         app
+    }
+
+    #[test]
+    fn wheel_routing_keeps_pixel_steps_immediate_and_accumulates_notches_after_dispatch() {
+        use super::super::content::FromContent;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::MouseScrollDelta;
+
+        let _guard = lock();
+        let mut a = app("wheel-chain", 1.0);
+        let frame = a.tabs[0].frame.take();
+        a.next_tab_id = 3; // The fixture above already assigned ids 1 and 2.
+        let idx = a.new_tab(Some("data:text/html,x"), false);
+        a.active = idx;
+        a.tabs[idx].frame = frame;
+        let id = a.tabs[idx].id;
+        let epoch = a.tabs[idx].content.as_ref().unwrap().epoch;
+        let area = a.chrome().page_area();
+        a.cursor = PhysicalPosition::new((area.x + 70.) as f64, (area.y + 70.) as f64);
+        a.tabs[idx].state.wheel_blocking = true;
+        for i in 1..=12 {
+            a.handle_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(0., -12.5)));
+            assert_eq!(a.tabs[idx].scroll.1, (i - 1) as f32 * 12.5, "listener can still cancel");
+            a.on_content(None, id, epoch, FromContent::ScrollBy { dx: 0., dy: 12.5, precise: true });
+            assert_eq!(a.tabs[idx].scroll.1, i as f32 * 12.5);
+            assert!(a.scroll_anim.is_none());
+        }
+        for i in 1..=4 {
+            a.handle_wheel(MouseScrollDelta::LineDelta(0., -1.));
+            a.on_content(None, id, epoch, FromContent::ScrollBy { dx: 0., dy: LINE_SCROLL, precise: false });
+            assert_eq!(a.scroll_target().1, 150. + i as f32 * LINE_SCROLL);
+        }
+    }
+
+    #[test]
+    fn wheel_routing_respects_the_viewport_lock_and_the_requested_axis() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::MouseScrollDelta;
+
+        let _guard = lock();
+        let mut a = app("wheel-axis", 1.0);
+        let area = a.chrome().page_area();
+        a.cursor = PhysicalPosition::new((area.x + 70.) as f64, (area.y + 70.) as f64);
+        let idx = a.active;
+        a.tabs[idx].frame.as_mut().unwrap().scroll_containers = Arc::new(vec![(Rect::new(0., 0., 500., 500.), false, true, false)]);
+        let step = |x, y| MouseScrollDelta::PixelDelta(PhysicalPosition::new(x, y));
+        a.handle_wheel(step(0., -80.));
+        assert_eq!(a.tabs[idx].scroll, (0., 80.));
+        a.handle_wheel(step(-50., 0.));
+        assert_eq!(a.tabs[idx].scroll, (0., 80.), "the horizontal rail receives this wheel");
+        a.tabs[idx].state.scroll_lock_y = true;
+        a.handle_wheel(step(0., -80.));
+        assert_eq!(a.tabs[idx].scroll, (0., 80.), "modal viewport lock");
     }
 
     #[test]

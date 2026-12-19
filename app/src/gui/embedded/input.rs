@@ -523,7 +523,7 @@ impl Tree {
                     return true;
                 }
             }
-            &ToContent::Wheel { x, y, dx, dy, mods, scrolled } => {
+            &ToContent::Wheel { x, y, dx, dy, mods, scrolled, precise } => {
                 self.input.select_intent.set(None);
                 let target = self.target((x, y), scroll);
                 if !dx.is_finite() || !dy.is_finite() { return true; }
@@ -531,7 +531,7 @@ impl Tree {
                     if let Some((doc, x, y)) = self.at(route, x, y) {
                         if !scrolled { self.input.allowance(route, dx, dy); }
                         doc.touched.set(true);
-                        doc.handle.send(ToContent::Wheel { x, y, dx, dy, mods, scrolled });
+                        doc.handle.send(ToContent::Wheel { x, y, dx, dy, mods, scrolled, precise });
                     }
                 } else {
                     self.input.wheel.set(None);
