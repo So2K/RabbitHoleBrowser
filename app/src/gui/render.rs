@@ -301,7 +301,9 @@ impl App {
         }
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
-        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu) {
+        // With the GPU the thumb is drawn here too: it shows only inside the patches,
+        // where the CPU order (page, thumb, overlays) must hold.
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || !patches.is_empty()) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }

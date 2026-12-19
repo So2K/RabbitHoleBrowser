@@ -830,8 +830,12 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         let at = layer.position(inp.area, canvas, painted, inp.scroll, s);
         b.page_layer(layer, inp.area, at, inp.target);
     }
-    // What the CPU composed in the page area (children, video): the window
-    // texture shows it over the page, under the scrollbar.
+    // The CPU order is page, scrollbar thumb, then what the CPU composed in
+    // the page area (children, video, overlays): the GPU thumb goes under the
+    // patches, and inside a patch the canvas holds the CPU thumb.
+    if let Some(thumb) = &inp.thumb {
+        b.thumb(thumb);
+    }
     for r in inp.patch.rects {
         let d = r.intersect(&area).intersect(&target_rect);
         if !d.is_empty() {
@@ -839,9 +843,6 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
             b.stats.quads += 1;
             b.stats.patch_quads += 1;
         }
-    }
-    if let Some(thumb) = &inp.thumb {
-        b.thumb(thumb);
     }
     ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, cpu: None, stats: b.stats }
 }

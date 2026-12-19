@@ -943,6 +943,10 @@ mod overlays {
     const WIN: (u32, u32) = (1200, 800);
 
     fn app_with_page(tag: &str) -> App {
+        app_with_page_of(tag, 100.0)
+    }
+
+    fn app_with_page_of(tag: &str, content_h: f32) -> App {
         let mut app = headless_app(tag);
         let id = app.next_tab_id;
         app.next_tab_id += 1;
@@ -951,7 +955,7 @@ mod overlays {
         let tiles = tiled(&[base_spec((0, 0), (1200, 1600))], scale, &plain);
         let mut f = frame(Some(tiles), vec![], (0.0, 0.0), scale, (0.0, 0.0));
         // Shorter than the viewport: no scrollbar (the GPU thumb is not the CPU one, pixel for pixel).
-        f.content = (1200.0, 100.0);
+        f.content = (1200.0, content_h);
         t.frame = Some(f);
         app.tabs.push(t);
         app.active = app.tabs.len() - 1;
@@ -993,8 +997,18 @@ mod overlays {
         execute(&mut fresh(), &job.plan, 1, &mut be).expect("fits");
         let got = Canvas::from_pixels(WIN.0, (be.out.len() / WIN.0 as usize) as u32, be.out.clone());
         let want = Canvas::from_pixels(WIN.0, WIN.1, want);
-        if let Some((x, y, g, w)) = first_diff(&got, &want) {
-            panic!("{what}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+        // Inside a patch the canvas holds the CPU thumb and overlays: exact. Outside
+        // the patches the GPU thumb may differ from the CPU one by a channel level or two.
+        let vp = app.css_viewport();
+        let thumb = app.tabs[app.active].content_size();
+        let thumb = crate::gui::chrome::PageScrollbar::new(area, 1.0, thumb.1, vp.height, app.tabs[app.active].scroll.1).map(|b| b.thumb);
+        for (i, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+            let (x, y) = ((i as u32 % WIN.0) as i32, (i as u32 / WIN.0) as i32);
+            let in_patch = job.patches.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
+            let on_thumb = thumb.is_some_and(|t| (x as f32) >= t.x.floor() - 1.0 && (x as f32) < t.right().ceil() + 1.0 && (y as f32) >= t.y.floor() - 1.0 && (y as f32) < t.bottom().ceil() + 1.0);
+            let worst = (0..3).map(|s| ((g >> (s * 8)) & 255).abs_diff((w >> (s * 8)) & 255)).max().unwrap();
+            let allowed = if on_thumb && !in_patch { 2 } else { 0 };
+            assert!(worst <= allowed, "{what}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x} (patch {in_patch}, thumb {on_thumb})");
         }
         job.patches
     }
@@ -1101,6 +1115,28 @@ mod overlays {
         assert!(rects.iter().any(|(_, k)| *k == "perf") && rects.iter().any(|(_, k)| *k == "stats"));
         app.paint_scene(WIN.0, WIN.1, None);
         assert!(app.overlay_layouts.perf.is_none() && app.overlay_layouts.stats.is_none(), "drawing takes them");
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_goes_under_the_overlays_as_on_the_cpu() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page_of("gpu-ov-thumb", 5000.0);
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        let area = app.chrome().page_area();
+        for y in [0.0, 100.0, 700.0] {
+            scroll_to(&mut app, y);
+            let p = same_as_cpu(&mut app, &format!("thumb and perf overlay at scroll {y}"));
+            assert_eq!(p.len(), 1);
+        }
+        // At the top the thumb lies under the box: the box must hide it as on the CPU.
+        scroll_to(&mut app, 0.0);
+        let (r, _, _) = app.perf_overlay_layout(area).unwrap();
+        let t = crate::gui::chrome::PageScrollbar::new(area, 1.0, 5000.0, app.css_viewport().height, 0.0).unwrap().thumb;
+        assert!(r.intersect(&t).w > 1.0, "the fixture overlaps the thumb");
+        // The same page with no overlay (patches off) keeps the GPU thumb only.
+        app.settings.performance_overlay = false;
+        assert!(same_as_cpu(&mut app, "thumb alone").is_empty());
     }
 }
 
@@ -1313,4 +1349,5 @@ fn a_small_animated_square_uploads_a_fraction_of_the_tiles() {
     let (part, _) = run(true);
     eprintln!("small square: {frames} frames, {} KiB per frame uploaded as whole tiles, {} KiB per frame with the changed parts", whole / 1024 / frames, part / 1024 / frames);
     assert!(part * 5 < whole, "{part} against {whole}");
+
 }
