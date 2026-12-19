@@ -199,6 +199,8 @@
     PopStateEvent: [1, { state: null, hasUAVisualTransition: false }],
     HashChangeEvent: [1, { oldURL: '', newURL: '' }],
     PageTransitionEvent: [1, { persisted: false }],
+    AnimationEvent: [1, { animationName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
+    TransitionEvent: [1, { propertyName: '', elapsedTime: 0, pseudoElement: '', animation: null }],
     PromiseRejectionEvent: [2, { promise: undefined, reason: undefined }],
     SubmitEvent: [1, { submitter: null }],
     ProgressEvent: [1, { lengthComputable: false, loaded: 0, total: 0 }],
@@ -224,7 +226,7 @@
             if (v === undefined) continue;
             if (k === 'ports') slot[k] = Object.freeze(Array.from(v));
             else if (NULLABLE_STRINGS.has(k)) slot[k] = v === null ? null : String(v);
-            else if (name === 'ProgressEvent' && k !== 'lengthComputable') slot[k] = finiteDouble(v);
+            else if ((name === 'ProgressEvent' && k !== 'lengthComputable') || k === 'elapsedTime') slot[k] = finiteDouble(v);
             else if (name === 'IDBVersionChangeEvent') slot[k] = v === null && k === 'newVersion' ? null : unsignedLongLong(v);
             else slot[k] = convert(d, v);
           }
@@ -240,6 +242,7 @@
           if (!(this instanceof C)) throw new TypeError('Illegal invocation');
           const slot = this[SLOT];
           if (slot && Object.prototype.hasOwnProperty.call(slot, k)) return slot[k];
+          if (Object.prototype.hasOwnProperty.call(this, '__' + k)) return this['__' + k];
           const v = typeof d === 'function' ? d.call(this) : d;
           if (slot) slot[k] = v;
           return v;

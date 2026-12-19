@@ -31,6 +31,10 @@ pub use live::{BoundaryPoint, IteratorPosition};
 
 pub type NodeId = usize;
 
+/// The pseudo attribute name a view transition change is recorded under
+/// (style dependency of `:active-view-transition`); it is never stored.
+pub const VIEW_TRANSITION_ATTR: &str = "data-rh-view-transition";
+
 /// Registry association fixed when an element or shadow root is created.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CustomElementRegistry {
@@ -497,6 +501,9 @@ pub struct Document {
     /// Fullscreen elements that were modal dialogs before (they stay in the
     /// top layer when they leave fullscreen).
     fullscreen_modal: std::collections::HashSet<NodeId>,
+    /// The types of the document's active view transition (`None`: no
+    /// active transition), for `:active-view-transition(-type)`.
+    view_transition_types: Option<Vec<String>>,
     pending_pointer_capture: Option<NodeId>,
     pointer_over: Option<NodeId>,
     pointer_over_removed: bool,
@@ -632,6 +639,7 @@ impl Document {
             top_layer: Vec::new(),
             fullscreen: Vec::new(),
             fullscreen_modal: Default::default(),
+            view_transition_types: None,
             pending_pointer_capture: None,
             pointer_over: None,
             pointer_over_removed: false,
@@ -1181,6 +1189,21 @@ impl Document {
         }
         // `:fullscreen` and the top layer changed for this element.
         self.record(Mutation::Node { node });
+    }
+
+    /// The types of the active view transition (`None`: none is active).
+    pub fn view_transition_types(&self) -> Option<&[String]> {
+        self.view_transition_types.as_deref()
+    }
+
+    /// Set the active view transition's types. The root element restyles
+    /// (`:active-view-transition` and `:active-view-transition-type()`).
+    pub fn set_view_transition_types(&mut self, types: Option<Vec<String>>) {
+        if self.view_transition_types == types { return; }
+        self.view_transition_types = types;
+        if let Some(html) = self.html_element() {
+            self.record(Mutation::Attr { node: html, name: VIEW_TRANSITION_ATTR.to_string(), old: None });
+        }
     }
 
     pub fn dialog_closed_by(&self, node: NodeId) -> &'static str {

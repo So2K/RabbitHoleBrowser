@@ -219,3 +219,11 @@ fn re_enabling_a_link_sheet_that_was_never_read_brings_its_rules_back() {
     );
     assert_eq!(r, "7px|0px|7px|1");
 }
+
+#[test]
+fn an_inline_style_value_with_blocks_left_open_is_closed_by_the_end_of_the_input() {
+    let (e, mut page) = load("<!doctype html><body style='margin:0'><div id=a style='width:10px;height:10px'></div><script></script>");
+    eval(&e, &mut page, "document.getElementById('a').style.transform = 'translateX(40px'; 1");
+    assert_eq!(eval(&e, &mut page, "document.getElementById('a').style.transform"), "translateX(40px)");
+    assert_eq!(eval(&e, &mut page, "String(document.getElementById('a').getBoundingClientRect().left)"), "40");
+}

@@ -2071,6 +2071,7 @@ fn apply_declarations(
     if is_root && style.text_align != TextAlign::Start && resolved.iter().any(|(matched, v)| matched.decl.name == "text-align" && values::components(v).first().is_some_and(|c| values::is_ident(c, "match-parent"))) {
         style.text_align = TextAlign::Start;
     }
+    props::timeline::finish(&mut style);
     resolve_borders(&mut style);
     // The legacy box properties (`-webkit-box-orient`, `-webkit-box-pack`,
     // `-webkit-box-align`, `-webkit-box-flex`) only exist on a `display: -webkit-box` element; on
@@ -4127,7 +4128,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "animation-composition" => to.animation_composition.clone_from(&from.animation_composition),
         "animation" | "animation-name" | "animation-duration" | "animation-delay" | "animation-timing-function"
-        | "animation-iteration-count" | "animation-direction" | "animation-fill-mode" => to.animations = from.animations.clone(),
+        | "animation-iteration-count" | "animation-direction" | "animation-fill-mode" => {
+            to.animations = from.animations.clone();
+            if prop == "animation" {
+                props::timeline::copy(prop, from, to);
+            }
+        }
         "border-collapse" => to.border_collapse = from.border_collapse,
         "border-spacing" => to.border_spacing = from.border_spacing,
         "table-layout" => to.table_layout_fixed = from.table_layout_fixed,
@@ -4168,6 +4174,7 @@ fn copy_rare_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) 
         "column-rule-width" | "-webkit-column-rule-width" | "-moz-column-rule-width" => { props::gaps::copy("column-rule-width", from, to); }
         "column-rule-style" | "-webkit-column-rule-style" | "-moz-column-rule-style" => { props::gaps::copy("column-rule-style", from, to); }
         "column-rule-color" | "-webkit-column-rule-color" | "-moz-column-rule-color" => { props::gaps::copy("column-rule-color", from, to); }
+        p if props::timeline::property(p) => props::timeline::copy(p, from, to),
         "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" => {
             if from.rare.is_none() && to.rare.is_none() {
                 return;
@@ -4205,7 +4212,7 @@ fn copy_rare_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) 
         }
         // (Keyword properties, then other CSS Gaps properties.)
         p => {
-            if !props::keyword_props::copy(p, from, to) {
+            if !props::keyword_props::copy(p, from, to) && !props::trigger::copy(p, from, to) {
                 props::gaps::copy(p, from, to);
             }
         }
@@ -6103,6 +6110,9 @@ fn clear_font_oblique(style: &mut ComputedStyle) {
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
+    if props::trigger::is_property(name) {
+        return Some(props::trigger::specified(name, value, &|_| String::new()).is_some());
+    }
     let name = rabbithole_css::legacy_alias(name).unwrap_or(name);
     if has_call(value) {
         return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value));
@@ -6138,8 +6148,18 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return Some(props::clip_path::parse_clip_path(&values::components(value), &ctx).is_some());
     }
+    if let Some(valid) = props::anim_valid::valid(name, &values::components(value)) {
+        return Some(valid);
+    }
     if props::gaps::property(name).is_some() {
         return Some(props::gaps::valid(name, &values::components(value)));
+    }
+    if props::timeline::property(name) {
+        let ctx = LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::timeline::valid(name, &values::components(value), &ctx));
+    }
+    if let Some(value) = props::keyword_props::view_transition_value(name, &values::components(value)) {
+        return Some(value.is_some());
     }
     if matches!(name, "touch-action" | "-ms-touch-action") {
         return Some(props::keyword_props::touch_action(&values::components(value)).is_some());

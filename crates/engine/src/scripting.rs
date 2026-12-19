@@ -830,6 +830,18 @@ impl HostEnv for EngineEnv<'_> {
             page.script.dom_dirty = true;
         }
     }
+    fn view_transition(&mut self, op: &str) -> Result<bool, String> {
+        match op {
+            "capture-old" => self.engine.vt_capture_old(self.page).map(|()| false),
+            "capture-new" => self.engine.vt_capture_new(self.page).map(|()| false),
+            "running" => Ok(self.engine.vt_running(self.page)),
+            "end" | "skip" => {
+                self.engine.vt_end(self.page);
+                Ok(false)
+            }
+            _ => Err(format!("TypeError: unknown view transition operation {op}")),
+        }
+    }
     fn ensure_layout(&mut self) {
         if self.page.frame_depth > 0 {
             self.sync_frame_viewport();
@@ -2423,6 +2435,7 @@ impl Engine {
 
     fn tick_tasks(&self, page: &mut Page, console_deadline: Option<std::time::Instant>) -> (Result<(), String>, ScriptOutcome) {
         TICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        page.push_geometry_stamp();
         self.deliver_resource_timings(page);
         // Images first: install finished background loads, fire their
         // events and advance animations.
@@ -3139,7 +3152,42 @@ impl Page {
         }
     }
 
+    /// What scroll and view timelines of script animations depend on: the
+    /// viewport and element scroll offsets and the layout (flush count, and
+    /// whether one is pending). Equal stamps mean the timelines cannot have
+    /// moved.
+    pub fn timeline_geometry_stamp(&self) -> u64 {
+        fn mix(h: u64, v: u64) -> u64 {
+            (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23)
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        h = mix(h, u64::from(self.page_scroll.0.to_bits()));
+        h = mix(h, u64::from(self.page_scroll.1.to_bits()));
+        h = mix(h, u64::from(self.viewport.width.to_bits()));
+        h = mix(h, u64::from(self.viewport.height.to_bits()));
+        // (Order independent: the map iterates in any order.)
+        let mut offsets = 0u64;
+        for (node, (x, y)) in &self.scroll_offsets {
+            let e = mix(mix(mix(0x9e37_79b9, *node as u64), u64::from(x.to_bits())), u64::from(y.to_bits()));
+            offsets = offsets.wrapping_add(e);
+        }
+        h = mix(h, offsets);
+        h = mix(h, self.incr.stats.layout_full + self.incr.stats.layout_incremental);
+        mix(h, u64::from(!self.incr.layout_current() || self.doc.has_mutations()))
+    }
+
+    /// Tell the script host the current geometry stamp when only
+    /// scroll/view-timeline animations run (they need no frames otherwise).
+    fn push_geometry_stamp(&self) {
+        if let Some(host) = self.script.host.as_ref() {
+            if host.watches_geometry() {
+                host.set_geometry_stamp(self.timeline_geometry_stamp());
+            }
+        }
+    }
+
     pub fn next_script_due(&self) -> Option<f64> {
+        self.push_geometry_stamp();
         let scripts = self.script.host.as_ref().and_then(|h| h.next_due()).map(|due| {
             self.script.hog.deferred_until().map_or(due, |until| due.max(until))
         });

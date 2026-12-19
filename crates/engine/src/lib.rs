@@ -25,6 +25,7 @@ pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
 pub mod incremental;
 pub mod tiles;
+pub mod timelines;
 mod deadpage;
 pub mod keyscroll;
 mod snap;
@@ -40,6 +41,7 @@ pub mod scripting;
 pub mod select;
 mod sizes;
 mod text;
+mod view_transition;
 
 pub use select::{SelectStart, TextRun};
 
@@ -2972,6 +2974,7 @@ impl Engine {
             return;
         }
         page.page_scroll = (x, y);
+        page.anim.tl_pending |= page.anim.has_timelines();
         // Scrolling invalidates the scroll anchor; select it again now
         // when the layout is current (else after the next layout, which
         // then is not adjusted).
@@ -3047,6 +3050,7 @@ impl Engine {
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
         page.scroll_offsets.insert(node, offset);
         page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
+        page.anim.tl_pending |= page.anim.has_timelines();
         // Anchored boxes follow their anchors through scrolling, which only a
         // new layout resolves.
         let anchored = page.styles.any_position_area

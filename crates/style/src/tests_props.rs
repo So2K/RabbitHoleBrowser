@@ -1229,6 +1229,30 @@ fn supports_declaration_validation() {
 }
 
 #[test]
+fn view_transition_properties_parse_and_serialize() {
+    use crate::props::keyword_props::computed;
+    let get = |css: &str, name: &str| computed(&one(css), name).unwrap();
+    assert_eq!(get("view-transition-name: foo", "view-transition-name"), "foo");
+    assert_eq!(get("view-transition-name: maTch-element", "view-transition-name"), "match-element");
+    assert_eq!(get("view-transition-name: default", "view-transition-name"), "none");
+    assert_eq!(get("view-transition-name: foo foo", "view-transition-name"), "none");
+    assert_eq!(get("view-transition-class: foo bar", "view-transition-class"), "foo bar");
+    assert_eq!(get("view-transition-class: foo none", "view-transition-class"), "none");
+    assert_eq!(get("view-transition-group: nearest", "view-transition-group"), "nearest");
+    assert_eq!(get("view-transition-group: abc", "view-transition-group"), "abc");
+    assert_eq!(get("view-transition-group: foo 12px", "view-transition-group"), "normal");
+    assert_eq!(get("", "view-transition-group"), "normal");
+    let ok = |n: &str, v: &str| crate::cascade::supports_declaration(n, &rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(ok("view-transition-name", "foo"), Some(true));
+    assert_eq!(ok("view-transition-name", "default"), Some(false));
+    assert_eq!(ok("view-transition-name", "none none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo none"), Some(false));
+    assert_eq!(ok("view-transition-class", "foo 12px"), Some(false));
+    assert_eq!(ok("view-transition-group", "#fff"), Some(false));
+    assert_eq!(ok("view-transition-group", "contain"), Some(true));
+}
+
+#[test]
 fn gradients_of_css4_colors_default_to_oklab() {
     let interp = |css: &str| match &one(css).background_layers[0].image {
         BackgroundImage::LinearGradient { interp, stops, .. } => (*interp, stops.iter().any(|s| s.wide.is_some())),
@@ -1709,6 +1733,65 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     let s = one("contain-intrinsic-block-size: auto 7px; contain-intrinsic-inline-size: 3px");
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
+}
+
+#[test]
+fn scroll_driven_animation_properties() {
+    use crate::props::timeline::*;
+    let s = one("animation: a 1s, b 2s; animation-timeline: scroll(root y), view(inline 10% 2em), --t, none; animation-range: entry 10% exit 90%, cover");
+    let t = s.timeline_props();
+    assert_eq!(t.animation_timeline.len(), 4);
+    assert_eq!(t.animation_timeline[0], TimelineSpec::Scroll { scroller: Scroller::Root, axis: TimelineAxis::Y });
+    assert_eq!(t.animation_timeline[0].css(), "scroll(root y)");
+    assert_eq!(t.animation_timeline[1].css(), "view(inline 10% 32px)");
+    assert_eq!(t.animation_timeline[2], TimelineSpec::Named("--t".into()));
+    // The entries repeat over the animations.
+    assert_eq!(s.animations.len(), 2);
+    assert_eq!(s.animations[0].timeline, t.animation_timeline[0]);
+    assert_eq!(s.animations[1].timeline, t.animation_timeline[1]);
+    assert_eq!(t.animation_range_start[0].css(true), "entry 10%");
+    assert_eq!(t.animation_range_end[0].css(false), "exit 90%");
+    assert_eq!(t.animation_range_end[1].css(false), "cover");
+    assert_eq!(s.animations[1].range_end, t.animation_range_end[1]);
+    assert_eq!(range_shorthand_css(&t.animation_range_start[1], &t.animation_range_end[1]), "cover");
+    // The `animation` shorthand resets them.
+    let s = one("animation-timeline: --t; animation-range-start: 10px; animation: a 1s");
+    assert!(animation_reset_initial(&s));
+    // Invalid values are ignored.
+    let s = one("animation-timeline: scroll(abc); view-timeline-inset: 1px 2px 3px; scroll-timeline-name: auto");
+    assert!(s.timelines.is_none());
+    let s = one("scroll-timeline: --a y, --b; view-timeline: --c inline 1px 2px; timeline-scope: --a, --b");
+    let t = s.timeline_props();
+    assert_eq!(computed_css(&s, "scroll-timeline").as_deref(), Some("--a y, --b"));
+    assert_eq!(computed_css(&s, "view-timeline").as_deref(), Some("--c inline 1px 2px"));
+    assert_eq!(t.timeline_scope.css(), "--a, --b");
+}
+
+#[test]
+fn transition_and_animation_longhands_are_validated() {
+    use crate::cascade::supports_declaration as check;
+    let v = |name: &str, value: &str| check(name, &rabbithole_css::Tokenizer::tokenize(value));
+    for (n, val) in [
+        ("transition-property", "top, initial"), ("transition-property", "none, one"), ("transition-property", "one two"),
+        ("transition-timing-function", "auto"), ("transition-timing-function", "cubic-bezier(-0.1, 0.1, 0.5, 0.9)"),
+        ("transition-timing-function", "cubic-bezier(1, 2, 3)"), ("transition-timing-function", "steps(0, jump-end)"),
+        ("transition-timing-function", "steps(1, jump-none)"), ("transition-timing-function", "steps(2, ())"),
+        ("transition-duration", "-500ms"), ("transition-duration", "1s 2s"), ("transition-delay", "0"),
+        ("transition", "none top"), ("transition", "initial 1s"), ("transition", "1s 2s 3s"), ("transition", "steps(1) steps(2)"),
+        ("animation-iteration-count", "-2"), ("animation-direction", "auto"), ("animation-fill-mode", "forwards backwards"),
+        ("animation-name", "12"), ("animation-name", "one, initial"), ("animation-name", "\"\""), ("animation-duration", "0"),
+    ] {
+        assert_eq!(v(n, val), Some(false), "{n}: {val}");
+    }
+    for (n, val) in [
+        ("transition-property", "none"), ("transition-property", "all, top"), ("transition-timing-function", "cubic-bezier(0, -2, 1, 3)"),
+        ("transition-timing-function", "steps(2, jump-none)"), ("transition-timing-function", "linear(0 0%, 1 100%)"),
+        ("transition-duration", "calc(2 * 3s)"), ("transition-delay", "-500ms, 1s"), ("transition", "1s -3s cubic-bezier(0, -2, 1, 3) top"),
+        ("transition", "none 1s"), ("transition", "allow-discrete display 3s ease-in-out 1s"), ("animation-name", "\"none\", both"),
+        ("animation-name", "NONE"), ("animation-iteration-count", "infinite, 2.5"), ("animation-composition", "add, accumulate"),
+    ] {
+        assert_eq!(v(n, val), Some(true), "{n}: {val}");
+    }
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! content/counters and miscellaneous properties.
 
 pub mod anchor;
+pub mod anim_valid;
 pub mod anchor_length;
 pub mod background;
 pub mod clip_path;
@@ -18,6 +19,8 @@ pub mod motion;
 pub mod multicol;
 pub mod palette_mix;
 pub mod text;
+pub mod timeline;
+pub mod trigger;
 
 use crate::computed::*;
 use crate::values::{self, LengthContext};
@@ -73,7 +76,8 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
 #[inline(never)]
 fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
-        || keyword_props::apply(name, comps, style, &|c| px(c, ctx))
+        || trigger::apply(name, comps, style, ctx)
+        || keyword_props::apply(name, comps, style, &|c| px(c, ctx)) || timeline::apply(name, comps, style, ctx)
 }
 
 // ------------------------------------------------------------ shared helpers

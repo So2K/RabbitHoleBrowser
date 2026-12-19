@@ -466,3 +466,183 @@ fn transitions_start_when_a_stylesheet_change_restyles_everything() {
     );
     assert_eq!(logs(&mut p), vec!["150px 1"]);
 }
+
+const SCROLLER: &str = "<!doctype html><style>body { margin: 0 } #s { width: 100px; height: 100px; overflow: hidden } #c { width: 500px; height: 500px } #t { width: 20px; height: 20px; background: green }</style><div id=s><div id=c><div style='height:200px'></div><div id=t></div></div></div>";
+
+fn run_until(e: &mut Engine, p: &mut Page, lines: usize) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline && out.len() < lines {
+        e.tick(p);
+        out.extend(logs(p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    out
+}
+
+#[test]
+fn a_scroll_timeline_drives_a_script_animation_in_percentages() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ScrollTimeline({{ source: s }});
+            console.log(tl.duration.toString(), tl.currentTime.toString(), tl.axis, tl.source === s);
+            const a = new Animation(new KeyframeEffect(t, {{ opacity: [1, 0] }}, 1000), tl);
+            a.play();
+            console.log(a.playState, a.pending, a.currentTime, a.startTime);
+            a.ready.then(() => {{
+              console.log('ready', a.startTime.toString(), a.currentTime.toString());
+              s.scrollTop = 200;
+              requestAnimationFrame(() => requestAnimationFrame(() => {{
+                console.log('scrolled', a.currentTime.toString(), a.effect.getComputedTiming().progress, getComputedStyle(t).opacity,
+                  a.effect.getComputedTiming().duration.toString());
+                let msg = '';
+                try {{ a.currentTime = 10; }} catch (err) {{ msg = err.name; }}
+                console.log('plain', msg);
+              }}));
+            }});
+            </script>"
+        ),
+    );
+    let out = run_until(&mut e, &mut p, 5);
+    assert_eq!(
+        out,
+        vec![
+            "100% 0% block true",
+            "running true null null",
+            "ready 0% 0%",
+            "scrolled 50% 0.5 0.5 100%",
+            "plain TypeError"
+        ]
+    );
+}
+
+#[test]
+fn a_view_timeline_resolves_range_names_offsets_and_timeline_keyframe_offsets() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ViewTimeline({{ subject: t }});
+            // cover = [100, 220], contain = [120, 200] (scroll offsets)
+            console.log(tl.source === s, tl.startOffset.toString(), tl.endOffset.toString());
+            s.scrollTop = 160;
+            console.log(tl.currentTime.toString(), tl.getCurrentTime('contain').toString(), tl.getCurrentTime('nonsense'));
+            const a = t.animate([{{ offset: 'cover 0%', opacity: 0 }}, {{ offset: 'cover 100%', opacity: 1 }}],
+              {{ timeline: tl, rangeStart: 'contain 0%', rangeEnd: {{ rangeName: 'contain', offset: CSS.percent(100) }}, fill: 'both' }});
+            console.log(a.rangeStart.rangeName, a.rangeEnd.offset.toString(),
+              a.effect.getKeyframes().map(k => k.computedOffset.toFixed(3)).join(','));
+            const bad = [() => t.animate({{ opacity: 1 }}, {{ rangeEnd: 'contain 10em' }}),
+                         () => t.animate({{ opacity: 1 }}, {{ rangeStart: 'none 10px' }}),
+                         () => t.animate([{{ offset: {{ rangeName: 'entry', offset: CSS.px(0) }} }}], {{ timeline: tl }}),
+                         () => new ViewTimeline({{ subject: t, inset: [] }})];
+            console.log(bad.map(f => {{ try {{ f(); return 'ok'; }} catch (err) {{ return err.name; }} }}).join(','));
+            a.ready.then(() => requestAnimationFrame(() => requestAnimationFrame(() =>
+              console.log('progress', a.effect.getComputedTiming().progress.toFixed(3), Number(getComputedStyle(t).opacity).toFixed(3)))));
+            </script>"
+        ),
+    );
+    let out = run_until(&mut e, &mut p, 5);
+    assert_eq!(
+        out,
+        vec![
+            "true 100px 220px",
+            "50% 50% null",
+            "contain 100% -0.250,1.250",
+            "TypeError,TypeError,TypeError,TypeError",
+            "progress 0.500 0.500"
+        ]
+    );
+}
+
+#[test]
+fn script_effects_composite_unclamped_values_and_accumulate_matrices() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div id=a></div><div id=b></div><div id=c></div><script>
+        // Keyframes are not clamped before the next effect composites them.
+        const a = document.getElementById('a');
+        a.animate({ opacity: [-1, -1] }, { duration: 1000, fill: 'both' });
+        a.animate({ opacity: [1, 1], composite: 'add' }, { duration: 1000, fill: 'both' });
+        console.log('opacity', getComputedStyle(a).opacity);
+        // Matrices accumulate by decomposition: translations add, angles add.
+        const b = document.getElementById('b');
+        b.style.transform = 'rotate(90deg)';
+        b.animate({ transform: ['translateX(100px)', 'translateX(100px)'] }, { duration: 1000, fill: 'both', composite: 'accumulate' });
+        console.log('matrix', getComputedStyle(b).transform.match(/-?[\d.e-]+/g).slice(-6).map(Number).map(v => Math.round(v * 100) / 100).join(','));
+        // Step easings use the left limit at a jump when reversed past the end.
+        const c = document.getElementById('c');
+        const anim = c.animate([{ easing: 'steps(1, start)', opacity: 0 }, { opacity: 1 }], { direction: 'reverse', duration: 1000, fill: 'both' });
+        anim.currentTime = 1001;
+        console.log('step', getComputedStyle(c).opacity);
+        // Replacement sees through shorthands.
+        const d = document.createElement('div');
+        document.body.appendChild(d);
+        const x = d.animate({ margin: '10px' }, { duration: 1, fill: 'forwards' });
+        const y = d.animate({ marginLeft: '1px', marginTop: '2px', marginRight: '3px', marginBottom: '4px' }, { duration: 1, fill: 'forwards' });
+        x.finished.then(() => requestAnimationFrame(() => console.log('replace', x.replaceState, y.replaceState)));
+        // A persisted animation composes again, before the later ones.
+        const e = document.createElement('div');
+        document.body.appendChild(e);
+        const p1 = e.animate({ opacity: 0.2 }, { duration: 1, fill: 'forwards' });
+        const p2 = e.animate({ opacity: 0.3, composite: 'add' }, { duration: 1, fill: 'forwards' });
+        p1.finished.then(() => requestAnimationFrame(() => { p1.persist(); console.log('persist', getComputedStyle(e).opacity); }));
+        </script>"#);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut out = logs(&mut p);
+    while std::time::Instant::now() < deadline && out.len() < 5 {
+        e.tick(&mut p);
+        out.extend(logs(&mut p));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    out.sort();
+    assert_eq!(out, ["matrix 0,1,-1,0,100,0", "opacity 0", "persist 0.5", "replace removed active", "step 0"]);
+}
+
+fn settle_ticks(e: &mut Engine, p: &mut Page, n: usize) {
+    for _ in 0..n {
+        e.tick(p);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_scroll_timeline_script_animation_lets_the_page_idle_and_follows_scrolling() {
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        &format!(
+            "{SCROLLER}<script>
+            const s = document.getElementById('s'), t = document.getElementById('t');
+            const tl = new ScrollTimeline({{ source: s }});
+            const a = t.animate({{ opacity: [1, 0] }}, {{ timeline: tl, fill: 'both' }});
+            </script>"
+        ),
+    );
+    // Let the animation start (its ready promise, auto-aligned start time).
+    settle_ticks(&mut e, &mut p, 10);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity + ' ' + a.playState"), "'1 running'");
+    let _ = logs(&mut p);
+    // Nothing scrolls, nothing changes: no frames are asked for.
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None, "an idle scroll-driven animation requests no frames");
+    // A scroll the engine makes itself (no script, no scroll event).
+    let node = p.doc.element_by_id("s").unwrap();
+    assert!(e.set_element_scroll(&mut p, node, 0.0, 200.0));
+    assert!(p.next_script_due().is_some(), "a scroll of the source makes a frame due");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity"), "'0.5'");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None, "idle again after following the scroll");
+    // A script scroll is followed too.
+    e.eval_in_page(&mut p, "s.scrollTop = 400");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(e.eval_in_page(&mut p, "getComputedStyle(t).opacity"), "'0'");
+    settle_ticks(&mut e, &mut p, 5);
+    assert_eq!(p.next_script_due(), None);
+}

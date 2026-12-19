@@ -3630,6 +3630,23 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     b.transformed_bounds(r)
 }
 
+/// The block-end margin of the last in-flow child of a block container: CSS
+/// Overflow 3 puts the margin boxes of in-flow block-level children into
+/// the scrollable overflow, so a scroller can reach the margin after its
+/// last child (a scroll container is a formatting context root: that margin
+/// does not collapse through it). Returns the bottom edge it reaches.
+fn last_child_margin_end(b: &LayoutBox) -> Option<f32> {
+    use rabbithole_style::{Display, WritingMode};
+    if !crate::flex::is_scroll_container(&b.style) || b.style.writing_mode != WritingMode::HorizontalTb || !matches!(b.style.display, Display::Block | Display::FlowRoot | Display::ListItem) {
+        return None;
+    }
+    let c = b.children.iter().rev().find(|c| c.flow.is_in_flow() && !c.clamped)?;
+    if c.margin.bottom <= 0.0 || matches!(c.style.display, Display::Inline | Display::InlineBlock) || c.rect.w <= 0.0 && c.rect.h <= 0.0 {
+        return None;
+    }
+    Some(c.rect.bottom() + c.margin.bottom)
+}
+
 /// The scrolling area of box `b` (CSSOM View "scrolling area"): its padding
 /// box united with the border boxes and line fragments of its content (the
 /// content of nested clipping boxes is clipped by them; fixed boxes do not
@@ -3685,6 +3702,9 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
         }
     }
     walk(b, &mut u, ox, oy, b.style.multicol, false, false);
+    if let Some(end) = last_child_margin_end(b) {
+        u.3 = u.3.max(end + oy);
+    }
     let s = &b.style;
     let (from_right, from_bottom) = scroll_origin_far_sides(s);
     let w = if from_right { p.x + p.w - u.0 } else { u.2 - p.x };
@@ -3782,6 +3802,9 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
             max_r = max_r.max(f.rect.right() + sx);
             max_b = max_b.max(f.rect.bottom() + sy);
         }
+    }
+    if let Some(end) = last_child_margin_end(b) {
+        max_b = max_b.max(end + sy);
     }
     // Padding at the end of the scrollable area (CSS Overflow 3).
     let pad_r = b.content_rect.right() - pr.right();

@@ -2046,6 +2046,27 @@ fn printable_keys_fire_keypress_after_an_uncanceled_keydown() {
     assert_eq!(eval(&e, &mut page, "sent.join(',') + '|' + t.value"), "a,press:32,b|");
 }
 
+#[test]
+fn timeline_trigger_properties_serialize_expand_and_compute() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"<style>#a{font-size:10px;timeline-trigger:--t view() entry 1em exit 50% / cover}</style><div id=a></div><div id=b></div>"#);
+    let value = eval(&e, &mut page, r#"
+        (() => {
+          const s = b.style;
+          s.timelineTrigger = '--my-trigger view() contain 0% contain 100% / cover 0% cover 100%';
+          const short = s.timelineTrigger;
+          const end = s.getPropertyValue('timeline-trigger-active-range-end');
+          s.timelineTrigger = '--x view() contain 0% contain 100% //';
+          const cs = getComputedStyle(a);
+          return [short, end, s.getPropertyValue('timeline-trigger-name'),
+            cs.timelineTriggerActivationRangeStart, cs.timelineTriggerActivationRangeEnd,
+            cs.getPropertyValue('timeline-trigger'),
+            CSS.supports('animation-trigger', '--abc play pause'), CSS.supports('animation-trigger', '--abc')].join('|');
+        })()
+    "#);
+    assert_eq!(value, "--my-trigger view() contain / cover|cover|--my-trigger|entry 10px|exit 50%|--t view() entry 10px exit 50% / cover|true|false");
+}
+
 const SCROLLED_ANCHOR: &str = "body{margin:0}#s{overflow:scroll;width:100px;height:50px}#a{anchor-name:--a;height:50px;width:50px}#sp{height:50px}#t{position:absolute;position-anchor:--a;position-area:bottom right;width:60px;height:20px}";
 
 #[test]

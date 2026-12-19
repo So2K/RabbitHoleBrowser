@@ -99,6 +99,11 @@ pub enum Pseudo {
     Open,
     /// A modal dialog in the top layer.
     Modal,
+    /// `:active-view-transition`: the root element while a view transition is active.
+    ActiveViewTransition,
+    /// `:active-view-transition-type(a, b)`: the root element while an active
+    /// view transition has one of these types (`*` is not allowed).
+    ActiveViewTransitionType(Vec<String>),
     PopoverOpen,
     Fullscreen,
     /// `:fullscreen`, `:autofill`, ... states
@@ -799,6 +804,10 @@ impl<'a> SelectorParser<'a> {
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
+                        // (A view transition pseudo-element missing its argument.)
+                        if lname.starts_with("view-transition") {
+                            self.vt_seen = true;
+                        }
                     }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
@@ -832,12 +841,13 @@ impl<'a> SelectorParser<'a> {
                     "open" => Pseudo::Open,
                     "scope" => Pseudo::Scope,
                     "modal" => Pseudo::Modal,
+                    "active-view-transition" => Pseudo::ActiveViewTransition,
                     "popover-open" => Pseudo::PopoverOpen,
                     "fullscreen" | "-webkit-full-screen" => Pseudo::Fullscreen,
                     "picture-in-picture" | "autofill" | "-webkit-autofill"
                     | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
-                    | "active-view-transition" | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
                     "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
@@ -1030,6 +1040,18 @@ impl<'a> SelectorParser<'a> {
                         }
                         Pseudo::Lang(ranges)
                     }
+                    "active-view-transition-type" => {
+                        // A comma-separated list of <custom-ident>s.
+                        let mut types = Vec::new();
+                        for part in inner.split(|t| *t == Token::Comma) {
+                            let toks: Vec<&Token> = part.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                            match toks.as_slice() {
+                                [Token::Ident(s)] if !matches!(s.to_ascii_lowercase().as_str(), "initial" | "inherit" | "unset" | "default" | "revert" | "revert-layer") => types.push(s.clone()),
+                                _ => return None,
+                            }
+                        }
+                        Pseudo::ActiveViewTransitionType(types)
+                    }
                     "heading" => {
                         // A comma-separated list of integers.
                         let mut levels = Vec::new();
@@ -1087,6 +1109,7 @@ impl<'a> SelectorParser<'a> {
                 _ => Combinator::Descendant,
             };
             self.skip_ws();
+            let start = self.pos;
             match self.parse_complex() {
                 Some(s) => list.push((comb, s)),
                 None => {
@@ -1095,6 +1118,12 @@ impl<'a> SelectorParser<'a> {
                             break;
                         }
                         self.pos += 1;
+                    }
+                    // A dropped part that names a view transition
+                    // pseudo-element makes the whole selector invalid.
+                    let dropped = &self.toks[start..self.pos];
+                    if dropped.windows(3).any(|w| matches!(w, [Token::Colon, Token::Colon, Token::Ident(n) | Token::Function(n)] if n.to_ascii_lowercase().starts_with("view-transition"))) {
+                        self.vt_seen = true;
                     }
                 }
             }
@@ -2156,6 +2185,11 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
+            Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
+            Pseudo::ActiveViewTransitionType(types) => {
+                doc.html_element() == Some(node)
+                    && doc.view_transition_types().is_some_and(|active| types.iter().any(|t| active.contains(t)))
+            }
             Pseudo::Scope => match state.scope {
                 Some(scope) => node == scope,
                 None => doc.parent(node).map(|p| matches!(doc.node(p).data, NodeData::Document)).unwrap_or(false),
@@ -2486,6 +2520,33 @@ mod tests {
         let doc = rabbithole_html::parse("<!doctype html><p></p>");
         let html = doc.html_element().unwrap();
         assert!(matches(&parse(":first-child:last-child:only-child:nth-of-type(1):only-of-type")[0], &doc, html));
+    }
+
+    #[test]
+    fn active_view_transition_pseudo_classes_match_the_root_element() {
+        let mut doc = rabbithole_html::parse("<!doctype html><p></p>");
+        let html = doc.html_element().unwrap();
+        let p = doc.find_element("p").unwrap();
+        let (any, typed) = (&parse(":active-view-transition")[0], &parse(":root:active-view-transition-type(a, B)")[0]);
+        assert!(!matches(any, &doc, html) && !matches(typed, &doc, html));
+        doc.set_view_transition_types(Some(vec!["b".into()]));
+        assert!(matches(any, &doc, html) && !matches(any, &doc, p));
+        assert!(!matches(typed, &doc, html));
+        doc.set_view_transition_types(Some(vec!["B".into()]));
+        assert!(matches(typed, &doc, html));
+        doc.set_view_transition_types(None);
+        assert!(!matches(any, &doc, html));
+        for s in [":active-view-transition-type()", ":active-view-transition-type(*)", ":active-view-transition-type(a b)", ":active-view-transition-type(default)"] {
+            assert!(SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().is_none(), "{s}");
+        }
+    }
+
+    #[test]
+    fn has_rejects_view_transition_pseudo_elements() {
+        for s in [":has(::view-transition-group)", ":has(::view-transition-group(default))", ":has(a, ::view-transition-old())", ":has(::view-transition)"] {
+            assert!(SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().is_none(), "{s}");
+        }
+        parse(":has(a, > b)");
     }
 
     #[test]

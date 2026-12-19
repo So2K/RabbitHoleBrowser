@@ -2337,9 +2337,12 @@ pub struct Animation {
     pub fill_mode: String,
     /// `animation-play-state: paused`.
     pub paused: bool,
-    /// `animation-timeline`: "auto", "none", a `--name`, or "scroll()" /
-    /// "view()" for anonymous timelines.
-    pub timeline: String,
+    /// `animation-timeline` for this animation (the list entry at its
+    /// index, repeated): see `props::timeline`.
+    pub timeline: crate::props::timeline::TimelineSpec,
+    /// `animation-range-start` / `animation-range-end` for this animation.
+    pub range_start: crate::props::timeline::RangeEdge,
+    pub range_end: crate::props::timeline::RangeEdge,
 }
 
 
@@ -2450,6 +2453,8 @@ pub struct ComputedStyle {
     pub overlay: bool,
     pub position_area: crate::props::anchor::PositionArea,
     pub anchor_scope: crate::props::anchor::AnchorScope,
+    /// The trigger properties (`None`: all initial).
+    pub trigger: Option<std::rc::Rc<crate::props::trigger::TriggerStyle>>,
     pub anchor_names: Option<std::rc::Rc<[String]>>,
     pub position_anchor: Option<std::rc::Rc<str>>,
     pub position_try_order: crate::props::anchor::TryOrder,
@@ -2475,7 +2480,7 @@ pub struct ComputedStyle {
     pub(crate) computed_border_width: Edges<f32>,
     pub border_style: Edges<BorderStyle>,
     pub border_color: Edges<Color>,
-    pub(crate) border_color_is_current: Edges<bool>,
+    pub border_color_is_current: Edges<bool>,
     /// Single radius for all corners, px.
     pub border_radius: f32,
     /// top/right/bottom/left offsets for positioned boxes.
@@ -2958,6 +2963,9 @@ pub struct ComputedStyle {
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
+    /// Scroll-driven animation properties (`None` = all initial); see
+    /// `props::timeline`.
+    pub timelines: Option<std::rc::Rc<crate::props::timeline::TimelineProps>>,
     pub scroll_margin_top: f32,
     /// `contain`/`isolation`/`will-change` imply a stacking context.
     pub creates_stacking_context: bool,
@@ -3007,6 +3015,7 @@ impl ComputedStyle {
             overlay: false,
             position_area: Default::default(),
             anchor_scope: Default::default(),
+            trigger: None,
             anchor_names: None,
             position_anchor: None,
             position_try_order: Default::default(),
@@ -3268,6 +3277,7 @@ impl ComputedStyle {
             transitions: Vec::new(),
             animations: Vec::new(),
             animation_composition: None,
+            timelines: None,
             scroll_margin_top: 0.0,
             creates_stacking_context: false,
             will_change_cb: false,

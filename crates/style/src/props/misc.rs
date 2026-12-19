@@ -8,7 +8,7 @@ use rabbithole_css::Token;
 
 const TIMING_KW: &[&str] = &["ease", "linear", "ease-in", "ease-out", "ease-in-out", "step-start", "step-end"];
 
-fn timing_name(c: &[Token]) -> Option<String> {
+pub fn timing_name(c: &[Token]) -> Option<String> {
     timing_text(c, true)
 }
 
@@ -23,6 +23,11 @@ pub fn timing_list_specified(tokens: &[Token]) -> Option<String> {
         out.push(timing_text(c, false)?);
     }
     (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// Whether `c` is a valid `<easing-function>` (the specified-value grammar).
+pub fn is_timing_function(c: &[Token]) -> bool {
+    timing_text(c, false).is_some_and(|t| !t.contains("NaN"))
 }
 
 /// A number in its shortest exact form (a bezier point must round-trip).
@@ -218,7 +223,12 @@ fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {
                 match kw.as_str() {
                     "normal" => t.allow_discrete = false,
                     "allow-discrete" => t.allow_discrete = true,
-                    _ => t.property = kw,
+                    // (Property names keep their case; `all` / `none` are keywords.)
+                    "all" | "none" => t.property = kw,
+                    _ => t.property = match c {
+                        [Token::Ident(s)] => s.clone(),
+                        _ => kw,
+                    },
                 }
             }
         }
@@ -243,7 +253,9 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
             direction: "normal".into(),
             fill_mode: "none".into(),
             paused: false,
-            timeline: "auto".into(),
+            timeline: Default::default(),
+            range_start: Default::default(),
+            range_end: Default::default(),
         };
         let mut times = 0;
         for c in item {
@@ -258,6 +270,9 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
                 a.iterations = Some(n);
             } else if let Some(tn) = timing_name(c) {
                 a.timing = tn;
+            } else if values::is_ident(c, "auto") {
+                // `auto` duration.
+                times += 1;
             } else if let Some(kw) = values::ident(c) {
                 match kw.as_str() {
                     "infinite" => a.iterations = None,
@@ -276,9 +291,9 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
                 a.name = s.clone();
             }
         }
-        if !a.name.is_empty() || a.duration > 0.0 {
-            out.push(a);
-        }
+        // (An entry without a name still counts: the lists of the other
+        // longhands and the serialization keep it.)
+        out.push(a);
     }
     out
 }
@@ -305,7 +320,7 @@ fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(
     if style.animations.len() < vals.len() {
         style.animations.resize(
             vals.len(),
-            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: "auto".into() },
+            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
         );
     }
     let n = style.animations.len();
@@ -320,6 +335,7 @@ fn single_list<'a, T>(comps: &[&'a [Token]], f: impl Fn(&'a [Token]) -> Option<T
 
 pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, scope: Option<rabbithole_dom::NodeId>) {
     if matches!(name, "animation" | "-webkit-animation") {
+        super::timeline::reset_animation(style);
         style.animations = parse_animations(comps);
         for animation in &mut style.animations {
             animation.name_scope = scope;
@@ -328,7 +344,7 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
         [Token::Ident(name) | Token::String(name)] => Some(name.clone()),
         _ => None,
     }) {
-        if names.len() == 1 && names[0] == "none" {
+        if comps.len() == 1 && values::is_ident(comps[0], "none") {
             style.animations.clear();
         } else {
             each_animation(style, names, |animation, name| {
@@ -653,16 +669,23 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "transition" => style.transitions = parse_transitions(comps),
         "transition-property" => {
-            if let Some(v) = single_list(comps, |c| values::ident(c)) {
+            let name = |c: &[Token]| match c {
+                [Token::Ident(s)] if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("none") => Some(s.to_ascii_lowercase()),
+                [Token::Ident(s)] => Some(s.clone()),
+                _ => None,
+            };
+            if let Some(v) = single_list(comps, name) {
                 if v.len() == 1 && v[0] == "none" {
                     style.transitions.clear();
+                } else if v.iter().any(|n| n == "none") {
+                    // (`none` cannot be listed with other properties.)
                 } else {
                     each_transition(style, v, |t, p| t.property = p);
                 }
             }
         }
         "transition-duration" => {
-            if let Some(v) = single_list(comps, super::seconds) {
+            if let Some(v) = single_list(comps, |c| super::seconds(c).filter(|s| *s >= 0.0)) {
                 each_transition(style, v, |t, d| t.duration = d);
             }
         }
@@ -687,7 +710,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
-            if let Some(v) = single_list(comps, super::seconds) {
+            // (`auto` is the initial duration; it is 0s for time-based animations.)
+            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { super::seconds(c).filter(|s| *s >= 0.0) }) {
                 each_animation(style, v, |a, d| a.duration = d);
             }
         }
@@ -731,21 +755,6 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "animation-composition" => {
             if let Some(list) = single_list(comps, |c| AnimationComposition::parse(&values::ident(c)?)) {
                 style.animation_composition = Some(list.into());
-            }
-        }
-        "animation-timeline" => {
-            let v = single_list(comps, |c| match c {
-                [Token::Ident(i)] if i.starts_with("--") => Some(i.clone()),
-                [Token::Ident(i)] if i.eq_ignore_ascii_case("auto") || i.eq_ignore_ascii_case("none") => Some(i.to_ascii_lowercase()),
-                [Token::Function(f), ..] if f.eq_ignore_ascii_case("scroll") || f.eq_ignore_ascii_case("view") => Some(format!("{}()", f.to_ascii_lowercase())),
-                _ => None,
-            });
-            // (Applied to the animations named; it does not add any.)
-            if let Some(v) = v.filter(|v| !v.is_empty()) {
-                let n = v.len();
-                for (i, a) in style.animations.iter_mut().enumerate() {
-                    a.timeline = v[i % n].clone();
-                }
             }
         }
         "border-collapse" => match values::ident(c0).as_deref() {

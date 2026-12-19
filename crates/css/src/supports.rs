@@ -13,8 +13,7 @@ use crate::tokenizer::Token;
 /// guards that test them must take the fallback branch.
 const UNSUPPORTED_PROPERTIES: &[&str] = &[
     "inset-area",
-    "view-transition-name", "view-transition-class", "animation-timeline", "scroll-timeline", "scroll-timeline-name", "view-timeline", "view-timeline-name",
-    "animation-range", "timeline-scope", "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
+    "initial-letter", "-webkit-initial-letter", "math-depth", "math-shift",
     "text-box", "text-box-trim", "text-box-edge", "hanging-punctuation", "-webkit-box-reflect",
     "dynamic-range-limit", "container-name-x",
 ];
@@ -182,8 +181,9 @@ fn strip_important(value: &[Token]) -> Option<&[Token]> {
     }
 }
 
-/// A declaration value is never valid with a top-level `;`, unbalanced
-/// brackets or bad tokens.
+/// A declaration value is never valid with a top-level `;`, a mismatched
+/// closing bracket or bad tokens. Blocks still open at the end of the input
+/// are closed by it (css-syntax), so `translateX(1px` is well formed.
 pub(crate) fn well_formed(value: &[Token]) -> bool {
     let mut stack = Vec::new();
     for t in value {
@@ -206,7 +206,7 @@ pub(crate) fn well_formed(value: &[Token]) -> bool {
             _ => {}
         }
     }
-    stack.is_empty()
+    true
 }
 
 /// Validate the original component values, preserving whitespace for the
@@ -318,7 +318,7 @@ fn at_rule_supported(toks: &[Token]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::evaluate;
+    use super::{evaluate, evaluate_property};
     use crate::tokenizer::Tokenizer;
 
     fn ok(s: &str) -> bool {
@@ -327,6 +327,8 @@ mod tests {
 
     #[test]
     fn conditions() {
+        assert!(evaluate_property("transform", &crate::Tokenizer::tokenize("translateX(40px")));
+        assert!(!evaluate_property("transform", &crate::Tokenizer::tokenize("translateX(40px]")));
         assert!(ok("(display: grid)"));
         assert!(ok("(display: flex) and (gap: 1rem)"));
         assert!(!ok("not (display: grid)"));

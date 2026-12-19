@@ -72,10 +72,34 @@ impl WebAnimRegistry {
 
 pub type WebAnimations = Rc<RefCell<WebAnimRegistry>>;
 
+/// The scroll or view timeline a CSS animation is attached to
+/// (`animation-timeline` other than `auto`).
+#[derive(Debug, Clone, Default)]
+pub struct CssTimelineInfo {
+    /// `scroll` or `view`; empty when the name resolves to no timeline
+    /// (the animation has an inactive timeline).
+    pub kind: String,
+    /// The scroll container measured (scroll and view timelines): `None`
+    /// with `root` set for the viewport.
+    pub source: Option<NodeId>,
+    pub root: bool,
+    /// The element whose box a view timeline tracks.
+    pub subject: Option<NodeId>,
+    /// `block`, `inline`, `x` or `y`.
+    pub axis: String,
+    /// `view-timeline-inset` / `view()` inset as CSS text (`auto` default).
+    pub inset: String,
+    /// `animation-range-start` / `-end` as CSS text.
+    pub range_start: String,
+    pub range_end: String,
+}
+
 /// A CSS animation or transition run by the embedder, as seen by its
 /// `CSSAnimation` / `CSSTransition` object.
 #[derive(Debug, Clone, Default)]
 pub struct CssAnimationInfo {
+    /// The scroll or view timeline driving it (`None`: document timeline).
+    pub timeline: Option<CssTimelineInfo>,
     pub id: u64,
     pub node: NodeId,
     pub transition: bool,
@@ -101,8 +125,13 @@ pub struct CssAnimationInfo {
     pub order: u64,
     /// It ran to its end and no longer exists.
     pub ended: bool,
-    /// `@keyframes` frames: (offset, declarations).
-    pub keyframes: Vec<(f64, Vec<rabbithole_css::Declaration>)>,
+    /// `@keyframes` blocks per offset, in source order: (offset, easing,
+    /// composite, (longhand, computed value) pairs). Easing and composite
+    /// are empty when the block does not set them.
+    pub keyframes: Vec<(f64, String, String, Vec<(String, String)>)>,
+    /// The element's own computed value of every property the animation
+    /// animates (what its implicit keyframes hold).
+    pub base_values: Vec<(String, String)>,
 }
 
 /// Per-realm state of Web Animations.
@@ -112,10 +141,26 @@ pub struct WebAnimState {
     pub hook: Option<Value>,
     /// Animations need frames (running, pending, or events queued).
     pub active: bool,
+    /// Only scroll/view-timeline animations run: a frame is due when the
+    /// geometry stamp (scroll offsets, layout) moved, or after a wake.
+    pub watch: bool,
+    /// One frame is due (API call on a progress-based animation).
+    pub wake: bool,
+    /// Geometry stamp pushed by the embedder, and the one the last frame saw.
+    pub stamp: u64,
+    pub seen_stamp: u64,
     /// Document timeline current time (ms since the time origin).
     pub timeline: f64,
     pub registry: Option<WebAnimations>,
     pub frames_version: u64,
+}
+
+impl WebAnimState {
+    /// Animation frames are due: time-driven animations run, or only
+    /// progress-based ones do and their timelines may have moved.
+    pub fn frames_wanted(&self) -> bool {
+        self.active || (self.watch && (self.wake || self.stamp != self.seen_stamp))
+    }
 }
 
 fn registry() -> WebAnimations {
@@ -196,6 +241,26 @@ fn anim_set_active(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     Ok(Value::Undefined)
 }
 
+/// `animWatch(bool)`: only progress-based animations run; frames are
+/// requested when the geometry stamp changes.
+fn anim_watch(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let on = realm.to_boolean(&arg(args, 0));
+    let st = state();
+    let mut st = st.borrow_mut();
+    if on && !st.webanim.watch {
+        st.webanim.wake = true;
+    }
+    st.webanim.watch = on;
+    Ok(Value::Undefined)
+}
+
+/// `animWake()`: one frame is needed (a progress-based animation changed
+/// through the API).
+fn anim_wake(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    state().borrow_mut().webanim.wake = true;
+    Ok(Value::Undefined)
+}
+
 /// `animFrames(id, element, [[offset, easing, composite, prop, value, ...], ...])`
 fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let id = num(realm, arg(args, 0))? as u64;
@@ -239,6 +304,9 @@ fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             }
             (Some(node), None) => {
                 r.effects.push(WebAnimEffect { id, node, frames: Rc::new(frames), frames_version: version, composite: "replace".into(), progress: None, iteration: 0.0, order: id });
+                // (Effects stay sorted by composite order: a re-added one
+                // may belong before the others.)
+                r.effects.sort_by_key(|e| e.order);
             }
             (None, Some(i)) => {
                 r.effects.remove(i);
@@ -338,9 +406,11 @@ pub(crate) fn frame(realm: &mut Realm, time: f64) -> bool {
         if time > st.webanim.timeline {
             st.webanim.timeline = time;
         }
-        if !st.webanim.active {
+        if !st.webanim.frames_wanted() {
             return false;
         }
+        st.webanim.wake = false;
+        st.webanim.seen_stamp = st.webanim.stamp;
         st.webanim.hook.clone()
     };
     let Some(hook) = hook else { return false };
@@ -360,27 +430,51 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
     let target = wrap_main(realm, info.node);
     let opt = |v: Option<f64>| v.map(Value::Number).unwrap_or(Value::Null);
     let mut frames = Vec::new();
-    for (offset, decls) in &info.keyframes {
-        let mut row = vec![Value::Number(*offset), Value::str(&info.keyframe_easing)];
-        let mut easing = None;
-        for d in decls {
-            let v = crate::cssom::tokens_to_css(&d.value);
-            if d.name == "animation-timing-function" {
-                easing = Some(v);
-                continue;
-            }
-            row.push(Value::str(&d.name));
-            row.push(Value::str(v.trim()));
-        }
-        if let Some(e) = easing {
-            row[1] = Value::str(e.trim());
+    for (offset, easing, composite, props) in &info.keyframes {
+        let mut row = vec![Value::Number(*offset), Value::str(easing), Value::str(composite)];
+        for (name, value) in props {
+            row.push(Value::str(name));
+            row.push(Value::str(value));
         }
         frames.push(array(realm, row));
     }
+    let mut base_values = Vec::new();
+    for (name, value) in &info.base_values {
+        base_values.push(Value::str(name));
+        base_values.push(Value::str(value));
+    }
+    let base_values = array(realm, base_values);
     let frames = array(realm, frames);
+    let timeline = match &info.timeline {
+        None => Value::Null,
+        Some(t) => {
+            let source = match t.source {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            let subject = match t.subject {
+                Some(n) => wrap_main(realm, n),
+                None => Value::Null,
+            };
+            object_from(
+                realm,
+                vec![
+                    ("kind", Value::str(&t.kind)),
+                    ("source", source),
+                    ("root", Value::Bool(t.root)),
+                    ("subject", subject),
+                    ("axis", Value::str(&t.axis)),
+                    ("inset", Value::str(&t.inset)),
+                    ("rangeStart", Value::str(&t.range_start)),
+                    ("rangeEnd", Value::str(&t.range_end)),
+                ],
+            )
+        }
+    };
     object_from(
         realm,
         vec![
+            ("timeline", timeline),
             ("id", Value::Number(info.id as f64)),
             ("target", target),
             ("transition", Value::Bool(info.transition)),
@@ -397,6 +491,8 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
             ("easing", Value::str(&info.easing)),
             ("order", Value::Number(info.order as f64)),
             ("keyframes", frames),
+            ("baseValues", base_values),
+            ("keyframeEasing", Value::str(&info.keyframe_easing)),
         ],
     )
 }
@@ -443,6 +539,8 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "animTimeline", 0, anim_timeline);
     realm.define_method(o, "animSetHook", 1, anim_set_hook);
     realm.define_method(o, "animSetActive", 1, anim_set_active);
+    realm.define_method(o, "animWatch", 1, anim_watch);
+    realm.define_method(o, "animWake", 0, anim_wake);
     realm.define_method(o, "animFrames", 3, anim_frames);
     realm.define_method(o, "animProgress", 5, anim_progress);
     realm.define_method(o, "animDrop", 1, anim_drop);

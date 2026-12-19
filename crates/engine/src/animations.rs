@@ -26,6 +26,8 @@ use rabbithole_script::{EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
+use crate::timelines;
+use rabbithole_style::props::timeline::{RangeEdge, TimelineSpec};
 use crate::{Engine, Page};
 
 /// Animatable properties.
@@ -101,6 +103,7 @@ enum Prop {
     ColumnRuleStyle,
     ColumnFill,
     BorderSpacing,
+    TextDecorationInset,
     BorderCollapse,
     EmptyCells,
     CaptionSide,
@@ -169,6 +172,8 @@ enum Prop {
     FlexBasis,
     BackgroundPosition,
     AccentColor,
+    TextDecorationColor,
+    TextEmphasisColor,
     CaretColor,
     RowRuleWidth,
     RowRuleColor,
@@ -390,14 +395,14 @@ discrete_props![
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
     "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
-    "transform-style",
+    "transform-style", "display",
     // (rabbithole_style::props::keyword_props.)
     "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
     "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
-    "view-transition-class", "view-transition-name",
+    "view-transition-class", "view-transition-name", "view-transition-group",
 ];
 
 /// The properties a declaration of `name` animates.
@@ -453,6 +458,9 @@ struct DiscreteValue {
     name: &'static str,
     css: String,
     style: Rc<ComputedStyle>,
+    /// `display`: `none` against another value flips at any progress
+    /// strictly between 0 and 1 (CSS Display 3 animation type).
+    display: bool,
 }
 
 impl PartialEq for DiscreteValue {
@@ -547,6 +555,7 @@ const ALL: &[Prop] = &[
     Prop::ColumnRuleStyle,
     Prop::ColumnFill,
     Prop::BorderSpacing,
+    Prop::TextDecorationInset,
     Prop::BorderCollapse,
     Prop::EmptyCells,
     Prop::CaptionSide,
@@ -618,6 +627,8 @@ const ALL: &[Prop] = &[
     Prop::BackgroundPosition,
     Prop::AccentColor,
     Prop::CaretColor,
+    Prop::TextDecorationColor,
+    Prop::TextEmphasisColor,
 ];
 
 impl Prop {
@@ -693,6 +704,7 @@ impl Prop {
             Prop::ColumnRuleStyle => "column-rule-style",
             Prop::ColumnFill => "column-fill",
             Prop::BorderSpacing => "border-spacing",
+            Prop::TextDecorationInset => "text-decoration-inset",
             Prop::BorderCollapse => "border-collapse",
             Prop::EmptyCells => "empty-cells",
             Prop::CaptionSide => "caption-side",
@@ -760,6 +772,8 @@ impl Prop {
             Prop::FlexBasis => "flex-basis",
             Prop::BackgroundPosition => "background-position",
             Prop::AccentColor => "accent-color",
+            Prop::TextDecorationColor => "text-decoration-color",
+            Prop::TextEmphasisColor => "text-emphasis-color",
             Prop::CaretColor => "caret-color",
             Prop::RowRuleWidth => "row-rule-width",
             Prop::BackgroundSize => "background-size",
@@ -817,6 +831,8 @@ impl Prop {
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
+            "text-decoration" => self == TextDecorationColor,
+            "text-emphasis" => self == TextEmphasisColor,
             "-moz-tab-size" => self == TabSize,
             "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
             "-webkit-flex-basis" => self == FlexBasis,
@@ -1256,6 +1272,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         // (Horizontal and vertical spacing interpolate as a pair.)
         BorderSpacing => Val::Radius((Length::Px(s.border_spacing.0), Length::Px(s.border_spacing.1))),
+        TextDecorationInset => Val::Radius(s.text_decoration_inset),
         BorderCollapse => Val::Keyword(s.border_collapse as u8),
         EmptyCells => Val::Keyword(s.empty_cells_hide as u8),
         CaptionSide => Val::Keyword(s.caption_side_bottom as u8),
@@ -1322,13 +1339,15 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ContainIntrinsicHeight => Val::Cis(s.contain_intrinsic_height, s.contain_intrinsic_height_auto),
         FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
+        TextDecorationColor => Val::OptColor(s.text_decoration_color),
+        TextEmphasisColor => Val::OptColor(s.text_emphasis_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
         BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
             vec![(Length::Percent(0.0), Length::Percent(0.0))]
         } else {
             s.background_layers.iter().map(|l| l.position).collect()
         }),
-        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()) }),
+        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), display: name == "display" }),
     }
 }
 
@@ -1414,6 +1433,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (ColumnFill, Val::Keyword(k)) => s.column_fill_auto = *k != 0,
+        (TextDecorationInset, Val::Radius(p)) => s.text_decoration_inset = *p,
         (BorderSpacing, Val::Radius((h, v))) => {
             let px = |l: &Length| if let Length::Px(x) = l { x.max(0.0) } else { 0.0 };
             s.border_spacing = (px(h), px(v));
@@ -1447,6 +1467,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (ContainIntrinsicWidth, Val::Cis(l, auto)) => (s.contain_intrinsic_width, s.contain_intrinsic_width_auto) = (*l, *auto),
         (ContainIntrinsicHeight, Val::Cis(l, auto)) => (s.contain_intrinsic_height, s.contain_intrinsic_height_auto) = (*l, *auto),
         (AccentColor, Val::OptColor(c)) => s.accent_color = *c,
+        (TextDecorationColor, Val::OptColor(c)) => s.text_decoration_color = *c,
+        (TextEmphasisColor, Val::OptColor(c)) => s.text_emphasis_color = *c,
         (CaretColor, Val::OptColor(c)) => {
             if c.is_some() || s.rare.is_some() {
                 s.rare_mut().caret_color = *c;
@@ -2473,11 +2495,10 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
         (SkewX(x), SkewX(y)) => SkewX(lerp(*x, *y, t)),
         (SkewY(x), SkewY(y)) => SkewY(lerp(*x, *y, t)),
         (Matrix(m), Matrix(n)) => {
-            let mut o = [0.0; 6];
-            for i in 0..6 {
-                o[i] = lerp(m[i], n[i], t);
+            if matrix_is_singular(m) || matrix_is_singular(n) {
+                return None;
             }
-            Matrix(o)
+            Matrix(lerp_matrix(*m, *n, t))
         }
         (Translate(ax, ay) | Translate3d(ax, ay, _), Translate(bx, by) | Translate3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Translate3d(_, _, z) = o { *z } else { 0.0 };
@@ -2625,6 +2646,10 @@ fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<T
     }
     let ma = matrix_of(x)?;
     let mb = matrix_of(y)?;
+    // (A singular matrix cannot be decomposed: discrete animation.)
+    if matrix_is_singular(&ma) || matrix_is_singular(&mb) {
+        return None;
+    }
     Some(vec![TransformOp::Matrix(lerp_matrix(ma, mb, t))])
 }
 
@@ -2708,7 +2733,11 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
     let sc = [l(da.scale[0], db.scale[0]), l(da.scale[1], db.scale[1])];
     let angle = l(da.angle, db.angle).to_radians();
     let mm = [l(da.m[0], db.m[0]), l(da.m[1], db.m[1]), l(da.m[2], db.m[2]), l(da.m[3], db.m[3])];
-    // Recompose: rotate × m, then scale the rows.
+    recompose_2d(tr, sc, angle, mm)
+}
+
+/// Recompose a decomposed 2D matrix: rotate × m, then scale the rows.
+fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, mm: [f64; 4]) -> [f32; 6] {
     let (c, s) = (angle.cos(), angle.sin());
     let r0x = c * mm[0] + s * mm[2];
     let r0y = c * mm[1] + s * mm[3];
@@ -2871,8 +2900,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some((lerp(*x as f32, *y as f32, t) + 0.5).floor() as i32)),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(x)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(y))) => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(*x, *y, t)))
+        (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
         }
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
@@ -2940,7 +2969,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Some(css) => {
                     let mut style = (*x.style).clone();
                     style.rare_mut().set_more(|m| m.font_palette = Some(Rc::from(css.as_str())));
-                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style) })
+                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), display: false })
                 }
                 None => discrete(),
             }
@@ -2983,6 +3012,18 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Val::V(*x, *xc)
             } else {
                 Val::V(*y, *yc)
+            }
+        }
+        (Val::Discrete(x), Val::Discrete(y)) if x.display && y.display && (x.css == "none") != (y.css == "none") => {
+            // The value other than `none` shows for 0 < t < 1.
+            if t <= 0.0 {
+                a.clone()
+            } else if t >= 1.0 {
+                b.clone()
+            } else if x.css == "none" {
+                b.clone()
+            } else {
+                a.clone()
             }
         }
         _ => discrete(),
@@ -3146,12 +3187,49 @@ struct Transition {
     duration: f64,
     easing: Easing,
     timing: String,
-    started: bool,
+    phase: Phase,
+    /// Ran to its end and a script still holds it (`exposed`): it stays so
+    /// the script can seek it again.
+    finished: bool,
+    exposed: std::cell::Cell<bool>,
+    /// The longhand a `background-position-x` / `-y` transition was declared
+    /// for (the position animates as one value; events name the longhand).
+    longhand: Option<&'static str>,
+    /// Follows a parent's transition of the same property whose value this
+    /// element inherits: it animates the value but fires no events and is not
+    /// exposed to scripts.
+    hidden: bool,
 }
 
 impl Transition {
+    fn phase_at(&self, now: f64) -> Phase {
+        let Some(t) = self.clock.local(now) else { return Phase::Idle };
+        let end = (self.delay + self.duration).max(0.0);
+        let before = self.delay.min(end).max(0.0);
+        let backwards = self.clock.rate < 0.0;
+        if t < before || (backwards && t == before) {
+            Phase::Before
+        } else if t > end || (!backwards && t == end) {
+            Phase::After
+        } else {
+            Phase::Active
+        }
+    }
+
+    fn active_time(&self, now: f64) -> f64 {
+        self.clock.local(now).map_or(0.0, |t| (t - self.delay).clamp(0.0, self.duration.max(0.0)))
+    }
+
+    fn event_name(&self) -> &'static str {
+        self.longhand.unwrap_or_else(|| self.prop.name())
+    }
+
     fn value_at(&self, now: f64) -> Val {
-        let local = self.clock.local(now).unwrap_or(0.0);
+        self.value_with(&self.clock, now)
+    }
+
+    fn value_with(&self, clock: &Clock, now: f64) -> Val {
+        let local = clock.local(now).unwrap_or(0.0);
         let t = ((local - self.delay) / self.duration.max(1e-9)).clamp(0.0, 1.0) as f32;
         interpolate(&self.from, &self.to, ease(&self.easing, t))
     }
@@ -3183,12 +3261,96 @@ struct Animation {
     direction: String,
     fill: String,
     easing: Easing,
-    started: bool,
+    /// Phase at the last frame (events fire on phase changes).
+    phase: Phase,
+    /// Current iteration at the last frame (while active).
     iteration: i64,
     finished: bool,
+    /// Driven by a scroll or view timeline (None: the document timeline).
+    tl: Option<TlBinding>,
+    /// A script asked for it (`getAnimations()`): it outlives its end so
+    /// the script can still seek it.
+    exposed: std::cell::Cell<bool>,
+}
+
+/// Where an animation's current time lies relative to its active interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Before,
+    Active,
+    After,
+}
+
+
+/// Where a scroll-driven animation is on its timeline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TlPhase {
+    Inactive,
+    Before,
+    Active,
+    After,
+}
+
+/// The timeline of a scroll-driven animation (CSS Scroll-driven
+/// Animations 1). Progress over the range plays the animation as time:
+/// 0% .. 100% maps onto its whole active interval (delays are ignored).
+#[derive(Debug, Clone, PartialEq)]
+struct TlBinding {
+    spec: TimelineSpec,
+    start: RangeEdge,
+    end: RangeEdge,
+    /// `animation-play-state: paused`: keep the last sampled progress.
+    paused: bool,
+    phase: TlPhase,
+    /// Progress at the last sample.
+    last: Option<f64>,
+    /// Not sampled yet: a style flush a script asked for samples these
+    /// (a new animation or timeline), never the ones already running.
+    fresh: bool,
+}
+
+impl TlBinding {
+    /// `None` for animations on the document timeline (`auto`).
+    fn for_spec(spec: &rabbithole_style::Animation) -> Option<TlBinding> {
+        (spec.timeline != TimelineSpec::Auto).then(|| TlBinding { spec: spec.timeline.clone(), start: spec.range_start, end: spec.range_end, paused: spec.paused, phase: TlPhase::Inactive, last: None, fresh: true })
+    }
 }
 
 impl Animation {
+    /// The phase at `now` (Web Animations §4.5).
+    fn phase_at(&self, now: f64) -> Phase {
+        let Some(t) = self.clock.local(now) else { return Phase::Idle };
+        let end = (self.delay + self.active_duration()).max(0.0);
+        let before = self.delay.min(end).max(0.0);
+        let backwards = self.clock.rate < 0.0;
+        if t < before || (backwards && t == before) {
+            Phase::Before
+        } else if t > end || (!backwards && t == end) {
+            Phase::After
+        } else {
+            Phase::Active
+        }
+    }
+
+    /// The current iteration while active.
+    fn current_iteration(&self, now: f64) -> i64 {
+        let Some(t) = self.clock.local(now) else { return 0 };
+        if self.duration <= 0.0 {
+            return 0;
+        }
+        let mut i = ((t - self.delay) / self.duration).floor().max(0.0);
+        if let Some(n) = self.iterations {
+            i = i.min((n.ceil() - 1.0).max(0.0));
+        }
+        i as i64
+    }
+
+    /// Active time of the animation (ms, clamped to its active interval).
+    fn active_time(&self, now: f64) -> f64 {
+        self.clock.local(now).map_or(0.0, |t| (t - self.delay).clamp(0.0, self.active_duration()))
+    }
+
     fn active_duration(&self) -> f64 {
         self.iterations.map_or(f64::INFINITY, |n| self.duration * n)
     }
@@ -3206,6 +3368,9 @@ impl Animation {
 
     /// Follow `animation-play-state` (unless a script took control).
     fn set_paused(&mut self, paused: bool, now: f64) {
+        if self.tl.is_some() {
+            return;
+        }
         let c = &mut self.clock;
         if c.api {
             return;
@@ -3276,6 +3441,17 @@ pub struct AnimationState {
     /// for registry generation `script_index_gen`.
     script_index: HashMap<NodeId, Vec<usize>>,
     script_index_gen: u64,
+    /// Some animation is driven by a scroll or view timeline.
+    has_tl: bool,
+    /// Scroll-driven animations must be sampled again: a scroller moved
+    /// or the layout changed.
+    pub(crate) tl_pending: bool,
+    /// Inside the frame update ("update animations and send events"):
+    /// only there are scroll timelines sampled; a layout flush asked by a
+    /// script (`getComputedStyle`, `elementsFromPoint`) must not snapshot.
+    pub(crate) tl_frame: bool,
+    /// Layouts done (layout flush count) when they were last sampled.
+    tl_layouts: u64,
     /// A compositor moves and fades promotable elements by itself: their
     /// display lists keep a stable shape (see
     /// [`rabbithole_layout::display_list::build_promoting`]). Off by default.
@@ -3298,6 +3474,9 @@ struct ScriptFrames {
     /// The parent's style they inherit from (pointer identity).
     parent: usize,
     frames: Vec<ScriptKeyframe>,
+    /// The styles themselves: while held, a change of either is a new
+    /// allocation, so the pointer identities above cannot be reused.
+    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>),
 }
 
 #[derive(Debug)]
@@ -3321,7 +3500,21 @@ impl AnimationState {
 
     /// Anything running (or events to deliver)?
     pub fn active(&self) -> bool {
-        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished) || !self.events.is_empty()
+        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
+    }
+
+    /// Is there a scroll-driven animation that was never sampled?
+    pub(crate) fn has_fresh_tl(&self) -> bool {
+        self.animations.iter().any(|a| a.tl.as_ref().is_some_and(|t| t.fresh && !t.paused))
+    }
+
+    pub(crate) fn tl_layouts(&self) -> u64 {
+        self.tl_layouts
+    }
+
+    /// Does a scroll-driven animation need to follow scrolling?
+    pub(crate) fn has_timelines(&self) -> bool {
+        self.has_tl
     }
 
     /// No effects and no element with a transition or animation seen.
@@ -3552,6 +3745,9 @@ impl Engine {
             if scripted.contains(&p) {
                 continue;
             }
+            // A finished transition a script still holds ends silently when the
+            // property changes again.
+            page.anim.transitions.retain(|t| !(t.finished && t.node == node && t.prop == p));
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
             let spec = match pi {
                 Some(pi) => transition_for(after, pi),
@@ -3572,17 +3768,50 @@ impl Engine {
             if let Some(i) = running {
                 // Replaced or no longer transitioned: cancel.
                 let t = page.anim.transitions.remove(i);
-                page.anim.events.push(QueuedEvent { node, ty: "transitioncancel", name: p.name().into(), elapsed: ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32, transition: true });
+                if !t.hidden {
+                    page.anim.events.push(QueuedEvent { node, ty: "transitioncancel", name: t.event_name().into(), elapsed: ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32, transition: true });
+                }
             }
             let Some(spec) = spec else { continue };
             if from == to {
                 continue;
             }
+            // An element without a box before the change (`display: none`)
+            // has no before-change style to transition from.
+            if before.display.is_none() {
+                continue;
+            }
+            // `currentcolor` computes to itself: a border color that stays
+            // `currentcolor` does not change when `color` does.
+            if running.is_none() && is_current_color(before, p) && is_current_color(after, p) {
+                continue;
+            }
+            // A value that only changes because it is inherited from a parent
+            // transitioning the same property starts no transition of its own.
+            // (Or whose font-relative length moves with a `font-size` transition the parent starts in the same change.)
+            let generation = page.anim.generation;
+            let follows = page.doc.parent(node).is_some_and(|parent| {
+                page.anim.transitions.iter().any(|t| {
+                    t.node == parent
+                        && !t.hidden
+                        && ((t.prop == p && t.to == to && t.from == from)
+                            || (t.prop == Prop::FontSize && t.generation == generation && p != Prop::FontSize && !matches!(to, Val::C(_) | Val::Cw(_))))
+                })
+            });
             // Normally only interpolable pairs start a transition.
             if !spec.allow_discrete && !interpolable(&from, &to) {
                 continue;
             }
-            page.anim.events.push(QueuedEvent { node, ty: "transitionrun", name: p.name().into(), elapsed: 0.0, transition: true });
+            let longhand = (p == Prop::BackgroundPosition)
+                .then(|| match spec.property.trim().to_ascii_lowercase().as_str() {
+                    "background-position-x" => Some("background-position-x"),
+                    "background-position-y" => Some("background-position-y"),
+                    _ => None,
+                })
+                .flatten();
+            if !follows {
+                page.anim.events.push(QueuedEvent { node, ty: "transitionrun", name: longhand.unwrap_or(p.name()).into(), elapsed: 0.0, transition: true });
+            }
             page.anim.next_id += 1;
             page.anim.transitions.push(Transition {
                 id: page.anim.next_id,
@@ -3596,7 +3825,11 @@ impl Engine {
                 duration: spec.duration as f64 * 1000.0,
                 easing: parse_easing(&spec.timing),
                 timing: spec.timing.clone(),
-                started: false,
+                phase: Phase::Idle,
+                finished: false,
+                exposed: std::cell::Cell::new(false),
+                longhand,
+                hidden: follows,
             });
         }
     }
@@ -3613,8 +3846,9 @@ impl Engine {
             });
             if !present {
                 let a = page.anim.animations.remove(i);
-                if !a.finished {
-                    page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed: 0.0, transition: false });
+                if !a.finished && a.phase != Phase::Idle {
+                    let elapsed = (a.active_time(now) / 1000.0) as f32;
+                    page.anim.events.push(QueuedEvent { node, ty: "animationcancel", name: a.name, elapsed, transition: false });
                 }
             } else {
                 i += 1;
@@ -3629,6 +3863,39 @@ impl Engine {
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
+                if a.finished && a.tl.is_none() && !a.clock.api {
+                    // A finished animation a script still holds picks up
+                    // the new timing and plays on if it is no longer over.
+                    a.delay = spec.delay as f64 * 1000.0;
+                    a.duration = spec.duration as f64 * 1000.0;
+                    a.iterations = spec.iterations.map(|n| n as f64);
+                    a.direction = spec.direction.clone();
+                    a.fill = spec.fill_mode.clone();
+                    a.timing = spec.timing.clone();
+                    a.easing = parse_easing(&spec.timing);
+                    if a.phase_at(now) != Phase::After {
+                        if let Some(h) = a.clock.hold.take() {
+                            a.clock.start = Some(now - h / a.clock.rate);
+                        }
+                        a.finished = false;
+                        a.phase = Phase::Active;
+                    }
+                }
+                let fresh = TlBinding::for_spec(spec);
+                if a.tl.as_ref().map(|t| (&t.spec, t.start, t.end)) != fresh.as_ref().map(|t| (&t.spec, t.start, t.end)) {
+                    // (A change of timeline restarts the sampling.)
+                    a.tl = fresh;
+                    if a.tl.is_some() {
+                        a.delay = 0.0;
+                        a.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
+                    } else {
+                        a.clock = Clock::pending();
+                        a.phase = Phase::Idle;
+                        a.finished = false;
+                    }
+                } else if let Some(t) = a.tl.as_mut() {
+                    t.paused = spec.paused;
+                }
                 continue;
             }
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
@@ -3662,18 +3929,19 @@ impl Engine {
             frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
             // A move into a shadow tree can change the matching keyframes
             // while the same animation name keeps its identity and time.
-            let (id, clock, started, iteration, finished) = if let Some(i) = existing {
+            let (id, clock, phase, iteration, finished) = if let Some(i) = existing {
                 let a = &mut page.anim.animations[i];
                 a.set_paused(spec.paused, now);
-                (a.id, a.clock.clone(), a.started, a.iteration, a.finished)
+                (a.id, a.clock.clone(), a.phase, a.iteration, a.finished)
             } else {
                 page.anim.next_id += 1;
                 let mut clock = Clock::pending();
                 if spec.paused {
                     clock.pending = false;
                 }
-                (page.anim.next_id, clock, false, 0, false)
+                (page.anim.next_id, clock, Phase::Idle, 0, false)
             };
+            let tl = TlBinding::for_spec(spec);
             let animation = Animation {
                 id,
                 node,
@@ -3690,15 +3958,35 @@ impl Engine {
                 direction: spec.direction.clone(),
                 fill: spec.fill_mode.clone(),
                 easing: parse_easing(&spec.timing),
-                started,
+                phase,
                 iteration,
                 finished,
+                tl,
+                exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
             };
+            let mut animation = animation;
+            if animation.tl.is_some() {
+                // Scroll-driven: the timeline sets the time; `auto` and
+                // zero durations fill the range, and infinite iterations
+                // count as one.
+                animation.delay = 0.0;
+                if animation.duration <= 0.0 {
+                    animation.duration = 1000.0;
+                }
+                animation.iterations = Some(animation.iterations.unwrap_or(1.0));
+                animation.clock = Clock { start: None, hold: None, rate: 1.0, api: false, pending: false };
+                animation.phase = Phase::Idle;
+                animation.finished = false;
+            }
             if let Some(i) = existing {
                 page.anim.animations[i] = animation;
             } else {
                 page.anim.animations.push(animation);
             }
+        }
+        page.anim.has_tl = page.anim.animations.iter().any(|a| a.tl.is_some());
+        if page.anim.has_tl {
+            page.anim.tl_pending = true;
         }
     }
 
@@ -3709,7 +3997,9 @@ impl Engine {
         a.transitions.retain(|t| {
             if t.node == node {
                 let elapsed = ((t.clock.local(now).unwrap_or(0.0) - t.delay).max(0.0) / 1000.0) as f32;
-                ev.push(QueuedEvent { node, ty: "transitioncancel", name: t.prop.name().into(), elapsed, transition: true });
+                if !t.hidden && !t.finished {
+                    ev.push(QueuedEvent { node, ty: "transitioncancel", name: t.event_name().into(), elapsed, transition: true });
+                }
                 false
             } else {
                 true
@@ -3717,8 +4007,8 @@ impl Engine {
         });
         a.animations.retain(|x| {
             if x.node == node {
-                if !x.finished {
-                    ev.push(QueuedEvent { node, ty: "animationcancel", name: x.name.clone(), elapsed: 0.0, transition: false });
+                if !x.finished && x.phase != Phase::Idle {
+                    ev.push(QueuedEvent { node, ty: "animationcancel", name: x.name.clone(), elapsed: (x.active_time(now) / 1000.0) as f32, transition: false });
                 }
                 false
             } else {
@@ -3726,6 +4016,7 @@ impl Engine {
             }
         });
         a.base.remove(&node);
+        a.has_tl = a.animations.iter().any(|x| x.tl.is_some());
         if events {
             a.events.extend(ev);
         }
@@ -3733,8 +4024,17 @@ impl Engine {
 
     fn css_animation_style(&self, page: &Page, node: NodeId, base: &ComputedStyle, now: f64) -> ComputedStyle {
         let mut style = base.clone();
-        for t in page.anim.transitions.iter().filter(|t| t.node == node && !t.clock.idle()) {
-            set(&mut style, t.prop, &t.value_at(now));
+        for t in page.anim.transitions.iter().filter(|t| t.node == node) {
+            // A follower keeps the pace of the parent transition it mirrors
+            // (scripts seek that one).
+            let clock = if t.hidden {
+                page.doc.parent(node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
+            } else {
+                &t.clock
+            };
+            if !clock.idle() {
+                set(&mut style, t.prop, &t.value_with(clock, now));
+            }
         }
         // Composite order: position in `animation-name`.
         let mut anims: Vec<&Animation> = page.anim.animations.iter().filter(|a| a.node == node).collect();
@@ -3755,8 +4055,8 @@ impl Engine {
     }
 
     /// Write base + animated values into `page.styles` for `node`.
-    fn apply_overlay(&self, page: &mut Page, node: NodeId, now: f64) {
-        let Some(base) = page.anim.base.get(&node).cloned() else { return };
+    fn apply_overlay(&self, page: &mut Page, node: NodeId, now: f64) -> bool {
+        let Some(base) = page.anim.base.get(&node).cloned() else { return false };
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
@@ -3771,6 +4071,7 @@ impl Engine {
                 crate::incremental::redraw_inline_svg(page, node);
             }
         }
+        changed
     }
 
     /// Apply the script effects in effect on `node` (composite order up to
@@ -3779,7 +4080,8 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
-        let parent_key = page.doc.parent(node).and_then(|p| page.styles.get(p)).map_or(0, |s| Rc::as_ptr(s) as usize);
+        let parent_rc = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned());
+        let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -3787,6 +4089,9 @@ impl Engine {
         } else {
             reg.effects.iter().enumerate().filter(|(_, e)| e.node == node && e.progress.is_some()).map(|(i, _)| i).collect()
         };
+        // Values the effects applied so far produced, before the style's
+        // own clamping (opacity, ...).
+        let mut raw: Vec<(Prop, Val)> = Vec::new();
         for e in indexed.into_iter().filter_map(|i| reg.effects.get(i)) {
             if upto.is_some_and(|o| e.order > o) {
                 break;
@@ -3795,19 +4100,33 @@ impl Engine {
             let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
             if !fresh {
                 let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames });
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames, _held: (base.clone(), parent_rc.clone()) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
             // iteration composite.)
-            let (comp, iter_comp) = e.composite.split_once(' ').unwrap_or((e.composite.as_str(), ""));
-            let effect_composite = Composite::parse(comp).unwrap_or(Composite::Replace);
-            let iterations = if iter_comp == "accumulate" && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
-            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, iterations) {
+            // (An optional `before` marks the before flag of step easings.)
+            let mut words = e.composite.split_whitespace();
+            let effect_composite = Composite::parse(words.next().unwrap_or("replace")).unwrap_or(Composite::Replace);
+            let (mut accumulate, mut before) = (false, false);
+            for w in words {
+                match w {
+                    "accumulate" => accumulate = true,
+                    "before" => before = true,
+                    _ => {}
+                }
+            }
+            let iterations = if accumulate && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
+            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, &raw, iterations, before) {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
                 set(style, p, &v);
+                // (Later effects composite onto the unclamped value.)
+                match raw.iter_mut().find(|(q, _)| *q == p) {
+                    Some(slot) => slot.1 = v,
+                    None => raw.push((p, v)),
+                }
             }
         }
     }
@@ -3829,7 +4148,18 @@ impl Engine {
                 for d in decls.iter() {
                     props_declared(&d.name, &mut declared);
                 }
-                let values = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                // Keyframes composite before any clamping: an opacity
+                // outside 0..1 keeps its value (the style clamps it).
+                for (name, text) in &f.decls {
+                    if name.eq_ignore_ascii_case("opacity") {
+                        if let Some(x) = unclamped_opacity(text) {
+                            for v in values.iter_mut().filter(|v| v.0 == Prop::Opacity) {
+                                v.1 = Val::F(x);
+                            }
+                        }
+                    }
+                }
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
             .collect()
@@ -3930,15 +4260,75 @@ impl Engine {
         out
     }
 
+    /// The `@keyframes` rule of animation `a` as script rows: one per
+    /// (keyframe block, offset) in source order with the specified easing
+    /// and composite (empty when absent) and the computed value of every
+    /// animated longhand the block declares, plus the element's current
+    /// value of every property animated anywhere (the implicit keyframes).
+    #[allow(clippy::type_complexity)]
+    fn css_keyframe_rows(&self, page: &Page, a: &Animation) -> (Vec<(f64, String, String, Vec<(String, String)>)>, Vec<(String, String)>) {
+        let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        let Some((scope, raw)) = page.styles.keyframes_for(&page.doc, a.name_scope, &a.name) else { return (Vec::new(), Vec::new()) };
+        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| page.styles.get(a.node).cloned()) else { return (Vec::new(), Vec::new()) };
+        let parent = page.doc.parent(a.node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let viewport = (page.viewport.width, page.viewport.height);
+        let root_fs = page.styles.root_font_size;
+        let mut rows = Vec::new();
+        let mut animated: Vec<Prop> = Vec::new();
+        for (offsets, decls) in raw {
+            let decls = page.incr.style_engine().map_or_else(
+                || std::borrow::Cow::Borrowed(decls.as_slice()),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
+            );
+            let mut easing = String::new();
+            let mut composite = String::new();
+            let mut kept: Vec<rabbithole_css::Declaration> = Vec::new();
+            for d in decls.iter() {
+                let value = rabbithole_script::tokens_text(&d.value);
+                match d.name.as_str() {
+                    // A `var()` that did not resolve falls back to the
+                    // animation's own timing function.
+                    "animation-timing-function" => {
+                        if !value.contains("var(") {
+                            easing = value.trim().to_string();
+                        }
+                    }
+                    "animation-composition" => composite = value.trim().to_ascii_lowercase(),
+                    // `!important` declarations in a keyframe are ignored.
+                    n if d.important || n.starts_with("--") || n.starts_with("animation-") => {}
+                    _ => kept.push(d.clone()),
+                }
+            }
+            let styled = rabbithole_style::cascade::apply_over(&base, &parent, &kept, root_fs, viewport);
+            let mut block: Vec<Prop> = Vec::new();
+            for d in &kept {
+                props_declared(&d.name, &mut block);
+            }
+            let values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
+            for p in &block {
+                if !animated.contains(p) {
+                    animated.push(*p);
+                }
+            }
+            for o in offsets {
+                rows.push((o.clamp(0.0, 1.0) as f64, easing.clone(), composite.clone(), values.clone()));
+            }
+        }
+        let base_values = animated.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&base, p.name()))).collect();
+        (rows, base_values)
+    }
+
     /// Script view of a CSS transition / animation.
     fn css_info_of(&self, page: &Page, id: u64) -> Option<rabbithole_script::CssAnimationInfo> {
         use rabbithole_script::CssAnimationInfo;
         if let Some(t) = page.anim.transitions.iter().find(|t| t.id == id) {
+            t.exposed.set(true);
             return Some(CssAnimationInfo {
+                timeline: None,
                 id,
                 node: t.node,
                 transition: true,
-                name: t.prop.name().to_string(),
+                name: t.event_name().to_string(),
                 start_time: t.clock.start,
                 hold_time: t.clock.hold,
                 pending: t.clock.pending,
@@ -3953,28 +4343,28 @@ impl Engine {
                 order: t.generation,
                 ended: false,
                 keyframes: Vec::new(),
+                base_values: Vec::new(),
             });
         }
         if let Some(a) = page.anim.animations.iter().find(|a| a.id == id) {
-            let keyframes = page
-                .styles
-                .keyframes_for(&page.doc, a.name_scope, &a.name)
-                .map(|(scope, raw)| {
-                    let mut out: Vec<(f64, Vec<rabbithole_css::Declaration>)> = Vec::new();
-                    for (offsets, decls) in raw {
-                        let decls = page.incr.style_engine().map_or_else(
-                            || std::borrow::Cow::Borrowed(decls.as_slice()),
-                            |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
-                        );
-                        for o in offsets {
-                            out.push((o.clamp(0.0, 1.0) as f64, decls.to_vec()));
-                        }
-                    }
-                    out.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
-                    out
-                })
-                .unwrap_or_default();
+            a.exposed.set(true);
+            let (keyframes, base_values) = self.css_keyframe_rows(page, a);
+            let timeline = a.tl.as_ref().map(|t| {
+                let mut info = rabbithole_script::CssTimelineInfo { range_start: t.start.css(true), range_end: t.end.css(false), ..Default::default() };
+                if let Some(d) = timelines::describe(page, a.node, &t.spec) {
+                    info.kind = if d.view { "view" } else { "scroll" }.into();
+                    (info.source, info.root) = match d.source {
+                        timelines::Scroller::Root => (None, true),
+                        timelines::Scroller::Node(n) => (Some(n), false),
+                    };
+                    info.subject = d.subject;
+                    info.axis = d.axis.css().into();
+                    info.inset = format!("{} {}", length_css(d.inset.start), length_css(d.inset.end));
+                }
+                info
+            });
             return Some(CssAnimationInfo {
+                timeline,
                 id,
                 node: a.node,
                 transition: false,
@@ -3993,6 +4383,7 @@ impl Engine {
                 order: a.index as u64,
                 ended: false,
                 keyframes,
+                base_values,
             });
         }
         page.anim.ended.contains(&id).then(|| CssAnimationInfo { id, ended: true, ..Default::default() })
@@ -4004,9 +4395,9 @@ impl Engine {
             .anim
             .transitions
             .iter()
-            .filter(|t| rendered(page, t.node))
+            .filter(|t| !t.hidden && !(t.finished && t.phase == Phase::After) && rendered(page, t.node))
             .map(|t| t.id)
-            .chain(page.anim.animations.iter().filter(|a| rendered(page, a.node)).map(|a| a.id))
+            .chain(page.anim.animations.iter().filter(|a| !(a.finished && a.phase == Phase::After && !matches!(a.fill.as_str(), "forwards" | "both")) && rendered(page, a.node)).map(|a| a.id))
             .collect();
         ids.into_iter().filter_map(|id| self.css_info_of(page, id)).collect()
     }
@@ -4022,23 +4413,23 @@ impl Engine {
         let clock = Clock { start, hold, rate, api: true, pending: false };
         let mut node = None;
         if let Some(t) = page.anim.transitions.iter_mut().find(|t| t.id == id) {
-            if !t.clock.idle() && clock.idle() {
-                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.prop.name().into(), elapsed: 0.0, transition: true });
+            if clock.idle() && !matches!(t.phase, Phase::Idle | Phase::After) {
+                let elapsed = (t.active_time(now) / 1000.0) as f32;
+                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitioncancel", name: t.event_name().into(), elapsed, transition: true });
+                t.phase = Phase::Idle;
             }
             t.clock = clock;
+            t.finished = false;
             node = Some(t.node);
         } else if let Some(a) = page.anim.animations.iter_mut().find(|a| a.id == id) {
-            if !a.clock.idle() && clock.idle() && !a.finished {
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationcancel", name: a.name.clone(), elapsed: 0.0, transition: false });
+            if clock.idle() && !matches!(a.phase, Phase::Idle | Phase::After) {
+                let elapsed = (a.active_time(now) / 1000.0) as f32;
+                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationcancel", name: a.name.clone(), elapsed, transition: false });
+                a.phase = Phase::Idle;
             }
             a.clock = clock;
-            // Seeking back before the end runs it again.
-            let active = a.active_duration();
-            if let Some(local) = a.clock.local(now) {
-                if local - a.delay < active && (a.clock.rate >= 0.0 || local > 0.0) {
-                    a.finished = false;
-                }
-            }
+            // Any change of its playback runs the phase check again.
+            a.finished = false;
             node = Some(a.node);
         }
         let Some(node) = node else { return false };
@@ -4048,6 +4439,11 @@ impl Engine {
         }
         let before = page.incr.generation();
         self.apply_overlay(page, node, now);
+        // Elements that inherit a transitioning value follow its clock.
+        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && page.doc.parent(t.node) == Some(node)).map(|t| t.node).collect();
+        for f in followers {
+            self.apply_overlay(page, f, now);
+        }
         page.anim.next_due = Some(now);
         page.incr.generation() != before
     }
@@ -4059,10 +4455,19 @@ impl Engine {
             return false;
         }
         let now = now_ms(self);
+        let mut tl_changed = false;
+        if page.anim.tl_pending {
+            // (Sampling happens in the layout flush, which has the geometry.)
+            let before = page.incr.generation();
+            page.anim.tl_frame = true;
+            self.flush_layout(page);
+            page.anim.tl_frame = false;
+            tl_changed = page.incr.generation() != before;
+        }
         let min_interval = page.anim.throttle_ms.max(page.anim.pace_ms);
         if min_interval > 0.0 && now - page.anim.last_advance < min_interval && page.anim.events.is_empty() {
             page.anim.next_due = Some(page.anim.last_advance + min_interval);
-            return false;
+            return tl_changed;
         }
         page.anim.last_advance = now;
         let mut nodes: Vec<NodeId> = Vec::new();
@@ -4077,57 +4482,137 @@ impl Engine {
         // Transitions: start / end.
         let mut i = 0;
         while i < page.anim.transitions.len() {
+            let t = &page.anim.transitions[i];
+            if t.hidden {
+                // A follower ends with the parent transition it mirrors.
+                let (node, prop) = (t.node, t.prop);
+                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+                if !alive {
+                    page.anim.transitions.remove(i);
+                    nodes.push(node);
+                    continue;
+                }
+            }
             let t = &mut page.anim.transitions[i];
-            nodes.push(t.node);
-            let Some(local) = t.clock.local(now) else {
+            if t.finished {
                 i += 1;
                 continue;
-            };
-            if !t.started && local >= t.delay {
-                t.started = true;
-                let (node, name) = (t.node, t.prop.name().to_string());
-                page.anim.events.push(QueuedEvent { node, ty: "transitionstart", name, elapsed: 0.0, transition: true });
             }
-            let t = &page.anim.transitions[i];
-            if local >= t.delay + t.duration && t.clock.rate > 0.0 {
-                let t = page.anim.transitions.remove(i);
-                page.anim.ended.insert(t.id);
-                page.anim.events.push(QueuedEvent { node: t.node, ty: "transitionend", name: t.prop.name().into(), elapsed: (t.duration / 1000.0) as f32, transition: true });
+            nodes.push(t.node);
+            if t.hidden {
+                let Some(local) = t.clock.local(now) else {
+                    i += 1;
+                    continue;
+                };
+                if local >= t.delay + t.duration && t.clock.rate > 0.0 {
+                    let t = page.anim.transitions.remove(i);
+                    page.anim.ended.insert(t.id);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            let new = t.phase_at(now);
+            let old = t.phase;
+            let duration = t.duration.max(0.0);
+            let interval_start = (-t.delay).min(duration).max(0.0);
+            let (node, name) = (t.node, t.event_name());
+            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.into(), elapsed: (elapsed / 1000.0) as f32, transition: true });
+            match (old, new) {
+                (Phase::Idle | Phase::Before, Phase::Active) => ev("transitionstart", interval_start),
+                (Phase::Idle | Phase::Before, Phase::After) => {
+                    ev("transitionstart", interval_start);
+                    ev("transitionend", duration);
+                }
+                (Phase::Active, Phase::Before) => ev("transitionend", interval_start),
+                (Phase::Active, Phase::After) => ev("transitionend", duration),
+                (Phase::After, Phase::Active) => ev("transitionstart", duration),
+                (Phase::After, Phase::Before) => {
+                    ev("transitionstart", duration);
+                    ev("transitionend", interval_start);
+                }
+                _ => {}
+            }
+            let t = &mut page.anim.transitions[i];
+            t.phase = new;
+            if new == Phase::After && t.clock.rate >= 0.0 {
+                if t.exposed.get() {
+                    t.finished = true;
+                    t.clock.hold = Some((t.delay + t.duration).max(0.0));
+                    i += 1;
+                } else {
+                    let t = page.anim.transitions.remove(i);
+                    page.anim.ended.insert(t.id);
+                }
             } else {
                 i += 1;
             }
         }
-        // Animations: start / iteration / end.
+        // Followers whose parent transition ended in this very pass end with
+        // it (the value they inherit changes in the same frame).
+        let mut j = 0;
+        while j < page.anim.transitions.len() {
+            let t = &page.anim.transitions[j];
+            let (node, prop) = (t.node, t.prop);
+            let orphan = t.hidden && !page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+            if orphan {
+                page.anim.transitions.remove(j);
+                nodes.push(node);
+            } else {
+                j += 1;
+            }
+        }
+        // Animations: events on phase changes (Web Animations §4.5, CSS
+        // Animations 2 §4.2).
         for a in page.anim.animations.iter_mut() {
             nodes.push(a.node);
-            if a.finished {
+            if a.finished || a.tl.is_some() {
                 continue;
             }
-            let Some(local) = a.clock.local(now) else { continue };
-            let local = local - a.delay;
-            if !a.started && local >= 0.0 {
-                a.started = true;
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationstart", name: a.name.clone(), elapsed: 0.0, transition: false });
-            }
-            if local < 0.0 {
-                continue;
-            }
+            nodes.push(a.node);
+            let new = a.phase_at(now);
+            let old = a.phase;
             let active = a.active_duration();
-            if local >= active || (a.clock.rate < 0.0 && local + a.delay <= 0.0 && a.started) {
+            let interval_start = (-a.delay).min(active).max(0.0);
+            let name = a.name.clone();
+            let node = a.node;
+            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.clone(), elapsed: (elapsed / 1000.0) as f32, transition: false });
+            match (old, new) {
+                (Phase::Idle | Phase::Before, Phase::Active) => ev("animationstart", interval_start),
+                (Phase::Idle | Phase::Before, Phase::After) => {
+                    ev("animationstart", interval_start);
+                    ev("animationend", active);
+                }
+                (Phase::Active, Phase::Before) => ev("animationend", interval_start),
+                (Phase::Active, Phase::After) => ev("animationend", active),
+                (Phase::After, Phase::Active) => ev("animationstart", active),
+                (Phase::After, Phase::Before) => {
+                    ev("animationstart", active);
+                    ev("animationend", interval_start);
+                }
+                _ => {}
+            }
+            if new == Phase::Active {
+                let it = a.current_iteration(now);
+                if old == Phase::Active && it != a.iteration {
+                    ev("animationiteration", it.max(a.iteration) as f64 * a.duration);
+                }
+                a.iteration = it;
+            }
+            a.phase = new;
+            if (new == Phase::After && a.clock.rate >= 0.0) || (new == Phase::Before && a.clock.rate < 0.0) {
                 a.finished = true;
-                page.anim.events.push(QueuedEvent { node: a.node, ty: "animationend", name: a.name.clone(), elapsed: (active / 1000.0) as f32, transition: false });
-            } else if a.duration > 0.0 {
-                let it = (local / a.duration).floor() as i64;
-                if it > a.iteration {
-                    a.iteration = it;
-                    page.anim.events.push(QueuedEvent { node: a.node, ty: "animationiteration", name: a.name.clone(), elapsed: (it as f64 * a.duration / 1000.0) as f32, transition: false });
+                if a.exposed.get() {
+                    // Held at its end, as a finished animation is.
+                    let at = if a.clock.rate < 0.0 { 0.0 } else { (a.delay + active).max(0.0) };
+                    a.clock.hold = Some(at);
                 }
             }
         }
         // Finished animations without forwards fill stop affecting style.
         let ended = &mut page.anim.ended;
         page.anim.animations.retain(|a| {
-            let keep = !(a.finished && !(a.fill == "forwards" || a.fill == "both"));
+            let keep = !(a.finished && !(a.fill == "forwards" || a.fill == "both" || a.exposed.get()));
             if !keep {
                 ended.insert(a.id);
             }
@@ -4154,7 +4639,101 @@ impl Engine {
             }
         }
         page.anim.next_due = Some(now + 16.0);
-        page.incr.generation() != before
+        page.incr.generation() != before || tl_changed
+    }
+
+    /// Sample the scroll-driven animations now if they are due (a scroller
+    /// moved or the layout changed). Called with a current layout.
+    /// Returns whether a style was patched (another layout is due).
+    pub(crate) fn sample_timelines_now(&self, page: &mut Page) -> bool {
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if !page.anim.has_tl {
+            page.anim.tl_pending = false;
+            return false;
+        }
+        if !page.anim.tl_pending && page.anim.tl_layouts == layouts && !(!page.anim.tl_frame && page.anim.has_fresh_tl()) {
+            return false;
+        }
+        // Outside a frame only the animations never sampled are (a script's
+        // flush must not snapshot the running ones).
+        let only_fresh = !page.anim.tl_frame;
+        if !only_fresh {
+            page.anim.tl_pending = false;
+            page.anim.tl_layouts = layouts;
+        }
+        let now = now_ms(self);
+        let samples: Vec<(usize, Option<f64>)> = page
+            .anim
+            .animations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                let t = a.tl.as_ref().filter(|t| !t.paused && (!only_fresh || t.fresh))?;
+                let p = if rendered(page, a.node) { timelines::progress(page, a.node, &t.spec, t.start, t.end) } else { None };
+                Some((i, p))
+            })
+            .collect();
+        let mut touched: Vec<NodeId> = Vec::new();
+        for (i, p) in samples {
+            let a = &mut page.anim.animations[i];
+            let Some(t) = a.tl.as_mut() else { continue };
+            t.fresh = false;
+            if t.last == p && (p.is_some() || t.phase == TlPhase::Inactive) {
+                continue;
+            }
+            t.last = p;
+            let phase = match p {
+                None => TlPhase::Inactive,
+                Some(p) if p < 0.0 => TlPhase::Before,
+                Some(p) if p < 1.0 => TlPhase::Active,
+                Some(_) => TlPhase::After,
+            };
+            let old = std::mem::replace(&mut t.phase, phase);
+            let total = a.duration * a.iterations.unwrap_or(1.0);
+            a.clock = match p {
+                Some(p) => Clock { start: None, hold: Some(p * total), rate: 1.0, api: false, pending: false },
+                None => Clock { start: None, hold: None, rate: 1.0, api: false, pending: false },
+            };
+            // Events as the progress crosses the range (CSS Animations 2).
+            let (node, name) = (a.node, a.name.clone());
+            let elapsed = (total / 1000.0) as f32;
+            let mut ev = |ty: &'static str, elapsed: f32| page.anim.events.push(QueuedEvent { node, ty, name: name.clone(), elapsed, transition: false });
+            use TlPhase::*;
+            match (old, phase) {
+                (Inactive | Before, Active) | (After, Active) => ev("animationstart", 0.0),
+                (Inactive | Before, After) => {
+                    ev("animationstart", 0.0);
+                    ev("animationend", elapsed);
+                }
+                (Active, After) | (Active, Before) => ev("animationend", elapsed),
+                (After, Before) => {
+                    ev("animationstart", elapsed);
+                    ev("animationend", 0.0);
+                }
+                _ => {}
+            }
+            let a = &mut page.anim.animations[i];
+            if phase == Active {
+                let it = (p.unwrap_or(0.0) * a.iterations.unwrap_or(1.0)).floor() as i64;
+                if it > a.iteration && old == Active {
+                    a.iteration = it;
+                    let name = a.name.clone();
+                    page.anim.events.push(QueuedEvent { node, ty: "animationiteration", name, elapsed: (it as f64 * page.anim.animations[i].duration / 1000.0) as f32, transition: false });
+                } else {
+                    page.anim.animations[i].iteration = it;
+                }
+            }
+            touched.push(node);
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let mut patched = false;
+        for n in touched {
+            if page.anim.base.contains_key(&n) {
+                patched |= self.apply_overlay(page, n, now);
+            }
+        }
+        patched
     }
 
     /// Deliver queued transition/animation events.
@@ -4162,7 +4741,8 @@ impl Engine {
         let events = std::mem::take(&mut page.anim.events);
         let mut out = ScriptOutcome::default();
         for e in events {
-            if !page.doc.is_connected(e.node) {
+            // (A removed element still gets its cancel events.)
+            if !page.doc.is_connected(e.node) && !e.ty.ends_with("cancel") {
                 continue;
             }
             let init = EventInit {
@@ -4177,6 +4757,15 @@ impl Engine {
     }
 }
 
+fn length_css(l: Length) -> String {
+    match l {
+        Length::Auto => "auto".into(),
+        Length::Px(v) => format!("{v}px"),
+        Length::Percent(v) => format!("{v}%"),
+        _ => "auto".into(),
+    }
+}
+
 /// Is `node` connected and rendered (not `display: none`)?
 fn rendered(page: &Page, node: NodeId) -> bool {
     page.doc.is_connected(node) && page.styles.get(node).is_some_and(|s| !s.display.is_none())
@@ -4186,13 +4775,81 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 /// their items pairwise.
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
-        (Val::T(a), Val::T(b)) if a.len() == b.len() && !a.is_empty() => match a.iter().zip(b).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() {
-            Some(list) => Val::T(list),
-            None => add_values(under, v),
-        },
+        // (Pairwise, the shorter list padded with identity functions; lists
+        // that do not match function by function accumulate as matrices.)
+        (Val::T(a), Val::T(b)) if !a.is_empty() && !b.is_empty() => {
+            let n = a.len().max(b.len());
+            let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
+                let mut v = l.to_vec();
+                v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
+                v
+            };
+            let (pa, pb) = (pad(a, b), pad(b, a));
+            let pairwise = if pa.len() == n && pb.len() == n { pa.iter().zip(&pb).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() } else { None };
+            match pairwise {
+                Some(list) => Val::T(list),
+                None => accumulate_matrices(a, b).unwrap_or_else(|| add_values(under, v)),
+            }
+        }
+        (Val::Sh(a), Val::Sh(b)) => accumulate_shadows(a, b).map(Val::Sh).unwrap_or_else(|| v.clone()),
         (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
         _ => add_values(under, v),
     }
+}
+
+/// Transform lists that do not match function by function accumulated as
+/// 2D matrices (CSS Transforms 1 §accumulation of matrices): the
+/// decomposed translations add, scales add their distance from one, the
+/// angles add. A singular matrix cannot be decomposed: the effect value
+/// replaces the underlying one. `None` when a list needs the box size or
+/// is 3D.
+fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<Val> {
+    if !a.iter().chain(b.iter()).all(TransformOp::is_2d) {
+        return None;
+    }
+    let (ma, mb) = (matrix_of(a)?, matrix_of(b)?);
+    Some(Val::T(vec![TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb))]))
+}
+
+fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
+    if matrix_is_singular(&a) || matrix_is_singular(&b) {
+        return None;
+    }
+    let (da, db) = (decompose_2d(a), decompose_2d(b));
+    let tr = [da.translate[0] + db.translate[0], da.translate[1] + db.translate[1]];
+    let sc = [da.scale[0] + db.scale[0] - 1.0, da.scale[1] + db.scale[1] - 1.0];
+    let mm = [da.m[0] + db.m[0] - 1.0, da.m[1] + db.m[1], da.m[2] + db.m[2], da.m[3] + db.m[3] - 1.0];
+    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), mm))
+}
+
+fn matrix_is_singular(m: &[f32; 6]) -> bool {
+    let det = f64::from(m[0]) * f64::from(m[3]) - f64::from(m[1]) * f64::from(m[2]);
+    det.abs() < 1e-9 || !det.is_finite()
+}
+
+/// Shadow lists accumulated pairwise, the shorter padded with transparent
+/// zero shadows (CSS Backgrounds 3 §7.3 / CSS Values 4 §accumulation).
+fn accumulate_shadows(a: &[rabbithole_style::Shadow], b: &[rabbithole_style::Shadow]) -> Option<Vec<rabbithole_style::Shadow>> {
+    let n = a.len().max(b.len());
+    let zero = |s: &rabbithole_style::Shadow| rabbithole_style::Shadow { color: Color { a: 0, ..s.color }, x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, ..*s };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (x, y) = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => (*x, *y),
+            (Some(x), None) => (*x, zero(x)),
+            (None, Some(y)) => (zero(y), *y),
+            (None, None) => return None,
+        };
+        if x.inset != y.inset {
+            return None;
+        }
+        let sum = match resolve_sum(add_values(&Val::C(x.color), &Val::C(y.color))) {
+            Val::C(c) => c,
+            _ => return None,
+        };
+        out.push(rabbithole_style::Shadow { color: sum, x: x.x + y.x, y: x.y + y.y, blur: x.blur + y.blur, spread: x.spread + y.spread, ..x });
+    }
+    Some(out)
 }
 
 /// Two transform functions of the same kind accumulated (CSS Transforms
@@ -4206,6 +4863,7 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
         (Translate3d(x, y, z), Translate3d(u, v, w)) => Translate3d(add_lp(*x, *u)?, add_lp(*y, *v)?, z + w),
         (Scale(x, y), Scale(u, v)) => Scale(sc(*x, *u), sc(*y, *v)),
         (Scale3d(x, y, z), Scale3d(u, v, w)) => Scale3d(sc(*x, *u), sc(*y, *v), sc(*z, *w)),
+        (Matrix(m), Matrix(n)) => Matrix(accumulate_matrix_2d(*m, *n)?),
         (Rotate(r), Rotate(q)) => Rotate(r + q),
         (Rotate3d(x, y, z, r), Rotate3d(u, v, w, q)) if (x, y, z) == (u, v, w) => Rotate3d(*x, *y, *z, r + q),
         (Skew(x, y), Skew(u, v)) => Skew(x + u, y + v),
@@ -4221,7 +4879,7 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
 /// compose).
 fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
     if let (Prop::Translate | Prop::Rotate | Prop::Scale, Val::T(a), Val::T(b)) = (p, under, v) {
-        if let Some(op) = compose_individual(p, a.first(), b.first()) {
+        if let Some(op) = compose_individual(p, a.first(), b.first(), accumulate) {
             return Val::T(op.into_iter().collect());
         }
         return v.clone();
@@ -4230,7 +4888,7 @@ fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
 }
 
 /// One individual transform function added to another (`None` = `none`).
-fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>) -> Option<Option<TransformOp>> {
+fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>, accumulate: bool) -> Option<Option<TransformOp>> {
     let (Some(a), Some(b)) = (a, b) else { return Some(a.or(b).cloned()) };
     Some(Some(match p {
         Prop::Translate => {
@@ -4250,7 +4908,9 @@ fn compose_individual(p: Prop, a: Option<&TransformOp>, b: Option<&TransformOp>)
                 _ => None,
             };
             let ((x1, y1, z1, d1), (x2, y2, z2, d2)) = (parts(a)?, parts(b)?);
-            if d1 || d2 { TransformOp::Scale3d(x1 * x2, y1 * y2, z1 * z2) } else { TransformOp::Scale(x1 * x2, y1 * y2) }
+            // (Accumulation adds the factors' distances from one.)
+            let f = |p: f32, q: f32| if accumulate { p + q - 1.0 } else { p * q };
+            if d1 || d2 { TransformOp::Scale3d(f(x1, x2), f(y1, y2), f(z1, z2)) } else { TransformOp::Scale(f(x1, x2), f(y1, y2)) }
         }
         _ => {
             let parts = |t: &TransformOp| match *t {
@@ -4431,18 +5091,47 @@ fn add_values(under: &Val, v: &Val) -> Val {
 
 /// Keyframe easing, extrapolating cubic Béziers linearly outside [0, 1]
 /// (the timing function's output may overshoot).
-fn ease_ext(e: &Easing, x: f32) -> f32 {
+fn ease_ext(e: &Easing, x: f32, before: bool) -> f32 {
+    if let Easing::Steps(n, start, extra) = *e {
+        // CSS Easing 1 §2.2.1: the step function on unclamped input, with
+        // the before flag selecting the left limit at a jump.
+        let jumps = (n as i64 + extra as i64).max(1) as f32;
+        let scaled = x * n as f32;
+        let mut step = scaled.floor();
+        if start {
+            step += 1.0;
+        }
+        if before && scaled.fract() == 0.0 {
+            step -= 1.0;
+        }
+        if x >= 0.0 && step < 0.0 {
+            step = 0.0;
+        }
+        if x <= 1.0 && step > jumps {
+            step = jumps;
+        }
+        return step / jumps;
+    }
     if (0.0..=1.0).contains(&x) {
         return ease(e, x);
     }
-    match e {
-        Easing::Steps(..) => ease(e, x),
-        _ => x,
-    }
+    x
 }
 
 /// Values of a script keyframe effect at (eased) iteration `progress`
 /// over the underlying style `under` (Web Animations §5.3).
+/// An `opacity` keyframe value as written: a number or a percentage, not
+/// clamped.
+fn unclamped_opacity(text: &str) -> Option<f32> {
+    let t = text.trim();
+    let (digits, scale) = match t.strip_suffix('%') {
+        Some(d) => (d, 0.01),
+        None => (t, 1.0),
+    };
+    let x: f32 = digits.trim().parse().ok()?;
+    x.is_finite().then_some(x * scale)
+}
+
 /// `v` accumulated `n` times onto itself (by doubling); `None` for `n = 0`.
 fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
     let mut out: Option<Val> = None;
@@ -4466,7 +5155,7 @@ fn accumulate_times(v: &Val, mut n: u64) -> Option<Val> {
 /// current iteration when the iteration composite is `accumulate` (else
 /// 0): the final keyframe's value accumulates that many times onto each
 /// keyframe value.
-fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, iterations: u64) -> Vec<(Prop, Val)> {
+fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Composite, under: &ComputedStyle, raw: &[(Prop, Val)], iterations: u64, before: bool) -> Vec<(Prop, Val)> {
     let p = progress as f32;
     let mut props: Vec<Prop> = Vec::new();
     for f in frames {
@@ -4478,7 +5167,7 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
     }
     let mut out = Vec::with_capacity(props.len());
     for pr in props {
-        let underlying = get(under, pr);
+        let underlying = raw.iter().find(|(q, _)| *q == pr).map(|(_, v)| v.clone()).unwrap_or_else(|| get(under, pr));
         // Property-specific keyframes, composited with the underlying value;
         // neutral keyframes at 0 / 1 where missing.
         let mut ks: Vec<(f32, &Easing, Val)> = Vec::new();
@@ -4508,13 +5197,16 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         if ks.is_empty() {
             continue;
         }
-        if ks[0].0 != 0.0 {
+        // (A first keyframe before 0 or a last one after 1 comes from a
+        // timeline range offset: nothing is added outside the keyframes.)
+        if ks[0].0 > 0.0 {
             ks.insert(0, (0.0, &Easing::Linear, underlying.clone()));
         }
-        if ks[ks.len() - 1].0 != 1.0 {
+        if ks[ks.len() - 1].0 < 1.0 {
             ks.push((1.0, &Easing::Linear, underlying.clone()));
         }
         let n = ks.len();
+        let (lo, hi) = (ks[0].0, ks[n - 1].0);
         let value = if p < 0.0 && ks.iter().filter(|k| k.0 == 0.0).count() > 1 {
             ks[0].2.clone()
         } else if p >= 1.0 && ks.iter().filter(|k| k.0 == 1.0).count() > 1 {
@@ -4522,18 +5214,18 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
         } else if n == 1 {
             ks[0].2.clone()
         } else {
-            let i = if p < 0.0 {
+            let i = if p < 0.0 && lo >= 0.0 {
                 0
-            } else if p >= 1.0 {
+            } else if p >= 1.0 && hi <= 1.0 {
                 n - 2
             } else {
-                ks.iter().rposition(|k| k.0 <= p && k.0 < 1.0).unwrap_or(0).min(n - 2)
+                ks.iter().rposition(|k| k.0 <= p && k.0 < hi.max(1.0)).unwrap_or(0).min(n - 2)
             };
             let (o0, e0, v0) = &ks[i];
             let (o1, _, v1) = &ks[i + 1];
             let span = o1 - o0;
             let t = if span.abs() < 1e-9 { 0.0 } else { (p - o0) / span };
-            interpolate(v0, v1, ease_ext(e0, t))
+            interpolate(v0, v1, ease_ext(e0, t, before))
         };
         out.push((pr, value));
     }
@@ -4541,6 +5233,33 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
 }
 
 /// Can `a` and `b` be interpolated (not just swapped at 50%)?
+/// The offset of a `vertical-align` that interpolates as a length
+/// (`baseline` is `0px`).
+fn vertical_align_px(v: &rabbithole_style::VerticalAlign) -> Option<f32> {
+    match v {
+        rabbithole_style::VerticalAlign::Baseline => Some(0.0),
+        rabbithole_style::VerticalAlign::Length(x) => Some(*x),
+        _ => None,
+    }
+}
+
+/// Whether `p` is a color property whose computed value is `currentcolor`
+/// (which computes to itself, so it does not change with `color`).
+fn is_current_color(s: &ComputedStyle, p: Prop) -> bool {
+    use rabbithole_style::GapEntry;
+    let all_current = |list: &[GapEntry<Option<Color>>]| list.iter().all(|e| matches!(e, GapEntry::One(None)));
+    match p {
+        Prop::BorderTopColor | Prop::BorderRightColor | Prop::BorderBottomColor | Prop::BorderLeftColor => {
+            let e = &s.border_color_is_current;
+            [e.top, e.right, e.bottom, e.left][border_side(p)]
+        }
+        Prop::OutlineColor => s.outline_color.is_none(),
+        Prop::ColumnRuleColor => all_current(&rabbithole_style::props::gaps::column_lists(s).2),
+        Prop::RowRuleColor => rabbithole_style::props::gaps::row_color(s).is_none_or(all_current),
+        _ => false,
+    }
+}
+
 fn interpolable(a: &Val, b: &Val) -> bool {
     match (a, b) {
         // (`visibility` interpolates when one end is visible; `hidden` and
@@ -4557,7 +5276,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && lerp_ray(x, y, 0.5).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(_))) => true,
+        (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
         (Val::Ins(x, _), Val::Ins(y, _)) => lerp_pair(x, y, 0.5).is_some(),
@@ -4898,11 +5617,50 @@ mod tests {
     }
 
     #[test]
+    fn step_easing_uses_the_before_flag_and_unclamped_input() {
+        let start = Easing::Steps(1, true, 0);
+        // The left limit at a jump with the before flag, the right one without.
+        assert_eq!(ease_ext(&start, 0.0, false), 1.0);
+        assert_eq!(ease_ext(&start, 0.0, true), 0.0);
+        // Below zero the output is not clamped to the first step's value.
+        assert_eq!(ease_ext(&start, -2.0, false), -1.0);
+        let end = Easing::Steps(1, false, 0);
+        assert_eq!(ease_ext(&end, 1.0, true), 0.0);
+        assert_eq!(ease_ext(&end, 1.0, false), 1.0);
+    }
+
+    #[test]
+    fn matrices_accumulate_by_decomposition() {
+        // rotate(90deg) onto translateX(100px): translations add, angles add.
+        let rot = [TransformOp::Rotate(std::f32::consts::FRAC_PI_2)];
+        let tr = [TransformOp::Translate(Length::Px(100.0), Length::Px(0.0))];
+        let Val::T(out) = accumulate_values(&Val::T(rot.to_vec()), &Val::T(tr.to_vec())) else { panic!() };
+        let m = matrix_of(&out).unwrap();
+        for (got, want) in m.iter().zip([0.0, 1.0, -1.0, 0.0, 100.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+        // A singular matrix cannot be decomposed: the effect value wins.
+        let singular = [TransformOp::Matrix([1.0, 1.0, 0.0, 0.0, 0.0, 100.0])];
+        let invertible = [TransformOp::Matrix([-1.0, 0.0, 0.0, -1.0, 200.0, 0.0])];
+        let Val::T(out) = accumulate_values(&Val::T(invertible.to_vec()), &Val::T(singular.to_vec())) else { panic!() };
+        assert_eq!(matrix_of(&out).unwrap(), [1.0, 1.0, 0.0, 0.0, 0.0, 100.0]);
+        assert!(lerp_transforms(&invertible, &singular, 0.5).is_none());
+    }
+
+    #[test]
+    fn shadows_accumulate_pairwise() {
+        let sh = |x: f32, c: u8| rabbithole_style::Shadow { x, y: x, blur: x, spread: 0.0, color: Color { r: c, g: c, b: c, a: 255 }, inset: false, wide: false };
+        let out = accumulate_shadows(&[sh(10.0, 100)], &[sh(5.0, 20)]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].x, out[0].blur, out[0].color.r), (15.0, 15.0, 120));
+    }
+
+    #[test]
     fn script_keyframe_intervals_and_composite() {
         let base = ComputedStyle::initial();
         let kf = |offset: f32, v: f32, easing: Easing, composite: Option<Composite>| ScriptKeyframe { offset, easing, composite, values: vec![(Prop::Opacity, Val::F(v))] };
         let frames = vec![kf(0.0, 0.0, Easing::Linear, None), kf(0.5, 1.0, Easing::Steps(1, false, 0), None), kf(1.0, 0.0, Easing::Linear, None)];
-        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, 0)[0].1.clone();
+        let at = |p: f64, c: Composite| script_effect_values(&frames, p, c, &base, &[], 0, false)[0].1.clone();
         assert_eq!(at(0.25, Composite::Replace), Val::F(0.5));
         // steps(1) on the second interval holds its start value.
         assert_eq!(at(0.75, Composite::Replace), Val::F(1.0));
@@ -4913,6 +5671,6 @@ mod tests {
         assert_eq!(at(0.25, Composite::Add), Val::F(1.5));
         // A missing 0% keyframe takes the underlying value.
         let single = vec![kf(1.0, 0.0, Easing::Linear, None)];
-        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, 0)[0].1, Val::F(0.5));
+        assert_eq!(script_effect_values(&single, 0.5, Composite::Replace, &base, &[], 0, false)[0].1, Val::F(0.5));
     }
 }
