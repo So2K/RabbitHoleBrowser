@@ -759,6 +759,9 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             // (A container's own extent uses columns too.)
             let bt = bottom + off;
             if bt > g.y0 + EPS {
+                // In-flow blocks with a definite size occupy space even
+                // without line boxes. A forced break after one must fire.
+                placed = true;
                 used = used.max(g.col(bt - EPS) + 1);
             }
         }

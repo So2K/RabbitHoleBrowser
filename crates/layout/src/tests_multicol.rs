@@ -214,3 +214,12 @@ fn table_rows_of_several_cells_stay_whole() {
     let tree = fx.layout();
     assert!(fx.pieces(&tree, "t").is_empty(), "{}", tree.dump());
 }
+
+#[test]
+fn a_box_with_height_supplies_a_break_before_its_next_sibling() {
+    let fx = Fx::new(r#"<div style="columns:2; column-gap:10px; width:210px; height:200px; column-fill:auto">
+        <div style="height:70px"></div><div id=next style="break-before:column; height:20px"></div>
+        </div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(110.0, 0.0, 100.0, 20.0));
+}
