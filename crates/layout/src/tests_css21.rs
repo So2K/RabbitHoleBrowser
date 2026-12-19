@@ -990,3 +990,79 @@ fn percentage_padding_of_zero_width_does_not_stop_margin_collapsing() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "b").y, 40.0, t);
 }
+
+#[test]
+fn fixed_table_calc_widths_are_auto_and_excess_skips_percentages() {
+    // A `calc()` column width counts as auto in a fixed table.
+    let fx = Fx::new(
+        "<table style='width:200px;table-layout:fixed;border-spacing:0'><col style='width:calc(20% + 80px)'><tr><td id=a></td><td id=b></td></tr></table>",
+        &format!("{RESET} td {{ padding: 0 }} table {{ box-sizing: content-box }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 100.0, t);
+    assert_px!(fx.rect(&t, "b").w, 100.0, t);
+    // Excess width goes to the non-percentage columns only.
+    let fx = Fx::new(
+        "<table style='width:300px;table-layout:fixed;border-spacing:0'><tr><td id=a style='width:20px'></td><td id=b style='width:10px'></td><td id=c style='width:10%'></td></tr></table>",
+        &format!("{RESET} td {{ padding: 0 }} table {{ box-sizing: content-box }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 180.0, t);
+    assert_px!(fx.rect(&t, "b").w, 90.0, t);
+    assert_px!(fx.rect(&t, "c").w, 30.0, t);
+}
+
+#[test]
+fn max_height_cannot_shrink_a_table_under_its_contents() {
+    let fx = Fx::new(
+        "<table id=t style='max-height:0;border-spacing:0'><tr><td style='padding:0'><div style='width:5px;height:5px'></div></td></tr></table>",
+        &format!("{RESET} table {{ box-sizing: content-box }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "t").h, 5.0, t);
+}
+
+#[test]
+fn th_is_centred_unless_the_parent_aligns_otherwise() {
+    let fx = Fx::new(
+        "<table><tr id=r1><th id=a>A</th></tr></table><table style='text-align:end'><tr><th id=b>A</th></tr></table><table style='text-align:left'><tr><th id=c>A</th></tr></table><table><tr><th id=d style='text-align:inherit'>A</th></tr></table>",
+        RESET,
+    );
+    let al = |id: &str| fx.styles.get(fx.doc.element_by_id(id).unwrap()).unwrap().text_align;
+    use rabbithole_style::TextAlign;
+    assert_eq!(al("a"), TextAlign::Center);
+    assert_eq!(al("b"), TextAlign::End);
+    assert_eq!(al("c"), TextAlign::Left);
+    assert_eq!(al("d"), TextAlign::Start);
+}
+
+#[test]
+fn a_cell_width_is_not_its_minimum_content_width() {
+    let css = format!("{RESET} td {{ padding: 0 }} table {{ border-spacing: 0 }}");
+    // The table is squeezed to its minimum: the cell shrinks to its contents.
+    let fx = Fx::new("<table style='width:1px'><tr><td id=a style='width:50px'><div style='width:10px'></div></td></tr></table>", &css);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 10.0, t);
+    // Contents wider than the width win; the cell is as wide as they are.
+    let fx = Fx::new("<table><tr><td id=a style='width:200px'><div style='width:50px'></div><div style='width:250px'></div></td></tr></table>", &css);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 250.0, t);
+    // With room, the width is honoured.
+    let fx = Fx::new("<table><tr><td id=a style='width:200px'><div style='width:50px'></div></td></tr></table>", &css);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 200.0, t);
+}
+
+#[test]
+fn quirks_cell_height_includes_padding_and_border() {
+    let cell = "<table style='border-spacing:0'><tr><td id=a style='height:100px;padding:20px;box-sizing:content-box;width:50px'></td></tr></table>";
+    // Standards mode: a content-box height.
+    let fx = Fx::new(&format!("<!DOCTYPE html>{cell}"), RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").h, 140.0, t);
+    // Quirks mode (no doctype): the border box's height; the width is not.
+    let fx = Fx::new(cell, RESET);
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").h, 100.0, t);
+    assert_px!(fx.rect(&t, "a").w, 90.0, t);
+}

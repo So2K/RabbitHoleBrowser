@@ -1951,7 +1951,7 @@ fn zero_column_rows_have_no_collapsed_border() {
 
 #[test]
 fn table_cell_vertical_alignment_uses_content_inside_a_declared_block_size() {
-    let markup = "<table><tr><td class=top><div></div></td><td class=middle><div></div></td>\
+    let markup = "<!DOCTYPE html><table><tr><td class=top><div></div></td><td class=middle><div></div></td>\
                   <td class=bottom><div></div></td></tr></table>";
     for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
         let fx = Fixture::new(markup, &format!(
@@ -2145,7 +2145,8 @@ fn empty_table_row_groups_keep_their_height_and_position() {
 fn fixed_table_intrinsic_floor_uses_column_declarations() {
     let html = "<div><table><tr><td style='width:50px'></td>\
                 <td><div style='width:100px'></div></td></tr></table></div>";
-    for (width, expected) in [("10px", 50.0), ("auto", 150.0), ("max-content", 150.0)] {
+    // (An `auto` table squeezed to its minimum: a cell's width is not its minimum content.)
+    for (width, expected) in [("10px", 50.0), ("auto", 100.0), ("max-content", 150.0)] {
         let css = format!(
             "body > div {{ width: 0 }} table {{ table-layout: fixed; width: {width}; border-spacing: 0 }} \
              td {{ padding: 0 }}"
@@ -2346,7 +2347,7 @@ fn captions_follow_the_projected_table_width() {
 #[test]
 fn collapsed_border_row_projection_retains_metrics_but_changes_the_shared_paint() {
     let fx = Fixture::new(
-        "<table><tr><td class=before></td></tr><tr class=removed><td></td></tr><tr><td class=after></td></tr></table>",
+        "<!DOCTYPE html><table><tr><td class=before></td></tr><tr class=removed><td></td></tr><tr><td class=after></td></tr></table>",
         "body { margin: 0 } table { border-collapse: collapse } td { width: 30px; height: 20px; padding: 0 } \
          .before { border-bottom: 4px solid red } .removed { visibility: collapse } \
          .removed td { border-top: 10px solid orange; border-bottom: 10px solid orange } \
@@ -2413,7 +2414,7 @@ fn collapsed_table_borders_paint_after_block_backgrounds_before_inline_content()
 #[test]
 fn collapsed_borders_extend_into_empty_rows_without_changing_their_size() {
     let fx = Fixture::new(
-        "<table><tr><td></td><td></td></tr><tr class=gap></tr>\
+        "<!DOCTYPE html><table><tr><td></td><td></td></tr><tr class=gap></tr>\
          <tr><td></td><td></td></tr></table>",
         "body { margin: 0 } table { border-collapse: collapse } \
          td { width: 10px; height: 10px; padding: 0; background: green; border: 10px solid black } \
