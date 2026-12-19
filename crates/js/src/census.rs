@@ -356,6 +356,7 @@ struct Shared {
     regex: HashSet<usize>,
     natives_data: HashSet<usize>,
     codes: HashSet<usize>,
+    code_tables: HashSet<usize>,
     srcs: HashSet<usize>,
     scope_views: HashSet<usize>,
 }
@@ -374,6 +375,10 @@ fn visit_code(code: &Rc<FunctionCode>, c: &mut HeapCensus, st: &mut Strings, sh:
         let cons = f.constants.capacity() * size_of::<Value>();
         let ic = std::mem::size_of_val(&*f.ics) + std::mem::size_of_val(&*f.call_ics) + std::mem::size_of_val(&*f.ic_keys);
         let mut misc = header;
+        // A group of lazy stubs and their copies can share one empty table set.
+        if sh.code_tables.insert(Rc::as_ptr(&f.tables) as usize) {
+            misc += size_of::<crate::bytecode::FunctionTables>() + 2 * size_of::<usize>();
+        }
         misc += f.functions.capacity() * size_of::<Rc<FunctionCode>>();
         misc += f.handlers.capacity() * size_of::<crate::bytecode::Handler>();
         misc += (f.reg_names.capacity() + f.slot_names.capacity()) * size_of::<JsStr>();

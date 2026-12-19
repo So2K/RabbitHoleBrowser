@@ -54,7 +54,7 @@ pub enum Op {
     /// or global object): strict `x = v` resolves `x` before `v` runs.
     HasGlobal(u32),
     /// GlobalDeclarationInstantiation's checks for the script's
-    /// declarations (`FunctionCode::global_decls`), before any is made.
+    /// declarations (`FunctionTables::global_decls`), before any is made.
     GlobalDeclCheck,
     DeclareGlobalVar(u32),
     DeclareGlobalFunction(u32),
@@ -62,7 +62,7 @@ pub enum Op {
     DeclareGlobalLex(u32, bool),
     InitGlobalLex(u32),
     /// Push a new declarative scope with n slots; second operand indexes
-    /// `FunctionCode::block_names` (for error messages).
+    /// `FunctionTables::block_names` (for error messages).
     PushScope(u16, u16),
     PopScope,
     /// Replace the current scope with a copy (per-iteration bindings).
@@ -564,16 +564,49 @@ pub struct CodeFlags {
     pub args_direct: bool,
 }
 
+/// Tables that only exist for compiled code. Lazy functions share an
+/// empty set. Keep the interpreter's hot fields and all JIT offsets on
+/// `FunctionCode` itself.
+#[derive(Debug, Default)]
+pub struct FunctionTables {
+    /// Source position of each op (parallel to `ops`).
+    pub positions: Vec<Pos>,
+    pub functions: Vec<Rc<FunctionCode>>,
+    pub handlers: Vec<Handler>,
+    /// Name of each register (TDZ error messages).
+    pub reg_names: Vec<JsStr>,
+    /// A script's top-level declarations (see `Op::GlobalDeclCheck`).
+    pub global_decls: Option<Box<GlobalDecls>>,
+    /// Names of each slot (debugging).
+    pub slot_names: Vec<JsStr>,
+    /// Slot names of each block scope pushed by `PushScope`.
+    pub block_names: Vec<Rc<Vec<JsStr>>>,
+    /// Template literal sites: (cooked strings, raw strings)
+    pub templates: Vec<(Vec<Option<JsStr>>, Vec<JsStr>)>,
+    /// Operand stack depth before each instruction: stack instructions
+    /// find their operands at slot `nregs + depth - 1` downwards.
+    pub depths: Vec<u16>,
+    /// Direct `eval` call sites (see `Op::EvalSite`).
+    pub eval_sites: Vec<Rc<crate::compiler::EvalSite>>,
+}
+
+/// Preserve read-only field access for bytecode consumers. A compiled
+/// function is a separate allocation and never changes a lazy stub.
+impl std::ops::Deref for FunctionCode {
+    type Target = FunctionTables;
+    #[inline]
+    fn deref(&self) -> &FunctionTables {
+        &self.tables
+    }
+}
+
 /// Compiled function.
 #[derive(Debug)]
 pub struct FunctionCode {
+    pub(crate) tables: Rc<FunctionTables>,
     pub name: JsStr,
     pub ops: Vec<Op>,
-    /// Source position of each op (parallel to `ops`).
-    pub positions: Vec<Pos>,
     pub constants: Vec<Value>,
-    pub functions: Vec<Rc<FunctionCode>>,
-    pub handlers: Vec<Handler>,
     /// Number of formal parameters (for `length`).
     pub param_count: u32,
     /// Slots in the function's own scope object (0: no scope object is
@@ -581,8 +614,6 @@ pub struct FunctionCode {
     pub scope_slots: u32,
     /// Frame registers (non-captured locals and temporaries).
     pub nregs: u32,
-    /// Name of each register (TDZ error messages).
-    pub reg_names: Vec<JsStr>,
     /// Location of each positional parameter, in order.
     pub param_locs: Vec<VarLoc>,
     /// Sloppy functions with a simple parameter list that use `arguments`:
@@ -590,8 +621,6 @@ pub struct FunctionCode {
     /// later in the list). Parameters an arguments object may map live in
     /// the function scope (`VarLoc::Slot`).
     pub arg_map: Option<Box<[Option<VarLoc>]>>,
-    /// A script's top-level declarations (see `Op::GlobalDeclCheck`).
-    pub global_decls: Option<Box<GlobalDecls>>,
     /// Derived constructors whose arrows or eval code use `this` or call
     /// `super()`: the function-scope slot of the `this` binding (the
     /// frame's `this` is synchronised from it when constructing returns).
@@ -606,12 +635,6 @@ pub struct FunctionCode {
     /// What the call fast paths need to know, decided once when the
     /// function is compiled (`CALL_*` bits; 0 for lazy code).
     pub call_flags: u8,
-    /// Names of each slot (debugging).
-    pub slot_names: Vec<JsStr>,
-    /// Slot names of each block scope pushed by `PushScope`.
-    pub block_names: Vec<Rc<Vec<JsStr>>>,
-    /// Template literal sites: (cooked strings, raw strings)
-    pub templates: Vec<(Vec<Option<JsStr>>, Vec<JsStr>)>,
     /// Source text for `Function.prototype.toString`.
     pub source: Option<std::sync::Arc<str>>,
     /// Byte range of this function's text in `source`.
@@ -632,9 +655,6 @@ pub struct FunctionCode {
     /// Key constant of each inline cache (register-form instructions
     /// carry only the cache index).
     pub ic_keys: Box<[u32]>,
-    /// Operand stack depth before each instruction: stack instructions
-    /// find their operands at slot `nregs + depth - 1` downwards.
-    pub depths: Vec<u16>,
     /// Maximum operand stack depth (frames have `nregs + max_depth` slots).
     pub max_depth: u32,
     /// Set for a function not compiled yet (see `compiler::compile_lazy`);
@@ -652,8 +672,6 @@ pub struct FunctionCode {
     pub origin: std::cell::OnceCell<Rc<FunctionCode>>,
     /// Baseline compiler state (hotness counter, native code).
     pub jit: JitSlot,
-    /// Direct `eval` call sites (see `Op::EvalSite`).
-    pub eval_sites: Vec<Rc<crate::compiler::EvalSite>>,
     /// Index of the realm the code was compiled for (see
     /// `Realm::current_realm`): its frames run in that realm.
     pub realm: std::cell::Cell<u16>,
@@ -758,39 +776,45 @@ impl FunctionCode {
         let c = &**code;
         let lazy = c.lazy.as_ref().map(|l| Box::new(l.shared_with(code)));
         Rc::new(FunctionCode {
+            tables: if c.lazy.is_some() {
+                c.tables.clone()
+            } else {
+                Rc::new(FunctionTables {
+                    positions: c.positions.clone(),
+                    functions: c.functions.iter().map(|f| FunctionCode::fresh_copy_in(f, filename)).collect(),
+                    handlers: c.handlers.clone(),
+                    reg_names: c.reg_names.clone(),
+                    global_decls: c.global_decls.clone(),
+                    slot_names: c.slot_names.clone(),
+                    block_names: c.block_names.clone(),
+                    templates: c.templates.clone(),
+                    depths: c.depths.clone(),
+                    eval_sites: c.eval_sites.clone(),
+                })
+            },
             name: c.name.clone(),
             ops: c.ops.clone(),
-            positions: c.positions.clone(),
             constants: c.constants.clone(),
-            functions: c.functions.iter().map(|f| FunctionCode::fresh_copy_in(f, filename)).collect(),
-            handlers: c.handlers.clone(),
             param_count: c.param_count,
             scope_slots: c.scope_slots,
             nregs: c.nregs,
-            reg_names: c.reg_names.clone(),
             param_locs: c.param_locs.clone(),
             arg_map: c.arg_map.clone(),
-            global_decls: c.global_decls.clone(),
             this_slot: c.this_slot,
             rest_loc: c.rest_loc,
             arguments_loc: c.arguments_loc,
             self_loc: c.self_loc,
             flags: c.flags,
             call_flags: c.call_flags,
-            slot_names: c.slot_names.clone(),
-            block_names: c.block_names.clone(),
-            templates: c.templates.clone(),
             ics: (0..c.ics.len()).map(|_| std::cell::Cell::new(PropIc::default())).collect(),
             call_ics: (0..c.call_ics.len()).map(|_| std::cell::Cell::new(CallIc::default())).collect(),
             ic_keys: c.ic_keys.clone(),
-            depths: c.depths.clone(),
             max_depth: c.max_depth,
             lazy,
             compiled: Default::default(),
             shared_code: Default::default(),
             origin: Default::default(),
             jit: Default::default(),
-            eval_sites: c.eval_sites.clone(),
             source: c.source.clone(),
             source_span: c.source_span,
             filename: filename.clone(),

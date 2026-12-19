@@ -50,6 +50,40 @@ fn logs(src: &str) -> String {
 }
 
 #[test]
+fn lazy_siblings_and_their_copies_share_only_empty_function_tables() {
+    use crate::bytecode::FunctionCode;
+    use std::rc::Rc;
+    let mut realm = Realm::new();
+    let script = realm.compile(
+        "function first(x) { return () => x + 1; } function second(x) { return x * 2; }",
+        "siblings.js", false,
+    ).unwrap();
+    let copy = FunctionCode::fresh_copy(&script);
+    assert_eq!(script.functions.len(), 2);
+    assert!(!Rc::ptr_eq(&script.tables, &copy.tables));
+    let (a, b) = (&script.functions[0], &script.functions[1]);
+    let other = &copy.functions[0];
+    assert!(!Rc::ptr_eq(a, other));
+    assert_ne!(a.filename.as_ptr(), other.filename.as_ptr());
+    if std::env::var_os("RH_EAGER_COMPILE").is_some() {
+        assert!(!Rc::ptr_eq(&a.tables, &b.tables));
+        assert!(!Rc::ptr_eq(&a.tables, &other.tables));
+        return;
+    }
+    assert!(a.lazy.is_some() && b.lazy.is_some());
+    assert!(Rc::ptr_eq(&a.tables, &b.tables));
+    assert!(Rc::ptr_eq(&a.tables, &other.tables));
+    let built = crate::compiler::compile_lazy(a).unwrap();
+    let copied = crate::compiler::compile_lazy(other).unwrap();
+    assert!(!Rc::ptr_eq(&built.tables, &copied.tables));
+    assert!(!built.positions.is_empty());
+    assert_eq!(built.positions.len(), built.ops.len());
+    assert_eq!(copied.positions.len(), built.positions.len());
+    assert!(a.positions.is_empty() && b.positions.is_empty() && other.positions.is_empty());
+    assert!(a.functions.is_empty() && b.functions.is_empty() && other.functions.is_empty());
+}
+
+#[test]
 fn arithmetic_and_coercion() {
     eq("1 + 2", "3");
     eq("'5' * '2'", "10");

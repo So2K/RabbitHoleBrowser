@@ -13,7 +13,7 @@
 //! destination (`x = a + b` is one `AddRR`), and compare-and-branch pairs
 //! are fused. Instructions without a register form run as stack
 //! instructions whose operands sit at the statically known depth
-//! (`FunctionCode::depths`).
+//! (`FunctionTables::depths`).
 //!
 //! Invariants of the virtual stack (entry `i` is at depth `i`):
 //! * `Slot` entries hold their value in their own slot `nregs + i`;

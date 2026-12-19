@@ -7,7 +7,7 @@
 //! continue / fall-through) plus a catch-all handler that rethrows.
 
 use crate::ast::*;
-use crate::bytecode::{CodeFlags, FunctionCode, Handler, Op, VarLoc};
+use crate::bytecode::{CodeFlags, FunctionCode, FunctionTables, Handler, Op, VarLoc};
 use crate::captures::CaptureMap;
 use crate::value::{FxBuild, JsStr, Value};
 use std::collections::HashMap;
@@ -382,6 +382,8 @@ impl FnState {
 }
 
 pub struct Compiler {
+    /// Allocated once if this compilation creates any lazy functions.
+    empty_tables: std::cell::OnceCell<Rc<FunctionTables>>,
     /// Track the script completion value (`eval` results).
     completion: bool,
     fns: Vec<FnState>,
@@ -533,6 +535,7 @@ pub fn compile_lazy(code: &FunctionCode) -> CResult<Rc<FunctionCode>> {
     }
     let func = lz.function(code)?;
     let mut c = Compiler {
+        empty_tables: Default::default(),
         completion: false,
         fns: Vec::new(),
         filename: lz.filename.clone(),
@@ -578,6 +581,7 @@ pub fn compile_program(program: &Program, filename: &str, source: &str) -> CResu
 /// result of `eval`) is not tracked and the script evaluates to undefined.
 pub fn compile_program_with(program: &Program, filename: &str, source: &str, completion: bool) -> CResult<Rc<FunctionCode>> {
     let mut c = Compiler {
+        empty_tables: Default::default(),
         completion,
         fns: Vec::new(),
         filename: Rc::from(filename),
@@ -601,7 +605,9 @@ pub fn compile_program_with(program: &Program, filename: &str, source: &str, com
 /// Console-only lexical environment with persistent script vars/functions.
 /// The async wrapper retains completion rules without rewriting source text.
 pub(crate) fn compile_console(program: &Program, source: &str, asynchronous: bool) -> CResult<Rc<FunctionCode>> {
-    let mut c = Compiler { completion: true, fns: Vec::new(), filename: Rc::from("console"),
+    let mut c = Compiler {
+        empty_tables: Default::default(),
+        completion: true, fns: Vec::new(), filename: Rc::from("console"),
         source: crate::srcshare::share(source), pending_tweak: None, chain_stack: Vec::new(), loose_chain_exits: Vec::new(),
         module: None, captures: crate::captures::analyze_program(&program.body), internal_error: None,
         outer: None, eager_root: std::ptr::null(), lazy: lazy_enabled(), outer_ctx: Default::default() };
@@ -640,6 +646,7 @@ pub fn compile_eval(program: &Program, site: &EvalSite, source: &str) -> CResult
     let strict = site.strict || program.strict;
     let filename: Rc<str> = Rc::from("eval");
     let mut c = Compiler {
+        empty_tables: Default::default(),
         completion: true,
         fns: Vec::new(),
         filename: filename.clone(),
@@ -684,6 +691,7 @@ pub fn compile_eval(program: &Program, site: &EvalSite, source: &str) -> CResult
 /// recorded on every function so `import.meta` can find its module.
 pub fn compile_module(program: &Program, filename: &str, source: &str, module_id: u32) -> CResult<CompiledModule> {
     let mut c = Compiler {
+        empty_tables: Default::default(),
         fns: Vec::new(),
         filename: Rc::from(filename),
         source: crate::srcshare::share(source),
@@ -1043,39 +1051,30 @@ impl Compiler {
             outer_ctx: self.function_ctx(),
         };
         let code = FunctionCode {
+            tables: self.empty_tables.get_or_init(Rc::default).clone(),
             name: JsStr::from_source(&fname),
             ops: Vec::new(),
-            positions: Vec::new(),
             constants: Vec::new(),
-            functions: Vec::new(),
-            handlers: Vec::new(),
             param_count,
             scope_slots: 0,
             nregs: 0,
-            reg_names: Vec::new(),
             param_locs: Vec::new(),
             arg_map: None,
-            global_decls: None,
             this_slot: None,
             rest_loc: None,
             arguments_loc: None,
             self_loc: None,
             flags,
             call_flags: 0,
-            slot_names: Vec::new(),
-            block_names: Vec::new(),
-            templates: Vec::new(),
             ics: Box::new([]),
             call_ics: Box::new([]),
             ic_keys: Box::new([]),
-            depths: Vec::new(),
             max_depth: 0,
             source: Some(self.source.clone()),
             source_span: (f.span.1 > f.span.0).then_some(f.span),
             filename: self.fs_ref().filename.clone(),
             module: self.module,
             lazy: Some(Box::new(lazy)),
-            eval_sites: Vec::new(),
             compiled: Default::default(),
             shared_code: Default::default(),
             origin: Default::default(),
@@ -5384,38 +5383,40 @@ fn finish(mut fs: FnState, module: Option<u32>) -> FunctionCode {
         }
     }
     let mut code = FunctionCode {
+        tables: Rc::new(FunctionTables {
+            positions: tr.positions,
+            functions: fs.functions,
+            handlers: tr.handlers,
+            reg_names: fs.reg_names,
+            global_decls: fs.global_decls.take(),
+            slot_names,
+            block_names: fs.block_names,
+            templates: fs.templates,
+            eval_sites: std::mem::take(&mut fs.eval_sites),
+            depths: tr.depths,
+        }),
         name: fs.name,
         ops: tr.ops,
-        positions: tr.positions,
         constants: fs.constants,
-        functions: fs.functions,
-        handlers: tr.handlers,
         param_count: fs.param_count,
         scope_slots: scope.slot_count as u32,
         nregs: fs.nregs as u32,
-        reg_names: fs.reg_names,
         param_locs: fs.param_locs.iter().map(|l| l.to_var_loc()).collect(),
         arg_map: fs.arg_map.as_ref().map(|m| m.iter().map(|l| l.map(|l| l.to_var_loc())).collect()),
-        global_decls: fs.global_decls.take(),
         this_slot: fs.this_slot,
         rest_loc: fs.rest_loc.map(|l| l.to_var_loc()),
         arguments_loc: fs.arguments_loc.map(|l| l.to_var_loc()),
         self_loc: fs.self_loc.map(|l| l.to_var_loc()),
         flags: fs.flags,
         call_flags: 0,
-        slot_names,
-        block_names: fs.block_names,
-        templates: fs.templates,
         ics: (0..fs.ic_count).map(|_| std::cell::Cell::new(crate::bytecode::PropIc::default())).collect(),
         call_ics: (0..ncalls).map(|_| std::cell::Cell::new(crate::bytecode::CallIc::default())).collect(),
         lazy: None,
-        eval_sites: std::mem::take(&mut fs.eval_sites),
         compiled: Default::default(),
         shared_code: Default::default(),
         origin: Default::default(),
         jit: Default::default(),
         ic_keys: ic_keys.into(),
-        depths: tr.depths,
         max_depth: tr.max_depth,
         source: fs.source,
         source_span: fs.span,
