@@ -103,7 +103,6 @@ enum Prop {
     ColumnRuleStyle,
     ColumnFill,
     BorderSpacing,
-    TextDecorationInset,
     BorderCollapse,
     EmptyCells,
     CaptionSide,
@@ -555,7 +554,6 @@ const ALL: &[Prop] = &[
     Prop::ColumnRuleStyle,
     Prop::ColumnFill,
     Prop::BorderSpacing,
-    Prop::TextDecorationInset,
     Prop::BorderCollapse,
     Prop::EmptyCells,
     Prop::CaptionSide,
@@ -704,7 +702,6 @@ impl Prop {
             Prop::ColumnRuleStyle => "column-rule-style",
             Prop::ColumnFill => "column-fill",
             Prop::BorderSpacing => "border-spacing",
-            Prop::TextDecorationInset => "text-decoration-inset",
             Prop::BorderCollapse => "border-collapse",
             Prop::EmptyCells => "empty-cells",
             Prop::CaptionSide => "caption-side",
@@ -1272,7 +1269,6 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ColumnFill => Val::Keyword(s.column_fill_auto as u8),
         // (Horizontal and vertical spacing interpolate as a pair.)
         BorderSpacing => Val::Radius((Length::Px(s.border_spacing.0), Length::Px(s.border_spacing.1))),
-        TextDecorationInset => Val::Radius(s.text_decoration_inset),
         BorderCollapse => Val::Keyword(s.border_collapse as u8),
         EmptyCells => Val::Keyword(s.empty_cells_hide as u8),
         CaptionSide => Val::Keyword(s.caption_side_bottom as u8),
@@ -1433,7 +1429,6 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             };
         }
         (ColumnFill, Val::Keyword(k)) => s.column_fill_auto = *k != 0,
-        (TextDecorationInset, Val::Radius(p)) => s.text_decoration_inset = *p,
         (BorderSpacing, Val::Radius((h, v))) => {
             let px = |l: &Length| if let Length::Px(x) = l { x.max(0.0) } else { 0.0 };
             s.border_spacing = (px(h), px(v));
