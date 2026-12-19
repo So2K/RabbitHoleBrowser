@@ -19,6 +19,7 @@ mod tiled;
 mod tiled_layers;
 mod tiled_scrollers;
 pub(crate) mod tiles;
+pub(crate) mod animated;
 mod worker;
 #[cfg(target_os = "android")]
 pub(in crate::gui) use worker::embedded_keyboard_scroll;
@@ -34,6 +35,7 @@ pub(crate) fn disable_tile_transport() {
 
 pub use tile_store::{Delta as TileDelta, TileDamage, TileStore};
 pub use tiles::{LayerInfo, LayerTree, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+pub(crate) use frame::clip_ints;
 pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVideo, VideoLayer};
 
 #[cfg(any(test, target_os = "android"))]
@@ -162,6 +164,13 @@ pub enum ToContent {
     /// an empty clip does not throttle.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     Throttle(bool),
+    /// The UI shows pages through a compositor (the GPU one, `RH_GPU`) that
+    /// moves and fades animated layers by itself: the content thread may
+    /// rasterize an element whose animation changes only its transform and
+    /// opacity once, into a layer of its own, and send
+    /// [`FromContent::LayerProps`] on each tick instead of frames. Off by
+    /// default; off again, the content repaints such elements normally.
+    Compositor(bool),
     /// Load a URL (already checked by the UI: no internal schemes).
     Navigate { request: Request, push_history: bool },
     /// A real top-level proxy command; only its owning context may consume it.
@@ -366,6 +375,9 @@ pub enum FromContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage(rabbithole_engine::RemoteMessage),
     Frame(Frame),
+    /// New compositor properties for the `Animated` layers of frame `seq`
+    /// (layer ids of its tile tree). Nothing else changed since that frame.
+    LayerProps { seq: u64, props: Vec<(u16, tiles::LayerProps)> },
     VideoReady,
     /// A release on the play button of a blocked video was handled by the
     /// page without starting the video: the UI drops its pressed state.

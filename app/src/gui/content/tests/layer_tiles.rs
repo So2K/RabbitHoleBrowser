@@ -218,3 +218,22 @@ fn a_flattened_tile_frame_with_layers_presents_like_the_tile_frame() {
         }
     }
 }
+
+#[test]
+fn layers_over_the_pixel_budget_are_painted_as_bands_with_the_same_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = &[Step::Eval("document.getElementById('t').textContent='changed'")];
+    let bands = run(1580, WRAPPER_PAGE, DEV1, Mode::Bands, steps);
+    // Room for two tiles of pixels: the wrapper holds more.
+    super::super::tiled_layers::set_pixel_limit_test_override(Some(2 * crate::gui::content::tiles::TILE_BYTES));
+    let over = run(1581, WRAPPER_PAGE, DEV1, Mode::Wire, steps);
+    super::super::tiled_layers::set_pixel_limit_test_override(None);
+    for (i, (a, b)) in bands.iter().zip(&over).enumerate() {
+        assert_eq!(a.px, b.px, "step {i}: {}", diff(&a.px, &b.px, DEV1.0));
+        assert_eq!(b.frame.tiles.as_ref().map_or(1, |t| t.tree.layers.len()), 1, "step {i}: no tile layers over the budget");
+        assert!(!b.frame.layers.is_empty(), "step {i}: the layers came as bands");
+    }
+    // Within the budget the same page is tiled layers.
+    let within = run(1582, WRAPPER_PAGE, DEV1, Mode::Wire, steps);
+    assert!(within[0].frame.tiles.as_ref().is_some_and(|t| t.tree.layers.len() > 1));
+}

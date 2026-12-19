@@ -11,6 +11,7 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
+pub(crate) mod gpu;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -302,6 +303,9 @@ pub struct App {
     /// What the window showed last, to present only what changed (`RH_TILES`).
     #[cfg(not(target_os = "android"))]
     pub(crate) present_damage: present_damage::DamageTracker,
+    /// The desktop GPU presenter (`RH_GPU=1`; macOS and Linux).
+    #[cfg(not(target_os = "android"))]
+    pub(crate) gpu_desktop: gpu::desktop::Desktop,
     /// Android: window buffer size last set on `surface`.
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
@@ -429,6 +433,7 @@ impl App {
         let settings = Settings::load(&profile.settings_path());
         // Before anything paints: the tiles switch reads this.
         rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
+        gpu::set_setting(settings.gpu_compositing);
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
@@ -490,6 +495,8 @@ impl App {
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
             present_damage: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            gpu_desktop: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,
             toolbar_cache: Default::default(),
@@ -836,6 +843,7 @@ impl App {
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
+        gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
             "theme" => {
@@ -2438,6 +2446,18 @@ impl App {
                     self.request_redraw();
                 }
             }
+            FromContent::LayerProps { seq, props } => {
+                // Only the properties of animated layers changed: the tiles stay as they are.
+                let damage = self.tabs[idx].frame.as_mut().and_then(|f| f.apply_layer_props(seq, &props));
+                let applied = damage.is_some();
+                if let Some(rects) = damage {
+                    self.tabs[idx].tile_damage.add_rects(rects);
+                }
+                if applied && active {
+                    rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsFrame, 1);
+                    self.request_redraw();
+                }
+            }
             FromContent::Frame(mut frame) => {
                 #[cfg(target_os = "android")]
                 if active && self.tabs[idx].frame.is_none() {
@@ -2466,7 +2486,7 @@ impl App {
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
                             tab.tile_damage.add(&d);
                             // The window's copy of the page: kept for the tab on show, one copy per redraw.
-                            if active && rabbithole_engine::tiles::feature("RETAIN") {
+                            if active && rabbithole_engine::tiles::feature("RETAIN") && !(gpu::enabled() && gpu::ui::tiles_enabled()) {
                                 let timer = scrollstats::start();
                                 let prev = tab.frame.as_mut().and_then(|f| f.tiles.as_mut());
                                 if let Some(t) = frame.tiles.as_mut() {
@@ -3483,7 +3503,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -3558,6 +3578,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.forget_android_window();
         self.cancel_touch();
+        self.sync_compositor(false);
         // The native window goes away when this returns: let the present
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).

@@ -653,7 +653,10 @@ impl TiledBase {
     fn spawn_batch(&mut self, input: &Input, view: &TileView, jobs: Vec<TileJob>, tags: Vec<((i32, i32), bool)>) {
         let items = self.snapshot.get_or_insert_with(|| Arc::new(input.items.to_vec())).clone();
         let index = Arc::clone(self.index.as_ref().expect("index"));
-        let source = Arc::new(OwnedSource::prepare(items, index, *view, input.fonts, &jobs));
+        let mut source = OwnedSource::prepare(items, index, *view, input.fonts, &jobs);
+        // The quicker image scaling of this frame goes with the jobs: pool threads do not see ours.
+        source.fast = rabbithole_engine::layout::paint::fast_images();
+        let source = Arc::new(source);
         let (woken, waker) = (Arc::clone(&self.woken), self.waker.clone());
         let notify: BatchNotify = Arc::new(move || {
             if !woken.swap(true, Ordering::SeqCst) {
@@ -708,7 +711,8 @@ fn raster_jobs(use_pool: bool, index: &ItemIndex, input: &Input, view: &TileView
     // it for a few small parts of tiles (an animation's step).
     let area: u64 = jobs.iter().map(|j| j.rect.w as u64 * j.rect.h as u64).sum();
     if use_pool && pool.threads() > 0 && jobs.len() > 1 && area >= 2 * (TILE_SIZE as u64) * (TILE_SIZE as u64) {
-        let src = TileSource { items: input.items, index: Some(index), view: *view };
+        let fast = rabbithole_engine::layout::paint::fast_images();
+        let src = TileSource { items: input.items, index: Some(index), view: *view, fast: fast.as_ref() };
         let (done, _) = raster_tiles(pool, &src, input.fonts, jobs);
         return done.into_iter().zip(jobs).map(|(d, j)| d.pixels.unwrap_or_else(|_| here(j))).collect();
     }

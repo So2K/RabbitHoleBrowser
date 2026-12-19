@@ -1609,14 +1609,37 @@ fn opaque_cover(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> bool {
         && (rect.x + rect.w) * scale >= w as f32 && (rect.y + rect.h) * scale >= h as f32
 }
 
+/// Images (by `Arc` address) whose drawn size is changing right now.
+pub type FastImageSet = std::sync::Arc<std::collections::HashSet<usize>>;
+
 rabbithole_tls::thread_local! {
-    static FAST_IMAGES: std::cell::RefCell<Option<std::rc::Rc<std::collections::HashSet<usize>>>> = const { std::cell::RefCell::new(None) };
+    static FAST_IMAGES: std::cell::RefCell<Option<FastImageSet>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Images (by `Arc` address) whose drawn size is changing right now: drawn with the quicker
 /// bilinear scaling while the set is installed on this thread (None: exact scaling everywhere).
-pub fn set_fast_images(set: Option<std::rc::Rc<std::collections::HashSet<usize>>>) {
+/// Raster jobs carry the set with them (see `parallel::TileSource::fast`), so every tile of a
+/// frame makes the same choice whatever thread rasters it.
+pub fn set_fast_images(set: Option<FastImageSet>) {
     FAST_IMAGES.with(|f| *f.borrow_mut() = set);
+}
+
+/// The set installed on this thread (what a raster job started here should carry).
+pub fn fast_images() -> Option<FastImageSet> {
+    FAST_IMAGES.with(|f| f.borrow().clone())
+}
+
+/// Run `f` with `set` installed on this thread (None: exact scaling), and put back what was
+/// installed before, also when `f` panics.
+pub fn with_fast_images<R>(set: Option<&FastImageSet>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<FastImageSet>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_fast_images(self.0.take());
+        }
+    }
+    let _restore = Restore(FAST_IMAGES.with(|c| c.replace(set.cloned())));
+    f()
 }
 
 fn image_is_fast(image: &std::sync::Arc<rabbithole_gfx::image::Image>) -> bool {
@@ -1655,7 +1678,7 @@ fn item_profile_on() -> bool {
 /// writer fails once the name ends, so the item's fields are never
 /// formatted: a page with thousands of items and large images costs
 /// seconds to format in full.
-fn item_kind_name(item: &DisplayItem) -> String {
+pub fn item_kind_name(item: &DisplayItem) -> String {
     use std::fmt::Write;
     struct Name(String);
     impl Write for Name {

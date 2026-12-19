@@ -336,16 +336,60 @@ impl Frame {
     /// that does not take tiles is sent). Layers beyond the base are not
     /// part of a tile frame in this phase.
     pub fn flattened(&self) -> Frame {
+        use super::tiles::TileLayerKind;
         let mut f = self.clone();
         if let Some(t) = f.tiles.take() {
             let fill = if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE };
-            f.canvas = Arc::new(t.compose(0, fill.to_u32()));
+            let mut base = t.compose(0, fill.to_u32());
+            // Animated layers have no band form: drawn into the page's pixels
+            // at their current properties (a layer below them would end up above).
+            if t.tree.layers.iter().any(|l| l.kind == super::tiles::TileLayerKind::Animated) {
+                let (w, h) = (base.width, base.height);
+                let mut c = Canvas::from_pixels(w, h, base.data.to_vec());
+                let o = t.tree.layers[0].origin_dev;
+                for (i, l) in t.tree.layers.iter().enumerate().skip(1) {
+                    if let (TileLayerKind::Animated, Some(p)) = (l.kind, &l.props) {
+                        t.blend_animated(i, &mut c, (-o.0 + l.offset_dev.0, -o.1 + l.offset_dev.1), p, (0, 0, w as i32, h as i32));
+                    }
+                }
+                base = Pixels::from_canvas(&mut c);
+            }
+            f.canvas = Arc::new(base);
             // The layers above the page become bands, under the UI's own.
             let mut layers = t.page_layers(self.scroll);
             layers.extend(f.layers.iter().cloned());
             f.layers = layers;
         }
         f
+    }
+
+    /// Give the `Animated` layers of this frame new compositor properties
+    /// (`FromContent::LayerProps`). Returns the page-grid rectangles (device
+    /// px) the change touches, the layers' ink before and after; `None`, and
+    /// nothing changed, when the message is for another frame or names a
+    /// layer that is not animated.
+    pub fn apply_layer_props(&mut self, seq: u64, props: &[(u16, super::tiles::LayerProps)]) -> Option<Vec<(i32, i32, i32, i32)>> {
+        use super::tiles::TileLayerKind;
+        if self.seq != seq {
+            return None;
+        }
+        let t = self.tiles.as_mut()?;
+        let mut tree = (*t.tree).clone();
+        let mut damage = Vec::new();
+        for (id, p) in props {
+            match tree.layers.get_mut(*id as usize) {
+                Some(l) if l.kind == TileLayerKind::Animated && p.valid() => {
+                    if let Some(ink) = t.layer_ink_bounds(*id as usize) {
+                        damage.extend(l.props.iter().map(|old| old.map_bounds(ink)));
+                        damage.push(p.map_bounds(ink));
+                    }
+                    l.props = Some(*p);
+                }
+                _ => return None,
+            }
+        }
+        t.tree = Arc::new(tree);
+        Some(damage)
     }
 
     /// The pixel at (`x`, `y`) of the base layer's window (tests).
@@ -365,7 +409,7 @@ impl Frame {
 
     /// Scale the frame is shown at and where its canvas' top-left corner
     /// lands in the window (device px).
-    fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
+    pub(crate) fn placement(&self, area: Rect, scroll: (f32, f32), scale: f32) -> (f32, f32, f32) {
         #[cfg(target_os = "android")]
         let scroll = if self.hold_scroll { self.scroll } else { scroll };
         // A zoom change is shown at the old scale until the repaint.
@@ -373,6 +417,37 @@ impl Frame {
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
         let y = area.y + ((self.origin.1 - scroll.1) * s).round();
         (s, x, y)
+    }
+
+    /// Where the frame's canvas went in the window at the scroll it was
+    /// painted for, whole device px (the anchor of sticky layers).
+    pub(crate) fn painted_origin(&self, area: Rect, s: f32) -> (i32, i32) {
+        let x = area.x + ((self.origin.0 - self.scroll.0) * s).round();
+        let y = area.y + ((self.origin.1 - self.scroll.1) * s).round();
+        (x as i32, y as i32)
+    }
+
+    /// Where the window of tile layer `info` (not the base) lands in the
+    /// window (device px) at `scroll`: a fixed one at the area's corner, a
+    /// scrolling one with the page (`base` is where the page window's corner
+    /// is), a sticky one where its box lies at `scroll` against the scroll
+    /// the frame was painted at (`painted`, see [`Frame::painted_origin`]).
+    pub(crate) fn tile_layer_origin(&self, info: &super::tiles::LayerInfo, area: Rect, base: (i32, i32), painted: (i32, i32), scroll: (f32, f32), s: f32) -> (i32, i32) {
+        use super::tiles::TileLayerKind;
+        let (ox, oy) = info.offset_dev;
+        match (info.kind, &info.sticky) {
+            (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
+            (TileLayerKind::Sticky, Some(a)) => {
+                // Its viewport position, rounded like the canvas.
+                let place = |p: (f32, f32)| {
+                    let (dx, dy) = a.offset(p);
+                    (((dx - p.0) * s).round() as i32, ((dy - p.1) * s).round() as i32)
+                };
+                let (now, then) = (place(scroll), place(self.scroll));
+                (painted.0 + ox + now.0 - then.0, painted.1 + oy + now.1 - then.1)
+            }
+            _ => (base.0 + ox, base.1 + oy),
+        }
     }
 
     /// Will `present` overwrite every pixel of `area` with frame pixels in a
@@ -393,6 +468,34 @@ impl Frame {
     /// (a part of `area`; the frame is placed by `area` as before). Video
     /// layers are composited over the whole area.
     pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        self.present_page_within(dst, area, clip, scroll, scale);
+        self.present_video(dst, area, scroll, scale)
+    }
+
+    /// Like [`Frame::present`], for the GPU path that composes only some
+    /// rectangles of the page area on the CPU (`rects`, device px, inside
+    /// `area`): the page of each, then the video layers once. Every pixel a
+    /// video layer writes lies inside one of `rects` when they include
+    /// [`Frame::video_rects`].
+    pub fn present_patches(&self, dst: &mut Canvas, area: Rect, rects: &[Rect], scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
+        for r in rects {
+            self.present_page_within(dst, area, *r, scroll, scale);
+        }
+        self.present_video(dst, area, scroll, scale)
+    }
+
+    /// The device rectangles (inside `area`) the video layers of the frame
+    /// composite into when it is shown at `scroll` and `scale`: empty at
+    /// any other scroll or zoom, as `present` composites no video then.
+    pub fn video_rects(&self, area: Rect, scroll: (f32, f32), scale: f32) -> Vec<Rect> {
+        if self.video.is_empty() || scroll != self.scroll || scale != self.scale {
+            return Vec::new();
+        }
+        self.video.iter().map(|v| v.plane.device_clip().translate(area.x, area.y).intersect(&area)).filter(|r| !r.is_empty()).collect()
+    }
+
+    /// The page (tiles or canvas, layers) of `present_within`, without video.
+    fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
         let (s, x, y) = self.placement(area, scroll, scale);
         let clip = clip.intersect(&area);
         if !self.covers_at(dst.width, dst.height, x as i32, y as i32, clip) {
@@ -418,12 +521,17 @@ impl Frame {
         }
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);
-            let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-            let painted = ((painted.0 as i32) as f32, (painted.1 as i32) as f32);
+            let painted = self.painted_origin(area, s);
+            let painted = (painted.0 as f32, painted.1 as f32);
             for layer in &self.layers {
                 layer.paint(dst, clip, layer.position(area, canvas, painted, scroll, s));
             }
         }
+    }
+
+    /// The video layers of `present_within`, composited over what the page
+    /// left in `dst`; the timing of the last picture.
+    fn present_video(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         if scroll == self.scroll && scale == self.scale {
             let mut timing = None;
             for v in &self.video {
@@ -444,25 +552,19 @@ impl Frame {
     /// painted at). `base` is where the page window's corner is.
     #[allow(clippy::too_many_arguments)]
     fn blend_tile_layers(&self, dst: &mut Canvas, t: &TiledFrame, area: Rect, base: (i32, i32), clip: Rect, scroll: (f32, f32), s: f32) {
-        use super::tiles::TileLayerKind;
         let Some((cx0, cy0, cx1, cy1)) = clip_ints(dst.width, dst.height, clip) else { return };
-        let painted = (area.x + ((self.origin.0 - self.scroll.0) * s).round(), area.y + ((self.origin.1 - self.scroll.1) * s).round());
-        let painted = ((painted.0 as i32), (painted.1 as i32));
+        let painted = self.painted_origin(area, s);
         for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
-            let (ox, oy) = info.offset_dev;
-            let (x, y) = match (info.kind, &info.sticky) {
-                (TileLayerKind::Fixed, _) => (area.x as i32 + ox, area.y as i32 + oy),
-                (TileLayerKind::Sticky, Some(a)) => {
-                    // Its viewport position, rounded like the canvas.
-                    let place = |p: (f32, f32)| {
-                        let (dx, dy) = a.offset(p);
-                        (((dx - p.0) * s).round() as i32, ((dy - p.1) * s).round() as i32)
-                    };
-                    let (now, then) = (place(scroll), place(self.scroll));
-                    (painted.0 + ox + now.0 - then.0, painted.1 + oy + now.1 - then.1)
+            if info.kind == super::tiles::TileLayerKind::Animated {
+                // Moved and faded by the compositor properties, on the page grid: its origin lies where the base's window corner does, less that corner's grid position.
+                if let Some(p) = &info.props {
+                    let (ox, oy) = info.offset_dev;
+                    let o = t.tree.layers[0].origin_dev;
+                    t.blend_animated(i, dst, (base.0 - o.0 + ox, base.1 - o.1 + oy), p, (cx0, cy0, cx1, cy1));
                 }
-                _ => (base.0 + ox, base.1 + oy),
-            };
+                continue;
+            }
+            let (x, y) = self.tile_layer_origin(info, area, base, painted, scroll, s);
             t.blend(i, dst, x, y, (cx0 - x, cy0 - y, cx1 - x, cy1 - y));
         }
     }
@@ -542,7 +644,7 @@ fn covers(dw: u32, dh: u32, src: &Pixels, x: i32, y: i32, clip: Rect) -> bool {
 
 /// The pixels `clip` reaches in a `dw` x `dh` canvas (left, top, right,
 /// bottom), `None` when it is empty.
-fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
+pub(crate) fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, i32)> {
     if clip.is_empty() {
         return None;
     }

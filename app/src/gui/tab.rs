@@ -84,6 +84,8 @@ pub struct Tab {
     pub tile_store: super::content::TileStore,
     /// Window damage the tiles give since the page was last drawn.
     pub tile_damage: super::content::TileDamage,
+    /// The content thread was told a compositor presents this tab's frames.
+    pub compositor_sent: bool,
     pub title: String,
     /// URL being shown (for the address bar).
     pub current_url: Option<Url>,
@@ -153,6 +155,7 @@ impl Tab {
             frame: None,
             tile_store: Default::default(),
             tile_damage: Default::default(),
+            compositor_sent: false,
             title: String::from("New tab"),
             current_url: None,
             history: Vec::new(),

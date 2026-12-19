@@ -72,7 +72,7 @@ fn main() {
         })
         .collect();
     println!("font prepass alone                    {:8.2} ms", median(prep));
-    let src = TileSource { items, index: Some(&index), view };
+    let src = TileSource { items, index: Some(&index), view, fast: None };
     for threads in [0usize, 1, 2, 4, 6] {
         let pool = RasterPool::new(threads);
         let ms: Vec<f64> = (0..runs)

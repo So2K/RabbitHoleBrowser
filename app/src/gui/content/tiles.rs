@@ -114,6 +114,47 @@ pub enum TileLayerKind {
     Fixed,
     Sticky,
     Scroller,
+    /// Document content a compositor moves and fades by itself (`props`):
+    /// rastered at its rest position, without its animated transform and
+    /// opacity.
+    Animated,
+}
+
+/// What a compositor does to an [`TileLayerKind::Animated`] layer. The
+/// layer's tiles are the element at its rest position, fully opaque as
+/// painted; showing the layer means moving them by `transform` and fading
+/// them by `opacity`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerProps {
+    /// A 2D affine map `[a, b, c, d, e, f]` of device px of the page grid
+    /// (the coordinates of `LayerInfo::origin_dev`): a point `(x, y)` of the
+    /// rest position lands at `(a*x + c*y + e, b*x + d*y + f)`. The
+    /// element's transform origin is folded in; the identity is
+    /// `[1, 0, 0, 1, 0, 0]`.
+    pub transform: [f32; 6],
+    /// Group opacity, 0 to 1.
+    pub opacity: f32,
+}
+
+impl LayerProps {
+    pub const IDENTITY: LayerProps = LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 };
+
+    /// Finite, bounded numbers and an opacity in range: all a frame may carry.
+    pub fn valid(&self) -> bool {
+        self.transform.iter().all(|v| v.is_finite() && v.abs() <= 16_777_216.0) && self.opacity.is_finite() && (0.0..=1.0).contains(&self.opacity)
+    }
+
+    /// The bounds (left, top, right, bottom, page-grid device px) of a layer
+    /// whose ink lies in `b` at rest, once moved: the box of the corners, a
+    /// pixel wider each way for the resampling.
+    pub fn map_bounds(&self, b: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+        let [a, bb, c, d, e, f] = self.transform;
+        let pts = [(b.0, b.1), (b.2, b.1), (b.0, b.3), (b.2, b.3)].map(|(x, y)| (a * x as f32 + c * y as f32 + e, bb * x as f32 + d * y as f32 + f));
+        let lo = |k: usize| pts.iter().map(|p| if k == 0 { p.0 } else { p.1 }).fold(f32::INFINITY, f32::min);
+        let hi = |k: usize| pts.iter().map(|p| if k == 0 { p.0 } else { p.1 }).fold(f32::NEG_INFINITY, f32::max);
+        let cl = |v: f32| v.clamp(-1.0e9, 1.0e9) as i32;
+        (cl(lo(0).floor()) - 1, cl(lo(1).floor()) - 1, cl(hi(0).ceil()) + 1, cl(hi(1).ceil()) + 1)
+    }
 }
 
 /// One layer of the tree. Layer 0 is the page (opaque, `Base`). The layers
@@ -138,6 +179,10 @@ pub struct LayerInfo {
     /// A sticky layer: where the box lies, to place it for a scroll the
     /// frame was not painted at (`None` for the other kinds).
     pub sticky: Option<StickyAnchor>,
+    /// An `Animated` layer's compositor properties (`None` for the other
+    /// kinds). These change without any tile changing: a frame's tiles and
+    /// a later `FromContent::LayerProps` carry them apart.
+    pub props: Option<LayerProps>,
 }
 
 impl LayerInfo {
@@ -421,6 +466,63 @@ impl TiledFrame {
         }
     }
 
+    /// Page-grid bounds (left, top, right, bottom, device px) of the tiles of
+    /// `layer` that hold pixels, clipped to its window.
+    pub fn layer_ink_bounds(&self, layer: usize) -> Option<(i32, i32, i32, i32)> {
+        let info = self.tree.layers.get(layer)?;
+        let (x0, y0) = info.origin_dev;
+        let (w, h) = (info.size_dev.0 as i32, info.size_dev.1 as i32);
+        let mut bbox: Option<(i32, i32, i32, i32)> = None;
+        for ((c, r), u) in self.layer_tiles(layer) {
+            if !u.is_some_and(|u| !matches!(u.data, TileData::Unchanged)) {
+                continue;
+            }
+            let (tx, ty) = ((c * TS - x0).max(0), (r * TS - y0).max(0));
+            let (tx1, ty1) = ((c * TS + TS - x0).min(w), (r * TS + TS - y0).min(h));
+            if tx < tx1 && ty < ty1 {
+                bbox = Some(bbox.map_or((tx, ty, tx1, ty1), |b| (b.0.min(tx), b.1.min(ty), b.2.max(tx1), b.3.max(ty1))));
+            }
+        }
+        bbox.map(|b| (b.0 + x0, b.1 + y0, b.2 + x0, b.3 + y0))
+    }
+
+    /// The ink of layer `layer` as one buffer: the bounding box of its tiles
+    /// that hold pixels (clipped to its window), premultiplied ARGB, with
+    /// transparent where no tile has any. Returns the buffer, its size and the
+    /// page-grid position of its top-left pixel; `None` when the layer is empty.
+    pub fn layer_ink(&self, layer: usize) -> Option<(Vec<u32>, (u32, u32), (i32, i32))> {
+        let info = &self.tree.layers[layer];
+        let (x0, y0) = info.origin_dev;
+        let (w, h) = (info.size_dev.0 as i32, info.size_dev.1 as i32);
+        let mut bbox: Option<(i32, i32, i32, i32)> = None;
+        for ((c, r), u) in self.layer_tiles(layer) {
+            if !u.is_some_and(|u| !matches!(u.data, TileData::Unchanged)) {
+                continue;
+            }
+            let (tx, ty) = ((c * TS - x0).max(0), (r * TS - y0).max(0));
+            let (tx1, ty1) = ((c * TS + TS - x0).min(w), (r * TS + TS - y0).min(h));
+            if tx >= tx1 || ty >= ty1 {
+                continue;
+            }
+            bbox = Some(bbox.map_or((tx, ty, tx1, ty1), |b| (b.0.min(tx), b.1.min(ty), b.2.max(tx1), b.3.max(ty1))));
+        }
+        let (bx0, by0, bx1, by1) = bbox?;
+        let (bw, bh) = ((bx1 - bx0) as u32, (by1 - by0) as u32);
+        let mut c = Canvas::new(bw, bh);
+        c.data.fill(0);
+        self.blit(layer, &mut c, -bx0, -by0, (bx0, by0, bx1, by1));
+        Some((c.data, (bw, bh), (x0 + bx0, y0 + by0)))
+    }
+
+    /// Composite the `Animated` layer `layer` over `dst` as a compositor
+    /// would: its tiles moved and faded by `props` (see
+    /// [`super::animated::blend_with_props`]). `base` is where the page
+    /// grid's origin lies in `dst`; only pixels inside `clip` (dst px) are written.
+    pub fn blend_animated(&self, layer: usize, dst: &mut Canvas, base: (i32, i32), props: &LayerProps, clip: (i32, i32, i32, i32)) {
+        let Some((px, size, origin)) = self.layer_ink(layer) else { return };
+        super::animated::blend_with_props(dst, &px, size, origin, base, props, clip);
+    }
+
     /// The transparent layers of the frame as `PageLayer`s (a frame sent
     /// the old way, or shown by a peer without tiles): the bands the layer
     /// tiles hold, moved by `offset_dev`, for the page scroll `scroll` the
@@ -430,6 +532,9 @@ impl TiledFrame {
         use rabbithole_engine::style::{Edges, Length};
         let mut out = Vec::new();
         for (i, info) in self.tree.layers.iter().enumerate().skip(1) {
+            if info.kind == TileLayerKind::Animated {
+                continue;
+            }
             let motion = match (info.kind, &info.sticky) {
                 (TileLayerKind::Fixed, _) => LayerMotion::Fixed,
                 (TileLayerKind::Sticky, Some(a)) => {
@@ -535,6 +640,8 @@ pub fn tree_valid(tree: &LayerTree) -> bool {
             && (l.kind == TileLayerKind::Sticky) == l.sticky.is_some()
             && l.sticky.as_ref().map_or(true, anchor_valid)
             && (i == 0) == (l.kind == TileLayerKind::Base)
+            && (l.kind == TileLayerKind::Animated) == l.props.is_some()
+            && l.props.as_ref().map_or(true, LayerProps::valid)
     })
 }
 
@@ -569,7 +676,7 @@ mod tests {
     }
 
     fn tree(origin: (i32, i32), size: (u32, u32)) -> Arc<LayerTree> {
-        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None }], scale: 1.0, background: Color::WHITE })
+        Arc::new(LayerTree { layers: vec![LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: origin, size_dev: size, offset_dev: (0, 0), opaque: true, sticky: None, props: None }], scale: 1.0, background: Color::WHITE })
     }
 
     fn full(tree: &Arc<LayerTree>, f: impl Fn(i32, i32) -> TileData) -> TiledFrame {
