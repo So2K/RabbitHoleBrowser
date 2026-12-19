@@ -750,6 +750,25 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         budget -= 1;
         offsets[i] = off;
         placed_at[i] = placed;
+        // A natural boundary, without any overflow, can also separate
+        // siblings that requested to stay together. If moving the
+        // predecessor costs an extra column, balancing can instead
+        // grow the column by the amount needed to fit the next box.
+        let avoid = match evs[i] {
+            Ev::Start { top, h, forced: false, avoid_before: true, prev, .. } => Some((top, h, prev)),
+            Ev::Leaf { top, bottom, forced: false, avoid_before: true, prev, .. } => Some((top, bottom - top, prev)),
+            _ => None,
+        };
+        if let Some((top, h, prev)) = avoid.filter(|_| force_at == usize::MAX) {
+            let t = top + off;
+            if h > EPS && at_column_start(g, t) {
+                if let Some(j) = earlier_break(&pos, g, true, prev).filter(|&j| j >= a && g.col(pos[j]) + 1 == g.col(t)) {
+                    shortfall = shortfall.min(h);
+                    backtrack(j, &mut i, &mut off, &offsets, &mut placed, &placed_at, &mut struts, &mut pushes, &mut force_at, &mut pos);
+                    continue;
+                }
+            }
+        }
         match evs[i] {
             Ev::Span { .. } => {}
             Ev::End { bottom, edge: true, last } if last != NONE && force_at == usize::MAX => {
