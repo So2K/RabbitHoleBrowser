@@ -261,7 +261,7 @@
         appendDeclaration(out, name, value, false);
         return;
       }
-      if (allowed && (important || !allowed.has(name) || !CSS.supports(name, value))) return;
+      if (allowed && (important || !allowed.has(name) || (allowed !== counterDescriptors && !CSS.supports(name, value)) || (allowed === counterDescriptors && N.cssomCounterDescriptor(name, value) === null))) return;
       if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
@@ -312,6 +312,7 @@
 
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
+  const counterDescriptors = new Set(['system', 'negative', 'prefix', 'suffix', 'range', 'pad', 'fallback', 'symbols', 'additive-symbols', 'speak-as']);
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -325,7 +326,7 @@
         if (v) { v = N.cssomFontFaceDescriptor(p, v); if (v === null) return; }
         if (p === 'font-width') p = 'font-stretch';
       } else
-      if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && v && !CSS.supports(p,v)))) return;
+      if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && allowed !== counterDescriptors && v && !CSS.supports(p,v)))) return;
       if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
@@ -682,6 +683,30 @@
 
   class CSSCounterStyleRule extends CSSRule {
     get name() { return this[S].condition; }
+    set name(v) {
+      const n = N.cssomCounterName(String(v));
+      if (n === null) return;
+      this[S].condition = n;
+      touch(this);
+    }
+  }
+  for (const [prop, css] of [['system', 'system'], ['symbols', 'symbols'], ['additiveSymbols', 'additive-symbols'], ['negative', 'negative'],
+      ['prefix', 'prefix'], ['suffix', 'suffix'], ['range', 'range'], ['pad', 'pad'], ['speakAs', 'speak-as'], ['fallback', 'fallback']]) {
+    Object.defineProperty(CSSCounterStyleRule.prototype, prop, {
+      enumerable: true, configurable: true,
+      get() { return this[S].style.getPropertyValue(css); },
+      set(value) {
+        const text = N.cssomCounterDescriptor(css, String(value));
+        if (text === null) return;
+        if (css === 'system') {
+          // The algorithm of a rule cannot change (only its parameters).
+          const kind = (t) => (/^\s*([a-z-]+)/i.exec(t) || [])[1];
+          const old = this[S].style.getPropertyValue('system');
+          if (old && kind(old) !== kind(text)) return;
+        }
+        this[S].style.setProperty(css, text);
+      }
+    });
   }
   tag(CSSCounterStyleRule, 'CSSCounterStyleRule');
   // ---- @font-feature-values
@@ -1121,7 +1146,7 @@
         }
         case 'counter-style':
           r = newRule(CSSCounterStyleRule, TYPES.COUNTER_STYLE_RULE, { condition: rest });
-          r[S].style = makeDecl(r, block);
+          r[S].style = makeDecl(r, block, counterDescriptors);
           r[S].text = () => `@counter-style ${r[S].condition} { ${r[S].style.cssText} }`;
           break;
         case 'font-feature-values': {

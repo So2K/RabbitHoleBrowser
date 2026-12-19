@@ -677,6 +677,43 @@ fn counters_number_items() {
 }
 
 #[test]
+fn nested_counter_reset_is_not_inherited_by_siblings() {
+    let html = "<div id=t><span></span><span style='counter-reset:c 98'></span><span></span></div>";
+    let fx = Fixture::new(html, "#t{counter-reset:c} span{counter-increment:c} span::before{content:counter(c) ' '}");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    assert_eq!(text_of(d).trim_end(), "1 99 2", "{}", text_of(d));
+}
+
+#[test]
+fn reversed_counters_count_down_from_the_list_length() {
+    let html = "<ol reversed><li>a<li value=6>b<li>c</ol><ol reversed start=10><li><li></ol>";
+    let fx = Fixture::new(html, "li{list-style:none} li::before{content:counter(list-item) ' '}");
+    let t = fx.layout();
+    let lis: Vec<String> = fx.find(&t, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(lis.join(","), "7 a,6 b,5 c,10,9", "{lis:?}");
+}
+
+#[test]
+fn counter_set_runs_after_increment() {
+    let html = "<p style='counter-set:n 6;counter-increment:n 2'></p>";
+    let fx = Fixture::new(html, "p::before{content:counter(n)}");
+    let t = fx.layout();
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "6");
+}
+
+#[test]
+fn counter_styles_format_markers_and_counters() {
+    let html = "<ol><li>a<li>b</ol>";
+    let fx = Fixture::new(html, "@counter-style dots { system: cyclic; symbols: '*' '+'; suffix: ':'; } li{list-style-type:dots} li::before{content:counter(list-item, upper-roman)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("*:"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("+:"));
+    assert_eq!(text_of(lis[1]), "IIb");
+}
+
+#[test]
 fn quotes_nest() {
     let html = "<p><q>outer <q>inner</q> end</q></p>";
     let fx = Fixture::new(html, "q::before{content:open-quote} q::after{content:close-quote}");
@@ -2810,4 +2847,15 @@ fn text_wrap_pretty_lifts_a_lone_word_off_the_last_line() {
     for width in (150..420).step_by(6) {
         assert_eq!(last_line("wrap", width), last_line("stable", width));
     }
+}
+
+#[test]
+fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
+    let html = "<ol><li>a<li>b</ol><p style='counter-increment:n calc(1 + 2)'></p>";
+    let fx = Fixture::new(html, "li{list-style-type:symbols(cyclic 'x' 'y')} p::before{content:counter(n)}");
+    let t = fx.layout();
+    let lis = fx.find(&t, "li");
+    assert_eq!(lis[0].marker_text.as_deref(), Some("x"));
+    assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
+    assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
 }

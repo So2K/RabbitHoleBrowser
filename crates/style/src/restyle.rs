@@ -1447,6 +1447,17 @@ impl StyleEngine {
         // Shared styles depend on `@font-feature-values`.
         self.share.clear();
         tree.font_faces = collect_font_faces(author, &self.env, opts);
+        for sheet in author {
+            let mut rules = Vec::new();
+            sheet.counter_styles(&self.env, &mut rules);
+            for (name, decls) in rules {
+                if crate::counter_style::name_allowed(name) {
+                    if let Some(r) = crate::counter_style::parse_rule(name, decls) {
+                        tree.counter_styles.insert(name.to_string(), Rc::new(r));
+                    }
+                }
+            }
+        }
         tree.color_profiles = crate::color_profile::collect(author, &self.env, opts);
         self.color_profiles = Rc::new(tree.color_profiles.iter().cloned().collect());
         let mut fv: std::collections::HashMap<String, Vec<(String, String, Vec<u32>)>> = std::collections::HashMap::new();

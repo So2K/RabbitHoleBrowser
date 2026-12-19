@@ -286,9 +286,11 @@ fn invalid_list_style_and_weight_are_dropped() {
     let s = one("list-style: none none");
     assert_eq!(s.list_style_type, ListStyleType::None);
     assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
-    // A counter style name the engine does not know falls back to decimal, in any case.
-    assert_eq!(one("list-style-type: Custom-Style").list_style_type, ListStyleType::Decimal);
-    assert_eq!(one("list-style-type: custom-style").list_style_type, ListStyleType::Decimal);
+    // A counter style name the engine does not know is kept by name (layout falls back to decimal
+    // when no @counter-style defines it); names are case-sensitive.
+    let s = one("list-style-type: Custom-Style");
+    assert_eq!(s.list_style_type, ListStyleType::Named);
+    assert_eq!(s.list_style_name().map(|n| &**n), Some("Custom-Style"));
     assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
     assert_eq!(one("font-weight: 1000").font_weight, 1000);
     assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
@@ -313,6 +315,30 @@ fn sizing_keywords_and_replaced() {
 }
 
 #[test]
+fn counter_reset_reversed_set_and_list_style_names() {
+    let (doc, t) = styled(
+        "<p>a</p><div>b</div><ol reversed start=3></ol>",
+        "p { counter-reset: reversed(c) 4 d; counter-set: x 3 y; list-style-type: myStyle } div { counter-reset: none c; list-style: 'ab' }",
+    );
+    let p = t.get(doc.find_element("p").unwrap()).unwrap();
+    assert_eq!(
+        p.counter_reset,
+        vec![
+            CounterReset { name: "c".into(), value: Some(4), reversed: true },
+            CounterReset { name: "d".into(), value: None, reversed: false },
+        ]
+    );
+    assert_eq!(p.counter_set, vec![("x".to_string(), 3), ("y".to_string(), 0)]);
+    assert_eq!(p.list_style_type, ListStyleType::Named);
+    assert_eq!(p.list_style_name().map(|n| &**n), Some("myStyle"));
+    let d = t.get(doc.find_element("div").unwrap()).unwrap();
+    assert!(d.counter_reset.is_empty(), "invalid counter-reset is dropped");
+    assert_eq!(d.list_style_type, ListStyleType::Str);
+    let ol = t.get(doc.find_element("ol").unwrap()).unwrap();
+    assert_eq!(ol.counter_reset, vec![CounterReset { name: "list-item".into(), value: None, reversed: true }]);
+}
+
+#[test]
 fn content_and_counters() {
     let (doc, t) = styled(
         "<ol><li data-x='v'>a</li></ol><p>b</p><q>c</q>",
@@ -323,7 +349,7 @@ fn content_and_counters() {
     match &before.content {
         Content::Items(items) => {
             assert_eq!(items.len(), 5);
-            assert_eq!(items[0], ContentItem::Counter("item".into(), ListStyleType::UpperRoman));
+            assert_eq!(items[0], ContentItem::Counter("item".into(), CounterStyleRef::Type(ListStyleType::UpperRoman)));
             assert_eq!(items[1], ContentItem::String(". ".into()));
             assert_eq!(items[2], ContentItem::Attr("data-x".into()));
             assert_eq!(items[3], ContentItem::OpenQuote);
@@ -336,7 +362,7 @@ fn content_and_counters() {
     assert_eq!(before.quotes, vec![("«".to_string(), "»".to_string())]);
     assert_eq!(before.display, Display::Inline);
     let ol = doc.find_element("ol").unwrap();
-    assert_eq!(t.get(ol).unwrap().counter_reset, vec![("item".to_string(), 5)]);
+    assert_eq!(t.get(ol).unwrap().counter_reset, vec![CounterReset { name: "item".to_string(), value: Some(5), reversed: false }]);
     let p = doc.find_element("p").unwrap();
     assert!(t.pseudo(p, PseudoElement::Before).is_none(), "no content → no box");
     assert!(t.pseudo(p, PseudoElement::After).is_none(), "content: none → no box");

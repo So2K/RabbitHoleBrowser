@@ -659,6 +659,51 @@ pub enum ListStyleType {
     Armenian,
     LowerArmenian,
     Georgian,
+    /// A counter style by name (kept in [`ComputedStyle::list_style_name`]).
+    Named,
+    /// A `<string>` marker (kept in [`ComputedStyle::list_style_name`]).
+    Str,
+}
+
+impl ListStyleType {
+    /// The counter style name of a predefined type.
+    pub fn css_name(self) -> &'static str {
+        match self {
+            ListStyleType::None => "none",
+            ListStyleType::Disc => "disc",
+            ListStyleType::Circle => "circle",
+            ListStyleType::Square => "square",
+            ListStyleType::Decimal => "decimal",
+            ListStyleType::DecimalLeadingZero => "decimal-leading-zero",
+            ListStyleType::LowerAlpha => "lower-alpha",
+            ListStyleType::UpperAlpha => "upper-alpha",
+            ListStyleType::LowerRoman => "lower-roman",
+            ListStyleType::UpperRoman => "upper-roman",
+            ListStyleType::LowerGreek => "lower-greek",
+            ListStyleType::Armenian => "armenian",
+            ListStyleType::LowerArmenian => "lower-armenian",
+            ListStyleType::Georgian => "georgian",
+            ListStyleType::Named | ListStyleType::Str => "decimal",
+        }
+    }
+}
+
+/// A counter style as `counter()` / `counters()` name it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CounterStyleRef {
+    Type(ListStyleType),
+    Named(String),
+    /// `symbols(<system>? <symbol>+)`.
+    Symbols(String, Vec<String>),
+}
+
+/// One `counter-reset` entry: `name value?` or `reversed(name) value?`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CounterReset {
+    pub name: String,
+    /// The initial value (`None`: omitted).
+    pub value: Option<i32>,
+    pub reversed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1492,6 +1537,9 @@ pub struct RareProps {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// `list-style-type`: the counter style name or the marker string when
+    /// the type is `Named` / `Str`.
+    pub list_style_name: Option<std::rc::Rc<str>>,
     /// `font-palette`: `None` = `normal`, else the keyword or palette name
     /// as written.
     pub font_palette: Option<std::rc::Rc<str>>,
@@ -1514,7 +1562,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
+        RareMore { list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1656,6 +1704,11 @@ impl RareProps {
         self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
     }
 
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.more.as_ref()?.list_style_name.as_ref()
+    }
+
     /// `font-palette` (`None` = `normal`).
     pub fn font_palette(&self) -> Option<&std::rc::Rc<str>> {
         self.more.as_ref()?.font_palette.as_ref()
@@ -1710,6 +1763,27 @@ impl ComputedStyle {
     }
 
     /// Change the rare properties (copied when shared).
+    /// Set `list-style-type` (with the name or string of `Named` / `Str`).
+    pub fn set_list_style_type(&mut self, t: ListStyleType, name: Option<std::rc::Rc<str>>) {
+        self.list_style_type = t;
+        if name.is_some() || self.rare.as_ref().is_some_and(|r| r.list_style_name().is_some()) {
+            self.rare_mut().set_more(|m| m.list_style_name = name);
+        }
+    }
+
+    /// The name or string of a `Named` / `Str` `list-style-type`.
+    pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
+        self.rare.as_ref()?.list_style_name()
+    }
+
+    /// The `list-style-type` as a counter style reference.
+    pub fn list_style_ref(&self) -> CounterStyleRef {
+        match (self.list_style_type, self.list_style_name()) {
+            (ListStyleType::Named, Some(n)) => CounterStyleRef::Named(n.to_string()),
+            (t, _) => CounterStyleRef::Type(t),
+        }
+    }
+
     pub fn rare_mut(&mut self) -> &mut RareProps {
         std::rc::Rc::make_mut(self.rare.get_or_insert_with(Default::default))
     }
@@ -2153,9 +2227,9 @@ pub enum ContentItem {
     /// `attr(name)`
     Attr(String),
     /// `counter(name, style)`
-    Counter(String, ListStyleType),
+    Counter(String, CounterStyleRef),
     /// `counters(name, separator, style)`
-    Counters(String, String, ListStyleType),
+    Counters(String, String, CounterStyleRef),
     OpenQuote,
     CloseQuote,
     NoOpenQuote,
@@ -2805,8 +2879,9 @@ pub struct ComputedStyle {
 
     // ---- generated content & counters
     pub content: Content,
-    pub counter_reset: Vec<(String, i32)>,
+    pub counter_reset: Vec<CounterReset>,
     pub counter_increment: Vec<(String, i32)>,
+    pub counter_set: Vec<(String, i32)>,
     pub quotes: Vec<(String, String)>,
     /// Rarely used properties (`None`: all initial), shared between styles.
     pub rare: Option<std::rc::Rc<RareProps>>,
@@ -3116,6 +3191,7 @@ impl ComputedStyle {
             content: Content::Normal,
             counter_reset: Vec::new(),
             counter_increment: Vec::new(),
+            counter_set: Vec::new(),
             quotes: Vec::new(),
             rare: None,
             pointer_events: PointerEvents::Auto,

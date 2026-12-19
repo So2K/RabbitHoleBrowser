@@ -204,6 +204,8 @@ pub enum Rule {
     /// is a dashed ident (`device-cmyk` is not supported).
     ColorProfile { name: String, declarations: Vec<Declaration> },
     PositionTry { name: String, declarations: Vec<Declaration> },
+    /// `@counter-style name { descriptors }`.
+    CounterStyle { name: String, declarations: Vec<Declaration> },
     /// `@property --name { syntax; inherits; initial-value }` (CSS
     /// Properties and Values API), descriptors not yet validated.
     Property { name: String, declarations: Vec<Declaration>, layer: Option<std::sync::Arc<str>> },
@@ -383,6 +385,22 @@ impl Stylesheet {
                     Rule::PositionTry { name, declarations } => out.push((name,declarations)),
                     Rule::Media { query, rules } if query.evaluate(env) => collect(rules,env,out),
                     Rule::Supports { matches: true, rules } => collect(rules,env,out),
+                    _ => {}
+                }
+            }
+        }
+        collect(&self.rules, env, out);
+    }
+
+    /// `@counter-style` rules in source order (inside active conditional
+    /// groups too).
+    pub fn counter_styles<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+        fn collect<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Declaration])>) {
+            for r in rules {
+                match r {
+                    Rule::CounterStyle { name, declarations } => out.push((name, declarations)),
+                    Rule::Media { query, rules } if query.evaluate(env) => collect(rules, env, out),
+                    Rule::Supports { matches: true, rules } => collect(rules, env, out),
                     _ => {}
                 }
             }
@@ -872,6 +890,13 @@ impl<'a> Parser<'a> {
                                         let mut declarations = self.subparser(inner).parse_declarations();
                                         declarations.retain(|d| !d.important && position_try::DESCRIPTORS.contains(&d.name.as_str()));
                                         rules.push(Rule::PositionTry { name: name.to_string(), declarations });
+                                    }
+                                }
+                                "counter-style" if parent.is_none() => {
+                                    let names: Vec<&Token> = prelude.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                                    if let [Token::Ident(name)] = names.as_slice() {
+                                        let declarations = self.subparser(inner).parse_declarations();
+                                        rules.push(Rule::CounterStyle { name: name.clone(), declarations });
                                     }
                                 }
                                 "property" if parent.is_none() => {

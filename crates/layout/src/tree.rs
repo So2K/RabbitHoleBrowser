@@ -322,6 +322,9 @@ pub struct LayoutBox {
     pub marker: Option<Marker>,
     /// Marker text computed at build time (before positioning).
     pub marker_text: Option<Rc<str>>,
+    /// The marker text is exact (`::marker { content }` or a string
+    /// `list-style-type`): no gap or space is added after it.
+    pub marker_raw: bool,
     /// Outside `list-style-image` marker (loaded) of a list item.
     pub marker_image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
     /// Baseline offset from `rect.y` (for inline-block alignment), if known.
@@ -508,6 +511,7 @@ impl LayoutBox {
             ratio_only: false,
             marker: None,
             marker_text: None,
+            marker_raw: false,
             marker_image: None,
             baseline: None,
             flex_baselines: [FLEX_BASELINE_UNSET; 2],

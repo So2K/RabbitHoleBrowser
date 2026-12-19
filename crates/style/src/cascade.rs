@@ -3632,12 +3632,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
         "vertical-align" => to.vertical_align = from.vertical_align,
         "list-style" => {
-            to.list_style_type = from.list_style_type;
+            to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
             to.list_style_image = from.list_style_image.clone();
         }
         "list-style-image" => to.list_style_image = from.list_style_image.clone(),
-        "list-style-type" => to.list_style_type = from.list_style_type,
+        "list-style-type" => to.set_list_style_type(from.list_style_type, from.list_style_name().cloned()),
         "list-style-position" => to.list_style_position = from.list_style_position,
         "overflow" => {
             to.overflow_x = from.overflow_x;
@@ -3988,7 +3988,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
         "content" => to.content = from.content.clone(),
-        "counter-reset" | "counter-set" => to.counter_reset = from.counter_reset.clone(),
+        "counter-reset" => to.counter_reset = from.counter_reset.clone(),
+        "counter-set" => to.counter_set = from.counter_set.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
         "quotes" => {
             to.quotes = from.quotes.clone();
@@ -5689,10 +5690,27 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                             if ty.is_some() {
                                 return;
                             }
-                            // Any other identifier names a counter style (decimal fallback).
-                            ty = Some(list_style_type(k).unwrap_or(ListStyleType::Decimal));
+                            // Any other identifier names a counter style.
+                            if !counter_style_name_ok(k) {
+                                return;
+                            }
+                            ty = Some(match list_style_type(k) {
+                                Some(t) => (t, None),
+                                None => {
+                                    let raw = match c {
+                                        [Token::Ident(raw)] => raw.as_str(),
+                                        _ => k,
+                                    };
+                                    (ListStyleType::Named, Some(std::rc::Rc::from(raw)))
+                                }
+                            });
                         }
                     }
+                } else if let [Token::String(text)] = c {
+                    if ty.is_some() {
+                        return;
+                    }
+                    ty = Some((ListStyleType::Str, Some(std::rc::Rc::from(text.as_str()))));
                 } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
                     return;
                 }
@@ -5704,7 +5722,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
             // `none` sets the type when an image is given, else the type
             // when another `none` or the type is missing.
-            style.list_style_type = ty.unwrap_or(if none_seen > 0 && (image.is_some() || none_seen > 1 || ty.is_none()) { ListStyleType::None } else { ListStyleType::Disc });
+            let (t, name) = ty.unwrap_or((if none_seen > 0 { ListStyleType::None } else { ListStyleType::Disc }, None));
+            style.set_list_style_type(t, name);
             style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
             style.list_style_image = image.map(std::rc::Rc::new);
         }
@@ -5716,11 +5735,28 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "list-style-type" => {
+            if comps.len() != 1 {
+                return;
+            }
             if let Some(kw) = values::ident(c0) {
-                // An identifier that names no known counter style falls back to decimal.
-                style.list_style_type = list_style_type(&kw).unwrap_or(ListStyleType::Decimal);
-            } else if let [Token::String(_)] = c0 {
-                style.list_style_type = ListStyleType::Disc;
+                if !counter_style_name_ok(&kw) {
+                    return;
+                }
+                match list_style_type(&kw) {
+                    Some(t) => style.set_list_style_type(t, None),
+                    None => {
+                        let raw = match c0 {
+                            [Token::Ident(raw)] => raw.as_str(),
+                            _ => kw.as_str(),
+                        };
+                        style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(raw)));
+                    }
+                }
+            } else if let [Token::String(text)] = c0 {
+                style.set_list_style_type(ListStyleType::Str, Some(std::rc::Rc::from(text.as_str())));
+            } else if let Some((system, syms)) = props::content::parse_symbols(c0) {
+                // An anonymous style, named by its definition.
+                style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(format!("\0{system}\u{1}{}", syms.join("\u{1}")).as_str())));
             }
         }
         "list-style-position" => {
@@ -6084,6 +6120,12 @@ fn overflow_of(c: &[Token]) -> Option<Overflow> {
     })
 }
 
+/// A `<counter-style-name>`: not `none` (handled by the caller) nor a
+/// CSS-wide keyword.
+fn counter_style_name_ok(k: &str) -> bool {
+    !["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w))
+}
+
 pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
     Some(match kw {
         "none" => ListStyleType::None,
@@ -6100,7 +6142,6 @@ pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {
         "armenian" | "upper-armenian" => ListStyleType::Armenian,
         "lower-armenian" => ListStyleType::LowerArmenian,
         "georgian" => ListStyleType::Georgian,
-        "disclosure-closed" | "disclosure-open" => ListStyleType::Disc,
         _ => return None,
     })
 }

@@ -378,7 +378,7 @@ discrete_props![
     "list-style-type", "overflow-x", "overflow-y", "pointer-events", "table-layout", "border-collapse",
     "caption-side", "empty-cells", "font-variant-caps", "font-variant-ligatures", "font-variant-position",
     "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-feature-settings",
-    "font-language-override", "counter-reset", "counter-increment", "image-orientation", "quotes",
+    "font-language-override", "counter-reset", "counter-increment", "counter-set", "image-orientation", "quotes",
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",

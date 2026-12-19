@@ -20,6 +20,7 @@ mod color_spaces;
 pub mod color_calc;
 pub mod specified_math;
 pub mod registered;
+pub mod counter_style;
 pub mod color_model;
 pub mod color_profile;
 
@@ -101,6 +102,8 @@ pub struct StyledTree {
     /// @position-try names belong to the tree scope that owns the sheet.
     pub position_tries: HashMap<NodeId, HashMap<String, Vec<Declaration>>>,
     pub font_faces: Vec<FontFace>,
+    /// `@counter-style` rules by name (the last one wins).
+    pub counter_styles: counter_style::CounterStyles,
     /// `@color-profile` rules: (name, absolute URL of the profile).
     pub color_profiles: Vec<(String, String)>,
     /// Raw `@keyframes` by tree root and name: (offsets, declarations) per frame.
@@ -161,6 +164,7 @@ impl StyledTree {
             any_reading_flow: false,
             position_tries: HashMap::new(),
             font_faces: Vec::new(),
+            counter_styles: Default::default(),
             color_profiles: Vec::new(),
             keyframes: HashMap::new(),
             root_font_size: 16.0,

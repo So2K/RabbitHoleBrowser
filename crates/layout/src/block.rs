@@ -3260,6 +3260,7 @@ impl<'a> Layouter<'a> {
             .node
             .and_then(|n| crate::pseudo_style(self.ctx.styles, n, rabbithole_css::PseudoElement::Marker))
             .unwrap_or_else(|| b.style.clone());
+        let text: std::rc::Rc<str> = std::rc::Rc::from(self.expand_marker_tabs(&style, &text).as_str());
         let font = self.font_for(&style);
         let size = style.font_size;
         let width = self.measurer.width(font, size, &text);
@@ -3268,7 +3269,8 @@ impl<'a> Layouter<'a> {
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
             b.content_rect.y + (lh - (m.ascent + m.descent)) / 2.0 + m.ascent
         });
-        let gap = size * 0.45;
+        // The default marker ends with a space of its own font.
+        let gap = if b.marker_raw { 0.0 } else { self.measurer.space_width(font, size) };
         // Next to the first line (which may have been pushed by a float).
         // (An indented first line carries its marker along.)
         let indent = if b.lines.is_empty() || b.style.text_indent_flags & 2 != 0 || b.style.direction == rabbithole_style::Direction::Rtl { 0.0 } else { b.style.text_indent.resolve_or_zero(b.content_rect.w).max(0.0) };
