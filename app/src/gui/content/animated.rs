@@ -29,6 +29,19 @@ use rabbithole_engine::gfx::Canvas;
 /// How close to a whole number a translation counts as one.
 const WHOLE: f32 = 1e-3;
 
+/// The whole-pixel translation `props` is, if it is one (the layer is then
+/// copied, not resampled).
+pub(crate) fn whole_translation(p: &LayerProps) -> Option<(i32, i32)> {
+    let [a, b, c, d, e, f] = p.transform;
+    let whole = (a - 1.0).abs() < 1e-6 && b.abs() < 1e-6 && c.abs() < 1e-6 && (d - 1.0).abs() < 1e-6 && (e - e.round()).abs() < WHOLE && (f - f.round()).abs() < WHOLE;
+    whole.then(|| (e.round() as i32, f.round() as i32))
+}
+
+/// The opacity as the 0..=255 step the blend uses.
+pub(crate) fn fade_of(p: &LayerProps) -> u32 {
+    (p.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u32
+}
+
 /// Composite `src` (premultiplied ARGB, `size` pixels, its top-left pixel at
 /// page-grid point `src_origin`) over `dst` (0x00RRGGBB) moved and faded by
 /// `props`. Pixel (`base.0 + x`, `base.1 + y`) of `dst` shows page-grid
@@ -126,7 +139,7 @@ pub fn blend_with_props(dst: &mut Canvas, src: &[u32], size: (u32, u32), src_ori
 /// over the background, mixed with the background by `op`, rounded as
 /// `Canvas::end_layer` does.
 #[inline]
-fn put(dst: &mut u32, src: u32, op: u32) {
+pub(crate) fn put(dst: &mut u32, src: u32, op: u32) {
     let a = src >> 24;
     let bg = *dst;
     let ch = |s: u32| {

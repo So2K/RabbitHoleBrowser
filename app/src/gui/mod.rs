@@ -11,6 +11,7 @@ pub mod android;
 #[cfg(any(test, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
+pub(crate) mod gpu;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 mod embedded;
 #[cfg(any(test, target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -48,7 +49,6 @@ mod overlay;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
-pub(crate) mod gpu;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -303,6 +303,9 @@ pub struct App {
     /// What the window showed last, to present only what changed (`RH_TILES`).
     #[cfg(not(target_os = "android"))]
     pub(crate) present_damage: present_damage::DamageTracker,
+    /// The desktop GPU presenter (`RH_GPU=1`; macOS and Linux).
+    #[cfg(all(unix, not(target_os = "android")))]
+    pub(crate) gpu_desktop: gpu::desktop::Desktop,
     /// Android: window buffer size last set on `surface`.
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
@@ -430,6 +433,7 @@ impl App {
         let settings = Settings::load(&profile.settings_path());
         // Before anything paints: the tiles switch reads this.
         rabbithole_engine::tiles::set_setting(settings.tiled_rendering);
+        gpu::set_setting(settings.gpu_compositing);
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
@@ -491,6 +495,8 @@ impl App {
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
             present_damage: Default::default(),
+            #[cfg(all(unix, not(target_os = "android")))]
+            gpu_desktop: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,
             toolbar_cache: Default::default(),
@@ -837,6 +843,7 @@ impl App {
         self.settings.save(&self.profile.settings_path());
         self.apply_engine_settings();
         rabbithole_engine::tiles::set_setting(self.settings.tiled_rendering);
+        gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
             "theme" => {
@@ -2479,7 +2486,7 @@ impl App {
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
                             tab.tile_damage.add(&d);
                             // The window's copy of the page: kept for the tab on show, one copy per redraw.
-                            if active && rabbithole_engine::tiles::feature("RETAIN") {
+                            if active && rabbithole_engine::tiles::feature("RETAIN") && !(gpu::enabled() && gpu::ui::tiles_enabled()) {
                                 let timer = scrollstats::start();
                                 let prev = tab.frame.as_mut().and_then(|f| f.tiles.as_mut());
                                 if let Some(t) = frame.tiles.as_mut() {
@@ -3562,6 +3569,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.forget_android_window();
         self.cancel_touch();
+        self.sync_compositor(false);
         // The native window goes away when this returns: let the present
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).

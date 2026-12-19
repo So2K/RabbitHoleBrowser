@@ -3,9 +3,11 @@
 //! planner and the cache against a recording backend.
 
 use super::exec::{execute, Batch, FrameStats, PathTaken, SceneBackend, Target};
+use super::soft::{compose, SoftBackend};
 use super::scene::*;
 use super::tile_cache::{CacheConfig, CacheError, TileCache};
 use crate::gui::content::tiles::TILE_PIXELS;
+use crate::gui::content::tiles::LayerProps;
 use crate::gui::content::{Frame, LayerInfo, LayerTree, Pixels, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
@@ -15,76 +17,6 @@ use rabbithole_engine::style::{Edges, Length};
 use std::sync::Arc;
 
 // ---------------------------------------------------------------- backends
-
-/// Executes batches on the CPU with the rasterizer's own source-over.
-struct Soft {
-    slots: Vec<Vec<u32>>,
-    window: Canvas,
-    out: Canvas,
-    uploads: u32,
-    upload_px: usize,
-}
-
-impl Soft {
-    fn new(window: Canvas) -> Soft {
-        let out = Canvas::new(window.width, window.height);
-        Soft { slots: Vec::new(), window, out, uploads: 0, upload_px: 0 }
-    }
-}
-
-fn over(dst: &mut u32, src: u32) {
-    let a = src >> 24;
-    if a == 0 {
-        return;
-    }
-    if a == 255 {
-        *dst = src & 0xffffff;
-        return;
-    }
-    let channel = |shift: u32| (((src >> shift) & 255) + (((*dst >> shift) & 255) * (255 - a) + 127) / 255).min(255);
-    *dst = (channel(16) << 16) | (channel(8) << 8) | channel(0);
-}
-
-impl SceneBackend for Soft {
-    fn reserve_slots(&mut self, n: u32) {
-        while self.slots.len() < n as usize {
-            self.slots.push(vec![0xdead_beef; 256 * 256]);
-        }
-    }
-    fn upload(&mut self, slot: u32, w: u32, h: u32, pixels: &[u32], stride: usize) {
-        let s = &mut self.slots[slot as usize];
-        for y in 0..h as usize {
-            s[y * 256..y * 256 + w as usize].copy_from_slice(&pixels[y * stride..y * stride + w as usize]);
-        }
-        self.uploads += 1;
-        self.upload_px += (w * h) as usize;
-    }
-    fn begin(&mut self, _target: (u32, u32)) {
-        // Anything the plan forgets to draw stays this colour.
-        self.out.data.fill(0x00ff_00ff);
-    }
-    fn draw(&mut self, b: &Batch) {
-        let ow = self.out.width as usize;
-        for i in b.instances {
-            for dy in 0..i.dest.h {
-                for dx in 0..i.dest.w {
-                    let (x, y) = ((i.dest.x + dx) as usize, (i.dest.y + dy) as usize);
-                    let px = match b.target {
-                        Target::Window => self.window.data[y * ow + x],
-                        Target::Array if i.slot < 0 => i.color,
-                        Target::Array => self.slots[i.slot as usize][(i.src.1 + dy) as usize * 256 + (i.src.0 + dx) as usize],
-                    };
-                    let d = &mut self.out.data[y * ow + x];
-                    match b.blend {
-                        Blend::Opaque => *d = px & 0xff_ffff,
-                        Blend::Over => over(d, px),
-                    }
-                }
-            }
-        }
-    }
-    fn end(&mut self) {}
-}
 
 /// Remembers the draws.
 #[derive(Default)]
@@ -108,6 +40,17 @@ impl SceneBackend for Recorder {
         self.batches.push((b.target, b.blend, b.instances.len()));
     }
     fn end(&mut self) {}
+}
+
+fn soft(window: Canvas) -> SoftBackend {
+    let (w, h) = (window.width as usize, window.height as usize);
+    SoftBackend::new(window.data, w, h, Some(0x00ff_00ff))
+}
+
+fn out_canvas(be: &SoftBackend) -> Canvas {
+    let n = be.out.len();
+    let w = TARGET.0 as usize;
+    Canvas::from_pixels(w as u32, (n / w) as u32, be.out.clone())
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -158,17 +101,18 @@ struct LayerSpec {
     size: (u32, u32),
     offset: (i32, i32),
     sticky: Option<StickyAnchor>,
+    props: Option<LayerProps>,
 }
 
 fn base_spec(origin: (i32, i32), size: (u32, u32)) -> LayerSpec {
-    LayerSpec { kind: TileLayerKind::Base, origin, size, offset: (0, 0), sticky: None }
+    LayerSpec { kind: TileLayerKind::Base, origin, size, offset: (0, 0), sticky: None, props: None }
 }
 
 fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64, Tile)) -> TiledFrame {
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: None })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: s.props })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
@@ -245,10 +189,10 @@ fn check(f: &Frame, area: Rect, scroll: (f32, f32), scale: f32, target: (u32, u3
     f.present(&mut cpu, area, scroll, scale);
     let plan = plan(&input(f, area, scroll, scale, target), &SceneConfig::default());
     assert_eq!(plan.cpu, None, "the GPU may draw this");
-    let mut be = Soft::new(chrome(target.0, target.1));
+    let mut be = soft(chrome(target.0, target.1));
     let mut cache = TileCache::new(CacheConfig::default());
     let stats = execute(&mut cache, &plan, 1, &mut be).expect("fits");
-    if let Some((x, y, got, want)) = first_diff(&be.out, &cpu) {
+    if let Some((x, y, got, want)) = first_diff(&out_canvas(&be), &cpu) {
         panic!("pixel ({x}, {y}): gpu {got:08x}, cpu {want:08x} (scroll {scroll:?}, scale {scale})");
     }
     assert_eq!(stats.path, PathTaken::Gpu);
@@ -319,9 +263,9 @@ fn tile_layers_fixed_sticky_and_scrolling() {
     let o = origin_for(origin_dev);
     let specs = [
         base_spec(origin_dev, (700, 1300)),
-        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None },
-        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()) },
-        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None },
+        LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 330), offset: (0, 0), sticky: None, props: None },
+        LayerSpec { kind: TileLayerKind::Sticky, origin: (0, 700), size: (700, 150), offset: (0, 3), sticky: Some(sticky_anchor()), props: None },
+        LayerSpec { kind: TileLayerKind::Scroller, origin: (0, 900), size: (700, 400), offset: (5, -2), sticky: None, props: None },
     ];
     let t = tiled(&specs, DPR, &plain);
     let f = frame(Some(t), vec![], o, DPR, (0.0, o.1 + 10.0));
@@ -336,7 +280,7 @@ fn tile_layers_fixed_sticky_and_scrolling() {
 #[test]
 fn layers_with_a_missing_layer_tile_and_a_solid_layer_tile() {
     let origin_dev = (0, 0);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 520), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, 1.0, &|l, c, r| match (l, c, r) {
         (1, 1, 0) => (1, Tile::Absent),
         (1, 2, 1) => (1, Tile::Solid(0x80_40_20_10)),
@@ -387,7 +331,7 @@ fn page_layer_bands_and_solids_fixed_sticky_scroll() {
 fn tile_layers_and_page_layers_together() {
     let origin_dev = (0, 600);
     let o = origin_for(origin_dev);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, DPR, &plain);
     let f = frame(Some(t), page_layers(), o, DPR, (0.0, o.1));
     check(&f, page_area(), (0.0, o.1 + 63.3), DPR, TARGET);
@@ -412,10 +356,10 @@ fn the_scrollbar_thumb_is_the_cpu_one_within_a_snapped_pixel() {
         inp.thumb = Some(ThumbSpec { rect, color });
         let plan = plan(&inp, &SceneConfig::default());
         assert!(plan.needed.sprites.len() == if snapped.h > snapped.w + 1.0 && snapped.h > 2.0 * ((snapped.w + 1.0) / 2.0).floor() { 2 } else { 1 } || plan.needed.sprites.len() >= 1);
-        let mut be = Soft::new(chrome(TARGET.0, TARGET.1));
+        let mut be = soft(chrome(TARGET.0, TARGET.1));
         let mut cache = TileCache::new(CacheConfig::default());
         execute(&mut cache, &plan, 1, &mut be).unwrap();
-        let worst = be.out.data.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
+        let worst = be.out.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
         assert!(worst <= 2, "thumb {rect:?}: channel difference {worst}");
     }
 }
@@ -424,12 +368,13 @@ fn the_scrollbar_thumb_is_the_cpu_one_within_a_snapped_pixel() {
 
 #[test]
 fn the_cpu_composes_unless_everything_is_proven() {
-    let facts = Facts { has_frame: true, tiled: true, tree_ok: true, video_now: false };
+    let facts = Facts { has_frame: true, tiled: true, tree_ok: true, animated: false, video_now: false };
     assert_eq!(cpu_reason(&facts, &Clearances::all()), None);
     assert_eq!(cpu_reason(&facts, &Clearances::default()), Some(CpuReason::Embeds));
     assert_eq!(cpu_reason(&Facts { has_frame: false, ..facts }, &Clearances::all()), Some(CpuReason::NoFrame));
     assert_eq!(cpu_reason(&Facts { tiled: false, ..facts }, &Clearances::all()), Some(CpuReason::CanvasFrame));
     assert_eq!(cpu_reason(&Facts { tree_ok: false, ..facts }, &Clearances::all()), Some(CpuReason::InvalidTree));
+    assert_eq!(cpu_reason(&Facts { animated: true, ..facts }, &Clearances::all()), Some(CpuReason::Unproven("animated-layers")));
     assert_eq!(cpu_reason(&Facts { video_now: true, ..facts }, &Clearances::all()), Some(CpuReason::Video));
     assert_eq!(cpu_reason(&facts, &Clearances { no_embeds: false, ..Clearances::all() }), Some(CpuReason::Embeds));
     // Every overlay on its own sends the frame to the CPU.
@@ -460,12 +405,12 @@ fn a_cpu_plan_shows_only_the_window() {
     assert_eq!(p.quads[0].source, Source::Window);
     assert!(p.needed.tiles.is_empty());
     // Executed: no uploads, one window draw, the CPU's pixels.
-    let mut be = Soft::new(chrome(TARGET.0, TARGET.1));
+    let mut be = soft(chrome(TARGET.0, TARGET.1));
     let mut cache = TileCache::new(CacheConfig::default());
     let s = execute(&mut cache, &p, 1, &mut be).unwrap();
     assert_eq!((s.uploads, s.draws), (0, 1));
     assert_eq!(s.path, PathTaken::Cpu(CpuReason::Unproven("popups")));
-    assert!(first_diff(&be.out, &chrome(TARGET.0, TARGET.1)).is_none());
+    assert!(first_diff(&out_canvas(&be), &chrome(TARGET.0, TARGET.1)).is_none());
     // A frame without tiles, no frame at all, and a bad target.
     let canvas = frame(None, vec![], (0.0, 0.0), 1.0, (0.0, 0.0));
     assert_eq!(plan(&input(&canvas, area, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default()).cpu, Some(CpuReason::CanvasFrame));
@@ -587,7 +532,7 @@ fn solid_tiles_need_no_texture() {
 #[test]
 fn the_base_is_one_draw_and_layers_add_one_each() {
     let origin_dev = (0, 0);
-    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None }];
+    let specs = [base_spec(origin_dev, (700, 1300)), LayerSpec { kind: TileLayerKind::Fixed, origin: (0, 0), size: (700, 200), offset: (0, 0), sticky: None, props: None }];
     let t = tiled(&specs, 1.0, &plain);
     let f = frame(Some(t), page_layers(), (0.0, 0.0), 1.0, (0.0, 0.0));
     let mut cache = TileCache::new(CacheConfig::default());
@@ -690,3 +635,119 @@ fn page_layer_cells_are_cached_by_layer_identity_and_swept_with_it() {
     assert_eq!(s.uploads, cells);
     assert_eq!(cache.resident(), before, "the old cells' slots were reused");
 }
+
+#[test]
+fn the_cpu_fallback_composes_the_page_from_the_plan() {
+    let origin_dev = (0, 600);
+    let o = origin_for(origin_dev);
+    let t = tiled(&[base_spec(origin_dev, (700, 1300))], DPR, &plain);
+    let f = frame(Some(t), page_layers(), o, DPR, (0.0, o.1));
+    let scroll = (0.0, o.1 + 41.3);
+    let mut cpu = chrome(TARGET.0, TARGET.1);
+    f.present(&mut cpu, page_area(), scroll, DPR);
+    let p = plan(&input(&f, page_area(), scroll, DPR, TARGET), &SceneConfig::default());
+    // The window canvas as the UI leaves it: the chrome, no page.
+    let got = compose(&p, &chrome(TARGET.0, TARGET.1).data, TARGET.0 as usize, TARGET.1 as usize).unwrap();
+    assert!(got == cpu.data);
+}
+
+fn animated_frame(props: LayerProps, offset: (i32, i32)) -> Frame {
+    let origin_dev = (0, 600);
+    let o = origin_for(origin_dev);
+    let specs = [
+        base_spec(origin_dev, (700, 1300)),
+        LayerSpec { kind: TileLayerKind::Animated, origin: origin_dev, size: (700, 1300), offset, sticky: None, props: Some(props) },
+    ];
+    let ink = [(0, 3), (1, 3), (1, 4), (2, 4), (0, 5)];
+    let t = tiled(&specs, DPR, &|l, c, r| if l == 1 && !ink.contains(&(c, r)) { (1, Tile::Absent) } else { plain(l, c, r) });
+    frame(Some(t), vec![], o, DPR, (0.0, o.1))
+}
+
+fn rotation(deg: f32, k: f32, about: (f32, f32), by: (f32, f32)) -> [f32; 6] {
+    let (s, c) = deg.to_radians().sin_cos();
+    let (a, b, cc, d) = (c * k, s * k, -s * k, c * k);
+    // About `about`: x' = M (x - about) + about + by.
+    [a, b, cc, d, about.0 - (a * about.0 + cc * about.1) + by.0, about.1 - (b * about.0 + d * about.1) + by.1]
+}
+
+fn animated_cases() -> Vec<(&'static str, LayerProps, (i32, i32))> {
+    vec![
+        ("identity", LayerProps::IDENTITY, (0, 0)),
+        ("whole translate, faded", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 7.0, -3.0], opacity: 0.5 }, (0, 0)),
+        ("whole translate, opaque, layer offset", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, -40.0, 90.0], opacity: 1.0 }, (5, -2)),
+        ("fractional translate", LayerProps { transform: [1.0, 0.0, 0.0, 1.0, 3.4, 0.7], opacity: 1.0 }, (0, 0)),
+        ("rotate and scale, faded", LayerProps { transform: rotation(20.0, 1.3, (300.0, 1500.0), (10.0, 5.0)), opacity: 0.8 }, (0, 0)),
+        ("scale down", LayerProps { transform: rotation(0.0, 0.6, (300.0, 1500.0), (0.0, 0.0)), opacity: 1.0 }, (0, 0)),
+        ("quarter turn", LayerProps { transform: rotation(90.0, 1.0, (400.0, 1500.0), (0.0, 0.0)), opacity: 0.35 }, (0, 0)),
+    ]
+}
+
+#[test]
+fn animated_layers_match_the_cpu_compose() {
+    for (name, props, offset) in animated_cases() {
+        let f = animated_frame(props, offset);
+        let o = origin_for((0, 600));
+        for dy in [0.0, 37.3, 120.0] {
+            let scroll = (0.0, o.1 + dy);
+            let mut cpu = chrome(TARGET.0, TARGET.1);
+            f.present(&mut cpu, page_area(), scroll, DPR);
+            let p = plan(&input(&f, page_area(), scroll, DPR, TARGET), &SceneConfig::default());
+            assert_eq!(p.cpu, None, "{name}");
+            let mut be = soft(chrome(TARGET.0, TARGET.1));
+            let mut cache = TileCache::new(CacheConfig::default());
+            execute(&mut cache, &p, 1, &mut be).expect("fits");
+            let got = out_canvas(&be);
+            let worst = got.data.iter().zip(&cpu.data).map(|(a, b)| (0..3).map(|s| ((a >> (s * 8)) & 255).abs_diff((b >> (s * 8)) & 255)).max().unwrap()).max().unwrap();
+            let bad = got.data.iter().zip(&cpu.data).filter(|(a, b)| a != b).count();
+            assert!(worst <= 1, "{name} at scroll +{dy}: channel difference {worst} in {bad} px");
+            if name.contains("whole") || name == "identity" {
+                assert_eq!(bad, 0, "{name} (a copy) is exact");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_animated_layer_with_unusable_props_is_an_invalid_tree() {
+    let bad = LayerProps { transform: [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0], opacity: 1.0 };
+    let f = animated_frame(bad, (0, 0));
+    let o = origin_for((0, 600));
+    let p = plan(&input(&f, page_area(), (0.0, o.1), DPR, TARGET), &SceneConfig::default());
+    // The tree check refuses unusable properties before anything is planned.
+    assert_eq!(p.cpu, Some(CpuReason::InvalidTree));
+}
+
+/// The frame with other properties for its animated layer (the tiles are the same memory).
+fn with_props(f: &Frame, props: LayerProps) -> Frame {
+    let mut t = f.tiles.clone().unwrap();
+    let mut tree = (*t.tree).clone();
+    tree.layers[1].props = Some(props);
+    t.tree = Arc::new(tree);
+    Frame { tiles: Some(t), ..f.clone() }
+}
+
+#[test]
+fn moving_an_animated_layer_uploads_nothing_after_the_first_frame() {
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut be = Recorder::default();
+    let o = origin_for((0, 600));
+    let f0 = animated_frame(LayerProps::IDENTITY, (0, 0));
+    let mut run = |tx: f32, opacity: f32, whole: bool| {
+        let tx = if whole { tx.round() } else { tx };
+        let f = with_props(&f0, LayerProps { transform: [1.0, 0.0, 0.0, 1.0, tx, 0.0], opacity });
+        let p = plan(&input(&f, page_area(), (0.0, o.1), DPR, TARGET), &SceneConfig::default());
+        execute(&mut cache, &p, 1, &mut be).unwrap()
+    };
+    let first = run(0.0, 1.0, true);
+    assert!(first.uploads > 0);
+    // Fade, whole moves and resampled moves: the same cells.
+    for (tx, op, whole) in [(12.0, 1.0, true), (12.5, 1.0, false), (25.25, 0.4, false), (3.0, 0.7, true)] {
+        let s = run(tx, op, whole);
+        assert_eq!(s.uploads, 0, "move {tx} fade {op}");
+    }
+}
+
+// Real GL against the same fixtures (skipped where no GL context can be made).
+#[cfg(all(test, unix, not(target_os = "android")))]
+#[path = "gl_harness.rs"]
+mod gl_harness;

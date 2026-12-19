@@ -147,6 +147,8 @@ struct Want {
     visible: bool,
     size: (u32, u32),
     src: UploadSrc,
+    /// Index into `Needed::inks` for an animated cell.
+    ink: usize,
 }
 
 impl TileCache {
@@ -227,20 +229,23 @@ impl TileCache {
         let mut wants: Vec<Want> = Vec::with_capacity(needed.tiles.len() + needed.pieces.len() + needed.sprites.len());
         for t in &needed.tiles {
             let ptr = t.buf.as_slice().as_ptr() as usize;
-            wants.push(Want { key: TexKey::Tile { tab: needed.tab, key: t.key }, version: Version::Tile { gen: t.gen, ptr }, visible: t.visible, size: (256, 256), src: UploadSrc::Tile(t.buf.clone()) });
+            wants.push(Want { key: TexKey::Tile { tab: needed.tab, key: t.key }, version: Version::Tile { gen: t.gen, ptr }, visible: t.visible, size: (256, 256), src: UploadSrc::Tile(t.buf.clone()), ink: usize::MAX });
         }
         for p in &needed.pieces {
             let Some(layer) = needed.layers.get(p.layer) else { continue };
             let addr = Arc::as_ptr(layer) as usize;
             let key = TexKey::Piece { layer: addr, band: p.band, col: p.col, row: p.row };
             let src = UploadSrc::Piece { layer: layer.clone(), band: p.band, x: p.col as u32 * 256, y: p.row as u32 * 256 };
-            wants.push(Want { key, version: Version::Fixed, visible: true, size: (p.w as u32, p.h as u32), src });
+            wants.push(Want { key, version: Version::Fixed, visible: true, size: (p.w as u32, p.h as u32), src, ink: usize::MAX });
         }
         for s in &needed.sprites {
             let key = TexKey::Sprite(s.key);
             let (w, h) = s.key.size();
             // Rendered only when it must be uploaded (below).
-            wants.push(Want { key, version: Version::Fixed, visible: true, size: (w, h), src: UploadSrc::Owned(Arc::new(Vec::new())) });
+            wants.push(Want { key, version: Version::Fixed, visible: true, size: (w, h), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: usize::MAX });
+        }
+        for c in &needed.cells {
+            wants.push(Want { key: c.key, version: Version::Fixed, visible: true, size: (256, 256), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: c.ink });
         }
         // What is already there is in use this frame (pinned against eviction).
         let mut stale: Vec<usize> = Vec::new();
@@ -299,6 +304,10 @@ impl TileCache {
             let w = &mut wants[i];
             let src = match w.key {
                 TexKey::Sprite(k) => UploadSrc::Owned(Arc::new(sprites::render(k))),
+                TexKey::Ink { col, row, .. } => match needed.inks.get(w.ink) {
+                    Some(ink) => UploadSrc::Owned(Arc::new(ink.cell_pixels(col as i32, row as i32))),
+                    None => continue,
+                },
                 _ => w.src.clone(),
             };
             if let TexKey::Piece { layer, .. } = w.key {

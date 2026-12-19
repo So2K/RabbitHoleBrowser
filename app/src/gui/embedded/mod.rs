@@ -263,6 +263,12 @@ fn frame_view(frame: &RemoteFrame, scale: f32) -> Option<ViewSize> {
 }
 
 impl Tree {
+    /// Is any cross-site child frame known? (The GPU compositor leaves the
+    /// page to the CPU then: the children are found by marker pixels.)
+    pub(in crate::gui) fn has_nodes(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
     /// The session driver can verify process separation without exposing
     /// any child DOM, storage, request URL or pixels to the parent document.
     pub(super) fn live_frames(&self) -> impl Iterator<Item = (&ContentHandle, bool)> {

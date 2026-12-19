@@ -75,6 +75,62 @@ pub enum TexKey {
     Piece { layer: usize, band: u32, col: u16, row: u16 },
     /// A scrollbar part (see `sprites.rs`).
     Sprite(sprites::SpriteKey),
+    /// A cell of an animated layer's ink (see [`InkBuf`]); `sig` names the
+    /// tiles it was cut from.
+    Ink { tab: TabId, layer: u16, sig: u64, col: u16, row: u16 },
+}
+
+/// Texels a cell of an animated layer's ink shows (the slice holds 256: one
+/// more at each end than a pixel of a bilinear tap needs on its own).
+pub const CELL: i32 = 254;
+
+/// The ink of an animated layer as one buffer (what `TiledFrame::layer_ink`
+/// returns), cut into cells on demand. Cell (`col`, `row`) holds the 256
+/// texels from ink position (`col * 254 - 1`, `row * 254 - 1`) on, so that a
+/// pixel whose bilinear taps start at texel `i` in [`col * 254 - 1`,
+/// `col * 254 + 253`) finds both taps of each axis in it. Texels outside the
+/// buffer are transparent.
+pub struct InkBuf {
+    pub px: Vec<u32>,
+    pub size: (u32, u32),
+    /// Page-grid device px of the buffer's top-left pixel.
+    pub origin: (i32, i32),
+}
+
+impl InkBuf {
+    pub fn cell_pixels(&self, col: i32, row: i32) -> Vec<u32> {
+        let (sw, sh) = (self.size.0 as i32, self.size.1 as i32);
+        let (x0, y0) = (col * CELL - 1, row * CELL - 1);
+        let mut out = vec![0u32; 256 * 256];
+        for ky in 0..256i32 {
+            let y = y0 + ky;
+            if y < 0 || y >= sh {
+                continue;
+            }
+            let (a, b) = (x0.max(0), (x0 + 256).min(sw));
+            if a >= b {
+                continue;
+            }
+            let src = &self.px[(y * sw + a) as usize..(y * sw + b) as usize];
+            out[(ky * 256 + (a - x0)) as usize..(ky * 256 + (b - x0)) as usize].copy_from_slice(src);
+        }
+        out
+    }
+}
+
+/// Where a pixel of an animated quad finds its texels: the inverse of the
+/// layer's map (as `animated::blend_with_props` computes it) and what places
+/// the ink in the window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Xf {
+    /// `[ia, ib, ic, id, ie, if]`: page grid -> rest position.
+    pub inv: [f32; 6],
+    /// Where the page grid's origin is in the window canvas.
+    pub base: (i32, i32),
+    /// Page-grid position of the ink buffer's top-left pixel.
+    pub origin: (i32, i32),
+    /// Ink position of the first texel of the cell.
+    pub cell: (i32, i32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,8 +165,12 @@ pub struct Quad {
     pub dest: IRect,
     pub src: (i32, i32),
     pub blend: Blend,
-    /// Reserved for animated layers (1.0 now).
+    /// Group opacity of a faded animated layer (1.0: none).
     pub opacity: f32,
+    /// Resample the cell by this map (animated layers moved by more than whole
+    /// pixels); `dest` is then the part of the window it may reach, and `src`
+    /// is unused.
+    pub xf: Option<Xf>,
 }
 
 /// Why the GPU does not draw the page area of a frame itself.
@@ -199,6 +259,8 @@ pub struct Facts {
     pub has_frame: bool,
     pub tiled: bool,
     pub tree_ok: bool,
+    /// The tree has an animated layer without usable properties.
+    pub animated: bool,
     /// `frame.video` is non-empty and `Frame::present` would composite it
     /// (the scroll and the zoom are the ones the frame was painted for).
     pub video_now: bool,
@@ -214,6 +276,9 @@ pub fn cpu_reason(f: &Facts, clear: &Clearances) -> Option<CpuReason> {
     }
     if !f.tree_ok {
         return Some(CpuReason::InvalidTree);
+    }
+    if f.animated {
+        return Some(CpuReason::Unproven("animated-layers"));
     }
     if !clear.no_embeds {
         return Some(CpuReason::Embeds);
@@ -282,6 +347,13 @@ pub struct NeededPiece {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NeededCell {
+    /// Index into [`Needed::inks`].
+    pub ink: usize,
+    pub key: TexKey,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NeededSprite {
     pub key: sprites::SpriteKey,
 }
@@ -294,6 +366,15 @@ pub struct Needed {
     pub layers: Vec<Arc<PageLayer>>,
     pub pieces: Vec<NeededPiece>,
     pub sprites: Vec<NeededSprite>,
+    pub inks: Vec<Arc<InkBuf>>,
+    pub cells: Vec<NeededCell>,
+}
+
+impl Needed {
+    /// Textures the frame being drawn needs resident at once.
+    pub fn pinned(&self) -> usize {
+        self.tiles.iter().filter(|t| t.visible).count() + self.pieces.len() + self.sprites.len() + self.cells.len()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -335,7 +416,39 @@ impl ScenePlan {
 }
 
 fn window_quad(dest: IRect) -> Quad {
-    Quad { source: Source::Window, dest, src: (dest.x, dest.y), blend: Blend::Opaque, opacity: 1.0 }
+    Quad { source: Source::Window, dest, src: (dest.x, dest.y), blend: Blend::Opaque, opacity: 1.0, xf: None }
+}
+
+/// The ink buffer of an animated layer and a signature of the tiles it was
+/// made from, kept while the same tiles are shown (assembling it copies the
+/// layer's tiles).
+fn ink_of(tab: TabId, t: &crate::gui::content::TiledFrame, layer: usize) -> Option<(Arc<InkBuf>, u64)> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::Mutex;
+    static MEMO: Mutex<Vec<(TabId, u16, u64, Option<Arc<InkBuf>>)>> = Mutex::new(Vec::new());
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let info = &t.tree.layers[layer];
+    (info.origin_dev, info.size_dev).hash(&mut h);
+    let start = t.updates.partition_point(|u| (u.key.layer as usize) < layer);
+    for u in t.updates[start..].iter().take_while(|u| u.key.layer as usize == layer) {
+        (u.key.col, u.key.row, u.gen).hash(&mut h);
+        match &u.data {
+            TileData::Pixels(b) => (1u8, b.as_slice().as_ptr() as usize).hash(&mut h),
+            TileData::Solid(p) => (2u8, *p).hash(&mut h),
+            TileData::Unchanged => 3u8.hash(&mut h),
+        }
+    }
+    let sig = h.finish();
+    let mut memo = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = memo.iter().find(|m| m.0 == tab && m.1 == layer as u16 && m.2 == sig) {
+        return m.3.clone().map(|i| (i, sig));
+    }
+    let ink = t.layer_ink(layer).map(|(px, size, origin)| Arc::new(InkBuf { px, size, origin }));
+    if memo.len() >= 8 {
+        memo.remove(0);
+    }
+    memo.push((tab, layer as u16, sig, ink.clone()));
+    ink.map(|i| (i, sig))
 }
 
 /// Largest window edge the GPU path accepts (a destroyed Android window
@@ -353,6 +466,7 @@ struct Builder {
     seen_tiles: HashSet<TileKey>,
     seen_pieces: HashSet<(usize, u32, u16, u16)>,
     seen_sprites: HashSet<sprites::SpriteKey>,
+    seen_cells: HashSet<TexKey>,
 }
 
 impl Builder {
@@ -364,7 +478,7 @@ impl Builder {
             return false;
         }
         let src = (src.0 + r.x - dest.x, src.1 + r.y - dest.y);
-        self.quads.push(Quad { source, dest: r, src, blend, opacity: 1.0 });
+        self.quads.push(Quad { source, dest: r, src, blend, opacity: 1.0, xf: None });
         self.stats.quads += 1;
         true
     }
@@ -502,6 +616,82 @@ impl Builder {
         }
     }
 
+    /// An animated layer: its ink as cells, drawn copied (a whole-pixel move)
+    /// or resampled (any other), faded by its opacity.
+    fn animated(&mut self, tab: TabId, t: &crate::gui::content::TiledFrame, layer: usize, grid: (i32, i32), p: &crate::gui::content::tiles::LayerProps) {
+        use crate::gui::content::animated::{fade_of, whole_translation};
+        let op = fade_of(p);
+        if op == 0 || !p.valid() {
+            return;
+        }
+        let Some((ink, sig)) = ink_of(tab, t, layer) else { return };
+        let (sw, sh) = (ink.size.0 as i32, ink.size.1 as i32);
+        let opacity = op as f32 / 255.0;
+        let mut used = false;
+        let mut cell_key = |s: &mut Builder, c: i32, r: i32| {
+            let key = TexKey::Ink { tab, layer: layer as u16, sig, col: c as u16, row: r as u16 };
+            if s.seen_cells.insert(key) {
+                if !used {
+                    used = true;
+                    s.needed.inks.push(ink.clone());
+                }
+                s.needed.cells.push(NeededCell { ink: s.needed.inks.len() - 1, key });
+            }
+            key
+        };
+        let clip = self.area;
+        if let Some((tx, ty)) = whole_translation(p) {
+            let (dx, dy) = (ink.origin.0 + grid.0 + tx, ink.origin.1 + grid.1 + ty);
+            for r in 0..(sh + CELL - 1) / CELL {
+                for c in 0..(sw + CELL - 1) / CELL {
+                    let cell = IRect::new(dx + c * CELL, dy + r * CELL, CELL.min(sw - c * CELL), CELL.min(sh - r * CELL));
+                    let vis = cell.intersect(&clip);
+                    if vis.is_empty() {
+                        continue;
+                    }
+                    let key = cell_key(self, c, r);
+                    // Texel 1 of the cell is ink column `c * CELL`.
+                    self.quads.push(Quad { source: Source::Tex(key), dest: vis, src: (1 + vis.x - cell.x, 1 + vis.y - cell.y), blend: Blend::Over, opacity, xf: None });
+                    self.stats.quads += 1;
+                    self.stats.piece_quads += 1;
+                }
+            }
+            return;
+        }
+        let [a, bb, c, d, e, f] = p.transform;
+        let det = a * d - bb * c;
+        if det.abs() < 1e-12 {
+            return;
+        }
+        let (ia, ib, ic, id) = (d / det, -bb / det, -c / det, a / det);
+        let (ie, iff) = (-(ia * e + ic * f), -(ib * e + id * f));
+        let inv = [ia, ib, ic, id, ie, iff];
+        // Cells whose first tap lies in [col * CELL - 1, col * CELL + 253).
+        for r in 0..=(sh / CELL) {
+            for col in 0..=(sw / CELL) {
+                let (u0, v0) = ((col * CELL - 1) as f32 + 0.5, (r * CELL - 1) as f32 + 0.5);
+                let corners = [(0.0, 0.0), (CELL as f32, 0.0), (0.0, CELL as f32), (CELL as f32, CELL as f32)].map(|(x, y)| {
+                    let (gx, gy) = (ink.origin.0 as f32 + u0 + x, ink.origin.1 as f32 + v0 + y);
+                    (a * gx + c * gy + e + grid.0 as f32, bb * gx + d * gy + f + grid.1 as f32)
+                });
+                let lo = |k: usize| corners.iter().map(|p| if k == 0 { p.0 } else { p.1 }).fold(f32::INFINITY, f32::min);
+                let hi = |k: usize| corners.iter().map(|p| if k == 0 { p.0 } else { p.1 }).fold(f32::NEG_INFINITY, f32::max);
+                let (x0, y0) = (lo(0).floor() as i64 - 1, lo(1).floor() as i64 - 1);
+                let (x1, y1) = (hi(0).ceil() as i64 + 1, hi(1).ceil() as i64 + 1);
+                let bound = IRect::new(x0.clamp(-1 << 20, 1 << 20) as i32, y0.clamp(-1 << 20, 1 << 20) as i32, (x1 - x0).clamp(0, 1 << 21) as i32, (y1 - y0).clamp(0, 1 << 21) as i32);
+                let dest = bound.intersect(&clip);
+                if dest.is_empty() {
+                    continue;
+                }
+                let key = cell_key(self, col, r);
+                let xf = Xf { inv, base: grid, origin: ink.origin, cell: (col * CELL - 1, r * CELL - 1) };
+                self.quads.push(Quad { source: Source::Tex(key), dest, src: (0, 0), blend: Blend::Over, opacity, xf: Some(xf) });
+                self.stats.quads += 1;
+                self.stats.piece_quads += 1;
+            }
+        }
+    }
+
     fn sprite(&mut self, key: sprites::SpriteKey, dest: IRect) {
         let all = self.area;
         if self.push(Source::Tex(TexKey::Sprite(key)), dest, (0, 0), all, Blend::Over) && self.seen_sprites.insert(key) {
@@ -555,6 +745,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         has_frame: frame.is_some(),
         tiled: tiles.is_some(),
         tree_ok: tiles.is_some_and(|t| tree_valid(&t.tree)),
+        animated: tiles.is_some_and(|t| t.tree.layers.iter().any(|l| l.kind == TileLayerKind::Animated && !l.props.is_some_and(|p| p.valid()))),
         video_now: frame.is_some_and(|f| !f.video.is_empty() && inp.scroll == f.scroll && inp.scale == f.scale),
     };
     if let Some(reason) = cpu_reason(&facts, &inp.clear) {
@@ -571,6 +762,7 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         seen_tiles: HashSet::new(),
         seen_pieces: HashSet::new(),
         seen_sprites: HashSet::new(),
+        seen_cells: HashSet::new(),
     };
     let target_rect = IRect::new(0, 0, w as i32, h as i32);
     // What the CPU painted outside the page area: chrome.
@@ -599,6 +791,15 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
     let painted = frame.painted_origin(inp.area, s);
     for (i, info) in t.tree.layers.iter().enumerate().skip(1) {
         if info.kind == TileLayerKind::Base {
+            continue;
+        }
+        if info.kind == TileLayerKind::Animated {
+            // On the page grid: the grid's origin lies where the base's window corner does, less that corner's grid position.
+            let o = t.tree.layers[0].origin_dev;
+            let grid = (base.0 - o.0 + info.offset_dev.0, base.1 - o.1 + info.offset_dev.1);
+            if let Some(p) = &info.props {
+                b.animated(inp.tab, t, i, grid, p);
+            }
             continue;
         }
         let at = frame.tile_layer_origin(info, inp.area, base, painted, inp.scroll, s);

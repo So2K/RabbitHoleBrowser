@@ -61,6 +61,8 @@ pub(crate) struct DamageTracker {
     prev: Vec<u32>,
     size: (usize, usize),
     key: u64,
+    /// The last diff left the page rows out (the GPU drew them).
+    skipped: bool,
 }
 
 impl DamageTracker {
@@ -74,9 +76,22 @@ impl DamageTracker {
     /// that places them in the window (origin, surface size, background):
     /// when it changes, the answer is the whole canvas.
     pub fn diff(&mut self, cur: &[u32], w: usize, h: usize, key: u64) -> Damage {
+        self.diff_skipping(cur, w, h, key, None)
+    }
+
+    /// Like [`DamageTracker::diff`], with the canvas rows `skip` (top, bottom)
+    /// left out: the GPU draws them from elsewhere and the canvas holds
+    /// nothing worth comparing there. A change between skipping and not
+    /// skipping answers with the whole canvas.
+    pub fn diff_skipping(&mut self, cur: &[u32], w: usize, h: usize, key: u64, skip: Option<(usize, usize)>) -> Damage {
         if cur.len() != w * h || w == 0 || h == 0 {
             self.reset();
             return None;
+        }
+        let skip = skip.map(|(a, b)| (a.min(h), b.min(h))).filter(|(a, b)| a < b);
+        if self.skipped != skip.is_some() {
+            self.skipped = skip.is_some();
+            self.prev.clear();
         }
         if self.prev.len() != cur.len() || self.size != (w, h) || self.key != key {
             self.prev.clear();
@@ -85,13 +100,14 @@ impl DamageTracker {
             self.key = key;
             return None;
         }
-        let same = |y: usize| self.prev[y * w..(y + 1) * w] == cur[y * w..(y + 1) * w];
+        let left_out = |y: usize| skip.is_some_and(|(a, b)| (a..b).contains(&y));
+        let same = |y: usize| left_out(y) || self.prev[y * w..(y + 1) * w] == cur[y * w..(y + 1) * w];
         let Some(top) = (0..h).find(|&y| !same(y)) else {
             return Some(DRect { x: 0, y: 0, w: 0, h: 0 });
         };
         let bottom = (top..h).rev().find(|&y| !same(y)).unwrap_or(top);
         let (mut x0, mut x1) = (w, 0);
-        for y in top..=bottom {
+        for y in (top..=bottom).filter(|&y| !left_out(y)) {
             let (a, b) = (&self.prev[y * w..(y + 1) * w], &cur[y * w..(y + 1) * w]);
             if let Some(first) = a.iter().zip(b).position(|(p, c)| p != c) {
                 let last = a.iter().zip(b).rposition(|(p, c)| p != c).unwrap_or(first);
@@ -99,7 +115,7 @@ impl DamageTracker {
                 x1 = x1.max(last + 1);
             }
         }
-        for y in top..=bottom {
+        for y in (top..=bottom).filter(|&y| !left_out(y)) {
             self.prev[y * w + x0..y * w + x1].copy_from_slice(&cur[y * w + x0..y * w + x1]);
         }
         Some(DRect { x: x0, y: top, w: x1 - x0, h: bottom + 1 - top })
