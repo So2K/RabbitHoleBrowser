@@ -680,6 +680,7 @@ impl<'a> Layouter<'a> {
             } else {
                 let gaps = (info.colspan - 1) as f32 * hs;
                 let range = s..e;
+                let declared = fixed.is_some();
                 let fixed = |c: usize| cols.fixed[c].is_some() && cols.pct[c].is_none();
                 let auto = |c: usize| cols.fixed[c].is_none() && cols.pct[c].is_none();
                 if !table.style.border_collapse && range.clone().any(fixed) && range.clone().any(auto) {
@@ -694,8 +695,12 @@ impl<'a> Layouter<'a> {
                 }
                 if cmax > sum_max {
                     spread(&mut cols.max[s..e], &weights, cmax - sum_max);
-                    for c in s..e {
-                        span_max[c] = span_max[c].max(cols.max[c]);
+                    // Only a declared cell width does this; wide contents do not
+                    // widen columns that have a declared width.
+                    if declared {
+                        for c in s..e {
+                            span_max[c] = span_max[c].max(cols.max[c]);
+                        }
                     }
                 }
             }

@@ -1087,3 +1087,13 @@ fn a_spanning_cell_widens_columns_with_declared_widths_in_proportion() {
     let t = fx.layout();
     assert_px!(fx.rect(&t, "a").w, 17.0, t);
 }
+
+#[test]
+fn wide_contents_of_a_spanning_cell_do_not_widen_declared_columns() {
+    let fx = Fx::new(
+        "<!DOCTYPE html><table style='border-spacing:0'><col style='width:50px'><col style='width:50px'><tr><td>50</td><td>50</td></tr><tr><td id=a colspan=2><div style='display:inline-block;width:50px'>a</div> <div style='display:inline-block;width:50px'>b</div> <div style='display:inline-block;width:50px'>c</div> <div style='display:inline-block;width:50px'>d</div></td></tr></table>",
+        &format!("{RESET} td {{ padding: 0 }}"),
+    );
+    let t = fx.layout();
+    assert_px!(fx.rect(&t, "a").w, 100.0, t);
+}
