@@ -541,7 +541,29 @@ fn resolved_empty_string(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResu
 }
 
 fn nav_languages(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(realm.new_array_value(vec![Value::str("en-US"), Value::str("en")]))
+    let tags = accepted_languages().into_iter().map(|t| Value::str(&t)).collect();
+    Ok(realm.new_array_value(tags))
+}
+
+fn nav_language(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::str(&accepted_languages()[0]))
+}
+
+/// The language tags of the `Accept-Language` the page's requests carry,
+/// in order and without weights (never empty).
+fn accepted_languages() -> Vec<String> {
+    let header = with_env(|env| env.accept_language());
+    let mut tags: Vec<String> = header
+        .split(',')
+        .filter_map(|part| {
+            let tag = part.split(';').next()?.trim();
+            (!tag.is_empty() && tag != "*" && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| tag.to_string())
+        })
+        .collect();
+    if tags.is_empty() {
+        tags.push("en-US".to_string());
+    }
+    tags
 }
 
 fn nav_get_battery(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -676,8 +698,8 @@ fn make_navigator(realm: &mut Realm) -> ObjectId {
     realm.define_accessor(o, "appVersion", Some(nav_app_version), None, ACC);
     realm.define_accessor(o, "vendor", Some(nav_vendor), None, ACC);
     realm.define_accessor(o, "languages", Some(nav_languages), None, ACC);
+    realm.define_accessor(o, "language", Some(nav_language), None, ACC);
     for (k, v) in [
-        ("language", Value::str("en-US")),
         ("platform", Value::str(if cfg!(target_os = "android") { "Linux armv8l" } else if cfg!(windows) { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" })),
         ("appName", Value::str("Netscape")),
         ("appCodeName", Value::str("Mozilla")),
@@ -798,11 +820,11 @@ fn this_screen(realm: &mut Realm, this: &Value) -> JsResult<()> {
 }
 
 fn viewport_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().0) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().0) as f64))
 }
 
 fn viewport_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.viewport().1) as f64))
+    Ok(Value::Number(with_env(|env| env.fresh_viewport().1) as f64))
 }
 
 fn screen_width(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Value> {
@@ -860,11 +882,11 @@ fn win_inner_height(realm: &mut Realm, this: Value, a: &[Value]) -> JsResult<Val
 }
 
 fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().0) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().0))))
 }
 
 fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    Ok(Value::Number(with_env(|env| env.scroll().1) as f64))
+    Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll().1))))
 }
 
 fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {

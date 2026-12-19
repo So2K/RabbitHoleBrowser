@@ -286,6 +286,9 @@ fn invalid_list_style_and_weight_are_dropped() {
     let s = one("list-style: none none");
     assert_eq!(s.list_style_type, ListStyleType::None);
     assert_eq!(one("list-style-type: lower-greek").list_style_type, ListStyleType::LowerGreek);
+    // A counter style name the engine does not know falls back to decimal, in any case.
+    assert_eq!(one("list-style-type: Custom-Style").list_style_type, ListStyleType::Decimal);
+    assert_eq!(one("list-style-type: custom-style").list_style_type, ListStyleType::Decimal);
     assert_eq!(one("font-weight: 700; font-weight: 9000").font_weight, 700);
     assert_eq!(one("font-weight: 1000").font_weight, 1000);
     assert_eq!(one("font-size: 20px; font-size: -0.5in").font_size, 20.0);
@@ -588,6 +591,32 @@ fn stacking_context_detection() {
     assert!(one("isolation: isolate").is_stacking_context());
     assert!(one("will-change: transform").is_stacking_context());
     assert!(one("position: fixed").is_stacking_context());
+}
+
+#[test]
+fn will_change_creates_contexts_and_containing_blocks() {
+    for name in ["translate", "rotate", "scale", "perspective", "transform-style", "view-transition-name", "position", "clip-path", "mask", "mix-blend-mode", "opacity", "contain"] {
+        assert!(one(&format!("will-change: {name}")).is_stacking_context(), "{name}");
+    }
+    assert!(!one("will-change: height").is_stacking_context());
+    assert!(!one("will-change: scroll-position, contents").is_stacking_context());
+    for name in ["filter", "backdrop-filter", "transform", "perspective", "contain", "translate"] {
+        assert!(one(&format!("will-change: {name}")).establishes_fixed_containing_block(), "{name}");
+    }
+    assert!(!one("will-change: opacity").establishes_fixed_containing_block());
+    // `position` contains absolute boxes only.
+    let s = one("will-change: position");
+    assert!(!s.establishes_fixed_containing_block() && s.establishes_abs_containing_block());
+    assert!(one("will-change: opacity, filter").establishes_fixed_containing_block());
+    // z-index needs a positioned box or a flex or grid item.
+    assert!(!one("will-change: z-index").is_stacking_context());
+    assert!(one("position: relative; will-change: z-index").is_stacking_context());
+    let (doc, t) = styled("<div><p>x</p></div>", "div { display: flex } p { will-change: z-index }");
+    assert!(style_of(&doc, &t, "p").is_stacking_context());
+    // The root's filter belongs to the viewport.
+    let (doc, t) = styled("<p>x</p>", "html { will-change: filter }");
+    let root = doc.find_element("html").unwrap();
+    assert!(!t.get(root).unwrap().establishes_fixed_containing_block());
 }
 
 #[test]
@@ -1165,7 +1194,7 @@ fn supports_declaration_validation() {
         ("contain", "paint"), ("content-visibility", "auto"), ("container-type", "inline-size"), ("will-change", "transform"),
         ("touch-action", "none"), ("user-select", "none"), ("-webkit-user-select", "none"), ("appearance", "none"),
         ("scroll-behavior", "smooth"), ("overscroll-behavior", "contain"), ("accent-color", "red"), ("color-scheme", "dark"),
-        ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
+        ("box-decoration-break", "clone"), ("-webkit-box-decoration-break", "slice"), ("isolation", "isolate"), ("mix-blend-mode", "multiply"), ("hyphens", "auto"), ("word-break", "break-all"),
         ("overflow-wrap", "anywhere"), ("text-wrap", "balance"), ("tab-size", "4"), ("caret-color", "red"), ("cursor", "pointer"),
         ("outline", "none"), ("outline-offset", "2px"), ("list-style", "none"), ("counter-reset", "x"), ("content", "'x'"),
         ("quotes", "none"), ("vertical-align", "middle"), ("z-index", "auto"), ("overflow", "clip"), ("visibility", "visible"),
@@ -1199,6 +1228,29 @@ fn gradients_of_css4_colors_default_to_oklab() {
     let oklab = crate::ColorInterp { space: crate::InterpSpace::Oklab, hue: crate::HueMethod::Shorter };
     assert_eq!(interp("background-image: linear-gradient(red, oklch(50% 0.1 30))"), (oklab, true));
     assert_eq!(interp("background-image: linear-gradient(in srgb, red, color(srgb 0 0 1))").0, crate::ColorInterp::default());
+}
+
+#[test]
+fn nested_layers_rank_below_the_rules_of_their_parent() {
+    let green = rabbithole_gfx::Color::rgb(0, 128, 0);
+    let bg = |css: &str| {
+        let (doc, t) = styled("<p>x</p>", css);
+        style_of(&doc, &t, "p").background_color
+    };
+    // The outer layer's own rules beat a later nested layer.
+    assert_eq!(bg("@layer { p { background-color: green } @layer { p { background-color: red } } }"), green);
+    assert_eq!(bg("@layer { @layer { p { background-color: red } } p { background-color: green } }"), green);
+    // An earlier-declared layer loses to a later one, whatever the nesting.
+    assert_eq!(bg("@layer a.b { p { background-color: red } } @layer a { p { background-color: green } }"), green);
+    assert_eq!(bg("@layer a { p { background-color: red } } @layer b.c { p { background-color: green } }"), green);
+    // Invalid layer names drop the rule.
+    assert_eq!(bg("@layer 123 { p { background-color: red } } p { background-color: green }"), green);
+}
+
+#[test]
+fn registered_properties_follow_layer_precedence() {
+    let (doc, t) = styled("<p>x</p>", "@property --x { syntax: '<color>'; inherits: false; initial-value: green } @layer a { @property --x { syntax: '<color>'; inherits: false; initial-value: red } } p { background-color: var(--x) }");
+    assert_eq!(style_of(&doc, &t, "p").background_color, rabbithole_gfx::Color::rgb(0, 128, 0));
 }
 
 #[test]
@@ -1519,6 +1571,19 @@ fn incremental_restyle_resolves_rem_against_unchanged_root_font_size() {
 }
 
 #[test]
+fn box_decoration_break_parses_both_spellings() {
+    assert!(one("box-decoration-break: clone").box_decoration_clone);
+    assert!(one("-webkit-box-decoration-break: clone").box_decoration_clone);
+    assert!(!one("box-decoration-break: slice").box_decoration_clone);
+    assert!(!one("box-decoration-break: clone; box-decoration-break: bogus; box-decoration-break: slice").box_decoration_clone);
+    assert!(one("box-decoration-break: clone; box-decoration-break: bogus").box_decoration_clone);
+    // Not inherited.
+    let (doc, tree) = styled("<div><p>x</p></div>", "div {box-decoration-break: clone}");
+    assert!(style_of(&doc, &tree, "div").box_decoration_clone);
+    assert!(!style_of(&doc, &tree, "p").box_decoration_clone);
+}
+
+#[test]
 fn overflow_anchor_is_a_reset_property() {
     let (doc, tree) = styled("<div><p>x</p></div><section>y</section>", "div {overflow-anchor: none} section {overflow-anchor: none; overflow-anchor: bogus}");
     assert!(style_of(&doc, &tree, "div").overflow_anchor_none);
@@ -1634,4 +1699,209 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
     let s = one("contain-intrinsic-block-size: auto 7px; contain-intrinsic-inline-size: 3px");
     assert_eq!((s.contain_intrinsic_width, s.contain_intrinsic_height), (Some(3.0), Some(7.0)));
     assert!(!s.contain_intrinsic_width_auto && s.contain_intrinsic_height_auto);
+}
+
+#[test]
+fn font_family_keeps_generics_for_computed_serialization() {
+    let s = one("font-family: Helvetica, 'serif', sans-serif, cursive");
+    assert_eq!(s.font_family_list, vec!["Helvetica".to_string(), "\"serif\"".to_string()]);
+    assert_eq!(
+        s.rare.as_ref().and_then(|r| r.font_generics()),
+        Some(&["Helvetica".to_string(), "\"serif\"".to_string(), "sans-serif".to_string(), "cursive".to_string()][..])
+    );
+    // The `font` shorthand and inheritance carry the list too.
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font: 12px Foo, monospace } p { font-size: 20px }");
+    let p = style_of(&doc, &t, "p");
+    assert_eq!(p.rare.as_ref().and_then(|r| r.font_generics()), Some(&["Foo".to_string(), "monospace".to_string()][..]));
+    // A list without generics clears it.
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-family: serif } p { font-family: Bar }");
+    assert_eq!(style_of(&doc, &t, "p").rare.as_ref().and_then(|r| r.font_generics()), None);
+}
+
+#[test]
+fn font_shorthand_resets_longhands_and_accepts_system_fonts() {
+    let s = one("font-variant-ligatures: none; font-size-adjust: 0.5; font-variation-settings: 'wght' 700; font-optical-sizing: none; font: 16px serif");
+    assert!(s.font_features.is_none());
+    assert!(s.font_size_adjust.is_none());
+    assert!(s.font_variation_settings.is_empty());
+    assert_eq!(crate::props::keyword_props::computed(&s, "font-optical-sizing").as_deref(), Some("auto"));
+    let s = one("font: caption");
+    assert!((s.font_size - 40.0 / 3.0).abs() < 1e-3);
+    assert_eq!(s.font_weight, 400);
+}
+
+#[test]
+fn bolder_and_lighter_keep_extreme_weights() {
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-weight: 950 } p { font-weight: bolder }");
+    assert_eq!(style_of(&doc, &t, "p").font_weight, 950);
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-weight: 1 } p { font-weight: lighter }");
+    assert_eq!(style_of(&doc, &t, "p").font_weight, 1);
+}
+
+#[test]
+fn palette_mix_serializes_normalized_percentages() {
+    use crate::props::palette_mix::PaletteMix;
+    let css = |text: &str, computed: bool| {
+        let tokens = rabbithole_css::Tokenizer::tokenize(text);
+        PaletteMix::parse(&tokens).map(|m| m.serialize(computed, &|_| String::new()))
+    };
+    assert_eq!(css("palette-mix(in oklab, light 30%, dark)", false).as_deref(), Some("palette-mix(light 30%, dark 70%)"));
+    assert_eq!(css("palette-mix(in srgb, light 50%, dark 50%)", false).as_deref(), Some("palette-mix(in srgb, light, dark)"));
+    assert_eq!(css("palette-mix(in lch shorter hue, dark 50%, light, --foo)", false).as_deref(), Some("palette-mix(in lch, dark 50%, light 25%, --foo 25%)"));
+    assert_eq!(css("palette-mix(in xyz longer hue, dark)", false), None);
+    assert_eq!(css("palette-mix(in srgb, dark 100%)", false).as_deref(), Some("palette-mix(in srgb, dark)"));
+    assert_eq!(css("palette-mix(in oklab, dark -10%, light)", false), None);
+    assert_eq!(css("palette-mix(in oklab dark, light)", false), None);
+}
+
+#[test]
+fn container_and_contain_values_validate_and_serialize() {
+    use crate::props::{effects::contain_specified, misc::container_specified};
+    let t = |s: &str| rabbithole_css::Tokenizer::tokenize(s);
+    assert_eq!(container_specified("container-type", &t("scroll-state inline-size")).as_deref(), Some("inline-size scroll-state"));
+    assert_eq!(container_specified("container-type", &t("size")).as_deref(), Some("size"));
+    assert!(container_specified("container-type", &t("block-size")).is_none());
+    assert!(container_specified("container-type", &t("normal size")).is_none());
+    assert!(container_specified("container-type", &t("size inline-size")).is_none());
+    assert!(container_specified("container-type", &t("scroll-state scroll-state")).is_none());
+    assert_eq!(container_specified("container-name", &t("foo bar")).as_deref(), Some("foo bar"));
+    assert!(container_specified("container-name", &t("foo, bar")).is_none());
+    assert!(container_specified("container-name", &t("none none")).is_none());
+    assert!(container_specified("container-name", &t("\"foo\"")).is_none());
+    assert!(container_specified("container-name", &t("DEFAULT")).is_none());
+    assert_eq!(container_specified("container-name", &t("\\!escaped")).as_deref(), Some("\\!escaped"));
+    assert_eq!(container_specified("container", &t("foo / normal")).as_deref(), Some("foo"));
+    assert_eq!(container_specified("container", &t("FOO/size")).as_deref(), Some("FOO / size"));
+    assert_eq!(container_specified("container", &t("none / inline-size")).as_deref(), Some("none / inline-size"));
+    assert!(container_specified("container", &t("a / b")).is_none());
+    assert_eq!(contain_specified(&t("layout paint style size")).as_deref(), Some("size layout style paint"));
+    assert_eq!(contain_specified(&t("layout inline-size")).as_deref(), Some("inline-size layout"));
+    assert_eq!(contain_specified(&t("strict")).as_deref(), Some("strict"));
+    for bad in ["auto", "layout layout", "strict layout", "none strict", "size inline-size", "paint content"] {
+        assert!(contain_specified(&t(bad)).is_none(), "{bad}");
+    }
+    // A scroll-state container is a query container for layout to measure.
+    let doc = rabbithole_html::parse("<div style=\"container-type: scroll-state; contain: size layout size\"></div>");
+    let sheets: Vec<rabbithole_css::Stylesheet> = Vec::new();
+    let tree = style_tree(&doc, &sheets, &env());
+    let div = style_of(&doc, &tree, "div");
+    assert!(div.container_scroll_state);
+    assert!(!div.container_inline);
+    // (The invalid `contain` is dropped.)
+    assert!(!div.contain_size);
+}
+
+#[test]
+fn legacy_webkit_aliases_cascade_as_the_standard_property() {
+    let s = one("-webkit-padding-before: 3px; -webkit-padding-end: 4px; -webkit-margin-start: 5px; -webkit-margin-after: 6px");
+    assert_eq!(s.padding.top, Length::Px(3.0));
+    assert_eq!(s.padding.right, Length::Px(4.0));
+    assert_eq!(s.margin.left, Length::Px(5.0));
+    assert_eq!(s.margin.bottom, Length::Px(6.0));
+    let s = one("-webkit-border-before: 2px solid red; -webkit-border-start-width: 7px; -webkit-border-start-style: dashed");
+    assert_eq!(s.border_width.top, 2.0);
+    assert_eq!(s.border_width.left, 7.0);
+    assert_eq!(s.border_style.left, BorderStyle::Dashed);
+    let s = one("display: flex; -webkit-flex-direction: column; -webkit-column-gap: 9px; -webkit-logical-width: 30px; -webkit-max-logical-height: 40px");
+    assert_eq!(s.flex_direction, FlexDirection::Column);
+    assert_eq!(s.column_gap, Length::Px(9.0));
+    assert_eq!(s.width, Length::Px(30.0));
+    assert_eq!(s.max_height, Length::Px(40.0));
+}
+
+#[test]
+fn text_wrap_longhands_and_white_space_pairs() {
+    let s = one("text-wrap: pretty");
+    assert_eq!(s.text_wrap_style, 3);
+    assert!(!s.ws_nowrap);
+    let s = one("text-wrap: nowrap balance");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap, s.white_space), (1, true, WhiteSpace::Nowrap));
+    // The shorthand resets what it does not name.
+    let s = one("text-wrap-style: stable; text-wrap-mode: nowrap; text-wrap: wrap");
+    assert_eq!((s.text_wrap_style, s.ws_nowrap), (0, false));
+    let s = one("text-wrap: bogus");
+    assert_eq!(s.text_wrap_style, 0);
+    // The collapse and wrap axes are independent, whatever the order.
+    let s = one("text-wrap-mode: nowrap; white-space-collapse: preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space-collapse: preserve; text-wrap-mode: nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    assert_eq!(one("white-space-collapse: discard").white_space, WhiteSpace::Normal);
+    assert_eq!(one("white-space-collapse: preserve-spaces").white_space, WhiteSpace::PreWrap);
+    let s = one("white-space: pre; text-wrap-mode: wrap");
+    assert_eq!(s.white_space, WhiteSpace::PreWrap);
+    let s = one("white-space: wrap");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    let s = one("white-space: preserve nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: nowrap preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: break-spaces");
+    assert_eq!((s.ws_collapse, s.ws_nowrap), (3, false));
+    let s = one("white-space: collapse");
+    assert_eq!(s.white_space, WhiteSpace::Normal);
+    // Invalid pairs are ignored.
+    let s = one("white-space: pre; white-space: preserve preserve");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let s = one("white-space: pre; white-space: normal nowrap");
+    assert_eq!(s.white_space, WhiteSpace::Pre);
+    let (doc, t) = styled("<div style='white-space: pre-line'><span>x</span></div>", "span { white-space-collapse: inherit } div { text-wrap-mode: nowrap }");
+    let span = doc.find_element("span").unwrap();
+    assert_eq!(t.get(span).unwrap().ws_collapse, 2);
+}
+
+#[test]
+fn display_multi_keyword_values_compute_canonically() {
+    let t = |v: &str| one(&format!("display: {v}"));
+    assert_eq!(t("block flow").display, Display::Block);
+    assert_eq!(t("inline flow-root").display, Display::InlineBlock);
+    assert_eq!(t("flex inline").display, Display::InlineFlex);
+    assert_eq!(t("flow-root list-item block").display_text, Some((Display::ListItem, "flow-root list-item")));
+    assert_eq!(t("list-item inline").display_text, Some((Display::ListItem, "inline list-item")));
+    // An inline flow-root list item is atomic: it computes to an inline-block box
+    // and still serializes as written.
+    assert_eq!(t("inline flow-root list-item").display, Display::InlineBlock);
+    assert_eq!(t("inline flow-root list-item").display_text, Some((Display::InlineBlock, "inline flow-root list-item")));
+    assert_eq!(t("ruby block").display_text, Some((Display::Block, "block ruby")));
+    assert_eq!(t("run-in flex").display, Display::Flex);
+    // Invalid combinations leave the UA value (block).
+    assert_eq!(t("grid inline-grid").display, Display::Block);
+    assert_eq!(t("flex list-item").display, Display::Block);
+    assert_eq!(t("block block").display, Display::Block);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("list-item flow")).as_deref(), Some("list-item"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("flow-root inline")).as_deref(), Some("inline-block"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("none flow")), None);
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("block math")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("math block")).as_deref(), Some("block math"));
+    assert_eq!(crate::cascade::display_specified(&rabbithole_css::Tokenizer::tokenize("inline math")).as_deref(), Some("inline"));
+}
+
+#[test]
+fn easing_functions_have_canonical_text() {
+    let spec = |v: &str| crate::props::misc::timing_list_specified(&rabbithole_css::Tokenizer::tokenize(v));
+    assert_eq!(spec("steps(2, end)").as_deref(), Some("steps(2)"));
+    assert_eq!(spec("step-start").as_deref(), Some("steps(1, start)"));
+    assert_eq!(spec("steps(0, end)"), None);
+    assert_eq!(spec("steps(1, jump-none)"), None);
+    assert_eq!(spec("cubic-bezier(0.5, 0.1, 1.1, 0.9)"), None);
+    assert_eq!(spec("linear(0% 0, 100% 1)").as_deref(), Some("linear(0 0%, 1 100%)"));
+    assert_eq!(spec("linear(0)"), None);
+    assert_eq!(spec("linear(0%, 100%)"), None);
+    let s = one("animation-timing-function: linear(-10 -10%, -5 -5%, 0, 5, 10)");
+    assert_eq!(s.animations[0].timing, "linear(-10 -10%, -5 -5%, 0 30%, 5 65%, 10 100%)");
+}
+
+#[test]
+fn custom_property_cycles_spare_the_variables_that_only_reach_them() {
+    let (doc, t) = styled(
+        "<div>x</div>",
+        "div { --x: var(--y, valid); --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--c, cycle); --c: var(--a, cycle); \
+         width: 30px; width: var(--q) }",
+    );
+    let s = style_of(&doc, &t, "div");
+    // `--a` is in a cycle, so `--y` takes its fallback.
+    let (doc, t) = styled("<div>x</div>", "div { --y: var(--a, 7px); --a: var(--b, cycle); --b: var(--a, cycle); width: var(--y) }");
+    assert_eq!(style_of(&doc, &t, "div").width, Length::Px(7.0));
+    // A declaration invalid at computed-value time computes as unset, not as the earlier one.
+    assert_eq!(s.width, Length::Auto);
 }

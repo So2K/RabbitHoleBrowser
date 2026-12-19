@@ -1160,16 +1160,23 @@ impl Engine {
         let Some(r) = page.frame_content_rect(node) else { return };
         let s = (r.w.max(0.0), r.h.max(0.0));
         let c = &mut page.frames.children[i];
-        if (s.0 - c.size.0).abs() <= 0.01 && (s.1 - c.size.1).abs() <= 0.01 {
+        let vp = Viewport { width: s.0.max(1.0), height: s.1.max(1.0) };
+        let size_same = (s.0 - c.size.0).abs() <= 0.01 && (s.1 - c.size.1).abs() <= 0.01;
+        // The layout may have recorded the new size before the frame's page
+        // took it as its viewport.
+        let page_same = c.page.as_ref().is_none_or(|p| p.viewport == vp);
+        if size_same && page_same {
             return;
         }
-        c.size = s;
-        c.dirty = true;
+        if !size_same {
+            c.size = s;
+            c.dirty = true;
+        }
         if let Some(p) = c.page.as_mut() {
-            let vp = Viewport { width: s.0.max(1.0), height: s.1.max(1.0) };
             if p.viewport != vp {
                 p.viewport = vp;
                 p.script.dom_dirty = true;
+                c.dirty = true;
             }
         }
     }

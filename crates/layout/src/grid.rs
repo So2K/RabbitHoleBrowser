@@ -1567,7 +1567,7 @@ impl<'a> Layouter<'a> {
         // (§9.1; an auto line is the padding edge). With auto insets they
         // are aligned by their self-alignment in a static-position
         // rectangle: that area, or the content box (§9.4, CSS Align 3 §A).
-        let positioned = style.position != rabbithole_style::Position::Static;
+        let positioned = style.position != rabbithole_style::Position::Static || style.will_change_abs_cb;
         if b.children.iter().any(|c| c.flow == Flow::Absolute) || (positioned && !b.no_abs_below) {
             let pad = crate::block::resolve_edges(&style.padding, cbw);
             let content_h = cb.height.unwrap_or(rows_extent);

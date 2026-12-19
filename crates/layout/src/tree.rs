@@ -767,7 +767,7 @@ impl LayoutBox {
 
     /// Is the box positioned (any value other than `static`)?
     pub fn is_positioned(&self) -> bool {
-        self.style.position != Position::Static
+        self.style.position != Position::Static || self.style.will_change_abs_cb
     }
 
     fn used_transform_ops(&self) -> std::borrow::Cow<'_, [rabbithole_style::TransformOp]> {
@@ -1077,7 +1077,7 @@ impl LayoutBox {
         for c in &self.children {
             if c.flow == Flow::Absolute {
                 f(c);
-            } else if c.style.position == Position::Static {
+            } else if c.style.position == Position::Static && !c.style.will_change_abs_cb {
                 c.for_each_abs_child(f);
             }
         }
@@ -1191,6 +1191,10 @@ impl LayoutBox {
 pub struct LayoutTree {
     /// Anchor query results in physical CSS axes, before writing-mode normalization.
     pub resolved_anchor_styles: std::collections::HashMap<NodeId,Rc<ComputedStyle>>,
+    /// Some anchor-positioned box and its anchor sit in different scrolling
+    /// frames of reference (viewport versus document), so the page scroll
+    /// position changes where the box goes.
+    pub viewport_anchored: bool,
     pub root: LayoutBox,
     /// Total document width/height (max of viewport and content).
     pub width: f32,
@@ -1220,6 +1224,7 @@ impl LayoutTree {
             viewport: (0.0, 0.0),
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
+            viewport_anchored: false,
             fragmented: Default::default(),
         }
     }
@@ -1913,7 +1918,7 @@ pub fn layout_document(ctx: &LayoutContext) -> LayoutTree {
 }
 
 // Only the linear part of the writing-mode mapping applies to a displacement.
-fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
+pub(crate) fn physical_vector(coordinates: Option<Matrix>, (dx, dy): (f32, f32)) -> (f32, f32) {
     match coordinates {
         Some(m) => (m[0] * dx + m[2] * dy, m[1] * dx + m[3] * dy),
         None => (dx, dy),

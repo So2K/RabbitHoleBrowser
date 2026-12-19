@@ -846,12 +846,20 @@ const KO_COMPACT: CompactTable = &[(3, "{0}[천]", "{0}[천]"), (4, "{0}[만]", 
 const ZH_HANS_COMPACT: CompactTable = &[(4, "{0}[万]", "{0}[万]"), (8, "{0}[亿]", "{0}[亿]"), (12, "{0}[万亿]", "{0}[万亿]")];
 const ZH_HANT_COMPACT: CompactTable = &[(4, "{0}[萬]", "{0}[萬]"), (8, "{0}[億]", "{0}[億]"), (12, "{0}[兆]", "{0}[兆]")];
 
+/// Spanish regions whose CLDR data uses `.` as the decimal separator.
+fn es_dot_decimal(region: &str) -> bool {
+    matches!(region, "US" | "MX" | "419" | "PR" | "GT" | "HN" | "NI" | "PA" | "PE" | "SV" | "DO" | "CU")
+}
+
 fn locale_data(o: &NfOptions) -> LocData {
     let (lang, region) = (o.lang.as_str(), o.region.as_str());
     let (group, decimal, min_grouping) = match lang {
         "de" if region == "CH" || region == "LI" => ("’", ".", 1),
         "pt" if region == "PT" => ("\u{a0}", ",", 2),
         "pt" => (".", ",", 1),
+        // Latin American Spanish (CLDR es-419 and the regions that keep
+        // its symbols): comma groups, point decimals, symbol before amount.
+        "es" if es_dot_decimal(region) => (",", ".", 1),
         "es" => (".", ",", 2),
         "pl" => ("\u{a0}", ",", 2),
         "de" | "it" | "nl" | "da" | "id" | "tr" | "el" | "ro" | "hr" | "sl" | "sr" => (".", ",", 1),
@@ -885,7 +893,7 @@ fn locale_data(o: &NfOptions) -> LocData {
         indian: (lang == "en" && region == "IN") || lang == "hi",
         nan: if traditional { "非數值" } else { "NaN" },
         percent: if matches!(lang, "en" | "ja" | "zh" | "ko" | "pt" | "it" | "nl" | "id" | "th" | "he" | "hi" | "ms") { "%" } else { "\u{a0}%" },
-        currency_prefix: matches!(lang, "en" | "ja" | "zh" | "ko" | "he" | "th" | "hi" | "id" | "ms" | "nl"),
+        currency_prefix: matches!(lang, "en" | "ja" | "zh" | "ko" | "he" | "th" | "hi" | "id" | "ms" | "nl") || (lang == "es" && es_dot_decimal(region)),
         accounting_parens: matches!(lang, "en" | "ja" | "zh" | "ko"),
         range_sep: match lang {
             "pt" if region == "PT" => " - ",
@@ -1387,6 +1395,7 @@ fn partition(o: &NfOptions, v: &MathValue) -> Formatted {
                 let sym = match o.currency_display {
                     "code" => code.clone(),
                     "narrowSymbol" => narrow_currency_symbol(&code, lang),
+                    _ if lang == "es" && ((o.region == "US" && code == "USD") || (o.region == "MX" && code == "MXN")) => "$".to_string(),
                     _ => currency_symbol(&code, lang),
                 };
                 if ld.currency_prefix {

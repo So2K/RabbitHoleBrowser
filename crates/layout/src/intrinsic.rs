@@ -488,7 +488,7 @@ impl<'a> Layouter<'a> {
                     pending_space = 0.0;
                     // Other space separators ending a line hang; no
                     // letter-spacing at a line end.
-                    trail = if cstyle.line_height_tight { 0.0 } else { st.letter_spacing.max(0.0) } + if text.chars().next_back().is_some_and(crate::linebreak::is_space_separator) && st.white_space != rabbithole_style::WhiteSpace::BreakSpaces {
+                    trail = if cstyle.line_height_tight { 0.0 } else { st.letter_spacing.max(0.0) } + if text.chars().next_back().is_some_and(crate::linebreak::is_space_separator) && !st.white_space.is_break_spaces() {
                         let font = self.font_for(st);
                         let sep: String = text.chars().rev().take_while(|c| crate::linebreak::is_space_separator(*c)).collect();
                         (self.measurer.width(font, st.font_size, &sep) + st.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(&sep) as f32).min(*width)

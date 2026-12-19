@@ -609,13 +609,13 @@ impl Calc {
                     "acos" => a(0)?.acos().to_degrees(),
                     "atan" => a(0)?.atan().to_degrees(),
                     "atan2" => a(0)?.atan2(a(1)?).to_degrees(),
-                    "pow" => a(0)?.powf(a(1)?),
+                    "pow" => css_pow(a(0)?, a(1)?),
                     "sqrt" => a(0)?.sqrt(),
                     "exp" => a(0)?.exp(),
                     "log" => {
                         let v = a(0)?;
                         match args.len() {
-                            2 => v.ln() / a(1)?.ln(),
+                            2 => css_log(v, a(1)?),
                             _ => v.ln(),
                         }
                     }
@@ -1157,4 +1157,16 @@ mod tests {
         let v = c.eval(&|_| Some(50.0), &|_, _| None).unwrap();
         assert!((v - ((50f64).sin() + 1.0) * 50.0).abs() < 1e-9);
     }
+}
+
+
+/// `pow()`: NaN when either side is, and for the indeterminate forms
+/// `±1 ** ±infinity` (CSS Values 4 §10.3), where IEEE says 1.
+pub(crate) fn css_pow(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) { f64::NAN } else { a.powf(b) }
+}
+
+/// `log(a, base)`: NaN for base 1, and never -0.
+pub(crate) fn css_log(a: f64, base: f64) -> f64 {
+    if base == 1.0 { f64::NAN } else { a.ln() / base.ln() + 0.0 }
 }

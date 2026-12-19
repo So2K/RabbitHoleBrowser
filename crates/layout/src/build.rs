@@ -530,7 +530,7 @@ impl<'a> Builder<'a> {
                 // Collapsible white space only.
                 NodeData::Text(t)
                     if t.chars().all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}'))
-                        && (white_space.collapses() && (white_space != rabbithole_style::WhiteSpace::PreLine || !t.contains('\n'))) =>
+                        && (white_space.collapses() && (!white_space.is_pre_line() || !t.contains('\n'))) =>
                 {
                     continue
                 }
