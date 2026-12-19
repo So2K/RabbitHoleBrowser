@@ -279,13 +279,28 @@ fn shared_images_restore_one_copy_after_eviction() {
 }
 
 #[test]
-fn disabling_image_deferral_preserves_the_original_pixels_on_removal() {
-    let (mut engine, mut page) = open("", 1.0);
+fn progressive_loading_keeps_far_images_but_releases_removed_pixels() {
+    // Match the browser's content worker. Scrolling must not trigger a new fetch.
+    let origin = serve("<!doctype html><body style='margin:0'><div style='height:30000px'></div><img id=a src='/big.png'>".into(), checker_png(), None);
+    let mut engine = Engine::new_bundled_fonts_only();
     engine.loader.defer_offscreen_images = false;
-    let img = page.images.values().next().unwrap().clone();
-    engine.eval_in_page(&mut page, "document.getElementById('a').remove()");
+    engine.loader.prefetch_images = false;
+    engine.loader.defer_scripts = true;
+    engine.scripting = true;
+    let mut page = engine.load(&format!("{origin}/"), Viewport { width: 412.0, height: 800.0 }).unwrap();
+    let a = page.doc.element_by_id("a").unwrap();
+    run_until(&engine, &mut page, |p| p.images.contains_key(&a));
+    settled(&engine, &mut page);
+    assert_eq!(shown(&page), (W, H, W, H));
+    let old = Arc::downgrade(&page.images[&a].rgba);
+    assert_eq!(detach(&engine, &mut page), a);
+    engine.loader.trim_image_cache(true);
+    assert!(old.upgrade().is_none());
+    assert_eq!(page.memory_report().detached_image_bytes, checker_png().len());
+    engine.eval_in_page(&mut page, "document.body.appendChild(kept)");
     engine.restyle(&mut page);
-    assert!(Arc::ptr_eq(page.images.values().next().unwrap(), &img));
+    assert_eq!(shown(&page), (W, H, W, H));
+    assert_eq!(engine.loader.image_cache_stats().0, 0);
 }
 
 fn densities(html: &str) -> (Engine, Page) {

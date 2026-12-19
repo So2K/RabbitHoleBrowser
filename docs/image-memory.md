@@ -5,9 +5,10 @@ site marks its images `loading="lazy"`, so the engine does it for them: an
 image that is not on or near the screen is neither downloaded nor decoded, and
 the decoded pixels of an image that has gone far away are dropped.
 
-The browser app does not defer or drop images for now (its content worker
-turns `defer_offscreen_images` off, because deferral repainted the whole page
-on scroll). The command line and the agent use the behaviour below.
+The browser loads offscreen images eagerly to avoid full repaints while
+scrolling. It can still release the pixels of a removed element, since
+scrolling cannot bring a disconnected node back into view. The command
+line and the agent also use the position-based behavior below.
 
 ## Deferred loading
 
@@ -91,10 +92,10 @@ images pinned by script pixel reads keep their current behavior.
 
 ## Switches
 
-- `RH_NO_IMAGE_DEFER=1`: no deferral and no dropping (the old behaviour:
-  everything loads, 120 images and 40 backgrounds are prefetched).
+- `RH_NO_IMAGE_DEFER=1`: no deferral or dropping by position. Up to 120
+  images and 40 backgrounds are prefetched.
   `Loader::defer_offscreen_images` is the same switch for an `Engine`.
-- `RH_NO_IMAGE_DROP=1`: defer, but keep decoded pixels.
+- `RH_NO_IMAGE_DROP=1`: keep decoded pixels even after removal.
 
 ## Downscaling
 

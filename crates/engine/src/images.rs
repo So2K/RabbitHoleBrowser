@@ -1139,7 +1139,7 @@ impl Engine {
     }
 
     fn can_drop_image_pixels(&self, page: &Page) -> bool {
-        image_variants_enabled() && image_drop_enabled() && self.loader.defer_offscreen_images && !page.image_state.defer_off && page.image_state.force_rect.is_none()
+        image_variants_enabled() && image_drop_enabled() && !page.image_state.defer_off && page.image_state.force_rect.is_none()
     }
 
     /// Fetch what loading skipped because `loader.load_images` /
@@ -1748,7 +1748,9 @@ impl Engine {
         let mut jobs: Vec<(f32, Arc<Image>, u32, u32)> = Vec::new();
         // Far from the viewport an image keeps only a small placeholder of
         // its pixels, and gets them back when it is near again.
-        let drop_pixels = self.can_drop_image_pixels(page);
+        // Only position-based dropping needs deferral on scroll. Removed
+        // elements have no layout box, even in the progressive browser.
+        let drop_pixels = self.loader.defer_offscreen_images && self.can_drop_image_pixels(page);
         let near_dist = (page.viewport.height * AUTO_MARGIN_VIEWPORTS).max(LAZY_MARGIN);
         let far_dist = (page.viewport.height * DROP_PIXELS_VIEWPORTS).max(near_dist + 1000.0);
         for img in page.images.values().chain(page.background_images.values()) {
