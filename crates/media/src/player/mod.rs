@@ -358,10 +358,9 @@ impl Player {
             c.seek = Some(t);
             c.wall_time = t;
             c.wall_at = Instant::now();
-        }
-        self.shared.sink.flush(t);
-        self.shared.seek_gen.fetch_add(1, Ordering::SeqCst);
-        {
+            // The target and its generation must become visible together.
+            self.shared.sink.flush(t);
+            self.shared.seek_gen.fetch_add(1, Ordering::SeqCst);
             let mut st = self.shared.status();
             st.seeking = true;
             st.ended = false;
@@ -475,6 +474,22 @@ fn push_pcm(shared: &Shared, pts: f64, mut pcm: Pcm, from: f64) -> bool {
     shared.sink.push(pts, pcm.rate, pcm.channels, &pcm.samples);
     shared.status().decoded_frames += pcm.frames() as u64;
     true
+}
+
+fn push_file_pcm(shared: &Shared, gen: u64, pts: f64, pcm: Pcm, from: f64, pushed: &mut bool) {
+    // Decode without the control lock, but serialize enqueue with seek's
+    // flush. A late packet could otherwise move an empty sink back to its
+    // old timeline and complete the wrong seek.
+    let _control = shared.ctl();
+    if shared.seek_gen.load(Ordering::SeqCst) != gen {
+        return;
+    }
+    if push_pcm(shared, pts, pcm, from) && !*pushed {
+        *pushed = true;
+        if shared.status().seeking {
+            finish_seek(shared);
+        }
+    }
 }
 
 // ------------------------------------------------------------ direct files
@@ -620,8 +635,12 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        // Seek.
-        let seek = shared.ctl().seek.take();
+        // A seek during a blocking demux read must not tag the old packet
+        // or end marker with the new generation.
+        let (seek, gen) = {
+            let mut c = shared.ctl();
+            (c.seek.take(), shared.seek_gen.load(Ordering::SeqCst))
+        };
         if let Some(t) = seek {
             src.clear_interrupt();
             if dirty {
@@ -667,7 +686,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 }
             }
             if let Some(tx) = &vtx {
-                send_video(shared, tx, VideoInput::End(shared.seek_gen.load(Ordering::SeqCst)));
+                send_video(shared, tx, VideoInput::End(gen));
             }
             video_end_sent = true;
         }
@@ -707,7 +726,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                             video_end = video_end.max(pts + span);
                         }
                         let key = crate::video::is_key(&vcodec, &p.data);
-                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts, key, data: p.data.to_vec().into(), gen: shared.seek_gen.load(Ordering::SeqCst), config: 0, new_cfg: None }));
+                        send_video(shared, tx, VideoInput::Packet(VPacket { pts, dts, key, data: p.data.to_vec().into(), gen, config: 0, new_cfg: None }));
                     }
                     continue;
                 }
@@ -723,12 +742,7 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 let Some(dec) = decoder.as_mut() else { continue };
                 match dec.decode_at(&p.data, pts) {
                     Ok((pts, pcm)) => {
-                        if push_pcm(shared, pts, pcm, trim_from) && !pushed_since_seek {
-                            pushed_since_seek = true;
-                            if shared.status().seeking {
-                                finish_seek(shared);
-                            }
-                        }
+                        push_file_pcm(shared, gen, pts, pcm, trim_from, &mut pushed_since_seek);
                     }
                     Err(_) => {
                         failures += 1;
@@ -1136,9 +1150,21 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         // or a seek): show the first picture even when its presentation time
         // is a composition offset ahead of the clock, as a progressive file
         // does, instead of leaving the element blank until it plays.
-        let slack = if !presented && !shared.ctl().playing { 0.25 } else { 0.005 };
-        while queue.front().is_some_and(|f| f.pts <= t + slack) {
-            if due.is_some() {
+        // A direct seek starts at an earlier key frame. Keep the latest
+        // preroll picture hidden until another picture or EOF tells us
+        // whether it covers the target. A paused seek must not round up.
+        let preroll = mse.is_none() && queue.front().is_some_and(|f| f.pts < skip_before);
+        let waiting = preroll && queue.len() == 1 && !drained;
+        let playing = shared.ctl().playing;
+        let slack = if preroll || (mse.is_none() && presented && !playing) {
+            0.0
+        } else if !presented && !playing {
+            0.25
+        } else {
+            0.005
+        };
+        while !waiting && queue.front().is_some_and(|f| f.pts <= t + slack) {
+            if due.as_ref().is_some_and(|f| f.pts >= skip_before || mse.is_some()) {
                 shared.video.lock().unwrap_or_else(|e| e.into_inner()).dropped += 1;
                 crate::perf::add(crate::perf::Counter::LateDrops, 1);
             }
@@ -1169,7 +1195,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         // size pictures are megabytes each (a parked or paused video holds
         // little memory; playback restarts from the decoder's position).
         frame_bytes.set(queue.iter().map(|f| f.rgba.len()).sum());
-        let hold = if presented && !shared.ctl().playing { 1 } else { 4 };
+        let hold = if presented && !playing { 1 } else { 4 };
         if queue.len() >= hold {
             std::thread::sleep(Duration::from_millis(4));
             continue;
@@ -1209,13 +1235,14 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             }
             continue;
         };
+        if input.generation() != shared.seek_gen.load(Ordering::SeqCst) {
+            continue;
+        }
         if input.generation() != gen {
             // A seek can wake recv_timeout with the first packet of the
             // new generation. Flush before decoding it, but keep its key
             // frame. Older generations must still be discarded.
-            if input.generation() == shared.seek_gen.load(Ordering::SeqCst) {
-                after_seek = Some(input);
-            }
+            after_seek = Some(input);
             continue;
         }
         let start = crate::video_stats::clock();
@@ -1290,7 +1317,7 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
                 // of them is the one on screen at the target: keep it, so a
                 // seek while paused shows the picture at the new position.
                 crate::perf::add(crate::perf::Counter::SkippedBeforeSeek, 1);
-                if skip_before > 0.0 {
+                if skip_before > 0.0 && (!presented || mse.is_some()) {
                     match queue.front() {
                         Some(q) if q.pts < skip_before && q.pts >= f.pts => continue,
                         Some(q) if q.pts < skip_before => {
