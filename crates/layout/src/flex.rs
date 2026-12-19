@@ -554,6 +554,15 @@ impl<'a> Layouter<'a> {
             if gap_rules {
                 line_cross.push((line_start, lc));
             }
+            // (Wrap-reverse: the largest descent of the first-baseline group.)
+            let first_below = if wrap_reverse {
+                line.iter()
+                    .filter(|&&k| participates_in_baseline(&items[k], axis) && !items[k].last_baseline)
+                    .map(|&k| items[k].outer_cross(axis) - items[k].ascent)
+                    .fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
             for &i in line {
                 let it = &mut items[i];
                 let cross_axis = other(axis);
@@ -579,7 +588,9 @@ impl<'a> Layouter<'a> {
                                 let inner = (lc - it.edges.pb(cross_axis) - it.margin_sum_axis(cross_axis)).max(0.0);
                                 stretch_to = Some(inner);
                             }
-                            0.0
+                            // A non-stretched item sits at the cross start,
+                            // which wrap-reverse puts at the far edge.
+                            if wrap_reverse && stretch_to.is_none() { free_cross } else { 0.0 }
                         }
                         ItemAlign::FlexStart => 0.0,
                         ItemAlign::FlexEnd => free_cross,
@@ -588,6 +599,11 @@ impl<'a> Layouter<'a> {
                             if participates_in_baseline(it, axis) {
                                 if it.last_baseline {
                                     lc - line_metrics[li][2] - (outer - it.below)
+                                } else if wrap_reverse && !it.last_baseline {
+                                    // Wrap-reverse puts the cross start at the
+                                    // bottom: the baseline group sits flush
+                                    // against it.
+                                    line_metrics[li][1] - it.ascent + (lc - line_metrics[li][1] - first_below).max(0.0)
                                 } else {
                                     line_metrics[li][1] - it.ascent
                                 }
@@ -968,7 +984,10 @@ impl<'a> Layouter<'a> {
             cross_hyp: 0.0,
             stretches: stretch_like,
             must_relayout: false,
-            main_definite: basis.is_some() || transferred.is_some() || !matches!(b.children[idx].formatting, crate::tree::Formatting::Block | crate::tree::Formatting::Inline),
+            // (Flex and grid containers as items of a column container of
+            // indefinite height are no more definite than blocks: their
+            // percentage children resolve as auto.)
+            main_definite: basis.is_some() || transferred.is_some() || (!matches!(b.children[idx].formatting, crate::tree::Formatting::Block | crate::tree::Formatting::Inline) && (axis == Axis::Row || cbh.is_some())),
             cross_auto,
             auto_free: 0.0,
             align,
@@ -986,6 +1005,7 @@ impl<'a> Layouter<'a> {
     /// (min-content, max-content) sizes of an item along the main axis.
     #[allow(clippy::too_many_arguments)]
     fn flex_content_sizes(&mut self, b: &mut LayoutBox, idx: usize, axis: Axis, cbw: f32, cbh: Option<f32>, stretched_cross: Option<f32>, stretch_like: bool) -> (f32, f32) {
+        let multi_line = is_multi_line(&b.style);
         let _probe = self.grid_publication.probe();
         let child = &mut b.children[idx];
         // Content suggestions and content flex bases measure the item's
@@ -1056,7 +1076,9 @@ impl<'a> Layouter<'a> {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
                 let mode = match resolve_size(child.style.width, Some(cbw), bb, edges.pb_h) {
                     Some(w) => WidthMode::Fixed(w),
-                    None if stretch_like => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
+                    // In a multi-line container the line's cross size is not
+                    // known yet: the hypothetical cross size is fit-content.
+                    None if stretch_like && !(multi_line && stretched_cross.is_none()) => WidthMode::Fixed(stretched_cross.unwrap_or(cbw - edges.pb_h - edges.margin_sum(Axis::Row)).max(0.0)),
                     None => WidthMode::ShrinkToFit,
                 };
                 let cb = Cb {
@@ -1092,6 +1114,7 @@ impl<'a> Layouter<'a> {
     /// Lay out an item with its used main size; `forced_cross` stretches
     /// the cross size. Records the hypothetical cross size and baseline.
     fn layout_flex_item(&mut self, b: &mut LayoutBox, it: &mut FlexItem, axis: Axis, cbw: f32, cbh: Option<f32>, forced_cross: Option<f32>) {
+        let multi_line = is_multi_line(&b.style);
         let child = &mut b.children[it.idx];
         let cb = Cb {
             x: 0.0,
@@ -1107,6 +1130,16 @@ impl<'a> Layouter<'a> {
                     // Replaced items: size via a temporary explicit width.
                     let mut st = (*child.style).clone();
                     st.width = Length::Px(main);
+                    // (Switching to content-box: the specified cross-axis
+                    // sizes keep meaning border-box ones.)
+                    if st.box_sizing == BoxSizing::BorderBox {
+                        let (pb_h, pb_v) = (it.edges.pb_h, it.edges.pb_v);
+                        for (l, pb) in [(&mut st.height, pb_v), (&mut st.min_height, pb_v), (&mut st.max_height, pb_v), (&mut st.min_width, pb_h), (&mut st.max_width, pb_h)] {
+                            if let Length::Px(v) = *l {
+                                *l = Length::Px((v - pb).max(0.0));
+                            }
+                        }
+                    }
                     st.box_sizing = BoxSizing::ContentBox;
                     if let Some(h) = forced_cross {
                         st.height = Length::Px(h);
@@ -1114,6 +1147,14 @@ impl<'a> Layouter<'a> {
                     let orig = child.style.clone();
                     child.style = std::rc::Rc::new(st);
                     self.forced_content_height = None;
+                    self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(main));
+                    child.style = orig;
+                } else if child.style.min_width.is_intrinsic() && child.style.max_width != Length::Auto {
+                    // An intrinsic min-width wins over a smaller max-width
+                    // (§4.5); the used main size already reflects it.
+                    let mut st = (*child.style).clone();
+                    st.max_width = Length::Auto;
+                    let orig = std::mem::replace(&mut child.style, std::rc::Rc::new(st));
                     self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(main));
                     child.style = orig;
                 } else {
@@ -1128,7 +1169,8 @@ impl<'a> Layouter<'a> {
                     None => match resolve_size(child.style.width, Some(cbw), bb, it.edges.pb_h) {
                         Some(w) => WidthMode::Fixed(w),
                         None => {
-                            if it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
+                            // (Multi-line: the line's size decides; fit-content here.)
+                            if !multi_line && it.cross_auto && matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
                                 WidthMode::Fixed((cbw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0))
                             } else {
                                 WidthMode::ShrinkToFit
@@ -1139,6 +1181,14 @@ impl<'a> Layouter<'a> {
                 if child.kind == BoxKind::Image {
                     let mut st = (*child.style).clone();
                     st.height = Length::Px(it.main);
+                    if st.box_sizing == BoxSizing::BorderBox {
+                        let (pb_h, pb_v) = (it.edges.pb_h, it.edges.pb_v);
+                        for (l, pb) in [(&mut st.width, pb_h), (&mut st.min_width, pb_h), (&mut st.max_width, pb_h), (&mut st.min_height, pb_v), (&mut st.max_height, pb_v)] {
+                            if let Length::Px(v) = *l {
+                                *l = Length::Px((v - pb).max(0.0));
+                            }
+                        }
+                    }
                     st.box_sizing = BoxSizing::ContentBox;
                     if let WidthMode::Fixed(w) = mode {
                         st.width = Length::Px(w);
@@ -1150,7 +1200,16 @@ impl<'a> Layouter<'a> {
                 } else {
                     self.forced_content_height = Some(it.main);
                     self.forced_height_indefinite = cbh.is_none() && !it.main_definite;
-                    self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                    if child.style.min_height.is_intrinsic() && child.style.max_height != Length::Auto {
+                        // (An intrinsic min-height beats a smaller max-height.)
+                        let mut st = (*child.style).clone();
+                        st.max_height = Length::Auto;
+                        let orig = std::mem::replace(&mut child.style, std::rc::Rc::new(st));
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                        child.style = orig;
+                    } else {
+                        self.layout_block(child, &cb, 0.0, &mut bfc, mode);
+                    }
                 }
                 it.cross_hyp = child.content_rect.w;
             }
@@ -1319,6 +1378,7 @@ impl<'a> Layouter<'a> {
         // length that fits the items in that many lines.
         let balanced_count = style.flex_line_count.filter(|_| row && wraps && style.flex_wrap_balance);
         let mut contributions: Vec<f32> = Vec::new();
+        let mut fractions: Vec<FlexFraction> = Vec::new();
         for c in &mut b.children {
             // (Collapsed items take no main size, nor gaps.)
             if !c.is_in_flow() || (row && c.style.visibility_collapse) {
@@ -1344,18 +1404,30 @@ impl<'a> Layouter<'a> {
             }
             let (mut cmin, mut cmax) = self.intrinsic(c);
             self.intrinsic_forced_h = None;
+            let mut lo_hi = (0.0f32, f32::INFINITY);
             if row {
-                if let Length::Px(basis) = c.style.flex_basis {
-                    let pb = crate::block::horizontal_extras(&c.style, 0.0);
-                    let border_box = c.style.box_sizing == BoxSizing::BorderBox;
-                    let min = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
-                    let max = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(min);
-                    let inner = if border_box { (basis - pb).max(0.0) } else { basis };
-                    let inner = inner.clamp(min, max);
-                    cmax = cmax.max(inner);
-                    // An item that cannot shrink keeps its flex basis.
-                    cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
+                let pb = crate::block::horizontal_extras(&c.style, 0.0);
+                let border_box = c.style.box_sizing == BoxSizing::BorderBox;
+                let mut lo = resolve_size(c.style.min_width, None, border_box, pb).unwrap_or(0.0);
+                // The automatic minimum size (§4.5): the item's min-content
+                // (an item with a specified width also has the smaller of
+                // the two, which is not known here).
+                if c.style.min_width.is_auto() && c.style.width.is_auto() && !is_scroll_container(&c.style) {
+                    lo = cmin;
                 }
+                let hi = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(lo);
+                let base = match c.style.flex_basis {
+                    Length::Px(basis) => Some(if border_box { (basis - pb).max(0.0) } else { basis }),
+                    _ => None,
+                };
+                lo_hi = (lo, hi);
+                fractions.push(FlexFraction { min: cmin, max: cmax, extras: ex, base, grow: c.style.flex_grow, shrink: c.style.flex_shrink, lo, hi });
+            }
+            if let Some(inner) = fractions.last().filter(|_| row).and_then(|f| f.base) {
+                let inner = inner.clamp(lo_hi.0, lo_hi.1);
+                cmax = cmax.max(inner);
+                // An item that cannot shrink keeps its flex basis.
+                cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
             }
             if balanced_count.is_some() {
                 contributions.push(cmax + ex);
@@ -1382,6 +1454,15 @@ impl<'a> Layouter<'a> {
         }
         if balanced_count.is_some() && contributions.len() > 1 {
             max = balanced_width(&contributions, gap, f32::INFINITY, balanced_count).max(min);
+        }
+        // Items with a definite flex basis size the container through the
+        // flex fraction (Flex §9.9.1); the other bases are their contents'.
+        if row && balanced_count.is_none() && fractions.iter().any(|f| f.base.is_some()) {
+            let g = gap * count.saturating_sub(1) as f32;
+            max = flex_fraction_size(&fractions, true) + g;
+            if !wraps {
+                min = flex_fraction_size(&fractions, false) + g;
+            }
         }
         (min, max)
     }
@@ -1467,6 +1548,72 @@ impl<'a> Layouter<'a> {
         }
         (min, max)
     }
+}
+
+/// One row item's data for the intrinsic flex fraction (inner sizes).
+struct FlexFraction {
+    min: f32,
+    max: f32,
+    extras: f32,
+    base: Option<f32>,
+    grow: f32,
+    shrink: f32,
+    lo: f32,
+    hi: f32,
+}
+
+/// Flex §9.9.1: the intrinsic main size of a row container from its items'
+/// min- or max-content contributions, flexed with the chosen flex fraction.
+fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
+    struct Row {
+        base: f32,
+        grow: f32,
+        scaled_shrink: f32,
+        fraction: f32,
+        contribution: f32,
+    }
+    let rows: Vec<Row> = items
+        .iter()
+        .map(|f| {
+            let base = f.base.unwrap_or(f.max);
+            let mut contribution = if use_max { f.max } else { f.min };
+            if f.grow == 0.0 {
+                contribution = contribution.min(base);
+            }
+            if f.shrink == 0.0 {
+                contribution = contribution.max(base);
+            }
+            let contribution = contribution.clamp(f.lo, f.hi);
+            let diff = contribution - base;
+            let scaled_shrink = f.shrink * base;
+            let scale = |d: f32, factor: f32| if factor > 1.0 { d / factor } else { d * factor };
+            let fraction = if diff > 0.0 { scale(diff, f.grow) } else if diff < 0.0 { scale(diff, scaled_shrink) } else { 0.0 };
+            Row { base, grow: f.grow, scaled_shrink, fraction, contribution }
+        })
+        .collect();
+    let mut chosen = rows.iter().map(|r| r.fraction).fold(f32::NEG_INFINITY, f32::max);
+    if !chosen.is_finite() {
+        chosen = 0.0;
+    }
+    if chosen <= 0.0 {
+        // (A fraction of zero or less: each item keeps its own, floored and
+        // clamped contribution, as an item that cannot shrink keeps its basis.)
+        return rows.iter().zip(items).map(|(r, f)| r.contribution + f.extras).sum();
+    }
+    let sum_grow: f32 = rows.iter().map(|r| r.grow).sum();
+    let sum_shrink: f32 = rows.iter().map(|r| r.scaled_shrink).sum();
+    if chosen > 0.0 && sum_grow < 1.0 && sum_grow > 0.0 {
+        chosen /= sum_grow;
+    } else if chosen < 0.0 && sum_shrink < 1.0 {
+        chosen *= sum_shrink;
+    }
+    rows.iter()
+        .zip(items)
+        .map(|(r, f)| {
+            let flex = if chosen > 0.0 { r.grow * chosen } else if chosen < 0.0 { r.scaled_shrink * chosen } else { 0.0 };
+            (r.base + flex).clamp(f.lo, f.hi).max(0.0) + f.extras
+        })
+        .sum()
 }
 
 /// Whether a flex container is multi-line (`-webkit-box` does not
