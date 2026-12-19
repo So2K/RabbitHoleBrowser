@@ -1654,6 +1654,9 @@ impl Engine {
             }
             page.script.host = Some(host);
         }
+        // A fetch can finish after this tick's delivery: the entry must be
+        // visible to the load and error handlers that are about to run.
+        self.deliver_resource_timings(page);
         let early = initial_loads.into_iter().map(|(node, url)| (node, "load", Some(url)));
         for (n, ev, original_url) in early.chain(events) {
             if let Some(url) = original_url {

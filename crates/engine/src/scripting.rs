@@ -2353,7 +2353,7 @@ impl Engine {
 
     /// Resource Timing: hand finished subresource fetches to the top-level
     /// page (frames' fetches included; one lock when nothing finished).
-    fn deliver_resource_timings(&self, page: &mut Page) {
+    pub(crate) fn deliver_resource_timings(&self, page: &mut Page) {
         if page.frame_depth != 0 {
             return;
         }
