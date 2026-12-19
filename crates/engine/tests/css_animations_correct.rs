@@ -122,3 +122,30 @@ fn inherited_values_and_currentcolor_start_no_transition_of_their_own() {
     }
     assert_eq!(out, vec!["p:color,p:padding-left"], "{out:?}");
 }
+
+#[test]
+fn integer_interpolation_preserves_adjacent_stacking_levels() {
+    let mut e = engine();
+    let mut page = load(
+        &mut e,
+        "<!doctype html><div id=t style='position:relative'></div><script>
+        const t = document.getElementById('t');
+        const a = t.animate([
+            { zIndex: '2147483644', order: '-2147483645' },
+            { zIndex: '2147483645', order: '-2147483644' }
+        ], { duration: 1000, fill: 'both' });
+        a.pause();
+        for (const ms of [0, 490, 500, 1000]) {
+            a.currentTime = ms;
+            const s = getComputedStyle(t);
+            console.log(s.zIndex, s.order);
+        }
+        </script>",
+    );
+    assert_eq!(logs(&mut page), vec![
+        "2147483644 -2147483645",
+        "2147483644 -2147483645",
+        "2147483645 -2147483644",
+        "2147483645 -2147483644",
+    ]);
+}

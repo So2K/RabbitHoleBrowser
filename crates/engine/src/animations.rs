@@ -1766,6 +1766,17 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// Interpolate an offset from the exact integer base. Preserve the normal
+/// precision of progress for small offsets (5 * -0.3 rounds to -1.5).
+/// At 2^23 a float no longer represents half steps, so keep larger
+/// offsets and the final sum in double precision.
+fn lerp_integer(a: i32, b: i32, t: f32) -> i32 {
+    let a = f64::from(a);
+    let offset = (f64::from(b) - a) * f64::from(t);
+    let offset = if offset.abs() < f64::from(1 << 23) { f64::from(offset as f32) } else { offset };
+    (a + offset + 0.5).floor() as i32
+}
+
 fn lerp_len(a: &Length, b: &Length, t: f32) -> Option<Length> {
     match (a, b) {
         (Length::Px(x), Length::Px(y)) => Some(Length::Px(lerp(*x, *y, t))),
@@ -2892,7 +2903,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Val::MotionRotation(MotionRotation { follows_path: a.follows_path, degrees: lerp(a.degrees,b.degrees,t) }),
         (Val::F(x), Val::F(y)) => Val::F(lerp(*x, *y, t)),
         // Integers round to the nearest, halves towards positive infinity.
-        (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some((lerp(*x as f32, *y as f32, t) + 0.5).floor() as i32)),
+        (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some(lerp_integer(*x, *y, t))),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
@@ -5634,6 +5645,24 @@ mod tests {
         assert_eq!(mid[0].color, rabbithole_gfx::Color::rgb(128, 128, 128));
         // Adding shadows appends them.
         assert_eq!(add_values(&Val::Sh(vec![black]), &Val::Sh(vec![lime])), Val::Sh(vec![black, lime]));
+    }
+
+    #[test]
+    fn integer_interpolation_near_the_limits() {
+        let int = |v| Val::Int(Some(v));
+        for (x, y, t, expected) in [
+            (i32::MIN, i32::MAX, 0.0, i32::MIN),
+            (i32::MIN, i32::MAX, 0.5, 0),
+            (i32::MAX, i32::MIN, 0.5, 0),
+            (i32::MIN, i32::MAX, 1.0, i32::MAX),
+            (i32::MAX - 3, i32::MAX - 2, 0.49, i32::MAX - 3),
+            (i32::MAX - 3, i32::MAX - 2, 0.5, i32::MAX - 2),
+            (i32::MIN + 2, i32::MIN + 1, 0.5, i32::MIN + 2),
+            (i32::MIN + 2, i32::MIN + 1, 0.51, i32::MIN + 1),
+            (i32::MAX - 1, i32::MAX, 2.0, i32::MAX),
+        ] {
+            assert_eq!(interpolate(&int(x), &int(y), t), int(expected));
+        }
     }
 
     #[test]
