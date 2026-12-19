@@ -339,7 +339,31 @@ fn starts_with_forced_break(c: &LayoutBox) -> bool {
 /// Does the last in-flow item end with a bottom margin that sticks out of
 /// the container (it would have to be truncated at a break)?
 fn ends_with_margin(c: &LayoutBox) -> bool {
-    child_order(c).into_iter().map(|i| &c.children[i]).rev().find(|i| i.flow == Flow::InFlow && !i.clamped).is_some_and(|i| i.margin_rect().bottom() > i.rect.bottom() + EPS)
+    let Some(last) = child_order(c).into_iter().rev().map(|i| &c.children[i]).find(|i| i.flow == Flow::InFlow && !i.clamped) else { return false };
+    if last.margin.bottom <= EPS {
+        return false;
+    }
+    if c.formatting != Formatting::Flex {
+        return true;
+    }
+    // A definite container keeps its size and resolved auto margins
+    // belong to the alignment area. Otherwise account for the final
+    // margin explicitly, as a gap after the last item.
+    c.style.height.resolve_definite(None).is_none()
+        && !last.style.margin.bottom.is_auto() && flex_trailing_margin(c).is_none()
+}
+
+/// The final flex margin contributes to the container's auto height
+/// only as far as the column containing the preceding border edge.
+fn flex_trailing_margin(c: &LayoutBox) -> Option<(f32, f32)> {
+    if c.formatting != Formatting::Flex || !c.style.height.is_auto() || c.flex_order().is_some() {
+        return None;
+    }
+    let bottom = c.content_rect.bottom();
+    let last = c.children.iter().filter(|i| i.flow == Flow::InFlow && !i.clamped)
+        .max_by(|a, b| a.rect.bottom().total_cmp(&b.rect.bottom()))?;
+    (!last.style.margin.bottom.is_auto() && last.margin.bottom > EPS && (last.margin_rect().bottom() - bottom).abs() <= EPS)
+        .then_some((last.rect.bottom(), bottom))
 }
 
 /// The order in which the children of `b` are met down the flow: document
@@ -762,6 +786,9 @@ impl Collector {
         } else if b.flex_order().is_some() {
             self.push(Ev::Resume { start, previous: NONE, reserve: None });
         }
+        if let Some((top, bottom)) = flex_trailing_margin(b) {
+            self.push(Ev::Gap { top, bottom });
+        }
     }
 }
 
@@ -1101,8 +1128,10 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     for p in &mut pos[i + 1..end] {
                         *p = f32::NAN;
                     }
-                    placed = true;
-                    used = used.max(g.col(pos[i]) + 1);
+                    if h > EPS || end > i + 1 {
+                        placed = true;
+                        used = used.max(g.col(pos[i]) + 1);
+                    }
                     i = end;
                     continue;
                 }
@@ -1545,6 +1574,8 @@ impl Mover<'_> {
 
     fn block(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
         let mut overflow = None;
+        let mut preceding_end = None;
+        let trailing_margin = flex_trailing_margin(b);
         let mut overflows = Vec::new();
         let flex = b.formatting == Formatting::Flex && !b.clips && b.flex_order().is_none();
         let start = self.off;
@@ -1584,12 +1615,22 @@ impl Mover<'_> {
             }
             if c.flow == Flow::InFlow {
                 overflow = None;
+                preceding_end = Some(c.rect.bottom());
             }
             match c.flow {
                 Flow::Absolute if anchor && !c.fixed && c.style.position != rabbithole_style::Position::Fixed
                     && c.style.inset.top.is_auto()
                     && (!c.style.inset.bottom.is_auto() || (b.formatting == Formatting::Flex && c.static_align.is_some())) => aligned.push(i),
-                Flow::Absolute => self.move_abs(c, overflow),
+                Flow::Absolute => {
+                    // When only its inline position is static, a
+                    // placeholder at the preceding block's exact end
+                    // belongs to that block's last column.
+                    let trailing = preceding_end.filter(|y: &f32| (c.static_pos.1 - *y).abs() <= EPS
+                        && c.style.inset.left.is_auto() && c.style.inset.right.is_auto()
+                        && (!c.style.inset.top.is_auto() || !c.style.inset.bottom.is_auto()))
+                        .map(|y| self.g.end_column(y + self.off));
+                    self.move_abs(c, overflow.or(trailing));
+                }
                 Flow::FloatLeft | Flow::FloatRight => self.float(c),
                 Flow::InFlow if is_spanner(c) && self.nested == 0 => {
                     let at = self.i;
@@ -1621,6 +1662,15 @@ impl Mover<'_> {
             self.end_row();
         } else if b.flex_order().is_some() {
             self.next();
+        }
+        if let Some((top, bottom)) = trailing_margin {
+            let before = self.off;
+            self.next();
+            // The margin stops advancing flow at the boundary, but
+            // the box still paints to its own unfragmented bottom.
+            if self.off < before - EPS {
+                overflows.push((top + before, bottom + before));
+            }
         }
         // An automatic height can grow. Wait until all in-flow
         // children are placed to resolve bottom and flex alignment.
@@ -2405,6 +2455,68 @@ fn choose_height(evs: &[Ev], clipped: &[bool], a: usize, b: usize, y0: f32, phys
     if plan.used > n && h < total && h < cap && rounds >= 64 {
         h = total.min(cap);
         plan = paginate(evs, clipped, a, b, &geom(h), off);
+    }
+    // A forced break can leave unused space before a stretch of
+    // freely fragmentable content. There is then no soft breakpoint
+    // to supply a shortfall. Bracket a fitting height, if one exists,
+    // before refining it at layout precision. An excess of mandatory
+    // breaks cannot be remedied by making the columns taller.
+    let upper = total.min(cap);
+    if plan.used > n && !plan.shortfall.is_finite() && first.is_none() && upper.is_finite() && upper > h + EPS
+        && evs[a..b].iter().any(|e| matches!(e, Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }))
+    {
+        let fit = paginate(evs, clipped, a, b, &geom(upper), off);
+        if fit.used > n && upper < total {
+            // A constrained set can overflow into additional columns.
+            return (upper, fit);
+        }
+        if fit.used <= n {
+            // Within one arrangement of forced breaks, the overflow
+            // varies linearly with column height. Interpolating finds
+            // the fit in one trial in the common case. Bisect if the
+            // break arrangement changes or the estimate stops moving.
+            let overflow = |plan: &Plan, height: f32| {
+                let mut shift = off - y0;
+                let mut end = 0.0f32;
+                for i in a..b {
+                    shift += plan.struts[i];
+                    if !clipped.get(i).copied().unwrap_or(false) {
+                        if let Ev::Leaf { bottom, .. } | Ev::End { bottom, .. } = evs[i] {
+                            end = end.max(bottom + shift);
+                        }
+                    }
+                }
+                end - height * n as f32
+            };
+            let mut low = h;
+            let mut excess = overflow(&plan, low);
+            h = upper;
+            plan = fit;
+            let mut spare = -overflow(&plan, h);
+            for round in 0..20 {
+                if h - low < EPS || spare.abs() < EPS {
+                    break;
+                }
+                let estimate = low + (h - low) * excess / (excess + spare);
+                let mid = if round % 2 == 0 && estimate > low + EPS && estimate < h - EPS {
+                    estimate
+                } else {
+                    low + (h - low) * 0.5
+                };
+                if mid <= low || mid >= h {
+                    break;
+                }
+                let trial = paginate(evs, clipped, a, b, &geom(mid), off);
+                if trial.used <= n {
+                    spare = -overflow(&trial, mid);
+                    h = mid;
+                    plan = trial;
+                } else {
+                    excess = overflow(&trial, mid);
+                    low = mid;
+                }
+            }
+        }
     }
     (h, plan)
 }
