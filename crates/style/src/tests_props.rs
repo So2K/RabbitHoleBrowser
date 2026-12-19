@@ -1678,6 +1678,59 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn font_family_keeps_generics_for_computed_serialization() {
+    let s = one("font-family: Helvetica, 'serif', sans-serif, cursive");
+    assert_eq!(s.font_family_list, vec!["Helvetica".to_string(), "\"serif\"".to_string()]);
+    assert_eq!(
+        s.rare.as_ref().and_then(|r| r.font_generics()),
+        Some(&["Helvetica".to_string(), "\"serif\"".to_string(), "sans-serif".to_string(), "cursive".to_string()][..])
+    );
+    // The `font` shorthand and inheritance carry the list too.
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font: 12px Foo, monospace } p { font-size: 20px }");
+    let p = style_of(&doc, &t, "p");
+    assert_eq!(p.rare.as_ref().and_then(|r| r.font_generics()), Some(&["Foo".to_string(), "monospace".to_string()][..]));
+    // A list without generics clears it.
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-family: serif } p { font-family: Bar }");
+    assert_eq!(style_of(&doc, &t, "p").rare.as_ref().and_then(|r| r.font_generics()), None);
+}
+
+#[test]
+fn font_shorthand_resets_longhands_and_accepts_system_fonts() {
+    let s = one("font-variant-ligatures: none; font-size-adjust: 0.5; font-variation-settings: 'wght' 700; font-optical-sizing: none; font: 16px serif");
+    assert!(s.font_features.is_none());
+    assert!(s.font_size_adjust.is_none());
+    assert!(s.font_variation_settings.is_empty());
+    assert_eq!(crate::props::keyword_props::computed(&s, "font-optical-sizing").as_deref(), Some("auto"));
+    let s = one("font: caption");
+    assert!((s.font_size - 40.0 / 3.0).abs() < 1e-3);
+    assert_eq!(s.font_weight, 400);
+}
+
+#[test]
+fn bolder_and_lighter_keep_extreme_weights() {
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-weight: 950 } p { font-weight: bolder }");
+    assert_eq!(style_of(&doc, &t, "p").font_weight, 950);
+    let (doc, t) = styled("<div><p>x</p></div>", "div { font-weight: 1 } p { font-weight: lighter }");
+    assert_eq!(style_of(&doc, &t, "p").font_weight, 1);
+}
+
+#[test]
+fn palette_mix_serializes_normalized_percentages() {
+    use crate::props::palette_mix::PaletteMix;
+    let css = |text: &str, computed: bool| {
+        let tokens = rabbithole_css::Tokenizer::tokenize(text);
+        PaletteMix::parse(&tokens).map(|m| m.serialize(computed, &|_| String::new()))
+    };
+    assert_eq!(css("palette-mix(in oklab, light 30%, dark)", false).as_deref(), Some("palette-mix(light 30%, dark 70%)"));
+    assert_eq!(css("palette-mix(in srgb, light 50%, dark 50%)", false).as_deref(), Some("palette-mix(in srgb, light, dark)"));
+    assert_eq!(css("palette-mix(in lch shorter hue, dark 50%, light, --foo)", false).as_deref(), Some("palette-mix(in lch, dark 50%, light 25%, --foo 25%)"));
+    assert_eq!(css("palette-mix(in xyz longer hue, dark)", false), None);
+    assert_eq!(css("palette-mix(in srgb, dark 100%)", false).as_deref(), Some("palette-mix(in srgb, dark)"));
+    assert_eq!(css("palette-mix(in oklab, dark -10%, light)", false), None);
+    assert_eq!(css("palette-mix(in oklab dark, light)", false), None);
+}
+
+#[test]
 fn container_and_contain_values_validate_and_serialize() {
     use crate::props::{effects::contain_specified, misc::container_specified};
     let t = |s: &str| rabbithole_css::Tokenizer::tokenize(s);

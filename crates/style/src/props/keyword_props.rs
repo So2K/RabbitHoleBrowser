@@ -63,6 +63,7 @@ props! {
     29 "touch-action", false, "auto";
     30 "view-transition-class", false, "none";
     31 "view-transition-name", false, "none";
+    32 "font-optical-sizing", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -150,6 +151,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "font-variant-emoji" => single(comps, &["normal", "text", "emoji", "unicode"])?,
+        "font-optical-sizing" => single(comps, &["auto", "none"])?,
         "hanging-punctuation" => match comps {
             [c] if values::is_ident(c, "none") => "none".into(),
             _ => some_of(comps, &[&["first"], &["force-end", "allow-end"], &["last"]])?,
@@ -287,6 +289,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
         store(style, i, Some(Rc::from(v)));
     }
     true
+}
+
+/// Reset `name` to its initial value (the `font` shorthand resets some).
+pub fn reset(name: &str, style: &mut ComputedStyle) {
+    if let Some(i) = index(canonical(name)) {
+        store(style, i, None);
+    }
 }
 
 /// Copy the computed value of `name` (`inherit`, `initial`, animations).

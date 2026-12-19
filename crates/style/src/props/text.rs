@@ -28,6 +28,21 @@ pub fn valid_family_list(comps: &[&[Token]]) -> bool {
 }
 
 pub fn family_names(comps: &[&[Token]]) -> Vec<String> {
+    family_names_with(comps, false)
+}
+
+/// Store the family list of `comps` in `style`: the selection list and,
+/// when the list names a generic family, the complete list.
+pub fn set_family_list(style: &mut ComputedStyle, comps: &[&[Token]]) {
+    style.font_family_list = family_names_with(comps, false);
+    let full = family_names_with(comps, true);
+    let generics = (full.len() != style.font_family_list.len()).then(|| std::rc::Rc::<[String]>::from(full));
+    if generics.is_some() || style.rare.as_ref().is_some_and(|r| r.font_generics().is_some()) {
+        style.rare_mut().set_more(|m| m.font_generics = generics);
+    }
+}
+
+fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
     let mut out = Vec::new();
     for fam in values::split_commas(comps) {
         let mut name = String::new();
@@ -52,6 +67,10 @@ pub fn family_names(comps: &[&[Token]]) -> Vec<String> {
         // family: it keeps its quotes so selection does not interpret it.
         if quoted && generic_keyword(&lower) {
             out.push(format!("\"{n}\""));
+            continue;
+        }
+        if keep_generics && !quoted && generic_keyword(&lower) {
+            out.push(lower);
             continue;
         }
         if matches!(
@@ -436,7 +455,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 return true;
             }
             style.font_monospace_only = monospace_only(comps);
-            style.font_family_list = family_names(comps);
+            set_family_list(style, comps);
             if let Some(f) = crate::cascade::family_of(comps) {
                 style.font_family = f;
             }
@@ -796,7 +815,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             };
         }
         "font-stretch"
-        | "font-optical-sizing" | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
+        | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
         | "text-spacing"
         | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}

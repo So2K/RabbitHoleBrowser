@@ -1504,6 +1504,9 @@ pub struct RareMore {
     /// selection): `Some(None)` for the bare keyword, else its angle in
     /// degrees.
     pub font_oblique: Option<Option<f32>>,
+    /// `font-family` including its generic keywords (the family list used
+    /// for selection leaves them out); `None` when the list has none.
+    pub font_generics: Option<std::rc::Rc<[String]>>,
     /// Inherited keyword properties (see `props::keyword_props`): index
     /// and computed value, for those not at their initial value.
     pub keywords: Vec<(u8, std::rc::Rc<str>)>,
@@ -1511,7 +1514,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, keywords: Vec::new() }
+        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1666,6 +1669,11 @@ impl RareProps {
     /// `hyphenate-limit-lines` (`None` = `no-limit`).
     pub fn hyphenate_limit_lines(&self) -> Option<u32> {
         self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The whole `font-family` list when it names a generic family.
+    pub fn font_generics(&self) -> Option<&[String]> {
+        self.more.as_ref()?.font_generics.as_deref()
     }
 
     /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
