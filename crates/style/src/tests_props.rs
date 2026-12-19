@@ -1179,6 +1179,14 @@ fn perspective_and_preserve_3d() {
 }
 
 #[test]
+fn supports_prefixed_writing_mode_accepts_horizontal_bt() {
+    use crate::cascade::supports_declaration as check;
+    let v = |name: &str, value: &str| check(name, &rabbithole_css::Tokenizer::tokenize(value));
+    assert_eq!(v("-webkit-writing-mode", "horizontal-bt"), Some(true));
+    assert_eq!(v("writing-mode", "horizontal-bt"), Some(false));
+}
+
+#[test]
 fn supports_declaration_validation() {
     use crate::cascade::supports_declaration as check;
     let v = |name: &str, value: &str| check(name, &rabbithole_css::Tokenizer::tokenize(value));

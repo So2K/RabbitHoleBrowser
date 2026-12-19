@@ -6244,7 +6244,9 @@ fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
         "table-layout" => &["auto", "fixed"],
         "direction" => &["ltr", "rtl"],
         "unicode-bidi" => &["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"],
-        "writing-mode" | "-webkit-writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        "writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        // The legacy prefixed alias still accepts `horizontal-bt`.
+        "-webkit-writing-mode" => &["horizontal-tb", "horizontal-bt", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
         "text-orientation" | "-webkit-text-orientation" => &["mixed", "upright", "sideways", "sideways-right"],
         "text-combine-upright" | "-webkit-text-combine" => {
             let comps = values::components(value);
