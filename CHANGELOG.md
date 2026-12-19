@@ -69,7 +69,10 @@ without showing the intervening pictures. Late audio from the old
 position no longer moves the clock after a seek.
 
 Direct MP4 playback also recognizes a clear AV1 video track when the
-file reader leaves its codec unspecified.
+file reader leaves its codec unspecified. The player can present buffered
+AV1 pictures while it decodes a slow packet. Silent videos keep their
+starting position while loading. When paused, seeking can reach pictures
+spaced further apart than the audio buffer covers.
 
 ### CSS and web APIs
 

@@ -107,12 +107,25 @@ It leaves known codecs and protected entries alone.
 When a sync sample table (`stss`) is present, the player maps its
 one-based sample numbers to timestamps using the same duration table.
 It seeks the reader to a sync sample at or before the requested position.
-Audio and video use the requested time to discard lead-in data. A seek
-can complete while the video decoder is waiting for input. The first
-packet of the new playback generation survives the decoder flush.
-A late audio packet or end-of-input signal from the old position cannot
-advance the new file clock. The player keeps the last picture before the
-target until it knows whether the picture covers the requested time.
+Audio and video use the requested time to discard lead-in data. When
+a seek wakes a decoder that was waiting for input, the first packet of
+the new generation survives the decoder flush. A late audio packet or
+end-of-input signal from the old position cannot advance the new file
+clock. The player keeps the last picture before the target until it
+knows whether the picture covers the requested time.
+
+The clock waits for the first picture after opening a direct video or
+seeking. This also covers silent files with metadata at the end. During
+playback, a full audio queue can release the clock if the video decoder
+still needs input. When paused, the reader instead looks ahead for the
+picture and holds compressed audio in order for resumption. It stops
+reading once it has held 1 MiB or 1,024 packets. A new seek clears them.
+
+A direct AV1 stream can contain several reference pictures in one
+packet. The player can present queued pictures on time while a worker
+decodes that packet. If a decode takes more than three frame intervals,
+the player can increase the normal four-picture queue to eight. Growth
+is limited to 12 MiB based on the largest picture in the queue.
 
 For WebM with a video cue index already in the download buffer, seeking
 can start in the cluster containing the preceding video keyframe. The
