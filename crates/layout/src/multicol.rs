@@ -41,8 +41,16 @@ pub(crate) struct ColPiece {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ColumnGroups {
     Rows(ColRows),
-    /// Breaks propagated from flex lines and gaps within that flow.
-    Flex(FlexBreaks, Vec<FlexGap>),
+    Flex(FlexFlow),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FlexFlow {
+    edges: FlexBreaks,
+    gaps: Box<[FlexGap]>,
+    /// Child indices in flex column order, marking the first box of
+    /// each independent column. Empty for a single or sliceable flow.
+    columns: Box<[(usize, bool)]>,
 }
 
 impl LayoutBox {
@@ -53,9 +61,28 @@ impl LayoutBox {
         }
     }
 
+    fn parallel_columns(&self) -> Option<&[(usize, bool)]> {
+        match self.column_groups.as_deref()? {
+            ColumnGroups::Flex(flow) if !flow.columns.is_empty() => Some(&flow.columns),
+            _ => None,
+        }
+    }
+
+    /// The same sequence for collecting breakpoints and moving boxes.
+    /// Each flex column starts an independent flow at the container's
+    /// original offset. Its out-of-flow boxes are relative to that same
+    /// origin, independent of the order of its flex items.
+    fn break_order(&self) -> impl Iterator<Item = (usize, bool)> {
+        let (columns, children) = match self.parallel_columns() {
+            Some(columns) => (columns.to_vec(), Vec::new()),
+            None => (Vec::new(), child_order(self)),
+        };
+        columns.into_iter().chain(children.into_iter().map(|i| (i, false)))
+    }
+
     fn flex_gap_before(&self, item: usize) -> Option<(f32, f32)> {
-        let ColumnGroups::Flex(_, gaps) = self.column_groups.as_deref()? else { return None };
-        let gap = &gaps[gaps.binary_search_by_key(&item, |g| g.item).ok()?];
+        let ColumnGroups::Flex(flow) = self.column_groups.as_deref()? else { return None };
+        let gap = &flow.gaps[flow.gaps.binary_search_by_key(&item, |g| g.item).ok()?];
         let bottom = self.content_rect.y + gap.end;
         Some((bottom - gap.size, bottom))
     }
@@ -65,9 +92,9 @@ impl LayoutBox {
             before: BreakBetween::of(self.style.break_before),
             after: BreakBetween::of(self.style.break_after),
         };
-        if let Some(ColumnGroups::Flex(lines, _)) = self.column_groups.as_deref() {
-            edges.before = edges.before.max(lines.before);
-            edges.after = edges.after.max(lines.after);
+        if let Some(ColumnGroups::Flex(flow)) = self.column_groups.as_deref() {
+            edges.before = edges.before.max(flow.edges.before);
+            edges.after = edges.after.max(flow.edges.after);
         }
         edges
     }
@@ -169,7 +196,7 @@ pub(crate) fn breaks_inside(c: &LayoutBox) -> bool {
 fn fragmentable_box(c: &LayoutBox) -> bool {
     can_fragment(c)
         && ((matches!(c.kind, BoxKind::Block | BoxKind::AnonymousBlock)
-            && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || stacked_items(c) || sliceable_flex(c)))
+            && (matches!(c.formatting, Formatting::Block | Formatting::Inline) || c.parallel_columns().is_some() || stacked_items(c) || sliceable_flex(c)))
             || table_part(c))
 }
 
@@ -185,7 +212,7 @@ fn can_fragment(c: &LayoutBox) -> bool {
 /// When there is no internal breakpoint that could move an item, each
 /// parallel flow can be sliced at the same column boundaries. Its items
 /// keep their flex positions, even if they end in different columns.
-fn sliceable_flex(c: &LayoutBox) -> bool {
+pub(crate) fn sliceable_flex(c: &LayoutBox) -> bool {
     fn sliceable(item: &LayoutBox, flex_item: bool) -> bool {
         if item.clamped || item.flow == Flow::Absolute {
             return true;
@@ -198,7 +225,7 @@ fn sliceable_flex(c: &LayoutBox) -> bool {
             && matches!(item.formatting, Formatting::Block | Formatting::Inline | Formatting::Flex)
             && can_fragment(item)
             // Trimming a nested gap could change only this branch.
-            && !matches!(item.column_groups.as_deref(), Some(ColumnGroups::Flex(_, gaps)) if !gaps.is_empty())
+            && !matches!(item.column_groups.as_deref(), Some(ColumnGroups::Flex(flow)) if !flow.gaps.is_empty() || !flow.columns.is_empty())
             && item.lines.is_empty()
             && (item.content_rect.h > EPS || item.rect.h <= EPS)
             && !mc::is_forced_break(s.break_before)
@@ -369,9 +396,10 @@ impl FlexBreaks {
         }
     }
 
-    pub(crate) fn store(self, b: &mut LayoutBox, mut gaps: Vec<FlexGap>) {
+    pub(crate) fn store(self, b: &mut LayoutBox, mut gaps: Vec<FlexGap>, columns: Vec<(usize, bool)>) {
         gaps.sort_unstable_by_key(|g| g.item);
-        b.column_groups = (self != Self::default() || !gaps.is_empty()).then(|| Box::new(ColumnGroups::Flex(self, gaps)));
+        b.column_groups = (self != Self::default() || !gaps.is_empty() || !columns.is_empty())
+            .then(|| Box::new(ColumnGroups::Flex(FlexFlow { edges: self, gaps: gaps.into_boxed_slice(), columns: columns.into_boxed_slice() })));
     }
 }
 
@@ -394,6 +422,8 @@ enum Ev {
     End { bottom: f32, edge: bool, last: u32 },
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
+    /// Restore the offset at the start of a parallel flex container.
+    Resume { start: usize },
     /// A flex gap, truncated at the first fragmentainer boundary.
     Gap { top: f32, bottom: f32 },
     /// A spanner (`column-span: all`): ends a column set. `h` is its height
@@ -406,7 +436,7 @@ impl Ev {
     fn top(&self) -> Option<f32> {
         match *self {
             Ev::Start { top, .. } | Ev::Leaf { top, .. } | Ev::Span { top, .. } => Some(top),
-            Ev::End { .. } | Ev::Gap { .. } => None,
+            Ev::End { .. } | Ev::Gap { .. } | Ev::Resume { .. } => None,
         }
     }
 }
@@ -563,7 +593,13 @@ impl Collector {
     fn block(&mut self, b: &LayoutBox) {
         let mut prev = NONE;
         let mut previous = BreakBetween::Auto;
-        for i in child_order(b) {
+        let start = self.evs.len().saturating_sub(1);
+        for (i, new_column) in b.break_order() {
+            if new_column {
+                self.push(Ev::Resume { start });
+                prev = NONE;
+                previous = BreakBetween::Auto;
+            }
             if let Some((top, bottom)) = b.flex_gap_before(i) {
                 self.push(Ev::Gap { top, bottom });
             }
@@ -597,6 +633,9 @@ impl Collector {
                     previous = breaks.after;
                 }
             }
+        }
+        if b.parallel_columns().is_some() {
+            self.push(Ev::Resume { start });
         }
     }
 }
@@ -795,6 +834,21 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         }
         match evs[i] {
             Ev::Span { .. } => {}
+            Ev::Resume { start } => {
+                // A break in one column cannot move another column or
+                // grow the definite block size of their container.
+                let base = match evs[start] {
+                    Ev::Start { top, .. } if pos[start].is_finite() => pos[start] - top,
+                    _ => off0,
+                };
+                let amount = base - off;
+                if amount != 0.0 {
+                    struts[i] += amount;
+                    pushes.push((i, i, amount));
+                    off = base;
+                }
+                placed = false;
+            }
             Ev::Gap { top, bottom } => {
                 // A gutter belongs to the preceding fragment. If it
                 // reaches the end of the column, discard the remainder
@@ -1222,7 +1276,10 @@ impl Mover<'_> {
         let mut overflow = None;
         let start = self.off;
         let mut gutters = Vec::new();
-        for i in child_order(b) {
+        for (i, new_column) in b.break_order() {
+            if new_column {
+                self.next();
+            }
             if let Some((top, bottom)) = b.flex_gap_before(i) {
                 let before = self.off;
                 self.next();
@@ -1266,6 +1323,9 @@ impl Mover<'_> {
                 }
             }
         }
+        if b.parallel_columns().is_some() {
+            self.next();
+        }
         // Rules are painted in the unfragmented box, then clipped to
         // each piece. Move them by the intervening struts, suppressing
         // row rules between items in different columns.
@@ -1292,7 +1352,7 @@ impl Mover<'_> {
         let at = self.i;
         // (Whether its in-flow children lie inside it: what overflows it
         // is not part of its fragments.)
-        let contained = c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS);
+        let contained = c.parallel_columns().is_none() && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.rect.bottom() <= c.rect.bottom() + EPS);
         self.next();
         let start = c.rect.y + self.off;
         let outer_lock = self.lock;

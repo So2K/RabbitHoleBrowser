@@ -496,6 +496,8 @@ impl<'a> Layouter<'a> {
         let mut line_cross: Vec<(f32, f32)> = Vec::new();
         let in_columns = self.in_column_flow && b.flow == Flow::InFlow;
         let mut gaps = Vec::new();
+        let parallel = in_columns && axis == Axis::Column && n_lines > 1 && !style.height.is_auto() && !gap_rules
+            && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -547,8 +549,7 @@ impl<'a> Layouter<'a> {
                 }
                 let outer = items[i].outer_main(axis);
                 items[i].main_pos = if reverse_main { container_main - pos - outer } else { pos };
-                // Parallel columns have independent break decisions.
-                if in_columns && axis == Axis::Column && n_lines == 1 && gap_main + spacing > 0.0
+                if in_columns && axis == Axis::Column && (n_lines == 1 || parallel) && gap_main + spacing > 0.0
                     && (if dir_reverse { k + 1 < line.len() } else { k > 0 })
                 {
                     gaps.push(crate::multicol::FlexGap { item: items[i].idx, end: items[i].main_pos, size: gap_main + spacing });
@@ -795,7 +796,19 @@ impl<'a> Layouter<'a> {
                     }
                 }
             }
-            breaks.store(b, gaps);
+            let mut columns = Vec::new();
+            if parallel && (!gaps.is_empty() || !crate::multicol::sliceable_flex(b)) {
+                columns.reserve(b.children.len());
+                columns.extend(b.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| (i, false)));
+                for r in &lines {
+                    let line = &ids[r.clone()];
+                    for j in 0..line.len() {
+                        let i = line[if dir_reverse { line.len() - 1 - j } else { j }];
+                        columns.push((items[i].idx, j == 0));
+                    }
+                }
+            }
+            breaks.store(b, gaps, columns);
         } else if b.column_groups.is_some() {
             b.column_groups = None;
         }
