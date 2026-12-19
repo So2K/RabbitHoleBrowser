@@ -111,6 +111,28 @@ impl FlexRow {
 }
 
 impl LayoutBox {
+    /// Parallel items in a row lane move as a unit at a break between
+    /// tracks. Limit this to atomic contents contained in their own
+    /// track, so the row can be recovered from each item's position.
+    pub(crate) fn record_lane_rows(&mut self, rows: Vec<(f32, f32)>, mut items: impl Iterator<Item = (usize, usize)>) {
+        if self.flow != Flow::InFlow || !can_fragment(self) || !self.style.height.is_auto()
+            || mc::avoids_column_break(self.style.break_inside) || crate::gap_rules::has_rules(&self.style)
+            || rows.iter().any(|&(_, h)| h <= EPS)
+            || rows.windows(2).any(|p| p[0].0 + p[0].1 > p[1].0 + EPS)
+        {
+            return;
+        }
+        if items.all(|(i, r)| {
+            let item = &self.children[i];
+            let (top, h) = rows[r];
+            item.flow == Flow::InFlow && !item.clamped && item.children.is_empty() && item.lines.is_empty()
+                && item.breaks() == FlexBreaks::default()
+                && item.rect.y >= top - EPS && item.rect.y < top + h - EPS && item.rect.bottom() <= top + h + EPS
+        }) {
+            self.column_groups = Some(Box::new(ColumnGroups::Rows(ColRows { rows, ..ColRows::default() })));
+        }
+    }
+
     fn column_rows(&self) -> Option<&ColRows> {
         match self.column_groups.as_deref()? {
             ColumnGroups::Rows(rows) => Some(rows),
@@ -164,10 +186,9 @@ impl LayoutBox {
     }
 }
 
-/// The rows of columns of a multi-column container broken by an
-/// enclosing one: (top, height) in the enclosing flow, and whether it
-/// starts at the next enclosing fragmentainer (nothing fitted in the
-/// space left in the current one).
+/// Rows of a nested multi-column container or horizontal grid lanes.
+/// Each has (top, height) in the enclosing flow. The container either
+/// fits at the current position or starts at the next fragmentainer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ColRows {
     pub rows: Vec<(f32, f32)>,
@@ -337,6 +358,9 @@ fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBo
 /// cannot share the same break decisions.
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
+        // A small aligned item can look stacked with a peer in the
+        // same track. Preserve the track as the unit of fragmentation.
+        && (c.formatting != Formatting::Grid || c.column_rows().is_none())
         // A nested multicol item must expose its own row breaks.
         && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some())
             && (c.formatting != Formatting::Flex || i.column_rows().is_none()))
@@ -662,8 +686,7 @@ impl Collector {
         self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed, compact });
     }
 
-    /// A multi-column container broken into rows of columns (one per
-    /// column of this flow): each row is an unbreakable piece.
+    /// Each row of columns or grid lane is an unbreakable piece.
     fn rows(&mut self, c: &LayoutBox, rows: &[(f32, f32)], forced: bool, avoid_before: bool, prev: u32) {
         let s = &c.style;
         self.push(Ev::Start {
@@ -1779,8 +1802,7 @@ impl Mover<'_> {
         self.first = outer_first.or(self.first);
     }
 
-    /// A multi-column container broken into rows: each row moves to the
-    /// column of this flow it was placed in, with what lies in it.
+    /// A row moves to its assigned column along with its contents.
     fn rows(&mut self, c: &mut LayoutBox) {
         self.next();
         let start = c.rect.y + self.off;
@@ -1814,7 +1836,17 @@ impl Mover<'_> {
             }
             shifts.iter().rev().find(|r| y >= r.0 - EPS).or(shifts.first()).map_or((0.0, self.off), |r| r.2)
         };
-        move_rows(c, &shift_at);
+        if c.style.grid_lanes && !c.style.multicol {
+            // These are single-track items in disjoint, sorted rows.
+            // Avoid scanning all tracks for each interleaved item.
+            for child in &mut c.children {
+                let end = shifts.partition_point(|r| child.rect.y >= r.0 - EPS);
+                let (dx, dy) = shifts[end.saturating_sub(1)].2;
+                child.translate(dx, dy);
+            }
+        } else {
+            move_rows(c, &shift_at);
+        }
         if let Some(rules) = &mut c.col_rules {
             for r in rules.iter_mut() {
                 let (dx, dy) = shift_at(r.rect.y);

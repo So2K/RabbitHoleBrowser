@@ -664,6 +664,7 @@ impl<'a> Layouter<'a> {
     /// Lay out a grid lanes container's items; returns the content height.
     pub(crate) fn layout_grid_lanes(&mut self, b: &mut LayoutBox, cb: &Cb) -> f32 {
         self.grid_layouts += 1;
+        b.column_groups = None;
         // Negative margins can stack items over earlier ones: items then
         // paint atomically, like inline blocks (Grid2 §9.5).
         b.grid_items_overlap = negative_item_margins(b);
@@ -907,6 +908,15 @@ impl<'a> Layouter<'a> {
             b.used_grid_tracks[1] = resolved::capture(b, true, &tl, subgrid::standalone_space(b, true, avail), &mut self.grid_work);
         }
         self.lanes_abspos(b, &tl, &row_pos, true, (cbw, row_avail.unwrap_or(rows_extent)), false, (dir.fill_reverse != rtl, dir.track_reverse));
+        // The grid axis is the block axis. Preserve the used tracks,
+        // not DOM order or the individual items' aligned border boxes.
+        if self.in_column_flow && b.style.grid_lanes && tl.inherited.is_none() && tl.tracks.len() > 1
+            && items.len() == b.children.len() && items.len() > tl.tracks.len()
+            && items.iter().all(|it| it.span == 1)
+        {
+            let rows = tl.tracks.iter().zip(&row_pos).map(|(track, &y)| (cy + y, track.base)).collect();
+            b.record_lane_rows(rows, items.iter().zip(pl.start).map(|(it, row)| (it.idx, row)));
+        }
         rows_extent.max(0.0)
     }
 
