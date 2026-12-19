@@ -226,12 +226,29 @@ pub fn subject_extent(page: &Page, subject: NodeId, scroller: Scroller, axis: Ax
     }
 }
 
+/// The `scroll-padding` (start, end) of `scroller` along the axis of
+/// `scroll`, in px (`auto` is 0; engine offsets run from the physical top /
+/// left).
+fn scroll_padding(page: &Page, scroller: Scroller, scroll: ScrollState) -> (f32, f32) {
+    let node = match scroller {
+        Scroller::Root => page.doc.html_element(),
+        Scroller::Node(n) => Some(n),
+    };
+    let Some(edges) = node.and_then(|n| page.styles.get(n)).and_then(|s| s.rare.as_ref()).and_then(|r| r.scroll()) else {
+        return (0.0, 0.0);
+    };
+    // [top, right, bottom, left]
+    let (a, b) = if scroll.horizontal { (3, 1) } else { (0, 2) };
+    (edges.padding[a].resolve(scroll.port).unwrap_or(0.0), edges.padding[b].resolve(scroll.port).unwrap_or(0.0))
+}
+
 /// State of the view timeline of `subject` in `scroller`.
 pub fn view_state(page: &Page, subject: NodeId, scroller: Scroller, axis: Axis, inset: (Length, Length)) -> Option<ViewState> {
     let scroll = scroll_state(page, scroller, axis)?;
     let (start, size) = subject_extent(page, subject, scroller, axis)?;
-    // (`auto` insets would follow `scroll-padding`: taken as 0.)
-    let inset = (inset.0.resolve(scroll.port).unwrap_or(0.0), inset.1.resolve(scroll.port).unwrap_or(0.0));
+    // An `auto` inset is the scroller's `scroll-padding` on that edge.
+    let (pad_start, pad_end) = scroll_padding(page, scroller, scroll);
+    let inset = (inset.0.resolve(scroll.port).unwrap_or(pad_start), inset.1.resolve(scroll.port).unwrap_or(pad_end));
     Some(ViewState { scroll, ranges: view_ranges(start, size, scroll.port, inset) })
 }
 
