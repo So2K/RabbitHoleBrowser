@@ -430,7 +430,7 @@ fn expand_grid(name: &str, value: &str) -> Option<Vec<(&'static str,String)>> {
 }
 
 fn offset_ctx() -> rabbithole_style::values::LengthContext {
-    rabbithole_style::values::LengthContext { font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 }
+    rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 8.0, ex: 8.0, ic: 16.0, lh: 19.2 }
 }
 
 /// The longhands of an `offset` shorthand value, each in its canonical
