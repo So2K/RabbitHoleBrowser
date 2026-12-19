@@ -535,3 +535,23 @@ fn resource_timing_keeps_the_render_blocking_status_at_request_time() {
         assert!(actual.split_whitespace().any(|e| e == entry), "missing {entry}, got {actual}");
     }
 }
+
+#[test]
+fn first_contentful_paint_includes_an_image_replaced_by_a_stylesheet() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", r#"<!doctype html>
+        <style>img { content: url(/image.svg) }</style><img><script>void 0</script>"#, false);
+    route(&mut routes, "/image.svg", "image/svg+xml",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15"/></svg>"#, false);
+    let (origin, _) = serve(routes);
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load(&format!("{origin}/"), Viewport { width: 800.0, height: 600.0 }).unwrap();
+    let content = eval(&engine, &mut page, "getComputedStyle(document.querySelector('img')).content");
+    assert_eq!(content, format!("url(\"{origin}/image.svg\")"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while eval(&engine, &mut page, "performance.getEntriesByName('first-contentful-paint').length") != "1" {
+        assert!(Instant::now() < deadline, "the rendered CSS image produced no paint timing");
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

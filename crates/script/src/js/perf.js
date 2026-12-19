@@ -787,7 +787,10 @@
         const loaded = document.readyState === 'complete';
         let imgOk = false;
         if (tn === 'img') { imgOk = el.complete && el.naturalWidth > 0; if (!el.complete && !waiting.has(el)) { waiting.add(el); el.addEventListener('load', () => { push(el); schedule(); }, { once: true }); } }
-        const contentfulBox = imgOk || (tn === 'canvas' && el.width > 0 && el.height > 0) || (tn === 'video' && (!!el.poster || el.readyState >= 2))
+        // A stylesheet can replace an image even if the element has no
+        // src, style or class. Its naturalWidth then stays zero.
+        const replacement = loaded && tn === 'img' && hasUrl(cs.content);
+        const contentfulBox = imgOk || replacement || (tn === 'canvas' && el.width > 0 && el.height > 0) || (tn === 'video' && (!!el.poster || el.readyState >= 2))
           || (tn === 'svg' && !!el.querySelector('path,rect,circle,ellipse,line,polyline,polygon,text,image,use,foreignObject'))
           || ((tn === 'input' || tn === 'textarea') && /^(text|search|tel|url|email|password|number|)$/.test(el.type || '') && String(el.value || '').trim() !== '')
           || (loaded && styled && (hasUrl(cs.content) || bgUrl !== null || hasUrl(cs.borderImageSource) || hasUrl(cs.maskImage || cs.webkitMaskImage || '')));
