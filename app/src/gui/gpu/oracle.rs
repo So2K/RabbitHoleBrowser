@@ -925,3 +925,177 @@ fn video_is_not_composited_at_another_scroll_so_nothing_is_patched() {
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "gl_harness.rs"]
 mod gl_harness;
+
+// ---------------------------------------------------------------- overlays composed in patches
+
+mod overlays {
+    use super::*;
+    use crate::gui::chrome::{Action, Menu, MenuItem};
+    use crate::gui::perfstat::{MemKind, Row, Snapshot};
+    use crate::gui::snapshots::headless_app;
+    use crate::gui::tab::Tab;
+    use crate::gui::App;
+
+    const WIN: (u32, u32) = (1200, 800);
+
+    fn app_with_page(tag: &str) -> App {
+        let mut app = headless_app(tag);
+        let id = app.next_tab_id;
+        app.next_tab_id += 1;
+        let mut t = Tab::new(id);
+        let scale = app.page_scale();
+        let tiles = tiled(&[base_spec((0, 0), (1200, 1600))], scale, &plain);
+        let mut f = frame(Some(tiles), vec![], (0.0, 0.0), scale, (0.0, 0.0));
+        // Shorter than the viewport: no scrollbar (the GPU thumb is not the CPU one, pixel for pixel).
+        f.content = (1200.0, 100.0);
+        t.frame = Some(f);
+        app.tabs.push(t);
+        app.active = app.tabs.len() - 1;
+        app
+    }
+
+    fn scroll_to(app: &mut App, y: f32) {
+        let t = &mut app.tabs[app.active];
+        t.scroll = (0.0, y);
+        let f = t.frame.as_mut().unwrap();
+        f.scroll = (0.0, y);
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot { rows: vec![Row { name: "Main".into(), mem_kb: Some((200_000, MemKind::Pss)), cpu_pct: Some(12.0) }], total_kb: 200_000, ..Default::default() }
+    }
+
+    fn menu(app: &App, at: (f32, f32), n: usize) -> Menu {
+        let items = (0..n).map(|i| MenuItem::new(&format!("Item number {i}"), Action::Find).key("Ctrl+F")).collect();
+        let c = app.chrome();
+        Menu::new(at.0, at.1, items, c.s, &app.engine.fonts, app.ui_font, c.width, c.height, false)
+    }
+
+    /// The GPU path of the app (tiles, with the overlays in patches) against its CPU path.
+    fn same_as_cpu(app: &mut App, what: &str) -> Vec<IRect> {
+        let want = {
+            app.paint(WIN.0, WIN.1);
+            app.canvas.data.clone()
+        };
+        // Poison the page area: nothing outside the patches may be relied on.
+        let area = app.chrome().page_area();
+        for y in area.y as usize..area.bottom() as usize {
+            app.canvas.data[y * WIN.0 as usize..(y + 1) * WIN.0 as usize].fill(0x00ff_00ff);
+        }
+        let job = app.scene_job(WIN.0, WIN.1).unwrap_or_else(|| panic!("{what}: the GPU draws this frame"));
+        assert_eq!(job.plan.cpu, None);
+        app.paint_scene(WIN.0, WIN.1, Some(&job.patches));
+        let mut be = soft(Canvas::from_pixels(WIN.0, WIN.1, app.canvas.data.clone()));
+        execute(&mut fresh(), &job.plan, 1, &mut be).expect("fits");
+        let got = Canvas::from_pixels(WIN.0, (be.out.len() / WIN.0 as usize) as u32, be.out.clone());
+        let want = Canvas::from_pixels(WIN.0, WIN.1, want);
+        if let Some((x, y, g, w)) = first_diff(&got, &want) {
+            panic!("{what}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+        }
+        job.patches
+    }
+
+    fn fresh() -> TileCache {
+        TileCache::new(CacheConfig::default())
+    }
+
+    #[test]
+    fn the_performance_overlay_and_the_stats_are_patched_while_the_page_scrolls() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-perf");
+        assert!(same_as_cpu(&mut app, "no overlay").is_empty());
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        for y in [0.0, 100.0, 131.7, 400.0] {
+            scroll_to(&mut app, y);
+            let p = same_as_cpu(&mut app, &format!("perf overlay at scroll {y}"));
+            assert_eq!(p.len(), 1, "one small box");
+        }
+        app.show_stats = true;
+        let p = same_as_cpu(&mut app, "perf overlay and stats");
+        assert!(!p.is_empty() && p.len() <= 2);
+    }
+
+    #[test]
+    fn toasts_are_patched_and_leave_when_gone() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-toast");
+        app.push_toast("RabbitHole did not close properly last time".into());
+        app.push_toast("A second one".into());
+        scroll_to(&mut app, 100.0);
+        assert_eq!(same_as_cpu(&mut app, "two toasts").len(), 1);
+        app.toasts.clear();
+        assert!(same_as_cpu(&mut app, "toasts gone").is_empty());
+    }
+
+    #[test]
+    fn the_crash_bar_with_the_perf_overlay_below_it_is_patched() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-crash");
+        app.crash_banner = Some("crash-1700000000-native.txt".into());
+        let p = same_as_cpu(&mut app, "crash bar");
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].x, p[0].w), (0, 1200), "the bar spans the window");
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        same_as_cpu(&mut app, "crash bar and perf overlay");
+        app.crash_banner = None;
+        assert_eq!(same_as_cpu(&mut app, "perf overlay only").len(), 1);
+    }
+
+    #[test]
+    fn menus_within_the_budget_are_patched_and_a_huge_one_sends_the_frame_to_the_cpu() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-menu");
+        let area = app.chrome().page_area();
+        app.context_menu = Some(menu(&app, (300.0, area.y + 120.0), 6));
+        assert_eq!(same_as_cpu(&mut app, "context menu").len(), 1);
+        app.menu = Some(menu(&app, (900.0, area.y + 10.0), 9));
+        assert_eq!(same_as_cpu(&mut app, "two menus").len(), 2);
+        // A box over most of the page: the CPU composes the whole area.
+        let mut big = menu(&app, (0.0, area.y), 3);
+        big.rect = Rect::new(0.0, area.y, 1100.0, area.h - 40.0);
+        app.context_menu = Some(big);
+        let _ = super::super::ui::take_paths();
+        assert!(app.scene_job(WIN.0, WIN.1).is_none());
+        assert!(super::super::ui::take_paths().contains("popups=1"), "the reason is counted");
+        app.context_menu = None;
+        app.menu = None;
+        assert!(same_as_cpu(&mut app, "menus closed").is_empty());
+    }
+
+    #[test]
+    fn the_pressed_state_is_patched() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-press");
+        let button = Rect::new(300.0, 200.0, 54.0, 54.0);
+        app.tabs[0].frame.as_mut().unwrap().blocked_buttons = Arc::new(vec![(button, false)]);
+        app.begin_button_press(button);
+        assert_eq!(same_as_cpu(&mut app, "button press").len(), 1);
+    }
+
+    #[test]
+    fn patches_are_counted_by_kind() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-count");
+        app.push_toast("x".into());
+        let _ = super::super::ui::take_paths();
+        assert!(app.scene_job(WIN.0, WIN.1).is_some());
+        assert_eq!(super::super::ui::take_paths(), "gpu-tiles=1,patch-overlay=1");
+    }
+
+    #[test]
+    fn the_boxes_measured_for_the_planner_are_the_ones_drawn() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-layout");
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        app.show_stats = true;
+        let area = app.chrome().page_area();
+        let rects = app.overlay_rects(area);
+        assert!(app.overlay_layouts.perf.is_some() && app.overlay_layouts.stats.is_some());
+        assert!(rects.iter().any(|(_, k)| *k == "perf") && rects.iter().any(|(_, k)| *k == "stats"));
+        app.paint_scene(WIN.0, WIN.1, None);
+        assert!(app.overlay_layouts.perf.is_none() && app.overlay_layouts.stats.is_none(), "drawing takes them");
+    }
+}

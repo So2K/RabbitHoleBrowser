@@ -496,10 +496,17 @@ impl Menu {
         self.reveal(cur);
     }
 
+    /// Every pixel `draw` can touch: the box and its shadow.
+    pub fn paint_bounds(&self, s: f32) -> Rect {
+        let shadow = popup_shadow(self.rect, s);
+        let (x, y) = (self.rect.x.min(shadow.x), self.rect.y.min(shadow.y));
+        Rect::new(x, y, self.rect.right().max(shadow.right()) - x, self.rect.bottom().max(shadow.bottom()) - y)
+    }
+
     pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
         let p = pal();
         let r = self.rect;
-        canvas.fill_rounded_rect(Rect::new(r.x + 2.0 * s, r.y + 3.0 * s, r.w, r.h), 6.0 * s, p.shadow);
+        canvas.fill_rounded_rect(popup_shadow(r, s), 6.0 * s, p.shadow);
         canvas.fill_rounded_rect(r, 6.0 * s, p.menu_bg);
         canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
         let size = UI_FONT * s;
@@ -543,6 +550,11 @@ impl Menu {
             canvas.draw_text(fonts, font, size * 0.8, hint, r.right() - 16.0 * s, r.bottom() - 6.0 * s, p.text_muted);
         }
     }
+}
+
+/// The shadow of a popup box (menus, the suggestion list): the box moved down and right.
+pub fn popup_shadow(r: Rect, s: f32) -> Rect {
+    Rect::new(r.x + 2.0 * s, r.y + 3.0 * s, r.w, r.h)
 }
 
 /// Window geometry in physical pixels for a UI scale `s`.

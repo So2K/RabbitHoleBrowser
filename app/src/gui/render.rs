@@ -44,6 +44,7 @@ impl App {
             #[cfg(target_os = "android")]
             { self.surface_geometry = Some((nw, nh)); }
         }
+        self.drop_expired_toasts(std::time::Instant::now());
         if self.settings.performance_overlay && self.real_redraw.replace(false) {
             self.perf_frames.record(std::time::Instant::now());
         }
@@ -291,8 +292,10 @@ impl App {
                 tab.embeds.update_focus(&mut tab.state);
             }
         }
+        // With the GPU these are drawn too: the frame is only on the GPU path
+        // when the patches cover them (`App::overlay_rects`).
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        if !gpu {
+        {
             self.draw_embedded_placeholders(chrome.s);
             self.draw_embedded_select(chrome.s);
         }
@@ -414,10 +417,12 @@ impl App {
         }
     }
 
-    /// Frame-time overlay (Ctrl+Shift+U).
-    fn draw_stats(&mut self, area: Rect) {
+    /// Where the frame-time overlay goes and what it says; None while off.
+    /// The text holds the page's busy time, which moves between calls: the
+    /// GPU path measures once per frame ([`OverlayLayouts`]).
+    pub(crate) fn stats_layout(&mut self, area: Rect) -> Option<(Rect, String)> {
         if !self.show_stats {
-            return;
+            return None;
         }
         let s = self.chrome().s;
         let fonts = self.engine.fonts.clone();
@@ -428,6 +433,15 @@ impl App {
         }
         let w = (fonts.measure(self.ui_font, size, &text) + 16.0 * s).min(area.w);
         let r = Rect::new(area.right() - w - 8.0 * s, area.bottom() - 30.0 * s, w, 22.0 * s);
+        Some((r, text))
+    }
+
+    /// Frame-time overlay (Ctrl+Shift+U).
+    fn draw_stats(&mut self, area: Rect) {
+        let Some((r, text)) = self.overlay_layouts.stats.take().or_else(|| self.stats_layout(area)) else { return };
+        let s = self.chrome().s;
+        let fonts = self.engine.fonts.clone();
+        let size = 12.0 * s;
         self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x20, 0x21, 0x24, 220));
         let baseline = baseline_in(&fonts, self.ui_font, size, r);
         let label = ellipsize(&fonts, self.ui_font, size, &text, r.w - 16.0 * s);
@@ -909,6 +923,14 @@ impl App {
 
     /// Script dialogs (`alert`/`confirm`/`prompt`) and notices shown as
     /// banners at the top of the page area.
+    /// The boxes of the toasts, top to bottom, at the top of the page area.
+    pub(crate) fn toast_rects(&self, area: Rect) -> Vec<Rect> {
+        let s = self.chrome().s;
+        let h = chrome::TOAST_H * s;
+        let w = (area.w - 32.0 * s).min(640.0 * s);
+        (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, area.y + 8.0 * s + i as f32 * (h + 6.0 * s), w, h)).collect()
+    }
+
     fn draw_toasts(&mut self, area: Rect) {
         if self.toasts.is_empty() {
             return;
@@ -916,18 +938,14 @@ impl App {
         let s = self.chrome().s;
         let fonts = self.engine.fonts.clone();
         let size = 13.0 * s;
-        let h = chrome::TOAST_H * s;
-        let mut y = area.y + 8.0 * s;
         let texts: Vec<String> = self.toasts.iter().map(|(t, _)| t.clone()).collect();
-        for text in texts {
-            let w = (area.w - 32.0 * s).min(640.0 * s);
-            let r = Rect::new(area.x + (area.w - w) / 2.0, y, w, h);
+        for (text, r) in texts.into_iter().zip(self.toast_rects(area)) {
+            let w = r.w;
             self.canvas.fill_rounded_rect(Rect::new(r.x + 1.0 * s, r.y + 2.0 * s, r.w, r.h), 6.0 * s, pal().shadow);
             self.canvas.fill_rounded_rect(r, 6.0 * s, Color::rgb(0x30, 0x33, 0x36));
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, &text, w - 24.0 * s);
             self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 12.0 * s, baseline, Color::WHITE);
-            y += h + 6.0 * s;
         }
     }
 
@@ -980,6 +998,38 @@ impl App {
         self.canvas.draw_text(&fonts, self.ui_font, size, &label, 8.0 * s, baseline, p.text);
     }
 
+    /// The suggestion list's box (without its shadow).
+    pub(crate) fn suggestions_box(&self) -> Option<Rect> {
+        let s = self.chrome().s;
+        let rects = self.suggestion_rects();
+        let (first, last) = (rects.first()?, rects.last()?);
+        Some(Rect::new(first.x, first.y - 4.0 * s, first.w, last.bottom() - first.y + 8.0 * s))
+    }
+
+    /// Every pixel the popups (suggestions, menus, dropdown, context menu)
+    /// can touch right now, shadows included.
+    pub(crate) fn popup_rects(&self) -> Vec<Rect> {
+        let s = self.chrome().s;
+        let mut out = Vec::new();
+        if self.ui_focus == UiFocus::Url && !self.suggestions.is_empty() {
+            if let Some(bg) = self.suggestions_box() {
+                let sh = chrome::popup_shadow(bg, s);
+                let (x, y) = (bg.x.min(sh.x), bg.y.min(sh.y));
+                out.push(Rect::new(x, y, bg.right().max(sh.right()) - x, bg.bottom().max(sh.bottom()) - y));
+            }
+        }
+        if let Some(m) = &self.dropdown {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            let embedded = m.embedded_select().is_some();
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+            let embedded = false;
+            // An embedded select is drawn clipped to its box.
+            out.push(if embedded { m.rect } else { m.paint_bounds(s) });
+        }
+        out.extend(self.menu.iter().chain(self.context_menu.iter()).map(|m| m.paint_bounds(s)));
+        out
+    }
+
     fn draw_popups(&mut self) {
         let chrome = self.chrome();
         let s = chrome.s;
@@ -987,9 +1037,8 @@ impl App {
         let fonts = self.engine.fonts.clone();
         if self.ui_focus == UiFocus::Url && !self.suggestions.is_empty() {
             let rects = self.suggestion_rects();
-            if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
-                let bg = Rect::new(first.x, first.y - 4.0 * s, first.w, last.bottom() - first.y + 8.0 * s);
-                self.canvas.fill_rounded_rect(Rect::new(bg.x + 2.0 * s, bg.y + 3.0 * s, bg.w, bg.h), 6.0 * s, p.shadow);
+            if let Some(bg) = self.suggestions_box() {
+                self.canvas.fill_rounded_rect(chrome::popup_shadow(bg, s), 6.0 * s, p.shadow);
                 self.canvas.fill_rounded_rect(bg, 6.0 * s, p.menu_bg);
                 self.canvas.stroke_rect(bg, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
             }
@@ -1143,6 +1192,23 @@ mod tests {
         // Not covered: everything is cleared.
         clear_outside_page(&mut c, Rect::new(1.0, 2.0, 3.0, 3.0), bg, false);
         assert!(c.data.iter().all(|p| *p == bg.to_u32()));
+    }
+
+    #[test]
+    fn toasts_expire_after_their_life_and_only_then() {
+        let mut app = crate::gui::snapshots::headless_app("toast-expiry");
+        app.push_toast("first".into());
+        let t0 = std::time::Instant::now();
+        app.push_toast("second".into());
+        assert!(!app.drop_expired_toasts(t0 + super::super::TOAST_LIFE / 2), "still showing");
+        assert_eq!(app.toasts.len(), 2);
+        // Both were pushed before `t0 + life`; the first is the older one.
+        app.toasts[0].1 = t0 - std::time::Duration::from_secs(1);
+        assert!(app.drop_expired_toasts(t0 + super::super::TOAST_LIFE - std::time::Duration::from_millis(500)));
+        assert_eq!(app.toasts.len(), 1, "only the one past its life went");
+        assert!(app.drop_expired_toasts(t0 + super::super::TOAST_LIFE + std::time::Duration::from_secs(1)));
+        assert!(app.toasts.is_empty());
+        assert!(!app.drop_expired_toasts(t0), "nothing left to drop");
     }
 
     #[test]

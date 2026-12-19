@@ -93,6 +93,23 @@ impl App {
         }
     }
 
+    /// The disc of the pressed state around the button at `r` (screen px):
+    /// the ring and its dots lie inside it, so it bounds everything drawn.
+    pub(crate) fn press_disc(r: Rect) -> Rect {
+        let side = r.w.min(r.h);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        Rect::new(cx - side * 0.45, cy - side * 0.45, side * 0.9, side * 0.9)
+    }
+
+    /// The pixels the pressed state touches right now (None: it is not drawn).
+    pub(crate) fn press_rect(&self) -> Option<Rect> {
+        let p = self.button_press.as_ref()?;
+        if self.tab().map(|t| t.id) != Some(p.tab_id) || p.expired(Instant::now()) {
+            return None;
+        }
+        Some(Self::press_disc(self.doc_to_screen(p.target)))
+    }
+
     /// The pressed state over the page, below banners and menus.
     pub(crate) fn draw_button_press(&mut self, area: Rect) {
         let Some(p) = self.button_press.clone() else { return };
@@ -102,7 +119,7 @@ impl App {
         let r = self.doc_to_screen(p.target);
         let side = r.w.min(r.h);
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        let disc = Rect::new(cx - side * 0.45, cy - side * 0.45, side * 0.9, side * 0.9);
+        let disc = Self::press_disc(r);
         self.canvas.push_clip(area);
         self.canvas.fill_rounded_rect(disc, disc.w / 2.0, Color::rgba(255, 255, 255, 70));
         let phase = ButtonPress::phase(p.since.elapsed());

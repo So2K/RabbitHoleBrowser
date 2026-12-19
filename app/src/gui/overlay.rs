@@ -270,7 +270,7 @@ impl App {
 
     /// The box, drawn last over the page.
     pub(crate) fn draw_perf_overlay(&mut self, area: Rect) {
-        let Some((r, text, size)) = self.perf_overlay_layout(area) else { return };
+        let Some((r, text, size)) = self.overlay_layouts.perf.take().or_else(|| self.perf_overlay_layout(area)) else { return };
         self.perf_drawn = Some((text.clone(), [r.x, r.y, r.w, r.h].map(f32::to_bits)));
         let s = self.chrome().s;
         let (line_h, pad) = (size * 1.3, 6.0 * s);
@@ -284,6 +284,16 @@ impl App {
             self.canvas.draw_text(&fonts, self.ui_font, size, &label, row.x, baseline, Color::rgb(0xf2, 0xf4, 0xf8));
         }
     }
+}
+
+/// The text overlays measured for the frame the GPU planner is looking at:
+/// the patch rectangles and the drawing must use the same boxes, and the
+/// text (FPS, busy time) can change between two measurements. Taken by the
+/// draw functions; `App::overlay_rects` fills it.
+#[derive(Default)]
+pub(crate) struct OverlayLayouts {
+    pub perf: Option<(Rect, Vec<String>, f32)>,
+    pub stats: Option<(Rect, String)>,
 }
 
 #[cfg(test)]
