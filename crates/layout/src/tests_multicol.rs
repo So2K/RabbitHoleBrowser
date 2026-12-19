@@ -993,3 +993,16 @@ fn a_spanner_can_move_after_the_columns_of_a_nested_flex_item() {
         assert_eq!(fx.rect(&tree, "d"), Rect::new(100.0, 30.0, 100.0, 50.0));
     }
 }
+
+#[test]
+fn the_next_flex_column_can_start_with_a_forced_margin() {
+    let fx = Fx::new(r#"<div style="columns:4; width:400px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-direction:column; flex-wrap:wrap; height:400px">
+            <div style="width:50px; height:400px"></div>
+            <div id=b style="width:50px; height:50px; margin-top:100px; break-before:column"></div>
+            <div id=c style="width:50px; height:50px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(250.0, 0.0, 50.0, 50.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(250.0, 50.0, 50.0, 50.0));
+}

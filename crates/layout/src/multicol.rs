@@ -531,7 +531,7 @@ enum Ev {
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
     /// Restore the common origin of a group of parallel flows.
-    Resume { start: usize, previous: u32, reserve: Option<f32>, below: f32 },
+    Resume { start: usize, previous: u32, reserve: Option<f32>, below: f32, later_column: bool },
     /// End of a row: the greatest displacement of its parallel items.
     Join { last: u32 },
     /// A flex gap, truncated at the first fragmentainer boundary.
@@ -715,13 +715,16 @@ impl Collector {
         let start = self.evs.len().saturating_sub(1);
         let mut rows = b.flex_rows().iter();
         let mut current = None;
+        let mut started = false;
         for FlexMember { item: i, first: new_line, reserve, stretch } in b.break_order() {
+            let later_column = new_line && b.flex_rows().is_empty() && started;
             if new_line {
+                started = true;
                 if let Some(row) = current.take() {
                     self.end_row(row);
                 }
                 if b.flex_rows().is_empty() {
-                    self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0 });
+                    self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0, later_column });
                     prev = NONE;
                     previous = BreakBetween::Auto;
                 }
@@ -756,7 +759,7 @@ impl Collector {
                 let previous = *last;
                 *last = self.evs.len() as u32;
                 let below = if stretch { 0.0 } else { (*bottom - c.margin_rect().bottom()).max(0.0) };
-                self.push(Ev::Resume { start: prev as usize, previous, reserve: stretch.then_some(reserve), below });
+                self.push(Ev::Resume { start: prev as usize, previous, reserve: stretch.then_some(reserve), below, later_column: false });
             }
             if c.clamped || crate::table::is_column(c) {
                 continue;
@@ -784,7 +787,7 @@ impl Collector {
                     };
                     // A leading break on a flex item was already
                     // considered at its container's outer edge.
-                    let before = if current.is_some() || (prev == NONE && b.formatting == Formatting::Flex) {
+                    let before = if current.is_some() || (prev == NONE && b.formatting == Formatting::Flex && !later_column) {
                         BreakBetween::Auto
                     } else {
                         previous.max(breaks.before)
@@ -809,7 +812,7 @@ impl Collector {
         if let Some(row) = current {
             self.end_row(row);
         } else if b.flex_order().is_some() {
-            self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0 });
+            self.push(Ev::Resume { start, previous: NONE, reserve: None, below: 0.0, later_column: false });
         }
         if let Some((top, bottom)) = flex_trailing_margin(b) {
             self.push(Ev::Gap { top, bottom });
@@ -1049,7 +1052,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     current = previous;
                 }
             }
-            Ev::Resume { start, previous, .. } => {
+            Ev::Resume { start, previous, later_column, .. } => {
                 pos[i] = if previous == NONE { off } else { row_end(previous, off, &pos) };
                 // A break in one flex item cannot move its peers or
                 // grow the definite block size of their container.
@@ -1063,7 +1066,9 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     pushes.push((i, i, amount));
                     off = base;
                 }
-                placed = false;
+                // A wrapped flex column has its own preceding line.
+                // Honor its leading break once it has consumed space.
+                placed = later_column;
             }
             Ev::Gap { top, bottom } => {
                 // A gutter belongs to the preceding fragment. If it
