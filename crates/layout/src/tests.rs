@@ -3331,3 +3331,12 @@ fn disclosure_marker_does_not_increment_the_parent_list() {
     let markers: Vec<_> = fx.find(&t, "li").iter().map(|b| b.marker_text.as_deref()).collect();
     assert_eq!(markers, [Some("1."), Some("2."), Some("5.")]);
 }
+
+#[test]
+fn disclosure_marker_and_extended_counter_follow_the_writing_mode() {
+    let html = "<ul><li>a</li><li dir=rtl>b</li><li class=vertical>c</li><li class=vertical dir=rtl>d</li></ul>";
+    let fx = Fixture::new(html, "@counter-style hinge{system:extends disclosure-closed;prefix:'[';suffix:']'} li{list-style-type:hinge} .vertical{writing-mode:vertical-rl}");
+    let t = fx.layout();
+    let markers: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
+    assert_eq!(markers, ["[▸]", "[◂]", "[▾]", "[▴]"]);
+}
