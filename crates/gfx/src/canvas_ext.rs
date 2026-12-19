@@ -536,26 +536,7 @@ impl Canvas {
             if srect.is_empty() {
                 return;
             }
-            // Spreading a corner radius smaller than the spread grows it
-            // less (CSS Backgrounds 3 §7.1.1): spread × (1 + (r/s − 1)³).
-            let grow = |r: f32| {
-                if r <= 0.0 {
-                    0.0
-                } else if spread > 0.0 && r < spread {
-                    r + spread * (1.0 + (r / spread - 1.0).powi(3))
-                } else {
-                    (r + spread).max(0.0)
-                }
-            };
-            // A fully rounded box (a circle or a pill) stays fully rounded.
-            let full = |r: f32, len: f32| len > 0.0 && r >= len / 2.0 - 0.01;
-            let sradii = radii.map(|(h, v)| {
-                if full(h, dr.w) && full(v, dr.h) {
-                    (srect.w / 2.0, srect.h / 2.0)
-                } else {
-                    (grow(h), grow(v))
-                }
-            });
+            let sradii = crate::path::outset_radii(dr, radii, spread);
             let shadow_shape = RoundedBox::new(srect, sradii);
             // Region: shadow rect padded by the blur, limited to clip ± pad.
             let region = Rect::new(srect.x - pad, srect.y - pad, srect.w + 2.0 * pad, srect.h + 2.0 * pad);

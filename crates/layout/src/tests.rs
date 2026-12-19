@@ -3240,8 +3240,9 @@ fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
     let tree = fx.layout();
     let c = fx.find(&tree, "div")[0];
     let (_, radii) = crate::display_list::overflow_clip_edge_for_test(c);
-    let close = |a: f32, b: f32| (a - b).abs() < 0.05;
+    let close = |a: f32, b: f32| (a - b).abs() < 0.001;
     // Padding radii 10, 20 and 30 plus a margin of 20.
-    assert!(close(radii[1].0, 27.5) && close(radii[2].0, 40.0) && close(radii[3].0, 50.0), "{radii:?}");
+    // A 10px corner covers 20% of the 100px edge in both axes.
+    assert!(close(radii[1].0, 27.52) && close(radii[2].0, 40.0) && close(radii[3].0, 50.0), "{radii:?}");
     assert_eq!(radii[0], (0.0, 0.0));
 }

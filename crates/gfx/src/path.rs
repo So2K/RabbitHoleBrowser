@@ -101,6 +101,32 @@ pub fn rect_path(r: Rect) -> Vec<PathSeg> {
     ]
 }
 
+/// Outset-adjusted radii for overflow clips and outer shadows (CSS Borders 4,
+/// corner shaping). A corner's coverage of the original edge controls how
+/// much a positive outset rounds it. Both axes use the smaller coverage.
+pub fn outset_radii(edge: Rect, radii: Radii, outset: f32) -> Radii {
+    if outset == 0.0 {
+        return radii;
+    }
+    radii.map(|(rx, ry)| {
+        let coverage = if edge.w > 0.0 && edge.h > 0.0 {
+            (2.0 * (rx / edge.w).min(ry / edge.h)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let adjust = |r: f32| {
+            if r <= 0.0 {
+                0.0
+            } else if r < outset && coverage < 1.0 {
+                r + outset * (1.0 - (1.0 - r / outset).powi(3) * (1.0 - coverage.powi(3)))
+            } else {
+                (r + outset).max(0.0)
+            }
+        };
+        (adjust(rx), adjust(ry))
+    })
+}
+
 /// Clamp radii so adjacent corners never overlap (CSS algorithm).
 pub fn clamp_radii(rect: Rect, radii: Radii) -> Radii {
     let mut r = radii;

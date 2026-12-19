@@ -118,6 +118,20 @@ fn gradients() {
 }
 
 #[test]
+fn outsets_use_corner_coverage_in_both_dimensions() {
+    use crate::path::outset_radii;
+    let edge = Rect::new(0.0, 0.0, 40.0, 80.0);
+    let radii = [(10.0, 10.0), (20.0, 40.0), (0.0, 0.0), (10.0, 20.0)];
+    let r = outset_radii(edge, radii, 20.0);
+    // Coverage is 1/4 at the first corner and 1/2 at the last one.
+    assert_eq!(r, [(27.5390625, 27.5390625), (40.0, 60.0), (0.0, 0.0), (27.8125, 40.0)]);
+    assert_eq!(outset_radii(edge, radii, 0.0), radii);
+    assert_eq!(outset_radii(edge, radii, -12.0)[3], (0.0, 8.0));
+    // A fully rounded edge stays rounded even under a very large spread.
+    assert_eq!(outset_radii(edge, radii, 80.0)[1], (100.0, 120.0));
+}
+
+#[test]
 fn rounded_radii_clamp_and_clip() {
     let mut c = Canvas::new(40, 20);
     // Huge radii clamp to an ellipse-like pill shape.
