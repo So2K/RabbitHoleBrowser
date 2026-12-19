@@ -625,3 +625,25 @@ fn a_page_button_over_the_video_gets_the_click_and_may_start_the_video() {
     let out = pump(&mut env, &mut host, 30.0, "!v.paused", "[v.paused, log.join('+')].join('|')");
     assert_eq!(out.trim_matches('\''), "false|page-button", "{out}");
 }
+
+#[test]
+fn script_load_fetches_a_preload_none_video() {
+    // Pages call `load()` and wait for `canplay` before they play; only the
+    // automatic load of `preload=none` stays suspended.
+    null_audio();
+    let (mut env, mut host) = setup("<html><body><video id=v preload=none muted></video></body></html>");
+    run(&mut env, &mut host, &format!(
+        r#"{WAV_JS}
+        window.log = [];
+        const v = document.getElementById('v');
+        window.v = v;
+        v.addEventListener('canplay', () => log.push('canplay'));
+        v.src = URL.createObjectURL(new Blob([wav(1, 8000)], {{ type: 'audio/wav' }}));
+        "#
+    ));
+    let out = pump(&mut env, &mut host, 0.5, "false", "[v.networkState, v.readyState, log.join('+')].join('|')");
+    assert_eq!(out.trim_matches('\''), "1|0|", "{out}");
+    run(&mut env, &mut host, "v.load();");
+    let out = pump(&mut env, &mut host, 10.0, "log.includes('canplay')", "log.join('+')");
+    assert_eq!(out.trim_matches('\''), "canplay", "{out}");
+}

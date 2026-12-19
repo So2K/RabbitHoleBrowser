@@ -144,6 +144,14 @@ fn stretch_keyword(v: f32) -> Option<&'static str> {
 pub(super) fn computed(s: &ComputedStyle, prop: &str, family: &dyn Fn() -> String) -> Option<String> {
     let none = FontFeatureProps::default();
     let f = s.font_features.as_deref().unwrap_or(&none);
+    // `small-caps` set through the `font` shorthand only flags the style.
+    let with_caps;
+    let f = if s.font_variant_small_caps && caps(f) == "normal" {
+        with_caps = FontFeatureProps { caps: f.caps.iter().cloned().chain([(*b"smcp", 1)]).collect(), ..f.clone() };
+        &with_caps
+    } else {
+        f
+    };
     Some(match prop {
         "font-stretch" | "font-width" => format!("{}%", num(s.font_stretch)),
         "font-variant-caps" => caps(f).into(),
@@ -216,11 +224,16 @@ pub(super) fn specified_family(parts: &[&[rabbithole_css::Token]]) -> Option<Str
         match item.as_slice() {
             [] => return None,
             [[Token::String(s)]] => out.push(family_name_css(s)),
+            [[Token::Function(f), Token::Ident(n), Token::CloseParen]] if f.eq_ignore_ascii_case("generic") => out.push(format!("generic({n})")),
             words => {
                 let mut names = Vec::new();
                 for w in words {
                     let [Token::Ident(n)] = w else { return None };
                     names.push(n.clone());
+                }
+                // (A generic keyword inside a longer name is not valid.)
+                if names.len() > 1 && names.iter().any(|n| GENERIC.contains(&n.to_ascii_lowercase().as_str())) {
+                    return None;
                 }
                 // (A keyword alone is not a family name; within a longer
                 // name it is.)
@@ -245,12 +258,74 @@ pub(super) fn specified_family(parts: &[&[rabbithole_css::Token]]) -> Option<Str
 /// A specified `font` shorthand in canonical form (`normal` parts and a
 /// `normal` line height omitted), or None when invalid.
 pub(super) fn specified_font(parts: &[&[rabbithole_css::Token]]) -> Option<String> {
+    let (mut head, i) = specified_font_head(parts)?;
+    if i == usize::MAX {
+        return Some(head);
+    }
+    let family = specified_family(&parts[i..])?;
+    if family.is_empty() {
+        return None;
+    }
+    head.push(' ');
+    head.push_str(&family);
+    Some(head)
+}
+
+/// The family names (unquoted, generics included) of a `font` shorthand.
+pub(super) fn shorthand_families(parts: &[&[rabbithole_css::Token]]) -> Option<Vec<String>> {
+    use rabbithole_css::Token;
+    let (_, i) = specified_font_head(parts)?;
+    if i == usize::MAX {
+        return Some(Vec::new());
+    }
+    specified_family(&parts[i..])?;
+    let mut out = Vec::new();
+    for item in rabbithole_style::values::split_commas(&parts[i..]) {
+        match item.as_slice() {
+            [[Token::String(s)]] => out.push(s.clone()),
+            [[Token::Function(f), Token::Ident(n), Token::CloseParen]] if f.eq_ignore_ascii_case("generic") => out.push(format!("generic({n})")),
+            words => out.push(words.iter().filter_map(|w| if let [Token::Ident(n)] = w { Some(n.as_str()) } else { None }).collect::<Vec<_>>().join(" ")),
+        }
+    }
+    Some(out)
+}
+
+/// The part of a `font` value before the family, and where the family starts.
+fn specified_font_head(parts: &[&[rabbithole_css::Token]]) -> Option<(String, usize)> {
+    let (mut pre, _, size, i) = font_head_split(parts)?;
+    if i == usize::MAX {
+        return Some((size, i));
+    }
+    pre.push(size);
+    Some((pre.join(" "), i))
+}
+
+/// A `font` value with its width replaced by `keyword` (None: `normal`).
+pub(super) fn font_with_stretch(font: &str, keyword: Option<&str>) -> Option<String> {
+    let tokens = rabbithole_css::Tokenizer::tokenize(font);
+    let parts = rabbithole_style::values::components(&tokens);
+    let (pre, stretch, size, i) = font_head_split(&parts)?;
+    if i == usize::MAX {
+        return None;
+    }
+    let mut words: Vec<String> = pre.into_iter().filter(|w| Some(w) != stretch.as_ref()).collect();
+    words.extend(keyword.map(String::from));
+    words.push(size);
+    let family = specified_family(&parts[i..])?;
+    words.push(family);
+    Some(words.join(" "))
+}
+
+/// The pieces of a `font` value before the family: the keywords before the
+/// size, the width among them, the size with its line height, and where the
+/// family starts.
+fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, Option<String>, String, usize)> {
     use rabbithole_css::Token;
     use rabbithole_style::values::{ident, number};
     let css = |c: &[Token]| super::tokens_to_css(c);
     if let [c] = parts {
         if ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
-            return Some(css(c));
+            return Some((Vec::new(), None, css(c), usize::MAX));
         }
     }
     let math = |c: &[Token]| matches!(c.first(), Some(Token::Function(f)) if rabbithole_style::color_calc::is_math_function(f));
@@ -302,7 +377,8 @@ pub(super) fn specified_font(parts: &[&[rabbithole_css::Token]]) -> Option<Strin
     if !size_ok {
         return None;
     }
-    let mut head: Vec<String> = [style, variant, weight, stretch].into_iter().flatten().collect();
+    let stretch_kw = stretch.clone();
+    let head: Vec<String> = [style, variant, weight, stretch].into_iter().flatten().collect();
     let mut size_text = css(size);
     i += 1;
     if matches!(parts.get(i), Some([Token::Delim('/')])) {
@@ -323,17 +399,15 @@ pub(super) fn specified_font(parts: &[&[rabbithole_css::Token]]) -> Option<Strin
         }
         i += 2;
     }
-    head.push(size_text);
-    let family = specified_family(&parts[i..])?;
-    if family.is_empty() {
-        return None;
-    }
-    head.push(family);
-    Some(head.join(" "))
+    Some((head, stretch_kw, size_text, i))
 }
 
 const GENERIC: [&str; 13] = ["serif", "sans-serif", "cursive", "fantasy", "monospace", "system-ui", "math", "emoji", "fangsong",
     "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded"];
+
+pub(super) fn is_generic(name: &str) -> bool {
+    GENERIC.contains(&name)
+}
 
 /// A family name as serialized: unquoted when it reads back as the same
 /// identifiers (not a keyword or generic family), else a string.
@@ -372,4 +446,39 @@ pub(super) fn style_css(s: &ComputedStyle) -> String {
         Some(None) => "oblique".into(),
         Some(Some(a)) => format!("oblique {}deg", num(a)),
     }
+}
+
+/// Whether the font longhand `name` with `value`, declared after the `font`
+/// shorthand, makes the shorthand impossible to serialize.
+pub(super) fn blocks_shorthand(name: &str, value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    let reset = match name {
+        "font-family" | "font-size" | "font-weight" | "font-style" | "line-height" => "",
+        "font-stretch" | "font-width" => "*stretch",
+        "font-variant" | "font-variant-caps" => "*caps",
+        "font-size-adjust" => "none",
+        "font-kerning" | "font-optical-sizing" => "auto",
+        "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-alternates"
+        | "font-variant-east-asian" | "font-variant-emoji" | "font-feature-settings" | "font-variation-settings"
+        | "font-language-override" => "normal",
+        _ => return false,
+    };
+    if matches!(v.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "revert-rule") {
+        return true;
+    }
+    match reset {
+        "" => false,
+        "*stretch" => {
+            let percent = v.strip_suffix('%').and_then(|p| p.trim().parse::<f32>().ok());
+            !(matches!(v.as_str(), "normal" | "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded")
+                || percent.is_some_and(|p| stretch_keyword(p).is_some()))
+        }
+        "*caps" => !matches!(v.as_str(), "normal" | "small-caps"),
+        r => v != r,
+    }
+}
+
+/// The `font-stretch` keyword of a width in percent, if it has one.
+pub(super) fn stretch_keyword_of(percent: f32) -> Option<&'static str> {
+    stretch_keyword(percent)
 }

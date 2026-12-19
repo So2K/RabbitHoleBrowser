@@ -404,6 +404,32 @@ pub enum Display {
 }
 
 impl Display {
+    /// The keyword the box kind serializes to.
+    pub fn keyword(&self) -> &'static str {
+        match self {
+            Display::None => "none",
+            Display::Block => "block",
+            Display::Inline => "inline",
+            Display::InlineBlock => "inline-block",
+            Display::ListItem => "list-item",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
+            Display::Table => "table",
+            Display::InlineTable => "inline-table",
+            Display::TableRow => "table-row",
+            Display::TableRowGroup => "table-row-group",
+            Display::TableHeaderGroup => "table-header-group",
+            Display::TableFooterGroup => "table-footer-group",
+            Display::TableCell => "table-cell",
+            Display::TableCaption => "table-caption",
+            Display::TableColumn => "table-column",
+            Display::TableColumnGroup => "table-column-group",
+            Display::FlowRoot => "flow-root",
+            Display::Contents => "contents",
+        }
+    }
     pub fn is_none(&self) -> bool {
         matches!(self, Display::None)
     }
@@ -429,7 +455,13 @@ pub enum ReadingFlow {
     Normal,
     SourceOrder,
     FlexFlow,
+    FlexVisual,
     GridOrder,
+    GridRows,
+    GridColumns,
+    GridLanesFlow,
+    GridLanesTrack,
+    GridLanesOrder,
 }
 
 impl ReadingFlow {
@@ -439,6 +471,12 @@ impl ReadingFlow {
             "source-order" => Self::SourceOrder,
             "flex-flow" => Self::FlexFlow,
             "grid-order" => Self::GridOrder,
+            "flex-visual" => Self::FlexVisual,
+            "grid-rows" => Self::GridRows,
+            "grid-columns" => Self::GridColumns,
+            "grid-lanes-flow" => Self::GridLanesFlow,
+            "grid-lanes-track" => Self::GridLanesTrack,
+            "grid-lanes-order" => Self::GridLanesOrder,
             _ => return None,
         })
     }
@@ -449,6 +487,12 @@ impl ReadingFlow {
             Self::SourceOrder => "source-order",
             Self::FlexFlow => "flex-flow",
             Self::GridOrder => "grid-order",
+            Self::FlexVisual => "flex-visual",
+            Self::GridRows => "grid-rows",
+            Self::GridColumns => "grid-columns",
+            Self::GridLanesFlow => "grid-lanes-flow",
+            Self::GridLanesTrack => "grid-lanes-track",
+            Self::GridLanesOrder => "grid-lanes-order",
         }
     }
 
@@ -457,8 +501,8 @@ impl ReadingFlow {
             Self::Normal => false,
             Self::SourceOrder => matches!(display, Display::Block | Display::InlineBlock | Display::FlowRoot |
                 Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid),
-            Self::FlexFlow => matches!(display, Display::Flex | Display::InlineFlex),
-            Self::GridOrder => matches!(display, Display::Grid | Display::InlineGrid),
+            Self::FlexFlow | Self::FlexVisual => matches!(display, Display::Flex | Display::InlineFlex),
+            Self::GridOrder | Self::GridRows | Self::GridColumns | Self::GridLanesFlow | Self::GridLanesTrack | Self::GridLanesOrder => matches!(display, Display::Grid | Display::InlineGrid),
         }
     }
 }
@@ -524,17 +568,72 @@ pub enum WhiteSpace {
     PreWrap,
     PreLine,
     BreakSpaces,
+    /// `white-space: preserve-breaks nowrap`.
+    PreLineNowrap,
+    /// `white-space: break-spaces nowrap`.
+    BreakSpacesNowrap,
+}
+
+impl ComputedStyle {
+    /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
+    /// value) and derive the layout keyword.
+    pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
+        if let Some(c) = collapse {
+            self.ws_collapse = c;
+        }
+        if let Some(n) = nowrap {
+            self.ws_nowrap = n;
+        }
+        self.white_space = WhiteSpace::from_parts(self.ws_collapse, self.ws_nowrap);
+    }
 }
 
 impl WhiteSpace {
+    /// The layout keyword for a `white-space-collapse` (0 collapse, 1
+    /// preserve, 2 preserve-breaks, 3 break-spaces) and `text-wrap-mode`
+    /// pair.
+    pub fn from_parts(collapse: u8, nowrap: bool) -> WhiteSpace {
+        match (collapse, nowrap) {
+            (0 | 4, false) => WhiteSpace::Normal,
+            (0 | 4, true) => WhiteSpace::Nowrap,
+            // `discard` lays out as collapse and `preserve-spaces` as preserve.
+            (1 | 5, false) => WhiteSpace::PreWrap,
+            (2, false) => WhiteSpace::PreLine,
+            (3, false) => WhiteSpace::BreakSpaces,
+            (2, true) => WhiteSpace::PreLineNowrap,
+            (3, true) => WhiteSpace::BreakSpacesNowrap,
+            _ => WhiteSpace::Pre,
+        }
+    }
+    /// The `(white-space-collapse, nowrap)` pair of a `white-space` keyword.
+    pub fn parts(self) -> (u8, bool) {
+        match self {
+            WhiteSpace::Normal => (0, false),
+            WhiteSpace::Nowrap => (0, true),
+            WhiteSpace::Pre => (1, true),
+            WhiteSpace::PreWrap => (1, false),
+            WhiteSpace::PreLine => (2, false),
+            WhiteSpace::BreakSpaces => (3, false),
+            WhiteSpace::PreLineNowrap => (2, true),
+            WhiteSpace::BreakSpacesNowrap => (3, true),
+        }
+    }
+    /// `break-spaces` collapse, with either wrap mode.
+    pub fn is_break_spaces(&self) -> bool {
+        matches!(self, WhiteSpace::BreakSpaces | WhiteSpace::BreakSpacesNowrap)
+    }
+    /// `preserve-breaks` collapse, with either wrap mode.
+    pub fn is_pre_line(&self) -> bool {
+        matches!(self, WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
+    }
     pub fn collapses(&self) -> bool {
-        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine)
+        matches!(self, WhiteSpace::Normal | WhiteSpace::Nowrap | WhiteSpace::PreLine | WhiteSpace::PreLineNowrap)
     }
     pub fn wraps(&self) -> bool {
         matches!(self, WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
     }
     pub fn preserves_newlines(&self) -> bool {
-        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces)
+        matches!(self, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine | WhiteSpace::BreakSpaces | WhiteSpace::PreLineNowrap | WhiteSpace::BreakSpacesNowrap)
     }
 }
 
@@ -1405,6 +1504,9 @@ pub struct RareMore {
     /// selection): `Some(None)` for the bare keyword, else its angle in
     /// degrees.
     pub font_oblique: Option<Option<f32>>,
+    /// `font-family` including its generic keywords (the family list used
+    /// for selection leaves them out); `None` when the list has none.
+    pub font_generics: Option<std::rc::Rc<[String]>>,
     /// Inherited keyword properties (see `props::keyword_props`): index
     /// and computed value, for those not at their initial value.
     pub keywords: Vec<(u8, std::rc::Rc<str>)>,
@@ -1412,7 +1514,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, keywords: Vec::new() }
+        RareMore { font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1567,6 +1669,11 @@ impl RareProps {
     /// `hyphenate-limit-lines` (`None` = `no-limit`).
     pub fn hyphenate_limit_lines(&self) -> Option<u32> {
         self.more.as_ref()?.hyphenate_limit_lines
+    }
+
+    /// The whole `font-family` list when it names a generic family.
+    pub fn font_generics(&self) -> Option<&[String]> {
+        self.more.as_ref()?.font_generics.as_deref()
     }
 
     /// The oblique angle of `font-style` (see [`RareMore::font_oblique`]).
@@ -2263,6 +2370,7 @@ pub struct ComputedStyle {
     pub anchor_names: Option<std::rc::Rc<[String]>>,
     pub position_anchor: Option<std::rc::Rc<str>>,
     pub position_try_order: crate::props::anchor::TryOrder,
+    pub position_visibility: crate::props::anchor::PositionVisibility,
     pub position_try_fallbacks: Option<std::rc::Rc<[crate::props::anchor::TryOption]>>,
     pub float: Float,
     pub clear: Clear,
@@ -2346,6 +2454,11 @@ pub struct ComputedStyle {
     /// bit 2 `hanging`.
     pub text_indent_flags: u8,
     pub white_space: WhiteSpace,
+    /// `white-space-collapse` (inherited): 0 collapse, 1 preserve, 2
+    /// preserve-breaks, 3 break-spaces. `white_space` is derived from this and
+    /// `ws_nowrap` (`text-wrap-mode: nowrap`).
+    pub ws_collapse: u8,
+    pub ws_nowrap: bool,
     pub vertical_align: VerticalAlign,
 
     pub list_style_type: ListStyleType,
@@ -2556,8 +2669,8 @@ pub struct ComputedStyle {
     pub mix_blend_mode: u8,
     /// `isolation: isolate`.
     pub isolate: bool,
-    /// `text-wrap-style: balance` (inherited).
-    pub text_wrap_balance: bool,
+    /// `text-wrap-style` (inherited): 0 auto, 1 balance, 2 stable, 3 pretty.
+    pub text_wrap_style: u8,
     /// `text-autospace` adds space between ideographs and other letters
     /// or digits (inherited; off unless specified).
     pub text_autospace: bool,
@@ -2604,6 +2717,8 @@ pub struct ComputedStyle {
     pub line_clamp: Option<u32>,
     /// `content-visibility: hidden`: the contents are not rendered.
     pub content_visibility_hidden: bool,
+    /// `content-visibility: auto`.
+    pub content_visibility_auto: bool,
     /// The containment bits (1 paint, 2 layout, 4 size) that
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
@@ -2635,11 +2750,17 @@ pub struct ComputedStyle {
     /// `display: run-in` (computed as `block`): the box becomes the first
     /// inline box of the block that follows it, when there is one.
     pub run_in: bool,
+    /// The canonical `display` keywords when they say more than `display`
+    /// does (`flow-root list-item`, `ruby-base`, `run-in flex`), with the
+    /// `display` they were computed for: used only while it still matches.
+    pub display_text: Option<(Display, &'static str)>,
     /// `container-type: size`: a size container, which is size-contained.
     pub container_size: bool,
     /// `container-type: inline-size` or `size`: a query container (and
     /// inline-size contained).
     pub container_inline: bool,
+    /// `container-type: scroll-state`: a scroll-state query container.
+    pub container_scroll_state: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -2748,6 +2869,12 @@ pub struct ComputedStyle {
     pub scroll_margin_top: f32,
     /// `contain`/`isolation`/`will-change` imply a stacking context.
     pub creates_stacking_context: bool,
+    /// `will-change` names a property that would make the box a containing
+    /// block for fixed and absolutely positioned descendants.
+    pub will_change_cb: bool,
+    /// `will-change: position` (a containing block for absolutely
+    /// positioned descendants only).
+    pub will_change_abs_cb: bool,
     /// `border-collapse: collapse` (inherited; tables).
     pub border_collapse: bool,
     /// `border-spacing` (horizontal, vertical) in px (inherited; tables).
@@ -2784,6 +2911,7 @@ impl ComputedStyle {
             anchor_names: None,
             position_anchor: None,
             position_try_order: Default::default(),
+            position_visibility: Default::default(),
             position_try_fallbacks: None,
             float: Float::None,
             clear: Clear::None,
@@ -2834,6 +2962,8 @@ impl ComputedStyle {
             text_indent: Length::ZERO,
             text_indent_flags: 0,
             white_space: WhiteSpace::Normal,
+            ws_collapse: 0,
+            ws_nowrap: false,
             vertical_align: VerticalAlign::Baseline,
             list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
@@ -2951,7 +3081,7 @@ impl ComputedStyle {
             break_inside: 0,
             orphans: 2,
             widows: 2,
-            text_wrap_balance: false,
+            text_wrap_style: 0,
             text_autospace: false,
             wrap_inside_avoid: false,
             font_synthesis_style: true,
@@ -2971,6 +3101,7 @@ impl ComputedStyle {
             tab_size_length: false,
             line_clamp: None,
             content_visibility_hidden: false,
+            content_visibility_auto: false,
             cv_contain: 0,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
@@ -2984,8 +3115,10 @@ impl ComputedStyle {
             current_color_deps: None,
             contain_style: false,
             run_in: false,
+            display_text: None,
             container_size: false,
             container_inline: false,
+            container_scroll_state: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
@@ -3034,6 +3167,8 @@ impl ComputedStyle {
             animation_composition: None,
             scroll_margin_top: 0.0,
             creates_stacking_context: false,
+            will_change_cb: false,
+            will_change_abs_cb: false,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             table_layout_fixed: false,
@@ -3094,7 +3229,7 @@ impl ComputedStyle {
             text_emphasis_over: parent.text_emphasis_over,
             text_emphasis_right: parent.text_emphasis_right,
             ruby_under: parent.ruby_under,
-            text_wrap_balance: parent.text_wrap_balance,
+            text_wrap_style: parent.text_wrap_style,
             text_autospace: parent.text_autospace,
             font_synthesis_style: parent.font_synthesis_style,
             font_synthesis_small_caps: parent.font_synthesis_small_caps,
@@ -3106,6 +3241,8 @@ impl ComputedStyle {
             text_indent: parent.text_indent,
             text_indent_flags: parent.text_indent_flags,
             white_space: parent.white_space,
+            ws_collapse: parent.ws_collapse,
+            ws_nowrap: parent.ws_nowrap,
             list_style_type: parent.list_style_type,
             list_style_position: parent.list_style_position,
             list_style_image: parent.list_style_image.clone(),
@@ -3202,7 +3339,7 @@ impl ComputedStyle {
             && self.text_emphasis_over == o.text_emphasis_over
             && self.text_emphasis_right == o.text_emphasis_right
             && self.ruby_under == o.ruby_under
-            && self.text_wrap_balance == o.text_wrap_balance
+            && self.text_wrap_style == o.text_wrap_style
             && self.text_autospace == o.text_autospace
             && self.font_synthesis_style == o.font_synthesis_style
             && self.font_synthesis_small_caps == o.font_synthesis_small_caps
@@ -3214,6 +3351,8 @@ impl ComputedStyle {
             && self.text_indent == o.text_indent
             && self.text_indent_flags == o.text_indent_flags
             && self.white_space == o.white_space
+            && self.ws_collapse == o.ws_collapse
+            && self.ws_nowrap == o.ws_nowrap
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
             && self.visibility == o.visibility
@@ -3284,18 +3423,44 @@ impl ComputedStyle {
             .into_iter().any(Length::is_anchor_query)
     }
 
+    /// Does the box depend on its default anchor: `position-area`,
+    /// `anchor-center`, or an `anchor()` / `anchor-size()` without a name?
+    pub fn references_default_anchor(&self) -> bool {
+        if !self.position_area.is_none() || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER)
+            || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER) { return true; }
+        [self.inset.top,self.inset.right,self.inset.bottom,self.inset.left,
+         self.width,self.min_width,self.max_width,self.height,self.min_height,self.max_height,
+         self.margin.top,self.margin.right,self.margin.bottom,self.margin.left]
+            .into_iter().filter(|l| l.is_anchor_query()).any(|l| {
+                let Length::Math(id) = l else { return false };
+                let Some(node) = math_node(id) else { return false };
+                let found = std::cell::Cell::new(false);
+                node.eval_anchors(0.0,&|q| { if q.name.is_none() { found.set(true); } None });
+                found.get()
+            })
+    }
+
     pub fn needs_anchor_layout(&self) -> bool {
         matches!(self.position, Position::Absolute | Position::Fixed) &&
-            (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths())
+            (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths()
+                || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER) || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER)
+                || self.position_visibility.no_overflow || self.position_visibility.anchors_valid
+                || (self.position_visibility.anchors_visible && self.position_anchor.is_some()))
     }
 
     pub fn has_transform(&self) -> bool {
         !self.transform.is_empty() || self.has_motion_path() || self.transform3d.as_ref().is_some_and(|t| t.translate.is_some() || t.rotate.is_some() || t.scale.is_some())
     }
 
+    /// Is the box a containing block for absolutely positioned descendants
+    /// (positioned, or one of the fixed containing block cases)?
+    pub fn establishes_abs_containing_block(&self) -> bool {
+        self.position != Position::Static || self.will_change_abs_cb || self.establishes_fixed_containing_block()
+    }
+
     /// A transformed or filtered ancestor contains even fixed descendants.
     pub fn establishes_fixed_containing_block(&self) -> bool {
-        self.has_transform() || !self.filters.is_empty() || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
+        self.will_change_cb || self.has_transform() || !self.filters.is_empty() || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
             // Layout and paint containment (CSS Contain 2 §3.2, §3.3), which
             // do not apply to inline boxes and internal table boxes but cells.
             || ((self.contain_layout || self.contain_paint)
@@ -3303,6 +3468,33 @@ impl ComputedStyle {
                     self.display,
                     Display::Inline | Display::Contents | Display::None | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup
                 ))
+    }
+
+    /// The effect of a `will-change` property list on the box (CSS Will
+    /// Change 1 §2): `(stacking context, containing block for fixed and
+    /// absolutely positioned descendants)`, as if every named property had a
+    /// non-initial value. `z-index` is handled by the caller, which knows
+    /// whether the box is a flex or grid item.
+    pub fn will_change_effects(list: &str) -> (bool, bool, bool) {
+        let (mut stacking, mut cb, mut abs_cb) = (false, false, false);
+        for name in list.split(',') {
+            match name.trim().to_ascii_lowercase().as_str() {
+                "transform" | "translate" | "rotate" | "scale" | "perspective" | "-webkit-perspective" | "transform-style"
+                | "offset-path" | "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" | "contain" => {
+                    stacking = true;
+                    cb = true;
+                }
+                "position" => {
+                    stacking = true;
+                    abs_cb = true;
+                }
+                "opacity" | "clip-path" | "-webkit-clip-path" | "mask" | "mask-image" | "mask-border" | "mask-border-source"
+                | "-webkit-mask" | "-webkit-mask-image" | "-webkit-mask-box-image" | "isolation" | "mix-blend-mode"
+                | "view-transition-name" | "container-type" => stacking = true,
+                _ => {}
+            }
+        }
+        (stacking, cb, abs_cb)
     }
 
     /// The 3D properties, for writing.

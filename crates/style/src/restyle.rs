@@ -1326,12 +1326,12 @@ impl StyleEngine {
     /// it is not set or is invalid at computed-value time.
     pub fn custom_property(&self, node: rabbithole_dom::NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         let vars = self.vars.get(node)?.as_ref()?;
-        crate::cascade::substitute_vars(vars.get(name)?, vars, 0)
+        crate::cascade::resolve_custom_property(name, vars)
     }
 
     pub fn pseudo_custom_property(&self, node: NodeId, pseudo: rabbithole_css::PseudoElement, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         if let Some((_, vars)) = self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == pseudo)) {
-            return crate::cascade::substitute_vars(vars.get(name)?, vars, 0);
+            return crate::cascade::resolve_custom_property(name, vars);
         }
         self.custom_property(node, name)
     }
@@ -2107,6 +2107,11 @@ impl StyleEngine {
                     }
                     root_fs = out.style.unzoomed_font_size();
                     tree.root_font_size = root_fs;
+                }
+                // Container queries by name (and style queries) of the whole
+                // subtree select among the ancestors' names.
+                if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
                 }
                 let style = match &old {
                     Some(o) if Rc::ptr_eq(o, &out.style) || **o == *out.style => o.clone(),
