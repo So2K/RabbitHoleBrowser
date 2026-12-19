@@ -834,6 +834,7 @@ impl<'a> Layouter<'a> {
         self.ensure_pieces(b);
         let mut pieces = b.pieces.take().unwrap_or_default();
         let items = std::mem::take(&mut b.items);
+        let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
         let mut inserted_marker = false;
         if let Some(mt) = &b.marker_text {
@@ -1030,7 +1031,7 @@ impl<'a> Layouter<'a> {
         if b.style.writing_mode == rabbithole_style::WritingMode::VerticalLr && b.style.layout_transposed {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
-        let height = self.trim_text_box(b, &mut lines, height);
+        let height = self.trim_text_box(b, &mut lines, height, clear_break);
         b.lines = lines;
         return height;
         }
@@ -1039,7 +1040,7 @@ impl<'a> Layouter<'a> {
     /// `text-box-trim` (CSS Inline 3 §6): remove the half-leading above the
     /// first line and below the last one, down to the `text-box-edge`
     /// metrics of the block's font. Returns the new content height.
-    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32) -> f32 {
+    fn trim_text_box(&mut self, b: &mut LayoutBox, lines: &mut [crate::tree::LineBox], height: f32, clear_break: bool) -> f32 {
         use rabbithole_style::props::keyword_props::computed;
         if b.style.rare.is_none() || lines.is_empty() || b.style.writing_mode != rabbithole_style::WritingMode::HorizontalTb {
             return height;
@@ -1077,7 +1078,8 @@ impl<'a> Layouter<'a> {
         } else {
             0.0
         };
-        let bottom = if matches!(trim.as_str(), "trim-end" | "trim-both") {
+        // (A trailing clearing break keeps its line: the clearance wins.)
+        let bottom = if !clear_break && matches!(trim.as_str(), "trim-end" | "trim-both") {
             let last = &lines[lines.len() - 1];
             last.rect.bottom() - last.baseline - under_metric
         } else {
