@@ -251,6 +251,7 @@ fn specified_image_set(c: &[Token]) -> Option<String> {
                     }
                     res = Some(tokens_to_css(p));
                 }
+                [Token::Function(_), ..] if image.is_none() && rabbithole_style::props::background::valid_image_set_image(p) => image = Some(tokens_to_css(p)),
                 _ => return None,
             }
             if is_ident(p, "none") {

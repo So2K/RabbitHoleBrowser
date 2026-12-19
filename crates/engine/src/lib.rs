@@ -562,6 +562,12 @@ pub(crate) struct CssRequest {
     render_blocking: bool,
 }
 
+/// CSS Values 4 §4.5.2: an empty CSS URL is invalid. The generic URL
+/// resolver would turn it into a request for the importing sheet or page.
+fn css_import_url(base: &Url, href: &str) -> Option<Url> {
+    if href.is_empty() { None } else { base.join(href) }
+}
+
 /// A stylesheet element refused by Content Security Policy or Subresource
 /// Integrity (see `Loader::collect_stylesheets_with`).
 pub(crate) struct StyleRefusal {
@@ -1298,7 +1304,7 @@ impl Loader {
                 }
                 for r in rabbithole_css::parse_stylesheet(&text).rules.iter() {
                     if let Rule::Import { href, query, supported, .. } = r {
-                        if let Some(url) = parent.url.join(href) {
+                        if let Some(url) = css_import_url(&parent.url, href) {
                             let render_blocking = parent.render_blocking && *supported && query.evaluate_dpr(&env, self.device_pixel_ratio);
                             next.push(CssRequest { url, render_blocking });
                         }
@@ -1371,7 +1377,7 @@ impl Loader {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| match r {
-                Rule::Import { href, query, layer, supported } => sheet_url.join(href).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
+                Rule::Import { href, query, layer, supported } => css_import_url(sheet_url, href).map(|u| (i, u, query.clone(), layer.clone(), *supported)),
                 _ => None,
             })
             .collect();

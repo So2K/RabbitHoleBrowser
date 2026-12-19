@@ -1717,6 +1717,58 @@ fn display_multi_keyword_is_validated_and_order_is_an_integer() {
 }
 
 #[test]
+fn image_set_accepts_composed_images_but_not_nested_image_sets() {
+    let a = "light-dark(url(light-a.png), url(dark-a.png))";
+    let b = "light-dark(url(light-b.png), url(dark-b.png))";
+    let url = |name: &str| BackgroundImage::Url(name.into());
+    for weight in ["25%", "0.25"] {
+        let s = one(&format!("color-scheme: dark; background-image: image-set(-webkit-cross-fade({a}, {b}, {weight}) 1x)"));
+        assert_eq!(s.background_layers[0].image, BackgroundImage::CrossFade(vec![
+            (url("dark-a.png"), Some(75.0)), (url("dark-b.png"), Some(25.0)),
+        ]));
+    }
+    let s = one(&format!("color-scheme: light; background-image: image-set({a} 2x)"));
+    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("light-a.png".into(), 2.0));
+    for option in [
+        "image-set(url(a.png) 1x)",
+        "unknown-image-set(url(a.png) 1x)",
+        "light-dark(url(a.png), -webkit-image-set(url(b.png) 1x))",
+        "-webkit-cross-fade(url(a.png), url(b.png))",
+        "-webkit-cross-fade(url(a.png), url(b.png), 2px)",
+        "light-dark(url(a.png), bogus)",
+    ] {
+        let tokens = rabbithole_css::Tokenizer::tokenize(option);
+        assert!(!crate::props::background::valid_image_set_image(&tokens), "{option}");
+        let s = one(&format!("background-image: image-set({option} 1x)"));
+        assert!(s.background_layers.iter().all(|l| l.image == BackgroundImage::None), "{option}");
+    }
+}
+
+#[test]
+fn nested_images_have_a_depth_limit() {
+    // Each wrapper contributes one level. The unquoted URLs are single tokens.
+    let mut image = "url(a.png)".to_string();
+    for _ in 0..63 {
+        image = format!("light-dark({image}, url(a.png))");
+    }
+    let valid_option = |s: &str| crate::props::background::valid_image_set_image(&rabbithole_css::Tokenizer::tokenize(s));
+    assert!(valid_option(&image));
+    let image = format!("-webkit-cross-fade({image}, url(b.png), 25%)");
+    let s = one(&format!("background-image: {image}"));
+    assert!(matches!(s.background_layers[0].image, BackgroundImage::CrossFade(_)));
+    assert!(!valid_option(&image), "the containing image-set() adds a level");
+    for wrapper in [
+        format!("light-dark({image}, url(b.png))"),
+        format!("cross-fade({image}, url(b.png))"),
+        format!("-webkit-cross-fade(url(b.png), {image}, 25%)"),
+        format!("image-set({image} 1x)"),
+    ] {
+        let s = one(&format!("background-image: {wrapper}"));
+        assert!(s.background_layers.iter().all(|l| l.image == BackgroundImage::None));
+    }
+}
+
+#[test]
 fn image_values_keep_resolution_fallbacks_and_cross_fades() {
     let s = one("background-image: image-set(url(a.png) 0.5x)");
     assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.5));
