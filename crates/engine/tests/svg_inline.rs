@@ -182,3 +182,62 @@ fn calculated_stroke_width_updates_style_pixels_and_pointer_geometry() {
     assert_eq!(rgb(&e, &p, 16, 45), (255, 255, 255));
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(16, 45).id"), "s");
 }
+
+#[test]
+fn non_scaling_stroke_uses_svg_units_before_outer_css_transforms() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<div style='transform:scale(2);transform-origin:top left'>\
+        <svg id=s width=100 height=100><rect id=r x=20 y=20 width=50 height=50 fill=none stroke=red stroke-width=12 vector-effect=non-scaling-stroke /></svg></div>"));
+    assert_eq!(rgb(&e, &p, 31, 70), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 22, 70), (255, 255, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(31, 70).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(22, 70).id"), "s");
+}
+
+#[test]
+fn non_scaling_stroke_keeps_width_and_dashes_in_the_viewport() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=200 height=100 viewBox='0 0 100 100' preserveAspectRatio=none>\
+        <path id=r d='M20 20 H80 V80' fill=none stroke=red stroke-width=12 stroke-dasharray='20 20' vector-effect=non-scaling-stroke /></svg>"));
+    for (x, y, hit) in [(50, 15, true), (50, 10, false), (70, 20, false), (155, 30, true), (150, 30, false)] {
+        assert_eq!(rgb(&e, &p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+        let js = format!("document.elementFromPoint({x}, {y}).id");
+        assert_eq!(eval(&mut e, &mut p, &js), if hit { "r" } else { "s" }, "{x},{y}");
+    }
+}
+
+#[test]
+fn vector_effect_added_after_paint_uses_the_new_viewport_on_resize() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=100 height=100 viewBox='0 0 50 50'>\
+        <path id=r d='M20 5 V45' stroke=red stroke-width=8 /></svg>"));
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 33, 50), (255, 0, 0));
+    eval(&mut e, &mut p, "document.getElementById('r').style.vectorEffect = 'non-scaling-stroke'");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 33, 50), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 37, 50), (255, 0, 0));
+    eval(&mut e, &mut p, "document.getElementById('s').style.cssText = 'width:200px;height:200px'");
+    e.present(&mut p);
+    for (x, hit) in [(73, false), (77, true)] {
+        assert_eq!(rgb(&e, &p, x, 50), if hit { (255, 0, 0) } else { (255, 255, 255) });
+        let js = format!("document.elementFromPoint({x},50).id");
+        assert_eq!(eval(&mut e, &mut p, &js), if hit { "r" } else { "s" });
+    }
+}
+
+#[test]
+fn animated_translate_keeps_the_css_dimensions_of_an_svg_rect() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>rect{{width:80px;height:60px;animation:move 20s linear forwards}}\
+        @keyframes move{{from{{translate:0 0}}to{{translate:40px 30px}}}}</style>\
+        <svg id=s width=200 height=200><rect id=r fill=red /></svg>"));
+    eval(&mut e, &mut p, "document.getAnimations()[0].finish()");
+    e.tick(&mut p);
+    e.present(&mut p);
+    for (x,y,hit) in [(35, 40, false), (45, 28, false), (45, 35, true), (118, 88, true), (123, 80, false), (115, 93, false)] {
+        assert_eq!(rgb(&e, &p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+        let js = format!("document.elementFromPoint({x},{y}).id");
+        assert_eq!(eval(&mut e, &mut p, &js), if hit { "r" } else { "s" }, "{x},{y}");
+    }
+}

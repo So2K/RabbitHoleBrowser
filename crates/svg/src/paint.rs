@@ -21,7 +21,7 @@ pub(crate) fn render_element(tree: &Built, fonts: &FontContext, viewport: (f32, 
         c.clear(bg);
         c.push_transform(*m);
         {
-            let mut p = Painter::new(tree, &mut c, fonts, viewport);
+            let mut p = Painter::new(tree, &mut c, fonts, viewport, rabbithole_gfx::IDENTITY);
             let props = Props::default();
             p.paint_node(target, &props);
         }
@@ -62,7 +62,8 @@ pub(crate) fn render_mask(tree: &Built, fonts: &FontContext, id: &str, bbox: Rec
             c.push_transform([bbox.w, 0.0, 0.0, bbox.h, bbox.x, bbox.y]);
         }
         {
-            let mut p = Painter::new(tree, &mut c, fonts, viewport);
+            let host = [scale, 0.0, 0.0, scale, 0.0, 0.0];
+            let mut p = Painter::new(tree, &mut c, fonts, viewport, host);
             let props = Props::default().inherit(&tree.nodes[mask].spec, p.diag());
             for &ch in &tree.nodes[mask].children.clone() {
                 p.paint_node(ch, &props);
@@ -81,12 +82,14 @@ pub struct Painter<'a> {
     pub fonts: &'a FontContext,
     /// Root viewport size (user units) for percentage resolution.
     pub viewport: (f32, f32),
+    /// Transform from the outer SVG viewport to the raster surface.
+    host: rabbithole_gfx::Matrix,
     use_depth: usize,
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(tree: &'a Built, canvas: &'a mut Canvas, fonts: &'a FontContext, viewport: (f32, f32)) -> Self {
-        Painter { tree, canvas, fonts, viewport, use_depth: 0 }
+    pub fn new(tree: &'a Built, canvas: &'a mut Canvas, fonts: &'a FontContext, viewport: (f32, f32), host: rabbithole_gfx::Matrix) -> Self {
+        Painter { tree, canvas, fonts, viewport, host, use_depth: 0 }
     }
 
     fn diag(&self) -> f32 {
@@ -540,22 +543,22 @@ impl<'a> Painter<'a> {
         };
         let do_stroke = |p: &mut Self| {
             if let Some(paint) = &stroke {
-                let mut width = props.stroke_width;
-                if props.non_scaling_stroke {
-                    let sf = scale_factor(&p.canvas.transform());
-                    if sf > 1e-6 {
-                        width /= sf;
-                    }
-                }
                 let style = StrokeStyle {
-                    width,
+                    width: props.stroke_width,
                     cap: props.stroke_linecap,
                     join: props.stroke_linejoin,
                     miter_limit: props.stroke_miterlimit,
                     dashes: props.stroke_dasharray.clone(),
                     dash_offset: props.stroke_dashoffset,
                 };
-                p.canvas.stroke_path(path, &style, paint);
+                if props.non_scaling_stroke {
+                    let Some(inv) = crate::units::invert(&p.host) else { return };
+                    let to_host = multiply(&inv, &p.canvas.surface_transform());
+                    if crate::units::invert(&to_host).is_none() { return; }
+                    p.canvas.stroke_path_in_space(path, &style, paint, &to_host, &p.host);
+                } else {
+                    p.canvas.stroke_path(path, &style, paint);
+                }
             }
         };
         if props.paint_order_stroke_first {

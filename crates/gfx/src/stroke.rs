@@ -9,8 +9,13 @@ use crate::path::{Contour, Polylines};
 pub fn stroke_polylines(poly: &Polylines, style: &StrokeStyle) -> Polylines {
     let mut out = Polylines::default();
     let hw = (style.width / 2.0).max(0.05);
+    // A transform can stretch even a short path to billions of dashes.
+    // Bound the extra pieces per stroke and fall back to a solid contour
+    // when the pattern cannot be represented within the budget.
+    let mut steps = 65_536;
+    let dashed = style.dashes.iter().any(|d| *d > 0.0);
     for c in &poly.contours {
-        let pieces = if style.dashes.iter().any(|d| *d > 0.0) { apply_dashes(c, &style.dashes, style.dash_offset) } else { vec![dedupe(c)] };
+        let pieces = if dashed && steps > 0 { apply_dashes(c, &style.dashes, style.dash_offset, &mut steps) } else { vec![dedupe(c)] };
         for piece in pieces {
             stroke_contour(&piece, hw, style, &mut out);
         }
@@ -38,7 +43,7 @@ fn dedupe(c: &Contour) -> Contour {
     Contour { points, closed: c.closed }
 }
 
-fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32) -> Vec<Contour> {
+fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32, steps: &mut usize) -> Vec<Contour> {
     let c = dedupe(c);
     let mut pts = c.points.clone();
     if c.closed && !pts.is_empty() {
@@ -46,7 +51,7 @@ fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32) -> Vec<Contour> {
     }
     let pattern: Vec<f32> = dashes.iter().map(|d| d.max(0.0)).collect();
     let total: f32 = pattern.iter().sum();
-    if total <= 0.0 || pts.len() < 2 {
+    if total <= 0.0 || !total.is_finite() || !offset.is_finite() || pts.len() < 2 {
         return vec![c];
     }
     // Advance the pattern by the offset.
@@ -56,6 +61,8 @@ fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32) -> Vec<Contour> {
     let mut off = offset.rem_euclid(total);
     while off > 0.0 {
         if off >= remaining {
+            if *steps == 0 { return vec![c]; }
+            *steps -= 1;
             off -= remaining;
             idx = (idx + 1) % pattern.len();
             remaining = pattern[idx];
@@ -73,8 +80,13 @@ fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32) -> Vec<Contour> {
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let seg_len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        if !seg_len.is_finite() || seg_len / total > *steps as f32 + 1.0 {
+            return vec![c];
+        }
         let mut pos = 0.0;
         while seg_len - pos > remaining {
+            if *steps == 0 { return vec![c]; }
+            *steps -= 1;
             pos += remaining;
             let t = pos / seg_len;
             let p = Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
@@ -253,4 +265,21 @@ fn add_join(prev: Point, cur: Point, next: Point, hw: f32, style: &StrokeStyle, 
             }
         }
     }
+}
+
+#[test]
+fn dash_expansion_is_bounded_even_when_a_segment_is_scaled_up() {
+    let line = |x| Contour { points: vec![Point::new(0.0, 0.0), Point::new(x, 0.0)], closed: false };
+    let mut steps = 8;
+    let normal = apply_dashes(&line(8.0), &[2.0, 2.0], 0.0, &mut steps);
+    assert_eq!(normal.len(), 2);
+    assert_eq!(normal[1].points[0].x, 4.0);
+    assert_eq!(steps, 5);
+    let bounded = apply_dashes(&line(14.0), &[2.0, 2.0], 0.0, &mut steps);
+    assert_eq!(steps, 0);
+    assert_eq!(bounded.len(), 1);
+    assert_eq!(bounded[0].points[1].x, 14.0);
+    let large = apply_dashes(&line(1.0e12), &[0.0, 0.0, 0.001], 0.0, &mut 8);
+    assert_eq!(large.len(), 1);
+    assert_eq!(large[0].points[1].x, 1.0e12);
 }

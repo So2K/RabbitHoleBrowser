@@ -232,20 +232,21 @@ impl Canvas {
     /// Stroke a path (joins, caps, dashes) by converting the stroke to a
     /// fill path.
     pub fn stroke_path(&mut self, path: &[PathSeg], style: &StrokeStyle, paint: &Paint) {
+        self.stroke_path_in_space(path, style, paint, &IDENTITY, &self.surface_transform());
+    }
+
+    /// Build the outline in a separate coordinate space. The paint server
+    /// stays in the path's user space, even for an SVG non-scaling stroke.
+    pub fn stroke_path_in_space(&mut self, path: &[PathSeg], style: &StrokeStyle, paint: &Paint, to_stroke: &Matrix, sm: &Matrix) {
         if style.width <= 0.0 {
             return;
         }
-        let m = self.transform();
-        let sm = self.surface_transform();
-        let sf = scale_factor(&m);
-        // Flatten and stroke in user space so the width is in user units,
-        // then map the outline to the surface.
-        let poly = flatten(path, &IDENTITY, TOLERANCE / sf);
+        let poly = flatten(path, to_stroke, TOLERANCE / scale_factor(sm));
         let mut outline = stroke_polylines(&poly, style);
-        if !is_identity(&sm) {
+        if !is_identity(sm) {
             for c in &mut outline.contours {
                 for p in &mut c.points {
-                    *p = transform_point(&sm, *p);
+                    *p = transform_point(sm, *p);
                 }
             }
         }

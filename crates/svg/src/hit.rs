@@ -5,7 +5,7 @@
 use crate::paint::{clip_outline, layout_text, transform_path};
 use crate::parse::{Built, Kind};
 use crate::style::{ClipRef, PaintSpec, Props};
-use crate::units::{invert, multiply, scale_factor, transform_point, translate, viewbox_transform};
+use crate::units::{invert, multiply, transform_point, translate, viewbox_transform};
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::path::{flatten, Polylines};
 use rabbithole_gfx::{FillRule, FontContext, Matrix, PathSeg, Point, Rect, StrokeStyle};
@@ -75,15 +75,14 @@ pub(crate) fn in_fill(path: &[PathSeg], rule: FillRule, p: Point) -> bool {
     contains(&poly, rule, p.x, p.y)
 }
 
-/// Whether local point `p` is in the stroke of `path` stroked `width`
-/// wide (user units) with the other stroke properties of `props`.
-pub(crate) fn in_stroke(path: &[PathSeg], props: &Props, width: f32, p: Point) -> bool {
-    if width <= 0.0 {
+/// Test the stroke in the same space where painting builds its outline.
+fn in_stroke(path: &[PathSeg], props: &Props, to_stroke: &Matrix, p: Point) -> bool {
+    if props.stroke_width <= 0.0 {
         return false;
     }
-    let poly = flatten(path, &rabbithole_gfx::IDENTITY, 0.05);
+    let poly = flatten(path, to_stroke, 0.05);
     let style = StrokeStyle {
-        width,
+        width: props.stroke_width,
         cap: props.stroke_linecap,
         join: props.stroke_linejoin,
         miter_limit: props.stroke_miterlimit,
@@ -174,14 +173,8 @@ impl Hitter<'_> {
                     return;
                 }
                 let (fill, stroke) = hit_areas(pe, props.visible, props.fill != PaintSpec::None, props.stroke != PaintSpec::None);
-                let mut width = props.stroke_width;
-                if props.non_scaling_stroke {
-                    let sf = scale_factor(&m);
-                    if sf > 1e-6 {
-                        width /= sf;
-                    }
-                }
-                if (fill && in_fill(path, props.fill_rule, p)) || (stroke && in_stroke(path, &props, width, p)) {
+                let (to_stroke, point) = if props.non_scaling_stroke { (&m, self.point) } else { (&rabbithole_gfx::IDENTITY, p) };
+                if (fill && in_fill(path, props.fill_rule, p)) || (stroke && in_stroke(path, &props, to_stroke, point)) {
                     target.map(|t| self.record(t));
                 }
             }
