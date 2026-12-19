@@ -476,6 +476,51 @@ fn buffered_fetch_body_parts_are_read_within_a_few_turns() {
 }
 
 #[test]
+fn clearing_resource_timings_keeps_pending_requests_and_observer_records() {
+    let mut routes = Routes::new();
+    route(&mut routes, "/", "text/html", r#"<!doctype html>
+        <script src="/parser.js"></script>
+        <script>
+            const early = [], live = [], late = [];
+            const paths = entries => entries.map(e => new URL(e.name).pathname);
+            function observe(target) {
+                const observer = new PerformanceObserver(list => target.push(...paths(list.getEntries())));
+                observer.observe({type: 'resource', buffered: true});
+            }
+            observe(early);
+            const current = new PerformanceObserver(list => live.push(...paths(list.getEntries())));
+            current.observe({type: 'resource'});
+            const pending = document.createElement('script');
+            pending.src = '/pending.js';
+            document.head.appendChild(pending);
+            performance.clearResourceTimings();
+            performance.setResourceTimingBufferSize(1);
+            observe(late);
+            window.entries = () => paths(performance.getEntriesByType('resource')).join();
+        </script>"#, false);
+    route(&mut routes, "/parser.js", "text/javascript", "void 0", false);
+    route(&mut routes, "/pending.js", "text/javascript", "void 0", true);
+    let (origin, gate) = serve(routes);
+    let (engine, mut page) = open(&origin);
+    // The parser script has finished. The other script started before
+    // clearResourceTimings, but cannot finish until the gate opens.
+    let _ = engine.tick(&mut page);
+    let cleared = eval(&engine, &mut page, "entries()");
+    gate.open();
+    assert_eq!(cleared, "");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while eval(&engine, &mut page, "late.length") == "0" {
+        assert!(Instant::now() < deadline, "the pending script did not reach its observer");
+        let _ = engine.tick(&mut page);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(eval(&engine, &mut page, "entries()"), "/pending.js");
+    assert_eq!(eval(&engine, &mut page, "early.join()"), "/parser.js,/pending.js");
+    assert_eq!(eval(&engine, &mut page, "live.join()"), "/pending.js");
+    assert_eq!(eval(&engine, &mut page, "late.join()"), "/pending.js");
+}
+
+#[test]
 fn resource_timing_keeps_the_render_blocking_status_at_request_time() {
     let mut routes = Routes::new();
     route(&mut routes, "/", "text/html", r#"<!doctype html><head>
