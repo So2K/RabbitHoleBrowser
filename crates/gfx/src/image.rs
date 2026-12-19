@@ -286,7 +286,46 @@ impl Storage<'_> {
     }
 }
 
+// Only whole pages inside the initialized bytes belong to this buffer.
+// The allocator can keep metadata or other objects on the two edge pages.
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn whole_pages(bytes: &mut [u8], page: usize) -> &mut [u8] {
+    if !page.is_power_of_two() {
+        return &mut [];
+    }
+    let start = bytes.as_ptr().align_offset(page);
+    let Some(tail) = bytes.get_mut(start..) else { return &mut [] };
+    let len = tail.len() / page * page;
+    &mut tail[..len]
+}
+
 impl Image {
+    /// Consume an evicted image during an explicit memory trim. Some heaps
+    /// retain large free allocations even after a process-wide purge.
+    pub fn discard_on_trim(self: Arc<Self>) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // A page can still own the image or another density can own
+            // the same pixels. Take ownership of both before changing any byte.
+            let Some(mut pixels) = Arc::into_inner(self).and_then(|image| Arc::into_inner(image.rgba)) else { return };
+            if pixels.len() < 256 * 1024 {
+                return;
+            }
+            // SAFETY: sysconf takes a constant selector and no pointers.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page <= 0 {
+                return;
+            }
+            let pages = whole_pages(&mut pixels, page as usize);
+            if !pages.is_empty() {
+                // SAFETY: the entire aligned range is exclusively owned by
+                // this Vec<u8>. Discarding its contents leaves valid bytes.
+                // The Vec is dropped normally whether or not the advice works.
+                unsafe { libc::madvise(pages.as_mut_ptr().cast(), pages.len(), libc::MADV_DONTNEED) };
+            }
+        }
+    }
+
     /// Approximate heap bytes held by this image: (pixels, animation frames).
     pub fn heap_bytes(&self) -> (usize, usize) {
         self.storage_bytes(Storage::All)
@@ -900,6 +939,43 @@ mod tests {
         let img = Image::decode(&bytes).unwrap();
         assert_eq!(img.pixel(0, 0), [255, 0, 0, 255]);
         assert_eq!(img.pixel(1, 0)[1], 128);
+    }
+
+    #[test]
+    fn discard_range_excludes_partial_pages() {
+        for page in [4096, 16384, 65536] {
+            let mut storage = vec![0x31; 6 * page];
+            let aligned = storage.as_ptr().align_offset(page);
+            for offset in [0, 1, page / 2, page - 1] {
+                for len in [0, 1, page - 1, page, page + 1, 3 * page + 17] {
+                    let bytes = &mut storage[aligned + offset..][..len];
+                    let first = if offset == 0 { 0 } else { page - offset };
+                    let covered = len.saturating_sub(first) / page * page;
+                    let pages = whole_pages(bytes, page);
+                    assert_eq!(pages.len(), covered);
+                    if !pages.is_empty() {
+                        assert_eq!(pages.as_ptr().align_offset(page), 0);
+                        assert_eq!(pages.as_ptr(), bytes[first..].as_ptr());
+                    }
+                }
+            }
+        }
+        let mut bytes = vec![0; 65536];
+        assert!(whole_pages(&mut bytes, 0).is_empty());
+        assert!(whole_pages(&mut bytes, 4095).is_empty());
+    }
+
+    #[test]
+    fn discarding_an_image_cannot_change_a_surviving_view() {
+        let image = Arc::new(Image::new(512, 512, vec![0x4e; 512 * 512 * 4]));
+        Arc::clone(&image).discard_on_trim();
+        assert!(image.rgba.iter().all(|&b| b == 0x4e));
+        let other = Arc::new((*image).clone());
+        let weak = Arc::downgrade(&other);
+        image.discard_on_trim();
+        assert!(other.rgba.iter().all(|&b| b == 0x4e));
+        other.discard_on_trim();
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

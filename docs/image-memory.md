@@ -90,6 +90,17 @@ after eviction. Both operations use the original bytes without another
 request or load event. Elements created off the tree as preloads and
 images pinned by script pixel reads keep their current behavior.
 
+## Releasing cached pixels under pressure
+
+An explicit memory trim evicts unused images without the usual grace
+period. On Android and Linux the cache also asks the kernel to discard
+whole pages in RGBA buffers of at least 256 KiB immediately before
+freeing them. This requires sole ownership of both the image and its
+pixels. A live density variant, canvas or page can still use the same
+decode. Routine budget eviction leaves the pages available for reuse
+by the allocator. Cache byte counters describe allocations and cannot
+predict how much resident memory the operating system will reclaim.
+
 ## Switches
 
 - `RH_NO_IMAGE_DEFER=1`: no deferral or dropping by position. Up to 120

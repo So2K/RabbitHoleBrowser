@@ -197,7 +197,13 @@ impl Caches {
             // Evict the full entry from the cache budget. Its decoded
             // pixels can still be visible on a page at another density.
             freed += img.unshared_bytes();
-            self.images.remove(&k);
+            if let Some(Some(evicted)) = self.images.remove(&k) {
+                // Only forced trims should discard physical pages. Routine
+                // budget evictions can reuse the allocation on the next decode.
+                if grace.is_zero() {
+                    evicted.discard_on_trim();
+                }
+            }
             self.image_age.remove(&k);
             total = total.saturating_sub(a + b);
         }
