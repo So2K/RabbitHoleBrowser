@@ -216,7 +216,7 @@ fn wide(c: char) -> bool {
 pub(crate) struct Rules {
     /// `line-break`: 0 auto / normal, 1 loose, 2 strict, 3 anywhere.
     pub line_break: u8,
-    /// `word-break`: 0 normal, 1 keep-all, 2 auto-phrase, 3 break-all.
+    /// `word-break`: 0 normal, 1 keep-all, 2 auto-phrase, 3 break-all, 4 manual.
     pub word_break: u8,
     /// The content language is Chinese or Japanese (the `normal` and
     /// `loose` tailorings apply).
@@ -447,7 +447,9 @@ pub(crate) fn split_points(rules: &Rules, word: &str, out: &mut Vec<usize>) {
         before = prev;
         prev = Some(u);
     }
-    complex_breaks(word, out);
+    if rules.word_break != 4 {
+        complex_breaks(word, out);
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +517,12 @@ mod tests {
         let long = split(r, "ทรัพยากรธรรมชาติ");
         assert!(long.len() > 1, "{long:?}");
         assert_eq!(long.concat(), "ทรัพยากรธรรมชาติ");
+    }
+
+    #[test]
+    fn manual_word_break_keeps_thai_whole() {
+        let r = Rules { word_break: 4, ..Rules::default() };
+        assert_eq!(split(r, "ประเทศไทย").len(), 1);
     }
 
     #[test]

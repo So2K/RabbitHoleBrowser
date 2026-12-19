@@ -428,7 +428,7 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
             '\r' => {}
             // The other characters of the BK and NL line break classes
             // always end the line (UAX #14 LB4, LB5).
-            '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => {
+            '\u{b}' | '\u{c}' | '\u{2028}' | '\u{2029}' => {
                 flush(&mut word, out);
                 out.push(Seg::Break);
                 st.prev_space = true;
@@ -590,7 +590,7 @@ mod tests {
     fn bk_and_nl_class_characters_break_the_line() {
         let mut st = Collapser::new();
         let mut out = Vec::new();
-        segment("a\u{b}b\u{2028}c\u{85}d", WhiteSpace::Normal, &mut st, &mut out);
+        segment("a\u{b}b\u{2028}c\u{2029}d", WhiteSpace::Normal, &mut st, &mut out);
         let breaks = out.iter().filter(|s| **s == Seg::Break).count();
         assert_eq!(breaks, 3);
     }

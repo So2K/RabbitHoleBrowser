@@ -1945,6 +1945,8 @@ pub enum WordBreak {
     BreakWord,
     /// `auto-phrase`: like `keep-all`, with breaks between phrases.
     AutoPhrase,
+    /// `manual`: no dictionary-like syllable breaking for scripts without spaces.
+    Manual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

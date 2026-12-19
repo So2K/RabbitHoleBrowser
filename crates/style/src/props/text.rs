@@ -178,6 +178,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                     "keep-all" => WordBreak::KeepAll,
                     "auto-phrase" => WordBreak::AutoPhrase,
                     "break-word" => WordBreak::BreakWord,
+                    "manual" => WordBreak::Manual,
                     _ => return true,
                 };
             }

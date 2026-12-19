@@ -93,6 +93,10 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             }
         }
         "text-indent" => text_indent(&parts),
+        // Valid values serialize as written.
+        "hanging-punctuation" => {
+            rabbithole_style::props::keyword_props::specified_checked(name, &parts)?.map(|_| tokens_to_css(tokens))
+        }
         _ => rabbithole_style::props::keyword_props::specified_checked(name, &parts)?,
     })
 }
@@ -180,6 +184,7 @@ mod tests {
 
     #[test]
     fn keyword_and_length_validation() {
+        assert_eq!(spec("hanging-punctuation", "last first"), Some(Some("last first".into())));
         assert_eq!(spec("word-break", "auto"), Some(None));
         assert_eq!(spec("word-break", "break-all keep-all"), Some(None));
         assert_eq!(spec("hyphens", "auto auto"), Some(None));
