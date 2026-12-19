@@ -630,7 +630,12 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
                 format = f;
             }
             let to = Time::try_from_secs_f64(t).unwrap_or(Time::ZERO);
-            let position = file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref());
+            let webm_position = if vtx.is_some() && format.format_info().format == symphonia::core::formats::well_known::FORMAT_ID_MKV {
+                crate::demux::webm::video_target(&src, video, format.media_info().time_base, to)
+            } else {
+                None
+            };
+            let position = webm_position.unwrap_or_else(|| file_seek_target(to, audio_id, video_id, video_tb, sample_times.as_ref()));
             match format.seek(SeekMode::Accurate, position) {
                 Ok(_) => {}
                 Err(e) => {

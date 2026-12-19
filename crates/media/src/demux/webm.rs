@@ -6,6 +6,9 @@
 //! it arrives; large elements we do not need (Cues, Tags, ...) are skipped
 //! as their bytes go by.
 
+mod seek;
+pub(crate) use seek::video_target;
+
 use super::{opus_packet_duration, CodedFrame, ParseEvent, SegmentParser, TrackInfo, TrackKind};
 
 const EBML: u32 = 0x1A45DFA3;
