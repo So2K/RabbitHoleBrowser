@@ -605,3 +605,32 @@ fn a_late_aligned_item_does_not_drag_earlier_container_fragments_along() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(300.0, 50.0, 100.0, 50.0));
     assert_eq!(fx.rect(&tree, "next"), Rect::new(300.0, 95.0, 100.0, 5.0));
 }
+
+#[test]
+fn each_flex_fragment_covers_its_own_monolithic_overflow() {
+    for height in ["auto", "200px"] {
+        let fx = Fx::new(&format!(r#"<div style="columns:2; width:210px; height:60px; column-gap:10px; column-fill:auto">
+            <div id=f style="display:flex; flex-direction:column; height:{height}">
+                <div id=a style="contain:size; height:100px"></div>
+                <div id=b style="contain:size; height:100px"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        let a = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let b = Rect::new(110.0, 0.0, 100.0, 100.0);
+        assert_eq!(fx.rect(&tree, "a"), a);
+        assert_eq!(fx.rect(&tree, "b"), b);
+        assert_eq!(fx.pieces(&tree, "f"), [a, b]);
+    }
+}
+
+#[test]
+fn a_tall_monolithic_child_does_not_enlarge_a_clipped_flex_box() {
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto">
+        <div id=f style="display:flex; flex-direction:column; height:200px; overflow:clip">
+            <div style="contain:size; flex:none; height:50px"></div>
+            <div id=b style="contain:size; flex:none; height:150px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 0.0, 100.0, 150.0));
+    assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(110.0, 0.0, 100.0, 100.0)]);
+}
