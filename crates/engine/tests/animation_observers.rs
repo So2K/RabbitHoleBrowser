@@ -144,3 +144,33 @@ fn an_adopted_explicit_root_also_updates_the_transform_index() {
     step(&mut e, &mut p, 1);
     assert_eq!(e.eval_in_page(&mut p, "checks"), after);
 }
+
+#[test]
+fn an_anchor_outside_an_animated_subtree_crosses_in_the_current_frame() {
+    let (mut e, mut p) = open("");
+    e.eval_in_page(&mut p, r#"
+        moving.style.anchorName = '--m';
+        target.style.cssText = 'position:absolute;position-anchor:--m;left:anchor(right);top:0';
+    "#);
+    step(&mut e, &mut p, 1);
+    assert_eq!(e.eval_in_page(&mut p, "target.getBoundingClientRect().right < innerWidth"), "true");
+    step(&mut e, &mut p, 30);
+    assert_eq!(e.eval_in_page(&mut p, "target.getBoundingClientRect().left > innerWidth"), "true");
+    assert_eq!(e.eval_in_page(&mut p, "log.join()"), "'outside=true,outside=false'");
+}
+
+#[test]
+fn resize_observer_reports_the_current_animated_width() {
+    let (mut e, mut p) = open("");
+    e.eval_in_page(&mut p, r#"
+        var rules = document.createElement('style');
+        rules.textContent = '@keyframes grow {from {width:50px} to {width:1000px}}';
+        document.head.appendChild(rules);
+        target.style.animation = 'grow 60s linear forwards';
+        var width = 0;
+        new ResizeObserver(es => width = es[0].contentRect.width).observe(target);
+    "#);
+    step(&mut e, &mut p, 1);
+    step(&mut e, &mut p, 10);
+    assert_eq!(e.eval_in_page(&mut p, "width > 100 && width === target.getBoundingClientRect().width"), "true");
+}
