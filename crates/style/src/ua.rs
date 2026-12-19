@@ -90,7 +90,7 @@ tbody, tbody[hidden] { display: table-row-group; }
 tfoot, tfoot[hidden] { display: table-footer-group; }
 tr, tr[hidden] { display: table-row; }
 td, th { display: table-cell; padding: 1px; vertical-align: middle; }
-th { font-weight: bold; text-align: center; }
+th { font-weight: bold; text-align: -internal-center; }
 table[border]:not([border="0"]) td, table[border]:not([border="0"]) th { border: 1px solid #a0a0a0; }
 table[border]:not([border="0"]) { border: 1px solid #808080; }
 

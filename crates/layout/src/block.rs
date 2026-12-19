@@ -9,6 +9,7 @@ use crate::LayoutContext;
 use rabbithole_gfx::{FontId, Rect};
 use rabbithole_style::{BoxSizing, Clear, ComputedStyle, Edges, ItemAlign, Length, Position};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 // `LayoutBox::control` values.
 pub(crate) const CONTROL_NONE: u8 = 1;
@@ -1124,6 +1125,15 @@ impl<'a> Layouter<'a> {
             self.resolve_collapsed_borders(b);
         }
         let style = b.style.clone();
+        // The table cell height box sizing quirk: in quirks mode a cell's
+        // `height` always includes its padding and border.
+        let hstyle = if self.quirks && b.kind == BoxKind::TableCell && style.box_sizing == BoxSizing::ContentBox {
+            let mut st = (*style).clone();
+            st.box_sizing = BoxSizing::BorderBox;
+            Rc::new(st)
+        } else {
+            style.clone()
+        };
         let cbw = cb.width;
         let pad = resolve_edges(&style.padding, cbw);
         let bw = style.border_width;
@@ -1195,7 +1205,7 @@ impl<'a> Layouter<'a> {
         // against them again once its height is known.
         let mut recheck_floats = false;
         if b.bfc_root && b.flow.is_in_flow() && (matches!(mode, WidthMode::Fill) || table) && !bfc.is_empty() {
-            let known_h = self.resolve_height(&style, cb.height, pb_v);
+            let known_h = self.resolve_height(&hstyle, cb.height, pb_v);
             recheck_floats = known_h.is_none() && forced_h.is_none() && !self.refitting;
             let band_h = known_h.map(|h| h + pb_v).or(self.float_band.take()).unwrap_or(1.0);
             if table {
@@ -1218,7 +1228,7 @@ impl<'a> Layouter<'a> {
 
         // A definite `height` is clamped by `min-height`/`max-height` before
         // the contents resolve percentages against it.
-        let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&style, cb.height, pb_v).map(|h| self.clamp_height(&style, h, cb.height, pb_v))); // grid/flex hook
+        let mut explicit_h = forced_h.or(replaced_h).or_else(|| self.resolve_height(&hstyle, cb.height, pb_v).map(|h| self.clamp_height(&hstyle, h, cb.height, pb_v))); // grid/flex hook
         // A `<textarea>` with an auto height is `rows` lines tall (2 by
         // default), whatever its value.
         if explicit_h.is_none() && b.pseudo.is_none() && self.control_kind(b) == CONTROL_TEXTAREA && !style.field_sizing_content() {
@@ -1497,7 +1507,12 @@ impl<'a> Layouter<'a> {
         if let Some(fill) = quirk_fill {
             h = h.max(fill);
         }
-        h = self.clamp_height(&style, h, cb.height, pb_v);
+        h = self.clamp_height(&hstyle, h, cb.height, pb_v);
+        if b.formatting == Formatting::Table && !b.table_tracks_collapsed {
+            // `max-height` cannot shrink a table under its contents
+            // (CSS Tables 3 §3.9.2).
+            h = h.max(content_h);
+        }
         b.rect.h = h + pb_v;
         b.content_rect.h = h;
         // An `<input>` shows its one line of text centered vertically in

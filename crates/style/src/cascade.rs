@@ -2153,6 +2153,23 @@ fn apply_declarations(
     // Blockification (CSS Display §2.7): the root, out-of-flow and floated
     // boxes, and the children of flex/grid containers (flex/grid items,
     // including their ::before/::after).
+    if !pseudo && matches!(doc.tag(node), Some("img" | "input" | "select" | "textarea" | "video" | "audio" | "canvas" | "iframe" | "embed" | "object" | "image")) {
+        // A replaced element with a table display type is handled as
+        // `block` (for `table`) or `inline` (CSS Tables 3 §2.1).
+        style.display = match style.display {
+            Display::Table => Display::Block,
+            Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup
+            | Display::TableCaption | Display::TableColumn | Display::TableColumnGroup => Display::Inline,
+            d => d,
+        };
+    }
+    if matches!(style.display, Display::TableColumn | Display::TableColumnGroup) {
+        // `writing-mode` and `direction` do not apply to table columns and
+        // column groups (CSS Writing Modes 3 §3.1, §2.1).
+        style.writing_mode = parent.writing_mode;
+        style.writing_sideways = parent.writing_sideways;
+        style.direction = parent.direction;
+    }
     style.display_before_blockification = style.display;
     // (A child of a `display: contents` element is an item of the flex or
     // grid container that element sits in.)
@@ -5649,6 +5666,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "center" | "-webkit-center" | "-moz-center" => TextAlign::Center,
                     "justify" | "justify-all" => TextAlign::Justify,
                     "match-parent" => match_parent(parent.text_align, parent.direction),
+                    // `th`: centred, unless the parent set something else
+                    // than `start` (HTML §15.3.8, `-internal-center`).
+                    "-internal-center" => if parent.text_align == TextAlign::Start { TextAlign::Center } else { parent.text_align },
                     _ => return,
                 };
                 style.text_align_last = match kw.as_str() {
@@ -6094,6 +6114,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
     }
+    if let Some(valid) = keyword_only_valid(name, value) {
+        return Some(valid);
+    }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
@@ -6208,6 +6231,43 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// Properties whose whole grammar is one keyword (or, for
+/// `text-combine-upright` and `border-spacing`, a small closed grammar):
+/// `Some(valid)` for them, `None` for any other property.
+fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
+    let keywords: &[&str] = match name {
+        "border-collapse" => &["collapse", "separate"],
+        "caption-side" => &["top", "bottom"],
+        "empty-cells" => &["show", "hide"],
+        "table-layout" => &["auto", "fixed"],
+        "direction" => &["ltr", "rtl"],
+        "unicode-bidi" => &["normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"],
+        "writing-mode" | "-webkit-writing-mode" => &["horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"],
+        "text-orientation" | "-webkit-text-orientation" => &["mixed", "upright", "sideways", "sideways-right"],
+        "text-combine-upright" | "-webkit-text-combine" => {
+            let comps = values::components(value);
+            return Some(match comps.as_slice() {
+                [c] => values::ident(c).is_some_and(|k| matches!(k.as_str(), "none" | "all" | "digits" | "horizontal")),
+                [a, b] => values::is_ident(a, "digits") && matches!(b, [Token::Number(n)] if n.fract() == 0.0 && (2.0..=4.0).contains(n)),
+                _ => false,
+            });
+        }
+        "border-spacing" => {
+            let comps = values::components(value);
+            let spacing = |c: &[Token]| match c {
+                [Token::Dimension(v, _)] => *v >= 0.0 && values::parse_length(c).is_some(),
+                [Token::Number(n)] => *n == 0.0,
+                [Token::Function(_), ..] => values::parse_length(c).is_some(),
+                _ => false,
+            };
+            return Some(matches!(comps.len(), 1 | 2) && comps.iter().all(|c| spacing(c)));
+        }
+        _ => return None,
+    };
+    let comps = values::components(value);
+    Some(matches!(comps.as_slice(), [c] if values::ident(c).is_some_and(|k| keywords.iter().any(|w| k.eq_ignore_ascii_case(w)))))
 }
 
 /// Record (or clear) the percentage part of letter (0) / word (1) spacing.

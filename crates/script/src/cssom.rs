@@ -3104,6 +3104,11 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 s.background_layers.iter().map(|l| one(&l.position)).collect::<Vec<_>>().join(", ")
             }
         }
+        "text-combine-upright" | "-webkit-text-combine" => match s.text_combine_upright {
+            0 => "none".into(),
+            1 => "all".into(),
+            n => format!("digits {}", n - 1),
+        },
         "direction" => if s.direction == rabbithole_style::Direction::Rtl { "rtl".into() } else { "ltr".into() },
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),

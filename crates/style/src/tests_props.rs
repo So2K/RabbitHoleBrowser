@@ -1704,6 +1704,30 @@ fn contain_intrinsic_size_records_the_auto_keyword_per_axis() {
 }
 
 #[test]
+fn keyword_only_properties_reject_other_values() {
+    use crate::cascade::supports_declaration as check;
+    let v = |name: &str, value: &str| check(name, &rabbithole_css::Tokenizer::tokenize(value));
+    for (n, val) in [
+        ("border-collapse", "none"), ("border-collapse", "separate collapse"), ("caption-side", "auto"), ("caption-side", "left"),
+        ("caption-side", "top bottom"), ("empty-cells", "auto"), ("table-layout", "none"), ("table-layout", "auto fixed"),
+        ("direction", "auto"), ("direction", "ltr rtl"), ("unicode-bidi", "auto"), ("unicode-bidi", "isolate plaintext"),
+        ("writing-mode", "auto"), ("writing-mode", "horizontal-tb vertical-rl"), ("text-orientation", "auto"),
+        ("text-orientation", "mixed upright"), ("text-combine-upright", "auto"), ("text-combine-upright", "none all"),
+        ("text-combine-upright", "digits 5"), ("border-spacing", "10%"), ("border-spacing", "-20px"), ("border-spacing", "30"),
+        ("border-spacing", "40px 50px 60px"),
+    ] {
+        assert_eq!(v(n, val), Some(false), "{n}: {val}");
+    }
+    for (n, val) in [
+        ("border-collapse", "collapse"), ("caption-side", "bottom"), ("empty-cells", "hide"), ("table-layout", "fixed"),
+        ("direction", "rtl"), ("unicode-bidi", "plaintext"), ("writing-mode", "sideways-lr"), ("text-orientation", "upright"),
+        ("text-combine-upright", "digits 3"), ("text-combine-upright", "all"), ("border-spacing", "5px 0"), ("border-spacing", "0"),
+    ] {
+        assert_eq!(v(n, val), Some(true), "{n}: {val}");
+    }
+}
+
+#[test]
 fn accent_color_keywords_resolve_against_the_accent_color() {
     let (doc, t) = styled(
         "<div id=a><p></p></div>",
@@ -1855,6 +1879,18 @@ fn zoom_parsing_and_legacy_zero() {
         let (doc, tree) = styled("<div>x</div>", &format!("div {{zoom: {value}}}"));
         assert_eq!(style_of(&doc, &tree, "div").zoom, zoom, "zoom: {value}");
     }
+}
+
+#[test]
+fn writing_mode_and_direction_do_not_apply_to_columns_and_replaced_table_displays() {
+    let doc = rabbithole_html::parse("<!DOCTYPE html><table style='writing-mode:vertical-rl'><col id=c style='writing-mode:horizontal-tb;direction:rtl'><tr><td></td></tr></table><img id=i style='display:table-cell'><img id=t style='display:table'>");
+    let styles = style_tree(&doc, &[], &env());
+    let get = |id: &str| styles.get(doc.element_by_id(id).unwrap()).unwrap().clone();
+    let c = get("c");
+    assert_eq!(c.writing_mode, crate::WritingMode::VerticalRl);
+    assert_eq!(c.direction, crate::Direction::Ltr);
+    assert_eq!(get("i").display, crate::Display::Inline);
+    assert_eq!(get("t").display, crate::Display::Block);
 }
 
 #[test]
