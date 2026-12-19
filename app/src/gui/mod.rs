@@ -412,6 +412,8 @@ pub struct App {
     pub(crate) perf_snapshot: Option<perfstat::Snapshot>,
     /// Text and place of the box as last drawn (an unchanged box needs no redraw).
     pub(crate) perf_drawn: Option<(Vec<String>, [u32; 4])>,
+    /// Overlay boxes measured for the frame being planned (see `overlay::OverlayLayouts`).
+    pub(crate) overlay_layouts: overlay::OverlayLayouts,
     /// Frames presented, for the overlay's FPS.
     pub(crate) perf_frames: perfstat::FrameMeter,
     /// A redraw other than the overlay's own was asked for since the last one.
@@ -564,6 +566,7 @@ impl App {
             press_candidate: None,
             perf_snapshot: None,
             perf_drawn: None,
+            overlay_layouts: Default::default(),
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
             evict_on_full: cfg!(target_os = "android"),
@@ -2494,9 +2497,8 @@ impl App {
                 }
                 {
                     let tab = &mut self.tabs[idx];
-                    match &frame.tiles {
-                        Some(t) => {
-                            let d = tab.tile_store.apply(t);
+                    match frame.tiles.as_mut().map(|t| tab.tile_store.apply(t)) {
+                        Some(d) => {
                             scrollstats::add(scrollstats::C::TilesSent, d.changed.len() as u64);
                             scrollstats::add(scrollstats::C::TilesSame, d.unchanged as u64);
                             scrollstats::add(scrollstats::C::TileBytes, d.bytes as u64);
@@ -3197,11 +3199,18 @@ impl App {
     }
 
     pub(crate) fn expire_toasts(&mut self) {
-        let before = self.toasts.len();
-        self.toasts.retain(|(_, t)| t.elapsed() < Duration::from_secs(5));
-        if self.toasts.len() != before {
+        if self.drop_expired_toasts(Instant::now()) {
             self.request_redraw();
         }
+    }
+
+    /// Remove the toasts shown for `TOAST_LIFE`; whether any went. Also called
+    /// by every redraw: while frames keep coming (an animated page) the
+    /// event loop never reaches its timer, so the timer alone is not enough.
+    pub(crate) fn drop_expired_toasts(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|(_, t)| now.saturating_duration_since(*t) < TOAST_LIFE);
+        self.toasts.len() != before
     }
 
     // ----------------------------------------------------------- devtools
@@ -3504,6 +3513,9 @@ impl App {
         }
     }
 }
+
+/// How long a toast stays on screen.
+pub(crate) const TOAST_LIFE: Duration = Duration::from_secs(5);
 
 /// Page frames, video pictures, hover, scripts' state and scrolling, status
 /// text, network events, console lines and embedded frame updates do not

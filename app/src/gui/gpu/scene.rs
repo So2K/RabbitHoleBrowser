@@ -14,7 +14,7 @@
 //! CPU, whose composed page area is then uploaded as the window texture.
 
 use super::sprites;
-use crate::gui::content::tiles::{tree_valid, TileData, TileLayerKind, TILE_PIXELS};
+use crate::gui::content::tiles::{tree_valid, PatchStep, TileData, TileLayerKind, TILE_PIXELS};
 use crate::gui::content::{clip_ints, Frame, TileBuf, TileKey};
 use rabbithole_engine::gfx::{Color, Rect};
 use rabbithole_engine::layout::paint::{PageLayer, TILE_SIZE};
@@ -346,6 +346,9 @@ pub struct NeededTile {
     pub buf: TileBuf,
     /// Seen in the page area (else only a prefetch).
     pub visible: bool,
+    /// The patches in place that led to `gen` (see `TileUpdate::patch`): a
+    /// texture of an earlier generation needs only the changed part.
+    pub patch: Option<Arc<[PatchStep]>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,7 +545,7 @@ impl Builder {
                         self.stats.tile_quads += 1;
                     }
                     if self.seen_tiles.insert(u.key) {
-                        self.needed.tiles.push(NeededTile { key: u.key, gen: u.gen, buf: buf.clone(), visible });
+                        self.needed.tiles.push(NeededTile { key: u.key, gen: u.gen, buf: buf.clone(), visible, patch: u.patch.clone() });
                     } else if visible {
                         if let Some(n) = self.needed.tiles.iter_mut().find(|n| n.key == u.key) {
                             n.visible = true;
@@ -827,8 +830,12 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
         let at = layer.position(inp.area, canvas, painted, inp.scroll, s);
         b.page_layer(layer, inp.area, at, inp.target);
     }
-    // What the CPU composed in the page area (children, video): the window
-    // texture shows it over the page, under the scrollbar.
+    // The CPU order is page, scrollbar thumb, then what the CPU composed in
+    // the page area (children, video, overlays): the GPU thumb goes under the
+    // patches, and inside a patch the canvas holds the CPU thumb.
+    if let Some(thumb) = &inp.thumb {
+        b.thumb(thumb);
+    }
     for r in inp.patch.rects {
         let d = r.intersect(&area).intersect(&target_rect);
         if !d.is_empty() {
@@ -836,9 +843,6 @@ pub fn plan(inp: &SceneInput, cfg: &SceneConfig) -> ScenePlan {
             b.stats.quads += 1;
             b.stats.patch_quads += 1;
         }
-    }
-    if let Some(thumb) = &inp.thumb {
-        b.thumb(thumb);
     }
     ScenePlan { target: inp.target, area, quads: b.quads, needed: b.needed, cpu: None, stats: b.stats }
 }

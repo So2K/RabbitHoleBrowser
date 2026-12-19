@@ -678,7 +678,7 @@ impl TiledLayers {
                     None => continue,
                 },
             };
-            out.push(TileUpdate { key: TileKey { layer: id, col, row }, gen: t.gen, data });
+            out.push(TileUpdate { key: TileKey { layer: id, col, row }, gen: t.gen, data, patch: None });
         }
         out
     }

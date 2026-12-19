@@ -8,7 +8,7 @@
 //! arrive faster than the window redraws are merged by [`TileDamage`]: the
 //! changes of a frame the window never showed are still damage.
 
-use super::tiles::{tile_rect, LayerTree, TileData, TileKey, TiledFrame, TILE_BYTES};
+use super::tiles::{patch_chain_join, patch_chain_valid, tile_rect, LayerTree, PatchStep, TileData, TileKey, TiledFrame, TILE_BYTES};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +30,10 @@ pub struct Delta {
 #[derive(Default)]
 pub struct TileStore {
     gens: HashMap<TileKey, u64>,
+    /// Per tile, the patches in place that led to the generation held, over
+    /// every generation seen since the last full raster (frames the window
+    /// never showed included): what a texture of an older generation misses.
+    chains: HashMap<TileKey, Arc<[PatchStep]>>,
     tree: Option<Arc<LayerTree>>,
     /// Frames applied, tiles changed and left alone, bytes of changed tiles
     /// over the life of the store (diagnostics).
@@ -58,26 +62,46 @@ impl TileStore {
 
     pub fn forget(&mut self) {
         self.gens.clear();
+        self.chains.clear();
         self.tree = None;
         self.epoch += 1;
     }
 
     /// Take a frame's tiles: what is new is returned, what the frame does
-    /// not cover is dropped.
-    pub fn apply(&mut self, frame: &TiledFrame) -> Delta {
+    /// not cover is dropped. The patch info of the frame's tiles is replaced
+    /// by the chain over all the frames seen (a frame holds what the sender
+    /// knew of the one before it; frames the window skipped must not lose
+    /// their part).
+    pub fn apply(&mut self, frame: &mut TiledFrame) -> Delta {
         let mut d = Delta { tree_changed: !self.tree.as_ref().is_some_and(|t| same_tree(t, &frame.tree)), ..Delta::default() };
         if d.tree_changed && self.tree.as_ref().is_some_and(|t| t.scale != frame.tree.scale || t.layers.len() != frame.tree.layers.len()) {
             // Another scale or another set of layers: nothing held is good.
             self.gens.clear();
+            self.chains.clear();
         }
-        for u in &frame.updates {
+        for u in &mut frame.updates {
+            // What the sender knew of how the pixels came about, if well formed.
+            let gen = u.gen;
+            let sent = u.patch.take().filter(|p| patch_chain_valid(p, gen));
             match &u.data {
                 TileData::Unchanged => d.unchanged += 1,
                 data => {
                     if self.gens.get(&u.key) == Some(&u.gen) {
                         d.unchanged += 1;
                     } else {
-                        self.gens.insert(u.key, u.gen);
+                        let old = self.gens.insert(u.key, u.gen);
+                        match (sent, old, matches!(data, TileData::Pixels(_))) {
+                            (Some(new), Some(old_gen), true) => {
+                                let chain = patch_chain_join(self.chains.get(&u.key).map_or(&[][..], |c| &c[..]), old_gen, &new);
+                                self.chains.insert(u.key, Arc::from(chain));
+                            }
+                            (Some(new), None, true) => {
+                                self.chains.insert(u.key, Arc::from(&new[..]));
+                            }
+                            _ => {
+                                self.chains.remove(&u.key);
+                            }
+                        }
                         d.changed.push(u.key);
                         if matches!(data, TileData::Pixels(_)) {
                             d.bytes += TILE_BYTES;
@@ -85,11 +109,13 @@ impl TileStore {
                     }
                 }
             }
+            u.patch = if matches!(u.data, TileData::Pixels(_)) { self.chains.get(&u.key).cloned() } else { None };
         }
         {
             let keep: std::collections::HashSet<TileKey> = frame.updates.iter().map(|u| u.key).collect();
             let before = self.gens.len();
             self.gens.retain(|k, _| keep.contains(k));
+            self.chains.retain(|k, _| keep.contains(k));
             d.evicted = (before - self.gens.len()) as u32;
         }
         self.tree = Some(frame.tree.clone());
@@ -188,7 +214,7 @@ impl TileDamage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::content::tiles::{LayerInfo, TileBuf, TileLayerKind, TileUpdate};
+    use crate::gui::content::tiles::{LayerInfo, PatchStep, TileBuf, TileLayerKind, TileUpdate};
     use rabbithole_engine::gfx::Color;
 
     fn frame(tree: &Arc<LayerTree>, gens: &[(i32, i32, u64, bool)]) -> TiledFrame {
@@ -196,6 +222,7 @@ mod tests {
             key: TileKey { layer: 0, col: c, row: r },
             gen: g,
             data: if unchanged { TileData::Unchanged } else { TileData::Pixels(TileBuf::owned(Arc::new(vec![g as u32; 65536])).unwrap()) },
+            patch: None,
         }).collect())
     }
 
@@ -207,17 +234,17 @@ mod tests {
     fn only_new_generations_are_changes_and_gone_tiles_are_evicted() {
         let t = tree(1.0);
         let mut s = TileStore::new();
-        let d = s.apply(&frame(&t, &[(0, 0, 1, false), (1, 0, 2, false), (0, 1, 3, false)]));
+        let d = s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 2, false), (0, 1, 3, false)]));
         assert_eq!((d.changed.len(), d.unchanged, d.evicted), (3, 0, 0));
         assert!(d.tree_changed);
-        let d = s.apply(&frame(&t, &[(0, 0, 1, false), (1, 0, 5, false), (0, 1, 3, true)]));
+        let d = s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 5, false), (0, 1, 3, true)]));
         assert_eq!(d.changed, vec![TileKey { layer: 0, col: 1, row: 0 }]);
         assert_eq!((d.unchanged, d.bytes, d.tree_changed), (2, 65536 * 4, false));
-        let d = s.apply(&frame(&t, &[(0, 0, 1, false), (1, 0, 5, false)]));
+        let d = s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 5, false)]));
         assert_eq!((d.changed.len(), d.evicted), (0, 1));
         assert_eq!(s.len(), 2);
         // Another scale forgets everything.
-        let d = s.apply(&frame(&tree(2.0), &[(0, 0, 1, false)]));
+        let d = s.apply(&mut frame(&tree(2.0), &[(0, 0, 1, false)]));
         assert_eq!(d.changed.len(), 1);
         assert!(d.tree_changed);
     }
@@ -227,20 +254,103 @@ mod tests {
         let t = tree(1.0);
         let mut s = TileStore::new();
         let mut dmg = TileDamage::default();
-        dmg.add(&s.apply(&frame(&t, &[(0, 0, 1, false), (1, 0, 1, false)])));
+        dmg.add(&s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 1, false)])));
         // First show: unknown, then remembered.
         assert_eq!(dmg.take_window((0.0, 0.0), 1.0, (0, 40)), None);
         // Two frames arrive before the next redraw; the window sees both changes.
-        dmg.add(&s.apply(&frame(&t, &[(0, 0, 2, false), (1, 0, 1, false)])));
-        dmg.add(&s.apply(&frame(&t, &[(0, 0, 2, false), (1, 0, 3, false)])));
+        dmg.add(&s.apply(&mut frame(&t, &[(0, 0, 2, false), (1, 0, 1, false)])));
+        dmg.add(&s.apply(&mut frame(&t, &[(0, 0, 2, false), (1, 0, 3, false)])));
         assert_eq!(dmg.take_window((0.0, 0.0), 1.0, (0, 40)), Some(vec![(0, 40, 256, 296), (256, 40, 512, 296)]));
         // Nothing arrived: no damage.
         assert_eq!(dmg.take_window((0.0, 0.0), 1.0, (0, 40)), Some(Vec::new()));
         // Scrolled: everything.
-        dmg.add(&s.apply(&frame(&t, &[(0, 0, 4, false), (1, 0, 3, false)])));
+        dmg.add(&s.apply(&mut frame(&t, &[(0, 0, 4, false), (1, 0, 3, false)])));
         assert_eq!(dmg.take_window((0.0, 10.0), 1.0, (0, 40)), None);
         // Mapped by the rounded scroll.
-        dmg.add(&s.apply(&frame(&t, &[(0, 0, 5, false), (1, 0, 3, false)])));
+        dmg.add(&s.apply(&mut frame(&t, &[(0, 0, 5, false), (1, 0, 3, false)])));
         assert_eq!(dmg.take_window((0.0, 10.0), 1.0, (0, 40)), Some(vec![(0, 30, 256, 286)]));
+    }
+
+    /// A frame whose tile (0, 0) is generation `gen`, patched over `base` in `rect` (or rastered anew).
+    fn patched(tree: &Arc<LayerTree>, gen: u64, patch: Option<(u64, (u16, u16, u16, u16))>) -> TiledFrame {
+        let mut f = frame(tree, &[(0, 0, gen, false), (1, 0, 1, false)]);
+        f.updates[0].patch = patch.map(|(base, rect)| Arc::from([PatchStep { base, gen, rect }]));
+        f
+    }
+
+    fn chain_of(f: &TiledFrame) -> Vec<(u64, u64, (u16, u16, u16, u16))> {
+        f.updates[0].patch.as_ref().map_or(Vec::new(), |c| c.iter().map(|s| (s.base, s.gen, s.rect)).collect())
+    }
+
+    #[test]
+    fn patches_are_chained_across_frames_the_window_skipped() {
+        let t = tree(1.0);
+        let mut s = TileStore::new();
+        let (a, b, c) = ((0, 0, 10, 10), (20, 20, 30, 30), (5, 40, 8, 60));
+        let mut f = patched(&t, 5, None);
+        s.apply(&mut f);
+        assert!(chain_of(&f).is_empty(), "a full raster has no history");
+        // 6 = patch(5, A), 7 = patch(6, B): a texture of 5 must redraw A and B.
+        let mut f = patched(&t, 6, Some((5, a)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(5, 6, a)]);
+        let mut f = patched(&t, 7, Some((6, b)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(5, 6, a), (6, 7, b)]);
+        assert_eq!(crate::gui::content::tiles::patch_since(f.updates[0].patch.as_ref().unwrap(), 5, 7), Some((0, 0, 30, 30)));
+        assert_eq!(crate::gui::content::tiles::patch_since(f.updates[0].patch.as_ref().unwrap(), 6, 7), Some(b));
+        // The same generation again keeps the history (the sender knows nothing of it).
+        let mut f = patched(&t, 7, None);
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(5, 6, a), (6, 7, b)]);
+        // A patch over a generation the store never saw restarts the history.
+        let mut f = patched(&t, 10, Some((9, c)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(9, 10, c)]);
+        // A full raster in between drops it.
+        let mut f = patched(&t, 11, Some((10, a)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f).len(), 2);
+        let mut f = patched(&t, 12, None);
+        s.apply(&mut f);
+        assert!(chain_of(&f).is_empty());
+        let mut f = patched(&t, 13, Some((12, b)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(12, 13, b)]);
+        // A chain the sender could not have sent is no history; so is a patch on a colour.
+        let mut f = patched(&t, 14, Some((13, (0, 0, 999, 10))));
+        s.apply(&mut f);
+        assert!(chain_of(&f).is_empty());
+        let mut f = patched(&t, 15, Some((14, a)));
+        f.updates[0].data = TileData::Solid(3);
+        s.apply(&mut f);
+        assert!(chain_of(&f).is_empty());
+        // Forgetting the store forgets the history.
+        let mut f = patched(&t, 16, Some((15, a)));
+        s.apply(&mut f);
+        s.forget();
+        let mut f = patched(&t, 16, Some((15, a)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(15, 16, a)]);
+        let mut f = patched(&t, 17, Some((16, b)));
+        s.apply(&mut f);
+        // Evicted tiles lose it; a tile that comes back starts over.
+        s.apply(&mut frame(&t, &[(1, 0, 1, false)]));
+        let mut f = patched(&t, 18, Some((17, a)));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(17, 18, a)]);
+    }
+
+    #[test]
+    fn a_chain_sent_whole_joins_from_the_generation_held() {
+        let t = tree(1.0);
+        let mut s = TileStore::new();
+        s.apply(&mut patched(&t, 1, None));
+        // The tile was patched twice before it was sent: 1 -> 2 -> 3.
+        let mut f = patched(&t, 3, None);
+        let (a, b) = ((0, 0, 10, 10), (20, 20, 30, 30));
+        f.updates[0].patch = Some(Arc::from([PatchStep { base: 1, gen: 2, rect: a }, PatchStep { base: 2, gen: 3, rect: b }]));
+        s.apply(&mut f);
+        assert_eq!(chain_of(&f), vec![(1, 2, a), (2, 3, b)]);
     }
 }

@@ -910,7 +910,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
 
 // ------------------------------------------------------------------- tiles
 
-use crate::gui::content::tiles::{key_in_window, tree_valid, LayerInfo, LayerProps, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
+use crate::gui::content::tiles::{key_in_window, patch_rect_valid, tree_valid, PatchRect, LayerInfo, LayerProps, LayerTree, TileKey, TileLayerKind, MAX_LAYERS, MAX_TILES};
 
 /// What a tile is on the wire: nothing new (the browser holds this
 /// generation), one colour, or a slot of a tile buffer the browser granted.
@@ -921,15 +921,26 @@ pub enum WireTileData {
     Slot { buffer: u32, slot: u32 },
 }
 
+/// The part of a tile a slot's pixels differ from generation `base` in (the
+/// receiver may hold that generation): see [`PatchStep`](crate::gui::content::tiles::PatchStep).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WirePatch {
+    pub base: u64,
+    pub rect: PatchRect,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WireTile {
     pub key: TileKey,
     pub gen: u64,
     pub data: WireTileData,
+    /// Only for a slot's pixels; not trusted: a rectangle outside the tile or
+    /// a base that is not older than the generation reads as `None`.
+    pub patch: Option<WirePatch>,
 }
 
 /// Bytes a tile takes at least on the wire (layer, column, row, generation, tag).
-const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1;
+const WIRE_TILE_MIN: usize = 2 + 4 + 4 + 8 + 1 + 1;
 /// Bytes a layer takes on the wire.
 const WIRE_LAYER_BYTES: usize = 2 + 1 + 8 + 8 + 8 + 1 + 1 + 1;
 
@@ -975,6 +986,14 @@ pub fn encode_tiles(tree: &LayerTree, tiles: &[WireTile], w: &mut Writer) {
             WireTileData::Unchanged => w.u8(0),
             WireTileData::Solid(p) => { w.u8(1); w.u32(p); }
             WireTileData::Slot { buffer, slot } => { w.u8(2); w.u32(buffer); w.u32(slot); }
+        }
+        match t.patch {
+            None => w.u8(0),
+            Some(p) => {
+                w.u8(1);
+                w.u64(p.base);
+                for v in [p.rect.0, p.rect.1, p.rect.2, p.rect.3] { w.bytes(&v.to_le_bytes()); }
+            }
         }
     }
 }
@@ -1037,7 +1056,16 @@ pub fn decode_tiles(r: &mut Reader) -> Result<(LayerTree, Vec<WireTile>), WireEr
             2 => WireTileData::Slot { buffer: r.u32()?, slot: r.u32()? },
             t => return Err(WireError::Tag("WireTileData", t as u32)),
         };
-        tiles.push(WireTile { key, gen, data });
+        let patch = match r.u8()? {
+            0 => None,
+            1 => {
+                let base = r.u64()?;
+                let rect = (u16::decode(r)?, u16::decode(r)?, u16::decode(r)?, u16::decode(r)?);
+                (matches!(data, WireTileData::Slot { .. }) && base < gen && patch_rect_valid(rect)).then_some(WirePatch { base, rect })
+            }
+            t => return Err(WireError::Tag("WirePatch", t as u32)),
+        };
+        tiles.push(WireTile { key, gen, data, patch });
     }
     Ok((tree, tiles))
 }
@@ -2309,6 +2337,12 @@ mod tests {
         assert!(FromContent::decode(&mut Reader::new(&msg(vec![(1, LayerProps { transform: LayerProps::IDENTITY.transform, opacity: -0.1 })]))).is_err());
     }
 
+    fn enc_tiles(tree: &crate::gui::content::tiles::LayerTree, tiles: &[WireTile]) -> Vec<u8> {
+        let mut w = Writer::new();
+        encode_tiles(tree, tiles, &mut w);
+        w.buf
+    }
+
     #[test]
     fn tile_sections_round_trip_and_hostile_ones_are_refused() {
         use crate::gui::content::tiles::{LayerInfo, LayerTree, TileKey, TileLayerKind};
@@ -2322,7 +2356,7 @@ mod tests {
         for r in r0..=r1 {
             for c in c0..=c1 {
                 let n = tiles.len() as u32;
-                tiles.push(WireTile { key: TileKey { layer: 0, col: c, row: r }, gen: 7 + n as u64, data: match n % 3 { 0 => WireTileData::Unchanged, 1 => WireTileData::Solid(n), _ => WireTileData::Slot { buffer: 4, slot: n } } });
+                tiles.push(WireTile { key: TileKey { layer: 0, col: c, row: r }, gen: 7 + n as u64, data: match n % 3 { 0 => WireTileData::Unchanged, 1 => WireTileData::Solid(n), _ => WireTileData::Slot { buffer: 4, slot: n } }, patch: (n % 3 == 2).then_some(WirePatch { base: 3 + n as u64, rect: (1, 2, 30 + n as u16, 40) }) });
             }
         }
         let mut w = Writer::new();
@@ -2333,6 +2367,26 @@ mod tests {
         for cut in 0..w.buf.len() {
             assert!(decode_tiles(&mut Reader::new(&w.buf[..cut])).is_err(), "cut at {cut}");
         }
+        // A hostile patch is no patch info (the tile is still taken): a rectangle
+        // outside the tile or empty, a base that is not older, a patch on a colour.
+        let first_slot = tiles.iter().position(|t| t.patch.is_some()).unwrap();
+        for (what, patch) in [
+            ("wide", WirePatch { base: 1, rect: (0, 0, 257, 10) }),
+            ("high", WirePatch { base: 1, rect: (0, 0, 10, u16::MAX) }),
+            ("empty", WirePatch { base: 1, rect: (5, 5, 5, 9) }),
+            ("backwards", WirePatch { base: 1, rect: (9, 0, 3, 9) }),
+            ("newer base", WirePatch { base: u64::MAX, rect: (0, 0, 10, 10) }),
+            ("same base", WirePatch { base: tiles[first_slot].gen, rect: (0, 0, 10, 10) }),
+        ] {
+            let mut t = tiles.clone();
+            t[first_slot].patch = Some(patch);
+            let (_, got) = decode_tiles(&mut Reader::new(&enc_tiles(&tree, &t))).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(got[first_slot].patch, None, "{what}");
+            assert_eq!(got[first_slot].data, t[first_slot].data, "{what}");
+        }
+        let mut t = tiles.clone();
+        t[0].patch = Some(WirePatch { base: 1, rect: (0, 0, 10, 10) });
+        assert_eq!(decode_tiles(&mut Reader::new(&enc_tiles(&tree, &t))).unwrap().1[0].patch, None, "a patch on a tile without pixels");
         let enc = |tree: &LayerTree, tiles: &[WireTile]| { let mut w = Writer::new(); encode_tiles(tree, tiles, &mut w); w.buf };
         let bad = |tree: &LayerTree, tiles: &[WireTile], what: &str| assert!(decode_tiles(&mut Reader::new(&enc(tree, tiles))).is_err(), "{what}");
         // Out of range keys, order, duplicates.
@@ -2377,9 +2431,14 @@ mod tests {
         // Unknown tags.
         let mut raw = enc(&tree, &tiles);
         let last = tiles.last().unwrap();
-        let tag_at = raw.len() - 1 - match last.data { WireTileData::Unchanged => 0, WireTileData::Solid(_) => 4, WireTileData::Slot { .. } => 8 };
+        let patch_len = if last.patch.is_some() { 1 + 8 + 8 } else { 1 };
+        let tag_at = raw.len() - patch_len - 1 - match last.data { WireTileData::Unchanged => 0, WireTileData::Solid(_) => 4, WireTileData::Slot { .. } => 8 };
         raw[tag_at] = 9;
         assert!(decode_tiles(&mut Reader::new(&raw)).is_err(), "unknown tile tag");
+        let mut raw = enc(&tree, &tiles);
+        let at = raw.len() - patch_len;
+        raw[at] = 7;
+        assert!(decode_tiles(&mut Reader::new(&raw)).is_err(), "unknown patch tag");
         // Random bytes never panic.
         let mut seed = 12345u64;
         for _ in 0..2000 {

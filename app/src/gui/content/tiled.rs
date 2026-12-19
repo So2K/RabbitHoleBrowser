@@ -28,7 +28,7 @@ use rabbithole_engine::layout::paint::parallel::{raster_tiles, spawn_tiles_notif
 use rabbithole_engine::layout::paint::pool::{Priority, RasterPool};
 use rabbithole_engine::layout::paint::{raster_tile_indexed, TileRect, TileView, TILE_SIZE};
 use rabbithole_engine::layout::{DisplayItem, ItemIndex};
-use super::tiles::{TileBuf, TileData, TileKey, TileUpdate};
+use super::tiles::{patch_chain_join, PatchStep, TileBuf, TileData, TileKey, TileUpdate};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -66,6 +66,9 @@ pub(super) struct Tile {
     /// Part of the tile (tile pixels: x0, y0, x1, y1) that damage made stale
     /// and that is rastered again at the next paint.
     pub dirty: Option<(i32, i32, i32, i32)>,
+    /// The patches in place that led to `gen` (empty after a full raster):
+    /// what a receiver that holds an earlier generation has to redraw.
+    pub patches: Vec<PatchStep>,
 }
 
 /// Counters over the life of a store.
@@ -275,7 +278,8 @@ impl TiledBase {
                     },
                     Content::Dropped => continue,
                 };
-                out.push(TileUpdate { key: TileKey { layer: 0, col, row }, gen: t.gen, data });
+                let patch = (!t.patches.is_empty() && matches!(data, TileData::Pixels(_))).then(|| Arc::from(&t.patches[..]));
+                out.push(TileUpdate { key: TileKey { layer: 0, col, row }, gen: t.gen, data, patch });
             }
         }
         out
@@ -540,7 +544,7 @@ impl TiledBase {
                         _ => Content::Pixels(data),
                     };
                     self.gen += 1;
-                    self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
+                    self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None, patches: Vec::new() });
                     work.rastered += 1;
                     rastered = true;
                 }
@@ -564,6 +568,8 @@ impl TiledBase {
                             pixels[dst..dst + pw].copy_from_slice(&part[r * pw..(r + 1) * pw]);
                         }
                         tile.content = Content::Pixels(Arc::new(pixels));
+                        let (base, old) = (tile.gen, std::mem::take(&mut tile.patches));
+                        tile.patches = patch_chain_join(&old, base, &[PatchStep { base, gen, rect: (px0 as u16, py0 as u16, px1 as u16, py1 as u16) }]);
                         tile.gen = gen;
                         let (bx0, bx1) = ((tx + px0 - x0).max(0), (tx + px1 - x0).min(w as i32));
                         let (by0, by1) = ((ty + py0 - y0).max(0), (ty + py1 - y0).min(h as i32));
@@ -616,7 +622,7 @@ impl TiledBase {
                             _ => Content::Pixels(data),
                         };
                         self.gen += 1;
-                        self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None });
+                        self.tiles.insert(key, Tile { gen: self.gen, content, dirty: None, patches: Vec::new() });
                         work.rastered += 1;
                     } else if !patched {
                         work.reused += 1;
@@ -870,8 +876,34 @@ mod tests {
         let first = store.update(Canvas::new(size.0, size.1), None, &mk(list0, None));
         let total = first.work.rastered;
         assert!(total >= 6);
+        let before = store.export(origin, size);
         let out = store.update(first.canvas, Some(0), &mk(list1, Some(vec![rect])));
         assert_eq!(out.canvas.data, window(&whole1, origin, size), "after the change");
+        // What was patched in place says where it differs from the generation before; a full raster says nothing.
+        let after = store.export(origin, size);
+        let (mut patched, mut whole_again) = (0, 0);
+        for u in &after {
+            let old = before.iter().find(|o| o.key == u.key).expect("the tile was there");
+            if old.gen == u.gen {
+                assert!(u.patch.is_none());
+                continue;
+            }
+            let (TileData::Pixels(a), TileData::Pixels(b)) = (&old.data, &u.data) else { whole_again += 1; assert!(u.patch.is_none()); continue };
+            match &u.patch {
+                None => whole_again += 1,
+                Some(chain) => {
+                    patched += 1;
+                    let r = super::super::tiles::patch_since(chain, old.gen, u.gen).expect("the chain leads from the generation before");
+                    assert!(super::super::tiles::patch_rect_valid(r));
+                    for (i, (x, y)) in a.as_slice().iter().zip(b.as_slice()).enumerate() {
+                        let (px, py) = ((i % 256) as u16, (i / 256) as u16);
+                        let inside = px >= r.0 && px < r.2 && py >= r.1 && py < r.3;
+                        assert!(inside || x == y, "pixel ({px}, {py}) differs outside the patch {r:?}");
+                    }
+                }
+            }
+        }
+        assert!(patched >= 1, "a small change patches a tile in place ({whole_again} rastered whole)");
         assert!(out.work.rastered >= 1 && out.work.rastered <= 4, "{} of {total} tiles rastered", out.work.rastered);
         assert_eq!(out.work.rastered + out.work.reused, total, "every tile of the canvas is accounted for");
         // Nothing changed: nothing is rastered.

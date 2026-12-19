@@ -43,7 +43,7 @@ pub trait SceneBackend {
     fn reserve_slots(&mut self, n: u32);
     /// Write `w` x `h` pixels (`stride` pixels between rows) at the top-left
     /// of `slot`.
-    fn upload(&mut self, slot: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
+    fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, pixels: &[u32], stride: usize);
     /// Start a frame on a `target` sized window.
     fn begin(&mut self, target: (u32, u32));
     fn draw(&mut self, batch: &Batch);
@@ -63,6 +63,9 @@ pub struct FrameStats {
     pub path: PathTaken,
     pub uploads: u32,
     pub upload_bytes: usize,
+    /// Of those, the uploads and bytes that wrote a changed part of a tile.
+    pub part_uploads: u32,
+    pub part_bytes: usize,
     pub draws: u32,
     /// Changes of the bound texture (the array and the window texture).
     pub binds: u32,
@@ -76,16 +79,17 @@ pub struct FrameStats {
 /// [`TileCache::sync`]). `Err`: the page area does not fit the cache; draw
 /// nothing, compose it on the CPU and execute [`cpu_plan`] instead.
 pub fn execute(cache: &mut TileCache, plan: &ScenePlan, epoch: u64, be: &mut dyn SceneBackend) -> Result<FrameStats, CacheError> {
-    let mut stats = FrameStats { path: plan.cpu.map_or(PathTaken::Gpu, PathTaken::Cpu), uploads: 0, upload_bytes: 0, draws: 0, binds: 0, instances: 0, evicted: 0, prefetch_skipped: 0, resident: cache.resident() as u32 };
+    let mut stats = FrameStats { path: plan.cpu.map_or(PathTaken::Gpu, PathTaken::Cpu), uploads: 0, upload_bytes: 0, part_uploads: 0, part_bytes: 0, draws: 0, binds: 0, instances: 0, evicted: 0, prefetch_skipped: 0, resident: cache.resident() as u32 };
     if plan.cpu.is_none() {
         let sync = cache.sync(&plan.needed, epoch)?;
         be.reserve_slots(cache.high_water());
         for u in &sync.uploads {
             let (px, stride) = u.pixels();
-            be.upload(u.slot, u.w, u.h, px, stride);
+            be.upload(u.slot, u.x, u.y, u.w, u.h, px, stride);
         }
         stats.uploads = sync.uploads.len() as u32;
         stats.upload_bytes = sync.bytes();
+        (stats.part_uploads, stats.part_bytes) = super::tile_cache::part_totals(&sync.uploads);
         stats.evicted = sync.evicted;
         stats.prefetch_skipped = sync.prefetch_skipped;
         stats.resident = cache.resident() as u32;

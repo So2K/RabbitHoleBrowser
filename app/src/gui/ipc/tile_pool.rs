@@ -31,9 +31,9 @@
 // macOS has no shared-memory slots: that side of this module is unused there.
 #![cfg_attr(target_os = "macos", allow(dead_code))]
 
-use super::codec::{WireTile, WireTileData};
+use super::codec::{WirePatch, WireTile, WireTileData};
 use super::shm::SharedBuffer;
-use crate::gui::content::tiles::{LayerTree, TileBuf, TileData, TileKey, TileUpdate, TiledFrame, TILE_BYTES, TILE_PIXELS};
+use crate::gui::content::tiles::{patch_since, LayerTree, PatchStep, TileBuf, TileData, TileKey, TileUpdate, TiledFrame, TILE_BYTES, TILE_PIXELS};
 use crate::gui::content::PixelSource;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -180,7 +180,8 @@ impl TileSender {
                     WireTileData::Slot { buffer, slot }
                 }
             };
-            p.wire.push(WireTile { key: u.key, gen: u.gen, data });
+            let patch = if matches!(data, WireTileData::Slot { .. }) { wire_patch(self.sent.get(&u.key), u) } else { None };
+            p.wire.push(WireTile { key: u.key, gen: u.gen, data, patch });
         }
         Ok(p)
     }
@@ -209,7 +210,8 @@ impl TileSender {
                     WireTileData::Slot { buffer: id.expect("a credit for the changed tiles"), slot }
                 }
             };
-            p.prepared.wire.push(WireTile { key: u.key, gen: u.gen, data });
+            let patch = if matches!(data, WireTileData::Slot { .. }) { wire_patch(self.sent.get(&u.key), u) } else { None };
+            p.prepared.wire.push(WireTile { key: u.key, gen: u.gen, data, patch });
         }
         Ok(p)
     }
@@ -503,6 +505,14 @@ struct Resolved {
     freed: Vec<(u32, Vec<u32>)>,
 }
 
+/// What the pixels of `u` differ in from generation `sent`, which the
+/// receiver holds, when its patch chain says so.
+fn wire_patch(sent: Option<&u64>, u: &TileUpdate) -> Option<WirePatch> {
+    let held = *sent?;
+    let rect = patch_since(u.patch.as_ref()?, held, u.gen)?;
+    Some(WirePatch { base: held, rect })
+}
+
 /// Resolve `wire` against the tiles of the last frame: `Unchanged` comes
 /// from there, a slot from `slot` (None: no memory for it, the tile starves).
 fn resolve_frame(
@@ -546,7 +556,11 @@ fn resolve_frame(
                 Held::Solid(c) => TileData::Solid(*c),
                 Held::Slot(b) => TileData::Pixels(b.clone()),
             };
-            r.updates.push(TileUpdate { key: t.key, gen: t.gen, data });
+            let patch = match (&t.data, t.patch) {
+                (WireTileData::Slot { .. }, Some(p)) if matches!(data, TileData::Pixels(_)) => Some(Arc::from([PatchStep { base: p.base, gen: t.gen, rect: p.rect }])),
+                _ => None,
+            };
+            r.updates.push(TileUpdate { key: t.key, gen: t.gen, data, patch });
             r.next.insert(t.key, (t.gen, h));
         }
     }
@@ -571,6 +585,7 @@ mod tests {
                 Some(v) => TileData::Pixels(TileBuf::owned(Arc::new(vec![v; TILE_PIXELS])).unwrap()),
                 None => TileData::Solid(g as u32),
             },
+            patch: None,
         }).collect())
     }
 
@@ -660,7 +675,7 @@ mod tests {
         let (_s, mut m, _log, release) = setup(4);
         let t = tree(512, 256);
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
-        let w = |c, gen, data| WireTile { key: key(c), gen, data };
+        let w = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
         // Unknown buffer, slot out of range, a slot named twice.
         assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 3, slot: 0 })], &release).err(), Some(Violation::Buffer));
         assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 9, slot: 4 })], &release).err(), Some(Violation::Slot));
@@ -762,7 +777,7 @@ mod tests {
         let (_s, mut m, _mem, _log, release) = setup_copy(4, 8);
         let t = tree(512, 256);
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
-        let w = |c, gen, data| WireTile { key: key(c), gen, data };
+        let w = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
         assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 3, slot: 0 })], &release).err(), Some(Violation::Buffer));
         assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 9, slot: 4 })], &release).err(), Some(Violation::Slot));
         assert_eq!(m.apply(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 9, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 9, slot: 1 })], &release).err(), Some(Violation::Slot));
@@ -805,6 +820,7 @@ mod chunk_tests {
                 Some(v) => TileData::Pixels(TileBuf::owned(Arc::new(vec![v; TILE_PIXELS])).unwrap()),
                 None => TileData::Solid(g as u32),
             },
+            patch: None,
         }).collect())
     }
 
@@ -879,7 +895,7 @@ mod chunk_tests {
         let t = tree();
         let image = vec![5u32; 2 * TILE_PIXELS];
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
-        let w = |c, gen, data| WireTile { key: key(c), gen, data };
+        let w = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
         assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 8, slot: 0 })], 7, &image).err(), Some(Violation::Buffer));
         assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 2 })], 7, &image).err(), Some(Violation::Slot));
         assert_eq!(m.apply_image(t.clone(), &[w(0, 1, WireTileData::Slot { buffer: 7, slot: 1 }), w(1, 1, WireTileData::Slot { buffer: 7, slot: 1 })], 7, &image).err(), Some(Violation::Slot));

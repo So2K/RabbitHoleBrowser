@@ -7,7 +7,8 @@ use super::soft::{compose, SoftBackend};
 use super::scene::*;
 use super::tile_cache::{CacheConfig, CacheError, TileCache};
 use crate::gui::content::tiles::TILE_PIXELS;
-use crate::gui::content::tiles::LayerProps;
+use crate::gui::content::tiles::{LayerProps, PatchRect, PatchStep};
+use crate::gui::content::TileStore;
 use crate::gui::content::{Frame, LayerInfo, LayerTree, Pixels, TileBuf, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
 use rabbithole_engine::layout::display_list::StickyAnchor;
@@ -22,6 +23,8 @@ use std::sync::Arc;
 #[derive(Default)]
 struct Recorder {
     uploads: Vec<(u32, u32, u32)>,
+    /// (slot, x, y, w, h) of every upload.
+    rects: Vec<(u32, u32, u32, u32, u32)>,
     batches: Vec<(Target, Blend, usize)>,
     slots: u32,
 }
@@ -30,8 +33,9 @@ impl SceneBackend for Recorder {
     fn reserve_slots(&mut self, n: u32) {
         self.slots = self.slots.max(n);
     }
-    fn upload(&mut self, slot: u32, w: u32, h: u32, _: &[u32], _: usize) {
+    fn upload(&mut self, slot: u32, x: u32, y: u32, w: u32, h: u32, _: &[u32], _: usize) {
         self.uploads.push((slot, w, h));
+        self.rects.push((slot, x, y, w, h));
     }
     fn begin(&mut self, _: (u32, u32)) {
         self.batches.clear();
@@ -128,7 +132,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
                     Tile::Unchanged => TileData::Unchanged,
                     Tile::Absent => continue,
                 };
-                updates.push(TileUpdate { key: TileKey { layer: i as u16, col: c, row: r }, gen, data });
+                updates.push(TileUpdate { key: TileKey { layer: i as u16, col: c, row: r }, gen, data, patch: None });
             }
         }
     }
@@ -925,3 +929,425 @@ fn video_is_not_composited_at_another_scroll_so_nothing_is_patched() {
 #[cfg(all(test, unix, not(target_os = "android")))]
 #[path = "gl_harness.rs"]
 mod gl_harness;
+
+// ---------------------------------------------------------------- overlays composed in patches
+
+mod overlays {
+    use super::*;
+    use crate::gui::chrome::{Action, Menu, MenuItem};
+    use crate::gui::perfstat::{MemKind, Row, Snapshot};
+    use crate::gui::snapshots::headless_app;
+    use crate::gui::tab::Tab;
+    use crate::gui::App;
+
+    const WIN: (u32, u32) = (1200, 800);
+
+    fn app_with_page(tag: &str) -> App {
+        app_with_page_of(tag, 100.0)
+    }
+
+    fn app_with_page_of(tag: &str, content_h: f32) -> App {
+        let mut app = headless_app(tag);
+        let id = app.next_tab_id;
+        app.next_tab_id += 1;
+        let mut t = Tab::new(id);
+        let scale = app.page_scale();
+        let tiles = tiled(&[base_spec((0, 0), (1200, 1600))], scale, &plain);
+        let mut f = frame(Some(tiles), vec![], (0.0, 0.0), scale, (0.0, 0.0));
+        // Shorter than the viewport: no scrollbar (the GPU thumb is not the CPU one, pixel for pixel).
+        f.content = (1200.0, content_h);
+        t.frame = Some(f);
+        app.tabs.push(t);
+        app.active = app.tabs.len() - 1;
+        app
+    }
+
+    fn scroll_to(app: &mut App, y: f32) {
+        let t = &mut app.tabs[app.active];
+        t.scroll = (0.0, y);
+        let f = t.frame.as_mut().unwrap();
+        f.scroll = (0.0, y);
+    }
+
+    fn snapshot() -> Snapshot {
+        Snapshot { rows: vec![Row { name: "Main".into(), mem_kb: Some((200_000, MemKind::Pss)), cpu_pct: Some(12.0) }], total_kb: 200_000, ..Default::default() }
+    }
+
+    fn menu(app: &App, at: (f32, f32), n: usize) -> Menu {
+        let items = (0..n).map(|i| MenuItem::new(&format!("Item number {i}"), Action::Find).key("Ctrl+F")).collect();
+        let c = app.chrome();
+        Menu::new(at.0, at.1, items, c.s, &app.engine.fonts, app.ui_font, c.width, c.height, false)
+    }
+
+    /// The GPU path of the app (tiles, with the overlays in patches) against its CPU path.
+    fn same_as_cpu(app: &mut App, what: &str) -> Vec<IRect> {
+        let want = {
+            app.paint(WIN.0, WIN.1);
+            app.canvas.data.clone()
+        };
+        // Poison the page area: nothing outside the patches may be relied on.
+        let area = app.chrome().page_area();
+        for y in area.y as usize..area.bottom() as usize {
+            app.canvas.data[y * WIN.0 as usize..(y + 1) * WIN.0 as usize].fill(0x00ff_00ff);
+        }
+        let job = app.scene_job(WIN.0, WIN.1).unwrap_or_else(|| panic!("{what}: the GPU draws this frame"));
+        assert_eq!(job.plan.cpu, None);
+        app.paint_scene(WIN.0, WIN.1, Some(&job.patches));
+        let mut be = soft(Canvas::from_pixels(WIN.0, WIN.1, app.canvas.data.clone()));
+        execute(&mut fresh(), &job.plan, 1, &mut be).expect("fits");
+        let got = Canvas::from_pixels(WIN.0, (be.out.len() / WIN.0 as usize) as u32, be.out.clone());
+        let want = Canvas::from_pixels(WIN.0, WIN.1, want);
+        // Inside a patch the canvas holds the CPU thumb and overlays: exact. Outside
+        // the patches the GPU thumb may differ from the CPU one by a channel level or two.
+        let vp = app.css_viewport();
+        let thumb = app.tabs[app.active].content_size();
+        let thumb = crate::gui::chrome::PageScrollbar::new(area, 1.0, thumb.1, vp.height, app.tabs[app.active].scroll.1).map(|b| b.thumb);
+        for (i, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+            let (x, y) = ((i as u32 % WIN.0) as i32, (i as u32 / WIN.0) as i32);
+            let in_patch = job.patches.iter().any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom());
+            let on_thumb = thumb.is_some_and(|t| (x as f32) >= t.x.floor() - 1.0 && (x as f32) < t.right().ceil() + 1.0 && (y as f32) >= t.y.floor() - 1.0 && (y as f32) < t.bottom().ceil() + 1.0);
+            let worst = (0..3).map(|s| ((g >> (s * 8)) & 255).abs_diff((w >> (s * 8)) & 255)).max().unwrap();
+            let allowed = if on_thumb && !in_patch { 2 } else { 0 };
+            assert!(worst <= allowed, "{what}: pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x} (patch {in_patch}, thumb {on_thumb})");
+        }
+        job.patches
+    }
+
+    fn fresh() -> TileCache {
+        TileCache::new(CacheConfig::default())
+    }
+
+    #[test]
+    fn the_performance_overlay_and_the_stats_are_patched_while_the_page_scrolls() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-perf");
+        assert!(same_as_cpu(&mut app, "no overlay").is_empty());
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        for y in [0.0, 100.0, 131.7, 400.0] {
+            scroll_to(&mut app, y);
+            let p = same_as_cpu(&mut app, &format!("perf overlay at scroll {y}"));
+            assert_eq!(p.len(), 1, "one small box");
+        }
+        app.show_stats = true;
+        let p = same_as_cpu(&mut app, "perf overlay and stats");
+        assert!(!p.is_empty() && p.len() <= 2);
+    }
+
+    #[test]
+    fn toasts_are_patched_and_leave_when_gone() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-toast");
+        app.push_toast("RabbitHole did not close properly last time".into());
+        app.push_toast("A second one".into());
+        scroll_to(&mut app, 100.0);
+        assert_eq!(same_as_cpu(&mut app, "two toasts").len(), 1);
+        app.toasts.clear();
+        assert!(same_as_cpu(&mut app, "toasts gone").is_empty());
+    }
+
+    #[test]
+    fn the_crash_bar_with_the_perf_overlay_below_it_is_patched() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-crash");
+        app.crash_banner = Some("crash-1700000000-native.txt".into());
+        let p = same_as_cpu(&mut app, "crash bar");
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].x, p[0].w), (0, 1200), "the bar spans the window");
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        same_as_cpu(&mut app, "crash bar and perf overlay");
+        app.crash_banner = None;
+        assert_eq!(same_as_cpu(&mut app, "perf overlay only").len(), 1);
+    }
+
+    #[test]
+    fn menus_within_the_budget_are_patched_and_a_huge_one_sends_the_frame_to_the_cpu() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-menu");
+        let area = app.chrome().page_area();
+        app.context_menu = Some(menu(&app, (300.0, area.y + 120.0), 6));
+        assert_eq!(same_as_cpu(&mut app, "context menu").len(), 1);
+        app.menu = Some(menu(&app, (900.0, area.y + 10.0), 9));
+        assert_eq!(same_as_cpu(&mut app, "two menus").len(), 2);
+        // A box over most of the page: the CPU composes the whole area.
+        let mut big = menu(&app, (0.0, area.y), 3);
+        big.rect = Rect::new(0.0, area.y, 1100.0, area.h - 40.0);
+        app.context_menu = Some(big);
+        let _ = super::super::ui::take_paths();
+        assert!(app.scene_job(WIN.0, WIN.1).is_none());
+        assert!(super::super::ui::take_paths().contains("popups=1"), "the reason is counted");
+        app.context_menu = None;
+        app.menu = None;
+        assert!(same_as_cpu(&mut app, "menus closed").is_empty());
+    }
+
+    #[test]
+    fn the_pressed_state_is_patched() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-press");
+        let button = Rect::new(300.0, 200.0, 54.0, 54.0);
+        app.tabs[0].frame.as_mut().unwrap().blocked_buttons = Arc::new(vec![(button, false)]);
+        app.begin_button_press(button);
+        assert_eq!(same_as_cpu(&mut app, "button press").len(), 1);
+    }
+
+    #[test]
+    fn patches_are_counted_by_kind() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-count");
+        app.push_toast("x".into());
+        let _ = super::super::ui::take_paths();
+        assert!(app.scene_job(WIN.0, WIN.1).is_some());
+        assert_eq!(super::super::ui::take_paths(), "gpu-tiles=1,patch-overlay=1");
+    }
+
+    #[test]
+    fn the_boxes_measured_for_the_planner_are_the_ones_drawn() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page("gpu-ov-layout");
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        app.show_stats = true;
+        let area = app.chrome().page_area();
+        let rects = app.overlay_rects(area);
+        assert!(app.overlay_layouts.perf.is_some() && app.overlay_layouts.stats.is_some());
+        assert!(rects.iter().any(|(_, k)| *k == "perf") && rects.iter().any(|(_, k)| *k == "stats"));
+        app.paint_scene(WIN.0, WIN.1, None);
+        assert!(app.overlay_layouts.perf.is_none() && app.overlay_layouts.stats.is_none(), "drawing takes them");
+    }
+
+    #[test]
+    fn the_scrollbar_thumb_goes_under_the_overlays_as_on_the_cpu() {
+        let _serial = super::super::ui::serial_counts();
+        let mut app = app_with_page_of("gpu-ov-thumb", 5000.0);
+        app.settings.performance_overlay = true;
+        app.perf_snapshot = Some(snapshot());
+        let area = app.chrome().page_area();
+        for y in [0.0, 100.0, 700.0] {
+            scroll_to(&mut app, y);
+            let p = same_as_cpu(&mut app, &format!("thumb and perf overlay at scroll {y}"));
+            assert_eq!(p.len(), 1);
+        }
+        // At the top the thumb lies under the box: the box must hide it as on the CPU.
+        scroll_to(&mut app, 0.0);
+        let (r, _, _) = app.perf_overlay_layout(area).unwrap();
+        let t = crate::gui::chrome::PageScrollbar::new(area, 1.0, 5000.0, app.css_viewport().height, 0.0).unwrap().thumb;
+        assert!(r.intersect(&t).w > 1.0, "the fixture overlaps the thumb");
+        // The same page with no overlay (patches off) keeps the GPU thumb only.
+        app.settings.performance_overlay = false;
+        assert!(same_as_cpu(&mut app, "thumb alone").is_empty());
+    }
+}
+
+// ---------------------------------------------------------------- patched tiles
+
+/// `old` with `rect` (tile px) drawn again from `seed`.
+fn evolve(old: &TileBuf, rect: PatchRect, seed: u32) -> TileBuf {
+    let mut px = old.as_slice().to_vec();
+    for y in rect.1 as usize..rect.3 as usize {
+        for x in rect.0 as usize..rect.2 as usize {
+            px[y * 256 + x] = noise(seed, (y * 256 + x) as u32) & 0xff_ffff;
+        }
+    }
+    TileBuf::owned(Arc::new(px)).unwrap()
+}
+
+/// `prev` with tile (1, 1) at generation `gen`: patched over `base` in
+/// `rect`, or (no `base`) rastered anew.
+fn with_tile(prev: &Frame, gen: u64, patch: Option<(u64, PatchRect)>, seed: u32) -> Frame {
+    with_tile_at(prev, (1, 1), gen, patch, seed)
+}
+
+fn with_tile_at(prev: &Frame, at: (i32, i32), gen: u64, patch: Option<(u64, PatchRect)>, seed: u32) -> Frame {
+    let mut t = prev.tiles.clone().unwrap();
+    let u = t.updates.iter_mut().find(|u| (u.key.col, u.key.row) == at).unwrap();
+    let TileData::Pixels(old) = &u.data else { panic!("pixels") };
+    u.data = TileData::Pixels(match patch {
+        Some((_, rect)) => evolve(old, rect, seed),
+        None => base_pixels(seed),
+    });
+    u.gen = gen;
+    u.patch = patch.map(|(base, rect)| Arc::from([PatchStep { base, gen, rect }]));
+    Frame { tiles: Some(t), ..prev.clone() }
+}
+
+const A: PatchRect = (10, 20, 60, 70);
+const B: PatchRect = (100, 100, 130, 140);
+const C: PatchRect = (5, 200, 40, 250);
+
+fn rect_bytes(r: PatchRect) -> usize {
+    (r.2 - r.0) as usize * (r.3 - r.1) as usize * 4
+}
+
+#[test]
+fn patched_tiles_upload_only_the_changed_part_and_match_the_cpu() {
+    let f1 = page(&|_, _| 1);
+    let mut store = TileStore::new();
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut be = soft(chrome(TARGET.0, TARGET.1));
+    // (frame, shown, expected (part uploads, part bytes, whole uploads))
+    let f2 = with_tile(&f1, 2, Some((1, A)), 11);
+    let f3 = with_tile(&f2, 3, Some((2, B)), 12);
+    let f4 = with_tile(&f3, 4, Some((3, C)), 13);
+    let f5 = with_tile(&f4, 5, None, 14);
+    let f6 = with_tile(&f5, 6, Some((5, A)), 15);
+    let union_bc: PatchRect = (5, 100, 130, 250);
+    let steps = [
+        (f1, true, (0u32, 0usize, 12u32)),
+        (f2, true, (1, rect_bytes(A), 0)),
+        // Not shown: the window never drew it.
+        (f3, false, (0, 0, 0)),
+        (f4, true, (1, rect_bytes(union_bc), 0)),
+        (f5, true, (0, 0, 1)),
+        (f6, true, (1, rect_bytes(A), 0)),
+    ];
+    let mut first = true;
+    for (n, (mut f, shown, (parts, bytes, wholes))) in steps.into_iter().enumerate() {
+        store.apply(f.tiles.as_mut().unwrap());
+        if !shown {
+            continue;
+        }
+        let mut cpu = chrome(TARGET.0, TARGET.1);
+        f.present(&mut cpu, AREA, (0.0, 0.0), 1.0);
+        let p = plan(&input(&f, AREA, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+        assert_eq!(p.cpu, None);
+        let s = execute(&mut cache, &p, 1, &mut be).expect("fits");
+        if let Some((x, y, got, want)) = first_diff(&out_canvas(&be), &cpu) {
+            panic!("step {n}: pixel ({x}, {y}): gpu {got:08x}, cpu {want:08x}");
+        }
+        if first {
+            first = false;
+            assert!(s.uploads >= wholes && s.part_uploads == 0, "step {n}: {s:?}");
+            continue;
+        }
+        assert_eq!((s.part_uploads, s.part_bytes), (parts, bytes), "step {n}: {s:?}");
+        assert_eq!(s.uploads, parts + wholes, "step {n}: {s:?}");
+        assert_eq!(s.upload_bytes, bytes + wholes as usize * 256 * 256 * 4, "step {n}: {s:?}");
+    }
+}
+
+fn shown(cache: &mut TileCache, be: &mut Recorder, f: &Frame, epoch: u64) -> FrameStats {
+    let p = plan(&input(f, AREA, (0.0, 0.0), 1.0, TARGET), &SceneConfig::default());
+    execute(cache, &p, epoch, be).expect("fits")
+}
+
+#[test]
+fn the_cache_takes_a_part_only_from_the_generation_the_patch_starts_at() {
+    let f1 = page(&|_, _| 1);
+    let mut cache = TileCache::new(CacheConfig::default());
+    let mut be = Recorder::default();
+    shown(&mut cache, &mut be, &f1, 1);
+    be.rects.clear();
+    // The base matches: a part, at its place in the slot.
+    let f2 = with_tile(&f1, 2, Some((1, A)), 11);
+    let s = shown(&mut cache, &mut be, &f2, 1);
+    assert_eq!((s.uploads, s.part_uploads), (1, 1));
+    assert_eq!((be.rects[0].1, be.rects[0].2, be.rects[0].3, be.rects[0].4), (10, 20, 50, 50));
+    // The patch starts at a generation the slot does not hold: the whole tile.
+    let f3 = with_tile(&f2, 4, Some((3, B)), 12);
+    let s = shown(&mut cache, &mut be, &f3, 1);
+    assert_eq!((s.uploads, s.part_uploads, s.upload_bytes), (1, 0, 256 * 256 * 4));
+    // No patch info: the whole tile.
+    let f4 = with_tile(&f3, 5, None, 13);
+    let s = shown(&mut cache, &mut be, &f4, 1);
+    assert_eq!((s.uploads, s.part_uploads), (1, 0));
+    // A chain that does not end at the generation: the whole tile.
+    let mut f5 = with_tile(&f4, 6, Some((5, C)), 14);
+    f5.tiles.as_mut().unwrap().updates.iter_mut().find(|u| (u.key.col, u.key.row) == (1, 1)).unwrap().patch = Some(Arc::from([PatchStep { base: 5, gen: 9, rect: C }]));
+    let s = shown(&mut cache, &mut be, &f5, 1);
+    assert_eq!((s.uploads, s.part_uploads), (1, 0));
+    // A hostile rectangle: the whole tile.
+    let mut f6 = with_tile(&f5, 7, Some((6, C)), 15);
+    f6.tiles.as_mut().unwrap().updates.iter_mut().find(|u| (u.key.col, u.key.row) == (1, 1)).unwrap().patch = Some(Arc::from([PatchStep { base: 6, gen: 7, rect: (0, 0, 300, 10) }]));
+    let s = shown(&mut cache, &mut be, &f6, 1);
+    assert_eq!((s.uploads, s.part_uploads), (1, 0));
+    // A tab restart (epoch), a dropped tab and a lost context all forget the slot.
+    let f7 = with_tile(&f6, 8, Some((7, A)), 16);
+    let s = shown(&mut cache, &mut be, &f7, 2);
+    assert_eq!(s.part_uploads, 0, "a new epoch");
+    assert!(s.uploads >= 12);
+    let f8 = with_tile(&f7, 9, Some((8, A)), 17);
+    cache.invalidate_tab(7);
+    let s = shown(&mut cache, &mut be, &f8, 2);
+    assert_eq!(s.part_uploads, 0, "a dropped tab");
+    let f9 = with_tile(&f8, 10, Some((9, A)), 18);
+    cache.invalidate_all();
+    let s = shown(&mut cache, &mut be, &f9, 2);
+    assert_eq!(s.part_uploads, 0, "a lost context");
+    // And right after, the patch is used again.
+    let f10 = with_tile(&f9, 11, Some((10, B)), 19);
+    let s = shown(&mut cache, &mut be, &f10, 2);
+    assert_eq!((s.uploads, s.part_uploads, s.part_bytes), (1, 1, rect_bytes(B)));
+    assert_eq!(cache.stats.part_uploads, 2);
+}
+
+#[test]
+fn an_evicted_tile_is_uploaded_whole_whatever_its_patch_says() {
+    let f1 = page(&|_, _| 1);
+    let cfg = CacheConfig { capacity_slots: 12, prefetch_per_frame: 0 };
+    let mut cache = TileCache::new(cfg);
+    let mut be = Recorder::default();
+    shown(&mut cache, &mut be, &f1, 1);
+    // Scroll far away so (1, 1) is evicted, then come back with a patched tile.
+    let p = plan(&input(&f1, AREA, (0.0, 2100.0), 1.0, TARGET), &SceneConfig::default());
+    execute(&mut cache, &p, 1, &mut be).unwrap();
+    let f2 = with_tile(&f1, 2, Some((1, A)), 11);
+    let s = shown(&mut cache, &mut be, &f2, 1);
+    assert_eq!(s.part_uploads, 0);
+    assert!(s.uploads >= 12);
+}
+
+/// A small square that moves over a page the compositor cannot animate (the
+/// page repaints it): its damage is a small part of up to four tiles. The
+/// bytes that go up per frame with the changed parts, and without (a whole
+/// tile each time).
+#[test]
+fn a_small_animated_square_uploads_a_fraction_of_the_tiles() {
+    const SIDE: i32 = 48;
+    let run = |parts: bool| -> (u64, u64) {
+        let mut cache = TileCache::new(CacheConfig::default());
+        let mut be = Recorder::default();
+        let mut store = TileStore::new();
+        let mut f = page(&|_, _| 1);
+        let mut gens = std::collections::HashMap::new();
+        store.apply(f.tiles.as_mut().unwrap());
+        shown(&mut cache, &mut be, &f, 1);
+        let (mut bytes, mut frames) = (0u64, 0u64);
+        let at = |n: i32| (200 + n * 5 % 120, 200 + n * 3 % 120);
+        for n in 1..=60 {
+            let ((ox, oy), (nx, ny)) = (at(n - 1), at(n));
+            // Page px damaged: both positions of the square.
+            let dmg = (ox.min(nx), oy.min(ny), ox.max(nx) + SIDE, oy.max(ny) + SIDE);
+            let mut g = f.clone();
+            for (c, r) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x0, y0) = ((dmg.0 - c * 256).max(0), (dmg.1 - r * 256).max(0));
+                let (x1, y1) = ((dmg.2 - c * 256).min(256), (dmg.3 - r * 256).min(256));
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                let gen = gens.entry((c, r)).or_insert(1u64);
+                let base = *gen;
+                *gen += 1;
+                g = with_tile_at(&g, (c, r), *gen, Some((base, (x0 as u16, y0 as u16, x1 as u16, y1 as u16))), n as u32 * 10 + (c + 2 * r) as u32);
+            }
+            f = g;
+            let mut sent = f.clone();
+            store.apply(sent.tiles.as_mut().unwrap());
+            if !parts {
+                for u in &mut sent.tiles.as_mut().unwrap().updates {
+                    u.patch = None;
+                }
+            }
+            let s = shown(&mut cache, &mut be, &sent, 1);
+            bytes += s.upload_bytes as u64;
+            frames += 1;
+        }
+        (bytes, frames)
+    };
+    let (whole, frames) = run(false);
+    let (part, _) = run(true);
+    eprintln!("small square: {frames} frames, {} KiB per frame uploaded as whole tiles, {} KiB per frame with the changed parts", whole / 1024 / frames, part / 1024 / frames);
+    assert!(part * 5 < whole, "{part} against {whole}");
+
+}

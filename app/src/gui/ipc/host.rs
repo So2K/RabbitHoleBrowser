@@ -4627,7 +4627,7 @@ pub(crate) mod tests {
         use super::super::tile_pool::GRANT_BYTES;
         use crate::gui::content::TileKey;
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
-        let tile = |c, gen, data| WireTile { key: key(c), gen, data };
+        let tile = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
         let (cfg, _jar) = cfg_with_jar();
         let (process, end) = rig(&["https://a.test"], false, &cfg);
         let (tab_sink, rx) = sink();
@@ -4727,7 +4727,7 @@ pub(crate) mod tests {
         use super::super::tile_pool::GRANT_BYTES;
         use crate::gui::content::{TileData, TileKey};
         let key = |c| TileKey { layer: 0, col: c, row: 0 };
-        let tile = |c, gen, data| WireTile { key: key(c), gen, data };
+        let tile = |c, gen, data| WireTile { key: key(c), gen, data, patch: None };
         let (cfg, _jar) = cfg_with_jar();
         let (process, end) = rig(&["https://a.test"], false, &cfg);
         let (tab_sink, rx) = sink();

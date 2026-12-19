@@ -105,6 +105,8 @@ impl Gpu {
         let st = execute(&mut sc.cache, &job.plan, job.epoch, &mut pass).map_err(|e| format!("tile cache: {e:?}"))?;
         scrollstats::add(Stat::UiGpuUploads, st.uploads as u64);
         scrollstats::add(Stat::UiGpuUpBytes, st.upload_bytes as u64);
+        scrollstats::add(Stat::UiGpuPartUp, st.part_uploads as u64);
+        scrollstats::add(Stat::UiGpuPartBytes, st.part_bytes as u64);
         scrollstats::add(Stat::UiGpuDraws, st.draws as u64);
         scrollstats::add(Stat::UiGpuBinds, st.binds as u64);
         scrollstats::count(Stat::UiGpuFrames);

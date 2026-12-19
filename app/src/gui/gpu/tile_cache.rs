@@ -12,6 +12,7 @@
 
 use super::scene::{Needed, TabId, TexKey};
 use super::sprites;
+use crate::gui::content::tiles::{patch_since, PatchStep};
 use crate::gui::content::TileBuf;
 use rabbithole_engine::layout::paint::PageLayer;
 use std::collections::HashMap;
@@ -57,21 +58,29 @@ pub enum UploadSrc {
     Owned(Arc<Vec<u32>>),
 }
 
-/// Write `w` x `h` pixels at the top-left of `slot`.
+/// Write `w` x `h` pixels at (`x`, `y`) of `slot` (the top-left corner unless
+/// only a changed part of a tile goes up; the source is the whole tile then).
 #[derive(Clone)]
 pub struct Upload {
     pub slot: u32,
+    pub x: u32,
+    pub y: u32,
     pub w: u32,
     pub h: u32,
     pub src: UploadSrc,
 }
 
 impl Upload {
+    /// Only a part of the texture.
+    pub fn is_part(&self) -> bool {
+        self.x != 0 || self.y != 0 || (matches!(self.src, UploadSrc::Tile(_)) && (self.w, self.h) != (256, 256))
+    }
+
     /// The pixels from the first one of the rectangle on, and the distance
     /// between rows in pixels.
     pub fn pixels(&self) -> (&[u32], usize) {
         match &self.src {
-            UploadSrc::Tile(b) => (b.as_slice(), 256),
+            UploadSrc::Tile(b) => (b.as_slice().get(self.y as usize * 256 + self.x as usize..).unwrap_or(&[]), 256),
             UploadSrc::Owned(v) => (&v[..], self.w as usize),
             UploadSrc::Piece { layer, band, x, y } => match layer.band_list().get(*band as usize) {
                 Some((_, b)) => {
@@ -86,6 +95,11 @@ impl Upload {
     pub fn bytes(&self) -> usize {
         self.w as usize * self.h as usize * 4
     }
+}
+
+/// How many of `uploads` are parts of a texture, and their bytes.
+pub fn part_totals(uploads: &[Upload]) -> (u32, usize) {
+    uploads.iter().filter(|u| u.is_part()).fold((0, 0), |(n, b), u| (n + 1, b + u.bytes()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +139,9 @@ impl SyncResult {
 pub struct CacheStats {
     pub uploads: u64,
     pub upload_bytes: u64,
+    /// Of those, the uploads (and bytes) of a changed part of a tile.
+    pub part_uploads: u64,
+    pub part_bytes: u64,
     pub evictions: u64,
     pub full: u64,
 }
@@ -149,6 +166,8 @@ struct Want {
     src: UploadSrc,
     /// Index into `Needed::inks` for an animated cell.
     ink: usize,
+    /// For a tile: the patches that led to this generation.
+    patch: Option<Arc<[PatchStep]>>,
 }
 
 impl TileCache {
@@ -229,23 +248,23 @@ impl TileCache {
         let mut wants: Vec<Want> = Vec::with_capacity(needed.tiles.len() + needed.pieces.len() + needed.sprites.len());
         for t in &needed.tiles {
             let ptr = t.buf.as_slice().as_ptr() as usize;
-            wants.push(Want { key: TexKey::Tile { tab: needed.tab, key: t.key }, version: Version::Tile { gen: t.gen, ptr }, visible: t.visible, size: (256, 256), src: UploadSrc::Tile(t.buf.clone()), ink: usize::MAX });
+            wants.push(Want { key: TexKey::Tile { tab: needed.tab, key: t.key }, version: Version::Tile { gen: t.gen, ptr }, visible: t.visible, size: (256, 256), src: UploadSrc::Tile(t.buf.clone()), ink: usize::MAX, patch: t.patch.clone() });
         }
         for p in &needed.pieces {
             let Some(layer) = needed.layers.get(p.layer) else { continue };
             let addr = Arc::as_ptr(layer) as usize;
             let key = TexKey::Piece { layer: addr, band: p.band, col: p.col, row: p.row };
             let src = UploadSrc::Piece { layer: layer.clone(), band: p.band, x: p.col as u32 * 256, y: p.row as u32 * 256 };
-            wants.push(Want { key, version: Version::Fixed, visible: true, size: (p.w as u32, p.h as u32), src, ink: usize::MAX });
+            wants.push(Want { key, version: Version::Fixed, visible: true, size: (p.w as u32, p.h as u32), src, ink: usize::MAX, patch: None });
         }
         for s in &needed.sprites {
             let key = TexKey::Sprite(s.key);
             let (w, h) = s.key.size();
             // Rendered only when it must be uploaded (below).
-            wants.push(Want { key, version: Version::Fixed, visible: true, size: (w, h), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: usize::MAX });
+            wants.push(Want { key, version: Version::Fixed, visible: true, size: (w, h), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: usize::MAX, patch: None });
         }
         for c in &needed.cells {
-            wants.push(Want { key: c.key, version: Version::Fixed, visible: true, size: (256, 256), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: c.ink });
+            wants.push(Want { key: c.key, version: Version::Fixed, visible: true, size: (256, 256), src: UploadSrc::Owned(Arc::new(Vec::new())), ink: c.ink, patch: None });
         }
         // What is already there is in use this frame (pinned against eviction).
         let mut stale: Vec<usize> = Vec::new();
@@ -274,9 +293,17 @@ impl TileCache {
         // Visible first, then the ones ahead.
         missing.sort_by_key(|&i| !wants[i].visible);
         let mut victims: Option<Vec<(u64, TexKey)>> = None;
-        let mut jobs: Vec<(usize, u32)> = Vec::new();
+        let mut jobs: Vec<(usize, u32, Option<(u32, u32, u32, u32)>)> = Vec::new();
         for &i in &stale {
-            jobs.push((i, self.entries[&wants[i].key].slot));
+            let e = &self.entries[&wants[i].key];
+            // The slot holds the generation the patches start from: only the
+            // changed part goes up. (The memory may differ: the generation is
+            // what says the texture holds the tile as it was then.)
+            let part = match (e.version, wants[i].version, &wants[i].patch) {
+                (Version::Tile { gen: held, .. }, Version::Tile { gen, .. }, Some(chain)) => patch_since(chain, held, gen).map(|r| (r.0 as u32, r.1 as u32, (r.2 - r.0) as u32, (r.3 - r.1) as u32)),
+                _ => None,
+            };
+            jobs.push((i, e.slot, part));
         }
         for &i in &missing {
             if !wants[i].visible {
@@ -297,10 +324,10 @@ impl TileCache {
                     continue;
                 }
             };
-            jobs.push((i, slot));
+            jobs.push((i, slot, None));
         }
-        jobs.sort_by_key(|&(i, _)| !wants[i].visible);
-        for (i, slot) in jobs {
+        jobs.sort_by_key(|&(i, _, _)| !wants[i].visible);
+        for (i, slot, part) in jobs {
             let w = &mut wants[i];
             let src = match w.key {
                 TexKey::Sprite(k) => UploadSrc::Owned(Arc::new(sprites::render(k))),
@@ -316,8 +343,12 @@ impl TileCache {
                 }
             }
             self.entries.insert(w.key, Entry { slot, version: w.version, last_used: now });
-            result.uploads.push(Upload { slot, w: w.size.0, h: w.size.1, src });
+            let (x, y, uw, uh) = part.unwrap_or((0, 0, w.size.0, w.size.1));
+            result.uploads.push(Upload { slot, x, y, w: uw, h: uh, src });
         }
+        let (parts, part_bytes) = part_totals(&result.uploads);
+        self.stats.part_uploads += parts as u64;
+        self.stats.part_bytes += part_bytes as u64;
         self.stats.uploads += result.uploads.len() as u64;
         self.stats.upload_bytes += result.bytes() as u64;
         self.stats.evictions += result.evicted as u64;
