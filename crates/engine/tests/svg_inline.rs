@@ -86,3 +86,55 @@ fn present_leaves_far_svgs_for_later() {
     e.present(&mut p);
     assert_eq!(p.incr.svg_rasters, 2);
 }
+
+#[test]
+fn animated_svg_content_updates_pixels_and_hit_testing_without_rebuilding_the_page() {
+    use std::time::Duration;
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>svg{{display:block}}rect{{animation:move 20s linear infinite}}\
+        @keyframes move{{0%,10%{{transform:translateX(1px)}}40%,to{{transform:translateX(101px)}}}}</style>\
+        <svg id=s width=250 height=60><rect id=r width=40 height=40 fill=red /></svg>"));
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 20, 20), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).id"), "r");
+    let before = p.incr.stats.clone();
+    e.start -= Duration::from_secs(10);
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 120, 20), (255, 0, 0));
+    assert_ne!(rgb(&e, &p, 20, 20), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(120,20).id"), "r");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).id"), "s");
+    if std::env::var("RH_NO_PAINT_PATCH").as_deref() != Ok("1") {
+        assert_eq!(before.layout_full, p.incr.stats.layout_full);
+        assert_eq!(before.layout_incremental, p.incr.stats.layout_incremental);
+        assert_eq!(before.display_lists, p.incr.stats.display_lists);
+    }
+}
+
+#[test]
+fn deferred_svg_animation_draws_the_latest_frame_once_it_enters_the_painted_area() {
+    use std::time::Duration;
+    use rabbithole_engine::gfx::Rect;
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>svg{{display:block}}g{{animation:move 20s linear infinite}}\
+        @keyframes move{{from{{transform:translateX(1px)}}35%,to{{transform:translateX(101px)}}}}</style>\
+        <div style='height:3000px'></div><svg width=250 height=60><g><rect width=40 height=40 fill=red /></g></svg>"));
+    p.incr.present_area = Some(Rect::new(0.0, 0.0, 400.0, 300.0));
+    e.tick(&mut p);
+    for _ in 0..5 {
+        e.start -= Duration::from_secs(2);
+        e.tick(&mut p);
+        e.present(&mut p);
+    }
+    assert_eq!(p.incr.svg_rasters, 0);
+    p.incr.present_area = Some(Rect::new(0.0, 2900.0, 400.0, 300.0));
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, 1);
+    let mut c = rabbithole_engine::gfx::Canvas::new(400, 300);
+    e.render(&p, &mut c, 0.0, 2900.0);
+    let row = &c.data[120 * 400..121 * 400];
+    assert_ne!(row[230], row[120], "painted at {:?}", row.iter().position(|v| *v != row[230]));
+    assert_eq!(row[20], row[230]);
+}
