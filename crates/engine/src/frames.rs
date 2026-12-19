@@ -1493,7 +1493,7 @@ impl Engine {
                 let viewport = Viewport { width: c.size.0.max(1.0), height: c.size.1.max(1.0) };
                 let visibility_changed = p.frame_hidden != hidden;
                 let resized = size.is_some() && p.viewport != viewport;
-                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed {
+                if p.script.dom_dirty || p.incr.fonts_changed(&p.fonts) || resized || visibility_changed || p.incr.dpr_differs(self.device_pixel_ratio) {
                     p.script.dom_dirty = false;
                     if resized {
                         p.viewport = viewport;

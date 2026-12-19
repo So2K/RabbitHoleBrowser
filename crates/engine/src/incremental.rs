@@ -252,6 +252,11 @@ impl IncrementalState {
         std::mem::replace(&mut self.dpr_seen, Some(dpr)) != Some(dpr)
     }
 
+    /// Was the page last styled at another device pixel ratio than `dpr`?
+    pub(crate) fn dpr_differs(&self, dpr: f32) -> bool {
+        matches!(self.dpr_seen, Some(seen) if seen != dpr)
+    }
+
     /// `node`'s computed style was replaced outside the style engine (an
     /// animation overlay): rebuild its box.
     pub(crate) fn style_patched(&mut self, node: NodeId) {
@@ -442,7 +447,7 @@ impl Engine {
         }
         // (The dynamic state may differ from the last flush: a recomputed
         // part of the chain is matched against the current one.)
-        if !se.env_matches(&page_media_env(page, self.scripting)) || se.has_pending(&page.doc) {
+        if !se.env_matches(&page_media_env(page, self.scripting, self.device_pixel_ratio)) || se.has_pending(&page.doc) {
             return None;
         }
         // Entries scanned by an earlier call since the last flush are not
@@ -627,7 +632,7 @@ impl Engine {
             }
             self.queue_link_events(page);
         }
-        let env = page_media_env(page, self.scripting);
+        let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
         if (sheets_changed || page.incr.style.is_none()) && self.load_color_profiles(page, &env) {
             if page.incr.style.is_some() {
                 page.incr.stats.engine_drops_color += 1;
@@ -1848,7 +1853,7 @@ impl Engine {
     /// display list with a from-scratch computation. Flushes first.
     pub fn check_incremental(&self, page: &mut Page) -> Result<(), String> {
         self.flush_display_list(page);
-        let env = page_media_env(page, self.scripting);
+        let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
         let base_str = page.base_url.to_string();
         let opts = StyleOptions {
             state: &page.state,

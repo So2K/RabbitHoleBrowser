@@ -555,8 +555,8 @@
     get offsetTop() { return 0; }
     get pageLeft() { return g.scrollX; }
     get pageTop() { return g.scrollY; }
-    get width() { return g.innerWidth; }
-    get height() { return g.innerHeight; }
+    get width() { return N.viewportWidth(); }
+    get height() { return N.viewportHeight(); }
     get scale() { return 1; }
   }
   tag(VisualViewport, 'VisualViewport');
@@ -601,13 +601,17 @@
       return m;
     });
     if (g.MediaQueryListEvent) Object.defineProperty(g.MediaQueryListEvent, 'length', { value: 1, configurable: true });
-    g.addEventListener('resize', () => {
+    const recheck = () => {
       for (let i = live.length - 1; i >= 0; i--) {
         const m = live[i];
         const now = m.matches;
         if (now !== m[S].last) { m[S].last = now; m.dispatchEvent(new g.MediaQueryListEvent('change', { media: m.media, matches: now })); }
       }
-    });
+    };
+    g.addEventListener('resize', recheck);
+    // The embedder fires this when only the device pixel ratio changed
+    // (zoom, a display change): lists re-evaluate, but no `resize` happens.
+    g.addEventListener('rh-mediachange', recheck);
   }
 
   // ------------------------------------------------------------ BarProp etc.

@@ -192,9 +192,16 @@ fn ticks_with_the_compositor_send_properties_and_no_tiles() {
     // Wait for the first frame with the animated layer, then watch.
     let first = wait_for(&t.rx, t.tab, Duration::from_secs(60), |m| matches!(m, FromContent::Frame(f) if !animated_layers(f).is_empty())).map(|(_, m)| m);
     let Some(FromContent::Frame(first)) = first else { panic!("no frame with an animated layer") };
-    // (Let the page settle: fonts and background tiles make a few frames.)
-    let settle = t.collect(Duration::from_millis(1500));
-    let first = settle.iter().rev().find_map(|m| if let FromContent::Frame(f) = m { Some(f.clone()) } else { None }).unwrap_or(first);
+    // (Let the page settle: fonts and background tiles make a few frames. On a
+    // slow machine that takes longer, so wait for half a second without one.)
+    let mut first = first;
+    for _ in 0..30 {
+        let settle = t.collect(Duration::from_millis(500));
+        match settle.iter().rev().find_map(|m| if let FromContent::Frame(f) = m { Some(f.clone()) } else { None }) {
+            Some(f) => first = f,
+            None => break,
+        }
+    }
     let seq = first.seq;
     let before = stats(t.tab);
     let got = t.collect(Duration::from_millis(1800));

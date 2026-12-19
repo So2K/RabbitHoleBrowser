@@ -1243,6 +1243,8 @@ pub struct StyleEngine {
     /// Last `:has()` results per subject (see `HasRule`).
     has_cache: HashMap<(NodeId, u32), bool>,
     env: MediaEnv,
+    /// The device pixel ratio the media rules were evaluated at.
+    dpr: f32,
     /// Custom properties per element (inherited by children).
     vars: Vec<Option<Rc<Vars>>>,
     /// Pseudo-elements with custom properties other than the element's.
@@ -1345,6 +1347,7 @@ impl StyleEngine {
             inval,
             has_cache: HashMap::new(),
             env: *env,
+            dpr: rabbithole_css::media::device_pixel_ratio(),
             vars: Vec::new(),
             pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
@@ -1375,9 +1378,10 @@ impl StyleEngine {
         }
     }
 
-    /// Does this engine match the given media environment?
+    /// Does this engine match the given media environment (and the current
+    /// device pixel ratio)?
     pub fn env_matches(&self, env: &MediaEnv) -> bool {
-        env_eq(&self.env, env)
+        env_eq(&self.env, env) && self.dpr == rabbithole_css::media::device_pixel_ratio()
     }
 
     /// Dynamic state the current styles were computed with.

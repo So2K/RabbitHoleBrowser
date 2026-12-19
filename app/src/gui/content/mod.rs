@@ -67,6 +67,9 @@ pub struct ViewSize {
     /// Page area in device pixels.
     pub width: u32,
     pub height: u32,
+    /// The whole display in device pixels, when the embedder knows it
+    /// (`screen.width`, `device-width`); `None` = the page area stands for it.
+    pub screen: Option<(u32, u32)>,
 }
 
 impl ViewSize {
@@ -74,7 +77,18 @@ impl ViewSize {
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let (width, height) = (width.max(1), height.max(1));
-        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, scale, width, height }
+        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, scale, width, height, screen: None }
+    }
+
+    /// The same view on a display of `width × height` device pixels.
+    pub fn with_screen(mut self, width: u32, height: u32) -> ViewSize {
+        self.screen = (width > 0 && height > 0).then_some((width, height));
+        self
+    }
+
+    /// The display in CSS pixels, rounded up as Chrome reports it.
+    pub fn screen_css(&self) -> Option<(f32, f32)> {
+        self.screen.map(|(w, h)| ((w as f32 / self.scale - 1e-3).ceil().max(1.0), (h as f32 / self.scale - 1e-3).ceil().max(1.0)))
     }
 }
 

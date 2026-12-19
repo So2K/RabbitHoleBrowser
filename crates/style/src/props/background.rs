@@ -409,13 +409,43 @@ fn solid_image(col: Color) -> BackgroundImage {
     BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
 }
 
+/// Chooses among `image-set()` candidates like browsers do: the smallest
+/// resolution that is at least the display's device pixel ratio, else the
+/// densest one. (One rule for every property that takes `image-set()`.)
+struct ImageSetPicker<T> {
+    dpr: f32,
+    best: Option<(f32, T)>,
+    fallback: Option<(f32, T)>,
+}
+
+impl<T> ImageSetPicker<T> {
+    fn new() -> Self {
+        ImageSetPicker { dpr: rabbithole_css::media::device_pixel_ratio(), best: None, fallback: None }
+    }
+
+    fn add(&mut self, res: f32, item: T) {
+        if res + 1e-3 >= self.dpr {
+            if self.best.as_ref().map(|(r, _)| res < *r).unwrap_or(true) {
+                self.best = Some((res, item));
+            }
+        } else if self.fallback.as_ref().map(|(r, _)| res > *r).unwrap_or(true) {
+            self.fallback = Some((res, item));
+        }
+    }
+
+    /// The chosen candidate with its resolution.
+    fn choose(self) -> Option<(f32, T)> {
+        self.best.or(self.fallback)
+    }
+}
+
 /// `image-set()` as an image: candidates are URLs, strings or gradients
 /// with an optional resolution (`<number>x`, `dppx`, `dpi`, `dpcm`) and
 /// `type()`. A negative or zero resolution invalidates the whole value.
-/// The 1x (smallest resolution ≥ 1, else densest) supported candidate wins.
+/// The supported candidate for the display's device pixel ratio wins (see
+/// [`ImageSetPicker`]).
 fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
-    let mut best: Option<(f32, BackgroundImage)> = None;
-    let mut fallback: Option<(f32, BackgroundImage)> = None;
+    let mut picker = ImageSetPicker::new();
     for arg in super::fn_args(c) {
         let mut image = None;
         let mut res = None;
@@ -472,16 +502,9 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
         if !supported {
             continue;
         }
-        let res = res.unwrap_or(1.0);
-        if res + 1e-3 >= 1.0 {
-            if best.as_ref().map(|(r, _)| res < *r).unwrap_or(true) {
-                best = Some((res, image));
-            }
-        } else if fallback.as_ref().map(|(r, _)| res > *r).unwrap_or(true) {
-            fallback = Some((res, image));
-        }
+        picker.add(res.unwrap_or(1.0), image);
     }
-    Some(match best.or(fallback) {
+    Some(match picker.choose() {
         Some((r, BackgroundImage::Url(u))) if (r - 1.0).abs() > 1e-6 => BackgroundImage::ScaledUrl(u, r),
         Some((_, i)) => i,
         None => BackgroundImage::None,
@@ -489,10 +512,9 @@ fn parse_image_set_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<
 }
 
 /// `image-set()`: drop candidates whose `type()` we cannot decode, then
-/// take the 1x one (the smallest resolution >= 1, else the densest).
+/// take the one for the display (see [`ImageSetPicker`]).
 pub fn parse_image_set(c: &[Token], ctx: &ApplyCtx) -> Option<String> {
-    let mut best: Option<(f32, String)> = None;
-    let mut fallback: Option<(f32, String)> = None;
+    let mut picker = ImageSetPicker::new();
     for arg in super::fn_args(c) {
         let mut url = None;
         let mut res = 1.0f32;
@@ -519,15 +541,9 @@ pub fn parse_image_set(c: &[Token], ctx: &ApplyCtx) -> Option<String> {
         if !supported {
             continue;
         }
-        if res + 1e-3 >= 1.0 {
-            if best.as_ref().map(|(r, _)| res < *r).unwrap_or(true) {
-                best = Some((res, u));
-            }
-        } else if fallback.as_ref().map(|(r, _)| res > *r).unwrap_or(true) {
-            fallback = Some((res, u));
-        }
+        picker.add(res, u);
     }
-    best.or(fallback).map(|(_, u)| ctx.url(&u))
+    picker.choose().map(|(_, u)| ctx.url(&u))
 }
 
 fn parse_size(comps: &[&[Token]], ctx: &LengthContext) -> Option<BackgroundSize> {

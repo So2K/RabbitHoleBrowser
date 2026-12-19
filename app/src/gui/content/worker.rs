@@ -514,6 +514,7 @@ impl Worker {
             eprintln!("RabbitHole tab Cache Storage: {error}");
         }
         engine.set_device_pixel_ratio(config.view.scale);
+        engine.set_screen_size(config.view.screen_css());
         let view = config.view;
         // A batch of tiles rastered in the background asks for a paint when it is done.
         let mut tiles = tiled::TiledBase::new();
@@ -1980,9 +1981,13 @@ impl Worker {
             page.layout.near_scrollports(&page.doc, node, visible, 0.0)
         });
         let scale_changed = (view.scale - self.view.scale).abs() > 1e-4;
+        let screen_changed = view.screen_css() != self.view.screen_css();
         self.view = view;
         if scale_changed {
             self.engine.set_device_pixel_ratio(view.scale);
+        }
+        if screen_changed {
+            self.engine.set_screen_size(view.screen_css());
         }
         let Some(page) = self.page.as_mut() else { return };
         let resized = page.viewport != view.viewport;
@@ -1994,6 +1999,9 @@ impl Worker {
         self.dirty = true;
         if resized {
             self.dispatch_window("resize");
+        } else if scale_changed || screen_changed {
+            // No `resize`, but media queries depend on the ratio and the screen.
+            self.dispatch_window("rh-mediachange");
         }
         let (x, y) = self.scroll;
         self.set_scroll(x, y);
