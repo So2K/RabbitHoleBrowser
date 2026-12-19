@@ -619,3 +619,117 @@ fn an_old_file_read_cannot_signal_end_of_input_after_a_seek() {
     assert!(!player.status().seeking);
     assert_eq!(player.status().seek_serial, 1);
 }
+
+#[test]
+fn silent_file_does_not_spend_its_duration_waiting_for_headers() {
+    use crate::source::{ByteFetcher, FetchStream};
+    struct Pending(Mutex<std::sync::mpsc::Receiver<()>>);
+    impl ByteFetcher for Pending {
+        fn open(&self, _: &str, _: u64) -> Result<FetchStream, String> {
+            self.0.lock().unwrap().recv().map_err(|e| e.to_string())?;
+            let data = include_bytes!("../../tests/fixtures/red-av1.webm");
+            Ok(FetchStream {
+                reader: Box::new(std::io::Cursor::new(data.as_slice())),
+                total: Some(data.len() as u64),
+                offset: 0,
+                content_type: "video/webm".into(),
+            })
+        }
+    }
+
+    null_env();
+    let (release, rx) = std::sync::mpsc::channel();
+    let fetcher = Arc::new(Pending(Mutex::new(rx)));
+    let p = Player::for_element(PlayerSource::Url { url: "https://example.test/clip.webm".into(), fetcher }, true);
+    p.play();
+    // Simulate time passing while the response is unavailable.
+    p.shared.ctl().wall_at -= Duration::from_secs(2);
+    let waited = p.status().time;
+    p.pause();
+    release.send(()).unwrap();
+    assert_eq!(waited, 0.0);
+    let st = wait_for(&p, 10.0, "paused picture after download", |s| s.error.is_some() || p.video_reader().current().is_some());
+    assert!(st.has_video && !st.has_audio && st.error.is_none(), "{st:?}");
+    assert_eq!(st.time, 0.0);
+    assert_eq!(p.video_reader().current().unwrap().1.pts, 0.0);
+    p.play();
+    wait_for(&p, 10.0, "silent video clock", |s| s.time > 0.0);
+}
+
+#[test]
+fn a_delayed_picture_cannot_start_the_clock_of_a_new_seek() {
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Ready;
+    p.play();
+    p.seek(3.0);
+    let old = shared.seek_gen.load(Ordering::SeqCst);
+    p.seek(1.0);
+    shared.ctl().wall_at -= Duration::from_secs(2);
+    shared.start_file_clock(old);
+    end_playback(&shared, 2.0);
+    assert_eq!(shared.time(), 1.0);
+    assert!(shared.ctl().playing);
+    assert!(!p.status().ended);
+
+    p.pause();
+    shared.start_file_clock(shared.seek_gen.load(Ordering::SeqCst));
+    assert_eq!(shared.time(), 1.0);
+    p.play();
+    shared.ctl().wall_at -= Duration::from_secs(1);
+    assert!(shared.time() >= 2.0);
+}
+
+#[test]
+fn file_seek_waits_for_both_tracks_in_either_order() {
+    null_env();
+    for audio_first in [false, true] {
+        let shared = Arc::new(Shared::new());
+        let p = Player { shared: shared.clone() };
+        shared.ctl().file_video = FileVideo::Ready;
+        shared.ctl().audio_clock = true;
+        p.seek(3.0);
+        shared.ctl().seek.take();
+        let gen = shared.seek_gen.load(Ordering::SeqCst);
+        let mut pushed = false;
+        for audio in [audio_first, !audio_first] {
+            if audio {
+                let pcm = Pcm { rate: 48000, channels: 1, samples: vec![0.0; 480] };
+                push_file_pcm(&shared, gen, 3.0, pcm, 3.0, &mut pushed);
+            } else {
+                shared.start_file_clock(gen);
+            }
+            assert_eq!(p.status().seeking, audio == audio_first);
+        }
+        assert_eq!(p.status().seek_serial, 1);
+    }
+}
+
+#[test]
+fn leading_audio_can_unblock_a_file_while_the_decoder_needs_more_packets() {
+    struct NoPictures;
+    impl crate::video::VideoDecoder for NoPictures {
+        fn flush(&mut self) {}
+        fn decode(&mut self, _: &[u8], _: f64) -> Vec<VideoFrame> { Vec::new() }
+    }
+
+    null_env();
+    let shared = Arc::new(Shared::new());
+    let p = Player { shared: shared.clone() };
+    shared.ctl().file_video = FileVideo::Waiting;
+    shared.ctl().audio_clock = true;
+    p.play();
+    let pcm = Pcm { rate: 8000, channels: 1, samples: vec![0.0; 16000] };
+    let mut pushed = false;
+    push_file_pcm(&shared, 0, 0.0, pcm, 0.0, &mut pushed);
+    assert!(pushed && shared.sink.buffered_secs() > AHEAD);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        run_video(&shared, rx, None, Box::new(NoPictures), (String::new(), Vec::new()));
+    });
+    wait_for(&p, 10.0, "leading audio", |s| s.time > 0.0);
+    drop(tx);
+    worker.join().unwrap();
+}

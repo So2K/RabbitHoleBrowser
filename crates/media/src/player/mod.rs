@@ -96,7 +96,17 @@ impl Default for Status {
     }
 }
 
+/// Only direct files need to wait for the first decodable picture. A URL
+/// may still be fetching headers, or the decoder processing a long preroll.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileVideo {
+    Independent, // MSE or no video decoder
+    Waiting,
+    Ready,
+}
+
 struct Control {
+    file_video: FileVideo,
     playing: bool,
     rate: f64,
     seek: Option<f64>,
@@ -204,7 +214,7 @@ impl Shared {
     fn new() -> Self {
         Self {
             status: Mutex::new(Status::default()),
-            ctl: Mutex::new(Control { playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
+            ctl: Mutex::new(Control { file_video: FileVideo::Independent, playing: false, rate: 1.0, seek: None, wall_time: 0.0, wall_at: Instant::now(), audio_clock: false }),
             cv: Condvar::new(),
             sink: AudioSink::new(),
             stop: AtomicBool::new(false),
@@ -244,10 +254,33 @@ impl Shared {
         self.wake();
     }
 
+    /// Seeking a direct video completes once both the reader and the
+    /// decoder have reached this generation, whichever finishes last.
+    fn finish_file_seek(&self, c: &Control) {
+        if c.file_video != FileVideo::Waiting && self.status().seeking {
+            finish_seek(self);
+        }
+    }
+
+    fn start_file_clock(&self, gen: u64) {
+        let mut c = self.ctl();
+        if c.file_video != FileVideo::Waiting || self.seek_gen.load(Ordering::SeqCst) != gen || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        c.file_video = FileVideo::Ready;
+        if c.seek.is_none() && (!c.audio_clock || self.sink.buffered_secs() > 0.0 || self.sink.drained()) {
+            self.finish_file_seek(&c);
+        }
+        c.wall_at = Instant::now();
+        self.sink.set_playing(c.playing);
+    }
+
     /// The media clock.
     fn time(&self) -> f64 {
         let c = self.ctl();
-        if c.audio_clock {
+        if c.file_video == FileVideo::Waiting {
+            c.wall_time
+        } else if c.audio_clock {
             self.sink.clock()
         } else if c.playing {
             c.wall_time + c.wall_at.elapsed().as_secs_f64() * c.rate
@@ -271,6 +304,9 @@ impl Player {
     /// with an unsupported picture track should try its next source.
     pub fn for_element(source: PlayerSource, video_element: bool) -> Player {
         let shared = Arc::new(Shared::new());
+        if !matches!(&source, PlayerSource::Mse(_)) {
+            shared.ctl().file_video = FileVideo::Waiting;
+        }
         let s2 = shared.clone();
         // The tab a browser-side decoder is bound to (isolated Android renderer).
         #[cfg(target_os = "android")]
@@ -331,8 +367,8 @@ impl Player {
             c.playing = true;
             c.wall_at = Instant::now();
         }
+        self.shared.sink.set_playing(c.file_video != FileVideo::Waiting);
         drop(c);
-        self.shared.sink.set_playing(true);
         self.shared.status().ended = false;
         self.shared.cv.notify_all();
     }
@@ -345,7 +381,6 @@ impl Player {
             c.wall_time = now;
             c.wall_at = Instant::now();
         }
-        drop(c);
         self.shared.sink.set_playing(false);
     }
 
@@ -356,6 +391,10 @@ impl Player {
         {
             let mut c = self.shared.ctl();
             c.seek = Some(t);
+            if c.file_video != FileVideo::Independent {
+                c.file_video = FileVideo::Waiting;
+                self.shared.sink.set_playing(false);
+            }
             c.wall_time = t;
             c.wall_at = Instant::now();
             // The target and its generation must become visible together.
@@ -480,15 +519,13 @@ fn push_file_pcm(shared: &Shared, gen: u64, pts: f64, pcm: Pcm, from: f64, pushe
     // Decode without the control lock, but serialize enqueue with seek's
     // flush. A late packet could otherwise move an empty sink back to its
     // old timeline and complete the wrong seek.
-    let _control = shared.ctl();
+    let control = shared.ctl();
     if shared.seek_gen.load(Ordering::SeqCst) != gen {
         return;
     }
     if push_pcm(shared, pts, pcm, from) && !*pushed {
         *pushed = true;
-        if shared.status().seeking {
-            finish_seek(shared);
-        }
+        shared.finish_file_seek(&control);
     }
 }
 
@@ -622,7 +659,14 @@ fn run_file(shared: &Arc<Shared>, src: RangedSource, url: &str, video_element: b
             st.seekable = vec![(0.0, duration)];
         }
     }
-    shared.ctl().audio_clock = decoder.is_some();
+    {
+        let mut c = shared.ctl();
+        c.audio_clock = decoder.is_some();
+        if vtx.is_none() {
+            c.file_video = FileVideo::Independent;
+            shared.sink.set_playing(c.playing);
+        }
+    }
     let mut eof = false;
     let mut video_end_sent = false;
     let mut trim_from = 0.0f64;
@@ -824,16 +868,14 @@ fn reopen(shared: &Shared, format: Box<dyn FormatReader>, hint: &Hint) -> Option
 // A seek can interrupt both a blocking read and a demuxer seek. A stale
 // completion must not mark the new audio queue as drained or end its seek.
 fn finish_file_input(shared: &Shared, gen: u64, eof: bool) {
-    let _control = shared.ctl();
+    let control = shared.ctl();
     if shared.seek_gen.load(Ordering::SeqCst) != gen {
         return;
     }
     if eof {
         shared.sink.set_eos(true);
     }
-    if shared.status().seeking {
-        finish_seek(shared);
-    }
+    shared.finish_file_seek(&control);
 }
 
 fn finish_seek(shared: &Shared) {
@@ -845,7 +887,7 @@ fn finish_seek(shared: &Shared) {
 fn end_playback(shared: &Shared, duration: f64) {
     let end = if duration.is_finite() { duration } else { shared.time() };
     let mut c = shared.ctl();
-    if c.seek.is_some() {
+    if c.seek.is_some() || c.file_video == FileVideo::Waiting {
         return;
     }
     c.playing = false;
@@ -1166,6 +1208,11 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
         // whether it covers the target. A paused seek must not round up.
         let preroll = mse.is_none() && queue.front().is_some_and(|f| f.pts < skip_before);
         let waiting = preroll && queue.len() == 1 && !drained;
+        // A picture with a future timestamp also releases the clock. It
+        // cannot become due if the player waits for its presentation.
+        if mse.is_none() && !presented && !waiting && (!queue.is_empty() || drained) {
+            shared.start_file_clock(gen);
+        }
         let playing = shared.ctl().playing;
         let slack = if preroll || (mse.is_none() && presented && !playing) {
             0.0
@@ -1216,7 +1263,15 @@ fn run_video(shared: &Shared, rx: std::sync::mpsc::Receiver<VideoInput>, mse: Op
             None if after_seek.is_some() => after_seek.take(),
             None => match rx.recv_timeout(Duration::from_millis(10)) {
                 Ok(p) => Some(p),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // The file reader stops at AHEAD seconds of queued audio.
+                    // If the decoder has consumed all available packets and
+                    // needs more, let a leading audio track make progress.
+                    if !presented && shared.sink.buffered_secs() > AHEAD {
+                        shared.start_file_clock(gen);
+                    }
+                    None
+                }
                 Err(_) => return,
             },
             Some(h) => {
