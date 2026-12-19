@@ -205,6 +205,8 @@ fn cookie_test_driver(engine: &Engine, page: &mut Page, req: &Value) -> Option<R
 /// How far a finger may move before the browser decides who owns the
 /// gesture (CSS px), as the Android UI does.
 const TOUCH_SLOP: f32 = 8.0;
+/// How far apart two taps may land and still count as a double tap (CSS px).
+const DOUBLE_TAP_SLOP: f32 = 25.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TouchOwner {
@@ -228,11 +230,14 @@ struct Finger {
     action: TouchAction,
     /// touchstart or a cancelable touchmove before the decision was cancelled.
     prevented: bool,
+    /// Position and click count of the last tap that clicked, so a second
+    /// tap close to it is a double tap (click count 2, then `dblclick`).
+    last_tap: Option<(f32, f32, u8)>,
 }
 
 impl Finger {
     fn new(id: u32) -> Finger {
-        Finger { id, pos: (0.0, 0.0), start: (0.0, 0.0), last_scroll: (0.0, 0.0), down: false, owner: TouchOwner::Undecided, action: TouchAction::AUTO, prevented: false }
+        Finger { id, pos: (0.0, 0.0), start: (0.0, 0.0), last_scroll: (0.0, 0.0), down: false, owner: TouchOwner::Undecided, action: TouchAction::AUTO, prevented: false, last_tap: None }
     }
 }
 
@@ -301,10 +306,15 @@ fn touch_action_step(engine: &Engine, page: &mut Page, m: rabbithole_engine::Mod
                 // engine when touchstart or touchend was cancelled).
                 let was = std::mem::replace(&mut page.pointer.touch_compat, true);
                 let _ = engine.pointer_move(page, f.pos.0, f.pos.1, m);
-                let _ = engine.pointer_down_counted(page, f.pos.0, f.pos.1, 0, m, 1);
-                let up = engine.pointer_up_counted(page, f.pos.0, f.pos.1, 0, m, 1);
+                let count = f.last_tap.filter(|&(x, y, _)| (f.pos.0 - x).hypot(f.pos.1 - y) <= DOUBLE_TAP_SLOP)
+                    .map_or(1, |(_, _, count)| count.saturating_add(1));
+                let _ = engine.pointer_down_counted(page, f.pos.0, f.pos.1, 0, m, count);
+                let up = engine.pointer_up_counted(page, f.pos.0, f.pos.1, 0, m, count);
+                f.last_tap = up.clicked.map(|_| (f.pos.0, f.pos.1, count));
                 page.pointer.touch_compat = was;
                 apply_click_navigation(engine, page, up);
+            } else {
+                f.last_tap = None;
             }
         }
         "pointerCancel" if f.down => {
@@ -705,6 +715,23 @@ mod tests {
         assert!(log.contains("pointerdown:touch") && log.contains("touchstart") && log.contains("touchend"), "{log}");
         assert!(log.contains("mousedown") && log.contains("click"), "{log}");
         assert!(!log.contains("pointerdown:mouse"), "{log}");
+    }
+
+    #[test]
+    fn touch_double_tap_fires_dblclick_even_when_pointerdown_is_cancelled() {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let mut page = touch_page(&mut engine, "<div id=t></div>");
+        engine.eval_in_page(&mut page, "t.addEventListener('pointerdown', e => e.preventDefault()); t.addEventListener('dblclick', e => log.push('dblclick:' + e.detail))");
+        let tap = [json!({"type": "pointerDown", "button": 0}), json!({"type": "pointerUp", "button": 0})];
+        let mut actions = vec![json!({"type": "pointerMove", "x": 50, "y": 50})];
+        actions.extend(tap.iter().cloned());
+        actions.push(json!({"type": "pause", "duration": 50}));
+        actions.extend(tap.iter().cloned());
+        let req = json!({"action": "actions", "sources": [{"type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"}, "actions": actions}]});
+        perform_test_driver(&engine, &mut page, &req).unwrap();
+        let log = engine.eval_in_page(&mut page, "log.join()");
+        assert!(log.contains("dblclick:2"), "{log}");
+        assert!(!log.contains("mousedown"), "{log}");
     }
 
     #[test]
