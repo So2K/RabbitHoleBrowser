@@ -295,10 +295,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     fn touch_frame_step(&self, page: &mut Page, phase: TouchPhase, node: NodeId, seq: &TouchSeq, x: f32, y: f32, m: Modifiers, cancelable: bool, nested: bool) -> TouchResult {
         let id = seq.id;
-        let (cx, cy) = match page.frame_content_rect(node) {
-            Some(r) => (x + page.page_scroll.0 - r.x, y + page.page_scroll.1 - r.y),
-            None => (x, y),
-        };
+        let (cx, cy) = page.frame_viewport_point(node, x, y).unwrap_or((x, y));
         let r = self.touch_in_frame(page, node, move |child| self.touch_step(child, phase, id, cx, cy, m, cancelable, true));
         let mut r = r.unwrap_or_default();
         r.target = Some(node);
