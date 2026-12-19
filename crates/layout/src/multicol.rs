@@ -890,6 +890,21 @@ struct Geometry {
 }
 
 impl Geometry {
+    /// A negative start margin can paint above the fragment it
+    /// belongs to, at the start of the set or after a forced break.
+    fn negative_origin(&self, t: f32, mt: f32, forced: bool) -> Option<usize> {
+        if mt >= -EPS {
+            return None;
+        }
+        let edge = t - mt;
+        ((forced || (edge - self.y0).abs() <= EPS) && at_column_top(self, edge)).then(|| self.col(edge))
+    }
+
+    fn column_at(&self, t: f32, minimum: Option<(f32, usize)>) -> usize {
+        let k = self.col(t);
+        minimum.filter(|m| m.0 == self.y0).map_or(k, |m| k.max(m.1))
+    }
+
     fn col(&self, t: f32) -> usize {
         let rel = t - self.y0;
         if let Some(h0) = self.first {
@@ -958,6 +973,9 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
     let mut pushes: Vec<(usize, usize, f32)> = Vec::new();
     let mut offsets = vec![0.0f32; n + 1];
     let mut placed_at = vec![false; n + 1];
+    // Only forced negative margins need this. A descendant painted
+    // above the fragment starts in that fragment all the same.
+    let mut minimum = Vec::<usize>::new();
     let mut pos = vec![f32::NAN; n];
     let mut off = off0;
     let mut placed = false;
@@ -1033,6 +1051,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         budget -= 1;
         offsets[i] = off;
         placed_at[i] = placed;
+        let floor = minimum.get(i).copied().unwrap_or(0);
         // A natural boundary, without any overflow, can also separate
         // siblings that requested to stay together. If moving the
         // predecessor costs an extra column, balancing can instead
@@ -1153,12 +1172,12 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             Ev::End { .. } => {}
             Ev::Start { top, h, edge, forced, avoid_before, avoid_inside, keep, prev, mt, solid } => {
                 let t = top + off;
-                let k = g.col(t);
+                let k = g.col(t).max(floor);
                 let avoid_inside = avoid_inside || solid;
                 let need = if avoid_inside { h } else { keep };
                 if force_at == i || (forced && placed) {
-                    if t > g.y0 + EPS {
-                        let target = forced_target(g, t, mt, force_at == i);
+                    if t > g.y0 + EPS || (forced && mt < 0.0 && t - mt >= g.y0 - EPS) {
+                        let target = forced_target(g, t, mt, force_at == i, prev, evs, &pos);
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
@@ -1189,7 +1208,13 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 }
                 placed |= edge;
                 let end = ends[i];
-                if avoid_inside && h <= g.height(g.col(pos[i])) + EPS && end < b {
+                let origin = g.negative_origin(pos[i], mt, forced);
+                let k = origin.unwrap_or_else(|| g.col(pos[i])).max(floor);
+                if origin.is_some() && end < b && (k > floor || !minimum.is_empty()) {
+                    minimum.resize(n, 0);
+                    minimum[i + 1..=end].fill(k);
+                }
+                if avoid_inside && h <= g.height(k) + EPS && end < b {
                     // Kept whole: nothing inside breaks (what overflows it
                     // stays in its column).
                     locked[i] = true;
@@ -1198,7 +1223,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     }
                     if h > EPS || end > i + 1 {
                         placed = true;
-                        used = used.max(g.col(pos[i]) + 1);
+                        used = used.max(k + 1);
                     }
                     i = end;
                     continue;
@@ -1207,10 +1232,10 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
             Ev::Leaf { top, bottom, forced, avoid_before, prev, mt, line } => {
                 let t = top + off;
                 let bt = bottom + off;
-                let k = g.col(t);
+                let k = g.col(t).max(floor);
                 if force_at == i || (forced && placed) {
-                    if t > g.y0 + EPS {
-                        let target = forced_target(g, t, mt, force_at == i);
+                    if t > g.y0 + EPS || (forced && mt < 0.0 && t - mt >= g.y0 - EPS) {
+                        let target = forced_target(g, t, mt, force_at == i, prev, evs, &pos);
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
@@ -1240,7 +1265,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                     violated = true;
                     shortfall = shortfall.min((bt - t).max(EPS));
                 }
-                let k = g.col(t);
+                let k = g.negative_origin(t, mt, forced).unwrap_or_else(|| g.col(t)).max(floor);
                 if bt > t {
                     placed = true;
                     used = used.max(k + 1);
@@ -1277,11 +1302,17 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         if let (Ev::End { bottom, .. }, false) = (evs[i], clipped.get(i).copied().unwrap_or(false)) {
             // (A container's own extent uses columns too.)
             let bt = bottom + off;
-            if bt > g.y0 + EPS {
+            let above = match evs.get(ends[i]) {
+                Some(Ev::Start { h, mt, forced, .. }) if *h > EPS && *h + *mt <= EPS => {
+                    g.negative_origin(pos[ends[i]], *mt, *forced)
+                }
+                _ => None,
+            };
+            if bt > g.y0 + EPS || above.is_some() {
                 // In-flow blocks with a definite size occupy space even
                 // without line boxes. A forced break after one must fire.
                 placed = true;
-                used = used.max(g.end_column(bt) + 1);
+                used = used.max(above.unwrap_or_else(|| g.end_column(bt)).max(floor) + 1);
             }
         }
         i += 1;
@@ -1300,9 +1331,20 @@ fn skip_short_row(g: &Geometry, t: f32, h: f32) -> bool {
 
 /// A forced break precedes the following margin. Locate the break
 /// at the margin edge even when a tall margin reaches a later column.
-fn forced_target(g: &Geometry, t: f32, mt: f32, retry: bool) -> f32 {
-    let margin = if retry { 0.0 } else { mt.max(0.0) };
-    g.start(g.end_column(t - margin) + 1) + margin
+fn forced_target(g: &Geometry, t: f32, mt: f32, retry: bool, prev: u32, evs: &[Ev], pos: &[f32]) -> f32 {
+    let margin = if retry { 0.0 } else { mt };
+    let mut before = g.end_column(t - margin);
+    if !retry && prev != NONE {
+        // Even a sibling painted entirely above its column consumes
+        // that column for the purpose of the next forced break.
+        let j = prev as usize;
+        if let Ev::Start { mt, forced, .. } | Ev::Leaf { mt, forced, .. } = evs[j] {
+            if let Some(k) = g.negative_origin(pos[j], mt, forced) {
+                before = before.max(k);
+            }
+        }
+    }
+    g.start(before + 1) + margin
 }
 
 fn at_column_top(g: &Geometry, t: f32) -> bool {
@@ -1463,18 +1505,23 @@ struct Set {
 struct Positioned {
     off: f32,
     lock: Option<usize>,
+    minimum: Option<(f32, usize)>,
     grid: bool,
     definite: bool,
 }
 
 impl Positioned {
-    fn new(b: &LayoutBox, off: f32, lock: Option<usize>) -> Self {
-        Self { off, lock, grid: b.formatting == Formatting::Grid, definite: !b.style.height.is_auto() }
+    fn new(b: &LayoutBox, off: f32, lock: Option<usize>, minimum: Option<(f32, usize)>) -> Self {
+        Self { off, lock, minimum, grid: b.formatting == Formatting::Grid, definite: !b.style.height.is_auto() }
     }
 }
 
 /// Moves the flow's pieces into their columns.
 struct Mover<'p> {
+    evs: &'p [Ev],
+    // A negative margin after a forced break can paint above the
+    // new column. It cannot send a box back to an earlier column.
+    minimum: Option<(f32, usize)>,
     struts: &'p [f32],
     sets: &'p [Set],
     /// Vertical translation of each spanner (by event index).
@@ -1499,6 +1546,20 @@ struct Mover<'p> {
 }
 
 impl Mover<'_> {
+    fn column(&self, t: f32) -> usize {
+        self.g.column_at(t, self.minimum)
+    }
+
+    fn keep_negative(&mut self, at: usize, c: &LayoutBox) {
+        if c.margin.top >= -EPS {
+            return;
+        }
+        let forced = matches!(self.evs.get(at), Some(Ev::Start { forced: true, .. } | Ev::Leaf { forced: true, .. }));
+        if let Some(k) = self.g.negative_origin(c.rect.y + self.off, c.margin.top, forced) {
+            self.minimum = Some((self.g.y0, k.max(self.column(c.rect.y + self.off))));
+        }
+    }
+
     fn next(&mut self) {
         self.off += self.struts.get(self.i).copied().unwrap_or(0.0);
         if let Some(s) = self.sets.iter().find(|s| s.first <= self.i && self.i < s.end.max(s.first + 1)) {
@@ -1511,7 +1572,7 @@ impl Mover<'_> {
     /// into its column.
     fn shift(&mut self, top: f32) -> (f32, f32) {
         let t = top + self.off;
-        let k = self.lock.unwrap_or_else(|| self.g.col(t));
+        let k = self.lock.unwrap_or_else(|| self.column(t));
         let d = (self.g.dx(k), self.off + self.g.dy(k));
         if self.first.is_none() {
             self.first = Some(d);
@@ -1533,7 +1594,7 @@ impl Mover<'_> {
         let Some(owner) = self.positioned else {
             // The outside containing block lays out its descendants
             // later. Move just the static position of the placeholder.
-            let k = self.lock.or(overflow).unwrap_or_else(|| self.g.col(c.static_pos.1 + off));
+            let k = self.lock.or(overflow).unwrap_or_else(|| self.column(c.static_pos.1 + off));
             c.static_pos.0 += self.g.dx(k);
             c.static_pos.1 += off + self.g.dy(k);
             return;
@@ -1543,21 +1604,25 @@ impl Mover<'_> {
         // Grid descendants may be anchored to a later track instead.
         let top = !c.style.inset.top.is_auto();
         let bottom = !c.style.inset.bottom.is_auto();
-        let off = if !owner.grid && (top || (bottom && owner.definite)) { owner.off } else { off };
+        let (off, minimum) = if !owner.grid && (top || (bottom && owner.definite)) {
+            (owner.off, owner.minimum)
+        } else {
+            (off, self.minimum)
+        };
         let start = c.rect.y + off;
         // A relayout can turn a fragmented positioned box into a single
         // piece. Rebuild its geometry to clear the old fragments too.
         if owner.lock.is_none() && fragmentable_box(c)
-            && (c.col_pieces.is_some() || self.g.col(start) < self.g.end_column(c.rect.bottom() + off))
+            && (c.col_pieces.is_some() || self.g.column_at(start, minimum) < self.g.end_column(c.rect.bottom() + off))
         {
             let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None)), first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
+            let mut sub = Mover { evs: &[], minimum, struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
             let _ = sub.contents(c);
             let end = (c.rect.bottom() + off).max(start);
             sub.sets = &sets;
             sub.fragment(c, start, end, false, &[]);
         } else {
-            let k = owner.lock.unwrap_or_else(|| self.g.col(start));
+            let k = owner.lock.unwrap_or_else(|| self.g.column_at(start, minimum));
             c.translate(self.g.dx(k), off + self.g.dy(k));
         }
     }
@@ -1711,10 +1776,12 @@ impl Mover<'_> {
                 Flow::InFlow if c.column_rows().is_some() => self.rows(c),
                 Flow::InFlow => {
                     self.next();
+                    let outer_minimum = self.minimum;
+                    self.keep_negative(self.i - 1, c);
                     // A monolithic leaf taller than a column overflows
                     // that column. Its trailing static placeholders are
                     // there too, before the next in-flow box advances.
-                    let k = self.g.col(c.rect.y + self.off);
+                    let k = self.column(c.rect.y + self.off);
                     if c.rect.h > self.g.height(k) + EPS {
                         overflow = Some(k);
                         if flex {
@@ -1723,6 +1790,7 @@ impl Mover<'_> {
                     }
                     let (dx, dy) = self.shift(c.rect.y);
                     self.move_leaf(c, dx, dy);
+                    self.minimum = outer_minimum;
                 }
             }
         }
@@ -1786,14 +1854,16 @@ impl Mover<'_> {
         let contained = children_within(c);
         self.next();
         let start = c.rect.y + self.off;
+        let outer_minimum = self.minimum;
+        self.keep_negative(at, c);
         let outer_lock = self.lock;
         if self.lock.is_none() && self.locked.get(at).copied().unwrap_or(false) {
-            self.lock = Some(self.g.col(start));
+            self.lock = Some(self.column(start));
         }
         let outer_first = self.first.take();
         let outer_positioned = self.positioned;
         if crate::block::contains_positioned(&c.style) {
-            self.positioned = Some(Positioned::new(c, self.off, self.lock));
+            self.positioned = Some(Positioned::new(c, self.off, self.lock, self.minimum));
         }
         let barrier = spanner_barrier(c) as u32;
         self.nested += barrier;
@@ -1804,6 +1874,7 @@ impl Mover<'_> {
         let end = (c.rect.bottom() + self.off).max(start);
         self.fragment(c, start, end, contained && !fixed, if contained { &overflows } else { &[] });
         self.lock = outer_lock;
+        self.minimum = outer_minimum;
         self.first = outer_first.or(self.first);
     }
 
@@ -1812,6 +1883,8 @@ impl Mover<'_> {
         self.next();
         let start = c.rect.y + self.off;
         let Some(ColumnGroups::Rows(data)) = c.column_groups.take().map(|g| *g) else { return };
+        let outer_minimum = self.minimum;
+        self.keep_negative(self.i - 1, c);
         let (rows, assumed) = (data.rows, data.room);
         let mut shifts: Vec<(f32, f32, (f32, f32))> = Vec::with_capacity(rows.len());
         for (r, &(top, h)) in rows.iter().enumerate() {
@@ -1820,7 +1893,7 @@ impl Mover<'_> {
                 // Where the first row really starts (what came before may
                 // have been pushed): the space left there.
                 let t = top + self.off;
-                let room = self.g.end(self.g.col(t)) - t;
+                let room = self.g.end(self.column(t)) - t;
                 if (room - assumed).abs() > EPS && room > EPS && h > 0.0 {
                     if let Some(node) = c.node {
                         self.misplaced.push((node, room));
@@ -1836,7 +1909,7 @@ impl Mover<'_> {
             // Positioned descendants beyond the in-flow rows follow the
             // enclosing columns without extending the inner box.
             if self.lock.is_none() && shifts.last().is_some_and(|r| y >= r.1 - EPS) {
-                let k = self.g.col(y + last_offset);
+                let k = self.column(y + last_offset);
                 return (self.g.dx(k), last_offset + self.g.dy(k));
             }
             shifts.iter().rev().find(|r| y >= r.0 - EPS).or(shifts.first()).map_or((0.0, self.off), |r| r.2)
@@ -1859,6 +1932,7 @@ impl Mover<'_> {
             }
         }
         self.fragment(c, start, end, false, &[]);
+        self.minimum = outer_minimum;
     }
 
     fn float(&mut self, c: &mut LayoutBox) {
@@ -1883,12 +1957,16 @@ impl Mover<'_> {
         // The columns (set, column) the box has a part in.
         let mut parts: Vec<(Geometry, usize, f32, f32)> = Vec::new();
         for s in self.sets {
-            let lo = start.max(s.g.y0);
+            if self.minimum.is_some_and(|m| s.g.y0 < m.0) {
+                continue;
+            }
+            let floor = self.minimum.filter(|m| s.g.y0 == m.0);
+            let lo = if floor.is_some() { start } else { start.max(s.g.y0) };
             let hi = end.min(s.flow_end);
             if hi < lo || (hi == lo && !(start == end && start >= s.g.y0 && start <= s.flow_end)) {
                 continue;
             }
-            let k0 = s.g.col(lo);
+            let k0 = s.g.col(lo).max(floor.map_or(0, |m| m.1));
             let k1 = s.g.end_column(hi).max(k0);
             for k in k0..=k1 {
                 let plo = if k == k0 { lo } else { s.g.start(k) };
@@ -1901,7 +1979,7 @@ impl Mover<'_> {
             parts.push((self.g, k, start, end));
         }
         if parts.is_empty() {
-            parts.push((self.g, self.g.col(start), start, end));
+            parts.push((self.g, self.column(start), start, end));
         }
         // A monolithic child taller than what is left of the last column
         // overflows it: the fragment holding it covers it.
@@ -2511,12 +2589,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }
