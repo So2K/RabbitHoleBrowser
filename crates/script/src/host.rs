@@ -221,6 +221,8 @@ pub struct HostState {
     /// perf.js would keep new resource entries (buffer not full, or a
     /// bufferfull listener or resource observer exists).
     pub resource_timing_wanted: bool,
+    /// net.js function that sends the document's pending fetchLater() requests.
+    pub deferred_flush_hook: Option<Value>,
     pub console_marks: HashMap<String, f64>,
     pub console_counts: HashMap<String, u32>,
     pub pending_script_events: Vec<(NodeRef, &'static str)>,

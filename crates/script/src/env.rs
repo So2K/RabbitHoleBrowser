@@ -376,6 +376,12 @@ pub trait HostEnv {
     fn has_browsing_context(&self) -> bool {
         true
     }
+    /// The quota pool this document's fetchLater() requests count against
+    /// (the id of the top-level frame when this document is same-origin with
+    /// it, else this document's own frame id) and the pool's total quota.
+    fn deferred_fetch_pool(&self) -> (u64, usize) {
+        (self.frame_id(), crate::deferred::TOP_LEVEL_QUOTA)
+    }
     /// Parent frame of frame `id` (None for a top-level window).
     fn frame_parent(&self, _id: u64) -> Option<u64> {
         None

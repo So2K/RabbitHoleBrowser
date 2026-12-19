@@ -41,6 +41,19 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
     moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
 }
 
+/// A request made by a document without a network URL (about:blank,
+/// about:srcdoc) is made on behalf of that document's origin, which it
+/// inherits from its creator. Without this the request has no client origin
+/// and would be treated as same-origin.
+pub(crate) fn with_client_origin(mut req: rabbithole_net::Request) -> rabbithole_net::Request {
+    if !with_env(|env| env.document_url()).is_http() {
+        if let Some(origin) = Url::parse_absolute(&with_env(|env| env.security_origin())).filter(Url::is_http) {
+            req.initiator = Some(origin);
+        }
+    }
+    req
+}
+
 fn current_url() -> Url {
     Url::parse_absolute(&current_href()).unwrap_or_else(|| with_env(|env| env.document_url()))
 }
@@ -497,6 +510,10 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     if crate::csp::blocks(realm, "connect-src", &u, false, None) {
         return Ok(Value::Bool(false));
     }
+    // Mixed Content: a secure document cannot beacon to an insecure URL.
+    if with_env(|env| env.security_origin()).starts_with("https:") && !rabbithole_net::cookies::is_secure_url(&u) {
+        return Ok(Value::Bool(false));
+    }
     let data = arg(args, 1);
     let (bytes, content_type) = if data.is_undefined() || data.is_null() {
         (Vec::new(), None)
@@ -526,6 +543,8 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
     }
     let (referer, policy) = with_env(|env| (env.document_url(), env.referrer_policy()));
     let req = req.with_dest(rabbithole_net::Destination::Empty).with_referer(referrer_source(referer)).with_referrer_policy(policy).with_mode(mode, rabbithole_net::CredentialsMode::Include);
+    let mut req = with_client_origin(req);
+    req.beacon = true;
     match with_env(|env| env.fetch_background(req.clone())) {
         Some(rx) => BEACONS.with(|b| b.borrow_mut().push((frame, rx, size))),
         // Environments without background requests (tests, embedders).

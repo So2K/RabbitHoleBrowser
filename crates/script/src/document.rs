@@ -1061,6 +1061,16 @@ fn d_location(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
     crate::window::location_getter(realm, this, args)
 }
 
+/// `document.location = url` is `document.location.href = url`
+/// ([PutForwards=href]); without a browsing context it does nothing.
+fn d_location_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let location = d_location(realm, this, &[])?;
+    if location.as_object().is_some() {
+        realm.set_str(location, "href", arg(args, 0))?;
+    }
+    Ok(Value::Undefined)
+}
+
 fn d_content_type(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     Ok(Value::str(&with_doc(d, |doc| doc.content_type.clone())))
@@ -1153,7 +1163,7 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "fonts", d_fonts, None);
     acc(realm, "doctype", d_doctype, None);
     acc(realm, "compatMode", d_compat_mode, None);
-    acc(realm, "location", d_location, None);
+    acc(realm, "location", d_location, Some(d_location_set));
     for name in ["characterSet", "charset", "inputEncoding"] {
         acc(realm, name, d_character_set, None);
     }

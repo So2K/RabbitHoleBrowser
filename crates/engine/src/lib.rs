@@ -691,7 +691,7 @@ impl Default for Loader {
         // One append per subresource fetch; fetch()/XHR (reported by
         // script) and navigations are skipped.
         fetcher.timing = Some(rabbithole_net::TimingObserver(Arc::new(move |event: rabbithole_net::TimingEvent| {
-            if matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
+            if !event.beacon && matches!(event.dest, rabbithole_net::Destination::Empty | rabbithole_net::Destination::Document | rabbithole_net::Destination::SharedWorker) {
                 return;
             }
             let mut queue = queue.lock().unwrap();

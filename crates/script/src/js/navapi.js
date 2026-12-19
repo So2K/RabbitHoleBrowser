@@ -51,7 +51,14 @@
   // sendBeacon() is implemented natively: give it the Web IDL receiver check.
   if (NavProto && isWindow && typeof NavProto.sendBeacon === 'function') {
     const sendBeacon = NavProto.sendBeacon;
-    op(NavProto, 'sendBeacon', 1, function (...args) { return sendBeacon.apply(this, args); }, navBrand);
+    op(NavProto, 'sendBeacon', 1, function (...args) {
+      // A beacon is a keepalive request, and a keepalive request cannot have a stream body.
+      const data = args[1];
+      if (data && typeof data === 'object' && g.ReadableStream && data instanceof g.ReadableStream) {
+        throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': keepalive requests cannot have a ReadableStream body.");
+      }
+      return sendBeacon.apply(this, args);
+    }, navBrand);
   }
 
   // ------------------------------------------------------------------ console

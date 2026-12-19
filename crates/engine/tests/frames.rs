@@ -2609,3 +2609,48 @@ fn navigator_languages_follow_the_accept_language_setting() {
     let mut page = load(&mut engine, "<!doctype html><p>x</p>");
     assert_eq!(eval(&engine, &mut page, "navigator.language + '|' + navigator.languages.join(',')"), "es-ES|es-ES,es,en");
 }
+
+/// Removing an iframe unloads its document: `pagehide` then `unload` run,
+/// also for the documents nested in it, once the removing script is done.
+/// (The handlers report with keepalive requests, which outlive the frame.)
+#[test]
+fn removing_an_iframe_fires_pagehide_and_unload() {
+    for shared in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let report = |name: &str| format!("fetch('/event/{name}', {{ keepalive: true }});");
+        let inner = format!("<script>addEventListener('unload', () => {{ {} }});</script>", report("inner-unload"));
+        let outer = format!(
+            "<script>addEventListener('pagehide', e => {{ {} }}); addEventListener('unload', () => {{ {} }});</script><iframe srcdoc=\"{}\"></iframe>",
+            report("pagehide"), report("unload"), inner.replace('"', "&quot;"));
+        let html = format!("<!doctype html><iframe id=subject srcdoc=\"{}\"></iframe>", outer.replace('"', "&quot;"));
+        let mut page = engine.load_html(&html, url, Viewport { width: 800.0, height: 600.0 });
+        settle(&engine, &mut page);
+        assert!(recorder.paths().is_empty(), "shared realms {shared}");
+        eval(&engine, &mut page, "document.getElementById('subject').remove()");
+        settle(&engine, &mut page);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut paths = recorder.paths();
+        paths.sort();
+        assert_eq!(paths, ["/event/inner-unload", "/event/pagehide", "/event/unload"], "shared realms {shared}");
+    }
+}
+
+/// A keepalive request started from an `unload` handler is not abandoned
+/// with the document.
+#[test]
+fn keepalive_request_from_unload_outlives_its_frame() {
+    let recorder = record_frame_requests();
+    let mut engine = engine();
+    engine.shared_frame_agents = false;
+    let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+    let html = "<!doctype html><iframe id=subject srcdoc=\"<script>addEventListener('unload', () => { fetch('/beacon-target', { keepalive: true }); });</script>\"></iframe>";
+    let mut page = engine.load_html(html, url, Viewport { width: 800.0, height: 600.0 });
+    settle(&engine, &mut page);
+    eval(&engine, &mut page, "document.getElementById('subject').remove()");
+    settle(&engine, &mut page);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(recorder.paths(), ["/beacon-target"]);
+}

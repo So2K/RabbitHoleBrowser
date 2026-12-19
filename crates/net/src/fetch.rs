@@ -437,6 +437,9 @@ pub struct Request {
     /// default is a navigation the browser itself started; a document's
     /// own navigations carry whether it had transient user activation.
     pub user_activation: bool,
+    /// A `navigator.sendBeacon()` request: Resource Timing reports it with
+    /// the initiator type `beacon`.
+    pub beacon: bool,
 }
 
 impl Request {
@@ -465,6 +468,7 @@ impl Request {
             metadata_dest: None,
             metadata_mode: None,
             user_activation: true,
+            beacon: false,
         }
     }
     /// Fetch Metadata names for destinations without a [`Destination`].
@@ -907,6 +911,8 @@ pub struct TimingEvent {
     /// The final URL.
     pub url: Url,
     pub dest: Destination,
+    /// Made by `navigator.sendBeacon()`.
+    pub beacon: bool,
     /// The requesting client's origin or document URL (`initiator`, else
     /// `referer`).
     pub client: Option<Url>,
@@ -1348,6 +1354,7 @@ impl Fetcher {
             request_url: req.url.clone(),
             url: req.url.clone(),
             dest: req.dest,
+            beacon: req.beacon,
             client: req.initiator.clone().or_else(|| req.referer.clone()),
             started,
             response_at: std::time::Instant::now(),
