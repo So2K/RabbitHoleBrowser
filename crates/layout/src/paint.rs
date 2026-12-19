@@ -1048,6 +1048,18 @@ impl PageLayer {
     /// the next repaint.
     #[allow(clippy::too_many_arguments)]
     pub fn scrolling_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: &Canvas) -> Self {
+        Self::scrolling_backdrop_rows(items, w, h, scale, fonts, origin, fixed_origin, motion, |top, bottom| {
+            let from = top as usize * w as usize;
+            let to = bottom as usize * w as usize;
+            Canvas::from_pixels(w, bottom - top, below.data[from..to].to_vec())
+        })
+    }
+
+    /// Like [`Self::scrolling_backdrop`], requesting only the rows of the
+    /// layers below that this run can read. A short sticky bar should not
+    /// require copying, blending and clearing several screens on each tick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scrolling_backdrop_rows(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32), motion: LayerMotion, below: impl FnOnce(u32, u32) -> Canvas) -> Self {
         let shift = sticky_shift(motion, origin, scale);
         let full = Rect::new(0.0, 0.0, w as f32, h as f32);
         let regions: Vec<Rect> = match backdrop_regions(items) {
@@ -1062,26 +1074,41 @@ impl PageLayer {
             .filter(|i| !matches!(i, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. }))
             .cloned().collect();
         let layer = Self::scrolling(&plain, w, h, scale, fonts, origin, fixed_origin, motion);
-        let mut page = Canvas::new(w, h);
-        page.data.copy_from_slice(&below.data[..(w * h) as usize]);
-        page.push_transform([scale, 0.0, 0.0, scale, shift.0, shift.1]);
+        if regions.is_empty() { return layer; }
+        // Keep the entire run, including decoration outside the filter.
+        // Fall back to the full canvas for uncertain effects and transforms.
+        // The extra two device pixels cover snapping at a fractional scale.
+        let (mut top, mut bottom) = crate::damage::run_bounds(items, origin).map_or((0, h), |r| (
+            (r.y * scale + shift.1 - 2.).floor().clamp(0., h as f32) as u32,
+            (r.bottom() * scale + shift.1 + 2.).ceil().clamp(0., h as f32) as u32,
+        ));
+        for r in regions.iter().chain(layer.bands.iter().map(|(r, _)| r)) {
+            top = top.min(r.y.floor().max(0.) as u32);
+            bottom = bottom.max((r.bottom().ceil() as u32).min(h));
+        }
+        if top >= bottom { return layer; }
+        let mut page = below(top, bottom);
+        assert_eq!((page.width, page.height), (w, bottom - top));
+        page.origin = (0, top as i32);
+        page.push_surface_transform([scale, 0.0, 0.0, scale, shift.0, shift.1]);
         paint_items(items, &mut page, fonts, origin.0, origin.1, full, fixed_origin);
         page.pop_transform();
         let width = w as usize;
-        let mut pixels = vec![0u32; width * h as usize];
+        let mut pixels = vec![0u32; page.data.len()];
         for (bounds, band) in &layer.bands {
-            let y0 = bounds.y as usize;
+            let y0 = bounds.y as usize - top as usize;
             pixels[y0 * width..y0 * width + band.pixels.len()].copy_from_slice(&band.pixels);
         }
         for r in regions {
             let (x0, x1) = (r.x.max(0.0).floor() as usize, (r.right().ceil() as usize).min(width));
             for y in r.y.max(0.0).floor() as usize..(r.bottom().ceil() as usize).min(h as usize) {
+                let row = (y - top as usize) * width;
                 for x in x0..x1 {
-                    pixels[y * width + x] = page.data[y * width + x] & 0xffffff | 0xff00_0000;
+                    pixels[row + x] = page.data[row + x] | 0xff00_0000;
                 }
             }
         }
-        Self { bands: Self::bands(width, 0, &pixels), solids: Vec::new(), motion }
+        Self { bands: Self::bands(width, top, &pixels), solids: Vec::new(), motion }
     }
 
     /// A document-anchored layer (see [`LayerMotion::Scroll`]) after its
@@ -3617,6 +3644,59 @@ mod item_profile_tests {
         assert_eq!(name, "Filtered");
         assert_eq!(text.chars().count(), 200);
         assert!(text.starts_with("Filtered {"));
+    }
+
+    #[test]
+    fn sticky_backdrop_rows_match_a_full_surface_with_fractional_scroll_and_scale() {
+        use rabbithole_style::computed::{Edges, Length};
+        let fonts = FontContext::new();
+        let rect = Rect::new(8.0, 100.0, 78.0, 42.0);
+        let patch = crate::display_list::StickyPatch {
+            item: 0, scope: 0, margin_rect: rect, border_rect: rect, cb: Rect::new(0.0, 0.0, 160.0, 900.0),
+            inset: Edges { top: Length::Px(0.0), right: Length::Auto, bottom: Length::Auto, left: Length::Auto },
+            bounds: rect, port: None,
+        };
+        let (w, h) = (296u32, 1100u32);
+        let full = Rect::new(0., 0., w as f32, h as f32);
+        let mut background = Canvas::new(w, h);
+        for (i, dst) in background.data.iter_mut().enumerate() {
+            *dst = Color::rgb((i * 3) as u8, (i / 9) as u8, (i / 7) as u8).to_u32();
+        }
+        let viewport = (120., 300.);
+        for scale in [1., 1.25, 2., 2.625] {
+            for y in [0., 123.27, 207.75] {
+                let origin = (0., (y - 91.25_f32).max(0.));
+                let at = (0., y);
+                let motion = LayerMotion::Sticky { patch, viewport, at };
+                let (dx, dy) = patch.offset(Rect::new(0., y, viewport.0, viewport.1));
+                let items = [
+                    DisplayItem::PushTransform([1., 0., 0., 1., dx, dy]),
+                    DisplayItem::BackdropFilter { rect, radii: [(6., 6.); 4], filters: vec![rabbithole_style::FilterOp::Blur(4.0)], svg: None },
+                    DisplayItem::Rect { rect, color: Color::rgba(15, 44, 80, 207), radius: 5. },
+                    DisplayItem::Rect { rect: Rect::new(10., 110., 50., 8.), color: Color::BLACK, radius: 0. },
+                    DisplayItem::Rect { rect: Rect::new(2., 149., 32., 4.), color: Color::WHITE, radius: 0. },
+                    DisplayItem::PopTransform,
+                ];
+                let fixed = (0., y - origin.1);
+                let mut rows = 0;
+                let layer = PageLayer::scrolling_backdrop_rows(&items, w, h, scale, &fonts, origin, fixed, motion, |top, bottom| {
+                    rows = bottom - top;
+                    let range = (top * w) as usize..(bottom * w) as usize;
+                    Canvas::from_pixels(w, rows, background.data[range].to_vec())
+                });
+                assert!(rows > 0 && rows < h / 3, "rastered {rows} rows");
+                let mut got = Canvas::from_pixels(w, h, background.data.clone());
+                layer.paint(&mut got, full, (0., 0.));
+                let mut reference = Canvas::from_pixels(w, h, background.data.clone());
+                let shift = sticky_shift(motion, origin, scale);
+                reference.push_transform([scale, 0., 0., scale, shift.0, shift.1]);
+                paint_items(&items, &mut reference, &fonts, origin.0, origin.1, full, fixed);
+                reference.pop_transform();
+                assert_ne!(reference.data, background.data);
+                let diff = got.data.iter().zip(&reference.data).filter(|(a, b)| a != b).count();
+                assert_eq!(diff, 0, "scale={scale} y={y}");
+            }
+        }
     }
 
     #[test]
