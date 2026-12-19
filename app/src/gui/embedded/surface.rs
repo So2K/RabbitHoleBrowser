@@ -101,8 +101,19 @@ impl Surface {
             let pixels = &mut dst.data[at..at + len];
             let tags = &mut self.ownership[at..at + len];
             let row = &src.data[source..source + len];
-            // The same test for every pixel, without branches, so the
-            // compiler can vectorize it.
+            // Most visible rows belong entirely to this child. The OR of
+            // all differences is zero only when every marker and owner
+            // matches. Check the first pixel cheaply on fully covered rows.
+            if pixels[0] & 0x00ff_ffff == marker && tags[0] == owner
+                && pixels.iter().fold(0, |diff, &p| diff | ((p & 0x00ff_ffff) ^ marker)) == 0
+                && tags.iter().fold(0, |diff, &t| diff | (t ^ owner)) == 0
+            {
+                pixels.copy_from_slice(row);
+                tags.fill(token);
+                any = true;
+                continue;
+            }
+            // A foreground or sibling overlaps part of the row.
             for ((pixel, tag), &src) in pixels.iter_mut().zip(tags.iter_mut()).zip(row) {
                 let mine = (*tag == owner) & (*pixel & 0x00ff_ffff == marker);
                 *pixel = if mine { src } else { *pixel };
@@ -216,6 +227,39 @@ mod tests {
         assert_eq!(map.hit(f32::NAN, 1.0), None);
         assert_eq!(map.hit(-0.2, 1.0), None);
         assert_eq!(map.hit(9.0, 1.0), None);
+    }
+
+    #[test]
+    fn copying_whole_rows_obeys_clipping_overlaps_and_pixel_ownership() {
+        let marker = 0x11_2233;
+        let mut dst = fill(271, 5, marker);
+        let mut child = fill(275, 5, 0);
+        for (i, p) in child.data.iter_mut().enumerate() { *p = 0x55_0000 + i as u32; }
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        // A sibling paints exactly the same marker. Its ownership alone
+        // must protect the middle and final pixels of two clipped rows.
+        let sibling = fill(1, 1, marker);
+        let area = Rect::new(0.0, 0.0, 271.0, 5.0);
+        for (x, y) in [(129.0, 1.0), (267.0, 2.0)] {
+            assert!(map.put(&mut dst, &sibling, (x, y), area, marker, 0, 1));
+        }
+        dst.data[3 * 271 + 267] ^= 1; // foreground at the row's end
+        dst.data[4 * 271 + 131] |= 0xff00_0000; // the marker ignores alpha
+        let clip = Rect::new(2.5, 0.0, 266.0, 5.0);
+        assert!(map.put(&mut dst, &child, (-2.0, 0.0), clip, marker, 0, 2));
+        for y in 0..5 {
+            for x in 0..271 {
+                let (owner, pixel) = match (x, y) {
+                    (129, 1) | (267, 2) => (1, marker),
+                    (267, 3) => (0, marker ^ 1),
+                    (3..=267, _) => (2, child.data[y * 275 + x + 2]),
+                    _ => (0, marker),
+                };
+                assert_eq!(map.hit(x as f32, y as f32), Some(owner), "{x}, {y}");
+                assert_eq!(dst.data[y * 271 + x], pixel, "{x}, {y}");
+            }
+        }
     }
 
     #[test]
