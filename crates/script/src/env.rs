@@ -267,6 +267,12 @@ pub trait HostEnv {
     fn image_pixels(&mut self, _node: NodeId, _honor_orientation: bool) -> Option<(u32, u32, Vec<u8>)> {
         None
     }
+    /// The decoded source together with its intrinsic dimensions. A host
+    /// that only supplies pixels has one pixel per source coordinate.
+    fn canvas_image(&mut self, node: NodeId, honor_orientation: bool) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {
+        let (w, h, rgba) = self.image_pixels(node, honor_orientation)?;
+        Some(std::sync::Arc::new(rabbithole_gfx::Image::new(w, h, rgba)))
+    }
     /// A canvas bitmap to render for `node` (straight RGBA), or `None`.
     fn set_canvas_image(&mut self, _node: NodeId, _width: u32, _height: u32, _rgba: Option<Vec<u8>>) {}
     fn set_video_image(&mut self, node: NodeId, width: u32, height: u32, rgba: Vec<u8>, _reader: crate::VideoReader) {

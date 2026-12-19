@@ -598,7 +598,8 @@ fn set_canvas_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     Ok(Value::Undefined)
 }
 
-/// `imagePixels(img)` → `{ width, height, data: ArrayBuffer }` or null.
+/// `imagePixels(img)` returns a pixel snapshot and its intrinsic geometry.
+/// A vector's raster size is a decoding detail, independent of its viewport.
 fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
     if n.doc != 0 {
@@ -607,10 +608,14 @@ fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     // (Second argument: honor `image-orientation: none`, for canvas
     // drawing from same-origin images.)
     let honor_orientation = arg(args, 1).truthy();
-    match with_env(|env| env.image_pixels(n.node, honor_orientation)) {
-        Some((w, h, rgba)) => {
-            let ab = crate::fetch::make_array_buffer(realm, rgba);
-            Ok(object_from(realm, vec![("width", Value::Number(w as f64)), ("height", Value::Number(h as f64)), ("data", ab)]))
+    match with_env(|env| env.canvas_image(n.node, honor_orientation)) {
+        Some(img) => {
+            let ab = crate::fetch::make_array_buffer(realm, img.pixels().to_vec());
+            Ok(object_from(realm, vec![
+                ("width", Value::Number(img.width as f64)), ("height", Value::Number(img.height as f64)),
+                ("naturalWidth", Value::Number(img.natural_width as f64)), ("naturalHeight", Value::Number(img.natural_height as f64)),
+                ("vector", Value::Bool(img.vector.is_some())), ("data", ab),
+            ]))
         }
         None => Ok(Value::Null),
     }

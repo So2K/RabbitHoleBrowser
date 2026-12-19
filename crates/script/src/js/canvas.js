@@ -157,6 +157,7 @@
   }
   tag(CanvasPattern, 'CanvasPattern');
   const F64 = (a) => new Float64Array(a);
+  const imageSize = Symbol('canvas image dimensions');
   function paintOf(style, solid) {
     if (style instanceof CanvasGradient) {
       const st = style[S];
@@ -168,7 +169,15 @@
     }
     if (style instanceof CanvasPattern) {
       const st = style[S];
-      return { kind: 'pattern', width: st.src.width, height: st.src.height, data: st.src.data, repetition: st.repetition, matrix: st.matrix ? F64(st.matrix) : null };
+      let matrix = st.matrix;
+      // The pattern transform follows the mapping from raster pixels to
+      // SVG coordinates, even after CanvasPattern.setTransform().
+      if (st.vectorScale) {
+        const [sx, sy] = st.vectorScale;
+        const [a,b,c,d,e,f] = matrix || [1,0,0,1,0,0];
+        matrix = [a*sx, b*sx, c*sy, d*sy, e, f];
+      }
+      return { kind: 'pattern', width: st.src.width, height: st.src.height, data: st.src.data, repetition: st.repetition, matrix: matrix ? F64(matrix) : null };
     }
     return { kind: 'solid', color: F64(solid) };
   }
@@ -704,8 +713,14 @@
     drawImage(image, ...a) {
       const src = sourcePixels(image, true);
       if (!src) return;
-      let sx = 0, sy = 0, sw = src.width, sh = src.height, dx, dy, dw, dh;
-      if (a.length === 2) { [dx, dy] = a; dw = sw; dh = sh; }
+      // SVG source rectangles use the intrinsic viewport. A raster with
+      // a density descriptor uses pixel coordinates for an explicit crop
+      // and the density-corrected size for the default destination.
+      const size = src[imageSize];
+      const width = size?.vector ? size.width : src.width;
+      const height = size?.vector ? size.height : src.height;
+      let sx = 0, sy = 0, sw = width, sh = height, dx, dy, dw, dh;
+      if (a.length === 2) { [dx, dy] = a; dw = size ? size.width : sw; dh = size ? size.height : sh; }
       else if (a.length === 4) { [dx, dy, dw, dh] = a; }
       else if (a.length === 8) { [sx, sy, sw, sh, dx, dy, dw, dh] = a; }
       else throw new TypeError(`Failed to execute 'drawImage' on 'CanvasRenderingContext2D': Valid arities are: [3, 5, 9], but ${a.length + 1} arguments provided.`);
@@ -719,9 +734,13 @@
       const fx = dw / sw, fy = dh / sh;
       if (sx < 0) { dx -= sx * fx; dw += sx * fx; sw += sx; sx = 0; }
       if (sy < 0) { dy -= sy * fy; dh += sy * fy; sh += sy; sy = 0; }
-      if (sx + sw > src.width) { const over = sx + sw - src.width; sw -= over; dw -= over * fx; }
-      if (sy + sh > src.height) { const over = sy + sh - src.height; sh -= over; dh -= over * fy; }
+      if (sx + sw > width) { const over = sx + sw - width; sw -= over; dw -= over * fx; }
+      if (sy + sh > height) { const over = sy + sh - height; sh -= over; dh -= over * fy; }
       if (!(sw > 0 && sh > 0 && dw > 0 && dh > 0)) return;
+      if (size?.vector) {
+        const rx = src.width / width, ry = src.height / height;
+        sx *= rx; sw *= rx; sy *= ry; sh *= ry;
+      }
       const st = this[S].state, sf = surf(this);
       if (!sourceOriginClean(image)) sf.originClean = false;
       const srcData = convertPixels(src.data, sourceSpace(image), surfaceSpace(sf));
@@ -740,7 +759,9 @@
       if (!['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].includes(repetition)) throw new SyntaxError(`Failed to execute 'createPattern': The provided type ('${repetition}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.`);
       const p = Object.create(CanvasPattern.prototype);
       const data = convertPixels(src.data, sourceSpace(image), surfaceSpace(surf(this)));
-      hidden(p, S, { src: { width: src.width, height: src.height, data: data === src.data ? new Uint8ClampedArray(src.data) : data }, repetition, matrix: null, originClean: sourceOriginClean(image) });
+      const size = src[imageSize];
+      const vectorScale = size?.vector ? [size.width / src.width, size.height / src.height] : null;
+      hidden(p, S, { src: { width: src.width, height: src.height, data: data === src.data ? new Uint8ClampedArray(src.data) : data }, repetition, matrix: null, vectorScale, originClean: sourceOriginClean(image) });
       return p;
     }
     fillText(text, x, y, maxWidth) { drawText(this, text, x, y, maxWidth, false); }
@@ -1027,8 +1048,12 @@
     if (isA(image, HTMLImageElement) || isA(image, g.SVGImageElement)) {
       const p = N.imagePixels(image, !!forDrawing && isA(image, HTMLImageElement) && sourceOriginClean(image));
       if (!p) { if (image.complete && image.naturalWidth === 0 && image.getAttribute('src')) throw domError("Failed to execute 'drawImage' on 'CanvasRenderingContext2D': The HTMLImageElement provided is in the 'broken' state.", 'InvalidStateError'); return null; }
+      if (forDrawing) {
+        return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data),
+          [imageSize]: { width: p.naturalWidth, height: p.naturalHeight, vector: p.vector } };
+      }
       const nw = image.naturalWidth | 0, nh = image.naturalHeight | 0;
-      if (!forDrawing && nw > 0 && nh > 0 && (p.width !== nw || p.height !== nh)) return resampled(p, nw, nh);
+      if (nw > 0 && nh > 0 && (p.width !== nw || p.height !== nh)) return resampled(p, nw, nh);
       return { width: p.width, height: p.height, data: new Uint8ClampedArray(p.data) };
     }
     if (isA(image, HTMLVideoElement)) {

@@ -118,6 +118,76 @@ fn srcset_density_follows_device_pixel_ratio() {
 }
 
 #[test]
+fn canvas_uses_svg_coordinates_for_the_whole_image_and_source_rectangles() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.set_device_pixel_ratio(2.0);
+    // Below 512 px the decoder keeps a sharper 2x raster. Above 2048 px
+    // it keeps a smaller one. Neither size is visible to drawImage.
+    for (width, height) in [(96, 48), (480, 480), (512, 96), (3072, 96)] {
+        let html = r#"<body><script>
+            let im = new Image();
+            im.src = 'data:image/svg+xml;base64,' + btoa(
+              '<svg xmlns="http://www.w3.org/2000/svg" width="WIDTH" height="HEIGHT" viewBox="0 0 2 2" preserveAspectRatio="none">' +
+              '<path fill="red" d="M0 0H1V1H0Z"/><path fill="lime" d="M1 0H2V1H1Z"/>' +
+              '<path fill="blue" d="M0 1H1V2H0Z"/><path fill="black" d="M1 1H2V2H1Z"/></svg>');
+        </script></body>"#.replace("WIDTH", &width.to_string()).replace("HEIGHT", &height.to_string());
+        let mut page = engine.load_html(&html, base(), VP);
+        settle(&engine, &mut page);
+        let got = engine.eval_in_page(&mut page, r#"(() => {
+            const w = im.naturalWidth, h = im.naturalHeight;
+            const c = document.createElement('canvas');
+            c.width = 2*w; c.height = h;
+            const ctx = c.getContext('2d');
+            ctx.imageSmoothingEnabled = false;
+            function sample(x,y) {
+                const b = ctx.getImageData(x*w, y*h, 1, 1).data;
+                return !b[3] ? '_' : b[0] > 160 ? 'R' : b[1] > 160 ? 'G' : b[2] > 160 ? 'B' : 'K';
+            }
+            function read() {
+                const row = y => [.25,.75,1.25,1.75].map(x => sample(x,y)).join('');
+                const out = row(.25) + row(.75);
+                ctx.clearRect(0,0,c.width,c.height);
+                return out;
+            }
+            let a = [w,h];
+            ctx.drawImage(im,0,0); a.push(read());
+            ctx.drawImage(im,0,0,w,h); a.push(read());
+            ctx.drawImage(im,w/2,0,w/2,h,0,0,w,h); a.push(read());
+            ctx.drawImage(im,w/2,0,w,h,0,0,2*w,h); a.push(read());
+            ctx.drawImage(im,-w/2,0,w,h,0,0,2*w,h); a.push(read());
+            const p = ctx.createPattern(im,'no-repeat');
+            ctx.fillStyle = p;
+            ctx.fillRect(0,0,2*w,h); a.push(read());
+            p.setTransform({a:2,d:1});
+            ctx.fillStyle = p;
+            ctx.fillRect(0,0,2*w,h); a.push(read());
+            return a.join(' ');
+        })()"#);
+        assert_eq!(got, format!("'{width} {height} RG__BK__ RG__BK__ GG__KK__ GG__KK__ __RR__BB RG__BK__ RRGGBBKK'"));
+    }
+}
+
+#[test]
+fn canvas_defaults_to_the_density_corrected_size_but_crops_raster_pixels() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.set_device_pixel_ratio(2.0);
+    let html = r#"<img id=i style="width:7px" srcset="blue_40x20.png 2x">"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    let got = engine.eval_in_page(&mut page, r#"(() => {
+        const c = document.createElement('canvas'), g = c.getContext('2d');
+        const i = document.getElementById('i');
+        g.drawImage(i,0,0);
+        const a = (x,y) => g.getImageData(x,y,1,1).data[3];
+        const out = [i.naturalWidth, i.naturalHeight, a(19,9), a(20,9), a(19,10)];
+        g.drawImage(i,20,10,20,10,0,20,20,10);
+        out.push(a(10,25));
+        return out.join(' ');
+    })()"#);
+    assert_eq!(got, "'20 10 255 0 0 255'");
+}
+
+#[test]
 fn width_descriptors_and_resize_reselect() {
     let mut engine = Engine::new_bundled_fonts_only();
     let html = r#"<img id=i style="width:100%" srcset="red_20x10.png 20w, blue_40x20.png 40w" sizes="(max-width: 500px) 20px, 40px">"#;
