@@ -969,6 +969,9 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
         Some(v) => realm.to_number(v.to_value())?,
     };
     let delay = if delay.is_nan() || delay < 0.0 { 0.0 } else { delay };
+    // HTML "timer initialisation steps": a timer created by a timer task whose nesting level is above 5 waits at
+    // least 4 ms. `cur_chain` is the nesting level of the task being run (0 outside timers).
+    let delay = if state().borrow().cur_chain > 5 && delay < 4.0 { 4.0 } else { delay };
     let extra: Vec<Value> = args.iter().skip(2).cloned().collect();
     Ok(Some((cb, delay, extra)))
 }

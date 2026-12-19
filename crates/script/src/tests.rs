@@ -853,7 +853,7 @@ fn a_hidden_document_reports_it_and_fires_visibilitychange() {
 fn a_hidden_document_runs_no_animation_frames_and_one_timer_batch_a_second() {
     let (mut env, mut host) = setup("<div></div>");
     host.document_ready(&mut env);
-    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 16); (function f() { log.push('raf'); requestAnimationFrame(f); })();");
+    run(&mut env, &mut host, "window.log = []; setInterval(() => log.push('i'), 16); requestAnimationFrame(function f() { log.push('raf'); requestAnimationFrame(f); });");
     hide(&mut host, &mut env, 1000.0);
     let mut t = 1000.0;
     while t < 6000.0 {
@@ -917,13 +917,13 @@ fn a_document_hidden_for_five_minutes_runs_long_timer_chains_once_a_minute() {
     // Back in front: everything is released at once.
     host.set_hidden(false, t);
     host.set_throttled(false);
-    t += 16.0;
-    env.now = t;
-    host.run_timers(&mut env, t);
-    t += 16.0;
-    env.now = t;
-    host.run_timers(&mut env, t);
-    assert!(count(&mut env, &mut host, "c") > c1 + 3, "the chain runs freely again");
+    // A chain nested deeper than five levels waits 4 ms a step, so it runs about once per 16 ms pass.
+    for _ in 0..10 {
+        t += 16.0;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    assert!(count(&mut env, &mut host, "c") > c1 + 6, "the chain runs freely again");
 }
 
 #[test]
