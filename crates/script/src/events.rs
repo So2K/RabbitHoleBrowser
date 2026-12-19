@@ -2622,7 +2622,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let (href, target, noopener, noreferrer) = with_doc(0, |doc| {
+            let (href, target, noopener, noreferrer, download) = with_doc(0, |doc| {
                 let href = link_href(doc, n.node).map(str::to_owned);
                 let rel = |token: &str| doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
                 let target = doc.attr(n.node, "target").map(str::to_owned).or_else(|| base_target(doc));
@@ -2630,7 +2630,8 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 // A `_blank` link opens without an opener unless `rel=opener` asks for one.
                 let noreferrer = rel("noreferrer");
                 let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
-                (href, target, noopener, noreferrer)
+                let download = doc.attr(n.node, "download").is_some();
+                (href, target, noopener, noreferrer, download)
             });
             if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.len() >= 11 && h[..11].eq_ignore_ascii_case("javascript:")) {
                 // A javascript: URL runs in the page, unless a policy refuses it.
@@ -2643,6 +2644,22 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 return;
             }
             if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                // A same-origin download has no target browsing context.
+                // Cross-origin HTTP links keep ordinary navigation handling.
+                if download && url.is_http() && with_env(|env| env.security_origin() == url.origin()) {
+                    let policy = if noreferrer {
+                        Some(rabbithole_net::ReferrerPolicy::NoReferrer)
+                    } else {
+                        with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse))
+                    };
+                    with_env(|env| {
+                        if env.has_browsing_context() && env.sandbox_flags() & crate::env::SANDBOX_NO_DOWNLOADS == 0 {
+                            let policy = policy.unwrap_or_else(|| env.referrer_policy());
+                            env.download_link(url, policy);
+                        }
+                    });
+                    return;
+                }
                 follow_hyperlink(realm, url, target, noopener, noreferrer);
             }
         }

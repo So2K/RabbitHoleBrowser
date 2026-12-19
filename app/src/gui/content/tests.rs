@@ -1394,3 +1394,34 @@ fn paused_mse_video_shows_its_first_picture() {
         assert!(ok, "{fixture}: the paused video never showed a picture");
     }
 }
+
+#[test]
+fn a_download_link_reaches_the_browser_only_after_user_activation() {
+    let (sink, rx) = sink();
+    let (tx, downloads) = std::sync::mpsc::channel();
+    let mut config = config(ViewSize::new(800, 600, 1.0));
+    config.download = Some(Arc::new(move |request| { tx.send(request).unwrap(); }));
+    let tab = unique_tab();
+    let h = ContentHandle::spawn(tab, 1, config, sink);
+    h.send(ToContent::SetActive(true));
+    load(&h, r#"<!doctype html><body style="margin:0">
+        <button style="width:200px;height:80px" onclick="download('/manual')">save</button>
+        <script>
+        function download(path) {
+            let a = document.createElement('a');
+            a.download = 'file';
+            a.href = path;
+            a.rel = 'noreferrer';
+            document.body.appendChild(a);
+            a.click();
+        }
+        download('/automatic');
+        </script>"#);
+    wait_for(&rx, tab, Duration::from_secs(10), is_frame).expect("first frame");
+    h.send(ToContent::PointerDown { x: 50.0, y: 30.0, button: 0, mods: Default::default(), click_count: 1 });
+    h.send(ToContent::PointerUp { x: 50.0, y: 30.0, button: 0, mods: Default::default(), inside: true });
+    let download = downloads.recv_timeout(Duration::from_secs(10)).expect("activated download");
+    assert_eq!(download.url.path, "/manual");
+    assert!(download.user_activation);
+    assert_eq!(download.referrer_policy, rabbithole_engine::net::ReferrerPolicy::NoReferrer);
+}

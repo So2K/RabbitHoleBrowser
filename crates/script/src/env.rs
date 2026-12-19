@@ -215,6 +215,8 @@ pub trait HostEnv {
     /// activation for `remaining_ms` more milliseconds. Navigations it
     /// starts meanwhile follow a user gesture (`Sec-Fetch-User`).
     fn set_user_activation(&mut self, _remaining_ms: f64) {}
+    /// A permitted same-origin HTTP download initiated by a hyperlink.
+    fn download_link(&mut self, _url: Url, _policy: rabbithole_net::ReferrerPolicy) {}
     fn navigate(&mut self, url: Url, replace: bool);
     fn reload_document(&mut self, url: Url) { self.navigate(url, true); }
     fn history_url_changed(&mut self, _url: &str) {}

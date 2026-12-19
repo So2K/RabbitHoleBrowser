@@ -259,6 +259,7 @@ fn record_frame_requests_with_gates(mut gates: HashMap<&'static str, Receiver<()
                 "/async/child.js" => ("200 OK", "text/javascript", "parent.mark('child script')"),
                 "/async/missing.js" => ("404 Not Found", "text/javascript", "mark('unexpected')"),
                 "/attachment" => ("200 OK", "application/octet-stream", "download"),
+                "/original-frame" => ("200 OK", "text/html", "<p>original</p><script>addEventListener('unload', () => parent.postMessage('unloaded', '*'))</script>"),
                 "/proxy-document/first" => ("200 OK", "text/html", "<p id=first>First</p>"),
                 "/proxy-document/second" => ("200 OK", "text/html", "<p id=second>Second</p>"),
                 "/leave/first" => ("200 OK", "text/html", "
@@ -431,6 +432,63 @@ fn download_fallback_document_inherits_its_owners_base_url() {
         settle(&engine, &mut page);
         assert_eq!(recorder.paths(), ["/attachment"]);
         assert_eq!(eval(&engine, &mut page, "loaded"), format!("about:blank,{}/assets/", recorder.origin));
+    }
+}
+
+#[test]
+fn downloads_leave_a_committed_document_in_place_without_resource_timings() {
+    for shared in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let mut page = engine.load_html(r#"<!doctype html><iframe src="/original-frame"></iframe>"#,
+            url, Viewport { width: 800.0, height: 600.0 });
+        settle(&engine, &mut page);
+        assert_eq!(recorder.paths(), ["/original-frame"]);
+        eval(&engine, &mut page, r#"
+            var unloaded = false, frame = document.querySelector('iframe');
+            addEventListener('message', () => unloaded = true);
+            frame.src = '/attachment';
+        "#);
+        settle(&engine, &mut page);
+        assert_eq!(recorder.paths(), ["/attachment"]);
+        assert_eq!(eval(&engine, &mut page, r#"
+            [frame.contentDocument.querySelector('p').textContent, unloaded,
+             performance.getEntriesByName(location.origin + '/attachment').length].join()
+        "#), "original,false,0", "shared realms {shared}");
+    }
+}
+
+#[test]
+fn a_download_link_obeys_the_frame_sandbox_without_navigating() {
+    for shared in [false, true] {
+        let recorder = record_frame_requests();
+        let mut engine = engine();
+        engine.shared_frame_agents = shared;
+        let url = Url::parse(&format!("{}/parent", recorder.origin)).unwrap();
+        let child = |name, flags| format!(r#"
+            <iframe sandbox="allow-scripts allow-same-origin {flags}" srcdoc="
+                <a download rel=noreferrer href='/{name}'>file</a>
+                <script>
+                addEventListener('message', () => document.querySelector('a').click());
+                addEventListener('unload', () => parent.postMessage('unloaded', '*'));
+                </script>"></iframe>"#);
+        let html = format!("<!doctype html>{}{}", child("allowed", "allow-downloads"), child("blocked", ""));
+        let mut page = engine.load_html(&html, url, Viewport { width: 800.0, height: 600.0 });
+        settle(&engine, &mut page);
+        eval(&engine, &mut page, r#"
+            var unloaded = false;
+            addEventListener('message', () => unloaded = true);
+            for (const frame of document.querySelectorAll('iframe')) frame.contentWindow.postMessage('click', '*');
+        "#);
+        settle(&engine, &mut page);
+        assert_eq!(recorder.requests.recv_timeout(Duration::from_secs(2)).unwrap(), ("/allowed".into(), None));
+        settle(&engine, &mut page);
+        assert!(recorder.paths().is_empty());
+        assert_eq!(eval(&engine, &mut page, r#"
+            [unloaded, ...Array.from(document.querySelectorAll('iframe'), f => f.contentDocument.URL)].join()
+        "#), "false,about:srcdoc,about:srcdoc", "shared realms {shared}");
     }
 }
 

@@ -1134,6 +1134,16 @@ impl HostEnv for EngineEnv<'_> {
     fn set_user_activation(&mut self, remaining_ms: f64) {
         self.page.script.user_activation_until = (remaining_ms > 0.0).then(|| std::time::Instant::now() + std::time::Duration::from_millis(remaining_ms as u64));
     }
+    fn download_link(&mut self, url: Url, policy: rabbithole_net::ReferrerPolicy) {
+        let active = self.page.script.user_activation_until.is_some_and(|until| until > std::time::Instant::now());
+        let request = Request::get(url).with_dest(rabbithole_net::Destination::Empty)
+            .with_referer(self.page.navigation_source_url()).with_referrer_policy(policy).with_user_activation(active);
+        if let Some(download) = &self.engine.link_download {
+            download(request);
+        } else {
+            let _ = self.fetch_background(request);
+        }
+    }
     fn navigate(&mut self, url: Url, replace: bool) {
         self.page.script.pending_navigation = Some(PendingNavigation {
             request: Request::get(url).with_referer(self.page.navigation_source_url()).with_referrer_policy(self.page.referrer_policy).with_user_activation(self.page.user_activation_active()),
