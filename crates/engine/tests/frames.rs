@@ -66,6 +66,22 @@ fn shared_frame_native_reads_do_not_invalidate_the_frame() {
 }
 
 #[test]
+fn request_and_response_slots_cross_into_a_frame_of_the_same_agent() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe>");
+    let out = eval(&engine, &mut page, r#"
+        const frame = document.querySelector('iframe').contentWindow;
+        const request = new Request('/x', { mode: 'same-origin', redirect: 'manual', method: 'PUT' });
+        const copy = new frame.Request(request);
+        const response = new frame.Response('body', { status: 201, statusText: 'Made' });
+        const clone = new Response(response.body, response);
+        [copy.mode, copy.redirect, copy.method, clone.status, clone.statusText].join(',');
+    "#);
+    assert_eq!(out, "same-origin,manual,PUT,201,Made");
+}
+
+#[test]
 fn pending_custom_element_connection_follows_the_adopted_wrapper() {
     let mut engine = engine();
     engine.shared_frame_agents = true;

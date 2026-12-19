@@ -84,6 +84,8 @@ struct WorkerStart {
 pub(crate) struct PendingWorker {
     start: WorkerStart,
     fetch: WorkerScriptFetch,
+    /// Redirects a service worker answered the script request with so far.
+    redirects: u8,
 }
 
 struct WorkerScriptFetch {
@@ -267,11 +269,13 @@ fn utf8_decode(body: &[u8]) -> String {
 /// a JavaScript MIME type (data: and blob: URLs included) are failures.
 fn load_script_sync(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let url = arg_str(realm, args, 0)?;
-    match crate::fetch::do_fetch(&url, "GET", &[], &[]) {
-        Ok(r) if r.status < 400 && (r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type)) => {
-            let text = Value::str(&utf8_decode(&r.body));
+    match crate::fetch::do_fetch_cached(&url, "GET", &[], &[], crate::service_worker::import_cache_mode(), Some(Destination::Script)) {
+        // A service worker's imports must carry a JavaScript MIME type; other workers also accept none.
+        Ok(r) if r.status < 400 && (if crate::service_worker::is_worker(&state().borrow().service_worker) { crate::node::is_js_mime(&r.content_type) } else { r.content_type.is_empty() || crate::node::is_js_mime(&r.content_type) }) => {
+            let source = utf8_decode(&r.body);
+            crate::service_worker::record_import(&url, &source);
             let final_url = Value::str(&r.url.to_string());
-            Ok(realm.new_array_value(vec![text, final_url]))
+            Ok(realm.new_array_value(vec![Value::str(&source), final_url]))
         }
         _ => Ok(Value::Null),
     }
@@ -598,7 +602,7 @@ impl ScriptHost {
             match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
                 Ok(Some((reply, cancellation))) => {
                     let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
-                    self.pending_workers.push(PendingWorker { start, fetch });
+                    self.pending_workers.push(PendingWorker { start, fetch, redirects: 0 });
                     return;
                 }
                 Ok(None) => env.fetch(request),
@@ -613,17 +617,40 @@ impl ScriptHost {
         let mut index = 0;
         while let Some(pending) = self.pending_workers.get(index) {
             let response = match pending.fetch.reply.try_recv() {
-                Ok(result) => result.map(|reply| reply.response),
+                Ok(result) => result.and_then(|reply| reply.into_buffered()),
                 Err(TryRecvError::Disconnected) => Err("Worker startup response disconnected".into()),
                 Err(TryRecvError::Empty) => {
                     index += 1;
                     continue;
                 }
             };
-            let PendingWorker { start, mut fetch } = self.pending_workers.remove(index);
+            let PendingWorker { mut start, mut fetch, redirects } = self.pending_workers.remove(index);
             drop(fetch.cancellation.take());
-            self.finish_worker(env, start, response);
             progress = true;
+            // A redirect response from a service worker is followed (the next request may be intercepted again).
+            let next = match &response {
+                Ok(r) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && redirects < 20 => r.header("location").and_then(|location| start.url.join(location.trim())).filter(|u| u.is_http()),
+                _ => None,
+            };
+            if let Some(next) = next {
+                let destination = if start.shared.is_some() { Destination::SharedWorker } else { Destination::Worker };
+                let request = Request::get(next.clone())
+                    .with_dest(destination)
+                    .with_referer(self.referrer_source(env))
+                    .with_referrer_policy(self.request_referrer_policy(env))
+                    .with_mode(RequestMode::SameOrigin, CredentialsMode::SameOrigin);
+                start.url = next;
+                match self.enter(env, |_| Ok(crate::service_worker::intercept_fetch(&request))) {
+                    Ok(Some((reply, cancellation))) => {
+                        let fetch = WorkerScriptFetch { reply, cancellation: Some(cancellation) };
+                        self.pending_workers.insert(index, PendingWorker { start, fetch, redirects: redirects + 1 });
+                    }
+                    Ok(None) => { let fetched = env.fetch(request); self.finish_worker(env, start, fetched) }
+                    Err(error) => self.finish_worker(env, start, Err(error)),
+                }
+                continue;
+            }
+            self.finish_worker(env, start, response);
         }
         progress
     }
