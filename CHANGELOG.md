@@ -16,9 +16,15 @@ often. Deeply nested timers respect the 4 ms minimum delay.
 Documents in the same process can share script source text. An inline
 script stored in one text node can use the same immutable bytes as the
 JavaScript engine. Editing that node gives the DOM its own copy. Functions
-that have yet to run share empty bytecode tables. Each page can load up to
-six images concurrently in the background, including requests queued by later
-style changes.
+that have yet to run share empty bytecode tables and reuse their existing
+names and parameter counts.
+
+Each page can load up to six images concurrently in the background,
+including requests queued by later style changes. Removing a background
+releases the page's reference to its pixels. The browser can also discard
+decoded pixels of a detached still image when it has a source to restore
+them from. Reattaching the element or drawing it to a canvas makes the
+pixels available again. See [image memory](docs/image-memory.md).
 
 On Android the GPU tile array starts at up to 24 MiB for a phone-sized
 scene. Larger scenes can use the full budget (48 MiB by default). After
@@ -26,13 +32,21 @@ three seconds of presenting frames without tiles the presenter releases
 all but one slice. Returning to tiles repopulates the cache. Static
 embedded frames no longer require a fresh texture upload on every
 redraw. The compositor checks which pixels are visible before copying
-rows from a child frame.
+rows from a child frame. The browser can reuse the pixels in its existing
+scratch canvas if the same child is still visible in the same position
+with unchanged content. Video frames are always repainted.
 
 The browser paints ahead in the direction of scrolling, adjusts the
 distance to the scroll speed and uses nearby tiles as soon as they are
 ready. Small edits can update part of a tile. Transform and opacity
 animations can reuse the existing layout. Moving an anchor or one of its
 ancestors still updates the boxes positioned relative to it.
+
+A running transform can skip measurements of unrelated resize and
+intersection targets. Moving a target or one of its ancestors still
+updates the observation. Moving a node between documents refreshes the
+tracking information. Scripts reading the size of an animated element
+see the current frame's geometry.
 
 ### CSS and web APIs
 

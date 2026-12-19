@@ -143,8 +143,9 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Status (v0.2.78)
 
-This delivery reduces work in hidden tabs and memory reserved for Android
-compositing. Pages and embedded frames now use the display pixel ratio
+This delivery reduces work in hidden tabs, shares more JavaScript data
+and releases unused image memory. Android starts with a smaller graphics
+allocation for tiles. Pages and embedded frames now use the display pixel ratio
 when choosing images and evaluating media queries. See the
 [release notes](CHANGELOG.md#0278) for the CSS, worker and networking changes.
 
