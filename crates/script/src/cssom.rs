@@ -1275,13 +1275,6 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 .collect();
             return Some(items.join(", "));
         }
-        if !wide && !substituted && matches!(name, "transition-timing-function" | "animation-timing-function") {
-            let items: Vec<String> = rabbithole_style::values::split_commas(&parts)
-                .iter()
-                .map(|item| item.iter().map(|c| rabbithole_style::props::anim_valid::easing_css(c).unwrap_or_else(|| tokens_to_css(c))).collect::<Vec<_>>().join(" "))
-                .collect();
-            return Some(items.join(", "));
-        }
     }
     if transforms::handles(name) {
         return transforms::specified(name, tokens);
@@ -2644,6 +2637,12 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
 
 /// A computed value read from a style alone (no layout box).
 pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
+    // (Without a box, the resolved size is the computed one.)
+    match prop {
+        "width" => return computed_length_css(&s.width),
+        "height" => return computed_length_css(&s.height),
+        _ => {}
+    }
     computed_from_style(s, prop, Default::default(), Default::default())
 }
 
@@ -3222,6 +3221,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 rabbithole_style::Length::Percent(p) => format!("{}%", effects::num(*p)),
                 rabbithole_style::Length::Px(x) => px(*x),
                 rabbithole_style::Length::Calc(x, p) if *x == 0.0 => format!("{}%", effects::num(*p)),
+                rabbithole_style::Length::Calc(x, p) if *p == 0.0 => px(*x),
                 rabbithole_style::Length::Calc(x, p) => format!("calc({}% + {})", effects::num(*p), px(*x)),
                 _ => "0px".into(),
             };

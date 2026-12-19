@@ -125,8 +125,13 @@ pub struct CssAnimationInfo {
     pub order: u64,
     /// It ran to its end and no longer exists.
     pub ended: bool,
-    /// `@keyframes` frames: (offset, declarations).
-    pub keyframes: Vec<(f64, Vec<rabbithole_css::Declaration>)>,
+    /// `@keyframes` blocks per offset, in source order: (offset, easing,
+    /// composite, (longhand, computed value) pairs). Easing and composite
+    /// are empty when the block does not set them.
+    pub keyframes: Vec<(f64, String, String, Vec<(String, String)>)>,
+    /// The element's own computed value of every property the animation
+    /// animates (what its implicit keyframes hold).
+    pub base_values: Vec<(String, String)>,
 }
 
 /// Per-realm state of Web Animations.
@@ -425,28 +430,20 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
     let target = wrap_main(realm, info.node);
     let opt = |v: Option<f64>| v.map(Value::Number).unwrap_or(Value::Null);
     let mut frames = Vec::new();
-    for (offset, decls) in &info.keyframes {
-        let mut row = vec![Value::Number(*offset), Value::str(&info.keyframe_easing)];
-        let mut easing = None;
-        for d in decls {
-            let v = crate::cssom::tokens_to_css(&d.value);
-            if d.name == "animation-timing-function" {
-                easing = Some(v);
-                continue;
-            }
-            // Other `animation-*` properties and custom properties are not
-            // animated by a keyframe.
-            if (d.name.starts_with("animation-") && d.name != "animation-composition") || d.name.starts_with("--") {
-                continue;
-            }
-            row.push(Value::str(&d.name));
-            row.push(Value::str(v.trim()));
-        }
-        if let Some(e) = easing {
-            row[1] = Value::str(e.trim());
+    for (offset, easing, composite, props) in &info.keyframes {
+        let mut row = vec![Value::Number(*offset), Value::str(easing), Value::str(composite)];
+        for (name, value) in props {
+            row.push(Value::str(name));
+            row.push(Value::str(value));
         }
         frames.push(array(realm, row));
     }
+    let mut base_values = Vec::new();
+    for (name, value) in &info.base_values {
+        base_values.push(Value::str(name));
+        base_values.push(Value::str(value));
+    }
+    let base_values = array(realm, base_values);
     let frames = array(realm, frames);
     let timeline = match &info.timeline {
         None => Value::Null,
@@ -494,6 +491,8 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
             ("easing", Value::str(&info.easing)),
             ("order", Value::Number(info.order as f64)),
             ("keyframes", frames),
+            ("baseValues", base_values),
+            ("keyframeEasing", Value::str(&info.keyframe_easing)),
         ],
     )
 }

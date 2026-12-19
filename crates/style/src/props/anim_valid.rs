@@ -38,6 +38,11 @@ fn time(c: &[Token]) -> Option<f32> {
 
 /// Whether `c` is an `<easing-function>`.
 fn easing(c: &[Token]) -> bool {
+    super::misc::is_timing_function(c) || easing_basic(c)
+}
+
+/// The plain-number grammar (also accepts functions evaluated per element).
+fn easing_basic(c: &[Token]) -> bool {
     if let Some(k) = values::ident(c) {
         return EASING_KW.contains(&k.as_str());
     }

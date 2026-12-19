@@ -25,6 +25,11 @@ pub fn timing_list_specified(tokens: &[Token]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(", "))
 }
 
+/// Whether `c` is a valid `<easing-function>` (the specified-value grammar).
+pub fn is_timing_function(c: &[Token]) -> bool {
+    timing_text(c, false).is_some_and(|t| !t.contains("NaN"))
+}
+
 /// A number in its shortest exact form (a bezier point must round-trip).
 fn fmt_easing(x: f64) -> String {
     if x == 0.0 { "0".into() } else { format!("{}", x as f32) }
