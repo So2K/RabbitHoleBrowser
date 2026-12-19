@@ -624,6 +624,41 @@ fn image_set_picks_supported_1x() {
     assert_eq!(s.background_layers[0].image, BackgroundImage::Url("lo.png".into()));
 }
 
+struct DprRestore(f32);
+impl Drop for DprRestore {
+    fn drop(&mut self) {
+        rabbithole_css::media::set_device_pixel_ratio(self.0);
+    }
+}
+
+#[test]
+fn image_set_follows_the_device_pixel_ratio() {
+    let _restore = DprRestore(rabbithole_css::media::device_pixel_ratio());
+    let set = "background-image: image-set(url(a.png) 1x, url(b.png) 2x, url(c.png) 3x)";
+    let chosen = |dpr: f32, decls: &str| {
+        rabbithole_css::media::set_device_pixel_ratio(dpr);
+        one(decls).background_layers[0].image.clone()
+    };
+    assert_eq!(chosen(1.0, set), BackgroundImage::Url("a.png".into()));
+    assert_eq!(chosen(2.0, set), BackgroundImage::ScaledUrl("b.png".into(), 2.0));
+    // Smallest resolution >= the ratio.
+    assert_eq!(chosen(2.625, set), BackgroundImage::ScaledUrl("c.png".into(), 3.0));
+    assert_eq!(chosen(3.0, set), BackgroundImage::ScaledUrl("c.png".into(), 3.0));
+    // Nothing dense enough: the densest one, shown at its own scale.
+    assert_eq!(chosen(4.0, set), BackgroundImage::ScaledUrl("c.png".into(), 3.0));
+    // Other units, `type()` filtering and the 1x default of a bare url.
+    assert_eq!(chosen(2.0, "background-image: image-set(url(a.png), url(b.png) 192dpi)"), BackgroundImage::ScaledUrl("b.png".into(), 2.0));
+    assert_eq!(chosen(2.0, "background-image: image-set(url(a.png) 1x, url(b.avif) type('image/xyz') 2x)"), BackgroundImage::Url("a.png".into()));
+    assert_eq!(chosen(3.0, "background-image: image-set(url(a.png))"), BackgroundImage::Url("a.png".into()));
+    // `content` takes the same choice.
+    rabbithole_css::media::set_device_pixel_ratio(2.625);
+    let s = one("content: image-set(url(a.png) 1x, url(b.png) 2x)");
+    assert_eq!(s.content, Content::Items(vec![ContentItem::ScaledUrl("b.png".into(), 2.0)]));
+    rabbithole_css::media::set_device_pixel_ratio(1.0);
+    let s = one("content: image-set(url(a.png) 1x, url(b.png) 2x)");
+    assert_eq!(s.content, Content::Items(vec![ContentItem::Url("a.png".into())]));
+}
+
 #[test]
 fn part_rules_reach_named_parts_of_the_hosts_shadow_tree() {
     use rabbithole_gfx::Color;

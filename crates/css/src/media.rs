@@ -165,6 +165,19 @@ impl Tri {
 
 rabbithole_tls::thread_local! {
     static DEVICE_SIZE: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+    static DEVICE_PIXEL_RATIO: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+/// The device pixel ratio of the display the page is on (`resolution`,
+/// `-webkit-device-pixel-ratio`), set by the embedder. Frames share it.
+/// Non-finite or non-positive values mean 1.
+pub fn set_device_pixel_ratio(dpr: f32) {
+    DEVICE_PIXEL_RATIO.with(|d| d.set(if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 }));
+}
+
+/// See [`set_device_pixel_ratio`]; 1 by default.
+pub fn device_pixel_ratio() -> f32 {
+    DEVICE_PIXEL_RATIO.with(|d| d.get())
 }
 
 /// The size of the screen the page is on (`device-width`, `device-height`
@@ -627,8 +640,9 @@ impl MediaQuery {
         self.alternatives.iter().map(|a| a.serialize()).collect()
     }
 
+    /// Evaluate at the display's device pixel ratio ([`device_pixel_ratio`]).
     pub fn evaluate(&self, env: &MediaEnv) -> bool {
-        self.evaluate_dpr(env, 1.0)
+        self.evaluate_dpr(env, device_pixel_ratio())
     }
 
     /// Evaluate on a display of `dpr` device pixels per CSS pixel.
@@ -1344,6 +1358,39 @@ mod tests {
         assert!(m("(width: calc(50vw + 400px))") && !m("(width: calc(50vw + 401px))"));
         assert!(m("(height: calc(50vh + 300px))") && m("(min-height: calc(100vh - 5em))") && m("(min-width: calc(100vw - 1px))") && m("(width: calc(100vw))"));
         assert!(!m("(width: calc(1vw + 1))"));
+    }
+
+    /// Sets the thread's device pixel ratio and restores it on drop (tests
+    /// share threads).
+    struct DprGuard(f32);
+    impl DprGuard {
+        fn set(dpr: f32) -> DprGuard {
+            let g = DprGuard(device_pixel_ratio());
+            set_device_pixel_ratio(dpr);
+            g
+        }
+    }
+    impl Drop for DprGuard {
+        fn drop(&mut self) {
+            set_device_pixel_ratio(self.0);
+        }
+    }
+
+    #[test]
+    fn evaluates_at_the_set_device_pixel_ratio() {
+        let _g = DprGuard::set(2.625);
+        assert!(m("(resolution: 2.625dppx)") && m("(min-resolution: 2dppx)") && !m("(min-resolution: 3dppx)") && m("(max-resolution: 3dppx)"));
+        assert!(m("(-webkit-min-device-pixel-ratio: 2)") && !m("(-webkit-min-device-pixel-ratio: 3)") && m("(-webkit-device-pixel-ratio: 2.625)"));
+        assert!(m("(min-resolution: 192dpi)") && !m("(min-resolution: 288dpi)") && m("(resolution: 252dpi)"));
+        assert!(m("(min-resolution: 75dpcm)") && !m("(min-resolution: 120dpcm)"));
+        assert!(!m("(resolution: 1x)") && m("(resolution > 2x)") && m("(1x < resolution < 3x)"));
+        set_device_pixel_ratio(3.0);
+        assert!(m("(min-resolution: 3dppx)") && m("(-webkit-min-device-pixel-ratio: 3)") && m("(min-resolution: 288dpi)") && m("(min-resolution: 113dpcm)"));
+        set_device_pixel_ratio(f32::NAN);
+        assert_eq!(device_pixel_ratio(), 1.0);
+        set_device_pixel_ratio(-2.0);
+        assert_eq!(device_pixel_ratio(), 1.0);
+        assert!(m("(resolution: 1x)"));
     }
 
     #[test]

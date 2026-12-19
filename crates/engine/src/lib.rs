@@ -918,6 +918,7 @@ impl Loader {
         if debug {
             eprintln!("[load] stylesheets {:?}", t.elapsed());
         }
+        rabbithole_css::media::set_device_pixel_ratio(self.device_pixel_ratio);
         let env = media_env(viewport, self.load_scripts);
 
         // A throw-away cascade on this thread to discover referenced
@@ -3404,7 +3405,10 @@ fn media_env(viewport: Viewport, scripting: bool) -> MediaEnv {
 
 /// The media environment of a page. The top-level page's viewport is the
 /// screen that `device-width` and friends measure, for it and its frames.
-fn page_media_env(page: &Page, scripting: bool) -> MediaEnv {
+/// Sets the thread's device pixel ratio to `dpr` for the style pass.
+fn page_media_env(page: &Page, scripting: bool, dpr: f32) -> MediaEnv {
+    // Every frame depth shares the display's pixel ratio (`resolution`).
+    rabbithole_css::media::set_device_pixel_ratio(dpr);
     if page.frame_depth == 0 {
         rabbithole_css::media::set_device_size(Some((page.viewport.width, page.viewport.height)));
     }
