@@ -345,3 +345,20 @@ fn bench_animation_ticks() {
         }
     }
 }
+
+#[test]
+fn animated_layers_over_the_layer_pixel_budget_paint_as_ordinary_layers_with_the_same_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let html = page(SLIDE_FADE, "animation:k 10s linear -3s infinite paused;");
+    let plain = Tab::start(&html, DEV1, false);
+    let want = plain.pixels(&plain.settled());
+    drop(plain);
+    // Room for no tile of pixels at all: every layer of the page is declined.
+    super::super::tiled_layers::set_pixel_limit_test_override(Some(1));
+    let over = Tab::start(&html, DEV1, true);
+    let got = over.settled();
+    super::super::tiled_layers::set_pixel_limit_test_override(None);
+    assert!(animated_layers(&got).is_empty(), "no animated layer over the budget");
+    let (m, n) = max_delta(&want, &over.pixels(&got));
+    assert_eq!((m, n), (0, 0), "the layers painted the old way show the animation's current step");
+}

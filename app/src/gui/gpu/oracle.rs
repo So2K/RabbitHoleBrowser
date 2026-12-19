@@ -168,7 +168,7 @@ fn tiled(specs: &[LayerSpec], scale: f32, what: &dyn Fn(usize, i32, i32) -> (u64
     let layers: Vec<LayerInfo> = specs
         .iter()
         .enumerate()
-        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky })
+        .map(|(i, s)| LayerInfo { id: i as u16, kind: s.kind, origin_dev: s.origin, size_dev: s.size, offset_dev: s.offset, opaque: i == 0, sticky: s.sticky, props: None })
         .collect();
     let tree = Arc::new(LayerTree { layers, scale, background: Color::WHITE });
     let mut updates = Vec::new();
