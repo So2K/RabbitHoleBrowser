@@ -1091,6 +1091,29 @@
     'mask-image', 'will-change', 'font-family', 'box-shadow', 'text-shadow']);
   const IMAGE_PROPS = new Set(['background-image', 'list-style-image', 'border-image-source', 'mask-image', 'shape-outside', 'content', 'cursor']);
 
+  // A single token can serialize a compound property. Such a value is
+  // still bound to that property, even when it looks like a unit value.
+  const COMPOUND = new Set(['background', 'margin', 'padding', 'border', 'border-radius',
+    'border-width', 'border-style', 'border-color', 'border-top', 'border-right', 'border-bottom', 'border-left',
+    'border-inline', 'border-inline-start', 'border-inline-end', 'border-block', 'border-block-start', 'border-block-end']);
+  const GRID_LINES = new Set(['grid-row-start', 'grid-row-end', 'grid-column-start', 'grid-column-end']);
+  const GRID_TRACKS = new Set(['grid-auto-rows', 'grid-auto-columns', 'grid-template-rows', 'grid-template-columns']);
+
+  // Check the typed object before serializing it. The CSS grammar may
+  // accept the same text with a different type, in particular unitless 0.
+  function acceptsNumeric(property, value) {
+    if (COMPOUND.has(property) || GRID_LINES.has(property)) return false;
+    if (GRID_TRACKS.has(property)) return isLengthish(value)
+      || (value instanceof CSSUnitValue && value.unit === 'fr' && value.value >= 0);
+    switch (property) {
+      case 'filter': case 'backdrop-filter': case '-webkit-filter': case '-webkit-backdrop-filter': return false;
+      case 'background-size': case 'mask-size': return isLengthish(value);
+      case 'column-height': return isLength(value);
+      case 'offset-rotate': return isAngle(value);
+      default: return true;
+    }
+  }
+
   const splitTopLevel = (text, sep) => {
     const out = [];
     let depth = 0, start = 0, quote = null;
@@ -1112,10 +1135,11 @@
     if (property.startsWith('--')) return reifyCustom(property, text);
     if (/var\(/i.test(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
+    if (COMPOUND.has(property)) return opaque(text, property);
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
     if (tokens.length === 1 && tokens[0].type === 'ident') return new CSSKeywordValue(tokens[0].name);
     const numeric = parseNumeric(tokens);
-    if (numeric) return numeric;
+    if (numeric) return GRID_LINES.has(property) ? opaque(text, property) : numeric;
     if (property === 'transform') {
       const t = transformFrom(text);
       if (t) return t;
@@ -1227,7 +1251,14 @@
         if (v[S].property !== property) throw new TypeError('The value belongs to another property');
         return v[S].text;
       }
+      if (v instanceof CSSTransformValue && property !== 'transform' && property !== '-webkit-transform') {
+        throw new TypeError('This property does not take a transform');
+      }
+      if (v instanceof CSSNumericValue && !acceptsNumeric(property, v)) {
+        throw new TypeError('Incompatible numeric value for ' + property);
+      }
       let text = String(v);
+      if (v instanceof CSSUnitValue && v.value < 0 && GRID_TRACKS.has(property)) text = 'calc(' + text + ')';
       if (v instanceof CSSUnparsedValue) return text;
       if (v instanceof CSSKeywordValue) {
         if (WIDE.has(text.toLowerCase()) || g.CSS.supports(property, text)) return text;

@@ -3109,9 +3109,10 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
         // (The SVG painting properties are not mapped either: the renderer
         // reads their attributes, and so does getComputedStyle. Mapping them
         // gave every shape of a chart its own declarations to apply.)
-        // (A painting property whose value uses `var()` is: only the cascade
-        // can substitute the variables.)
-        let mapped = svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("));
+        // Variables and calculated stroke metrics need the cascade's
+        // substitution and length context. Leave simple attributes alone.
+        let mapped = svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("))
+            || (svg_stroke_metric(name) && value.contains('('));
         // (A value cannot add other declarations.)
         if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
             continue;
@@ -4380,7 +4381,7 @@ fn fit_content_fn(c: &[Token], ctx: &LengthContext, width: bool) -> Option<Lengt
 /// Sizes and padding reject negative literals. Calculations can cross
 /// zero after substitution or unit conversion. Clamp a resolved value
 /// in its own unit and defer mixed calculations to layout.
-fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anchor: bool) -> Option<Length> {
+pub(crate) fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anchor: bool) -> Option<Length> {
     if !non_negative(c) { return None; }
     let length = if allow_anchor {
         props::anchor_length::length(c, false, ctx)?
@@ -5178,6 +5179,51 @@ const SVG_PROPS: &[&str] = &[
     "color-interpolation",
 ];
 
+/// Numeric stroke properties shared by CSSOM and SVG presentation.
+pub fn svg_stroke_metric(name: &str) -> bool {
+    matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit")
+}
+
+/// Resolve once for the renderer, hit testing, interpolation and CSSOM.
+/// SVG also takes nonzero unitless lengths. Negative literals invalidate
+/// the whole declaration, whereas calculations clamp at computed value time.
+fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>> {
+    let list = name == "stroke-dasharray";
+    let parts = values::components(value);
+    if list && matches!(parts.as_slice(), [c] if values::is_ident(c, "none")) {
+        return Some(value.to_vec());
+    }
+    if !list && parts.len() != 1 { return None; }
+    let signed = name == "stroke-dashoffset";
+    let bound = |v: f32| if signed { v } else { v.max(0.0) };
+    let mut out = Vec::with_capacity(parts.len());
+    let mut after_value = false;
+    for c in parts {
+        if matches!(c, [Token::Comma]) {
+            if !after_value { return None; }
+            after_value = false;
+            continue;
+        }
+        if !signed && values::negative_literal(c) { return None; }
+        if !out.is_empty() { out.push(Token::Comma); }
+        after_value = true;
+        if let Some(n) = values::number(c) {
+            out.push(Token::computed_number(f64::from(bound(n))));
+        } else if name == "stroke-miterlimit" {
+            return None;
+        } else {
+            match resolve_len_no_auto(c, ctx)? {
+                Length::Px(px) => out.push(Token::Dimension(bound(px / ctx.zoom), "px".into())),
+                Length::Percent(p) => out.push(Token::Percentage(bound(p))),
+                // Mixed percentages need the SVG viewport, not a CSS box.
+                l @ (Length::Calc(..) | Length::Math(_)) if !is_calc_size(l) => out.extend_from_slice(c),
+                _ => return None,
+            }
+        }
+    }
+    after_value.then_some(out)
+}
+
 fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) {
     let resolved_filter;
     let value = if matches!(name, "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter") {
@@ -5201,7 +5247,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 return;
             }
         }
-        let v = value.to_vec();
+        let v = if svg_stroke_metric(name) && wide_keyword(value).is_none() {
+            let Some(v) = svg_stroke_value(name, value, ctx) else { return };
+            v
+        } else {
+            value.to_vec()
+        };
         match style.svg_props.iter_mut().find(|(n, _)| n == name) {
             Some(slot) => slot.1 = v,
             None => style.svg_props.push((name.to_string(), v)),
@@ -6057,7 +6108,7 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("overflow-x", "scroll"), ("overflow-y", "scroll"), ("box-sizing", "border-box"), ("text-align", "right"),
     ("white-space", "pre"), ("text-transform", "uppercase"), ("font-style", "italic"), ("font-weight", "300"),
     ("flex-direction", "column"), ("flex-wrap", "wrap"), ("border-top-width", "7px"), ("border-top-style", "dotted"),
-    ("border-top-color", "rgb(1, 2, 3)"),
+    ("border-top-color", "rgb(1, 2, 3)"), ("border-radius", "2px"),
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
     ("column-gap", "7px"), ("row-gap", "7px"),
@@ -6189,6 +6240,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if svg_stroke_metric(name) {
+        return Some(crate::specified_math::pending_substitution(value) ||
+            svg_stroke_value(name, value, &values::calc_context()).is_some());
     }
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
@@ -6323,7 +6378,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if changed {
         return Some(true);
     }
-    if SUPPORTS_CHECKED.contains(&name) {
+    if SUPPORTS_CHECKED.contains(&name) || props::effects::radius_property(name) {
         return Some(false);
     }
     None

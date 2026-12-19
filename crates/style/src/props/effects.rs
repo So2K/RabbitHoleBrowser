@@ -177,13 +177,15 @@ pub fn corner_shape(c: &[Token]) -> Option<CornerShape> {
     })
 }
 
+/// The border-radius shorthand and its physical and logical corners.
+pub fn radius_property(name: &str) -> bool {
+    matches!(name, "border-radius"
+        | "border-top-left-radius" | "border-top-right-radius" | "border-bottom-left-radius" | "border-bottom-right-radius"
+        | "border-start-start-radius" | "border-start-end-radius" | "border-end-start-radius" | "border-end-end-radius")
+}
+
 fn radius_len(c: &[Token], ctx: &LengthContext) -> Option<Length> {
-    let l = super::len_no_auto(c, ctx)?;
-    Some(match l {
-        Length::Px(v) => Length::Px(v.max(0.0)),
-        Length::Percent(p) => Length::Percent(p.max(0.0)),
-        other => other,
-    })
+    crate::cascade::nonnegative_box_length(c, ctx, false)
 }
 
 /// Parse a comma separated shadow list. `allow_spread_inset` for box-shadow.

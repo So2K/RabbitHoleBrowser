@@ -1120,6 +1120,8 @@ fn scroll_edge_property(name: &str) -> bool {
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || name == "object-position"
+        || rabbithole_style::cascade::svg_stroke_metric(name)
+        || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
         || wrap_property(name)
         || font_props::handles(name)
@@ -1309,6 +1311,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if wide || rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
             return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
                 .then(|| shapes::specified_position(&parts));
+        }
+        if (rabbithole_style::cascade::svg_stroke_metric(name) || rabbithole_style::props::effects::radius_property(name))
+            && !rabbithole_style::specified_math::pending_substitution(tokens)
+            && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
+            return None;
         }
         if let Some(valid) = rabbithole_style::cascade::integer_validator(name) {
             if !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
@@ -1968,8 +1975,7 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
     if font_props::handles(&name) && font_props::specified(&name, &tokens).is_none() {
         return Ok(Value::Bool(false));
     }
-    Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) != Some(false)
-        && rabbithole_style::cascade::supports_declaration(&name, &tokens).is_some()))
+    Ok(Value::Bool(rabbithole_style::cascade::supports_declaration(&name, &tokens) == Some(true)))
 }
 
 /// `cssomRegisteredSyntax(name)`: the syntax of a registered custom

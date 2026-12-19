@@ -417,3 +417,136 @@ fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving
     })()"#);
     assert_eq!(got, "3/ok/SyntaxError/ok/SyntaxError");
 }
+
+#[test]
+fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const transform = new CSSTransformValue([new CSSTranslate(CSS.px(8), CSS.px(3))]);
+        const out = [];
+        for (const [name, text, bad] of [
+            ['filter', 'blur(3px)', CSS.px(2)],
+            ['filter', 'none', transform],
+            ['stroke-opacity', '0.5', transform],
+            ['margin', '12px', CSS.px(3)],
+            ['background', 'red', CSS.percent(5)],
+            ['border-block-start', 'solid 2px', CSS.px(3)],
+            ['grid-row-start', '3', CSS.number(2)],
+            ['grid-column-end', 'span 2', new CSSMathSum(CSS.number(1), CSS.number(2))],
+            ['grid-template-columns', '10px', CSS.number(0)],
+            ['grid-auto-rows', '1fr', CSS.fr(-2)],
+            ['offset-rotate', 'auto', CSS.number(0)]
+        ]) {
+            m.set(name, text);
+            const old = t.style.getPropertyValue(name);
+            let rejected = false;
+            try { m.set(name, bad); } catch (err) { rejected = err instanceof TypeError; }
+            if (!old || !rejected || t.style.getPropertyValue(name) !== old) out.push(name);
+        }
+        m.set('transform', transform);
+        m.set('grid-auto-rows', CSS.fr(2));
+        out.push(m.get('transform').constructor.name, String(m.get('grid-auto-rows')));
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "CSSTransformValue|2fr");
+}
+
+#[test]
+fn typed_compound_values_round_trip_as_property_bound_values() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const names = [['margin','5px'], ['background','green'], ['border-radius','7px'], ['grid-row-start','2']];
+        const out = [];
+        for (const [name, text] of names) {
+            const original = CSSStyleValue.parse(name, text);
+            m.set(name, original);
+            out.push(original.constructor.name, m.get(name).constructor.name);
+            try { m.set('width', original); out.push('accepted'); } catch (err) {
+                if (!(err instanceof TypeError)) out.push('wrong exception');
+            }
+        }
+        m.set('grid-row-start', new CSSKeywordValue('auto'));
+        out.push(m.get('grid-row-start').constructor.name);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), format!("{}CSSKeywordValue", "CSSStyleValue|".repeat(8)));
+}
+
+#[test]
+fn svg_stroke_properties_keep_numeric_types_and_ranges() {
+    let (e, mut page) = load("<!doctype html><svg><path id=s style='font-size:10px'/></svg>");
+    let js = "const t = document.getElementById('s'), m = t.attributeStyleMap, c = t.computedStyleMap();
+        const bad = [];
+        for (const [name, value] of [
+            ['stroke-width', CSS.s(1)], ['stroke-dashoffset', CSS.deg(1)],
+            ['stroke-dasharray', CSS.fr(1)], ['stroke-miterlimit', CSS.px(1)],
+            ['stroke-miterlimit', new CSSMathSum(CSS.percent(3), CSS.percent(1))]
+        ]) {
+            try { m.set(name, value); bad.push(name); } catch (e) {
+                if (!(e instanceof TypeError)) bad.push('wrong exception');
+            }
+        }
+        const out = [bad.join(',')];
+        for (const [name, value] of [
+            ['stroke-miterlimit', new CSSMathSum(CSS.number(2), CSS.number(3))],
+            ['stroke-miterlimit', CSS.number(-1)],
+            ['stroke-width', CSS.em(-2)],
+            ['stroke-width', CSS.number(3)],
+            ['stroke-dasharray', CSS.percent(-10)],
+            ['stroke-dasharray', new CSSMathSum(CSS.number(3), CSS.number(4))],
+            ['stroke-dashoffset', CSS.percent(-3)]
+        ]) {
+            m.set(name, value);
+            out.push(m.get(name).constructor.name, String(c.get(name)));
+        }
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "|CSSMathSum|5|CSSMathSum|0|CSSMathSum|0px|CSSUnitValue|3px|CSSMathSum|0%|CSSMathSum|7px|CSSUnitValue|-3%");
+}
+
+#[test]
+fn svg_stroke_metrics_validate_the_whole_list_and_compute_before_inheritance() {
+    let (e, mut page) = load("<!doctype html><svg style='font-size:10px; stroke-width:calc(1em + 2px)'><g id=t style='font-size:20px; stroke-dasharray:1, 2em 3%'><path id=p stroke-dashoffset='calc(3px - 8px)'/></g></svg>");
+    let js = "const t = document.getElementById('t'), p = document.getElementById('p');
+        const out = [getComputedStyle(t).strokeWidth, getComputedStyle(p).strokeDashoffset];
+        for (const bad of ['1, -2', ', 3', '4,', '1,, 2', '1 none', 'auto', 'calc(4s)']) {
+            if (CSS.supports('stroke-dasharray', bad)) out.push(bad);
+            t.style.strokeDasharray = bad;
+        }
+        out.push(getComputedStyle(t).strokeDasharray);
+        t.style.setProperty('--width', '4px');
+        t.style.strokeWidth = 'calc(var(--width) + 2px)';
+        t.style.strokeWidth = '-3px';
+        out.push(getComputedStyle(t).strokeWidth);
+        t.style.strokeDasharray = 'none';
+        out.push(getComputedStyle(t).strokeDasharray);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "12px|-5px|1px, 40px, 3%|6px|none");
+}
+
+#[test]
+fn corner_radius_values_reject_negative_literals_and_handle_zero() {
+    let (e, mut page) = load("<!doctype html><div id=t style='border-top-left-radius:7px'></div>");
+    let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
+        const out = [CSS.supports('border-radius', '-2px'), CSS.supports('border-top-left-radius', 'calc(-2px)')];
+        t.style.borderTopLeftRadius = '-1px';
+        out.push(t.style.borderTopLeftRadius);
+        m.set('border-top-left-radius', CSS.px(0));
+        out.push(String(m.get('border-top-left-radius')));
+        m.set('border-bottom-right-radius', CSS.em(-2));
+        out.push(m.get('border-bottom-right-radius').constructor.name, getComputedStyle(t).borderBottomRightRadius);
+        m.set('border-start-end-radius', CSS.percent(-5));
+        out.push(m.get('border-start-end-radius').constructor.name, getComputedStyle(t).borderTopRightRadius);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "false|true|7px|0px|CSSMathSum|0px|CSSMathSum|0%");
+}
+
+#[test]
+fn shorthand_radii_reject_a_negative_component_even_on_the_second_axis() {
+    let (e, mut page) = load("<!doctype html><style>#t{border-radius:8px 9px / 10px 11px; border-radius:4px / -2px}</style><div id=t></div>");
+    let js = "const t = document.getElementById('t');
+        const out = [getComputedStyle(t).borderTopLeftRadius, getComputedStyle(t).borderTopRightRadius];
+        t.style.borderRadius = 'var(--r)';
+        t.style.setProperty('--r', '0 4px / calc(-3px) 7px');
+        t.style.borderRadius = '-1px 5px';
+        out.push(t.style.borderRadius, getComputedStyle(t).borderTopLeftRadius, getComputedStyle(t).borderTopRightRadius);
+        out.join('|')";
+    assert_eq!(eval(&e, &mut page, js), "8px 10px|9px 11px|var(--r)|0px|4px 7px");
+}
