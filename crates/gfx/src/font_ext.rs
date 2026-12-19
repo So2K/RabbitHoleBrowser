@@ -327,10 +327,19 @@ impl FontContext {
     pub fn select_family_stretch(&self, families: &[String], generic: Family, weight: u16, italic: bool, stretch: u16) -> FontId {
         for (i, fam) in families.iter().enumerate() {
             let Some(id) = self.select_one_family(fam, generic, weight, italic, stretch) else { continue };
-            // A family limited by unicode-range leaves the other characters
-            // to the later families of the list.
-            if self.has_range_limits(id) {
-                let mut chain: Vec<usize> = families[i + 1..].iter().filter_map(|f| self.select_one_family(f, generic, weight, italic, stretch)).map(|f| f.0).collect();
+            // A character the chosen family has no glyph for (outside its
+            // unicode-ranges, or simply missing from the font) is drawn
+            // with the next family of the list that has it (CSS Fonts 4
+            // §5.2), e.g. an icon font listed after a text font. Only a
+            // later named family (not a generic keyword, which the generic
+            // fallback covers) makes the chain worth a face variant.
+            // (Host fonts keep the generic fallback: a variant per system
+            // font would cost more than it gives.)
+            let (primary_family, web) = self.faces.borrow().get(id.0).map(|s| (s.family_lower.clone(), matches!(s.source, FaceSource::Bytes(_)))).unwrap_or_default();
+            let later: Vec<usize> = families[i + 1..].iter().filter_map(|f| self.select_one_family(f, generic, weight, italic, stretch)).map(|f| f.0).collect();
+            let names_other_family = web && later.iter().any(|&f| self.faces.borrow().get(f).is_some_and(|s| s.generic.is_none() && s.family_lower != primary_family));
+            if self.has_range_limits(id) || names_other_family {
+                let mut chain = later;
                 let last = self.select_default(generic, weight, italic, stretch).0;
                 if !chain.contains(&last) {
                     chain.push(last);
