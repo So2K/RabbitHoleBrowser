@@ -13,6 +13,31 @@ pub struct TestId {
     pub long: bool,
 }
 
+/// Parse output from `rh-wpt run --list`. The URLs are local to the
+/// suite origin. Keep query strings, fragments and long timeouts intact.
+pub fn parse_url_list(text: &str) -> Result<Vec<TestId>, String> {
+    let mut urls = std::collections::BTreeMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (url, long) = line.strip_suffix("\t(long)").map_or((line, false), |u| (u, true));
+        let path = url.split(['?', '#']).next().unwrap_or("");
+        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\')
+            || path.split('/').any(|part| part == "..") || url.chars().any(char::is_control) {
+            return Err(format!("invalid local test URL at line {}", i + 1));
+        }
+        if urls.insert(url, long).is_some_and(|prior| prior != long) {
+            return Err(format!("conflicting timeouts at line {}", i + 1));
+        }
+    }
+    if urls.is_empty() {
+        return Err("empty test URL list".into());
+    }
+    Ok(urls.into_iter().map(|(url, long)| TestId { url: url.into(), long }).collect())
+}
+
 /// Directories excluded anywhere in a path (support files, not tests).
 const SUPPORT_DIRS: &[&str] = &["resources", "support", "tools", "reference", "references", "crashtests", "__pycache__"];
 
@@ -185,6 +210,18 @@ fn attr_value(tag: &str, tag_l: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_urls_round_trip_the_long_timeout_and_variants() {
+        let list = "# suite\r\n/a.xml?x=1\t(long)\r\n/a.xml#other\n/a.xml#other\n";
+        assert_eq!(parse_url_list(list).unwrap(), vec![
+            TestId { url: "/a.xml#other".to_string(), long: false },
+            TestId { url: "/a.xml?x=1".to_string(), long: true },
+        ]);
+        for bad in ["", "# comment", "http://host/t", "//host/t", "/\\host/t", "/../t", "/t\t(short)", "/a\n/a\t(long)"] {
+            assert!(parse_url_list(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn html_variant_meta() {

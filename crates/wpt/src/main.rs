@@ -5,6 +5,10 @@
 //!            [--baseline FILE] [--update-baseline] [--compare]
 //!            [--out FILE.jsonl] [--filter SUBSTR] [--memory-kb N] [--verbose] [--list]
 //!            [--wptserve [--python PYTHON] [--wptserve-dir DIR]]
+//!            [--url-list FILE]
+//!
+//! Use `--url-list` instead of directory arguments to run a fixed set of
+//! testharness URLs. The input format is the output of `rh-wpt run --list`.
 //! rh-wpt summary [--baseline FILE] [--depth N]
 //! rh-wpt serve [--root DIR]
 //! rh-wpt child URL TIMEOUT_MS [--verbose] [--loopback-ca PEM] [--test-hosts DOMAIN,...]
@@ -18,7 +22,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use rabbithole_wpt::discover::{discover, TestId};
+use rabbithole_wpt::discover::{discover, parse_url_list, TestId};
 use rabbithole_wpt::report::{self, BaselineEntry};
 use rabbithole_wpt::runner::{self, RunOptions, TestResult};
 use rabbithole_wpt::server::Server;
@@ -136,18 +140,30 @@ fn summary(args: &[String]) -> i32 {
 }
 
 fn run(args: &[String]) -> i32 {
-    let f = Flags::parse(args, &["root", "j", "jobs", "timeout", "long-timeout", "depth", "baseline", "out", "filter", "memory-kb", "python", "wptserve-dir"]);
+    let f = Flags::parse(args, &["root", "j", "jobs", "timeout", "long-timeout", "depth", "baseline", "out", "filter", "memory-kb", "python", "wptserve-dir", "url-list"]);
     let root = f.value("root").map(PathBuf::from).unwrap_or_else(rabbithole_wpt::default_root);
     if !root.join("resources/testharness.js").is_file() {
         eprintln!("no WPT checkout at {} (set --root or RH_WPT_ROOT)", root.display());
         return 1;
     }
-    let dirs: Vec<String> = if f.positional.is_empty() {
-        rabbithole_wpt::DEFAULT_DIRS.iter().map(|s| s.to_string()).collect()
+    if f.has("url-list") || (f.value("url-list").is_some() && !f.positional.is_empty()) {
+        eprintln!("--url-list needs a file and cannot be combined with paths");
+        return 2;
+    }
+    let mut tests: Vec<TestId> = if let Some(path) = f.value("url-list") {
+        let input = match std::fs::read_to_string(path) {
+            Ok(input) => input,
+            Err(err) => { eprintln!("{path}: {err}"); return 1; }
+        };
+        match parse_url_list(&input) {
+            Ok(tests) => tests,
+            Err(err) => { eprintln!("{path}: {err}"); return 2; }
+        }
+    } else if f.positional.is_empty() {
+        rabbithole_wpt::DEFAULT_DIRS.iter().flat_map(|d| discover(&root, d)).collect()
     } else {
-        f.positional.clone()
+        f.positional.iter().flat_map(|d| discover(&root, d)).collect()
     };
-    let mut tests: Vec<TestId> = dirs.iter().flat_map(|d| discover(&root, d)).collect();
     if let Some(filter) = f.value("filter") {
         tests.retain(|t| t.url.contains(filter));
     }
