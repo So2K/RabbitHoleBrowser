@@ -634,3 +634,73 @@ fn a_tall_monolithic_child_does_not_enlarge_a_clipped_flex_box() {
     assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 0.0, 100.0, 150.0));
     assert_eq!(fx.pieces(&tree, "f"), [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(110.0, 0.0, 100.0, 100.0)]);
 }
+
+#[test]
+fn absolute_insets_are_relative_to_the_owning_fragment_origin() {
+    // Interior flow moves down by 20px. An explicit inset is relative
+    // to the containing block, whereas the auto position follows flow.
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto">
+        <div style="position:relative">
+            <div id=c style="position:absolute; bottom:0; height:20px; width:20px"></div>
+            <div style="height:80px"></div>
+            <div style="height:40px; contain:size"></div>
+            <div id=a style="position:absolute; top:10px; height:20px; width:20px"></div>
+            <div id=b style="position:absolute; height:20px; width:20px"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 10.0, 20.0, 20.0));
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(110.0, 40.0, 20.0, 20.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(110.0, 20.0, 20.0, 20.0));
+}
+
+#[test]
+fn a_locked_intervening_box_does_not_lock_an_absolute_descendant() {
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto">
+        <div style="position:relative; height:200px">
+            <div style="height:20px; break-inside:avoid">
+                <div id=a style="position:absolute; top:0; bottom:0; width:20px"></div>
+            </div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(0.0, 0.0, 20.0, 100.0), Rect::new(110.0, 0.0, 20.0, 100.0)]);
+}
+
+#[test]
+fn a_flex_static_position_uses_the_expanded_content_height() {
+    let fx = Fx::new(r#"<div style="columns:2; width:210px; height:100px; column-gap:10px; column-fill:auto">
+        <div style="display:flex; flex-direction:column; position:relative; justify-content:center">
+            <div id=a style="position:absolute; width:20px; height:20px"></div>
+            <div style="height:50px"></div><div style="height:60px; break-before:column"></div>
+        </div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "a"), Rect::new(0.0, 70.0, 20.0, 20.0));
+}
+
+#[test]
+fn stretched_peers_share_the_largest_fragmentation_growth() {
+    let fx = Fx::new(r#"<div style="columns:2; width:200px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex; flex-wrap:wrap">
+            <div id=a style="width:50px; position:relative"><div id=bottom style="position:absolute; bottom:0; width:10px; height:10px"></div><div style="contain:size; height:80px"></div><div style="contain:size; height:30px"></div></div>
+            <div id=b style="width:50px"><div style="contain:size; height:70px"></div><div style="contain:size; height:40px"></div></div>
+            <div id=c style="width:100px; height:35px"></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.pieces(&tree, "a")[1], Rect::new(100.0, 0.0, 50.0, 40.0));
+    assert_eq!(fx.rect(&tree, "bottom"), Rect::new(100.0, 30.0, 10.0, 10.0));
+    assert_eq!(fx.pieces(&tree, "b")[1], Rect::new(150.0, 0.0, 50.0, 40.0));
+    assert_eq!(fx.rect(&tree, "c"), Rect::new(100.0, 40.0, 100.0, 35.0));
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(100.0, 75.0, 100.0, 10.0));
+}
+
+#[test]
+fn stretching_can_absorb_the_displacement_of_an_inner_break() {
+    let fx = Fx::new(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+        <div style="display:flex">
+            <div style="width:50px; height:200px"></div>
+            <div id=a style="width:50px"><div style="contain:size; height:80px"></div><div id=b style="contain:size; height:30px"></div></div>
+        </div><div id=next style="height:10px"></div></div>"#);
+    let tree = fx.layout();
+    assert_eq!(fx.rect(&tree, "b"), Rect::new(150.0, 0.0, 50.0, 30.0));
+    assert_eq!(fx.pieces(&tree, "a"), [Rect::new(50.0, 0.0, 50.0, 100.0), Rect::new(150.0, 0.0, 50.0, 100.0)]);
+    assert_eq!(fx.rect(&tree, "next"), Rect::new(200.0, 0.0, 100.0, 10.0));
+}

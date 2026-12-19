@@ -500,6 +500,11 @@ impl<'a> Layouter<'a> {
             && b.children.iter().all(|i| i.flow == Flow::Absolute || (i.flow == Flow::InFlow && !i.clamped && !i.style.visibility_collapse && !i.style.multicol));
         let parallel = parallel_flow && axis == Axis::Column && n_lines > 1 && !style.height.is_auto();
         let parallel_rows = parallel_flow && axis == Axis::Row && n_lines < items.len();
+        let mut reserves = if parallel_rows && style.height.is_auto() && items.iter().any(|it| it.stretches) {
+            vec![None; b.children.len()]
+        } else {
+            Vec::new()
+        };
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -630,6 +635,12 @@ impl<'a> Layouter<'a> {
                     }
                 };
                 if let Some(inner) = stretch_to {
+                    if !reserves.is_empty() {
+                        let c = &b.children[it.idx];
+                        if c.style.max_height.is_auto() && !c.style.contain_size && !depends_on_definite_height(c) {
+                            reserves[it.idx] = Some((inner - it.cross_hyp).max(0.0));
+                        }
+                    }
                     // The stretched size is definite (§9.4 step 11): lay
                     // out again when it differs, or when the contents
                     // resolve percentages against it.
@@ -801,21 +812,24 @@ impl<'a> Layouter<'a> {
             let mut columns = Vec::new();
             let mut rows = Vec::new();
             if (parallel && !gaps.is_empty()) || ((parallel || parallel_rows) && !crate::multicol::sliceable_flex(b)) {
+                use crate::multicol::FlexMember;
                 columns.reserve(b.children.len());
-                columns.extend(b.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute).map(|(i, _)| (i, false)));
+                columns.extend(b.children.iter().enumerate().filter(|(_, c)| c.flow == Flow::Absolute)
+                    .map(|(item, _)| FlexMember::new(item, false, None)));
                 for li in 0..n_lines {
                     let index = if parallel_rows && wrap_reverse { n_lines - 1 - li } else { li };
                     let line = &ids[lines[index].clone()];
                     let start = columns.len();
                     for j in 0..line.len() {
                         let i = line[if parallel && dir_reverse { line.len() - 1 - j } else { j }];
-                        columns.push((items[i].idx, j == 0));
+                        let item = items[i].idx;
+                        columns.push(FlexMember::new(item, j == 0, reserves.get(item).copied().flatten()));
                     }
                     if parallel_rows {
                         let members = &mut columns[start..];
-                        members.sort_by(|&(a, _), &(bidx, _)| b.children[a].margin_rect().y.total_cmp(&b.children[bidx].margin_rect().y).then(a.cmp(&bidx)));
+                        members.sort_by(|a, d| b.children[a.item].margin_rect().y.total_cmp(&b.children[d.item].margin_rect().y).then(a.item.cmp(&d.item)));
                         for (j, m) in members.iter_mut().enumerate() {
-                            m.1 = j == 0;
+                            m.first = j == 0;
                         }
                         rows.push(crate::multicol::FlexRow::new(line_cross[index], b, members));
                     }
