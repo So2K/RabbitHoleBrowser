@@ -944,7 +944,7 @@ enum Val {
     /// `text-underline-offset` (with the font size its percentage is of).
     Uo(rabbithole_style::UnderlineOffset, f32),
     /// `text-decoration-thickness`: a length, or `auto` / `from-font` (`None`, flag).
-    Thick(Option<f32>, bool),
+    Thick(Option<f32>, bool, Option<f32>),
     /// `text-decoration-inset` (start, end) and whether it is `auto` (the pair
     /// then holds the length `auto` stands for).
     Ins((Length, Length), bool),
@@ -1308,7 +1308,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         OutlineColor => Val::C(s.outline_color.unwrap_or(s.color)),
         TabSize => Val::Tab(s.tab_size, s.tab_size_length),
         TextUnderlineOffset => Val::Uo(s.text_underline_offset, s.font_size),
-        TextDecorationThickness => Val::Thick(s.text_decoration_thickness, s.text_decoration_thickness_from_font),
+        TextDecorationThickness => Val::Thick(s.text_decoration_thickness, s.text_decoration_thickness_from_font, s.text_decoration_thickness_pct),
         TextDecorationInset => Val::Ins(s.text_decoration_inset, s.text_decoration_inset_auto),
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
@@ -1620,9 +1620,9 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (OutlineColor, Val::Cw(c)) => s.outline_color = Some(c.to_gfx()),
         (TextUnderlineOffset, Val::Uo(v, _)) => s.text_underline_offset = *v,
         (TextDecorationInset, Val::Ins(p, auto)) => (s.text_decoration_inset, s.text_decoration_inset_auto) = (*p, *auto),
-        (TextDecorationThickness, Val::Thick(v, f)) => {
+        (TextDecorationThickness, Val::Thick(v, f, pct)) => {
             (s.text_decoration_thickness, s.text_decoration_thickness_from_font) = (*v, *f);
-            s.text_decoration_thickness_pct = None;
+            s.text_decoration_thickness_pct = *pct;
         }
         (TabSize, Val::Tab(v, length)) => (s.tab_size, s.tab_size_length) = (v.max(0.0), *length),
         (ObjectPosition, Val::Pair(p)) => s.object_position = *p,
@@ -2905,7 +2905,8 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 _ => discrete(),
             }
         }
-        (Val::Thick(Some(x), false), Val::Thick(Some(y), false)) => Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false),
+        // (Two percentages stay a percentage; anything else mixes as lengths.)
+        (Val::Thick(Some(x), false, px), Val::Thick(Some(y), false, py)) => Val::Thick(Some(lerp(*x, *y, t).max(0.0)), false, px.zip(*py).map(|(p, q)| lerp(p, q, t))),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
@@ -4359,7 +4360,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         },
         (Val::Uo(rabbithole_style::UnderlineOffset::Px(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Px(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Px(a + b), *f),
         (Val::Uo(rabbithole_style::UnderlineOffset::Percent(a), f), Val::Uo(rabbithole_style::UnderlineOffset::Percent(b), _)) => Val::Uo(rabbithole_style::UnderlineOffset::Percent(a + b), *f),
-        (Val::Thick(Some(a), false), Val::Thick(Some(b), false)) => Val::Thick(Some(a + b), false),
+        (Val::Thick(Some(a), false, pa), Val::Thick(Some(b), false, pb)) => Val::Thick(Some(a + b), false, pa.zip(*pb).map(|(p, q)| p + q)),
         (Val::Basis(a, false), Val::Basis(b, false)) => add_lp(*a, *b).map(|l| Val::Basis(l, false)).unwrap_or_else(|| v.clone()),
         (Val::OptColor(Some(a)), Val::OptColor(Some(b))) => match resolve_sum(add_values(&Val::C(*a), &Val::C(*b))) {
             Val::C(c) => Val::OptColor(Some(c)),
@@ -4517,7 +4518,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ins(x, _), Val::Ins(y, _)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Uo(rabbithole_style::UnderlineOffset::Auto, _), _) | (_, Val::Uo(rabbithole_style::UnderlineOffset::Auto, _)) => false,
         (Val::Uo(..), Val::Uo(..)) => true,
-        (Val::Thick(Some(_), false), Val::Thick(Some(_), false)) => true,
+        (Val::Thick(Some(_), false, _), Val::Thick(Some(_), false, _)) => true,
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, 0.5).is_some(),
         (Val::OptColor(Some(_)), Val::OptColor(Some(_))) => true,
         (Val::Adjust(Some((m, Some(_)))), Val::Adjust(Some((n, Some(_))))) => m == n,
@@ -4744,10 +4745,14 @@ mod tests {
         assert_eq!(s.text_underline_offset, U::Px(10.5));
         set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Auto, 16.0), &Val::Uo(U::Px(4.0), 16.0), 0.6));
         assert_eq!(s.text_underline_offset, U::Px(4.0));
-        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(2.0), false), &Val::Thick(Some(12.0), false), 0.5));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(2.0), false, None), &Val::Thick(Some(12.0), false, None), 0.5));
         assert_eq!(s.text_decoration_thickness, Some(7.0));
-        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(None, false), &Val::Thick(Some(12.0), false), 0.5));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(None, false, None), &Val::Thick(Some(12.0), false, None), 0.5));
         assert_eq!(s.text_decoration_thickness, Some(12.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(16.0), false, Some(100.0)), &Val::Thick(Some(0.0), false, Some(0.0)), 0.3));
+        assert_eq!(s.text_decoration_thickness_pct, Some(70.0));
+        set(&mut s, Prop::TextDecorationThickness, &interpolate(&Val::Thick(Some(16.0), false, Some(100.0)), &Val::Thick(Some(32.0), false, None), 0.5));
+        assert_eq!(s.text_decoration_thickness_pct, None);
         set(&mut s, Prop::TextUnderlineOffset, &interpolate(&Val::Uo(U::Px(16.0), 16.0), &Val::Uo(U::Percent(0.0), 16.0), 0.3));
         assert_eq!(s.text_underline_offset, U::Px(11.2));
         let mut declared = Vec::new();
