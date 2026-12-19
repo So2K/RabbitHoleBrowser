@@ -2995,3 +2995,27 @@ fn symbols_marker_has_a_space_suffix_and_counter_integers_take_calc() {
     assert_eq!(lis[1].marker_text.as_deref(), Some("y"));
     assert_eq!(text_of(&fx.find(&t, "p")[0]), "3");
 }
+
+#[test]
+fn bfc_with_a_negative_margin_fits_beside_a_float_at_the_containing_block_edge() {
+    let css = ".wrapper{width:50px;margin-left:50px} .float{float:right;clear:right;width:25px;height:50px} .bfc{overflow:hidden;height:50px;margin-left:-50px}";
+    let html = "<div class=wrapper><div class=float></div><div class=bfc></div><div class=float></div><div class=bfc style='width:75px'></div></div>";
+    let fx = Fixture::new(html, &format!("body{{margin:0}}{css}"));
+    let t = fx.layout();
+    let w = fx.find(&t, "div")[0];
+    assert!((w.rect.h - 100.0).abs() < 0.5, "wrapper height {}", w.rect.h);
+    let bfcs = fx.find(&t, "div");
+    assert!((bfcs[4].rect.y - 50.0).abs() < 0.5 && bfcs[4].rect.x.abs() < 0.5, "{}", t.dump());
+}
+
+#[test]
+fn flex_and_table_with_a_negative_margin_sit_beside_a_float_alike() {
+    let css = "*{margin:0} .float{width:200px;float:left} .n{margin-left:-200px;width:200px}";
+    for extra in ["display:flex", "display:table;table-layout:fixed"] {
+        let html = format!("<div class=float>float</div><div class=n id=n style='{extra}'><div>xxx</div></div>");
+        let fx = Fixture::new(&html, css);
+        let t = fx.layout();
+        let n = fx.find(&t, "div")[1];
+        assert!((n.rect.x - 200.0).abs() < 0.5 && n.rect.y.abs() < 0.5, "{extra}: {}", t.dump());
+    }
+}

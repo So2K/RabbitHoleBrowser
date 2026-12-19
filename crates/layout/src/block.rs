@@ -374,7 +374,7 @@ fn overflow_aligned_start(imcb: (f32, f32), cb: (f32, f32), outer: f32, f: f32, 
 /// `band_h` is the box's border-box height when known before its layout:
 /// it must clear the floats beside all of it.
 #[allow(clippy::too_many_arguments)]
-fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut content_w): (f32, f32, f32), pb_h: f32, ml: f32, mr: f32, band_h: f32) -> (f32, f32, f32) {
+fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut content_w): (f32, f32, f32), pb_h: f32, _ml: f32, _mr: f32, band_h: f32) -> (f32, f32, f32) {
     let cbw = cb.width;
     let mut guard = 0;
     loop {
@@ -414,7 +414,7 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
             // not push it down.)
             let start = if rtl { right_edge - outer } else { left_edge };
             let end = start + outer;
-            if start >= l - 0.01 && end <= r + 0.01 {
+            if (!left_float || start >= l - 0.01) && (!right_float || end <= r + 0.01) {
                 x = start;
                 break;
             }
@@ -2304,6 +2304,15 @@ impl<'a> Layouter<'a> {
             if l <= cb.x && r >= cb.x + cb.width {
                 return (x, yy, content_w);
             }
+            // A margin on the side of a float cannot pull the border box
+            // over it (as for other formatting context roots); on the other
+            // sides it positions the box from the containing block's edge.
+            let (left_float, right_float) = (l > cb.x, r < cb.x + cb.width);
+            let eml = if left_float { sml.max(0.0) } else { sml };
+            let emr = if right_float { smr.max(0.0) } else { smr };
+            let left_edge = if left_float { l.max(cb.x + eml) } else { cb.x + eml };
+            let right_edge = if right_float { r.min(cb.x + cb.width - emr) } else { cb.x + cb.width - emr };
+            let room = (right_edge - left_edge).max(0.0);
             // Only an auto width depends on the space left (percentages
             // resolve against the containing block).
             let auto = if b.formatting == Formatting::TableWrapper {
@@ -2314,12 +2323,12 @@ impl<'a> Layouter<'a> {
             let w = if !auto {
                 content_w
             } else if b.formatting == Formatting::TableWrapper {
-                self.wrapped_table_width(b, (r - l - sml - smr).max(0.0), mode)
+                self.wrapped_table_width(b, room, mode)
             } else {
-                self.compute_width(b, r - l, cb.height, pb_h, Some(sml), Some(smr), mode).0
+                self.compute_width(b, room, cb.height, pb_h, Some(0.0), Some(0.0), mode).0
             };
-            if w + pb_h + sml + smr <= r - l + 0.01 {
-                return (l + sml, yy, w);
+            if left_edge + w + pb_h <= right_edge + 0.01 {
+                return (left_edge, yy, w);
             }
             match bfc.next_y(yy) {
                 Some(ny) => yy = ny,
