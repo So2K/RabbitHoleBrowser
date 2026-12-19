@@ -38,6 +38,67 @@ const OVERSCAN_BEHIND: f32 = 0.25;
 const AHEAD_REPAINT_FRACTION: f32 = 0.5;
 /// A scroll direction is trusted for this long after the last scroll.
 const SCROLL_DIR_TTL: Duration = Duration::from_millis(500);
+/// Velocity-aware margins (tiles on, as tiles in the frame; `RH_TILES_NO_AHEAD=1` / `debug.rabbithole.tno_ahead=1`
+/// restores the fixed margins above).
+///
+/// At rest the margin is `REST_MARGIN` viewport heights on both sides. While
+/// scrolling, `SCROLL_BEHIND` stays behind and the margin ahead grows with the
+/// scroll speed: `REST_MARGIN` plus what the speed covers in `LOOKAHEAD` seconds,
+/// at most `MAX_AHEAD` (see [`max_ahead_vh`]), and not past the predicted end of
+/// a fling (`FLING_GLIDE` is the UI's fling time constant) plus half a viewport.
+/// The margin is quantized to `AHEAD_STEP` and only grows during a gesture, so
+/// the canvas changes its size a few times per fling, not at every frame.
+const REST_MARGIN: f32 = 0.75;
+const SCROLL_BEHIND: f32 = 0.25;
+const LOOKAHEAD: f32 = 0.4;
+const FLING_GLIDE: f32 = 0.58;
+const AHEAD_STEP: f32 = 0.25;
+/// Ask for a repaint once the painted margin ahead falls below this fraction of the target.
+const AHEAD_KEEP: f32 = 0.75;
+/// When a scroll has ended, top the margins up to the rest margin unless this fraction of it is painted both ways.
+const REST_KEEP: f32 = 0.9;
+/// Speeds are estimated from scroll messages at least this far apart; a longer gap restarts the estimate.
+const VEL_MIN_DT: Duration = Duration::from_millis(4);
+const VEL_MAX_DT: Duration = Duration::from_millis(150);
+const VEL_ALPHA: f32 = 0.4;
+
+/// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
+/// wide: five 256 px tiles) is 1.3 MB, a viewport 2100 px = 9 rows: with
+/// 2.0 the window is 3.25 viewports (about 37 MB of tiles at most); with
+/// 1.5 (devices of 4.5 GB or less) 2.75 viewports (about 32 MB).
+pub(super) fn max_ahead_vh() -> f32 {
+    static MAX: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        let low = cfg!(target_os = "android") && crate::gui::memlog::total_ram_kb().is_some_and(|kb| kb <= 4_500_000);
+        if low { 1.5 } else { 2.0 }
+    })
+}
+
+/// Tests: tabs that run with the kill switch (the environment is process-wide).
+#[cfg(test)]
+pub(super) static NO_AHEAD_TABS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn no_ahead_for_tests(tab: u64) -> bool {
+    NO_AHEAD_TABS.lock().unwrap_or_else(|e| e.into_inner()).contains(&tab)
+}
+
+#[cfg(not(test))]
+fn no_ahead_for_tests(_tab: u64) -> bool {
+    false
+}
+
+/// The margin ahead, in viewport heights, for a scroll speed of `v` css px/s.
+pub(super) fn ahead_target_vh(v: f32, vh: f32, max_ahead: f32) -> f32 {
+    let v = v.abs();
+    if vh <= 0.0 {
+        return REST_MARGIN;
+    }
+    let want = REST_MARGIN + v * LOOKAHEAD / vh;
+    let end = v * FLING_GLIDE / vh + 0.5;
+    let want = want.min(end.max(REST_MARGIN));
+    ((want.clamp(REST_MARGIN, max_ahead) / AHEAD_STEP).ceil() * AHEAD_STEP).min(max_ahead)
+}
 /// Load-time scripts run in slices of about this long; the frame is
 /// painted and input handled between slices.
 const SCRIPT_SLICE: Duration = Duration::from_millis(50);
@@ -428,6 +489,15 @@ struct Worker {
     /// and when it happened: the overscan is biased ahead of it.
     scroll_dir: i8,
     scroll_dir_at: Instant,
+    /// Estimated vertical scroll velocity (css px/s, signed; moving average over the
+    /// scroll messages), the scroll not yet counted in it, and when it was last updated.
+    scroll_v: f32,
+    vel_dy: f32,
+    vel_at: Instant,
+    /// Margin ahead (viewport heights) of the gesture in progress; only grows until it ends.
+    ahead_level: f32,
+    /// Velocity-aware margins on (tiles on and no kill switch).
+    ahead_on: bool,
     /// Tests: paint as before pixel reuse and directional overscan.
     legacy_scroll: bool,
     dirty: bool,
@@ -561,6 +631,11 @@ impl Worker {
             scroll_event_pending: false,
             scroll_dir: 0,
             scroll_dir_at: Instant::now(),
+            scroll_v: 0.0,
+            vel_dy: 0.0,
+            vel_at: Instant::now(),
+            ahead_level: REST_MARGIN,
+            ahead_on: rabbithole_engine::tiles::feature("AHEAD") && tiled::base_on() && tiled::transport_on() && !no_ahead_for_tests(tab_id),
             legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
@@ -950,6 +1025,11 @@ impl Worker {
             let ms = d.as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
+        if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
+            // Come back when the scroll has ended, to prepaint the margins of a page at rest.
+            let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
         if self.scroll_event_pending {
             let left = SCROLL_EVENT_INTERVAL.saturating_sub(self.last_scroll_dispatch.elapsed()).as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
@@ -1092,6 +1172,7 @@ impl Worker {
         if !self.active || !self.dirty {
             self.sync_remote_frames();
         }
+        self.settle_scroll();
         if self.dirty && self.active && self.page.is_some() {
             self.tiles_wake = false;
             self.paint();
@@ -2044,7 +2125,16 @@ impl Worker {
             return;
         }
         if y != self.scroll.1 {
-            self.scroll_dir = if y > self.scroll.1 { 1 } else { -1 };
+            let dir = if y > self.scroll.1 { 1 } else { -1 };
+            let dy = y - self.scroll.1;
+            let flipped = dir != self.scroll_dir;
+            if flipped || dy.abs() > self.view.viewport.height * 1.5 {
+                // A new direction, or a jump (a script, an anchor): no speed to learn from it.
+                self.reset_scroll_estimate();
+            } else {
+                self.update_velocity(dy);
+            }
+            self.scroll_dir = dir;
             self.scroll_dir_at = Instant::now();
         }
         self.scroll = (x, y);
@@ -2100,6 +2190,73 @@ impl Worker {
         }
     }
 
+    /// Forget the velocity and the margin of the gesture.
+    fn reset_scroll_estimate(&mut self) {
+        self.scroll_v = 0.0;
+        self.vel_dy = 0.0;
+        self.vel_at = Instant::now();
+        self.ahead_level = REST_MARGIN;
+    }
+
+    /// Fold a scroll of `dy` css px into the velocity estimate and raise the margin ahead.
+    fn update_velocity(&mut self, dy: f32) {
+        let now = Instant::now();
+        self.vel_dy += dy;
+        let dt = now.duration_since(self.vel_at);
+        if dt > VEL_MAX_DT {
+            // A pause: start again from this message.
+            self.scroll_v = 0.0;
+            self.vel_dy = 0.0;
+            self.vel_at = now;
+            self.ahead_level = REST_MARGIN;
+            return;
+        }
+        if dt < VEL_MIN_DT {
+            return;
+        }
+        let inst = (self.vel_dy / dt.as_secs_f32()).clamp(-8000.0, 8000.0);
+        self.scroll_v += VEL_ALPHA * (inst - self.scroll_v);
+        self.vel_dy = 0.0;
+        self.vel_at = now;
+        let vh = self.view.viewport.height;
+        let level = ahead_target_vh(self.scroll_v, vh, max_ahead_vh());
+        self.ahead_level = self.ahead_level.max(level);
+        scrollstats::set(Stat::VelEst, self.scroll_v.abs() as u64);
+    }
+
+    /// The scroll ended (no message for [`SCROLL_DIR_TTL`]): go back to the margins of a page
+    /// at rest, and repaint when the last frame has less margin than that.
+    fn settle_scroll(&mut self) {
+        if self.scroll_dir == 0 || self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL {
+            return;
+        }
+        self.scroll_dir = 0;
+        self.reset_scroll_estimate();
+        scrollstats::set(Stat::VelEst, 0);
+        if self.ahead_on && self.active && self.page.is_some() && self.needs_repaint_at_scroll() {
+            self.dirty = true;
+        }
+    }
+
+    /// Margins (top, bottom) in viewport heights the next paint should have.
+    fn margins(&self) -> (f32, f32) {
+        let live = self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint();
+        let dir = if live { self.scroll_dir } else { 0 };
+        if !self.ahead_on {
+            return match dir {
+                1 => (OVERSCAN_BEHIND, OVERSCAN_AHEAD),
+                -1 => (OVERSCAN_AHEAD, OVERSCAN_BEHIND),
+                _ => (OVERSCAN, OVERSCAN),
+            };
+        }
+        let ahead = self.ahead_level.clamp(REST_MARGIN, max_ahead_vh());
+        match dir {
+            1 => (SCROLL_BEHIND, ahead),
+            -1 => (ahead, SCROLL_BEHIND),
+            _ => (REST_MARGIN, REST_MARGIN),
+        }
+    }
+
     /// Does the last frame still show the viewport at the current scroll?
     fn needs_repaint_at_scroll(&self) -> bool {
         let Some(p) = &self.painted else { return true };
@@ -2110,10 +2267,22 @@ impl Worker {
         // Margin that must remain painted in each direction. Scrolling in a
         // direction asks for half of the ahead margin (so the next paint
         // starts early and is partial); nothing is asked behind.
-        let (top_slack, bottom_slack) = match self.scroll_dir {
-            1 => (0.0, vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION),
-            -1 => (vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION, 0.0),
-            _ => (vh * OVERSCAN * 0.25, vh * OVERSCAN * 0.25),
+        let (top_slack, bottom_slack) = if self.ahead_on {
+            // Margin that must remain painted: [`AHEAD_KEEP`] of the target ahead (so the
+            // next paint starts while the old margin is still in front of the viewport),
+            // and [`REST_KEEP`] of the rest margin both ways once the scroll has ended.
+            let (mt, mb) = self.margins();
+            match self.scroll_dir {
+                1 => (0.0, vh * mb * AHEAD_KEEP),
+                -1 => (vh * mt * AHEAD_KEEP, 0.0),
+                _ => (vh * REST_MARGIN * REST_KEEP, vh * REST_MARGIN * REST_KEEP),
+            }
+        } else {
+            match self.scroll_dir {
+                1 => (0.0, vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION),
+                -1 => (vh * OVERSCAN_AHEAD * AHEAD_REPAINT_FRACTION, 0.0),
+                _ => (vh * OVERSCAN * 0.25, vh * OVERSCAN * 0.25),
+            }
         };
         let (top, bottom) = (self.scroll.1, self.scroll.1 + vh);
         let content_h = self.page.as_ref().map(|p| p.content_height()).unwrap_or(0.0);
@@ -2312,6 +2481,7 @@ impl Worker {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.sync_remote_frames();
         self.dirty = false;
+        let margins_now = self.margins();
         let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
@@ -2320,11 +2490,8 @@ impl Worker {
         let content_h = page.content_height().max(vp.height);
         // More margin ahead of a scroll in progress than behind it.
         let dir = if self.scroll_dir_at.elapsed() < SCROLL_DIR_TTL && !self.legacy_scroll && !legacy_scroll_paint() { self.scroll_dir } else { 0 };
-        let (margin_top, margin_bottom) = match dir {
-            1 => (OVERSCAN_BEHIND, OVERSCAN_AHEAD),
-            -1 => (OVERSCAN_AHEAD, OVERSCAN_BEHIND),
-            _ => (OVERSCAN, OVERSCAN),
-        };
+        let (margin_top, margin_bottom) = margins_now;
+        scrollstats::set(Stat::AheadVh, (margin_top.max(margin_bottom) * 100.0) as u64);
         let (margin_top, margin_bottom) = (vp.height * margin_top, vp.height * margin_bottom);
         // The canvas origin sits on a whole device pixel, so moving it
         // shifts the old pixels exactly.
@@ -2333,7 +2500,7 @@ impl Worker {
         // the canvas keeps its height and its pixels stay reusable.
         let span = vp.height + margin_top + margin_bottom;
         let bottom = (oy + span).max(sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
-        let max_h = self.view.height as f32 * (1.0 + 2.0 * OVERSCAN) + 2.0;
+        let max_h = self.view.height as f32 * if self.ahead_on { 1.0 + (max_ahead_vh() + SCROLL_BEHIND).max(2.0 * REST_MARGIN) } else { 1.0 + 2.0 * OVERSCAN } + 2.0;
         // (A whole number of device rows within float error stays that
         // number: the canvas keeps its height as the origin moves.)
         let rows = (bottom - oy) * s;
@@ -2516,7 +2683,9 @@ impl Worker {
             let mut list_changed = true;
             if let Some(c) = self.cache.take() {
                 old_origin = Some(c.origin);
-                let same_size = if transport { c.canvas.tiled_size() == Some((w, h)) } else { c.canvas.width() == w && c.canvas.height() == h };
+                // Tiles that travel as tiles keep their pixels when the window changes its height (the
+                // margins change with the speed of the scroll); a canvas must keep its size to be reused.
+                let same_size = if transport { c.canvas.tiled_size().is_some_and(|(cw, ch)| cw == w && (ch == h || self.ahead_on)) } else { c.canvas.width() == w && c.canvas.height() == h };
                 let same = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
                     && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
@@ -2561,6 +2730,13 @@ impl Worker {
                 scroll_dir: dir as i32,
                 list_changed,
             };
+            if self.ahead_on {
+                // Keep the pixels of the viewport and of the margin the scroll wants ahead (and a little behind).
+                let (mt, mb) = margins_now;
+                let vh_dev = vp.height * s;
+                let protect = (input.view_rows.0 - (mt * vh_dev) as i32, input.view_rows.1 + (mb * vh_dev) as i32);
+                self.tiles.set_limits(tiled::budget_for((w, h)), Some(protect));
+            }
             let canvas = if transport { Canvas::new(1, 1) } else { canvas.filter(|c| c.width == w && c.height == h).unwrap_or_else(|| Canvas::new(w, h)) };
             let out = self.tiles.update(canvas, reuse, &input);
             if transport {
@@ -2568,6 +2744,8 @@ impl Worker {
             }
             scrollstats::add(Stat::TilesRastered, out.work.rastered as u64);
             scrollstats::add(Stat::TilesReused, out.work.reused as u64);
+            scrollstats::add(Stat::AheadPending, out.work.pending as u64);
+            scrollstats::add(Stat::TilesProgressive, out.work.progressive as u64);
             scrollstats::add(Stat::TileRasterUs, out.work.raster_ns / 1000);
             scrollstats::add(Stat::TileIndexUs, out.work.index_ns / 1000);
             self.paint_stats.tiles_rastered += out.work.rastered as u64;

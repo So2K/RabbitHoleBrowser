@@ -202,6 +202,9 @@ pub(super) struct TiledBase {
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// When (ms since the first wake-up) the owner was last woken for a tile.
     last_wake: Arc<AtomicU64>,
+    /// The margin work of this phase (tiles taken in as they finish, nearest first, batches kept across
+    /// small list changes) is on; `RH_TILES_NO_AHEAD=1` takes the margin in whole batches as before.
+    ahead: bool,
     /// Pixels the store keeps (non-solid tiles) when it composes the canvas, and the device rows
     /// of the page it must keep tiles in (viewport plus the margin wanted ahead): eviction takes
     /// tiles outside them first, behind the scroll before ahead of it.
@@ -219,7 +222,7 @@ pub(super) struct TiledBase {
 
 impl TiledBase {
     pub fn new() -> TiledBase {
-        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), deferred: false, woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
+        TiledBase { tiles: HashMap::new(), scale: 0.0, background: Color::WHITE, canvas_origin: None, index: None, snapshot: None, batches: Vec::new(), in_flight: HashSet::new(), prepaint: rabbithole_engine::tiles::feature("PREPAINT"), quiet: QUIET, last_change: Instant::now(), deferred: false, woken: Arc::new(AtomicBool::new(false)), waker: None, last_wake: Arc::new(AtomicU64::new(0)), ahead: rabbithole_engine::tiles::feature("AHEAD"), budget: BUDGET_BYTES, protect: None, use_pool: rabbithole_engine::tiles::feature("POOL"), compose: true, gen: 0, totals: TileTotals::default() }
     }
 
     /// Ask `wake` to be called (from a pool thread) when a background batch is done.
@@ -421,7 +424,7 @@ impl TiledBase {
                 // where the list changed, the tiles it does not touch are the same in both lists (the
                 // rule that keeps the tiles already in the store): those may still be taken in.
                 match rects {
-                    Some(r) if !self.batches.is_empty() && !busy => {
+                    Some(r) if self.ahead && !self.batches.is_empty() && !busy => {
                         for p in &mut self.batches {
                             p.stale.extend(r.iter().copied());
                             p.rebased = true;
@@ -431,7 +434,7 @@ impl TiledBase {
                 }
                 self.index = None;
                 self.snapshot = None;
-                if busy {
+                if busy || !self.ahead {
                     self.last_change = Instant::now();
                 }
             } else if let Some(r) = rects {
@@ -543,7 +546,9 @@ impl TiledBase {
                 }
             }
             // The pool runs a priority's jobs in the order they were queued: nearest the viewport first.
-            later_all.sort_by_key(|&(class, dist, _, _)| (class, dist));
+            if self.ahead {
+                later_all.sort_by_key(|&(class, dist, _, _)| (class, dist));
+            }
             let (later, later_tags): (Vec<TileJob>, Vec<((i32, i32), bool)>) = later_all.into_iter().map(|(_, _, j, t)| (j, t)).unzip();
             if (!jobs.is_empty() || !later.is_empty()) && self.index.is_none() {
                 let t = Instant::now();
@@ -723,7 +728,7 @@ impl TiledBase {
         // The quicker image scaling of this frame goes with the jobs: pool threads do not see ours.
         source.fast = rabbithole_engine::layout::paint::fast_images();
         let source = Arc::new(source);
-        let (woken, waker, last_wake) = (Arc::clone(&self.woken), self.waker.clone(), Arc::clone(&self.last_wake));
+        let (woken, waker, last_wake, progressive) = (Arc::clone(&self.woken), self.waker.clone(), Arc::clone(&self.last_wake), self.ahead);
         // Every tile that finishes asks for a paint to take it in, but not more often than
         // `WAKE_GAP_MS` (the last tile of the batch always does), and not while the owner
         // has been told and has not painted yet.
@@ -731,7 +736,7 @@ impl TiledBase {
             static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
             let prev = last_wake.load(Ordering::Relaxed);
-            if !last && prev != 0 && now.saturating_sub(prev) < WAKE_GAP_MS {
+            if !last && (!progressive || (prev != 0 && now.saturating_sub(prev) < WAKE_GAP_MS)) {
                 return;
             }
             last_wake.store(now, Ordering::Relaxed);
@@ -1086,6 +1091,7 @@ mod tests {
         let mut store = TiledBase::new();
         store.set_prepaint(true);
         store.use_pool = true;
+        store.ahead = true;
         let mk = |x: f32| -> &'static [DisplayItem] {
             let mut v = items(90);
             v.push(DisplayItem::Rect { rect: Rect::new(x, 300.0, 60.0, 60.0), color: Color::rgb(230, 50, 50), radius: 0.0 });
@@ -1159,6 +1165,7 @@ mod tests {
             let mut store = TiledBase::new();
             store.set_prepaint(true);
             store.use_pool = true;
+            store.ahead = true;
             store.set_quiet(std::time::Duration::ZERO);
             let view = (900, 1200);
             let input = Input { items: list, sticky: Vec::new(), fonts, scale: 1.0, origin: (0, 0), size, background: Color::WHITE, damage: None, focus_row: 1050, view_rows: view, scroll_dir: dir, list_changed: true };
