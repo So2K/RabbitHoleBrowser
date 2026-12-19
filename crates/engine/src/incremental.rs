@@ -1513,6 +1513,34 @@ fn collect_containers(
 /// markers, form controls...).
 /// Whether `n` is an element of the SVG namespace (part of an inline
 /// `<svg>` drawing).
+/// An animation changed the style of `node`: when it is inside a rendered
+/// inline `<svg>`, draw that one again when the page is presented.
+pub(crate) fn redraw_inline_svg(page: &mut Page, node: NodeId) {
+    if page.incr.inline_svgs.is_empty() || !in_svg(&page.doc, node) {
+        return;
+    }
+    let mut top = None;
+    let mut cur = Some(node);
+    while let Some(c) = cur {
+        if page.doc.is_element(c, "svg") {
+            top = Some(c);
+        }
+        cur = page.doc.parent(c);
+    }
+    let Some(t) = top.filter(|t| page.incr.inline_svgs.contains(t)) else { return };
+    let Page { images, incr, .. } = page;
+    let Some(svg) = incr.svg_trees.get_mut(&t) else { return };
+    svg.tree = None;
+    match incr.pending_svgs.iter_mut().find(|p| p.node == t && images.get(&t).is_some_and(|i| Arc::ptr_eq(i, &p.placeholder))) {
+        Some(p) => p.tree = None,
+        None => {
+            if let Some(image) = images.get(&t) {
+                incr.pending_svgs.push(crate::present::PendingSvg::redraw(t, image.clone(), svg.kind));
+            }
+        }
+    }
+}
+
 fn in_svg(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
 }

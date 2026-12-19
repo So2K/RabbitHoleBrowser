@@ -1,0 +1,9 @@
+<!DOCTYPE html><title>An animated individual transform property moves an SVG shape</title>
+<link rel="match" href="svg-individual-transform-animation-ref.html">
+<style>
+@keyframes turn { from { rotate: 0deg } to { rotate: 180deg } }
+body { margin: 0 }
+svg { width: 400px; height: 400px; overflow: visible }
+rect { width: 100px; height: 100px; fill: green; transform-origin: 100px 100px; animation: turn 10s linear -10s paused both }
+</style>
+<svg><rect></rect></svg>

@@ -3722,6 +3722,7 @@ impl Engine {
             if let Some(slot) = page.styles.styles.get_mut(node) {
                 *slot = Some(Rc::new(style));
                 page.incr.style_patched(node);
+                crate::incremental::redraw_inline_svg(page, node);
             }
         }
     }
@@ -3829,6 +3830,7 @@ impl Engine {
                     if let Some(slot) = page.styles.styles.get_mut(n) {
                         *slot = Some(base);
                         page.incr.style_patched(n);
+                        crate::incremental::redraw_inline_svg(page, n);
                     }
                 }
                 continue;
@@ -4098,6 +4100,7 @@ impl Engine {
                     if let Some(slot) = page.styles.styles.get_mut(*n) {
                         *slot = Some(base);
                         page.incr.style_patched(*n);
+                        crate::incremental::redraw_inline_svg(page, *n);
                     }
                 }
             } else {
