@@ -271,6 +271,7 @@ fn has_unknown(sel: &crate::selector::Selector) -> bool {
 /// with known pseudo-classes and pseudo-elements only.
 fn selector_supported(toks: &[Token]) -> bool {
     let mut p = SelectorParser::new(toks);
+    p.support_query = true;
     match p.parse_list() {
         Some(list) => list.len() == 1 && !list.iter().any(|s| has_unknown(s) || crate::selector::has_invalid_after_part(s)),
         None => false,
@@ -352,6 +353,10 @@ mod tests {
         assert!(!ok("selector(div, div)"));
         assert!(!ok("selector(:is(:foo, .a))"));
         assert!(ok("selector(:is(.a))"));
+        assert!(!ok("selector(:is(:has(:foo, a), .b))"));
+        assert!(!ok("selector(:has(:is(.a, :has(.b))))"));
+        assert!(!ok("selector(:where(.a, ::before))"));
+        assert!(ok("selector(:has(+ div.icon-* > b))"));
         assert!(ok("named-feature(anchor-position-follows-transforms)"));
         assert!(ok("named-feature( anchor-position-follows-transforms )"));
         assert!(!ok("named-feature(  foo   anchor-position-follows-transforms  )"));

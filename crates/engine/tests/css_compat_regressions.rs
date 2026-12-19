@@ -312,3 +312,108 @@ fn object_positions_validate_axis_order_and_resolve_logical_edges_late() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "center center|x-start 10% top 20px|10% 20px|90% 20px|center y-start|50% 0%|50% 100%|50% 0%|var(--pos)|calc(100% - 5px) 25%");
 }
+
+#[test]
+fn sheet_selector_class_prefix_observes_whole_dash_runs_and_mutations() {
+    let (e, mut page) = load(r#"<!doctype html>
+        <style>
+          #box { color: red }
+          #box:has(> .icon-*) { color: green }
+          #box:has(> .icon--*) { color: blue }
+        </style>
+        <div id="box"><i></i></div>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const box = document.getElementById('box'), i = box.firstElementChild, result = [];
+        for (const value of ['icon-', 'other icon-a', 'icon--a', 'icon---a', 'icon-a-b']) {
+            i.className = value;
+            result.push(i.matches('.icon-*'), getComputedStyle(box).color);
+        }
+        result.push(CSS.supports('selector(:is(:has(:unknown, b), div))'));
+        result.push(box.matches(':is(:has(:unknown, b), div)'));
+        return result.join('/');
+    })()"#);
+    assert_eq!(got, "false/rgb(255, 0, 0)/true/rgb(0, 128, 0)/false/rgb(0, 0, 255)/false/rgb(255, 0, 0)/true/rgb(0, 128, 0)/false/true");
+}
+
+#[test]
+fn sheet_selector_has_rejects_bad_arguments_but_keeps_forgiving_lists_inside() {
+    let (e, mut page) = load("<!doctype html><div><b></b></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div');
+        const sheet = new CSSStyleSheet();
+        const invalid = ['', 'b,', 'b, 42', ', b', 'b, :unsupported', '> ', ':not(:has(b))',
+            ':has(b)', 'b:before', 'b::before', '::part(item)', 'b::slotted(i)'];
+        const result = invalid.map(value => {
+            const selector = 'div:has(' + value + ')';
+            sheet.replaceSync(selector + ' {}');
+            try { d.matches(selector); return 'parsed'; }
+            catch (e) { return e.name === 'SyntaxError' && sheet.cssRules.length === 0 ? '' : 'wrong error ' + value; }
+        });
+        return [result.filter(Boolean).join(','), d.matches(':has(:is(:has(b), b))'),
+                d.matches(':has(:where(::before, i))'), d.matches(':is(:has(, b), div)')].join('/');
+    })()"#);
+    assert_eq!(got, "/true/false/true");
+}
+
+#[test]
+fn sheet_selector_matches_each_relative_combinator_from_the_subject() {
+    let (e, mut page) = load(r#"<!doctype html><main>
+        <section><i id="label"></i></section>
+        <aside><div><b></b></div></aside>
+        <nav><span></span></nav>
+    </main>
+    <style>
+        section:has(+ aside .active) #label { color: green }
+        section:has(~ nav > .active) #label { color: blue }
+    </style>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const match = s => document.querySelector('section').matches(':has(' + s + ')');
+        const b = document.querySelector('b'), span = document.querySelector('span');
+        const label = document.getElementById('label');
+        const color = () => getComputedStyle(label).color;
+        const results = ['+ aside div > b', '+ aside + nav > span', '~ nav span', '> i',
+            '+ nav span', '+ aside > b', 'section i', 'main i', '> i + aside'].map(match);
+        b.className = 'active';
+        results.push(color());
+        span.className = 'active';
+        results.push(color());
+        span.remove();
+        results.push(color());
+        b.className = '';
+        results.push(color());
+        return results.join('/');
+    })()"#);
+    assert_eq!(got, "true/true/true/true/false/false/false/false/false/rgb(0, 128, 0)/rgb(0, 0, 255)/rgb(0, 128, 0)/rgb(0, 0, 0)");
+}
+
+#[test]
+fn sheet_selector_filters_invalid_lists_in_source_and_nested_groups() {
+    let (e, mut page) = load(r#"<style id="s">
+        [a='x' i i] { color: red }
+        .good, :nth-child(n-b1) { width: 7px }
+        [a='x'i] { color: green }
+        @media all { [a i=x] {} :nth-of-type(2n + 1) {} }
+    </style><div class=good a=X></div>"#);
+    let got = eval(&e, &mut page, r#"(() => {
+        const list = document.getElementById('s').sheet.cssRules;
+        const el = document.querySelector('.good');
+        return [list.length, list[1].cssRules?.length, getComputedStyle(el).color].join('/');
+    })()"#);
+    assert_eq!(got, "2/1/rgb(0, 128, 0)");
+}
+
+#[test]
+fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving_lists() {
+    let (e, mut page) = load("<body></body>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@namespace t "urn:test"; t|p {} z|x {} :is(.a, [a=x q]) {} :nth-last-child(+ n + 4) {}');
+        const result = [sheet.cssRules.length];
+        for (const selector of ['t|p', 'z|p', ':is(.a,[a=x q])', ':nth-last-child(+ n + 4)']) {
+            try { sheet.insertRule(selector + ' {}', sheet.cssRules.length); result.push('ok'); }
+            catch(e) { result.push(e.name); }
+        }
+        return result.join('/');
+    })()"#);
+    assert_eq!(got, "3/ok/SyntaxError/ok/SyntaxError");
+}

@@ -1330,7 +1330,10 @@
       if (!prelude || block === null || inFunction) return null;
       r = newRule(CSSStyleRule, TYPES.STYLE_RULE, { ...context, selector: prelude });
       const insideStyle = !!styleAncestor(parent);
-      if (insideStyle && !N.cssomValidSelector(prelude, !!styleAncestor(parent, true), prelude.includes('|') ? selectorNamespaces(r) : '')) return null;
+      // A stylesheet drops invalid selector lists. insertRule turns the
+      // same parse failure into a SyntaxError.
+      const namespaces = prelude.includes('|') ? selectorNamespaces(r) : '';
+      if (!N.cssomValidSelector(prelude, insideStyle && !!styleAncestor(parent, true), namespaces, !insideStyle)) return null;
       const nested = block.includes('{') ? parseNestedBody(block, r, true) : null;
       const declarations = nested ? nested.leading : block;
       if (insideStyle || nested) r[S].style = makeDecl(r, declarations, undefined, parseDecls(declarations));
@@ -1424,9 +1427,6 @@
       const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();
       if (insideStyle && nonNestedRules.has(name)) throw domError('Rule is not permitted inside a style rule.', 'HierarchyRequestError');
       rule = parseChunk(chunks[0], sheet, parent, false);
-      // (A top-level style rule's selector is checked here, not for every
-      // rule of a parsed sheet.)
-      if (rule instanceof CSSStyleRule && !insideStyle && !N.cssomValidSelector(rule[S].selector, false, rule[S].selector.includes('|') ? selectorNamespaces(rule) : '', true)) rule = null;
     }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
     if (owner instanceof CSSStyleSheet) {
