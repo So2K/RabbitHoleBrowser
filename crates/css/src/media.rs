@@ -337,7 +337,7 @@ fn math_function(name: &str) -> bool {
 
 fn math_unit(t: &[&Token], pos: &mut usize, env: Option<&MediaEnv>) -> Option<Quantity> {
     match *t.get(*pos)? {
-        Token::Number(v) => {
+        Token::Number(v, _) => {
             *pos += 1;
             Some((f64::from(*v), Kind::Num))
         }
@@ -519,7 +519,7 @@ fn serialize_tokens(toks: &[Token]) -> String {
                 out.push('"');
             }
             Token::Url(s) => out.push_str(&format!("url({s})")),
-            Token::Number(n) => out.push_str(&fmt_num(f64::from(*n))),
+            Token::Number(n, _) => out.push_str(&fmt_num(f64::from(*n))),
             Token::Percentage(n) => {
                 out.push_str(&fmt_num(f64::from(*n)));
                 out.push('%');
@@ -1186,7 +1186,7 @@ fn parse_value(info: &FeatureInfo, toks: &[&Token]) -> Option<MediaValue> {
                 length_px(f64::from(*v), u, &MediaEnv { width: 0.0, height: 0.0, screen: true, scripting: true })?;
                 Some(MediaValue::Length(f64::from(*v), u.to_ascii_lowercase()))
             }
-            [Token::Number(v)] if *v == 0.0 => Some(MediaValue::Length(0.0, "px".into())),
+            [Token::Number(v, _)] if *v == 0.0 => Some(MediaValue::Length(0.0, "px".into())),
             _ => {
                 if let Some((v, k)) = fold_math(toks, None) {
                     return (k == Kind::Len).then(|| MediaValue::Folded(Box::new(MediaValue::Length(v, "px".into()))));
@@ -1211,21 +1211,21 @@ fn parse_value(info: &FeatureInfo, toks: &[&Token]) -> Option<MediaValue> {
             }
         },
         Class::Integer => match toks {
-            [Token::Number(v)] if v.fract() == 0.0 => {
+            [Token::Number(v, crate::NumberType::Integer)] => {
                 if info.range || (*v == 0.0 || *v == 1.0) {
                     Some(MediaValue::Number(f64::from(*v)))
                 } else {
                     None
                 }
             }
-            [Token::Number(_)] => None,
+            [Token::Number(..)] => None,
             _ => {
                 let (v, k) = fold_math(toks, None)?;
                 (k == Kind::Num && v.fract() == 0.0 && (info.range || v == 0.0 || v == 1.0)).then(|| MediaValue::Number(v))
             }
         },
         Class::Number => match toks {
-            [Token::Number(v)] => Some(MediaValue::Number(f64::from(*v))),
+            [Token::Number(v, _)] => Some(MediaValue::Number(f64::from(*v))),
             _ => {
                 let (v, k) = fold_math(toks, None)?;
                 (k == Kind::Num).then(|| MediaValue::Folded(Box::new(MediaValue::Number(v))))
@@ -1248,8 +1248,8 @@ pub(crate) fn ratio_value(toks: &[&Token]) -> Option<f32> {
 fn parse_ratio(toks: &[&Token]) -> Option<MediaValue> {
     let part = |t: &[&Token]| -> Option<f64> {
         match t {
-            [Token::Number(v)] if *v >= 0.0 => Some(f64::from(*v)),
-            [Token::Number(_)] => None,
+            [Token::Number(v, _)] if *v >= 0.0 => Some(f64::from(*v)),
+            [Token::Number(..)] => None,
             _ => {
                 let (v, k) = fold_math(t, None)?;
                 (k == Kind::Num).then_some(v.max(0.0))

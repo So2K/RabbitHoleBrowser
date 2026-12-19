@@ -245,14 +245,9 @@ impl<'a> FunctionEvaluation<'a> {
             let text = match piece {
                 [Token::Ident(s) | Token::String(s)] => s,
                 _ => {
-                    let value = match piece {
-                        [Token::Number(n)] if n.fract() == 0.0 => f64::from(*n),
-                        [Token::Function(_), ..] => crate::values::math(piece, crate::color_calc::Ty::NUMBER)?,
-                        _ => return None,
-                    };
+                    let value = crate::values::integer(piece)?;
                     if !value.is_finite() { return None; }
-                    // Integer calculations break ties towards positive infinity.
-                    digits = ((value + 0.5).floor() as i32).to_string();
+                    digits = (value as i32).to_string();
                     &digits
                 }
             };
@@ -619,7 +614,7 @@ fn compute_value(syntax: &Syntax, mut value: Vec<Token>) -> Option<Vec<Token>> {
         Some("color") => { parse_color_component(tokens)?; }
         Some("number" | "integer") => {
             let n = number_f64(tokens)?;
-            value = vec![Token::Number(if kind == Some("integer") { (n + 0.5).floor() } else { n })];
+            value = vec![Token::computed_number(if kind == Some("integer") { (n + 0.5).floor() } else { n })];
         }
         Some("angle") => {
             let degrees = crate::props::angle(tokens)?.to_degrees();

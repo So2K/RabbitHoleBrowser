@@ -443,7 +443,7 @@ fn ser(toks: &[&Token]) -> String {
                 out.push_str(&escape_ident(s));
                 out.push('(');
             }
-            Token::Number(n) => out.push_str(&fmt_num(f64::from(*n))),
+            Token::Number(n, _) => out.push_str(&fmt_num(f64::from(*n))),
             Token::Percentage(n) => {
                 out.push_str(&fmt_num(f64::from(*n)));
                 out.push('%');
@@ -503,8 +503,8 @@ fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
     }
     match toks {
         [Token::Dimension(v, u)] => Some(Value::Dim(*v, u.to_ascii_lowercase())),
-        [Token::Number(v)] => Some(Value::Dim(*v as f32, String::new())),
-        [Token::Number(a), Token::Delim('/'), Token::Number(b)] if *b != 0.0 => Some(Value::Ratio((a / b) as f32)),
+        [Token::Number(v, _)] => Some(Value::Dim(*v as f32, String::new())),
+        [Token::Number(a, _), Token::Delim('/'), Token::Number(b, _)] if *b != 0.0 => Some(Value::Ratio((a / b) as f32)),
         [Token::Ident(s)] => Some(Value::Ident(s.to_ascii_lowercase())),
         [Token::Function(name), ..] if is_math_function(name) => {
             let mut pos = 0;
@@ -532,7 +532,7 @@ type Quantity = (f64, Kind);
 
 fn math_unit(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>) -> Option<Quantity> {
     match *t.get(*pos)? {
-        Token::Number(v) => {
+        Token::Number(v, _) => {
             *pos += 1;
             Some((f64::from(*v), Kind::Num))
         }

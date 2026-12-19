@@ -46,7 +46,7 @@ fn length(c: &[Token], pct: bool) -> Option<Val> {
         return Some(v);
     }
     match c {
-        [Token::Number(n)] if *n == 0.0 => Some(Val { text: "0px".into(), zero: true, percent: false, calc: false, num: None }),
+        [Token::Number(n, _)] if *n == 0.0 => Some(Val { text: "0px".into(), zero: true, percent: false, calc: false, num: None }),
         [Token::Percentage(_)] if pct => Some(Val { text: tokens_to_css(c), zero: false, percent: true, calc: false, num: None }),
         [Token::Dimension(v, u)] => {
             values::parse_length(c).filter(|l| !matches!(l, LengthValue::Percent(_)))?;
@@ -61,7 +61,7 @@ fn angle(c: &[Token]) -> Option<Val> {
         return math_val("rotate", c);
     }
     match c {
-        [Token::Number(n)] if *n == 0.0 => Some(Val { text: "0deg".into(), zero: true, percent: false, calc: false, num: None }),
+        [Token::Number(n, _)] if *n == 0.0 => Some(Val { text: "0deg".into(), zero: true, percent: false, calc: false, num: None }),
         [Token::Dimension(v, u)] if matches!(u.to_ascii_lowercase().as_str(), "deg" | "grad" | "rad" | "turn") => {
             Some(Val { text: tokens_to_css(c), zero: *v == 0.0, percent: false, calc: false, num: Some(f64::from(*v)) })
         }
@@ -74,7 +74,7 @@ fn number(c: &[Token]) -> Option<Val> {
         return math_val("flex-grow", c);
     }
     match c {
-        [Token::Number(n)] => Some(Val { text: tokens_to_css(c), zero: *n == 0.0, percent: false, calc: false, num: Some(f64::from(*n)) }),
+        [Token::Number(n, _)] => Some(Val { text: tokens_to_css(c), zero: *n == 0.0, percent: false, calc: false, num: Some(f64::from(*n)) }),
         _ => None,
     }
 }
@@ -85,7 +85,7 @@ fn number_pct(c: &[Token]) -> Option<Val> {
         return math_val("scale", c);
     }
     match c {
-        [Token::Number(n)] => Some(Val { text: tokens_to_css(c), zero: false, percent: false, calc: false, num: Some(f64::from(*n)) }),
+        [Token::Number(n, _)] => Some(Val { text: tokens_to_css(c), zero: false, percent: false, calc: false, num: Some(f64::from(*n)) }),
         [Token::Percentage(p)] => {
             let v = f64::from(*p) / 100.0;
             Some(Val { text: fmt_number(v), zero: false, percent: false, calc: false, num: Some(v) })
@@ -119,7 +119,7 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<String> {
                 return Some("none".into());
             }
             // (`-webkit-perspective: <number>` is in px.)
-            if let (true, [Token::Number(n)]) = (webkit, c) {
+            if let (true, [Token::Number(n, _)]) = (webkit, c) {
                 return (*n >= 0.0).then(|| format!("{}px", fmt_number(f64::from(*n))));
             }
             let v = length(c, false)?;
@@ -189,7 +189,7 @@ fn scale(parts: &[&[Token]]) -> Option<String> {
 
 fn negate_angle(c: &[Token]) -> Option<String> {
     match c {
-        [Token::Number(_)] => Some("0deg".into()),
+        [Token::Number(..)] => Some("0deg".into()),
         [Token::Dimension(v, u)] => Some(format!("{}{u}", fmt_number(-f64::from(*v)))),
         _ => None,
     }
@@ -214,7 +214,7 @@ fn rotate(parts: &[&[Token]]) -> Option<String> {
                 _ => return None,
             });
             kinds.push('I');
-        } else if !matches!(c, [Token::Number(_)]) && angle(c).is_some() {
+        } else if !matches!(c, [Token::Number(..)]) && angle(c).is_some() {
             let a = angle(c)?;
             if ang.is_some() {
                 return None;
@@ -387,7 +387,7 @@ fn transform(parts: &[&[Token]], webkit: bool) -> Option<String> {
                         return None;
                     }
                     match (webkit, args[0]) {
-                        (true, [Token::Number(n)]) if *n >= 0.0 => vec![Val { text: format!("{}px", fmt_number(f64::from(*n))), zero: false, percent: false, calc: false, num: None }],
+                        (true, [Token::Number(n, _)]) if *n >= 0.0 => vec![Val { text: format!("{}px", fmt_number(f64::from(*n))), zero: false, percent: false, calc: false, num: None }],
                         _ => vec![len(args[0])?],
                     }
                 }

@@ -197,15 +197,13 @@ fn settings(parts: &[&[Token]], variation: bool) -> Option<String> {
         let rest = &item[1..];
         let value = match rest {
             [] if !variation => String::new(),
-            [[Token::Number(n)]] if variation => format!(" {}", num(*n as f32)),
+            [[Token::Number(n, _)]] if variation => format!(" {}", num(*n as f32)),
             [c] if variation && math(c) => format!(" {}", math_value("font-variation-settings", c)?),
             [c] if variation && matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) => format!(" {}", tokens_to_css(c)),
-            [[Token::Number(n)]] if !variation => {
-                if n.fract() != 0.0 || *n < 0.0 {
-                    return None;
-                }
-                if *n == 1.0 { String::new() } else { format!(" {}", num(*n as f32)) }
+            [[Token::Number(n, rabbithole_css::NumberType::Integer)]] if *n >= 0.0 => {
+                if *n == 1.0 { String::new() } else { format!(" {n}") }
             }
+            [c] if !variation && math(c) => format!(" {}", math_value("font-feature-settings", c)?),
             [c] if !variation => match ident(c)?.as_str() {
                 "on" => String::new(),
                 "off" => " 0".into(),
@@ -220,7 +218,7 @@ fn settings(parts: &[&[Token]], variation: bool) -> Option<String> {
 
 fn size_adjust(parts: &[&[Token]], _tokens: &[Token]) -> Option<String> {
     let number = |c: &[Token]| match c {
-        [Token::Number(n)] => *n >= 0.0,
+        [Token::Number(n, _)] => *n >= 0.0,
         _ => math(c),
     };
     let value = |c: &[Token]| -> Option<String> {
@@ -278,7 +276,7 @@ fn weight(parts: &[&[Token]]) -> Option<String> {
     match ident(c) {
         Some(k) => matches!(k.as_str(), "normal" | "bold" | "bolder" | "lighter").then_some(k),
         None => match c {
-            [Token::Number(n)] => (1.0..=1000.0).contains(n).then(|| tokens_to_css(c)),
+            [Token::Number(n, _)] => (1.0..=1000.0).contains(n).then(|| tokens_to_css(c)),
             _ => math(c).then(|| tokens_to_css(c)),
         },
     }
@@ -312,7 +310,7 @@ fn size(parts: &[&[Token]]) -> Option<String> {
     }
     match c {
         [Token::Dimension(v, _) | Token::Percentage(v)] => (*v >= 0.0 && values::parse_length(c).is_some()).then(|| tokens_to_css(c)),
-        [Token::Number(v)] => (*v == 0.0).then(|| "0px".to_string()),
+        [Token::Number(v, _)] => (*v == 0.0).then(|| "0px".to_string()),
         _ => math(c).then(|| tokens_to_css(c)),
     }
 }
@@ -384,7 +382,7 @@ fn math_value(name: &str, c: &[Token]) -> Option<String> {
 /// are not range checked), serialized.
 fn bound(name: &str, c: &[Token], percent: bool, lo: f32, hi: f32) -> Option<String> {
     match c {
-        [Token::Number(n)] if !percent => (*n >= f64::from(lo) && *n <= f64::from(hi)).then(|| tokens_to_css(c)),
+        [Token::Number(n, _)] if !percent => (*n >= f64::from(lo) && *n <= f64::from(hi)).then(|| tokens_to_css(c)),
         [Token::Percentage(n)] if percent => (*n >= lo && *n <= hi).then(|| tokens_to_css(c)),
         _ if math(c) => math_value(name, c),
         _ => None,

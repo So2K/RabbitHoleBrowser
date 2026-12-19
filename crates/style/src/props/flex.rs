@@ -238,10 +238,7 @@ pub fn reading_flow_value(name: &str, comps: &[&[Token]]) -> Option<ReadingFlowV
     if name == "reading-flow" {
         return values::ident(component).and_then(|keyword| ReadingFlow::from_keyword(&keyword)).map(ReadingFlowValue::Flow);
     }
-    if matches!(*component, [Token::Number(n)] if n.fract() != 0.0) {
-        return None;
-    }
-    values::number(component).map(|value| ReadingFlowValue::Order(value.round() as i32))
+    values::integer(component).map(|value| ReadingFlowValue::Order(value as i32))
 }
 
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) -> bool {
@@ -291,7 +288,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             let mut basis = None;
             for c in comps {
                 if let Some(n) = values::number(c) {
-                    if n < 0.0 && matches!(c, [Token::Number(_)]) {
+                    if n < 0.0 && matches!(c, [Token::Number(..)]) {
                         return true;
                     }
                     let n = n.max(0.0);
@@ -324,18 +321,18 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
         }
         // Negative literal factors are invalid; math functions clamp.
         "flex-grow" => {
-            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(_)])) {
+            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(..)])) {
                 style.flex_grow = n.max(0.0);
             }
         }
         // Legacy: applies only to a child of a `display: -webkit-box`.
         "-webkit-box-flex" => {
-            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(_)])) {
+            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(..)])) {
                 style.webkit_box_flex = Some(n.max(0.0));
             }
         }
         "flex-shrink" => {
-            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(_)])) {
+            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(..)])) {
                 style.flex_shrink = n.max(0.0);
             }
         }
@@ -362,7 +359,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
         "flex-line-count" => {
             if values::is_ident(c0, "auto") {
                 style.flex_line_count = None;
-            } else if let Some(n) = values::number(c0).filter(|n| comps.len() == 1 && *n >= 1.0 && n.fract() == 0.0) {
+            } else if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
                 style.flex_line_count = Some(n.min(1.0e6) as u32);
             }
         }
@@ -407,15 +404,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             }
         }
         "order" => {
-            // An <integer>: a literal number with a fraction is invalid;
-            // calculations round.
-            match c0 {
-                [Token::Number(n)] if n.fract() != 0.0 => {}
-                _ => {
-                    if let Some(n) = values::number(c0) {
-                        style.order = n.round() as i32;
-                    }
-                }
+            if let Some(n) = values::integer(c0).filter(|_| comps.len() == 1) {
+                style.order = n as i32;
             }
         }
         "gap" => {

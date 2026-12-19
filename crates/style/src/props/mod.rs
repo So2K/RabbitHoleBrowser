@@ -134,7 +134,7 @@ fn angle_unit(t: &Token, percent_of: Option<f32>) -> Option<f32> {
             _ => return None,
         }),
         Token::Percentage(p) => percent_of.map(|b| p / 100.0 * b),
-        Token::Number(n) if *n == 0.0 => Some(0.0),
+        Token::Number(n, _) if *n == 0.0 => Some(0.0),
         _ => None,
     }
 }
@@ -151,7 +151,7 @@ pub fn math_value(c: &[Token], leaf: &dyn Fn(&Token) -> Option<f32>) -> Option<f
         let c = *comps.get(*i)?;
         *i += 1;
         match c {
-            [Token::Number(n)] => Some(V::Num(*n as f32)),
+            [Token::Number(n, _)] => Some(V::Num(*n as f32)),
             [Token::Ident(k)] => match k.to_ascii_lowercase().as_str() {
                 "infinity" => Some(V::Num(f32::INFINITY)),
                 "-infinity" => Some(V::Num(f32::NEG_INFINITY)),
@@ -258,7 +258,7 @@ pub fn seconds(c: &[Token]) -> Option<f32> {
             "ms" => Some(v / 1000.0),
             _ => None,
         },
-        [Token::Number(n)] if *n == 0.0 => Some(0.0),
+        [Token::Number(n, _)] if *n == 0.0 => Some(0.0),
         _ => None,
     }
 }

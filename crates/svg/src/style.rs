@@ -596,8 +596,8 @@ pub fn tokens_to_string(tokens: &[Token]) -> String {
                 out.push_str(u);
                 out.push(')');
             }
-            Token::Number(n) if *n == 0.0 => out.push('0'),
-            Token::Number(n) => out.push_str(&n.to_string()),
+            Token::Number(n, _) if *n == 0.0 => out.push('0'),
+            Token::Number(n, _) => out.push_str(&n.to_string()),
             Token::Percentage(p) => {
                 out.push_str(&fmt_num(*p));
                 out.push('%');

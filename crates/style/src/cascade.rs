@@ -2471,7 +2471,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
                 for t in &d.value {
                     match t {
                         Token::Ident(s) => text.push_str(s),
-                        Token::Number(n) => text.push_str(&format!("{n}")),
+                        Token::Number(n, _) => text.push_str(&format!("{n}")),
                         Token::Dimension(v, u) => text.push_str(&format!("{v}{u}")),
                         Token::Percentage(p) => text.push_str(&format!("{p}%")),
                         Token::Delim(c) => text.push(*c),
@@ -2619,9 +2619,9 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
                     _ => true,
                 }),
             "percentage" => matches!(v, [Token::Percentage(_)]),
-            "length-percentage" => matches!(v, [Token::Percentage(_)]) || (matches!(v, [Token::Dimension(..)] | [Token::Number(_)]) && values::parse_length(v).is_some()),
-            "number" => matches!(v, [Token::Number(_)]),
-            "integer" => matches!(v, [Token::Number(n)] if n.fract() == 0.0),
+            "length-percentage" => matches!(v, [Token::Percentage(_)]) || (matches!(v, [Token::Dimension(..)] | [Token::Number(..)]) && values::parse_length(v).is_some()),
+            "number" => matches!(v, [Token::Number(..)]),
+            "integer" => matches!(v, [Token::Number(_, rabbithole_css::NumberType::Integer)]),
             "angle" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "deg" | "rad" | "grad" | "turn")),
             "time" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "s" | "ms")),
             "resolution" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")),
@@ -2711,7 +2711,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
             candidate.filter(|tokens| attr_type_matches(&syntax, tokens)).or_else(|| use_fallback(fallback))
         }
         Kind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
-            [Token::Number(n)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
+            [Token::Number(n, _)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }
@@ -2809,7 +2809,7 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 let rest = value[i + 1..].iter().position(|t| *t != Token::Whitespace).map(|p| i + 1 + p);
                 let close = rest.filter(|&p| value[p] == Token::CloseParen)?;
                 let (index, count) = TREE_POS.with(|p| p.get());
-                out.push(Token::Number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f64));
+                out.push(Token::computed_number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f64));
                 i = close + 1;
             }
             Token::Function(f) if f.eq_ignore_ascii_case("attr") && attrs_active() => {
@@ -4299,7 +4299,7 @@ fn declared_zoom<'a>(decls: impl Iterator<Item = (&'a str, &'a [Token])>, parent
 /// A `<number [0,inf]> | <percentage [0,inf]>`, calculations included.
 pub fn zoom_number(c: &[Token]) -> Option<f32> {
     let n = match c {
-        [Token::Number(n)] => *n as f32,
+        [Token::Number(n, _)] => *n as f32,
         [Token::Percentage(p)] => p / 100.0,
         _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
     };
@@ -4718,7 +4718,7 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
 
 fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
     // A plain number outside 1..=1000 is invalid (only calc() clamps).
-    if let [Token::Number(n)] = c {
+    if let [Token::Number(n, _)] = c {
         if !(1.0..=1000.0).contains(n) {
             return None;
         }
@@ -4817,7 +4817,7 @@ pub fn resolve_font_shorthand(value: &[Token], parent: &ComputedStyle, context: 
         return None;
     }
     if let Some(line) = parsed.line_height.as_deref() {
-        if matches!(line, [Token::Number(value)] if !value.is_finite() || *value < 0.0)
+        if matches!(line, [Token::Number(value, _)] if !value.is_finite() || *value < 0.0)
             || values::parse_length(line).is_some_and(|length| match length.resolve(context) {
                 Length::Px(value) | Length::Percent(value) => !value.is_finite() || value < 0.0,
                 _ => true,
@@ -4926,7 +4926,7 @@ fn is_size_component(c: &[Token]) -> bool {
         );
     }
     matches!(c, [Token::Dimension(..)] | [Token::Percentage(_)] | [Token::Function(_), ..])
-        || matches!(c, [Token::Number(value)] if *value == 0.0)
+        || matches!(c, [Token::Number(value, _)] if *value == 0.0)
 }
 
 fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
@@ -6007,14 +6007,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "z-index" => {
             if values::is_ident(c0, "auto") {
                 style.z_index = None;
-            } else if let [Token::Number(n)] = c0 {
-                if n.fract() == 0.0 {
-                    style.z_index = Some(*n as i32);
-                }
-            } else if let Some(n) = values::number_f64(c0) {
-                // Calculations round ties towards positive infinity. The
-                // conversion saturates only after the whole expression.
-                style.z_index = Some((n + 0.5).floor() as i32);
+            } else if let Some(n) = values::integer(c0) {
+                style.z_index = Some(n as i32);
             }
         }
         "cursor" => {
@@ -6148,6 +6142,24 @@ fn clear_font_oblique(style: &mut ComputedStyle) {
     }
 }
 
+/// Reuse the property parsers when validating specified integers. Doing
+/// this before serialization avoids turning e.g. 1.0 into a valid integer
+/// declaration and avoids constructing a probe style on each CSSOM write.
+pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
+    Some(match name {
+        "z-index" => |v| matches!(v, [c] if values::is_ident(c, "auto") || values::integer(c).is_some()),
+        "order" | "-webkit-order" | "-ms-flex-order" => |v| matches!(v, [c] if values::integer(c).is_some()),
+        "initial-letter" => |v| props::keyword_props::specified("initial-letter", v).is_some(),
+        "column-count" | "-webkit-column-count" | "-moz-column-count" => |v| matches!(v, [c] if props::multicol::column_count(c).is_some()),
+        "orphans" | "widows" => |v| matches!(v, [c] if props::multicol::positive_integer(c).is_some()),
+        "flex-line-count" => |v| matches!(v, [c] if values::is_ident(c, "auto") || values::integer_at_least(c, 1.0).is_some()),
+        "-webkit-line-clamp" => |v| matches!(v, [c] if values::is_ident(c, "none") || values::integer_at_least(c, 1.0).is_some()),
+        "counter-reset" => |v| !v.is_empty() && props::content::parse_resets(v).is_some(),
+        "counter-increment" | "counter-set" => |v| !v.is_empty() && props::content::parse_counters(v, 0).is_some(),
+        _ => return None,
+    })
+}
+
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
@@ -6166,6 +6178,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if let Some(valid) = integer_validator(name) {
+        return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
     }
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
@@ -6318,7 +6333,7 @@ fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
             let comps = values::components(value);
             return Some(match comps.as_slice() {
                 [c] => values::ident(c).is_some_and(|k| matches!(k.as_str(), "none" | "all" | "digits" | "horizontal")),
-                [a, b] => values::is_ident(a, "digits") && matches!(b, [Token::Number(n)] if n.fract() == 0.0 && (2.0..=4.0).contains(n)),
+                [a, b] => values::is_ident(a, "digits") && props::text::combine_digits(b).is_some(),
                 _ => false,
             });
         }
@@ -6326,7 +6341,7 @@ fn keyword_only_valid(name: &str, value: &[Token]) -> Option<bool> {
             let comps = values::components(value);
             let spacing = |c: &[Token]| match c {
                 [Token::Dimension(v, _)] => *v >= 0.0 && values::parse_length(c).is_some(),
-                [Token::Number(n)] => *n == 0.0,
+                [Token::Number(n, _)] => *n == 0.0,
                 [Token::Function(_), ..] => values::parse_length(c).is_some(),
                 _ => false,
             };

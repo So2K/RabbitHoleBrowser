@@ -35,11 +35,11 @@ pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
 fn needs_comment(a: &Token, b: &Token) -> bool {
     use Token::*;
     let name_like = |t: &Token| matches!(t, Ident(_) | Function(_) | Url(_) | BadUrl);
-    let digits = |t: &Token| matches!(t, Number(_) | Percentage(_) | Dimension(..));
+    let digits = |t: &Token| matches!(t, Number(..) | Percentage(_) | Dimension(..));
     match a {
         Ident(_) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc | OpenParen),
         AtKeyword(_) | Hash(_) | HashUnrestricted(_) | Dimension(..) => name_like(b) || digits(b) || matches!(b, Delim('-') | Cdc),
-        Number(_) => name_like(b) || digits(b) || matches!(b, Delim('%')),
+        Number(..) => name_like(b) || digits(b) || matches!(b, Delim('%')),
         Delim('#') => name_like(b) || digits(b) || matches!(b, Delim('-')),
         Delim('-') => name_like(b) || digits(b) || matches!(b, Delim('-')),
         Delim('.') | Delim('+') => digits(b),
@@ -59,6 +59,7 @@ fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
     if custom && !tokens.is_empty() && tokens.iter().all(|t| *t == Token::Whitespace) {
         return " ".to_string();
     }
+    let preserve_types = custom || (tokens.len() > 1 && rabbithole_style::specified_math::pending_substitution(tokens));
     let mut out = String::new();
     for (i, t) in tokens.iter().enumerate() {
         if custom && i > 0 && needs_comment(&tokens[i - 1], t) {
@@ -93,8 +94,13 @@ fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
                 out.push_str(u);
                 out.push_str("\")");
             }
-            Token::Number(n) if *n == 0.0 => out.push('0'),
-            Token::Number(n) => out.push_str(&n.to_string()),
+            // Pending substitutions must retain the token type on reparse.
+            // A plain 10 in place of 1e1 would turn an invalid integer valid.
+            Token::Number(n, rabbithole_css::NumberType::Number) if preserve_types && n.fract() == 0.0 => {
+                out.push_str(&format!("{n:.1}"));
+            }
+            Token::Number(n, _) if *n == 0.0 => out.push('0'),
+            Token::Number(n, _) => out.push_str(&n.to_string()),
             Token::Percentage(n) => {
                 out.push_str(&fmt_num(*n));
                 out.push('%');
@@ -1113,6 +1119,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
+        || rabbithole_style::cascade::integer_validator(name).is_some()
         || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
@@ -1132,8 +1139,8 @@ fn intrinsic_size_value<'a>(parts: &'a [&'a [Token]]) -> Option<(String, &'a [&'
         match c {
             [Token::Dimension(v, _)] if *v < 0.0 => None,
             [Token::Percentage(_)] => None,
-            [Token::Number(v)] if *v != 0.0 => None,
-            [Token::Number(_)] => Some("0px".into()),
+            [Token::Number(v, _)] if *v != 0.0 => None,
+            [Token::Number(..)] => Some("0px".into()),
             [Token::Dimension(..)] | [Token::Function(_), ..] => specified_value("width", c),
             _ => None,
         }
@@ -1244,6 +1251,38 @@ fn wrap_property(name: &str) -> bool {
     matches!(name, "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode" | "text-wrap-style")
 }
 
+/// Serialize an already validated counter list. Ordinary counters have
+/// an explicit default value. An omitted reversed() start stays implicit.
+fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
+    use rabbithole_style::{specified_math, values};
+
+    let default = if name == "counter-increment" { " 1" } else { " 0" };
+    let mut text = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 { text.push(' '); }
+        match part {
+            [Token::Ident(id)] if id.eq_ignore_ascii_case("none") => return Some("none".into()),
+            [Token::Ident(id)] => {
+                text.push_str(&escape_css_identifier(id));
+                let explicit = match parts.get(i + 1) {
+                    Some([Token::Number(..)]) => true,
+                    Some([Token::Function(f), ..]) => !f.eq_ignore_ascii_case("reversed"),
+                    _ => false,
+                };
+                if !explicit { text.push_str(default); }
+            }
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("reversed") => {
+                let args = values::components(values::strip_function(part));
+                let [[Token::Ident(id)]] = args.as_slice() else { return None };
+                text.push_str(&format!("reversed({})", escape_css_identifier(id)));
+            }
+            [Token::Number(n, _)] => text.push_str(&n.to_string()),
+            _ => text.push_str(&specified_math::specified(name, part, &tokens_to_css)??),
+        }
+    }
+    Some(text)
+}
+
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if let Some(v) = textdecor::specified(name, tokens) {
         return v;
@@ -1265,6 +1304,16 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if let Some(valid) = rabbithole_style::cascade::integer_validator(name) {
+            if !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
+                if !valid(&parts) {
+                    return None;
+                }
+                if matches!(name, "counter-reset" | "counter-increment" | "counter-set") {
+                    return specified_counters(name, &parts);
+                }
+            }
+        }
         if !wide && !substituted && rabbithole_style::props::anim_valid::valid(name, &parts) == Some(false) {
             return None;
         }
@@ -1393,7 +1442,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                         Some(Some(v)) => v,
                         Some(None) => return None,
                         None => match c {
-                            [Token::Number(n)] if *n == 0.0 => "0px".to_string(),
+                            [Token::Number(n, _)] if *n == 0.0 => "0px".to_string(),
                             [Token::Dimension(..)] => tokens_to_css(c),
                             _ => return None,
                         },
@@ -1455,7 +1504,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let mut out = Vec::new();
         for c in &parts {
             rabbithole_style::props::misc::scroll_edge(padding, c, &ctx)?;
-            out.push(if matches!(c, [Token::Number(n)] if *n == 0.0) { "0px".to_string() } else {
+            out.push(if matches!(c, [Token::Number(n, _)] if *n == 0.0) { "0px".to_string() } else {
                 match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) { Some(Some(v)) => v, _ => tokens_to_css(c) }
             });
         }
@@ -1644,7 +1693,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         match name {
             "offset-path" => return Some(shapes::specified(tokens,"border-box")),
             "offset-anchor" | "offset-position" => return Some(shapes::specified_position(&parts)),
-            "offset-distance" if matches!(parts.as_slice(), [[Token::Number(n)]] if *n == 0.0) => return Some("0px".into()),
+            "offset-distance" if matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) => return Some("0px".into()),
             "offset-rotate" if parts.len() == 2 && matches!(parts[1],[Token::Ident(_)]) => {
                 return Some(format!("{} {}", tokens_to_css(parts[1]),tokens_to_css(parts[0])));
             }
@@ -1741,7 +1790,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     // accept in quirks mode, are dropped.)
     if multicol_property(name) {
         let parts = rabbithole_style::values::components(tokens);
-        if let [[Token::Number(n)]] = parts.as_slice() {
+        if let [[Token::Number(n, _)]] = parts.as_slice() {
             if *n != 0.0 { return None; }
         }
         let gap = matches!(name, "column-gap" | "row-gap");
@@ -1895,7 +1944,7 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
                 return Ok(Value::Bool(false));
             }
         }
-        let numeric = matches!(c, [Token::Number(_) | Token::Dimension(..) | Token::Percentage(_)])
+        let numeric = matches!(c, [Token::Number(..) | Token::Dimension(..) | Token::Percentage(_)])
             || matches!(c, [Token::Function(f), ..] if rabbithole_style::color_calc::is_math_function(f));
         if numeric {
             let expect = rabbithole_style::specified_math::property_expect(&name, 1);
@@ -2090,8 +2139,8 @@ fn canonical_plain_numbers(name: &str, value: &str) -> Option<String> {
         return None;
     }
     let tokens = rabbithole_css::Tokenizer::tokenize(value);
-    let plain = tokens.iter().all(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_) | Token::Whitespace | Token::Comma | Token::Ident(_)));
-    if !plain || !tokens.iter().any(|t| matches!(t, Token::Number(_) | Token::Dimension(..) | Token::Percentage(_))) {
+    let plain = tokens.iter().all(|t| matches!(t, Token::Number(..) | Token::Dimension(..) | Token::Percentage(_) | Token::Whitespace | Token::Comma | Token::Ident(_)));
+    if !plain || !tokens.iter().any(|t| matches!(t, Token::Number(..) | Token::Dimension(..) | Token::Percentage(_))) {
         return None;
     }
     let text = tokens_to_css(&tokens);
@@ -4676,8 +4725,8 @@ fn transform_list(text: &str) -> Option<Vec<(&'static str, Vec<f64>)>> {
     let length = |c: &[Token]| -> Option<f64> {
         if !absolute(c) { return None; }
         match c {
-            [Token::Number(n)] if *n == 0.0 => Some(0.0),
-            [Token::Number(_)] => None,
+            [Token::Number(n, _)] if *n == 0.0 => Some(0.0),
+            [Token::Number(..)] => None,
             _ => rabbithole_style::values::math(c, Ty::LENGTH).or_else(|| match rabbithole_style::values::parse_length(c)? {
                 rabbithole_style::values::LengthValue::Px(v) => Some(v as f64),
                 _ => None,
@@ -4687,8 +4736,8 @@ fn transform_list(text: &str) -> Option<Vec<(&'static str, Vec<f64>)>> {
     let angle = |c: &[Token]| -> Option<f64> {
         if !absolute(c) { return None; }
         match c {
-            [Token::Number(n)] if *n == 0.0 => Some(0.0),
-            [Token::Number(_)] => None,
+            [Token::Number(n, _)] if *n == 0.0 => Some(0.0),
+            [Token::Number(..)] => None,
             [Token::Dimension(v, u)] => Some(match u.to_ascii_lowercase().as_str() {
                 "deg" => *v as f64,
                 "rad" => (*v as f64).to_degrees(),
@@ -4702,7 +4751,7 @@ fn transform_list(text: &str) -> Option<Vec<(&'static str, Vec<f64>)>> {
     let number = |c: &[Token]| -> Option<f64> {
         if !absolute(c) { return None; }
         match c {
-            [Token::Number(n)] => Some(*n as f64),
+            [Token::Number(n, _)] => Some(*n as f64),
             _ => rabbithole_style::values::math(c, Ty::NUMBER),
         }
     };

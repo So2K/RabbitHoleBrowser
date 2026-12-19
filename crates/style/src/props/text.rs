@@ -139,6 +139,11 @@ fn emphasis_style(comps: &[&[Token]]) -> Option<EmphasisStyle> {
     Some(EmphasisStyle::Shape { open: open.unwrap_or(false), shape: shape.unwrap_or(0) })
 }
 
+pub(crate) fn combine_digits(c: &[Token]) -> Option<u8> {
+    let n = values::integer_at_least(c, 2.0)?;
+    (n <= 4.0 || matches!(c, [Token::Function(_), ..])).then(|| n.min(4.0) as u8)
+}
+
 pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) -> bool {
     let name = match name {
         "word-wrap" => "overflow-wrap",
@@ -406,7 +411,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             if values::is_ident(c0, "none") {
                 style.line_clamp = None;
                 style.line_clamp_auto = false;
-            } else if let Some(n) = values::number(c0).filter(|n| comps.len() == 1 && n.fract() == 0.0 && *n >= 1.0) {
+            } else if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
                 style.line_clamp = Some(n as u32);
                 style.line_clamp_prefixed = true;
                 style.line_clamp_auto = false;
@@ -426,8 +431,8 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             let mut auto = false;
             let mut ellipsis: Option<Option<Rc<str>>> = None;
             for c in comps {
-                if let Some(n) = values::number(c).filter(|n| n.fract() == 0.0) {
-                    if count.is_some() || n < 1.0 {
+                if let Some(n) = values::integer_at_least(c, 1.0) {
+                    if count.is_some() {
                         return true;
                     }
                     count = Some(n as u32);
@@ -828,8 +833,8 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                 Some("all" | "horizontal") if comps.len() == 1 => 1,
                 Some("digits") => match comps.get(1) {
                     None => 3,
-                    Some(c) => match c {
-                        [Token::Number(n)] if comps.len() == 2 && n.fract() == 0.0 && (2.0..=4.0).contains(n) => *n as u8 + 1,
+                    Some(c) => match combine_digits(c) {
+                        Some(n) if comps.len() == 2 => n + 1,
                         _ => return true,
                     },
                 },
@@ -857,10 +862,9 @@ pub(crate) fn parse_feature_settings(comps: &[&[Token]]) -> Option<Vec<rabbithol
         let (tag, value) = match item.as_slice() {
             [t] => (t, 1),
             [t, v] => (t, match v {
-                [Token::Number(n)] if *n >= 0.0 && n.fract() == 0.0 => *n as u32,
                 _ if values::is_ident(v, "on") => 1,
                 _ if values::is_ident(v, "off") => 0,
-                _ => return None,
+                _ => values::integer_at_least(v, 0.0)? as u32,
             }),
             _ => return None,
         };

@@ -1,5 +1,13 @@
 //! CSS Syntax Level 3 tokenizer.
 
+/// CSS Syntax §4.3.12. A decimal point or exponent gives a token the
+/// number type even if its value is integral, as in 1.0 or 1e1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberType {
+    Integer,
+    Number,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Ident(String),
@@ -13,7 +21,7 @@ pub enum Token {
     Url(String),
     /// Unitless numbers include integers. Keep adjacent stacking levels
     /// distinct across the entire signed 32-bit range, also inside calc().
-    Number(f64),
+    Number(f64, NumberType),
     Percentage(f32),
     Dimension(f32, String),
     Whitespace,
@@ -31,6 +39,13 @@ pub enum Token {
     BadUrl,
     Cdo,
     Cdc,
+}
+
+impl Token {
+    /// Computed numeric values are represented by their canonical tokens.
+    pub fn computed_number(n: f64) -> Self {
+        Self::Number(n, if n.fract() == 0.0 { NumberType::Integer } else { NumberType::Number })
+    }
 }
 
 pub struct Tokenizer<'a> {
@@ -174,8 +189,9 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    fn consume_number(&mut self) -> &'a str {
+    fn consume_number(&mut self) -> (&'a str, NumberType) {
         let start = self.pos;
+        let mut kind = NumberType::Integer;
         if matches!(self.peek(0), Some(b'+') | Some(b'-')) {
             self.pos += 1;
         }
@@ -183,6 +199,7 @@ impl<'a> Tokenizer<'a> {
             self.pos += 1;
         }
         if self.peek(0) == Some(b'.') && matches!(self.peek(1), Some(c) if c.is_ascii_digit()) {
+            kind = NumberType::Number;
             self.pos += 1;
             while matches!(self.peek(0), Some(c) if c.is_ascii_digit()) {
                 self.pos += 1;
@@ -195,6 +212,7 @@ impl<'a> Tokenizer<'a> {
                 self.pos += 1;
             }
             if matches!(self.peek(0), Some(c) if c.is_ascii_digit()) {
+                kind = NumberType::Number;
                 while matches!(self.peek(0), Some(c) if c.is_ascii_digit()) {
                     self.pos += 1;
                 }
@@ -202,7 +220,7 @@ impl<'a> Tokenizer<'a> {
                 self.pos = save;
             }
         }
-        &self.src[start..self.pos]
+        (&self.src[start..self.pos], kind)
     }
 
     fn consume_string(&mut self, quote: u8) -> Token {
@@ -363,7 +381,7 @@ impl<'a> Tokenizer<'a> {
                 }
             }
             _ if self.would_start_number(0) => {
-                let n = self.consume_number();
+                let (n, kind) = self.consume_number();
                 if self.peek(0) == Some(b'%') {
                     self.pos += 1;
                     Token::Percentage(n.parse().unwrap_or(0.0))
@@ -371,7 +389,7 @@ impl<'a> Tokenizer<'a> {
                     let unit = self.consume_name().to_ascii_lowercase();
                     Token::Dimension(n.parse().unwrap_or(0.0), unit)
                 } else {
-                    Token::Number(n.parse().unwrap_or(0.0))
+                    Token::Number(n.parse().unwrap_or(0.0), kind)
                 }
             }
             _ if self.would_start_ident(0) => {
@@ -409,10 +427,22 @@ mod tests {
     fn unitless_numbers_preserve_adjacent_large_integers() {
         let tokens = Tokenizer::tokenize("2147483644 -2147483645 2147483648");
         assert_eq!(tokens, [
-            Token::Number(2147483644.0), Token::Whitespace,
-            Token::Number(-2147483645.0), Token::Whitespace,
-            Token::Number(2147483648.0),
+            Token::Number(2147483644.0, NumberType::Integer), Token::Whitespace,
+            Token::Number(-2147483645.0, NumberType::Integer), Token::Whitespace,
+            Token::Number(2147483648.0, NumberType::Integer),
         ]);
+    }
+
+
+    #[test]
+    fn integer_tokens_require_integer_syntax() {
+        for text in ["10", "-10", "+10", "0010"] {
+            assert!(matches!(Tokenizer::tokenize(text).as_slice(), [Token::Number(_, NumberType::Integer)]), "{text}");
+        }
+        for text in ["10.0", "1e1", "1.1E+1", "100e-1", ".0", "-0.0"] {
+            assert!(matches!(Tokenizer::tokenize(text).as_slice(), [Token::Number(_, NumberType::Number)]), "{text}");
+        }
+        assert_eq!(Tokenizer::tokenize("10em"), [Token::Dimension(10.0, "em".into())]);
     }
 
     #[test]

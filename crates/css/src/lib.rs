@@ -11,7 +11,7 @@ pub mod tokenizer;
 
 pub use selector::{matches, matches_with, MatchState, PseudoElement, Selector, Specificity};
 pub use media::{parse_media_query, parse_media_tokens, FeatureTest, MediaAlternative, MediaCondition, MediaFeature, MediaOp, MediaPrefix, MediaQuery, MediaValue};
-pub use tokenizer::{Token, Tokenizer};
+pub use tokenizer::{NumberType, Token, Tokenizer};
 
 /// A parsed declaration. `value` is the raw component-value token list with
 /// leading/trailing whitespace trimmed; property handlers interpret it.
@@ -1754,7 +1754,7 @@ fn parse_font_feature_values(prelude: &[Token], body: &[Token]) -> Option<Rule> 
                     let toks: Vec<&Token> = decl.iter().filter(|t| **t != Token::Whitespace).collect();
                     let (Some(Token::Ident(name)), Some(Token::Colon)) = (toks.first(), toks.get(1)) else { continue };
                     let nums: Option<Vec<u32>> = toks[2..].iter().map(|t| match t {
-                        Token::Number(n) if *n >= 0.0 && n.fract() == 0.0 => Some(*n as u32),
+                        Token::Number(n, NumberType::Integer) if *n >= 0.0 => Some(*n as u32),
                         _ => None,
                     }).collect();
                     if let Some(nums) = nums.filter(|n| !n.is_empty()) {

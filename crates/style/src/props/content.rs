@@ -116,19 +116,11 @@ fn counter_name(name: &str) -> bool {
 }
 
 fn counter_integer(c: &[Token]) -> Option<i32> {
-    match c {
-        [Token::Number(n)] if n.fract() == 0.0 => Some(*n as i32),
-        // A math function resolves to a number, rounded to an integer.
-        [Token::Function(_), ..] => {
-            let v = values::math(c, crate::color_calc::Ty::NUMBER)?;
-            (!v.is_nan()).then(|| v.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
-        }
-        _ => None,
-    }
+    values::integer(c).map(|n| n as i32)
 }
 
 /// `counter-reset`: `[<name> <integer>? | reversed(<name>) <integer>?]+ | none`.
-fn parse_resets(comps: &[&[Token]]) -> Option<Vec<CounterReset>> {
+pub(crate) fn parse_resets(comps: &[&[Token]]) -> Option<Vec<CounterReset>> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Some(Vec::new());
     }
@@ -159,7 +151,7 @@ fn parse_resets(comps: &[&[Token]]) -> Option<Vec<CounterReset>> {
 }
 
 /// `counter-increment` / `counter-set`: `[<name> <integer>?]+ | none`.
-fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>> {
+pub(crate) fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(String, i32)>> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Some(Vec::new());
     }

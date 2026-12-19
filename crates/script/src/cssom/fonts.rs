@@ -352,7 +352,7 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
             Some("small-caps") if variant.is_none() => variant = Some(css(c)),
             Some("bold" | "bolder" | "lighter") if weight.is_none() => weight = Some(css(c)),
             Some("ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed" | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded") if stretch.is_none() => stretch = Some(css(c)),
-            None if weight.is_none() && (matches!(c, [Token::Number(_)]) || (math(c) && number(c).is_some())) => {
+            None if weight.is_none() && (matches!(c, [Token::Number(..)]) || (math(c) && number(c).is_some())) => {
                 let n = number(c)?;
                 if !(1.0..=1000.0).contains(&n) {
                     return None;
@@ -370,7 +370,7 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
         Some(k) => matches!(k, "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large" | "larger" | "smaller"),
         None => match size {
             [Token::Dimension(v, _) | Token::Percentage(v)] => *v >= 0.0 && rabbithole_style::values::parse_length(size).is_some(),
-            [Token::Number(v)] => *v == 0.0,
+            [Token::Number(v, _)] => *v == 0.0,
             _ => math(size),
         },
     };
@@ -388,7 +388,7 @@ fn font_head_split(parts: &[&[rabbithole_css::Token]]) -> Option<(Vec<String>, O
             Some(_) => false,
             None => match lh {
                 [Token::Dimension(v, _) | Token::Percentage(v)] => *v >= 0.0,
-                [Token::Number(v)] => *v >= 0.0,
+                [Token::Number(v, _)] => *v >= 0.0,
                 _ => math(lh),
             },
         };

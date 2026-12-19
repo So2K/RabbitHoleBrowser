@@ -144,7 +144,7 @@ fn source_size_value(t: &[Token], vp: Viewport) -> Option<SourceSize> {
     match t {
         [Token::Ident(i)] if i.eq_ignore_ascii_case("auto") => Some(SourceSize::Auto),
         [Token::Dimension(v, unit)] if *v >= 0.0 => length_px(*v, unit, vp).map(SourceSize::Px),
-        [Token::Number(v)] if *v == 0.0 => Some(SourceSize::Px(0.0)),
+        [Token::Number(v, _)] if *v == 0.0 => Some(SourceSize::Px(0.0)),
         [Token::Function(name), ..] if is_math(name) => {
             let mut p = Calc { t, pos: 0, vp };
             let (v, len) = p.function()?;
@@ -264,7 +264,7 @@ impl Calc<'_> {
         self.ws();
         let tok = self.t.get(self.pos)?;
         match tok {
-            Token::Number(v) => {
+            Token::Number(v, _) => {
                 self.pos += 1;
                 Some((*v as f32, false))
             }
@@ -453,7 +453,7 @@ fn eval_feature(t: &[Token], vp: Viewport, dpr: f32) -> Option<bool> {
             Some(compare(prefix, dpr, r))
         }
         "-webkit-device-pixel-ratio" | "device-pixel-ratio" => {
-            let [[Token::Number(r)]] = value else { return None };
+            let [[Token::Number(r, _)]] = value else { return None };
             Some(compare(prefix, dpr, *r as f32))
         }
         b if DISCRETE.contains(&b) && prefix.is_none() => {
@@ -465,7 +465,7 @@ fn eval_feature(t: &[Token], vp: Viewport, dpr: f32) -> Option<bool> {
             Some(compare(prefix, vp.width / vp.height.max(1.0), ratio))
         }
         "color" | "color-index" | "monochrome" => {
-            let [[Token::Number(n)]] = value else { return None };
+            let [[Token::Number(n, _)]] = value else { return None };
             let actual = if base == "color" { 8.0 } else { 0.0 };
             Some(compare(prefix, actual, *n as f32))
         }
@@ -484,7 +484,7 @@ fn compare(prefix: Option<&str>, actual: f32, wanted: f32) -> bool {
 fn plain_length(v: &[Token], vp: Viewport) -> Option<f32> {
     match v {
         [Token::Dimension(n, unit)] => length_px(*n, unit, vp),
-        [Token::Number(n)] if *n == 0.0 => Some(0.0),
+        [Token::Number(n, _)] if *n == 0.0 => Some(0.0),
         [Token::Function(name), ..] if is_math(name) => {
             let mut p = Calc { t: v, pos: 0, vp };
             let (n, len) = p.function()?;
@@ -507,8 +507,8 @@ fn resolution(v: &[Token]) -> Option<f32> {
 
 fn parse_ratio(v: &[&[Token]]) -> Option<f32> {
     match v {
-        [[Token::Number(a)]] => Some(*a as f32),
-        [[Token::Number(a)], [Token::Delim('/')], [Token::Number(b)]] if *b != 0.0 => Some((a / b) as f32),
+        [[Token::Number(a, _)]] => Some(*a as f32),
+        [[Token::Number(a, _)], [Token::Delim('/')], [Token::Number(b, _)]] if *b != 0.0 => Some((a / b) as f32),
         _ => None,
     }
 }

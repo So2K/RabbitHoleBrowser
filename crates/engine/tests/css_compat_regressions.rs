@@ -111,3 +111,102 @@ fn z_index_preserves_large_integers_through_serialization() {
         "z-index: 2147483644;|2147483644|-2147483645|-2147483645|2147483645|2147483645|calc(2147483645)|2147483645",
     );
 }
+
+#[test]
+fn integer_cssom_rejects_non_integer_tokens_before_canonicalization() {
+    let (e, mut page) = load("<!doctype html><style>#t { z-index: 4; z-index: 1e1 }</style><div id=t></div>");
+    let js = r#"
+        const t = document.getElementById('t');
+        const errors = [];
+        if (getComputedStyle(t).zIndex !== "4") errors.push('sheet');
+        for (const prop of ['z-index', 'order', 'column-count', 'widows', 'orphans']) {
+            t.style.setProperty(prop, '7', 'important');
+            for (const invalid of ['1e1', '1.1E+1', '10.0', '10.1', '10px', 'none', 'auto 1']) {
+                if (CSS.supports(prop, invalid)) errors.push(prop + ' supports ' + invalid);
+                t.style.setProperty(prop, invalid);
+                if (t.style.getPropertyValue(prop) !== '7' || !t.style.getPropertyPriority(prop))
+                    errors.push(prop + ' replaced by ' + invalid);
+            }
+            t.style.setProperty(prop, 'calc(1.1e1 + 0.5)');
+            if (getComputedStyle(t).getPropertyValue(prop) !== '12') errors.push(prop + ' calc');
+        }
+        t.style.cssText = 'z-index: 9; z-index: 1.0; order: -7; order: 1e0;';
+        if (t.style.zIndex !== '9' || t.style.order !== '-7') errors.push('cssText');
+        errors.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "");
+}
+
+#[test]
+fn integer_cssom_preserves_number_type_through_substitutions() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = r#"
+        const t = document.getElementById('t');
+        const read = () => getComputedStyle(t).zIndex;
+        t.style.cssText = '--n: 1e1; z-index: var(--n)';
+        const result = [read()];
+        t.style.zIndex = 'calc(var(--n))';
+        result.push(read());
+        t.style.zIndex = 'var(--missing, 1.0)';
+        result.push(read());
+        t.style.setProperty('--n', '-7');
+        t.style.zIndex = 'var(--n)';
+        result.push(read());
+        t.style.zIndex = 'calc(-1.5)';
+        result.push(read());
+        result.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "auto|10|auto|-7|-1");
+}
+
+#[test]
+fn integer_cssom_uses_property_grammar_and_preserves_pending_values() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = r#"
+        const t = document.getElementById('t');
+        t.style.initialLetter = '1.1 1e1';
+        t.style.animationTimingFunction = 'steps(calc(0/0), jump-none)';
+        t.style.zIndex = 'random(--limit, 25, 50)';
+        const result = [t.style.initialLetter, t.style.animationTimingFunction, t.style.zIndex];
+        t.style.initialLetter = '1.1 calc(10.1)';
+        result.push(getComputedStyle(t).initialLetter);
+        t.style.animationTimingFunction = 'steps(calc(1), jump-none)';
+        result.push(getComputedStyle(t).animationTimingFunction);
+        t.style.zIndex = 'sibling-index()';
+        result.push(getComputedStyle(t).zIndex);
+        result.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "||random(--limit, 25, 50)|1.1 10|steps(2, jump-none)|1");
+}
+
+#[test]
+fn counter_cssom_keeps_defaults_escaped_names_and_calculations() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = r#"
+        const s = document.getElementById('t').style;
+        s.counterIncrement = 'chapter section -3';
+        s.counterReset = 'chapter reversed(sec) page calc(-2.5)';
+        s.counterSet = 'a\\ 8 9 b';
+        s.counterIncrement = 'none item';
+        [s.counterIncrement, s.counterReset, s.counterSet].join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "chapter 1 section -3|chapter 0 reversed(sec) page calc(-2.5)|a\\ 8 9 b 0");
+}
+
+#[test]
+fn stylesheet_integer_declarations_use_the_same_validation_as_inline_style() {
+    let (e, mut page) = load("<!doctype html><style>#t { z-index: 4; order: 2 }</style><div id=t></div>");
+    let js = r#"
+        const s = document.styleSheets[0].cssRules[0].style;
+        const t = document.getElementById('t');
+        s.zIndex = '1e1';
+        s.setProperty('order', 'none');
+        const result = [s.zIndex, s.order, getComputedStyle(t).zIndex];
+        s.cssText = 'z-index: 7; z-index: 3px; orphans: 3; orphans: 1e1; counter-reset: item;';
+        result.push(s.zIndex, s.orphans, s.counterReset);
+        s.zIndex = 'calc(1.0e1 + 0.5)';
+        result.push(getComputedStyle(t).zIndex);
+        result.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "4|2|4|7|3|item 0|11");
+}

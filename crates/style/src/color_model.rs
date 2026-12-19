@@ -605,7 +605,7 @@ impl Comp {
         Some(match c {
             [Token::Ident(k)] if k.eq_ignore_ascii_case("none") => Comp::None,
             [Token::Ident(k)] if keys.iter().any(|n| k.eq_ignore_ascii_case(n)) => Comp::Key(k.to_ascii_lowercase()),
-            [Token::Number(n)] => Comp::Num(f64::from(*n)),
+            [Token::Number(n, _)] => Comp::Num(f64::from(*n)),
             [Token::Percentage(p)] if !hue => Comp::Pct(f64::from(*p)),
             [Token::Dimension(n, u)] if hue => {
                 let u = u.to_ascii_lowercase();
@@ -1496,7 +1496,7 @@ pub fn gamut_map_to(c: &Abs, space: Space) -> V3 {
 /// as a number, not clamped.
 pub fn alpha_value(c: &[Token]) -> Option<f64> {
     match c {
-        [Token::Number(n)] => Some(f64::from(*n)),
+        [Token::Number(n, _)] => Some(f64::from(*n)),
         [Token::Percentage(p)] => Some(f64::from(*p) / 100.0),
         [Token::Function(f), ..] if color_calc::is_math_function(f) => {
             let calc = color_calc::parse(c, &[])?;
@@ -1518,7 +1518,7 @@ pub fn alpha_value(c: &[Token]) -> Option<f64> {
 /// become numbers, math functions their simplified form.
 pub fn alpha_specified(c: &[Token]) -> Option<String> {
     match c {
-        [Token::Number(n)] => Some(color_calc::fmt_number(f64::from(*n))),
+        [Token::Number(n, _)] => Some(color_calc::fmt_number(f64::from(*n))),
         [Token::Percentage(p)] => Some(color_calc::fmt_number(f64::from(*p) / 100.0)),
         [Token::Function(f), ..] if color_calc::is_math_function(f) => {
             let calc = color_calc::parse(c, &[])?;

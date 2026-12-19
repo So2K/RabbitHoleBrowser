@@ -57,6 +57,14 @@ impl<'a> Cur<'a> {
         self.pos = i;
         Some(&self.toks[start..i])
     }
+    /// Read one repetition count without splitting commas inside math functions.
+    fn repeat_count(&mut self) -> Option<&'a [Token]> {
+        if matches!(self.peek()?, Token::Function(_)) {
+            self.function()
+        } else {
+            self.bump().map(std::slice::from_ref)
+        }
+    }
     fn done(&mut self) -> bool {
         self.peek().is_none()
     }
@@ -165,13 +173,12 @@ fn subgrid_names(cur: &mut Cur) -> Option<Vec<SubgridLineNames>> {
                 let call = cur.function()?;
                 if call.last() != Some(&Token::CloseParen) { return None; }
                 let mut args = Cur::new(&call[1..call.len()-1]);
-                let count = match args.bump()? {
-                    Token::Number(n) if n.is_finite() && *n >= 1. && n.fract() == 0. && *n <= u32::MAX as f64 => Some(*n as u32),
-                    Token::Ident(name) if name.eq_ignore_ascii_case("auto-fill") && !auto_fill => {
+                let count = match args.repeat_count()? {
+                    [Token::Ident(name)] if name.eq_ignore_ascii_case("auto-fill") && !auto_fill => {
                         auto_fill = true;
                         None
                     }
-                    _ => return None,
+                    c => Some(values::integer_at_least(c, 1.0)? as u32),
                 };
                 if args.bump()? != &Token::Comma { return None; }
                 let mut names = Vec::new();
@@ -254,18 +261,13 @@ fn parse_items(cur: &mut Cur, ctx: &LengthContext) -> Option<Vec<TrackListItem>>
             if f.eq_ignore_ascii_case("repeat") {
                 let call = cur.function()?;
                 let inner = &call[1..call.len().saturating_sub(1)];
-                // split at the first top-level comma
-                let comma = inner.iter().position(|t| *t == Token::Comma)?;
-                let count_toks = &inner[..comma];
-                let list_toks = &inner[comma + 1..];
-                let mut cc = Cur::new(count_toks);
-                let (count, auto_fit) = match cc.bump()? {
-                    Token::Number(n) => (Some((*n).max(1.0) as u32), false),
-                    Token::Ident(i) if i.eq_ignore_ascii_case("auto-fill") => (None, false),
-                    Token::Ident(i) if i.eq_ignore_ascii_case("auto-fit") => (None, true),
-                    _ => return None,
+                let mut lc = Cur::new(inner);
+                let (count, auto_fit) = match lc.repeat_count()? {
+                    [Token::Ident(i)] if i.eq_ignore_ascii_case("auto-fill") => (None, false),
+                    [Token::Ident(i)] if i.eq_ignore_ascii_case("auto-fit") => (None, true),
+                    c => (Some(values::integer_at_least(c, 1.0)? as u32), false),
                 };
-                let mut lc = Cur::new(list_toks);
+                if lc.bump()? != &Token::Comma { return None; }
                 let tracks = parse_items(&mut lc, ctx)?;
                 if !pending_names.is_empty() {
                     out.push(TrackListItem::Names(std::mem::take(&mut pending_names)));
@@ -325,17 +327,17 @@ fn parse_grid_line(comps: &[&[Token]]) -> Option<GridLine> {
                 _ if name.is_none() => name = Some(raw.clone()),
                 _ => return None,
             }
-        } else if let [Token::Number(n)] = c {
-            if num.is_some() || !n.is_finite() || n.fract() != 0. || *n == 0. || *n < i32::MIN as f64 || *n > i32::MAX as f64 {
+        } else if let [Token::Number(n, rabbithole_css::NumberType::Integer)] = c {
+            if num.is_some() || !n.is_finite() || *n == 0. || *n < i32::MIN as f64 || *n > i32::MAX as f64 {
                 return None;
             }
             num = Some(*n as i32);
-        } else if let Some(n) = matches!(c, [Token::Function(_), ..]).then(|| values::number(c)).flatten() {
+        } else if let Some(n) = values::integer(c) {
             // A math function rounds to the nearest integer.
             if num.is_some() || !n.is_finite() {
                 return None;
             }
-            num = Some((n.round() as i32).max(if span { 1 } else { i32::MIN }));
+            num = Some((n as i32).max(if span { 1 } else { i32::MIN }));
         } else {
             return None;
         }
