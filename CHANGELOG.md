@@ -63,9 +63,10 @@ see the current frame's geometry.
 MP4 files with B-frames could appear to move backwards every few frames.
 The player now uses the presentation time of each picture while feeding
 the decoder in the order required by the codec. A loop keeps the first
-keyframe of the next pass. Seeking in a progressive MP4 can start at an
-earlier sync sample so the decoder has the pictures it needs at the
-requested time.
+keyframe of the next pass. When seeking in a progressive MP4 or an
+indexed WebM, the player can start decoding at an earlier keyframe
+without showing the intervening pictures. Late audio from the old
+position no longer moves the clock after a seek.
 
 ### CSS and web APIs
 

@@ -104,7 +104,16 @@ It seeks the reader to a sync sample at or before the requested position.
 Audio and video use the requested time to discard lead-in data. A seek
 can complete while the video decoder is waiting for input. The first
 packet of the new playback generation survives the decoder flush.
-Fragmented MP4 and Media Source Extensions have separate timing paths.
+A late audio packet or end-of-input signal from the old position cannot
+advance the new file clock. The player keeps the last picture before the
+target until it knows whether the picture covers the requested time.
+
+For WebM with a video cue index already in the download buffer, seeking
+can start in the cluster containing the preceding video keyframe. The
+index must start at zero and use the same time base as the track. The
+player falls back to the file reader's regular seek if it cannot verify
+those conditions. Fragmented MP4 and Media Source Extensions have separate
+timing paths.
 
 ## Presentation
 
