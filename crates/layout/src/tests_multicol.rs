@@ -777,3 +777,16 @@ fn an_oversized_item_avoids_a_break_before_using_its_next_column() {
     assert_eq!(fx.pieces(&tree, "b"), [Rect::new(100.0, 0.0, 100.0, 100.0), Rect::new(200.0, 0.0, 100.0, 50.0)]);
     assert_eq!(fx.rect(&tree, "c"), Rect::new(200.0, 50.0, 100.0, 50.0));
 }
+
+#[test]
+fn the_margin_after_a_forced_break_is_counted_once() {
+    for (first, margin, x, y) in [(50, 100, 200.0, 0.0), (100, 10, 100.0, 10.0)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:3; width:300px; height:100px; column-gap:0; column-fill:auto">
+            <div style="display:flex; flex-direction:column">
+                <div style="height:{first}px"></div>
+                <div id=b style="height:25px; margin-top:{margin}px; break-before:column"></div>
+            </div></div>"#));
+        let tree = fx.layout();
+        assert_eq!(fx.rect(&tree, "b"), Rect::new(x, y, 100.0, 25.0));
+    }
+}

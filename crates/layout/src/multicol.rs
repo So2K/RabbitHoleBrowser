@@ -1063,8 +1063,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 let need = if avoid_inside { h } else { keep };
                 if force_at == i || (forced && placed) {
                     if t > g.y0 + EPS {
-                        let k = g.end_column(t);
-                        let target = g.start(k + 1) + if force_at == i { 0.0 } else { mt.max(0.0) };
+                        let target = forced_target(g, t, mt, force_at == i);
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
@@ -1114,8 +1113,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                 let k = g.col(t);
                 if force_at == i || (forced && placed) {
                     if t > g.y0 + EPS {
-                        let k = g.end_column(t);
-                        let target = g.start(k + 1) + if force_at == i { 0.0 } else { mt.max(0.0) };
+                        let target = forced_target(g, t, mt, force_at == i);
                         let glue = push(i, t, target, &mut off, &mut struts, &mut pushes, &mut pos);
                         violated |= glue && force_at == i;
                     }
@@ -1201,6 +1199,13 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
 /// then moves to the next enclosing fragmentainer)?
 fn skip_short_row(g: &Geometry, t: f32, h: f32) -> bool {
     g.first.is_some_and(|h0| g.col(t) < g.per_row && h > h0 + EPS && h <= g.colh + EPS)
+}
+
+/// A forced break precedes the following margin. Locate the break
+/// at the margin edge even when a tall margin reaches a later column.
+fn forced_target(g: &Geometry, t: f32, mt: f32, retry: bool) -> f32 {
+    let margin = if retry { 0.0 } else { mt.max(0.0) };
+    g.start(g.end_column(t - margin) + 1) + margin
 }
 
 fn at_column_top(g: &Geometry, t: f32) -> bool {
