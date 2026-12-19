@@ -6026,7 +6026,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor") {
         let comps = values::components(value);
-        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none"] };
+        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
         let max = if name == "overscroll-behavior" { 2 } else { 1 };
         return Some(!comps.is_empty() && comps.len() <= max && comps.iter().all(|c| values::ident(c).is_some_and(|k| words.contains(&k.as_str()))));
     }

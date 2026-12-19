@@ -212,12 +212,12 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             }
             _ => return None,
         },
-        "scroll-snap-stop" => single(comps, &["normal", "always"])?,
+        "scroll-snap-stop" => single(comps, &["normal", "always", "before"])?,
         "scroll-snap-type" => match comps {
             [a] if values::is_ident(a, "none") => "none".into(),
-            [a] => one_of(a, &["x", "y", "block", "inline", "both"])?,
+            [a] => one_of(a, &["x", "y", "block", "inline", "both", "pair"])?,
             [a, b] => {
-                let axis = one_of(a, &["x", "y", "block", "inline", "both"])?;
+                let axis = one_of(a, &["x", "y", "block", "inline", "both", "pair"])?;
                 match one_of(b, &["mandatory", "proximity"])?.as_str() {
                     "proximity" => axis,
                     s => format!("{axis} {s}"),
@@ -303,7 +303,16 @@ fn store(style: &mut ComputedStyle, i: u8, value: Option<Rc<str>>) {
 
 /// The canonical specified value of `name`, or `None` when invalid.
 pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
-    parse(canonical(name), comps, &|_| None)
+    let name = canonical(name);
+    if name == "scrollbar-color" {
+        // A named color keeps its name when specified; the computed value is rgb().
+        if let [a, b] = comps {
+            let keep = |c: &[Token]| values::ident(c).filter(|k| !k.eq_ignore_ascii_case("currentcolor") && !values::is_ident(c, "auto") && matches!(values::parse_color_component(c), Some(values::ColorValue::Color(_)))).map(|k| k.to_ascii_lowercase());
+            parse(name, comps, &|_| None)?;
+            return Some(format!("{} {}", keep(a).map_or_else(|| color_text(a), Some)?, keep(b).map_or_else(|| color_text(b), Some)?));
+        }
+    }
+    parse(name, comps, &|_| None)
 }
 
 /// Apply a declaration of one of these properties. Returns false for

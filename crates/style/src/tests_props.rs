@@ -1720,6 +1720,21 @@ fn scroll_keyword_properties_validate_their_values() {
     assert_eq!(ok("scrollbar-color", "red blue"), Some(true));
     assert_eq!(ok("scrollbar-color", "red"), Some(false));
     assert_eq!(ok("scrollbar-color", "auto auto"), Some(false));
+    assert_eq!(ok("overscroll-behavior", "chain auto"), Some(true));
+    assert_eq!(ok("scroll-snap-stop", "before"), Some(true));
+    assert_eq!(ok("scroll-snap-type", "pair mandatory"), Some(true));
+}
+
+#[test]
+fn scrollbar_color_specified_keeps_color_names() {
+    let comps = |v: &str| rabbithole_css::Tokenizer::tokenize(v);
+    let spec = |v: &str| {
+        let t = comps(v);
+        let c = crate::values::components(&t);
+        crate::props::keyword_props::specified("scrollbar-color", &c)
+    };
+    assert_eq!(spec("red green").as_deref(), Some("red green"));
+    assert_eq!(spec("#FF0000 #00FF00").as_deref(), Some("rgb(255, 0, 0) rgb(0, 255, 0)"));
 }
 
 #[test]
