@@ -143,6 +143,7 @@ struct Client {
 }
 struct Registration {
     id: u64,
+    module: bool,
     scope: Url,
     script: Url,
     cache: String,
@@ -157,6 +158,13 @@ struct Registration {
 }
 struct Worker {
     registration: u64,
+    module: bool,
+    /// Extended events (waitUntil) running: a waiting worker does not replace this one meanwhile.
+    pending: i64,
+    /// The `updateViaCache` mode its imports were fetched with.
+    cache: String,
+    /// Scripts it pulled in with importScripts and their source, compared by the update check.
+    imports: Vec<(String, String)>,
     script: Url,
     source: String,
     state: &'static str,
@@ -173,6 +181,8 @@ struct Message {
     text: String,
 }
 struct Runtime {
+    /// The client whose register()/update() created this worker: `install` waits until it has seen the result and `updatefound`.
+    job_client: Option<u64>,
     host: ScriptHost,
     doc: Document,
     url: Url,
@@ -187,6 +197,9 @@ struct Job {
     script: Url,
     scope: Url,
     cache: String,
+    module: bool,
+    /// `registration.update()`: always checks the script; `register()` of an unchanged registration is a no-op.
+    update: bool,
 }
 #[derive(Clone)]
 struct Notice {
@@ -281,6 +294,20 @@ pub(crate) fn is_worker(context: &Context) -> bool { context.worker.is_some() }
 impl ServiceWorkerScope {
     pub(crate) fn registry(&self) -> Option<ServiceWorkerRegistry> { self.registry.upgrade().map(ServiceWorkerRegistry) }
 }
+/// A service worker realm's imported scripts bypass the HTTP cache when its registration has `updateViaCache: 'none'`.
+pub(crate) fn import_cache_mode() -> Option<rabbithole_net::cache::CacheMode> {
+    let worker = context().worker?;
+    let store = context().registry.upgrade()?;
+    let s = store.borrow();
+    (s.workers.get(&worker)?.cache == "none").then_some(rabbithole_net::cache::CacheMode::NoCache)
+}
+/// A service worker realm recorded an imported script (url, source) for the next update check.
+pub(crate) fn record_import(url: &str, source: &str) {
+    let c = context();
+    let (Some(worker), Some(store)) = (c.worker, c.registry.upgrade()) else { return };
+    let mut s = store.borrow_mut();
+    if let Some(w) = s.workers.get_mut(&worker) { w.imports.push((url.to_string(), source.to_string())); }
+}
 fn context() -> Context { state().borrow().service_worker.clone() }
 fn registry(realm: &mut Realm) -> JsResult<Rc<RefCell<Store>>> {
     context().registry.upgrade().ok_or_else(|| realm.throw_type_error("Service worker environment was discarded"))
@@ -309,6 +336,8 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let script = arg_str(realm, args, 0)?;
     let scope = arg_str(realm, args, 1)?;
     let cache = arg_str(realm, args, 2)?;
+    let module = realm.to_boolean(&arg(args, 4));
+    let update = realm.to_boolean(&arg(args, 3));
     let c = context();
     let client = c.client.ok_or_else(|| exception(realm, "InvalidStateError", "Only clients can register service workers"))?;
     let store = registry(realm)?;
@@ -316,7 +345,7 @@ fn register(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (script, scope) = validate(realm, &client_url, &script, &scope)?;
     let mut s = store.borrow_mut();
     let id = s.id();
-    s.jobs.push_back(Job { id, client, script, scope, cache });
+    s.jobs.push_back(Job { id, client, script, scope, cache, module, update });
     Ok(Value::Number(id as f64))
 }
 fn unregister(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
@@ -330,6 +359,15 @@ fn unregister(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     };
     s.clear_unregistered();
     Ok(Value::Bool(removed))
+}
+/// `N.swPending(delta)`: extended events (waitUntil) still running in this worker.
+fn pending_events(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let delta = realm.to_number(arg(args, 0))? as i64;
+    let store = registry(realm)?;
+    if let Some(id) = context().worker {
+        if let Some(w) = store.borrow_mut().workers.get_mut(&id) { w.pending = (w.pending + delta).max(0); }
+    }
+    Ok(Value::Undefined)
 }
 fn event_done(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let success = realm.to_boolean(&arg(args, 0));
@@ -376,7 +414,7 @@ fn snapshot(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let origin = with_env(|e| e.document_url().origin());
     let mut registrations = Vec::new();
     for r in s.registrations.values().filter(|r| r.scope.origin() == origin) {
-        registrations.push(object(realm, &[("id", Value::Number(r.id as f64)), ("scope", Value::str(&r.scope.to_string())), ("script", Value::str(&r.script.to_string())), ("cache", Value::str(&r.cache)), ("registered", Value::Bool(r.registered)), ("installing", id_value(r.installing)), ("waiting", id_value(r.waiting)), ("active", id_value(r.active))]));
+        registrations.push(object(realm, &[("id", Value::Number(r.id as f64)), ("scope", Value::str(&r.scope.to_string())), ("script", Value::str(&r.script.to_string())), ("cache", Value::str(&r.cache)), ("module", Value::Bool(r.module)), ("registered", Value::Bool(r.registered)), ("installing", id_value(r.installing)), ("waiting", id_value(r.waiting)), ("active", id_value(r.active))]));
     }
     let mut workers = Vec::new();
     for (&id, w) in s.workers.iter().filter(|(_, w)| w.script.origin() == origin) {
@@ -387,7 +425,7 @@ fn snapshot(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let registrations = realm.new_array_value(registrations); realm.native_root(registrations.clone());
     let workers = realm.new_array_value(workers); realm.native_root(workers.clone());
     let worker_reg = c.worker.and_then(|id| s.workers.get(&id)).map(|w| w.registration);
-    Ok(object(realm, &[("registrations", registrations), ("workers", workers), ("controller", id_value(controller)), ("ready", id_value(ready)), ("worker", id_value(c.worker)), ("client", id_value(c.client)), ("registration", id_value(worker_reg))]))
+    Ok(object(realm, &[("registrations", registrations), ("workers", workers), ("controller", id_value(controller)), ("ready", id_value(ready)), ("worker", id_value(c.worker)), ("client", id_value(c.client)), ("registration", id_value(worker_reg)), ("module", Value::Bool(c.worker.and_then(|id| s.workers.get(&id)).is_some_and(|w| w.module)))]))
 }
 fn take_events(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
     let store = registry(realm)?;
@@ -408,11 +446,13 @@ pub(crate) fn install_natives(realm: &mut Realm, n: rabbithole_js::ObjectId) {
     realm.define_method(n, "storageEstimate", 0, storage_estimate);
     realm.define_method(n, "cacheBatchOperation", 7, cache_batch_operation);
     realm.define_method(n, "cacheQuery", 4, cache_query);
-    realm.define_method(n, "swRegister", 4, register);
+    realm.define_method(n, "swRegister", 5, register);
     realm.define_method(n, "swUnregister", 1, unregister);
     realm.define_method(n, "swSnapshot", 0, snapshot);
     realm.define_method(n, "swTakeEvents", 0, take_events);
     realm.define_method(n, "swEventDone", 1, event_done);
+    realm.define_method(n, "swPending", 1, pending_events);
+    realm.define_method(n, "swClientPending", 1, client_pending);
     realm.define_method(n, "swSkipWaiting", 0, skip_waiting);
     realm.define_method(n, "swClaim", 0, claim);
     realm.define_method(n, "swPostMessage", 3, post_message);
@@ -492,6 +532,15 @@ fn post_message(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> 
     };
     Ok(Value::Bool(queued))
 }
+/// `N.swClientPending(id)`: the client exists but has no document executing yet (a navigation's resulting client).
+fn client_pending(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let wanted = arg_str(realm, args, 0)?;
+    let worker = context().worker.ok_or_else(|| exception(realm, "InvalidStateError", "Not a service worker"))?;
+    let store = registry(realm)?;
+    let s = store.borrow();
+    let origin = s.workers.get(&worker).map(|w| w.script.origin()).unwrap_or_default();
+    Ok(Value::Bool(s.clients.iter().any(|(id, c)| id.to_string() == wanted && !c.execution_ready && c.url.origin() == origin)))
+}
 /// `N.swClients(type, includeUncontrolled, id)` in a service worker realm:
 /// same-origin execution-ready clients as `{id, url, type, frameType}`.
 /// A non-empty `id` selects that client whatever its type or controller.
@@ -543,16 +592,45 @@ fn deliver_messages(registry: &ServiceWorkerRegistry, worker: u64, runtime: &mut
 /// deliberately bypass the registry, including fetch(event.request).
 pub(crate) fn intercept_fetch(request: &Request) -> Option<(std::sync::mpsc::Receiver<Result<crate::fetch::FetchReply, String>>, Rc<FetchCancellation>)> {
     let c = context();
-    if c.worker.is_some() || !request.url.is_http() || state().borrow().worker_info.is_some() { return None; }
+    if c.worker.is_some() || !request.url.is_http() { return None; }
     let registry = c.registry.upgrade()?;
     let mut s = registry.borrow_mut();
     let client = c.client?;
-    let worker = s.clients.get(&client)?.controller?;
+    // A worker script request is controlled by the registration whose scope matches its URL, not by its creator.
+    let worker = if matches!(request.dest, rabbithole_net::Destination::Worker | rabbithole_net::Destination::SharedWorker) {
+        let registration = s.matching(&request.url)?;
+        s.registrations[&registration].active?
+    } else {
+        s.clients.get(&client)?.controller?
+    };
     if !matches!(s.workers.get(&worker)?.state, "activating" | "activated") { return None; }
     let id = s.id(); let (tx, rx) = std::sync::mpsc::channel();
     let token = Rc::new(FetchCancellation::default());
-    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request: request.clone(), sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
+    let mut request = request.clone();
+    // Fetch adds a default Accept header before a service worker sees the request.
+    if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "*/*".into())); }
+    s.fetches.insert(id, FetchTask { client, navigation: false, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload: None });
     Some((rx, token))
+}
+/// A synchronous fetch (importScripts, synchronous XHR, module imports) through the controlling worker: runs the
+/// worker's realm until it answers. `None` when no worker controls the request.
+pub(crate) fn intercept_blocking(request: &Request) -> Option<Result<crate::fetch::FetchReply, String>> {
+    let (rx, token) = intercept_fetch(request)?;
+    let registry = ServiceWorkerRegistry(context().registry.upgrade()?);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match rx.try_recv() {
+            Ok(result) => return Some(result),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Some(Err("Service worker response disconnected".into())),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            token.cancel(Some("Service worker did not respond".into()));
+            return Some(Err("Service worker did not respond".into()));
+        }
+        with_env(|env| { let now = env.now_ms(); pump_runtimes(&registry, env, now); });
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 fn fetch_identity(realm: &mut Realm, args: &[Value]) -> JsResult<(Rc<RefCell<Store>>, u64)> {
     let id = realm.to_number(arg(args, 0))? as u64;
@@ -572,6 +650,11 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     if (!(200.0..600.0).contains(&status) && !(status == 0.0 && matches!(ty.as_str(), "opaque" | "opaqueredirect"))) || ty == "error" || (ty == "cors" && request.mode == Some(rabbithole_net::RequestMode::SameOrigin)) || (ty == "opaque" && request.mode != Some(rabbithole_net::RequestMode::NoCors)) || (ty == "opaqueredirect" && request.redirect != rabbithole_net::RedirectMode::Manual) {
         return Err(realm.throw_type_error("Invalid service worker response type or status"));
     }
+    let redirected_flag = realm.get_str(value.clone(), "redirected")?;
+    let redirected_flag = realm.to_boolean(&redirected_flag);
+    if redirected_flag && request.redirect != rabbithole_net::RedirectMode::Follow {
+        return Err(realm.throw_type_error("A redirected response cannot answer a request whose redirect mode is not follow"));
+    }
     let status_text = realm.get_str(value.clone(), "statusText")?; let status_text = realm.to_rust_string(status_text)?;
     let url = realm.get_str(value.clone(), "url")?; let url = realm.to_rust_string(url)?;
     let url = if url.is_empty() { request.url.clone() } else { Url::parse_absolute(&url).ok_or_else(|| realm.throw_type_error("Invalid response URL"))? };
@@ -579,10 +662,19 @@ fn fetch_response(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value
     let mut headers = crate::fetch::headers_from_init(realm, &headers)?;
     headers.retain(|(name, _)| !matches!(name.to_ascii_lowercase().as_str(), "set-cookie" | "set-cookie2"));
     let redirected = realm.get_str(value.clone(), "redirected")?; let redirected = realm.to_boolean(&redirected);
-    let body = crate::fetch::take_body(realm, &Value::Object(o))?;
+    // A generated redirect response (basic type, redirect status and a Location) is a redirect for the page's request.
+    let (mut ty, mut status) = (ty, status);
+    if ty == "basic" && request.mode != Some(rabbithole_net::RequestMode::Navigate) && matches!(status as u16, 301 | 302 | 303 | 307 | 308) && headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("location")) {
+        match request.redirect {
+            rabbithole_net::RedirectMode::Error => return Err(realm.throw_type_error("A redirect response cannot answer a request whose redirect mode is error")),
+            rabbithole_net::RedirectMode::Manual => { ty = "opaqueredirect".into(); status = 0.0; headers.clear(); }
+            rabbithole_net::RedirectMode::Follow => {}
+        }
+    }
+    let (body, reply_body) = crate::fetch::take_body_for_reply(realm, &Value::Object(o), !matches!(ty.as_str(), "opaque" | "opaqueredirect"))?;
     let content_type = headers.iter().find(|(k, _)| k == "content-type").map(|(_,v)| v.clone()).unwrap_or_default();
     let (content_type, charset) = rabbithole_net::parse_content_type(&content_type);
-    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, body: crate::fetch::FetchReplyBody::Buffered };
+    let reply = crate::fetch::FetchReply { response: rabbithole_net::Response { url, status: status as u16, content_type, charset, headers, body, status_text: None }, status_text, response_type: if ty == "default" { "basic".into() } else { ty }, redirected, intercepted: true, body: reply_body };
     if let Some(f) = store.borrow_mut().fetches.get_mut(&id) { f.result = Some(Ok(reply)); }
     Ok(Value::Undefined)
 }
@@ -886,6 +978,11 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
         let mut s = registry.0.borrow_mut();
         let r = &s.registrations[&id];
         if r.installing.is_some() { s.jobs.push_back(job); return; }
+        // Register of the newest worker's script, type and update mode changes nothing.
+        let newest = r.waiting.or(r.active);
+        if !job.update && newest.is_some_and(|w| s.workers[&w].script == job.script && s.workers[&w].module == job.module) && r.cache == job.cache {
+            resolve_job(&mut s, &job, id); return;
+        }
     }
     let mut req = Request::get(job.script.clone());
     req.follow_redirects = false;
@@ -913,20 +1010,33 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
         let mut s = registry.0.borrow_mut();
         if let Some(id) = existing {
             let r = &s.registrations[&id];
-            if r.waiting.or(r.active).is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source) {
+            let newest = r.waiting.or(r.active);
+            let same_main = newest.is_some_and(|id| s.workers[&id].script == job.script && s.workers[&id].source == source && s.workers[&id].module == job.module);
+            let imports = newest.map(|id| s.workers[&id].imports.clone()).unwrap_or_default();
+            drop(s);
+            // An update is also due when an imported script changed (failed or missing imports count as unchanged).
+            let imports_changed = same_main && imports.iter().any(|(url, old)| {
+                let Some(url) = Url::parse_absolute(url) else { return false };
+                let mut req = Request::get(url);
+                req.dest = rabbithole_net::Destination::Script;
+                if job.cache == "none" { req.cache = rabbithole_net::cache::CacheMode::NoCache; }
+                matches!(env.fetch(req), Ok(r) if (200..300).contains(&r.status) && rabbithole_net::decode_text(&r.body, r.charset.as_deref()) != *old)
+            });
+            let mut s = registry.0.borrow_mut();
+            if same_main && !imports_changed {
                 s.registrations.get_mut(&id).unwrap().cache = job.cache.clone();
                 resolve_job(&mut s, &job, id); return;
             }
             id
         } else {
             let id = s.id();
-            s.registrations.insert(id, Registration { id, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None, preload_enabled: false, preload_header: "true".into() });
+            s.registrations.insert(id, Registration { id, module: job.module, scope: job.scope.clone(), script: job.script.clone(), cache: job.cache.clone(), registered: true, installing: None, waiting: None, active: None, preload_enabled: false, preload_header: "true".into() });
             id
         }
     };
     let worker = {
         let mut s = registry.0.borrow_mut(); let id = s.id();
-        s.workers.insert(id, Worker { registration, script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
+        s.workers.insert(id, Worker { registration, module: job.module, pending: 0, cache: job.cache.clone(), imports: Vec::new(), script: job.script.clone(), source: source.clone(), state: "parsed", skip_waiting: false, event_result: None, claim: false, inbox: Vec::new() });
         id
     };
     let mut doc = Document::new();
@@ -934,7 +1044,8 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     let scope = ServiceWorkerScope { registry: Rc::downgrade(&registry.0), worker };
     let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: job.script.clone(), errors: errors.clone(), service_worker: Some(scope) };
     let mut host = ScriptHost::new_worker(&mut wenv, "", false, worker as u32);
-    if let Err(message) = host.run_script(&mut wenv, &source, &job.script.to_string(), false) {
+    let started = if job.module { host.run_external_module(&mut wenv, &source, &job.script.to_string()) } else { host.run_script(&mut wenv, &source, &job.script.to_string(), false) };
+    if let Err(message) = started {
         let mut s = registry.0.borrow_mut(); s.set_state(worker, "redundant");
         if s.registrations[&registration].active.is_none() && s.registrations[&registration].waiting.is_none() { s.registrations.get_mut(&registration).unwrap().registered = false; }
         reject_job(&mut s, &job, "TypeError", &message); return;
@@ -942,9 +1053,9 @@ fn process_job(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, job: Job
     host.run_jobs(&mut wenv);
     let mut s = registry.0.borrow_mut();
     let r = s.registrations.get_mut(&registration).unwrap();
-    r.installing = Some(worker); r.script = job.script.clone(); r.cache = job.cache.clone();
+    r.installing = Some(worker); r.script = job.script.clone(); r.cache = job.cache.clone(); r.module = job.module;
     s.set_state(worker, "installing");
-    s.runtimes.insert(worker, Runtime { host, doc, url: job.script.clone(), errors, phase: Phase::Install });
+    s.runtimes.insert(worker, Runtime { job_client: Some(job.client), host, doc, url: job.script.clone(), errors, phase: Phase::Install });
     resolve_job(&mut s, &job, registration);
     s.notify(&job.script.origin(), Notice::simple("updatefound", registration, 0));
 }
@@ -966,7 +1077,12 @@ fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, run
         runtime.host.run_jobs(&mut wenv);
     }
     match runtime.phase {
-        Phase::Install => { dispatch(runtime, env, "install"); runtime.phase = Phase::Installing; }
+        Phase::Install => {
+            // The registering page observes `installing` and `updatefound` before the install event runs.
+            let unseen = runtime.job_client.is_some_and(|client| registry.0.borrow().clients.get(&client).is_some_and(|c| c.events.iter().any(|e| matches!(e.kind, "resolve" | "updatefound"))));
+            if unseen { return true; }
+            dispatch(runtime, env, "install"); runtime.phase = Phase::Installing;
+        }
         Phase::Installing => {
             let mut s = registry.0.borrow_mut();
             if let Some(ok) = s.workers.get_mut(&id).and_then(|w| w.event_result.take()) {
@@ -987,7 +1103,8 @@ fn advance(registry: &ServiceWorkerRegistry, env: &mut dyn HostEnv, id: u64, run
             let registration = s.workers[&id].registration;
             let old = s.registrations[&registration].active;
             let has_clients = old.is_some_and(|old| s.clients.values().any(|c| c.controller == Some(old)));
-            if !has_clients || s.workers[&id].skip_waiting {
+            let busy = old.is_some_and(|old| s.workers[&old].pending > 0 || fetch_work(&s, old));
+            if !busy && (!has_clients || s.workers[&id].skip_waiting) {
                 if let Some(old) = old {
                     s.set_state(old, "redundant");
                     for c in s.clients.values_mut().filter(|c| c.controller == Some(old)) {
@@ -1123,6 +1240,7 @@ impl ServiceWorkerNavigationHandle {
                 request.dest = rabbithole_net::Destination::Document;
             }
             request.mode = Some(rabbithole_net::RequestMode::Navigate);
+            if !request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept")) { request.headers.push(("accept".into(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".into())); }
             request.credentials = rabbithole_net::CredentialsMode::Include;
             request.redirect = rabbithole_net::RedirectMode::Manual;
             request.follow_redirects = false;
@@ -1136,6 +1254,8 @@ impl ServiceWorkerNavigationHandle {
                 });
                 let (tx, rx) = std::sync::mpsc::channel(); let token = Rc::new(FetchCancellation::default());
                 let mut s = self.registry.0.borrow_mut(); let id = s.id();
+                // The worker sees the navigation URL with its fragment, as the request URL keeps it.
+                let mut request = request; request.url = self.target.clone();
                 s.fetches.insert(id, FetchTask { client, navigation: true, worker, request, sender: Some(tx), cancelled: token.clone(), dispatched: false, abort_notified: false, fallback: false, result: None, network: None, lifetime_done: false, preload });
                 Some(NavigationPending::Worker(rx, token))
             } else {
@@ -1152,7 +1272,7 @@ impl ServiceWorkerNavigationHandle {
             return result;
         }
         let result = match self.pending.as_ref().unwrap() {
-            NavigationPending::Worker(rx, _) => rx.try_recv().map(|r| r.map(|r| r.response)),
+            NavigationPending::Worker(rx, _) => rx.try_recv().map(|r| r.and_then(|r| r.into_buffered())),
             NavigationPending::Network(rx) => rx.try_recv(),
         };
         let mut response = match result {
@@ -1226,7 +1346,7 @@ impl ScriptHost {
                 Phase::Installing | Phase::Activating => s.workers[&id].event_result.is_some(),
                 Phase::Installed => {
                     let reg = &s.registrations[&s.workers[&id].registration];
-                    s.workers[&id].skip_waiting || reg.active.is_none_or(|old| !s.clients.values().any(|c| c.controller == Some(old)))
+                    reg.active.is_none_or(|old| s.workers[&old].pending == 0 && !fetch_work(&s, old) && (s.workers[&id].skip_waiting || !s.clients.values().any(|c| c.controller == Some(old))))
                 }
                 Phase::Active => false,
             };
