@@ -149,7 +149,7 @@ use std::cell::RefCell;
 use crate::host::{HashMap, HashSet};
 use std::rc::Rc;
 
-thread_local! {
+rabbithole_tls::thread_local! {
     /// Nesting of host entries into script; only the outermost is a task.
     static TASK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }

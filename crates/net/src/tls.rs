@@ -83,7 +83,7 @@ mod imp {
     use rustls::client::WebPkiServerVerifier;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
-    thread_local! {
+    rabbithole_tls::thread_local! {
         /// Why the certificate verifier refused the chain, for the handshake
         /// error (the verify callback runs on the connecting thread).
         static VERIFY_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
