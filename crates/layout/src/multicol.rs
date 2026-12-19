@@ -26,7 +26,7 @@ use crate::float::Bfc;
 use crate::tree::{BoxKind, Flow, Formatting, FragmentKind, LayoutBox};
 use rabbithole_gfx::Rect;
 use rabbithole_style::props::multicol as mc;
-use rabbithole_style::{ComputedStyle, Overflow};
+use rabbithole_style::{ComputedStyle, FlexDirection, Overflow};
 
 /// A fragment of a box broken across columns.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,14 +149,22 @@ fn fragmentable_box(c: &LayoutBox) -> bool {
 /// are not fragmented (the container stays monolithic).
 fn stacked_items(c: &LayoutBox) -> bool {
     matches!(c.formatting, Formatting::Flex | Formatting::Grid)
-        && !c.style.grid_lanes
-        // (A fixed block size is not grown or cut at a break, and an item that
-        // is itself a multicol container breaks into rows: both are left whole.)
-        && c.style.height.is_auto()
+        // (A row flex container of a fixed block size is not grown or cut at a
+        // break, and an item that is itself a multicol container breaks into
+        // rows: both are left whole.)
+        && (c.style.height.is_auto() || c.formatting == Formatting::Grid || column_flex_within(c))
         && !c.children.iter().any(|i| i.flow == Flow::InFlow && (i.style.column_count.is_some() || i.style.column_width.is_some()))
         && !starts_with_forced_break(c)
         && !ends_with_margin(c)
         && stacked_children(c)
+}
+
+/// A column flex container whose items all lie inside it.
+fn column_flex_within(c: &LayoutBox) -> bool {
+    c.formatting == Formatting::Flex
+        && matches!(c.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse)
+        && c.children.iter().all(|i| i.flow != Flow::InFlow || i.clamped || i.margin_rect().bottom() <= c.rect.bottom() + EPS)
+        && c.children.iter().all(|i| i.children.iter().all(|g| g.flow != Flow::InFlow || g.clamped || g.margin_rect().bottom() <= i.rect.bottom() + EPS))
 }
 
 /// Does the first in-flow descendant chain of `c` start with a forced
