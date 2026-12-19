@@ -272,6 +272,8 @@ impl Decode for Request {
             cancel: None,
             metadata_dest: None,
             metadata_mode: None,
+            // Resource Timing labelling only; it never crosses the process boundary.
+            beacon: false,
         };
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate
