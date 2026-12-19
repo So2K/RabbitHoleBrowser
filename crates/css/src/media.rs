@@ -1342,7 +1342,7 @@ mod tests {
     #[test]
     fn math_over_viewport_units_is_evaluated_when_matched() {
         assert!(m("(width: calc(50vw + 400px))") && !m("(width: calc(50vw + 401px))"));
-        assert!(m("(height: calc(100vh - 5em))") && m("(min-width: calc(100vw - 1px))") && m("(width: calc(100vw))"));
+        assert!(m("(height: calc(50vh + 300px))") && m("(min-height: calc(100vh - 5em))") && m("(min-width: calc(100vw - 1px))") && m("(width: calc(100vw))"));
         assert!(!m("(width: calc(1vw + 1))"));
     }
 
