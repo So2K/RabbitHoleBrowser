@@ -625,7 +625,142 @@ pub struct ApiResponse {
 
 const FETCH_BODY_CHUNK_BYTES: usize = 32 * 1024;
 type BodyChunk = Result<Vec<u8>, FetchError>;
-type BodyReply = mpsc::Sender<BodyChunk>;
+enum BodyReply {
+    Direct(mpsc::Sender<BodyChunk>),
+    Tee(TeeReply),
+}
+
+impl BodyReply {
+    fn send(self, data: BodyChunk) -> Result<(), ()> {
+        match self {
+            Self::Direct(sender) => sender.send(data).map_err(|_| ()),
+            Self::Tee(mut reply) => {
+                reply.0.take().unwrap().lock().unwrap().deliver(data);
+                Ok(())
+            }
+        }
+    }
+}
+
+// One outstanding producer read, possibly needed by several consumers.
+// A disconnected producer must reject every pending read on every branch.
+struct TeeReply(Option<Arc<Mutex<TeeState>>>);
+
+impl Drop for TeeReply {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.take() {
+            state.lock().unwrap().deliver(Err(FetchError::Io("body stream disconnected".into())));
+        }
+    }
+}
+
+#[derive(Default)]
+struct TeeBranch {
+    available: VecDeque<Arc<Vec<u8>>>,
+    waiting: VecDeque<mpsc::Sender<BodyChunk>>,
+}
+
+#[derive(Default)]
+struct TeeState {
+    branches: Vec<Option<TeeBranch>>,
+    pending: usize,
+    end: Option<Result<(), FetchError>>,
+}
+
+impl TeeState {
+    fn deliver(&mut self, data: BodyChunk) {
+        self.pending -= 1;
+        if self.end.is_some() { return; }
+        let branches = self.branches.iter_mut().flatten();
+        match data {
+            Ok(bytes) if !bytes.is_empty() => {
+                let bytes = Arc::new(bytes);
+                let mut last = None;
+                for branch in branches {
+                    if let Some(reader) = branch.waiting.pop_front() {
+                        if let Some(prev) = last.replace(reader) {
+                            let _ = prev.send(Ok((*bytes).clone()));
+                        }
+                    } else {
+                        branch.available.push_back(bytes.clone());
+                    }
+                }
+                if let Some(reader) = last {
+                    let _ = reader.send(Ok(Arc::unwrap_or_clone(bytes)));
+                }
+            }
+            end => {
+                for branch in branches {
+                    for reader in branch.waiting.drain(..) {
+                        let _ = reader.send(end.clone());
+                    }
+                }
+                self.end = Some(end.map(|_| ()));
+            }
+        }
+    }
+}
+
+/// A network tee can cross a service worker boundary. Either side can
+/// drive the producer, including a synchronous reader on the page thread.
+/// Replies never own the producer and no worker thread waits on a branch.
+struct TeeReader {
+    source: Option<Arc<ApiBodyStream>>,
+    state: Arc<Mutex<TeeState>>,
+    slot: usize,
+}
+
+impl TeeReader {
+    fn new(source: ApiBodyStream) -> Self {
+        let state = TeeState { branches: vec![Some(TeeBranch::default())], ..TeeState::default() };
+        Self { source: Some(Arc::new(source)), state: Arc::new(Mutex::new(state)), slot: 0 }
+    }
+
+    fn fork(&self) -> Self {
+        let mut state = self.state.lock().unwrap();
+        let available = state.branches[self.slot].as_ref().unwrap().available.clone();
+        let slot = state.branches.iter().position(Option::is_none).unwrap_or_else(|| {
+            state.branches.push(None);
+            state.branches.len() - 1
+        });
+        state.branches[slot] = Some(TeeBranch { available, waiting: VecDeque::new() });
+        Self { source: self.source.clone(), state: self.state.clone(), slot }
+    }
+
+    fn read(&self, reply: mpsc::Sender<BodyChunk>) {
+        let mut state = self.state.lock().unwrap();
+        let TeeState { branches, end, pending } = &mut *state;
+        let branch = branches[self.slot].as_mut().unwrap();
+        if let Some(bytes) = branch.available.pop_front() {
+            let _ = reply.send(Ok(Arc::unwrap_or_clone(bytes)));
+        } else if let Some(end) = end {
+            let _ = reply.send(end.clone().map(|_| Vec::new()));
+        } else {
+            branch.waiting.push_back(reply);
+            if branch.waiting.len() > *pending {
+                *pending += 1;
+                // Buffered HTTP reads can complete synchronously.
+                drop(state);
+                self.source.as_ref().unwrap().request(BodyReply::Tee(TeeReply(Some(self.state.clone()))));
+            }
+        }
+    }
+}
+
+impl Drop for TeeReader {
+    fn drop(&mut self) {
+        let finished = {
+            let mut state = self.state.lock().unwrap();
+            state.branches[self.slot] = None;
+            state.end.is_some()
+        };
+        // The producer may be holding its own lock while delivering a
+        // reply. Release the branch lock before closing the input.
+        if let Some(source) = self.source.take().and_then(Arc::into_inner) {
+            if !finished { source.cancel(); }
+        }
+    }
+}
 
 /// A bounded HTTP/1 buffer lets short responses release their connections
 /// even if script only uses the headers. Pending reads bypass the buffer.
@@ -743,6 +878,7 @@ fn abort_body(abort: Option<BodyAbort>) {
 enum ApiBodySource {
     Demand { commands: mpsc::Sender<BodyReply>, abort: Option<BodyAbort> },
     Buffered(BufferedBodyReader),
+    Tee(TeeReader),
 }
 
 /// Handle to the response body. Eligible HTTP/1 bodies can read ahead up to
@@ -755,10 +891,29 @@ impl ApiBodyStream {
     pub fn read(&self) -> mpsc::Receiver<BodyChunk> {
         let (reply, result) = mpsc::channel();
         match &self.source {
-            ApiBodySource::Demand { commands, .. } => { let _ = commands.send(reply); }
-            ApiBodySource::Buffered(reader) => reader.read(reply),
+            ApiBodySource::Tee(reader) => reader.read(reply),
+            _ => self.request(BodyReply::Direct(reply)),
         }
         result
+    }
+
+    fn request(&self, reply: BodyReply) {
+        match &self.source {
+            ApiBodySource::Demand { commands, .. } => { let _ = commands.send(reply); }
+            ApiBodySource::Buffered(reader) => reader.read(reply),
+            ApiBodySource::Tee(_) => unreachable!("a tee always reads from the original source"),
+        }
+    }
+
+    /// Split the unread body of a Fetch response. Repeated clones share
+    /// the same producer and any queued bytes, even after it reaches EOF.
+    pub fn tee(self) -> (Self, Self) {
+        let first = match self.source {
+            ApiBodySource::Tee(reader) => reader,
+            _ => TeeReader::new(self),
+        };
+        let second = first.fork();
+        (Self { source: ApiBodySource::Tee(first) }, Self { source: ApiBodySource::Tee(second) })
     }
 
     pub fn cancel(self) {
@@ -768,6 +923,7 @@ impl ApiBodyStream {
                 abort_body(abort);
             }
             ApiBodySource::Buffered(mut reader) => abort_body(reader.abort.take()),
+            ApiBodySource::Tee(reader) => drop(reader),
         }
     }
 }
@@ -2755,6 +2911,77 @@ pub fn fetch_many(urls: &[Url], parallelism: usize) -> Vec<Result<Response, Fetc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_tee_is_driven_by_either_branch_and_queues_for_the_slower_one() {
+        let (commands, reads) = mpsc::channel();
+        let body = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } };
+        let (page, worker) = body.tee();
+        let bound = Duration::from_secs(2);
+        let first = page.read();
+        let also_first = worker.read();
+        let reply = reads.recv_timeout(bound).unwrap();
+        assert!(reads.try_recv().is_err(), "only one upstream read per chunk");
+        reply.send(Ok(b"one".to_vec())).unwrap();
+        assert_eq!(first.recv_timeout(bound).unwrap().unwrap(), b"one");
+        assert_eq!(also_first.recv_timeout(bound).unwrap().unwrap(), b"one");
+        assert!(reads.try_recv().is_err(), "no read ahead or wait for EOF");
+        let second = worker.read();
+        reads.recv_timeout(bound).unwrap().send(Ok(b"two".to_vec())).unwrap();
+        assert_eq!(second.recv_timeout(bound).unwrap().unwrap(), b"two");
+        let stop = worker.read();
+        reads.recv_timeout(bound).unwrap().send(Err(FetchError::TooLarge)).unwrap();
+        assert!(matches!(stop.recv_timeout(bound), Ok(Err(FetchError::TooLarge))));
+        assert_eq!(page.read().recv_timeout(bound).unwrap().unwrap(), b"two");
+        assert!(matches!(page.read().recv_timeout(bound), Ok(Err(FetchError::TooLarge))));
+        assert!(reads.try_recv().is_err());
+    }
+
+    #[test]
+    fn response_tee_handles_inline_buffered_replies_and_cloning_after_eof() {
+        let state = Arc::new(BufferedBodyState::default());
+        state.body.lock().unwrap().enqueue(b"payload");
+        state.body.lock().unwrap().finish(Ok(()));
+        let reader = BufferedBodyReader { state, abort: None };
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Buffered(reader) }.tee();
+        let bound = Duration::from_secs(2);
+        assert_eq!(worker.read().recv_timeout(bound).unwrap().unwrap(), b"payload");
+        assert!(worker.read().recv_timeout(bound).unwrap().unwrap().is_empty());
+        let (first, second) = page.tee();
+        for branch in [first, second] {
+            assert_eq!(branch.read().recv_timeout(bound).unwrap().unwrap(), b"payload");
+            assert!(branch.read().recv_timeout(bound).unwrap().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn response_tee_cancels_the_producer_only_after_the_last_branch() {
+        let (commands, reads) = mpsc::channel();
+        let (cancel, aborted) = mpsc::channel();
+        let abort = Some(BodyAbort::new(move || { let _ = cancel.send(()); }));
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort } }.tee();
+        let bound = Duration::from_secs(2);
+        let pending = page.read();
+        page.cancel();
+        assert!(matches!(pending.recv_timeout(bound), Err(mpsc::RecvTimeoutError::Disconnected)));
+        assert!(aborted.try_recv().is_err());
+        let live = worker.read();
+        reads.recv_timeout(bound).unwrap().send(Ok(b"alive".to_vec())).unwrap();
+        assert_eq!(live.recv_timeout(bound).unwrap().unwrap(), b"alive");
+        worker.cancel();
+        aborted.recv_timeout(bound).unwrap();
+    }
+
+    #[test]
+    fn response_tee_rejects_all_pending_reads_if_the_producer_disconnects() {
+        let (commands, reads) = mpsc::channel();
+        let (page, worker) = ApiBodyStream { source: ApiBodySource::Demand { commands, abort: None } }.tee();
+        let pending = [page.read(), worker.read(), worker.read()];
+        drop(reads);
+        for result in pending {
+            assert!(matches!(result.recv_timeout(Duration::from_secs(2)), Ok(Err(FetchError::Io(_)))));
+        }
+    }
 
     #[test]
     fn fetch_body_lookahead_waits_for_buffer_space() {

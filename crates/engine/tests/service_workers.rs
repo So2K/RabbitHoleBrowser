@@ -18,6 +18,9 @@ impl Server {
         Self::with_status(&routes)
     }
     fn with_status(routes: &[(&str,u16,&str,&str,&[(&str,&str)])]) -> Self {
+        Self::with_body_gate(routes, None)
+    }
+    fn with_body_gate(routes: &[(&str,u16,&str,&str,&[(&str,&str)])], gate: Option<(&'static str, usize, std::sync::mpsc::Receiver<()>)>) -> Self {
         let routes: BTreeMap<String, (u16,String,String,Vec<(String,String)>)> = routes.iter().map(|(path,status,mime,body,headers)| ((*path).into(), (*status,(*mime).into(),(*body).into(),headers.iter().map(|(k,v)| ((*k).into(),(*v).into())).collect()))).collect();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -53,7 +56,15 @@ impl Server {
                 };
                 let _ = write!(stream, "HTTP/1.1 {status} OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
                 for (name, value) in extra { let _ = write!(stream, "{name}: {value}\r\n"); }
-                let _ = write!(stream, "\r\n{body}");
+                if let Some((_, offset, release)) = gate.as_ref().filter(|(route, _, _)| path == *route) {
+                    let (first, rest) = body.split_at(*offset);
+                    let _ = write!(stream, "\r\n{first}");
+                    if release.recv_timeout(Duration::from_secs(4)).is_ok() {
+                        let _ = write!(stream, "{rest}");
+                    }
+                } else {
+                    let _ = write!(stream, "\r\n{body}");
+                }
             }
         });
         Self { origin, stop, requests, thread: Some(thread) }
@@ -824,6 +835,150 @@ fn worker_passthrough_keeps_the_streamed_body_redirect_flag_and_opaque_redirect_
     "#);
     wait(&engine, &mut page, "typeof result === 'string'");
     assert_eq!(engine.eval_in_page(&mut page, "result"), "'basic|true|200|final-body|opaqueredirect|0|false'");
+}
+
+fn network_worker(worker: &str, gate: Option<std::sync::mpsc::Receiver<()>>) -> (Server, Engine, Page) {
+    let html = r#"<!doctype html><script>
+      var controlled = false;
+      navigator.serviceWorker.register('sw.js');
+      navigator.serviceWorker.ready.then(r => controlled = navigator.serviceWorker.controller === r.active);
+    </script>"#;
+    let server = Server::with_body_gate(&[
+        ("/app/page.html", 200, "text/html", html, &[]),
+        ("/app/sw.js", 200, "text/javascript", worker, &[]),
+        ("/app/data", 200, "text/plain", "payload", &[("Cache-Control", "no-store")]),
+    ], gate.map(|release| ("/app/data", 3, release)));
+    let mut engine = engine();
+    let mut page = engine.load(&format!("{}/app/page.html", server.origin), Viewport { width: 320., height: 240. }).unwrap();
+    wait(&engine, &mut page, "controlled === true");
+    (server, engine, page)
+}
+
+#[test]
+fn service_worker_can_return_either_network_branch_and_cache_the_other() {
+    let worker = r#"
+      onactivate = e => e.waitUntil(clients.claim());
+      onfetch = e => e.respondWith((async () => {
+        const cache = await caches.open('assets'), saved = await cache.match(e.request);
+        if (saved) return saved;
+        const response = await fetch(e.request);
+        const firstBody = response.body;
+        const clone = response.clone();
+        if (!firstBody.locked || firstBody === response.body || clone.bodyUsed || response.bodyUsed)
+          throw new Error('invalid state after cloning');
+        const kind = new URL(e.request.url).search;
+        if (kind === '?clone') {
+          await cache.put(e.request, response);
+          return clone;
+        }
+        if (kind === '?again') {
+          await cache.put(e.request, response);
+          return clone.clone();
+        }
+        if (kind === '?parallel') e.waitUntil(cache.put(e.request, clone));
+        else await cache.put(e.request, clone);
+        return response;
+      })());
+    "#;
+    let (server, engine, mut page) = network_worker(worker, None);
+    engine.eval_in_page(&mut page, r#"
+      var result;
+      Promise.all(['clone','original','again','parallel'].map(async mode => {
+        const path = 'data?' + mode;
+        const read = async () => {
+          try {
+            const response = await fetch(path);
+            if (response.status !== 200 || response.type !== 'basic' || !response.url.endsWith(path)) return 'metadata';
+            return await response.text();
+          } catch (error) { return error.name; }
+        };
+        const first = await read();
+        if (mode === 'parallel') return first;
+        return [first, await read()].join('/');
+      })).then(values => result = values.join('|'));
+    "#);
+    wait(&engine, &mut page, "typeof result === 'string'");
+    assert_eq!(engine.eval_in_page(&mut page, "result"), "'payload/payload|payload/payload|payload/payload|payload'");
+    wait(&engine, &mut page, r#"
+      (function () {
+        if (globalThis.cached === undefined) caches.match('data?parallel').then(r => r && r.text().then(text => globalThis.cached = text));
+        return globalThis.cached === 'payload';
+      })()
+    "#);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.iter().filter(|(path, _)| path.starts_with("/app/data?")).count(), 4);
+}
+
+#[test]
+fn service_worker_network_branches_honor_abort_cancel_and_stream_state() {
+    let worker = r#"
+      onactivate = e => e.waitUntil(clients.claim());
+      onfetch = e => e.respondWith((async () => {
+        const controller = new AbortController();
+        const response = await fetch(e.request, { signal: controller.signal });
+        const clone = response.clone();
+        switch (new URL(e.request.url).search) {
+        case '?abort': {
+          controller.abort();
+          const read = r => r.text().catch(error => error.name);
+          return new Response((await Promise.all([read(response), read(clone)])).join('/'));
+        }
+        case '?cancel':
+          response.body.cancel();
+          return clone;
+        case '?locked':
+          clone.body.getReader();
+          return clone;
+        case '?disturbed': {
+          const reader = response.body.getReader();
+          await reader.read();
+          reader.releaseLock();
+          return response;
+        }
+        }
+      })());
+    "#;
+    let (_server, engine, mut page) = network_worker(worker, None);
+    engine.eval_in_page(&mut page, r#"
+      var result;
+      Promise.all(['abort','cancel','locked','disturbed'].map(mode =>
+        fetch('data?' + mode).then(r => r.text()).catch(error => error.name)
+      )).then(values => result = values.join('|'));
+    "#);
+    wait(&engine, &mut page, "typeof result === 'string'");
+    assert_eq!(engine.eval_in_page(&mut page, "result"), "'AbortError/AbortError|payload|TypeError|TypeError'");
+}
+
+#[test]
+fn service_worker_network_clone_delivers_the_first_chunk_before_eof() {
+    let worker = r#"
+      onactivate = e => e.waitUntil(clients.claim());
+      onfetch = e => {
+        const response = fetch(e.request);
+        e.respondWith(response.then(r => r.clone()));
+        e.waitUntil(response.then(async r => (await caches.open('assets')).put(e.request, r)));
+      };
+    "#;
+    let (release, gate) = std::sync::mpsc::channel();
+    let (_server, engine, mut page) = network_worker(worker, Some(gate));
+    engine.eval_in_page(&mut page, r#"
+      var first, result;
+      fetch('data').then(async response => {
+        const reader = response.body.getReader(), decoder = new TextDecoder();
+        let text = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) return text;
+          text += decoder.decode(value);
+          if (!first) first = text;
+        }
+      }).then(text => result = text, error => result = error.name);
+    "#);
+    wait(&engine, &mut page, "!!first || result !== undefined");
+    assert_eq!(engine.eval_in_page(&mut page, "!!first && 'pay'.startsWith(first) && result === undefined"), "true");
+    release.send(()).unwrap();
+    wait(&engine, &mut page, "result !== undefined");
+    assert_eq!(engine.eval_in_page(&mut page, "result"), "'payload'");
 }
 
 #[test]
