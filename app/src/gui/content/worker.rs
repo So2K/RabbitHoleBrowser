@@ -592,7 +592,7 @@ impl Worker {
         if let Err(error) = engine.service_workers.configure_cache_storage(config.cache_storage.clone()) {
             eprintln!("RabbitHole tab Cache Storage: {error}");
         }
-        engine.set_device_pixel_ratio(config.view.scale);
+        engine.set_device_pixel_ratio(config.view.device_scale);
         engine.set_screen_size(config.view.screen_css());
         let view = config.view;
         // A batch of tiles rastered in the background asks for a paint when it is done.
@@ -2100,11 +2100,11 @@ impl Worker {
             let visible = Rect::new(self.scroll.0, self.scroll.1, before.viewport.width, before.viewport.height);
             page.layout.near_scrollports(&page.doc, node, visible, 0.0)
         });
-        let scale_changed = (view.scale - self.view.scale).abs() > 1e-4;
+        let scale_changed = (view.device_scale - self.view.device_scale).abs() > 1e-4;
         let screen_changed = view.screen_css() != self.view.screen_css();
         self.view = view;
         if scale_changed {
-            self.engine.set_device_pixel_ratio(view.scale);
+            self.engine.set_device_pixel_ratio(view.device_scale);
         }
         if screen_changed {
             self.engine.set_screen_size(view.screen_css());

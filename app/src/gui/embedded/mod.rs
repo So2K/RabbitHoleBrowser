@@ -252,14 +252,35 @@ fn pixels(view: ViewSize) -> u64 {
     u64::from(view.width) * u64::from(view.height)
 }
 
-fn frame_view(frame: &RemoteFrame, scale: f32) -> Option<ViewSize> {
+// Use the last view sent to the root renderer. In a headless window
+// its real dimensions and scale can differ from the default window.
+fn root_view(app: &App, idx: usize) -> ViewSize {
+    app.tabs[idx].view.unwrap_or_else(|| app.view_for(idx))
+}
+
+fn frame_view(frame: &RemoteFrame, root: ViewSize) -> Option<ViewSize> {
+    let scale = root.scale;
     let (w, h) = ((frame.rect.w * scale).round(), (frame.rect.h * scale).round());
-    if !scale.is_finite() || !(0.1..=16.0).contains(&scale)
-        || !(0.0..=4096.0).contains(&w) || !(0.0..=4096.0).contains(&h) {
+    if !(0.1..=16.0).contains(&scale) || !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 {
         return None;
     }
-    let view = ViewSize::new(w as u32, h as u32, scale);
-    (pixels(view) <= MAX_VIEW_PIXELS).then_some(view)
+    let mut view = ViewSize::new(w as u32, h as u32, scale);
+    if w <= 4096.0 && h <= 4096.0 && pixels(view) <= MAX_VIEW_PIXELS {
+        return Some(view);
+    }
+
+    // A viewport-sized dialog can exceed the surface limit on a dense
+    // display. Only allow the fallback for a box that fits the window.
+    // Preserve the logical viewport and the device scale across resizes.
+    if view.width > root.width || view.height > root.height {
+        return None;
+    }
+    let ratio = (MAX_VIEW_PIXELS as f64 / pixels(view) as f64).sqrt()
+        .min(4096.0 / f64::from(view.width.max(view.height)));
+    view.width = ((f64::from(view.width) * ratio) as u32).max(1);
+    view.height = ((f64::from(view.height) * ratio) as u32).max(1);
+    view.scale *= ratio as f32;
+    (view.scale >= 0.1 && pixels(view) <= MAX_VIEW_PIXELS).then_some(view)
 }
 
 impl Tree {
@@ -356,7 +377,7 @@ impl Tree {
             self.stop(app, idx, pos);
             return;
         }
-        let Some(view) = frame_view(spec, app.view_for(idx).scale).filter(|v| self.fits(pos, *v)) else {
+        let Some(view) = frame_view(spec, root_view(app, idx)).filter(|v| self.fits(pos, *v)) else {
             skipped(&self.nodes[pos], "size");
             self.stop(app, idx, pos);
             return;
@@ -431,7 +452,7 @@ impl Tree {
 
     fn resize(&mut self, app: &App, idx: usize, pos: usize, prev_hidden: bool) {
         if self.nodes[pos].document.is_none() { return; }
-        let Some(view) = frame_view(&self.nodes[pos].spec, app.view_for(idx).scale).filter(|v| self.fits(pos, *v)) else {
+        let Some(view) = frame_view(&self.nodes[pos].spec, root_view(app, idx)).filter(|v| self.fits(pos, *v)) else {
             self.stop(app, idx, pos);
             return;
         };
@@ -648,7 +669,7 @@ impl Tree {
     /// quarter, so there is no flicker at the border. Evictable and
     /// restorable distances use one and a half and one screen heights.
     pub(super) fn balance(&mut self, app: &mut App, idx: usize) {
-        let view = app.view_for(idx).viewport;
+        let view = root_view(app, idx).viewport;
         let (vw, vh) = (view.width.max(1.0), view.height.max(1.0));
         let scroll = app.tabs[idx].scroll;
         let active = idx == app.active && !app.in_background;
@@ -1092,6 +1113,60 @@ mod tests {
             forms_disabled: false, origin_sandboxed: false,
         };
         Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
+    }
+
+    #[test]
+    fn screen_sized_child_on_a_dense_display_keeps_its_css_viewport() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let root = Route { tab: 1, epoch: 2 };
+        let node = node_at(root, Rect::new(0.0, 0.0, 1440.0, 800.0), RemoteAnchor::Viewport);
+        let display = ViewSize::new(2880, 1600, 2.0);
+        let view = frame_view(&node.spec, display).expect("a full viewport must remain usable");
+        assert!(pixels(view) <= MAX_VIEW_PIXELS);
+        assert_eq!((view.viewport.width, view.viewport.height), (1440.0, 800.0));
+        assert_eq!(view.device_scale, 2.0);
+        assert!(view.scale < view.device_scale);
+        assert!(view.width <= 4096 && view.height <= 4096);
+        // An oversized document cannot obtain this exception off screen.
+        assert!(frame_view(&node.spec, ViewSize::new(2400, 1400, 2.0)).is_none());
+        let ordinary = ViewSize::new(1440, 800, 1.0);
+        assert_eq!(frame_view(&node.spec, ordinary), Some(ordinary));
+
+        for (w, h, scale) in [(2400, 1400, 2.0), (3024, 1764, 2.0), (3840, 2160, 1.0), (5120, 2880, 2.0)] {
+            let display = ViewSize::new(w, h, scale);
+            let rect = Rect::new(0.0, 0.0, display.viewport.width, display.viewport.height);
+            let child = frame_view(&node_at(root, rect, RemoteAnchor::Viewport).spec, display).unwrap();
+            assert!(pixels(child) <= MAX_VIEW_PIXELS && child.width <= 4096 && child.height <= 4096);
+            assert_eq!(child.viewport, display.viewport);
+            assert_eq!(child.device_scale, display.device_scale);
+        }
+    }
+
+    #[test]
+    fn large_views_still_obey_the_surface_and_scale_bounds() {
+        use rabbithole_engine::{gfx::Rect, RemoteAnchor};
+        let root = Route { tab: 1, epoch: 2 };
+        let mut display = ViewSize::new(6144, 2048, 2.0);
+        let view = |w, h, v| {
+            let frame = node_at(root, Rect::new(0.0, 0.0, w, h), RemoteAnchor::Document);
+            frame_view(&frame.spec, v)
+        };
+        // One surface fits exactly. The next row needs a smaller raster.
+        assert_eq!(view(1024.0, 768.0, display), Some(ViewSize::new(2048, 1536, 2.0)));
+        assert!(view(1024.0, 768.5, display).unwrap().scale < 2.0);
+        let strip = view(3072.0, 25.0, display).unwrap();
+        assert_eq!(strip.width, 4096);
+        assert!(strip.height > 0 && pixels(strip) <= MAX_VIEW_PIXELS);
+        assert!(view(3072.5, 25.0, display).is_none());
+        for v in [f32::NAN, f32::INFINITY, -1.0, f32::MAX] {
+            assert!(view(v, 20.0, display).is_none());
+            assert!(view(20.0, v, display).is_none());
+        }
+        for scale in [f32::NAN, f32::INFINITY, -1.0, 0.0, 0.05, 17.0] {
+            display.scale = scale;
+            assert!(view(20.0, 20.0, display).is_none());
+        }
+        assert!(view(100_000.0, 100_000.0, ViewSize::new(100_000, 100_000, 1.0)).is_none());
     }
 
     #[test]

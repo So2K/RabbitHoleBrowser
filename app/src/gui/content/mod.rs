@@ -62,9 +62,12 @@ use crate::gui::loader::{DownloadEvent, LoadResult};
 pub struct ViewSize {
     /// CSS viewport.
     pub viewport: Viewport,
-    /// Device pixels per CSS pixel (HiDPI scale × zoom).
+    /// Device pixels per CSS pixel, as reported to the document.
+    pub device_scale: f32,
+    /// Raster pixels per CSS pixel. A large embedded document may use
+    /// a smaller surface while retaining its CSS viewport and density.
     pub scale: f32,
-    /// Page area in device pixels.
+    /// Raster size in pixels.
     pub width: u32,
     pub height: u32,
     /// The whole display in device pixels, when the embedder knows it
@@ -77,7 +80,7 @@ impl ViewSize {
     pub fn new(width: u32, height: u32, scale: f32) -> ViewSize {
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let (width, height) = (width.max(1), height.max(1));
-        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, scale, width, height, screen: None }
+        ViewSize { viewport: Viewport { width: (width as f32 / scale).max(1.0), height: (height as f32 / scale).max(1.0) }, device_scale: scale, scale, width, height, screen: None }
     }
 
     /// The same view on a display of `width × height` device pixels.
@@ -88,7 +91,7 @@ impl ViewSize {
 
     /// The display in CSS pixels, rounded up as Chrome reports it.
     pub fn screen_css(&self) -> Option<(f32, f32)> {
-        self.screen.map(|(w, h)| ((w as f32 / self.scale - 1e-3).ceil().max(1.0), (h as f32 / self.scale - 1e-3).ceil().max(1.0)))
+        self.screen.map(|(w, h)| ((w as f32 / self.device_scale - 1e-3).ceil().max(1.0), (h as f32 / self.device_scale - 1e-3).ceil().max(1.0)))
     }
 }
 

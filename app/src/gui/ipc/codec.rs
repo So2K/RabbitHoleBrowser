@@ -158,13 +158,14 @@ impl Decode for Viewport {
 }
 
 impl Encode for ViewSize {
-    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.viewport.encode(w); self.device_scale.encode(w); self.scale.encode(w); self.width.encode(w); self.height.encode(w); let (sw, sh) = self.screen.unwrap_or((0, 0)); sw.encode(w); sh.encode(w); }
 }
 impl Decode for ViewSize {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        let (viewport, scale, width, height) = (Viewport::decode(r)?, f32::decode(r)?, u32::decode(r)?, u32::decode(r)?);
+        let (viewport, device_scale, scale) = (Viewport::decode(r)?, f32::decode(r)?, f32::decode(r)?);
+        let (width, height) = (u32::decode(r)?, u32::decode(r)?);
         let (sw, sh) = (u32::decode(r)?, u32::decode(r)?);
-        Ok(ViewSize { viewport, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)) })
+        Ok(ViewSize { viewport, device_scale, scale, width, height, screen: (sw > 0 && sh > 0).then_some((sw, sh)) })
     }
 }
 

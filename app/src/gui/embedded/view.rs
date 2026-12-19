@@ -185,7 +185,8 @@ impl Tree {
             if node.spec.clip.is_empty() { continue; }
             let Some(doc) = node.document.as_ref() else { continue };
             let Some(frame) = doc.frame.as_ref() else { continue };
-            if (frame.scale - scale).abs() >= 0.001 || (doc.view.scale - scale).abs() >= 0.001 { continue; }
+            let raster = doc.view.scale;
+            if (frame.scale - raster).abs() >= 0.001 || (doc.view.device_scale - scale).abs() >= 0.001 { continue; }
             let parent = if node.owner.tab & CHILD != 0 {
                 let Some(layer) = display.layer(node.owner) else { continue };
                 layer
@@ -211,16 +212,22 @@ impl Tree {
 
             let (w, h) = (doc.view.width, doc.view.height);
             let route = Route::of(&doc.handle);
-            // Paint only the whole pixels of the child that `put` can copy.
-            let visible = Rect::new((clip.x - x).floor() - 1.0, (clip.y - y).floor() - 1.0, clip.w.ceil() + 3.0, clip.h.ceil() + 3.0);
+            // Paint just the source pixels needed for the device clip.
+            // A large child can have a smaller backing store than its box.
+            let target = if raster == scale { (w, h) } else {
+                ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32)
+            };
+            let (sx, sy) = (w as f32 / target.0 as f32, h as f32 / target.1 as f32);
+            let visible = Rect::new(((clip.x - x) * sx).floor() - 1.0, ((clip.y - y) * sy).floor() - 1.0,
+                (clip.w * sx).ceil() + 3.0, (clip.h * sy).ceil() + 3.0);
             // A video can advance without a new frame from the renderer.
-            let view = frame.video.is_empty().then_some(ChildView { route, seq: frame.seq, visible, scroll: doc.scroll, scale });
+            let view = frame.video.is_empty().then_some(ChildView { route, seq: frame.seq, visible, scroll: doc.scroll, scale: raster });
             let scratch = display.scratch.pixels((w, h), view, |dst| {
-                frame.present_within(dst, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, scale);
+                frame.present_within(dst, Rect::new(0.0, 0.0, w as f32, h as f32), visible, doc.scroll, raster);
             });
             let token = (index + 1) as u8;
             let marker = rabbithole_engine::remote_frame_color(node.spec.id);
-            if display.surface.put(dst, scratch, (x, y), clip, marker, parent.token, token) {
+            if display.surface.put_sized(dst, scratch, target, (x, y), clip, marker, parent.token, token) {
                 display.layers.push(Placement {
                     route, origin: (x, y), clip,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,

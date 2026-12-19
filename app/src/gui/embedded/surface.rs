@@ -23,6 +23,8 @@ pub(super) struct Surface {
     width: usize,
     height: usize,
     ownership: Vec<u8>,
+    /// Source columns for a bounded raster displayed at the window scale.
+    columns: Vec<usize>,
     /// Full rows that may carry ownership tags from the last composition.
     written: Option<std::ops::Range<usize>>,
 }
@@ -68,14 +70,26 @@ impl Surface {
         })
     }
 
-    pub(super) fn bytes(&self) -> usize { self.ownership.capacity() }
+    pub(super) fn bytes(&self) -> usize { self.ownership.capacity() + self.columns.capacity() * std::mem::size_of::<usize>() }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn put(
         &mut self, dst: &mut Canvas, src: &Canvas, origin: (f32, f32), clip: Rect,
         marker: u32, owner: u8, token: u8,
     ) -> bool {
-        if token == 0 || token == owner || self.width != dst.width as usize || self.height != dst.height as usize
+        self.put_sized(dst, src, (src.width, src.height), origin, clip, marker, owner, token)
+    }
+
+    /// The clip, ownership tags and origin are always in device pixels.
+    /// Sample only the child image. Even for a smaller raster every
+    /// destination pixel must still be a marker owned by the parent.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_sized(
+        &mut self, dst: &mut Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
+        marker: u32, owner: u8, token: u8,
+    ) -> bool {
+        if size.0 == 0 || size.1 == 0 || token == 0 || token == owner || self.width != dst.width as usize || self.height != dst.height as usize
             || ![origin.0, origin.1, clip.x, clip.y, clip.w, clip.h].iter().all(|f| f.is_finite())
             || clip.is_empty() || src.width == 0 || src.height == 0 {
             return false;
@@ -83,8 +97,8 @@ impl Surface {
         let (x, y) = (origin.0.round() as i64, origin.1.round() as i64);
         let x0 = (clip.x.ceil() as i64).max(x).max(0);
         let y0 = (clip.y.ceil() as i64).max(y).max(0);
-        let x1 = (clip.right().floor() as i64).min(x.saturating_add(i64::from(src.width))).min(self.width as i64);
-        let y1 = (clip.bottom().floor() as i64).min(y.saturating_add(i64::from(src.height))).min(self.height as i64);
+        let x1 = (clip.right().floor() as i64).min(x.saturating_add(i64::from(size.0))).min(self.width as i64);
+        let y1 = (clip.bottom().floor() as i64).min(y.saturating_add(i64::from(size.1))).min(self.height as i64);
         if x1 <= x0 || y1 <= y0 { return false; }
         // Clear all possibly written rows on the next reset, including
         // those of clipped siblings, before using any tags for input.
@@ -94,12 +108,32 @@ impl Surface {
             None => rows,
         });
         let mut any = false;
+        let scaled = size != (src.width, src.height);
+        let sample = |at: i64, from: u32, to: u32| {
+            ((at as u64 * u64::from(from) + u64::from(from / 2)) / u64::from(to)) as usize
+        };
+        if scaled {
+            self.columns.clear();
+            self.columns.extend((x0..x1).map(|dx| sample(dx - x, src.width, size.0)));
+        }
+        let len = (x1 - x0) as usize;
         for dy in y0..y1 {
             let at = dy as usize * self.width + x0 as usize;
-            let source = (dy - y) as usize * src.width as usize + (x0 - x) as usize;
-            let len = (x1 - x0) as usize;
             let pixels = &mut dst.data[at..at + len];
             let tags = &mut self.ownership[at..at + len];
+            if scaled {
+                let start = sample(dy - y, src.height, size.1) * src.width as usize;
+                let row = &src.data[start..start + src.width as usize];
+                for ((pixel, tag), &column) in pixels.iter_mut().zip(tags).zip(&self.columns) {
+                    if *tag == owner && *pixel & 0x00ff_ffff == marker {
+                        *pixel = row[column];
+                        *tag = token;
+                        any = true;
+                    }
+                }
+                continue;
+            }
+            let source = (dy - y) as usize * src.width as usize + (x0 - x) as usize;
             let row = &src.data[source..source + len];
             // Most visible rows belong entirely to this child. The OR of
             // all differences is zero only when every marker and owner
@@ -134,6 +168,46 @@ mod tests {
         let mut canvas = Canvas::new(width, height);
         canvas.clear(Color::from_u32(color));
         canvas
+    }
+
+    #[test]
+    fn bounded_child_raster_keeps_occlusion_and_input_at_display_resolution() {
+        let marker = 0x157192;
+        let mut dst = fill(9, 6, marker);
+        let mut child = fill(3, 2, 0x445566);
+        child.data[0] = 0x123456;
+        child.data[5] = 0x987654;
+        dst.data[2] = 0x111111; // foreground on one of two enlarged pixels
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        let clip = Rect::new(1.0, 0.0, 6.0, 4.0);
+        assert!(map.put_sized(&mut dst, &child, (6, 4), (1.0, 0.0), clip, marker, 0, 1));
+        assert_eq!(&dst.data[1..4], &[0x123456, 0x111111, 0x445566]);
+        assert_eq!(dst.data[3 * 9 + 6], 0x987654);
+        assert_eq!(map.hit(1.5, 0.5), Some(1));
+        assert_eq!(map.hit(2.5, 0.5), Some(0));
+        assert_eq!(map.hit(6.5, 3.5), Some(1));
+        assert_eq!(map.hit(7.5, 3.5), Some(0));
+        assert!(!map.put_sized(&mut dst, &child, (6, 4), (1.0, 0.0), clip, 0x445566, 0, 2));
+        assert!(map.put_sized(&mut dst, &child, (6, 4), (1.0, 0.0), clip, 0x445566, 1, 2));
+        assert_eq!(map.hit(3.5, 0.5), Some(2));
+        assert_eq!(map.hit(1.5, 0.5), Some(1));
+    }
+
+    #[test]
+    fn scaled_child_sampling_accounts_for_the_clipped_origin() {
+        let mut dst = fill(7, 5, 0x112233);
+        let mut child = fill(3, 2, 0xaaaaaa);
+        child.data[5] = 0xbbccdd;
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        let clip = Rect::new(1.0, 1.0, 6.0, 4.0);
+        assert!(map.put_sized(&mut dst, &child, (7, 5), (-2.0, -1.0), clip, 0x112233, 0, 1));
+        assert_eq!(dst.data[7 + 4], 0xbbccdd);
+        assert_eq!(dst.data[7 + 5], 0x112233);
+        assert_eq!(map.hit(3.5, 3.5), Some(1));
+        assert_eq!(map.hit(3.5, 4.5), Some(0));
+        assert_eq!(map.hit(0.5, 2.5), Some(0));
     }
 
     #[test]

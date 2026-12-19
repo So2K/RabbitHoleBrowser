@@ -10,6 +10,11 @@ historical and are not refreshed.
 
 ### Memory, scrolling and rendering
 
+Large embedded dialogs on high-density screens can use a smaller backing
+surface while retaining their CSS dimensions and device pixel ratio.
+Clicks follow the visible frame through scrolling, transforms and zoom.
+Adjacent large integer stacking levels remain distinct.
+
 Hidden tabs report visibility changes and run timers and animations less
 often. Deeply nested timers respect the 4 ms minimum delay.
 

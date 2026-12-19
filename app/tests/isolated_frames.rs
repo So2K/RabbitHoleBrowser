@@ -436,6 +436,20 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
     let body = match path {
         "/random-owner" => format!("{RANDOM_PROBE}{RANDOM_OWNER}"),
         "/random-peer" => format!("{RANDOM_PROBE}<body>peer<script>parent.postMessage(window.randomStatus, '$A');</script>"),
+        "/dense-owner" => r#"<!doctype html><style>
+            body{margin:0}iframe{position:fixed;inset:0;border:0;width:100vw;height:100vh}
+            #front{position:fixed;inset:10px auto auto 10px;width:50px;height:40px;background:#a73470}
+            </style><script>
+            window.addEventListener('message', e => {
+                if (e.origin === '$B' && e.source === document.getElementById('peer').contentWindow)
+                    window.answer = e.data;
+            });
+            </script><iframe id="peer" src="$B/dense-peer"></iframe><div id="front"></div>"#.into(),
+        "/dense-peer" => r#"<!doctype html><style>
+            body{margin:0;background:#16c784}div{position:fixed;bottom:0;right:0;width:100px;height:80px;background:#1754b2}
+            </style><div></div><script>
+            parent.postMessage([innerWidth,innerHeight,devicePixelRatio].join(','),'$A');
+            </script>"#.into(),
         "/bench-start" => {
             status = "302 Found";
             headers = "Location: $A/bench-owner\r\n";
@@ -1445,4 +1459,29 @@ fn desktop_bench_routes_redirects_and_composites_the_remote_frame() {
     for path in ["/bench-start", "/bench-owner", "/bench-peer"] {
         assert_eq!(seen.iter().filter(|r| r.path == path).count(), 1, "{seen:?}");
     }
+}
+
+#[test]
+fn desktop_scales_a_full_viewport_remote_frame_without_changing_its_css_geometry() {
+    // The device viewport exceeds the three-megapixel child surface limit.
+    let (report, _, seen) = loopback(|port| {
+        inspect_browser(12, |cmd, dir| {
+            cmd.env("RH_BENCH_SCALE", "2").env("RH_BENCH_SCROLL", "0,0")
+                .arg("ui-bench").arg(sites("$A/dense-owner", port))
+                .args(["--seconds", "25", "--size", "2400x1520",
+                    "--until", "typeof window.answer === 'string'",
+                    "--eval", "window.answer", "--shot"]).arg(dir.join("dense.png"));
+        }, |dir| {
+            let shot = image::open(dir.join("dense.png")).unwrap().to_rgb8();
+            assert_eq!(shot.dimensions(), (2400, 1400));
+            assert_eq!(shot.get_pixel(50, 50).0, [0xa7, 0x34, 0x70]);
+            assert_eq!(shot.get_pixel(1000, 600).0, [0x16, 0xc7, 0x84]);
+            assert_eq!(shot.get_pixel(2150, 1350).0, [0x16, 0xc7, 0x84]);
+            assert_eq!(shot.get_pixel(2300, 1350).0, [0x17, 0x54, 0xb2]);
+        })
+    });
+    for line in ["mode: renderer process", "until: reached", "eval: '1200,700,2'", "isolated frames painted: 1/1"] {
+        assert!(report.contains(line), "{report}");
+    }
+    assert_eq!(seen.iter().filter(|r| r.path == "/dense-peer").count(), 1);
 }

@@ -161,9 +161,9 @@ impl BenchPage {
     fn present(&mut self, frame: &Frame, target: &mut Canvas, area: Rect, scroll: f32) {
         let tab = &mut self.app.tabs[0];
         tab.scroll = (0.0, scroll);
-        frame.present(target, area, tab.scroll, 1.0);
+        frame.present(target, area, tab.scroll, self.config.view.scale);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        tab.embeds.present(frame, target, area, tab.scroll, 1.0);
+        tab.embeds.present(frame, target, area, tab.scroll, self.config.view.scale);
     }
 
     fn embedded(&self) -> (usize, usize) {

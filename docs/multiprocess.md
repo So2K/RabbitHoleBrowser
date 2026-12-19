@@ -252,9 +252,13 @@ for eager descendants.
   visible control. Stale input is discarded when a target disappears or
   changes epoch.
 - **Limits.** A tree allows four ancestor levels, 48 frame records, ten live
-  remote documents and eight site stores. A remote viewport is limited to
-  4,096 pixels per side and 3,145,728 pixels in total. The tree allows
-  6,291,456 viewport pixels. A load has a 60-second deadline. Frames that
+  remote documents and eight site stores. Each remote surface has a limit
+  of 4,096 pixels per side and 3,145,728 pixels in total. The tree allows
+  6,291,456 surface pixels. If a frame fits the root viewport but exceeds
+  a surface limit, the renderer can use a smaller raster. The document
+  keeps its CSS viewport and device pixel ratio. The browser samples that
+  raster only at device pixels still owned by the frame's marker.
+  A load has a 60-second deadline. Frames that
   require an opaque sandbox origin or lack a verified owner chain are
   refused. A denied or failed child can finish the owner's load
   without displaying content. A placement update cannot restart it or
