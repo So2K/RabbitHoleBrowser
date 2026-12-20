@@ -305,7 +305,7 @@ impl<'a> Builder<'a> {
             for (k, v) in &el.attrs {
                 if k.eq_ignore_ascii_case("pathLength") {
                     spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
-                } else if PRESENTATION_ATTRS.contains(&k.as_str()) {
+                } else if k != "path-length" && PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
             }

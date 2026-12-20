@@ -1317,6 +1317,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
             return None;
         }
+        if name == "path-length" && matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) {
+            return Some("0px".into());
+        }
         if let Some(valid) = rabbithole_style::cascade::integer_validator(name) {
             if !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
                 if !valid(&parts) {
@@ -2796,7 +2799,14 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
                 // animation element's own fill.)
                 let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
                     && !(prop == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
-                    .and_then(|e| e.attr(prop).map(str::to_string)));
+                    .and_then(|e| {
+                        if prop == "path-length" {
+                            let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
+                            let n: f32 = raw.trim().parse().ok()?;
+                            return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
+                        }
+                        e.attr(prop).map(str::to_string)
+                    }));
                 match with_env(|env| env.computed_style(node)) {
                     Some(s) => chain.push((s, attribute)),
                     None if chain.is_empty() => return None,
@@ -4258,6 +4268,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "padding-top",
     "page",
     "paint-order",
+    "path-length",
     "perspective",
     "perspective-origin",
     "pointer-events",

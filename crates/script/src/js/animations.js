@@ -205,7 +205,7 @@
     'outline outline-color outline-offset outline-style outline-width overflow overflow-anchor overflow-clip-margin overflow-wrap overflow-x ' +
     'overflow-y overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block padding-block-end padding-block-start ' +
     'padding-bottom padding-inline padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after ' +
-    'page-break-before page-break-inside paint-order perspective perspective-origin place-content place-items place-self pointer-events ' +
+    'page-break-before page-break-inside paint-order path-length perspective perspective-origin place-content place-items place-self pointer-events ' +
     'position quotes r resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-padding scroll-snap-align scroll-snap-stop ' +
     'scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering ' +
     'stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity ' +

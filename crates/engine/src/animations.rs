@@ -214,6 +214,7 @@ const SVG_PROPS: &[(&str, SvgKind, &str)] = &[
     ("vector-effect", SvgKind::Keyword, "none"),
     ("color-interpolation-filters", SvgKind::Keyword, "linearRGB"),
     ("color-interpolation", SvgKind::Keyword, "sRGB"),
+    ("path-length", SvgKind::Length, "none"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -291,7 +292,7 @@ fn svg_set(s: &mut ComputedStyle, i: usize, v: &SvgVal) {
         other => format!("{}px", num(other.resolve_or_zero(0.0))),
     };
     let text = match v {
-        SvgVal::Len(l) => len(l, name == "stroke-width"),
+        SvgVal::Len(l) => len(l, matches!(name, "stroke-width" | "path-length")),
         SvgVal::List(l) if l.is_empty() => "none".to_string(),
         SvgVal::List(l) => l.iter().map(|l| len(l, true)).collect::<Vec<_>>().join(", "),
         SvgVal::Num(n) => num(if kind == SvgKind::Opacity { n.clamp(0.0, 1.0) } else if name == "stroke-miterlimit" { n.max(1.0) } else { *n }),
@@ -603,7 +604,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(0), Prop::Svg(1), Prop::Svg(2), Prop::Svg(3), Prop::Svg(4), Prop::Svg(5), Prop::Svg(6),
     Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
-    Prop::Svg(21),
+    Prop::Svg(21), Prop::Svg(22),
     Prop::MaskPosition,
     Prop::MaskImage,
     Prop::OutlineColor,
