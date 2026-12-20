@@ -961,3 +961,50 @@ fn svg_css_path_validates_complete_commands_and_resolves_inheritance() {
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 30, 10), (255, 255, 255));
 }
+
+#[test]
+fn svg_d_interpolation_updates_geometry_markers_and_hit_regions() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="canvas" width="140" height="90">
+          <marker id="tip" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse">
+            <rect width="10" height="10" fill="blue"/>
+          </marker>
+          <path id="line" d="M10 80 H40" stroke="red" stroke-width="4" marker-end="url(#tip)"/>
+        </svg>"#));
+    eval(&mut e, &mut p, r#"var line = document.getElementById('line'),
+        tween = line.animate([{d:"path('m10 10 h40')"}, {d:"path('M30 50 H110')"}], {duration:1000,fill:'both'});
+        tween.pause(); tween.currentTime=500"#);
+    e.tick(&mut p);
+    e.present(&mut p);
+    let sample = |e: &mut Engine, p: &mut Page| eval(e, p,
+        "[getComputedStyle(line).d, line.getTotalLength(), document.elementFromPoint(60,30).id].join('/')");
+    assert_eq!(sample(&mut e, &mut p), r#"path("M 20 30 H 80")/60/line"#);
+    assert_eq!(rgb(&e, &p, 60, 30), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 85, 35), (0, 0, 255));
+    eval(&mut e, &mut p, "tween.currentTime=0");
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(sample(&mut e, &mut p), r#"path("M 10 10 H 50")/40/canvas"#);
+    assert_eq!(rgb(&e, &p, 85, 35), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 55, 15), (0, 0, 255));
+    eval(&mut e, &mut p, "tween.cancel()");
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(sample(&mut e, &mut p), r#"path("M 10 80 H 40")/30/canvas"#);
+}
+
+#[test]
+fn svg_d_interpolation_preserves_arc_flags_and_distinguishes_line_commands() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+      <style>
+        @keyframes arc {{ from {{ d:path('m0 0a10 15 20 0 1 50 40') }} to {{ d:path('M20 30 A20 25 40 1 0 90 60') }} }}
+        @keyframes line {{ from {{ d:path('M20 20 H50') }} to {{ d:path('M20 20 V80') }} }}
+        #curve {{ animation: arc 2s linear -1s paused }}
+        #first {{ animation: line 2s linear -0.5s paused }}
+        #last {{ animation: line 2s linear -1.5s paused }}
+      </style><svg width="100" height="100"><path id="curve"/><path id="first"/><path id="last"/></svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "['curve','first','last'].map(id => getComputedStyle(document.getElementById(id)).d).join('/')"),
+        r#"path("M 10 15 A 15 20 30 1 1 70 50")/path("M 20 20 H 50")/path("M 20 20 V 80")"#);
+}
