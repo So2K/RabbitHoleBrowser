@@ -549,37 +549,65 @@ impl Surface {
             let (mut cx, mut cy) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
             occ.clear();
             occ.extend(occluders.iter().filter(|o| dy >= o.1 && dy < o.3).map(|o| (o.0, o.2)));
+            // The marker mix of the last word seen: a run of one word decides once.
+            let (mut cur, mut ck, mut ctm, mut cwant, mut cwant_px, mut ctol, mut straight) = (u32::MAX, [0u32; 3], [0u32; 3], [0u32; 3], 0u32, 0u32, false);
             for j in 0..len {
                 let (px, py) = (cx, cy);
+                // Outside the child (more than a pixel): nothing to compose. The sums
+                // accumulate exactly as before; once a coordinate is out and moving
+                // further away (adding a non-positive step never raises it), the rest of
+                // the row is out as well.
+                if px < -1.0 || py < -1.0 || px > fw + 1.0 || py > fh + 1.0 {
+                    if (px < -1.0 && a[0] <= 0.0) || (px > fw + 1.0 && a[0] >= 0.0) || (py < -1.0 && a[1] <= 0.0) || (py > fh + 1.0 && a[1] >= 0.0) { break; }
+                    cx += a[0];
+                    cy += a[1];
+                    continue;
+                }
                 cx += a[0];
                 cy += a[1];
                 if tags[j] != owner { continue; }
                 let word = mrow[j];
-                let tt = word >> 24;
-                if tt == 0 { continue; }
-                let k = channels(word);
-                let tm = match trow { Some(t) => channels(t[j]), None => [tt; 3] };
-                let (d, have) = (pixels[j], channels(pixels[j]));
-                // The anti-aliased edge of a turned box is not exactly linear in the
-                // marker (the owner resamples its placeholder): allow more there.
-                let tol = if tt >= 250 && trow.is_none() { MATTE_TOLERANCE } else { WARP_EDGE_TOLERANCE };
-                if (0..3).any(|q| have[q].abs_diff((k[q] + mul(tm[q], m[q])).min(255)) > tol) { continue; }
+                if word >> 24 == 0 { continue; }
+                // A tint differs per pixel; otherwise the same word is the same arithmetic.
+                if trow.is_some() || word != cur {
+                    let tt = word >> 24;
+                    ck = channels(word);
+                    ctm = match trow { Some(t) => channels(t[j]), None => [tt; 3] };
+                    cwant = [0, 1, 2].map(|q| (ck[q] + mul(ctm[q], m[q])).min(255));
+                    cwant_px = (cwant[0] << 16) | (cwant[1] << 8) | cwant[2];
+                    // The anti-aliased edge of a turned box is not exactly linear in the
+                    // marker (the owner resamples its placeholder): allow more there.
+                    ctol = if tt >= 250 && trow.is_none() { MATTE_TOLERANCE } else { WARP_EDGE_TOLERANCE };
+                    // Nothing behind a fully opaque matte: the child's colour as it is (`mul(255, c) == c`).
+                    straight = ck == [0; 3] && ctm == [255; 3];
+                    cur = word;
+                }
+                let d = pixels[j];
+                if (d ^ cwant_px) & 0x00ff_ffff != 0 {
+                    let have = channels(d);
+                    if (0..3).any(|q| have[q].abs_diff(cwant[q]) > ctol) { continue; }
+                }
                 // Bilinear at the pixel centre; the border pixels extend by one pixel.
-                if px < -1.0 || py < -1.0 || px > fw + 1.0 || py > fh + 1.0 { continue; }
                 let (sx, sy) = ((px * kx - 0.5).clamp(0.0, (sw - 1) as f32), (py * ky - 0.5).clamp(0.0, (sh - 1) as f32));
-                let (ix, iy) = (sx as i64, sy as i64);
+                let (ix, iy) = (sx as usize, sy as usize);
                 let (fx, fy) = (((sx - ix as f32) * 256.0) as u32, ((sy - iy as f32) * 256.0) as u32);
-                let (ix1, iy1) = ((ix + 1).min(sw - 1), (iy + 1).min(sh - 1));
-                let row = |r: i64| r as usize * src.width as usize;
-                let (p00, p10, p01, p11) = (src.data[row(iy) + ix as usize], src.data[row(iy) + ix1 as usize], src.data[row(iy1) + ix as usize], src.data[row(iy1) + ix1 as usize]);
-                let lerp = |s: u32| {
-                    let c = |p: u32| (p >> s) & 255;
-                    let top = c(p00) * (256 - fx) + c(p10) * fx;
-                    let bottom = c(p01) * (256 - fx) + c(p11) * fx;
-                    (top * (256 - fy) + bottom * fy + 32768) >> 16
-                };
-                let cc = [lerp(16), lerp(8), lerp(0)];
-                pixels[j] = (d & 0xff00_0000) | pack([0, 1, 2].map(|q| k[q] + mul(tm[q], cc[q])));
+                let (ix1, iy1) = ((ix + 1).min(sw as usize - 1), (iy + 1).min(sh as usize - 1));
+                let stride = src.width as usize;
+                let (r0, r1) = (&src.data[iy * stride..iy * stride + stride], &src.data[iy1 * stride..iy1 * stride + stride]);
+                let (p00, p10, p01, p11) = (r0[ix], r0[ix1], r1[ix], r1[ix1]);
+                // Red and blue in the two halves of a u64 (each lane stays below 2^32), green alone.
+                let spread = |p: u32| u64::from(p & 0xff) | (u64::from((p >> 16) & 255) << 32);
+                let (wx0, wx1, wy0, wy1) = (u64::from(256 - fx), u64::from(fx), u64::from(256 - fy), u64::from(fy));
+                let top = spread(p00) * wx0 + spread(p10) * wx1;
+                let bottom = spread(p01) * wx0 + spread(p11) * wx1;
+                let rb = (top * wy0 + bottom * wy1 + 0x0000_8000_0000_8000) >> 16;
+                let (cb, cr) = ((rb & 255) as u32, ((rb >> 32) & 255) as u32);
+                let g = |p: u32| (p >> 8) & 255;
+                let gt = g(p00) * (256 - fx) + g(p10) * fx;
+                let gb = g(p01) * (256 - fx) + g(p11) * fx;
+                let cg = (gt * (256 - fy) + gb * fy + 32768) >> 16;
+                let cc = [cr, cg, cb];
+                pixels[j] = (d & 0xff00_0000) | if straight { (cr << 16) | (cg << 8) | cb } else { pack([0, 1, 2].map(|q| ck[q] + mul(ctm[q], cc[q]))) };
                 seen = true;
                 let abs = x0 + j as i64;
                 if !occ.iter().any(|&(l, r)| abs >= l && abs < r) { tags[j] = token; any = true; }
@@ -1584,6 +1612,173 @@ mod tests {
         assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &far, 1, 1), (false, false));
     }
 
+    /// The per-pixel implementation `put_warped` replaced, kept as the reference.
+    impl Surface {
+        #[allow(clippy::too_many_arguments)]
+    fn put_warped_reference(
+        &mut self, dst: &mut Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
+        marker: u32, owner: u8, token: u8, matte: &RemoteMatte,
+    ) -> (bool, bool) {
+        let Some(a) = matte.xform else { return (false, false) };
+        if size.0 == 0 || size.1 == 0 || token == 0 || token == owner || self.is_planar(owner)
+            || self.width != dst.width as usize || self.height != dst.height as usize
+            || src.width == 0 || src.height == 0 || src.data.len() < src.width as usize * src.height as usize
+            || ![origin.0, origin.1, clip.x, clip.y, clip.w, clip.h].iter().all(|f| f.is_finite())
+            || !a.iter().all(|v| v.is_finite() && v.abs() < 1.0e7)
+            || clip.is_empty() || matte.width == 0 || matte.height == 0
+            || matte.pixels.len() as u64 != u64::from(matte.width) * u64::from(matte.height)
+            || matte.tint.as_ref().is_some_and(|t| t.len() != matte.pixels.len()) {
+            return (false, false);
+        }
+        let (x, y) = (origin.0.round() as i64, origin.1.round() as i64);
+        let (mx, my) = (x + i64::from(matte.offset.0), y + i64::from(matte.offset.1));
+        // The clip is the bounding box of a shape that cuts through pixels: round outwards.
+        let x0 = (clip.x.floor() as i64).max(mx).max(0);
+        let y0 = (clip.y.floor() as i64).max(my).max(0);
+        let x1 = (clip.right().ceil() as i64).min(mx + i64::from(matte.width)).min(self.width as i64);
+        let y1 = (clip.bottom().ceil() as i64).min(my + i64::from(matte.height)).min(self.height as i64);
+        if x1 <= x0 || y1 <= y0 { return (false, false); }
+        let rows = y0 as usize * self.width..y1 as usize * self.width;
+        self.written = Some(match self.written.take() {
+            Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
+            None => rows,
+        });
+        let width = self.width;
+        let m = channels(marker);
+        // Source pixels per target pixel (a child kept at a smaller backing store).
+        let (kx, ky) = (src.width as f32 / size.0 as f32, src.height as f32 / size.1 as f32);
+        let (sw, sh) = (src.width as i64, src.height as i64);
+        let (fw, fh) = (size.0 as f32, size.1 as f32);
+        let occluders: Vec<(i64, i64, i64, i64)> = matte.occluders.iter().map(|&(ox, oy, ow, oh)|
+            (mx + i64::from(ox), my + i64::from(oy), mx + i64::from(ox) + i64::from(ow), my + i64::from(oy) + i64::from(oh))).collect();
+        let (mut any, mut seen) = (false, false);
+        let mut occ: Vec<(i64, i64)> = Vec::new();
+        // The run-length matte rows, expanded one row at a time.
+        let (mut mbuf, mut tbuf) = (vec![0u32; (x1 - x0) as usize], vec![0u32; if matte.tint.is_some() { (x1 - x0) as usize } else { 0 }]);
+        for dy in y0..y1 {
+            let at = dy as usize * width + x0 as usize;
+            let len = (x1 - x0) as usize;
+            let pixels = &mut dst.data[at..at + len];
+            let tags = &mut self.ownership[at..at + len];
+            let mat = (dy - my) as usize * matte.width as usize + (x0 - mx) as usize;
+            matte.pixels.copy_to(mat, &mut mbuf);
+            let mrow = &mbuf[..];
+            let trow = matte.tint.as_ref().map(|t| { t.copy_to(mat, &mut tbuf); &tbuf[..] });
+            // The child position of this row's first pixel centre, and its step per pixel.
+            let (u, v) = ((x0 - x) as f32 + 0.5, (dy - y) as f32 + 0.5);
+            let (mut cx, mut cy) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
+            occ.clear();
+            occ.extend(occluders.iter().filter(|o| dy >= o.1 && dy < o.3).map(|o| (o.0, o.2)));
+            for j in 0..len {
+                let (px, py) = (cx, cy);
+                cx += a[0];
+                cy += a[1];
+                if tags[j] != owner { continue; }
+                let word = mrow[j];
+                let tt = word >> 24;
+                if tt == 0 { continue; }
+                let k = channels(word);
+                let tm = match trow { Some(t) => channels(t[j]), None => [tt; 3] };
+                let (d, have) = (pixels[j], channels(pixels[j]));
+                // The anti-aliased edge of a turned box is not exactly linear in the
+                // marker (the owner resamples its placeholder): allow more there.
+                let tol = if tt >= 250 && trow.is_none() { MATTE_TOLERANCE } else { WARP_EDGE_TOLERANCE };
+                if (0..3).any(|q| have[q].abs_diff((k[q] + mul(tm[q], m[q])).min(255)) > tol) { continue; }
+                // Bilinear at the pixel centre; the border pixels extend by one pixel.
+                if px < -1.0 || py < -1.0 || px > fw + 1.0 || py > fh + 1.0 { continue; }
+                let (sx, sy) = ((px * kx - 0.5).clamp(0.0, (sw - 1) as f32), (py * ky - 0.5).clamp(0.0, (sh - 1) as f32));
+                let (ix, iy) = (sx as i64, sy as i64);
+                let (fx, fy) = (((sx - ix as f32) * 256.0) as u32, ((sy - iy as f32) * 256.0) as u32);
+                let (ix1, iy1) = ((ix + 1).min(sw - 1), (iy + 1).min(sh - 1));
+                let row = |r: i64| r as usize * src.width as usize;
+                let (p00, p10, p01, p11) = (src.data[row(iy) + ix as usize], src.data[row(iy) + ix1 as usize], src.data[row(iy1) + ix as usize], src.data[row(iy1) + ix1 as usize]);
+                let lerp = |s: u32| {
+                    let c = |p: u32| (p >> s) & 255;
+                    let top = c(p00) * (256 - fx) + c(p10) * fx;
+                    let bottom = c(p01) * (256 - fx) + c(p11) * fx;
+                    (top * (256 - fy) + bottom * fy + 32768) >> 16
+                };
+                let cc = [lerp(16), lerp(8), lerp(0)];
+                pixels[j] = (d & 0xff00_0000) | pack([0, 1, 2].map(|q| k[q] + mul(tm[q], cc[q])));
+                seen = true;
+                let abs = x0 + j as i64;
+                if !occ.iter().any(|&(l, r)| abs >= l && abs < r) { tags[j] = token; any = true; }
+            }
+        }
+        (any, seen)
+    }
+    }
+
+    fn invert_affine([a, b, c, d, e, f]: [f32; 6]) -> Option<[f32; 6]> {
+        let det = a * d - b * c;
+        if !det.is_finite() || det.abs() < 1e-3 { return None; }
+        Some([d / det, -b / det, -c / det, a / det, (c * f - d * e) / det, (b * e - a * f) / det])
+    }
+
+    /// Tiny deterministic generator for the randomised equivalence test.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 { self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (self.0 >> 33) as u32 }
+        fn below(&mut self, n: u32) -> u32 { self.next() % n }
+        fn unit(&mut self) -> f32 { (self.next() % 1_000_000) as f32 / 1_000_000.0 }
+    }
+
+    #[test]
+    fn the_fast_warp_is_bit_identical_to_the_reference_over_random_transforms() {
+        let mut rng = Lcg(0x5eed_1234);
+        let (mut composed, mut skipped) = (0, 0);
+        for case in 0..300 {
+            let (w, h) = (24 + rng.below(70), 20 + rng.below(60));
+            let size = (4 + rng.below(40), 4 + rng.below(40));
+            // The raster may be kept smaller or larger than the box it is shown in.
+            let src_dims = if rng.below(3) == 0 { (size.0 + rng.below(9), size.1 + rng.below(9)) } else { size };
+            let mut child = Canvas::new(src_dims.0, src_dims.1);
+            for p in child.data.iter_mut() { *p = rng.next() & 0xff_ffff; }
+            let angle = (rng.unit() - 0.5) * 6.4;
+            let (sx, sy) = (0.3 + rng.unit() * 2.5, 0.3 + rng.unit() * 2.5);
+            let skew = if rng.below(4) == 0 { (rng.unit() - 0.5) * 0.8 } else { 0.0 };
+            let (c, s) = (angle.cos(), angle.sin());
+            let (e, f) = (rng.unit() * w as f32 - size.0 as f32 * 0.5, rng.unit() * h as f32 - size.1 as f32 * 0.5);
+            // Forward map child -> device, inverted (the matte stores the inverse).
+            let fwd = [c * sx, s * sx, -s * sy + c * sy * skew, c * sy, e, f];
+            let Some(inv) = invert_affine(fwd) else { skipped += 1; continue };
+            // Mostly uniform words, sometimes a partly transparent one with a tint or several runs.
+            let words: Vec<u32> = (0..(w * h) as usize).map(|i| match (case % 4, (i / 7) % 5) {
+                (0, _) => 0xff00_0000,
+                (1, _) => 0x8040_4040,
+                (2, 0) => 0,
+                (2, _) => 0xff10_2030,
+                (_, n) => (u32::from(255 - n as u8 * 40) << 24) | (rng.next() & 0x3f3f3f),
+            }).collect();
+            let mut m = matte((0, 0), w, h, words);
+            if case % 5 == 0 {
+                m.tint = Some((0..(w * h) as usize).map(|i| 0x0010_1010 * (1 + (i as u32 % 9)) % 0x00ff_ffff).collect::<Vec<u32>>().into());
+            }
+            m.xform = Some(inv);
+            if case % 3 == 0 { m.occluders = vec![(rng.below(w / 2) as i32, rng.below(h / 2) as i32, 1 + rng.below(w / 2), 1 + rng.below(h / 2))]; }
+            let owner_at = (rng.below(3) as i32 - 1, rng.below(3) as i32 - 1);
+            let mut base = owner(w, h, &m, owner_at);
+            // Some pixels are not the owner's marker mix, some are slightly off.
+            for _ in 0..(w * h / 9) { let i = rng.below(w * h) as usize; base.data[i] = if rng.below(2) == 0 { rng.next() & 0xff_ffff } else { base.data[i].wrapping_add(rng.below(14)) }; }
+            let origin = (owner_at.0 as f32 + rng.unit() * 0.4 - 0.2, owner_at.1 as f32 + rng.unit() * 0.4 - 0.2);
+            let clip = Rect::new(rng.below(8) as f32 - 3.0 + rng.unit(), rng.below(8) as f32 - 3.0, w as f32 - rng.below(12) as f32, h as f32 - rng.below(12) as f32);
+            let token = 1 + rng.below(3) as u8;
+            let (mut a, mut b) = (Canvas::new(w, h), Canvas::new(w, h));
+            a.data.copy_from_slice(&base.data);
+            b.data.copy_from_slice(&base.data);
+            let (mut ma, mut mb) = (Surface::default(), Surface::default());
+            assert!(ma.reset(&a) && mb.reset(&b));
+            let got = ma.put_warped(&mut a, &child, size, origin, clip, MARKER, 0, token, &m);
+            let want = mb.put_warped_reference(&mut b, &child, size, origin, clip, MARKER, 0, token, &m);
+            assert_eq!(got, want, "case {case}");
+            composed += usize::from(got.1);
+            assert_eq!(a.data, b.data, "case {case}: pixels");
+            assert_eq!(ma.ownership, mb.ownership, "case {case}: ownership");
+            assert_eq!(ma.written, mb.written, "case {case}: written rows");
+        }
+        assert!(composed > 150 && skipped < 20, "the cases must exercise the composition: {composed} composed, {skipped} skipped");
+    }
+
     /// `cargo test --profile ci -p rabbithole --bin rabbithole warp_timing -- --ignored --nocapture`:
     /// a rotated 600x400 child over a uniform matte, against the plain per-pixel rule.
     #[test]
@@ -1612,5 +1807,14 @@ mod tests {
         }
         let covered = dst.data.iter().zip(&start).filter(|(a, b)| a != b).count();
         println!("warp timing: {:.2} ns per matte pixel ({:.2} ns per composed pixel, {covered} composed)", best / f64::from(w * h), best / covered.max(1) as f64);
+        let mut reference = f64::MAX;
+        for _ in 0..5 {
+            dst.data.copy_from_slice(&start);
+            assert!(map.reset(&dst));
+            let t = std::time::Instant::now();
+            map.put_warped_reference(&mut dst, &child, (cw, ch), (0.0, 0.0), clip, MARKER, 0, 1, &m);
+            reference = reference.min(t.elapsed().as_nanos() as f64);
+        }
+        println!("warp timing reference: {:.2} ns per composed pixel", reference / covered.max(1) as f64);
     }
 }
