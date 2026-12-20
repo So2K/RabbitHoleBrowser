@@ -353,7 +353,7 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
     if let Some(v) = max.resolve_definite(own_cb) {
         return expand_tracks(list, Some(content(v, rows)), gap);
     }
-    let min = match (min.resolve_definite(own_cb), style.aspect_ratio, other_min.resolve_definite(other_cb)) {
+    let min = match (min.resolve_definite(own_cb), style.aspect_ratio(), other_min.resolve_definite(other_cb)) {
         (Some(v), _, _) => Some(content(v, rows)),
         (_, Some(r), Some(v)) if r > 0.0 => Some(if rows { content(v, false) / r } else { content(v, true) * r }),
         _ => None,
@@ -2234,7 +2234,7 @@ impl<'a> Layouter<'a> {
         let pct=|l:Length|matches!(l,Length::Percent(_)|Length::Calc(..)|Length::Math(_));
         // A preferred aspect ratio transfers a block size definite against
         // fixed rows (Grid2 §6.6 / CSS Sizing 4 §5).
-        let ratio_width=match (child.style.aspect_ratio,child.kind) {
+        let ratio_width=match (child.style.aspect_ratio(),child.kind) {
             (Some(r),k) if k!=BoxKind::Image&&r>0.&&child.style.width.is_auto()&&pct(child.style.height)=>bases.row_basis.and_then(|basis|resolve_size(child.style.height,Some(basis),bb,it.edges.pb_v)).map(|h|{
                 if bb {((h+it.edges.pb_v)*r-it.edges.pb_h).max(0.)} else {h*r}
             }),
@@ -2438,7 +2438,7 @@ impl<'a> Layouter<'a> {
         // (`normal` behaves as `start` when the block size is definite, as
         // it is for a stretched item: CSS Align 3 §6.1.)
         let normal_j = matches!(it.justify, ItemAlign::Normal | ItemAlign::Auto);
-        let ratio_w = match child.style.aspect_ratio {
+        let ratio_w = match child.style.aspect_ratio() {
             Some(r) if r > 0.0 && child.kind != BoxKind::Image && child.style.width.is_auto()
                 && !matches!(it.justify, ItemAlign::Stretch) => {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
@@ -2468,7 +2468,7 @@ impl<'a> Layouter<'a> {
         // automatic preferred size is eligible for stretch (§6.2).
         // `normal` behaves as `start` for an item whose aspect ratio
         // transfers a definite width (CSS Align 3 §6.1).
-        let ratio_sized = child.style.aspect_ratio.is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
+        let ratio_sized = child.style.aspect_ratio().is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom
@@ -2573,7 +2573,7 @@ impl<'a> Layouter<'a> {
     /// min/max-content probes before choosing the content width.
     pub(crate) fn fit_wrapped_row_subgrid_inline(&mut self, b: &mut LayoutBox, available: f32) -> Option<f32> {
         if b.formatting != crate::tree::Formatting::Grid || b.style.grid_lanes
-            || !b.style.width.is_auto() || b.style.aspect_ratio.is_some()
+            || !b.style.width.is_auto() || b.style.aspect_ratio().is_some()
             || subgrid::shared(b, false).is_some()
             || !subgrid::shared(b, true).is_some_and(|axis| axis.crossed_axes && axis.orthogonal_inline_fit)
         {

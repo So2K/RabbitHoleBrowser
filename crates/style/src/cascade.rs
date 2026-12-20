@@ -4345,7 +4345,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "object-fit" => to.object_fit = from.object_fit,
         "object-position" => to.object_position = from.object_position,
         "object-view-box" => to.object_view_box = from.object_view_box,
-        "aspect-ratio" => { to.aspect_ratio = from.aspect_ratio; to.aspect_ratio_auto = from.aspect_ratio_auto; }
+        "aspect-ratio" => { to.aspect_ratio_terms = from.aspect_ratio_terms; to.aspect_ratio_auto = from.aspect_ratio_auto; }
         "image-rendering" => to.image_rendering_pixelated = from.image_rendering_pixelated,
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
@@ -6554,6 +6554,14 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if wide_keyword(value).is_some() {
         return Some(recognizes_property(name));
+    }
+    if name == "border-image" || props::background::BORDER_IMAGE.contains(&name) {
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::background::border_image_fields(name, &values::components(value)).is_some());
+    }
+    if name == "aspect-ratio" {
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::misc::parse_ratio(&values::components(value)).is_some());
     }
     if let Some(group) = props::corners::shorthand(name) {
         return Some(crate::specified_math::pending_substitution(value)

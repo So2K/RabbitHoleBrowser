@@ -21,7 +21,7 @@ pub(super) struct OrdinaryItemMeasurement {
 pub(super) fn supports_ordinary_item(mut child:&LayoutBox)->bool {
     let wrapped=child.wm_wrapper;
     for _ in 0..128 {
-        if child.kind==BoxKind::Image||child.ratio_only||child.style.aspect_ratio.is_some_and(|ratio|ratio>0.&&ratio.is_finite()) {
+        if child.kind==BoxKind::Image||child.ratio_only||child.style.aspect_ratio().is_some_and(|ratio|ratio>0.&&ratio.is_finite()) {
             return false;
         }
         if wrapped {
@@ -191,7 +191,7 @@ mod tests {
         let style=Rc::new(rabbithole_style::ComputedStyle::initial());
         let mut ordinary=LayoutBox::new(BoxKind::Block,None,style.clone());assert!(supports_ordinary_item(&ordinary));
         ordinary.ratio_only=true;assert!(!supports_ordinary_item(&ordinary));ordinary.ratio_only=false;
-        let mut ratio=(*style).clone();ratio.aspect_ratio=Some(2.);ordinary.style=Rc::new(ratio);assert!(!supports_ordinary_item(&ordinary));
+        let mut ratio=(*style).clone();ratio.aspect_ratio_terms=Some((2.,1.));ordinary.style=Rc::new(ratio);assert!(!supports_ordinary_item(&ordinary));
         let image=LayoutBox::new(BoxKind::Image,None,style.clone());assert!(!supports_ordinary_item(&image));
         let mut wrapper=LayoutBox::new(BoxKind::Block,None,style);wrapper.wm_wrapper=true;wrapper.children.push(image);assert!(!supports_ordinary_item(&wrapper));
         with_item("","#probe{display:grid;grid-template-columns:subgrid}",|_,node,_|assert!(!supports_ordinary_item(node)));

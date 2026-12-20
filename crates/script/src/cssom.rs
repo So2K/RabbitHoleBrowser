@@ -9,6 +9,8 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
+mod border_image;
+use rabbithole_style::props::background::BORDER_IMAGE;
 pub(crate) mod corners;
 use rabbithole_style::props::corners as corner_groups;
 mod effects;
@@ -266,6 +268,8 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
 /// initial value of each (None: always written).
 fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
     Some(match name {
+        "border-image" => &[(BORDER_IMAGE[0], None), (BORDER_IMAGE[1], None), (BORDER_IMAGE[2], None),
+            (BORDER_IMAGE[3], None), (BORDER_IMAGE[4], None)],
         "flex" => &[("flex-grow", None), ("flex-shrink", None), ("flex-basis", None)],
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
@@ -277,7 +281,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker", "flex", "-webkit-text-stroke"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "flex", "-webkit-text-stroke", "border-image"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -529,6 +533,15 @@ fn specified_flex(name: &str, tokens: &[Token]) -> Option<String> {
 pub(crate) fn cssom_expand_place(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm,args,0)?;
     let value = arg_str(realm,args,1)?;
+    if name == "border-image" {
+        if args.len() == 6 {
+            let fields = (1..=5).map(|i| arg_str(realm, args, i)).collect::<JsResult<Vec<_>>>()?;
+            return Ok(Value::str(&border_image::combine(std::array::from_fn(|i| fields[i].as_str()))));
+        }
+        let Some(values) = border_image::expand(&rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
+        let items = BORDER_IMAGE.iter().zip(values).flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
+        return Ok(realm.new_array_value(items));
+    }
     if let Some(group) = corner_groups::shorthand(&name) {
         let Some(values) = corners::expand(group, &rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
         let items = values.into_iter().flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
@@ -713,6 +726,16 @@ impl DeclList {
                 return;
             }
         }
+        if name == "border-image" {
+            if let Some(values) = border_image::expand(&rabbithole_css::Tokenizer::tokenize(&value)) {
+                for (k, v) in BORDER_IMAGE.into_iter().zip(values) {
+                    if !important && self.direct(k).is_some_and(|(_, i)| i) { continue; }
+                    self.items.retain(|(n, _, _)| n != k);
+                    self.items.push((k.into(), v, important));
+                }
+                return;
+            }
+        }
         if name == "flex" {
             if let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
                 self.items.retain(|(n, _, _)| n != "flex" && !FLEX.contains(&n.as_str()));
@@ -884,7 +907,9 @@ impl DeclList {
             let first = values[0].0;
             return (css_wide(first) && values.iter().all(|(v,_)| *v == first)).then(|| (first.to_string(), important));
         }
-        let text = if prop == "list-style" {
+        let text = if prop == "border-image" {
+            border_image::combine(std::array::from_fn(|i| values[i].0))
+        } else if prop == "list-style" {
             generated::list_shorthand(values[0].0, values[1].0, values[2].0)
         } else if prop == "overflow" {
             if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
@@ -1302,6 +1327,8 @@ fn alpha_bit(name: &str) -> u8 {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
+        || border_image::handles(name)
+        || name == "aspect-ratio"
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || matches!(name, "d" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
         || rabbithole_style::cascade::svg_marker_property(name)
@@ -1482,6 +1509,19 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
+    }
+    if border_image::handles(name) { return border_image::specified(name, tokens); }
+    if name == "aspect-ratio" {
+        if let Some(k) = rabbithole_style::values::ident(tokens).filter(|k| css_wide(k)) { return Some(k); }
+        if rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
+        let ratio = rabbithole_style::props::misc::parse_ratio(&rabbithole_style::values::components(tokens))?;
+        let Some([n, d]) = ratio.terms else { return Some("auto".into()); };
+        let term = |c: &[Token]| {
+            if c.is_empty() { return "1".into(); }
+            rabbithole_style::specified_math::specified(name, c, &tokens_to_css)
+                .flatten().unwrap_or_else(|| tokens_to_css(c))
+        };
+        return Some(format!("{}{} / {}", if ratio.auto { "auto " } else { "" }, term(n), term(d)));
     }
     if let Some(group) = corner_groups::shorthand(name) {
         return corners::specified(group, tokens);
@@ -2841,10 +2881,9 @@ fn computed_length_css(l: &Length) -> String {
     }
 }
 
-/// A computed `mask-border-*` longhand.
-fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
+/// Computed values shared by the two nine-slice image grammars.
+fn border_image_field(bi: &rabbithole_style::BorderImage, prop: &str) -> String {
     use rabbithole_style::{BorderImageRepeat, BorderImageWidth};
-    let bi = &mb.image;
     let widths = |w: &[BorderImageWidth; 4]| quad(&w.iter().map(|w| match w {
         BorderImageWidth::Number(n) => images::number(*n),
         BorderImageWidth::Length(Length::Percent(p)) => format!("{}%", images::number(*p)),
@@ -2861,21 +2900,28 @@ fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
         BorderImageRepeat::Space => "space",
     };
     match prop {
-        "mask-border-source" => images::image(&bi.source),
-        "mask-border-slice" => {
+        "mask-border-source" | "border-image-source" => images::image(&bi.source),
+        "mask-border-slice" | "border-image-slice" => {
             let v = quad(&bi.slice.iter().map(|l| match l {
                 Length::Percent(p) => format!("{}%", images::number(*p)),
                 l => images::number(l.resolve_or_zero(0.0)),
             }).collect::<Vec<_>>());
             if bi.fill { format!("{v} fill") } else { v }
         }
-        "mask-border-width" => widths(&bi.width),
-        "mask-border-outset" => widths(&bi.outset),
-        "mask-border-repeat" => {
+        "mask-border-width" | "border-image-width" => widths(&bi.width),
+        "mask-border-outset" | "border-image-outset" => widths(&bi.outset),
+        "mask-border-repeat" | "border-image-repeat" => {
             if bi.repeat.0 == bi.repeat.1 { repeat(bi.repeat.0).into() } else { format!("{} {}", repeat(bi.repeat.0), repeat(bi.repeat.1)) }
         }
-        _ => if mb.luminance { "luminance".into() } else { "alpha".into() },
+        _ => String::new(),
     }
+}
+
+fn mask_border_css(mb: rabbithole_style::MaskBorder, prop: &str) -> String {
+    if prop == "mask-border-mode" {
+        return if mb.luminance { "luminance".into() } else { "alpha".into() };
+    }
+    border_image_field(&mb.image, prop)
 }
 
 fn quad(values: &[String]) -> String {
@@ -3576,6 +3622,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
             l => position_css(l),
         },
+        "aspect-ratio" => match s.aspect_ratio_terms {
+            None => "auto".into(),
+            Some((n, d)) => format!("{}{} / {}", if s.aspect_ratio_auto { "auto " } else { "" }, effects::num(n), effects::num(d)),
+        },
         "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
         "shape-margin" => position_css(&s.shape_margin),
@@ -3820,11 +3870,19 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 None => String::new(),
             }
         }
-        "border-image-source" => "none".into(),
-        "border-image-slice" => "100%".into(),
-        "border-image-width" => "1".into(),
-        "border-image-outset" => "0".into(),
-        "border-image-repeat" => "stretch".into(),
+        prop if border_image::handles(prop) => {
+            let initial;
+            let image = match s.border_image.as_deref() {
+                Some(v) => v,
+                None => { initial = rabbithole_style::BorderImage::default(); &initial }
+            };
+            if prop == "border-image" {
+                let values = BORDER_IMAGE.map(|k| border_image_field(image, k));
+                border_image::combine(values.each_ref().map(String::as_str))
+            } else {
+                border_image_field(image, prop)
+            }
+        }
         "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
             let value = s.svg_length(prop).or_else(|| rabbithole_style::SvgGeometry::default().get(prop)).unwrap_or(Length::Px(0.0));
             svg::geometry_css(s, value)

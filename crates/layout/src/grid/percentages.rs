@@ -161,11 +161,11 @@ mod tests {
 
     #[test]
     fn replaced_min_content_resolves_only_the_contributing_axis_against_zero() {
-        let mut style=sample_style();style.aspect_ratio=Some(2.);
+        let mut style=sample_style();style.aspect_ratio_terms=Some((2.,1.));
         normalize(&mut style,[AvailableSpace::Indefinite,AvailableSpace::Indefinite],AvailableSpace::Indefinite,GridAxis::Columns,OperationKind::IntrinsicMin,true);
         assert_eq!(style.width,Length::Px(11.));assert_eq!(style.max_width,Length::Px(40.));
         assert_eq!(style.height,Length::Auto);assert_eq!(style.max_height,Length::Auto);
-        assert_eq!(style.min_height,Length::Px(9.));assert_eq!(style.aspect_ratio,Some(2.));
+        assert_eq!(style.min_height,Length::Px(9.));assert_eq!(style.aspect_ratio(),Some(2.));
         let mut other=sample_style();
         normalize(&mut other,[AvailableSpace::Indefinite,AvailableSpace::Indefinite],AvailableSpace::Indefinite,GridAxis::Rows,OperationKind::IntrinsicMin,true);
         assert_eq!(other.height,Length::Px(0.));assert_eq!(other.max_height,Length::Px(0.));assert_eq!(other.width,Length::Auto);

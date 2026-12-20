@@ -932,11 +932,11 @@ impl<'a> Layouter<'a> {
             Axis::Row => (cbh, child_style.min_height, child_style.max_height),
             Axis::Column => (Some(cbw), child_style.min_width, child_style.max_width),
         };
-        let ratio = if child_style.aspect_ratio.is_none() && b.children[idx].kind != BoxKind::Image { None } else { item_ratio(&b.children[idx]) };
+        let ratio = if child_style.aspect_ratio().is_none() && b.children[idx].kind != BoxKind::Image { None } else { item_ratio(&b.children[idx]) };
         let is_replaced = b.children[idx].kind == BoxKind::Image;
         // The ratio relates content boxes for natural ratios and the
         // box-sizing boxes for `aspect-ratio`.
-        let ratio_border_box = bb && child_style.aspect_ratio.is_some() && !child_style.aspect_ratio_auto && item_ratio_is_css(&b.children[idx]);
+        let ratio_border_box = bb && child_style.aspect_ratio().is_some() && !child_style.aspect_ratio_auto && item_ratio_is_css(&b.children[idx]);
         let transfer = |cross: f32| -> Option<f32> {
             let r = ratio?;
             let main_per_cross = match axis {
@@ -1100,7 +1100,7 @@ impl<'a> Layouter<'a> {
             Axis::Row => (child.style.width, child.style.min_width, child.style.max_width),
             Axis::Column => (child.style.height, child.style.min_height, child.style.max_height),
         };
-        let unconstrain = child.kind != BoxKind::Image && !child.wm_wrapper && child.style.aspect_ratio.is_none()
+        let unconstrain = child.kind != BoxKind::Image && !child.wm_wrapper && child.style.aspect_ratio().is_none()
             && (size != Length::Auto || (min != Length::Auto && min != Length::Px(0.0)) || max != Length::Auto);
         // Measured with its stretched height when that can matter.
         let forced_h = if axis == Axis::Row && child.kind != BoxKind::Image { stretched_cross.filter(|_| may_use_definite_height(child)) } else { None };
@@ -1786,7 +1786,7 @@ fn may_use_definite_height(c: &LayoutBox) -> bool {
         _ => {}
     }
     let r = c.kind == BoxKind::Image
-        || c.style.aspect_ratio.is_some()
+        || c.style.aspect_ratio().is_some()
         // (A column-wrap container's width follows its height.)
         || (c.formatting == Formatting::Flex && is_multi_line(&c.style) && matches!(c.style.flex_direction, FlexDirection::Column | FlexDirection::ColumnReverse))
         || c.children.iter().any(|g| g.style.height.has_percent() || g.style.max_height.has_percent() || g.style.min_height.has_percent());
@@ -1806,7 +1806,7 @@ fn stretches_in_cross(c: &LayoutBox, container: &ComputedStyle) -> bool {
 /// The preferred aspect ratio (width / height) of a flex item: its
 /// `aspect-ratio`, else a replaced element's natural ratio.
 pub(crate) fn item_ratio(b: &LayoutBox) -> Option<f32> {
-    let css = b.style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
+    let css = b.style.aspect_ratio();
     if b.style.aspect_ratio_auto && b.kind == BoxKind::Image {
         return natural_ratio(b).or(css);
     }

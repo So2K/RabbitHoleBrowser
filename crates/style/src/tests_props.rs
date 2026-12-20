@@ -314,7 +314,7 @@ fn sizing_keywords_and_replaced() {
     assert!(is_stretch(s2.height) && is_stretch(s2.min_width));
     assert_eq!(s.object_fit, ObjectFit::Cover);
     assert_eq!(s.object_position, (Length::Percent(20.0), Length::Percent(100.0)));
-    assert!((s.aspect_ratio.unwrap() - 16.0 / 9.0).abs() < 1e-5);
+    assert!((s.aspect_ratio().unwrap() - 16.0 / 9.0).abs() < 1e-5);
     let s = one("inline-size: 50%; inset-inline: 1px 2px");
     assert_eq!(s.width, Length::Percent(50.0));
     assert_eq!((s.inset.left, s.inset.right), (Length::Px(1.0), Length::Px(2.0)));

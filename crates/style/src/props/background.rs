@@ -1057,6 +1057,16 @@ fn four<T: Copy>(v: &[T]) -> Option<[T; 4]> {
     })
 }
 
+fn slice_value(c: &[Token]) -> Option<Length> {
+    match c {
+        [Token::Number(n, _)] if *n >= 0.0 => Some(Length::Px(*n as f32)),
+        [Token::Percentage(p)] if *p >= 0.0 => Some(Length::Percent(*p)),
+        [Token::Function(_), ..] => values::number(c).map(|v| Length::Px(v.max(0.0)))
+            .or_else(|| values::calc_percentage(c).map(|p| Length::Percent((p as f32).max(0.0)))),
+        _ => None,
+    }
+}
+
 /// `border-image-slice`: [<number> | <percentage>]{1,4} && fill?
 fn parse_bi_slice(comps: &[&[Token]]) -> Option<([Length; 4], bool)> {
     let mut fill = false;
@@ -1070,11 +1080,7 @@ fn parse_bi_slice(comps: &[&[Token]]) -> Option<([Length; 4], bool)> {
             fill = true;
             continue;
         }
-        match c {
-            [Token::Number(n, _)] if *n >= 0.0 => vals.push(Length::Px(*n as f32)),
-            [Token::Percentage(p)] if *p >= 0.0 => vals.push(Length::Percent(*p)),
-            _ => return None,
-        }
+        vals.push(slice_value(c)?);
     }
     Some((four(&vals)?, fill))
 }
@@ -1085,19 +1091,18 @@ fn parse_bi_widths(comps: &[&[Token]], ctx: &LengthContext, outset: bool) -> Opt
     for c in comps {
         let v = if !outset && values::is_ident(c, "auto") {
             BorderImageWidth::Auto
-        } else if let [Token::Number(n, _)] = c {
-            if *n < 0.0 {
-                return None;
-            }
-            BorderImageWidth::Number(*n as f32)
+        } else if let Some(n) = values::number(c) {
+            if n < 0.0 && !matches!(c.first(), Some(Token::Function(_))) { return None; }
+            BorderImageWidth::Number(n.max(0.0))
         } else {
-            let l = super::len_no_auto(c, ctx)?;
-            if outset && matches!(l, Length::Percent(_)) {
-                return None;
-            }
-            if matches!(l, Length::Px(v) if v < 0.0) || matches!(l, Length::Percent(v) if v < 0.0) {
-                return None;
-            }
+            let calc = matches!(c.first(), Some(Token::Function(_)));
+            if outset && c.iter().any(|t| matches!(t, Token::Percentage(_))) { return None; }
+            let l = match super::len_no_auto(c, ctx)? {
+                Length::Px(v) if v < 0.0 && calc => Length::Px(0.0),
+                Length::Percent(v) if v < 0.0 && calc => Length::Percent(0.0),
+                Length::Px(v) | Length::Percent(v) if v < 0.0 => return None,
+                l => l,
+            };
             BorderImageWidth::Length(l)
         };
         vals.push(v);
@@ -1127,15 +1132,26 @@ fn parse_bi_repeat(comps: &[&[Token]]) -> Option<(BorderImageRepeat, BorderImage
 
 /// The `border-image` shorthand: <source> || <slice> [/ <width>? [/ <outset>]?]? || <repeat>.
 fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initial: BorderImage) -> Option<BorderImage> {
+    split_border_image(comps, current, ctx, initial).map(|(value, _)| value)
+}
+
+/// Token ranges for source, slice, width, outset and repeat. Share the
+/// grammar with CSSOM so specified units survive shorthand expansion.
+type ImageFields = [std::ops::Range<usize>; 5];
+
+fn split_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initial: BorderImage) -> Option<(BorderImage, ImageFields)> {
+    if comps.is_empty() { return None; }
+    let mut fields = ImageFields::default();
     let mut out = initial;
     let (mut seen_src, mut seen_slice, mut seen_repeat) = (false, false, false);
-    let is_slice_tok = |c: &[Token]| matches!(c, [Token::Number(..)] | [Token::Percentage(_)]) || values::is_ident(c, "fill");
+    let is_slice_tok = |c: &[Token]| values::is_ident(c, "fill") || slice_value(c).is_some();
     let is_repeat_tok = |c: &[Token]| matches!(values::ident(c).as_deref(), Some("stretch" | "repeat" | "round" | "space"));
     let mut i = 0;
     while i < comps.len() {
         let c = comps[i];
         if !seen_src {
             if let Some(img) = parse_image(c, current, ctx) {
+                fields[0] = i..i+1;
                 out.source = img;
                 seen_src = true;
                 i += 1;
@@ -1148,6 +1164,7 @@ fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initia
                 j += 1;
             }
             let (slice, fill) = parse_bi_slice(&comps[i..j])?;
+            fields[1] = i..j;
             out.slice = slice;
             out.fill = fill;
             seen_slice = true;
@@ -1161,6 +1178,7 @@ fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initia
                     j += 1;
                 }
                 if j > i {
+                    fields[2] = i..j;
                     out.width = parse_bi_widths(&comps[i..j], ctx, false)?;
                 }
                 i = j;
@@ -1173,6 +1191,7 @@ fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initia
                     if j == i {
                         return None;
                     }
+                    fields[3] = i..j;
                     out.outset = parse_bi_widths(&comps[i..j], ctx, true)?;
                     i = j;
                 } else if comps.get(i - 1).is_some_and(|c| matches!(c, [Token::Delim('/')])) {
@@ -1187,6 +1206,7 @@ fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initia
             if j < comps.len() && is_repeat_tok(comps[j]) {
                 j += 1;
             }
+            fields[4] = i..j;
             out.repeat = parse_bi_repeat(&comps[i..j])?;
             seen_repeat = true;
             i = j;
@@ -1194,7 +1214,30 @@ fn parse_border_image(comps: &[&[Token]], current: Color, ctx: &ApplyCtx, initia
         }
         return None;
     }
-    Some(out)
+    Some((out, fields))
+}
+
+pub const BORDER_IMAGE: [&str; 5] = [
+    "border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat",
+];
+
+pub fn border_image_fields(name: &str, comps: &[&[Token]]) -> Option<ImageFields> {
+    let ctx = ApplyCtx { len: values::calc_context(), pseudo: false, base: None, document_base: "", resolve: &|_, url| Some(url.into()) };
+    if name == "border-image" {
+        return split_border_image(comps, Color::BLACK, &ctx, BorderImage::default()).map(|(_, fields)| fields);
+    }
+    let i = BORDER_IMAGE.iter().position(|k| *k == name)?;
+    match name {
+        "border-image-source" if comps.len() == 1 => { parse_image(comps[0], Color::BLACK, &ctx)?; }
+        "border-image-slice" => { parse_bi_slice(comps)?; }
+        "border-image-width" => { parse_bi_widths(comps, &ctx, false)?; }
+        "border-image-outset" => { parse_bi_widths(comps, &ctx, true)?; }
+        "border-image-repeat" => { parse_bi_repeat(comps)?; }
+        _ => return None,
+    }
+    let mut fields = ImageFields::default();
+    fields[i] = 0..comps.len();
+    Some(fields)
 }
 
 fn apply_border_image(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) {

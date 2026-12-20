@@ -55,8 +55,8 @@ pub(crate) fn transposed_as(style: &ComputedStyle, mode: WritingMode) -> Compute
     s.max_height = style.max_width;
     // aspect-ratio is width / height: inverted in logical space, and a
     // definite logical height gives the logical width.
-    if let Some(r) = style.aspect_ratio.filter(|r| *r > 0.0) {
-        s.aspect_ratio = Some(1.0 / r);
+    if let Some(r) = style.aspect_ratio() {
+        s.aspect_ratio_terms = style.aspect_ratio_terms.map(|(w, h)| (h, w));
         if let (Length::Auto, Length::Px(h)) = (s.width, s.height) {
             s.width = Length::Px(h / r);
         }
