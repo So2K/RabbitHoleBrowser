@@ -555,3 +555,17 @@ fn snap_after_layout_notifies_on_a_forced_read_or_a_normal_update() {
         assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.length].join()"), "'110,0'");
     }
 }
+
+#[test]
+fn skipped_contents_keep_the_saved_offset_until_they_are_shown_again() {
+    let (e, mut page) = load(true, EVENT_PORTS);
+    e.eval_in_page(&mut page, "a.scrollTop=100");
+    e.tick(&mut page);
+    e.eval_in_page(&mut page, "log=[];a.style.contentVisibility='hidden'");
+    e.tick(&mut page);
+    e.tick(&mut page);
+    e.eval_in_page(&mut page, "a.style.contentVisibility='visible'");
+    e.tick(&mut page);
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "a.scrollTop"), "100");
+}

@@ -1031,6 +1031,11 @@ impl Engine {
             if !b.scroll_container || b.pseudo.is_some() {
                 return;
             }
+            // Skipped contents have no scrolling area: the clamp to zero is
+            // only temporary and the saved offset returns with the contents.
+            if b.style.content_visibility_hidden {
+                return;
+            }
             let Some(node) = b.node else { return };
             let Some(offset) = scroll_offsets.get_mut(&node) else { return };
             if *offset != b.scroll_offset {
