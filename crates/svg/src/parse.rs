@@ -841,11 +841,11 @@ impl<'a> Builder<'a> {
             }
             "image" => {
                 let href = self.href(n)?;
-                let image = decode_data_url(&href)?;
                 let x = self.geo(n, "x", vw).unwrap_or(0.0);
                 let y = self.geo(n, "y", vh).unwrap_or(0.0);
-                let w = self.size(n, "width", vw, image.natural_width as f32);
-                let h = self.size(n, "height", vh, image.natural_height as f32);
+                let width = self.geo(n, "width", vw);
+                let height = self.geo(n, "height", vh);
+                let (image, (w, h)) = decode_data_image(&href, width, height)?;
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }
@@ -1270,7 +1270,6 @@ pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<PathSeg> {
     ]
 }
 
-/// Decode a `data:` URL image (base64 or percent-encoded).
 /// The media type and bytes of a `data:` URL.
 pub(crate) fn data_url_bytes(href: &str) -> Option<(String, Vec<u8>)> {
     let rest = href.strip_prefix("data:")?;
@@ -1281,20 +1280,49 @@ pub(crate) fn data_url_bytes(href: &str) -> Option<(String, Vec<u8>)> {
     Some((meta, bytes))
 }
 
-fn decode_data_url(href: &str) -> Option<Image> {
-    let rest = href.strip_prefix("data:")?;
-    let comma = rest.find(',')?;
-    let meta = &rest[..comma];
-    let data = &rest[comma + 1..];
-    let bytes = if meta.to_ascii_lowercase().contains(";base64") {
-        base64_decode(data)?
-    } else {
-        percent_decode(data)
+/// Measure a data image when the outer SVG has no current raster (for
+/// example a zero-height viewport). Only read the source geometry: no
+/// image pixels, child SVG drawings or external resources are requested.
+pub fn data_image_size(doc: &Document, node: NodeId, style: &rabbithole_style::ComputedStyle,
+    viewport: Option<(f32, f32)>) -> Option<(f32, f32)>
+{
+    let href = attr_ci(doc, node, "href").or_else(|| attr_ci(doc, node, "xlink:href"))?.trim();
+    let dimension = |name, base| {
+        if let Some(length) = style.svg_length(name) {
+            return style.resolve_svg_length(length, base);
+        }
+        let length = parse_length(attr_ci(doc, node, name)?)?;
+        Some(match length { Length::Px(px) => px, Length::Percent(_) => length.resolve(base?) })
     };
-    if meta.to_ascii_lowercase().contains("svg") {
-        return svg_data_image(&bytes);
+    let width = dimension("width", viewport.map(|v| v.0));
+    let height = dimension("height", viewport.map(|v| v.1));
+    if width.is_some() && height.is_some() { return None; }
+    let (meta, data) = data_url_bytes(href)?;
+    let intrinsic = if meta.contains("svg") {
+        let (svg, root) = crate::read_document(&String::from_utf8_lossy(&data))?;
+        let view = Viewport::read(&svg, root);
+        let (iw, ih) = view.intrinsic();
+        (iw, ih, view.nonempty_viewbox())
+    } else {
+        let (w, h) = Image::encoded_size(&data)?;
+        (Some(w as f32), Some(h as f32), None)
+    };
+    Some(crate::resolved_size(intrinsic, width, height))
+}
+
+fn decode_data_url(href: &str) -> Option<Image> {
+    decode_data_image(href, None, None).map(|p| p.0)
+}
+
+fn decode_data_image(href: &str, width: Option<f32>, height: Option<f32>) -> Option<(Image, (f32, f32))> {
+    let (meta, bytes) = data_url_bytes(href)?;
+    if meta.contains("svg") {
+        return svg_data_image(&bytes, width, height);
     }
-    Image::decode(&bytes)
+    let image = Image::decode(&bytes)?;
+    let (iw, ih) = image.natural_size();
+    let size = crate::resolved_size((Some(iw), Some(ih), None), width, height);
+    Some((image, size))
 }
 
 rabbithole_tls::thread_local! {
@@ -1304,24 +1332,36 @@ rabbithole_tls::thread_local! {
 
 /// An SVG document used as an `<image>`: rasterized at its natural size
 /// (×2), which the element's preserveAspectRatio then fits.
-fn svg_data_image(bytes: &[u8]) -> Option<Image> {
+fn svg_data_image(bytes: &[u8], width: Option<f32>, height: Option<f32>) -> Option<(Image, (f32, f32))> {
     let depth = SVG_IMAGE_DEPTH.with(|d| d.get());
     if depth > 4 {
         return None;
     }
     SVG_IMAGE_DEPTH.with(|d| d.set(depth + 1));
     let out = (|| {
-        let tree = crate::SvgTree::parse(&String::from_utf8_lossy(bytes))?;
+        let (doc, root) = crate::read_document(&String::from_utf8_lossy(bytes))?;
+        let view = Viewport::read(&doc, root);
+        let (iw, ih) = view.intrinsic();
+        let size = crate::resolved_size((iw, ih, view.nonempty_viewbox()), width, height);
+        let mut tree = crate::SvgTree::from_dom_in(&doc, root, &|_, _| None, size)?;
+        tree.built.background = root_background(&doc, root);
         let (w, h) = tree.resolve_size(None, None);
         if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
             return None;
         }
-        let (pw, ph) = ((w * 2.0).round().clamp(1.0, 2048.0) as u32, (h * 2.0).round().clamp(1.0, 2048.0) as u32);
+        // Without a ratio, do layout in the concrete viewport. Stretching
+        // a 300x150 fallback would also stretch absolute user-space lengths.
+        let no_ratio = tree.viewport_dependent();
+        let (vw, vh) = if no_ratio { size } else { (w, h) };
+        if !vw.is_finite() || !vh.is_finite() { return None; }
+        // Retain the natural raster budget and both independent caps.
+        let axis = |n: f32| (n * 2.0).round().clamp(1.0, 2048.0) as u32;
+        let (pw, ph) = (axis(w.min(vw)), axis(h.min(vh)));
         let fonts = rabbithole_gfx::FontContext::new();
-        // The width can be rounded up or limited independently of
-        // height. Keep both caps when creating the raster surfaces.
-        Some(tree.rasterize_viewport_px(&fonts, w, h, pw, ph)
-            .with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+        let mut image = tree.rasterize_viewport_px(&fonts, vw, vh, pw, ph)
+            .with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32);
+        image.no_ratio = no_ratio;
+        Some((image, size))
     })();
     SVG_IMAGE_DEPTH.with(|d| d.set(depth));
     out

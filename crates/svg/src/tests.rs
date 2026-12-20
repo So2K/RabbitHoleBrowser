@@ -1204,3 +1204,25 @@ fn nested_svg_caps_both_raster_axes_without_changing_the_fitted_ratio() {
     assert!(alpha(45) > 200 && alpha(54) > 200);
     assert!(alpha(43) == 0 && alpha(56) == 0);
 }
+
+#[test]
+fn svg_image_auto_size_uses_intrinsic_ratio_and_preserves_a_missing_ratio() {
+    fn size(source: &str, attributes: &str) -> (f32, f32) {
+        let xml = format!(r#"<svg width="300" height="180"><image {attributes}
+             href="data:image/svg+xml,%3Csvg {source}/%3E"/></svg>"#);
+        let svg = SvgTree::parse(&xml).unwrap();
+        svg.built.nodes.iter().find_map(|node| match &node.kind {
+            crate::parse::Kind::Image { rect, .. } => Some((rect.w, rect.h)),
+            _ => None,
+        }).unwrap()
+    }
+    for source in ["width='80' height='40'", "viewBox='0 0 120 60'"] {
+        assert_eq!(size(source, "height='30'"), (60.0, 30.0));
+        assert_eq!(size(source, "width='48'"), (48.0, 24.0));
+        assert_eq!(size(source, "width='0' height='30'"), (0.0, 30.0));
+        assert_eq!(size(source, "width='20' height='24'"), (20.0, 24.0));
+    }
+    assert_eq!(size("", "height='30'"), (300.0, 30.0));
+    assert_eq!(size("", "width='48'"), (48.0, 150.0));
+    assert_eq!(size("width='40' viewBox='0 0 120 60'", ""), (40.0, 20.0));
+}

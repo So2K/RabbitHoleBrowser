@@ -15,7 +15,7 @@ mod measure;
 mod paint;
 mod parse;
 mod style;
-pub use parse::element_viewport;
+pub use parse::{data_image_size, element_viewport};
 pub use style::tokens_to_string;
 mod text;
 mod units;
@@ -81,6 +81,47 @@ fn media_fragment(built: &parse::Built, spec: &str) -> Option<Rect> {
     (r.w > 0.0 && r.h > 0.0).then_some(r)
 }
 
+fn read_document(xml: &str) -> Option<(Document, NodeId)> {
+    // Drop the XML prolog / DOCTYPE; the HTML parser treats the rest as
+    // foreign content once the <svg> element starts.
+    let start = xml.find("<svg").or_else(|| xml.find("<SVG"))?;
+    let body = &xml[start..];
+    let doc = rabbithole_html::parse(&format!("<!doctype html><html><body>{body}</body></html>"));
+    let root = doc.find_element("svg")?;
+    Some((doc, root))
+}
+
+/// The used size of a replaced image. A fallback size alone does not
+/// supply an intrinsic ratio when only one CSS dimension is definite.
+fn resolved_size((iw, ih, vb): (Option<f32>, Option<f32>, Option<ViewBox>),
+    width: Option<f32>, height: Option<f32>) -> (f32, f32)
+{
+    let ratio = match (iw, ih) {
+        (Some(w), Some(h)) if h > 0.0 => Some(w / h),
+        _ => vb.map(|v| v.w / v.h),
+    };
+    match (width, height) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, match ratio {
+            Some(r) if r > 0.0 => w / r,
+            _ => ih.unwrap_or(150.0),
+        }),
+        (None, Some(h)) => (match ratio {
+            Some(r) => h * r,
+            None => iw.unwrap_or(300.0),
+        }, h),
+        (None, None) => match (iw, ih) {
+            (Some(w), Some(h)) => (w, h),
+            (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(150.0)),
+            (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(300.0), h),
+            (None, None) => match ratio {
+                Some(r) if r > 0.0 => (300.0, 300.0 / r),
+                _ => (300.0, 150.0),
+            },
+        },
+    }
+}
+
 /// A parsed, renderable SVG document.
 pub struct SvgTree {
     built: Built,
@@ -117,12 +158,7 @@ impl SvgTree {
     }
 
     pub fn parse_view_with_resources(xml: &str, viewport: Option<(f32, f32)>, fragment: Option<&str>, resources: Option<&dyn FilterResources>) -> Option<SvgTree> {
-        // Drop the XML prolog / DOCTYPE; the HTML parser treats the rest as
-        // foreign content once the <svg> element starts.
-        let start = xml.find("<svg").or_else(|| xml.find("<SVG"))?;
-        let body = &xml[start..];
-        let doc = rabbithole_html::parse(&format!("<!doctype html><html><body>{body}</body></html>"));
-        let root = doc.find_element("svg")?;
+        let (doc, root) = read_document(xml)?;
         // `#id` of a <view>, `#svgView(...)` or a media fragment
         // `#xywh=...` (other `&` parts, such as `t=`, are ignored).
         let fragment = fragment.map(percent_decode).filter(|f| !f.is_empty());
@@ -232,31 +268,14 @@ impl SvgTree {
     /// Size to use when laid out with the given available dimensions (CSS
     /// replaced-element sizing using the intrinsic ratio from `viewBox`).
     pub fn resolve_size(&self, width: Option<f32>, height: Option<f32>) -> (f32, f32) {
-        let (iw, ih, vb) = self.intrinsic_size();
-        let ratio = match (iw, ih) {
-            (Some(w), Some(h)) if h > 0.0 => Some(w / h),
-            _ => vb.map(|v| v.w / v.h),
-        };
-        match (width, height) {
-            (Some(w), Some(h)) => (w, h),
-            (Some(w), None) => (w, match ratio {
-                Some(r) if r > 0.0 => w / r,
-                _ => ih.unwrap_or(150.0),
-            }),
-            (None, Some(h)) => (match ratio {
-                Some(r) => h * r,
-                None => iw.unwrap_or(300.0),
-            }, h),
-            (None, None) => match (iw, ih) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => (w, ratio.map(|r| w / r).unwrap_or(150.0)),
-                (None, Some(h)) => (ratio.map(|r| h * r).unwrap_or(300.0), h),
-                (None, None) => match ratio {
-                    Some(r) if r > 0.0 => (300.0, 300.0 / r),
-                    _ => (300.0, 150.0),
-                },
-            },
-        }
+        resolved_size(self.intrinsic_size(), width, height)
+    }
+
+    /// The used geometry of an inline image already decoded for paint.
+    pub fn image_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        let n = self.built.nodes.iter().find(|n| n.dom == Some(node))?;
+        let parse::Kind::Image { rect, .. } = &n.kind else { return None };
+        Some((rect.w, rect.h))
     }
 
     /// Number of renderable nodes (diagnostics).
