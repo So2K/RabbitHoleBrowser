@@ -1240,6 +1240,39 @@ fn mattes_at_the_viewport_edges_and_partly_scrolled_out_line_up_with_the_paint()
 }
 
 #[test]
+fn analytic_mattes_equal_the_rastered_ones_for_full_cover_overlays() {
+    let overlays = [
+        "background:rgba(0,0,0,.2)",
+        "background:rgba(255,255,255,.55)",
+        "background:rgba(12,200,99,.37)",
+        "background:rgba(250,30,10,.9)",
+        "background:rgba(3,4,5,.013)",
+        "background:#336699",
+        "background:rgba(0,0,0,0)",
+    ];
+    for (n, overlay) in overlays.iter().enumerate() {
+        for fixed in [false, true] {
+            let kind = if fixed { "fixed" } else { "absolute" };
+            // Two stacked layers, one of them covering more than the viewport.
+            let body = format!(r#"<main style="height:3000px"></main>
+                <iframe style="position:absolute;left:33px;top:40px" src="https://child.test/a"></iframe>
+                <div style="position:{kind};left:0;top:0;width:420px;height:260px;{overlay};pointer-events:none"></div>
+                <div style="position:{kind};left:-5px;top:-5px;width:500px;height:300px;background:rgba(40,0,90,.21);pointer-events:none"></div>"#);
+            let (owner, mut page, _) = matte_page(VIEW, &body);
+            for (scale, scroll) in [(1., (0., 0.)), (1., (0., 12.5)), (2., (0., 0.)), (1.5, (0., 9.25)), (2., (0., 33.3))] {
+                owner.set_page_scroll(&mut page, 0., scroll.1);
+                owner.flush_display_list(&mut page);
+                let dev = ((420. * scale) as u32, (260. * scale) as u32);
+                let fast = page.remote_frame_mattes(scale, scroll, dev);
+                let raster = page.remote_frame_mattes_raster(scale, scroll, dev);
+                assert_eq!(fast, raster, "overlay {n} {kind} scale {scale} scroll {scroll:?}");
+                if !fixed && scroll.1 == 0. && n != 6 { assert_eq!(fast.len(), 1); }
+            }
+        }
+    }
+}
+
+#[test]
 fn matte_cost_with_and_without_an_overlay() {
     use std::time::Instant;
     let big = Viewport { width: 1280., height: 800. };
@@ -1262,6 +1295,10 @@ fn matte_cost_with_and_without_an_overlay() {
             let t = Instant::now();
             for k in 0..5 { page.remote_frame_mattes(scale, (0., 0.25 * (k + 1) as f32), dev); }
             eprintln!("matte cost {name} scale {scale}: uncached mean of 5 {:?}", t.elapsed() / 5);
+            // Whole device pixel scrolls: the painted frame stays on the pixel grid.
+            let t = Instant::now();
+            for k in 0..5 { page.remote_frame_mattes(scale, (0., (k + 1) as f32), dev); }
+            eprintln!("matte cost {name} scale {scale}: uncached whole-pixel-scroll mean of 5 {:?}", t.elapsed() / 5);
             assert_eq!(first.len(), if name == "overlay" { 6 } else { 0 });
         }
     }

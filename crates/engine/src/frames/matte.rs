@@ -43,7 +43,7 @@ struct Cand {
 }
 
 /// A scope of the list that can change what a frame inside it shows.
-struct Scope { start: usize, altering: bool }
+struct Scope { start: usize, altering: bool, id: u32 }
 
 #[derive(Default)]
 struct Walk {
@@ -61,6 +61,17 @@ struct Walk {
     covered: Vec<bool>,
     /// A picture that can change behind an unchanged list was seen.
     animated: bool,
+    next_scope: u32,
+    /// Non-translation transforms currently open.
+    skewed: usize,
+    /// Per candidate: the ids of the scopes enclosing its placeholder.
+    stack: Vec<Vec<u32>>,
+    /// Per candidate: only plain opaque-coverage rects drew over it so far.
+    plain: Vec<bool>,
+    /// Per candidate: those rects (device px) and colours, in paint order.
+    rects: Vec<Vec<(Rect, rabbithole_gfx::Color)>>,
+    /// Per candidate: where the placeholder is painted (device px), when it can be known.
+    placed: Vec<Option<Rect>>,
 }
 
 impl Walk {
@@ -74,15 +85,30 @@ impl Walk {
     }
 
     /// Something is drawn in `bounds` (None: anywhere) after the frames seen so far.
-    fn draws(&mut self, cands: &[Cand], bounds: Option<Rect>) {
+    /// `plain`: the item is a square cornered `Rect` of that colour, which a
+    /// frame fully under it can compose analytically.
+    fn draws(&mut self, cands: &[Cand], bounds: Option<Rect>, plain: Option<rabbithole_gfx::Color>) {
         let area = match bounds { Some(b) if self.unknown == 0 => Some(self.device(b)), _ => None };
-        for &c in &self.seen {
-            if self.covered[c] { continue; }
-            if area.is_none_or(|a| !a.intersect(&cands[c].clip).is_empty()) { self.covered[c] = true; }
+        for i in 0..self.seen.len() {
+            let c = self.seen[i];
+            if area.is_some_and(|a| a.intersect(&cands[c].clip).is_empty()) { continue; }
+            self.covered[c] = true;
+            // The item is drawn inside scopes that also enclose the frame (so
+            // they cannot cut it inside the frame's clip) and under plain translations.
+            let ids = &self.stack[c];
+            let simple = self.unknown == 0 && self.skewed == 0 && self.scopes.len() <= ids.len()
+                && self.scopes.iter().zip(ids).all(|(s, &id)| s.id == id);
+            match (plain, area) {
+                (Some(color), Some(a)) if simple => { if color.a > 0 { self.rects[c].push((a, color)); } }
+                _ => self.plain[c] = false,
+            }
         }
     }
 
-    fn open(&mut self, altering: bool) { self.scopes.push(Scope { start: self.seen.len(), altering }); }
+    fn open(&mut self, altering: bool) {
+        self.next_scope += 1;
+        self.scopes.push(Scope { start: self.seen.len(), altering, id: self.next_scope });
+    }
 
     fn close(&mut self, altering: bool) {
         let Some(scope) = self.scopes.pop() else { return };
@@ -101,10 +127,16 @@ impl Walk {
                 D::PushTransform(m) => {
                     self.transforms.push(*m);
                     let translation = m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0;
+                    if !translation { self.skewed += 1; }
                     self.open(!translation);
                 }
                 D::PopClip => self.close(false),
-                D::PopTransform => { self.transforms.pop(); self.close(false); }
+                D::PopTransform => {
+                    if let Some(m) = self.transforms.pop() {
+                        if !(m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0) { self.skewed = self.skewed.saturating_sub(1); }
+                    }
+                    self.close(false);
+                }
                 D::PopLayer(opacity) => self.close(*opacity < 1.0),
                 // Masks and blend modes alter the layer they belong to.
                 D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_) => {
@@ -113,13 +145,13 @@ impl Walk {
                 D::PushFixed => self.fixed = true,
                 D::PopFixed => self.fixed = false,
                 D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => {
-                    self.draws(cands, rabbithole_layout::display_item_bounds(item));
+                    self.draws(cands, rabbithole_layout::display_item_bounds(item), None);
                     self.open(true);
                     self.walk(cands, items);
                     self.close(true);
                 }
                 D::Transform3d(group) => {
-                    self.draws(cands, None);
+                    self.draws(cands, None, None);
                     self.unknown += 1;
                     self.open(true);
                     self.walk(cands, &group.items);
@@ -128,18 +160,29 @@ impl Walk {
                 }
                 D::Image { image, .. } | D::ImageTiled { image, .. } if image.is_animated() || image.video_frame => {
                     self.animated = true;
-                    self.draws(cands, rabbithole_layout::display_item_bounds(item));
+                    self.draws(cands, rabbithole_layout::display_item_bounds(item), None);
                 }
-                D::Image { image, opacity, .. } if cands.iter().any(|c| Arc::ptr_eq(&c.image, image)) => {
+                D::Rect { rect, color, radius } if *radius <= 0.5 => self.draws(cands, Some(*rect), Some(*color)),
+                D::Image { image, opacity, rect, .. } if cands.iter().any(|c| Arc::ptr_eq(&c.image, image)) => {
                     let c = cands.iter().position(|c| Arc::ptr_eq(&c.image, image)).unwrap();
                     self.found[c] = true;
+                    self.stack[c] = self.scopes.iter().map(|s| s.id).collect();
+                    // Painted unscaled-grid snapped at scale 1, as it is, fractional otherwise.
+                    self.placed[c] = (self.unknown == 0 && self.skewed == 0).then(|| {
+                        let r = self.device(*rect);
+                        if self.scale == 1.0 {
+                            let (x0, y0, x1, y1) = (r.x + 0.5, r.y + 0.5, r.right() + 0.5, r.bottom() + 0.5);
+                            let (x0, y0, x1, y1) = (x0.floor(), y0.floor(), x1.floor(), y1.floor());
+                            Rect::new(x0, y0, x1 - x0, y1 - y0)
+                        } else { r }
+                    });
                     if *opacity < 1.0 { self.altered[c] = true; }
                     self.seen.push(c);
                 }
                 other => {
                     if let Some(bounds) = rabbithole_layout::display_item_bounds(other) {
                         // Scope openers have bounds too but draw nothing themselves.
-                        self.draws(cands, Some(bounds));
+                        self.draws(cands, Some(bounds), None);
                     }
                 }
             }
@@ -157,6 +200,50 @@ fn swap(items: &mut [DisplayItem], target: &Arc<Image>, with: &Arc<Image>) {
             _ => {}
         }
     }
+}
+
+/// `(pixel, tint, channels differ)` of the matte for the owner's pixel painted
+/// with the frame black (`b`) and white (`wh`).
+fn matte_pixel(b: u32, wh: u32) -> (u32, u32, bool) {
+    let t = [16u32, 8, 0].map(|s| ((wh >> s) & 255).saturating_sub((b >> s) & 255));
+    let mean = (t[0] + t[1] + t[2] + 1) / 3;
+    ((mean << 24) | (b & 0x00ff_ffff), (t[0] << 16) | (t[1] << 8) | t[2], t.iter().max().unwrap() - t.iter().min().unwrap() > 2)
+}
+
+/// The canvas' blend of `src` with 8-bit `alpha` over an opaque pixel
+/// (rabbithole_gfx's `blend`, which a fully covered pixel of `fill_rect` uses).
+fn blend(dst: u32, src: rabbithole_gfx::Color, alpha: u32) -> u32 {
+    if alpha >= 255 { return src.to_u32(); }
+    if alpha == 0 { return dst; }
+    let inv = 255 - alpha;
+    let ch = |s: u32, d: u32| (s * alpha + d * inv + 127) / 255;
+    (ch(src.r as u32, (dst >> 16) & 255) << 16) | (ch(src.g as u32, (dst >> 8) & 255) << 8) | ch(src.b as u32, dst & 255)
+}
+
+/// When the rects drawn over a frame each cover its whole region (with a
+/// pixel to spare, so that snapping and coverage cannot reach a pixel of it),
+/// every pixel of the matte is the same: the rects composed over black and
+/// over white, in paint order, with the canvas' own 8-bit arithmetic. The
+/// region must also be the clip exactly, and lie inside the painted
+/// placeholder, so that no pixel of it is partly covered.
+fn uniform_matte(rects: &[(Rect, rabbithole_gfx::Color)], clip: Rect, placed: Option<Rect>, (x0, y0, x1, y1): (i32, i32, i32, i32), viewport: (u32, u32)) -> Option<(u32, u32)> {
+    let whole = |a: f32, b: i32| (a - b as f32).abs() < 1e-3;
+    if !(whole(clip.x, x0) && whole(clip.y, y0) && whole(clip.right(), x1) && whole(clip.bottom(), y1)) { return None; }
+    let (x0, y0, x1, y1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+    // The painted placeholder must cover every pixel of the region fully.
+    let p = placed?;
+    if !(p.x <= x0 && p.y <= y0 && p.right() >= x1 && p.bottom() >= y1) { return None; }
+    let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
+    for (r, _) in rects {
+        // A side at the viewport edge only has to reach it.
+        let left = r.x <= x0 - 1.0 || (x0 <= 0.0 && r.x <= 0.0);
+        let top = r.y <= y0 - 1.0 || (y0 <= 0.0 && r.y <= 0.0);
+        let right = r.right() >= x1 + 1.0 || (x1 >= vw && r.right() >= x1);
+        let bottom = r.bottom() >= y1 + 1.0 || (y1 >= vh && r.bottom() >= y1);
+        if !(left && top && right && bottom) { return None; }
+    }
+    let over = |start: u32| rects.iter().fold(start, |v, (_, c)| blend(v, *c, c.a as u32));
+    Some((over(0), over(0x00ff_ffff)))
 }
 
 fn invert(m: Matrix) -> Option<Matrix> {
@@ -199,7 +286,7 @@ impl Page {
         Some(Rect::new((rect.x - dx) * scale, (rect.y - dy) * scale, rect.w * scale, rect.h * scale)).filter(|r| !r.is_empty())
     }
 
-    pub(super) fn compute_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
+    pub(super) fn compute_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32), analytic: bool) -> Vec<RemoteMatte> {
         if viewport_dev.0 == 0 || viewport_dev.1 == 0 || !scale.is_finite() || scale <= 0.0
             || !self.frames.children.iter().any(|f| wanted(f) && self.doc.is_connected(f.node)) {
             return Vec::new();
@@ -208,17 +295,18 @@ impl Page {
             list: (self.incr.generation(), self.incr.stats.paint_only_patches),
             scale: scale.to_bits(), scroll: (scroll.0.to_bits(), scroll.1.to_bits()), viewport: viewport_dev,
         };
+        if !analytic { return self.build_frame_mattes(scale, scroll, viewport_dev, false).0; }
         if let Some(cache) = self.frames.matte_cache.as_ref().filter(|c| c.key == key) {
             return cache.mattes.clone();
         }
         self.frames.matte_cache = None;
-        let (mattes, cacheable) = self.build_frame_mattes(scale, scroll, viewport_dev);
+        let (mattes, cacheable) = self.build_frame_mattes(scale, scroll, viewport_dev, true);
         if cacheable { self.frames.matte_cache = Some(MatteCache { key, mattes: mattes.clone() }); }
         mattes
     }
 
     /// The mattes, and whether they stay valid while the display list does not change.
-    fn build_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> (Vec<RemoteMatte>, bool) {
+    fn build_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32), analytic: bool) -> (Vec<RemoteMatte>, bool) {
         let none = (Vec::new(), true);
         let view = Rect::new(0.0, 0.0, viewport_dev.0 as f32, viewport_dev.1 as f32);
         let layers = self.remote_frame_layers();
@@ -237,7 +325,7 @@ impl Page {
         }
         if cands.is_empty() { return none; }
 
-        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], ..Walk::default() };
+        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], ..Walk::default() };
         walk.walk(&cands, &self.display_list.items);
 
         // Owner elements above the frame that receive pointer events.
@@ -269,18 +357,25 @@ impl Page {
             if x1 <= x0 || y1 <= y0 { continue; }
             let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
             let region = Rect::new(x0 as f32, y0 as f32, w as f32, h as f32);
-            let black = self.raster_region(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background);
-            let white = self.raster_region(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background);
-            let mut pixels = Vec::with_capacity((w * h) as usize);
-            let mut tint: Vec<u32> = Vec::new();
-            let mut tinted = false;
-            for (&b, &wh) in black.iter().zip(&white) {
-                let t = [16u32, 8, 0].map(|s| ((wh >> s) & 255).saturating_sub((b >> s) & 255));
-                let mean = (t[0] + t[1] + t[2] + 1) / 3;
-                if t.iter().max().unwrap() - t.iter().min().unwrap() > 2 { tinted = true; }
-                pixels.push((mean << 24) | (b & 0x00ff_ffff));
-                tint.push((t[0] << 16) | (t[1] << 8) | t[2]);
-            }
+            let uniform = if analytic && !walk.altered[k] && walk.plain[k] { uniform_matte(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev) } else { None };
+            let n = (w * h) as usize;
+            let (pixels, tint, tinted): (Vec<u32>, Vec<u32>, bool) = if let Some((black, white)) = uniform {
+                let (p, t, tinted) = matte_pixel(black, white);
+                (vec![p; n], if tinted { vec![t; n] } else { Vec::new() }, tinted)
+            } else {
+                let black = self.raster_region(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background);
+                let white = self.raster_region(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background);
+                let mut pixels = Vec::with_capacity(n);
+                let mut tint: Vec<u32> = Vec::with_capacity(n);
+                let mut tinted = false;
+                for (&b, &wh) in black.iter().zip(&white) {
+                    let (p, t, d) = matte_pixel(b, wh);
+                    tinted |= d;
+                    pixels.push(p);
+                    tint.push(t);
+                }
+                (pixels, tint, tinted)
+            };
             // The frame shows exactly as painted: the plain marker rule serves it.
             let trivial = pixels.iter().all(|&p| p == 0xff00_0000);
             let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));

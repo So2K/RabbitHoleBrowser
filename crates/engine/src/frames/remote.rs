@@ -700,7 +700,14 @@ impl Page {
     /// the owner paints over (or groups, clips or blends) get one; a frame
     /// whose marker is intact needs none. See [`RemoteMatte`].
     pub fn remote_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
-        self.compute_frame_mattes(scale, scroll, viewport_dev)
+        self.compute_frame_mattes(scale, scroll, viewport_dev, true)
+    }
+
+    /// [`Page::remote_frame_mattes`] always rastered (no analytic shortcut, no
+    /// cache): the reference the shortcut is tested against.
+    #[doc(hidden)]
+    pub fn remote_frame_mattes_raster(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
+        self.compute_frame_mattes(scale, scroll, viewport_dev, false)
     }
 
     fn collect_root_frames(&self, compositor: bool) -> Vec<RemoteFrame> {
