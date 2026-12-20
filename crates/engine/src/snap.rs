@@ -39,6 +39,14 @@ impl AreaAxis {
     fn touches(self, start: f32, size: f32) -> bool {
         self.hi >= start && self.lo <= start + size
     }
+
+    fn aligned(self, pad: f32, port: f32) -> f32 {
+        match self.align {
+            Align::None | Align::Start => self.lo - pad,
+            Align::End => self.hi - pad - port,
+            Align::Center => (self.lo + self.hi - port) / 2.0 - pad,
+        }
+    }
 }
 
 /// The last geometry checked for an active snap container. A script
@@ -107,6 +115,42 @@ fn orient(align: Align, style: &ComputedStyle, horizontal: bool) -> Align {
     }
 }
 
+/// CSS Scroll Snap §5.2.2: a large area permits free scrolling only
+/// where smaller areas do not interrupt it. Find the gaps around the
+/// requested port once per axis, even for many nested covering areas.
+fn covering_gaps(areas: &[AreaAxis], start: f32, end: f32) -> [(f32, f32); 2] {
+    let (mut before, mut after) = (f32::NEG_INFINITY, f32::INFINITY);
+    let (mut first, mut last) = (f32::INFINITY, f32::NEG_INFINITY);
+    let (mut left, mut right) = (before, after);
+    let mut contains_area = false;
+    for a in areas {
+        if a.align == Align::None || a.lo > a.hi || (a.lo <= start && a.hi >= end) { continue; }
+        if a.hi < start {
+            before = before.max(a.hi);
+        } else if a.lo > end {
+            after = after.min(a.lo);
+        } else {
+            first = first.min(a.lo);
+            last = last.max(a.hi);
+            if a.lo < start {
+                left = left.max(a.hi);
+            } else if a.hi > end {
+                right = right.min(a.lo);
+            } else {
+                contains_area = true;
+            }
+        }
+    }
+    if contains_area {
+        // A whole area intervenes. Compare both adjacent gaps with
+        // that area's own snap position.
+        [(before, first), (last, after)]
+    } else {
+        // Only the edges of the port may be occluded.
+        [(left.max(before), right.min(after)), (0., 0.)]
+    }
+}
+
 /// The snap position on one axis closest to `desired`, or `desired` when
 /// nothing applies. `port` is the snapport's size on the axis, `pad` its
 /// start inset, `max` the signed end offset. `from` is the offset a
@@ -115,23 +159,34 @@ fn orient(align: Align, style: &ComputedStyle, horizontal: bool) -> Align {
 pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas: &[AreaAxis], mandatory: bool, from: Option<f32>) -> f32 {
     // (position, distance to `desired`, stops a scroll passing it)
     let mut cands: Vec<(f32, f32, bool)> = Vec::new();
+    let mut gaps = None;
     for a in areas {
+        if a.align == Align::None { continue; }
         let start = a.lo - pad_start;
         let end = a.hi - pad_start - port;
-        let pos = match a.align {
-            Align::None => continue,
-            Align::Start => start,
-            Align::End => end,
-            Align::Center => (a.lo + a.hi) / 2.0 - pad_start - port / 2.0,
-        };
-        // CSS Scroll Snap §5.2.2: an oversized area in the scroll
-        // corridor can snap anywhere it covers the port. From outside
-        // both axes enter at the area's own reading edge.
-        let pos = if a.hi - a.lo > port + 0.01 && (a.in_corridor || a.touches(desired + pad_start, port)) {
-            desired.clamp(start.min(end), start.max(end))
-        } else {
-            pos
-        };
+        let mut pos = a.aligned(pad_start, port);
+        if end > start + 0.01 && (a.in_corridor || a.touches(desired + pad_start, port)) {
+            if desired < start || desired > end || areas.len() == 1 {
+                pos = desired.clamp(start, end);
+            } else {
+                let edge = desired + pad_start;
+                let ranges = gaps.get_or_insert_with(|| covering_gaps(areas, edge, edge + port));
+                for (lo, hi) in *ranges {
+                    let gap = AreaAxis { lo: lo.max(a.lo), hi: hi.min(a.hi), ..*a };
+                    if gap.lo >= gap.hi { continue; }
+                    // If the gap is too narrow, align it as part of the
+                    // containing area. Its own ideal position also competes.
+                    let free = if gap.hi - port > gap.lo {
+                        (edge.clamp(gap.lo, gap.hi - port) - pad_start).clamp(start, end)
+                    } else {
+                        gap.aligned(pad_start, port).clamp(start, end)
+                    };
+                    if (free - desired).abs() < (pos - desired).abs() {
+                        pos = free;
+                    }
+                }
+            }
+        }
         let pos = clamp_scroll(pos, max);
         let dist = (pos - desired).abs();
         cands.push((pos, dist, a.stop));
@@ -459,6 +514,30 @@ mod tests {
         assert_eq!(reverse(-99.), -180.);
         assert_eq!(reverse(-100.), -160.);
         assert_eq!(reverse(-175.), -175.);
+    }
+
+    #[test]
+    fn inner_snap_areas_interrupt_coverage_on_either_side_of_the_origin() {
+        let mut areas = [
+            area(200., 3200., Align::Start),
+            area(400., 600., Align::Start),
+            area(800., 1000., Align::Start),
+            area(1400., 1600., Align::Start),
+        ];
+        let seek = |x, items: &[AreaAxis]| snap_axis(x, 3500., 500., 0., items, true, None);
+        assert_eq!(seek(450., &areas), 400.);
+        assert_eq!(seek(950., &areas), 1000.);
+        assert_eq!(seek(1650., &areas), 1650.);
+        areas[0].align = Align::Center;
+        assert_eq!(seek(960., &areas), 950.);
+        areas[0].align = Align::End;
+        assert_eq!(seek(960., &areas), 900.);
+        areas[0].align = Align::Start;
+        let reversed = areas.map(|a| area(500. - a.hi, 500. - a.lo, Align::End));
+        assert_eq!(snap_axis(-450., -3500., 500., 0., &reversed, true, None), -400.);
+        assert_eq!(snap_axis(-950., -3500., 500., 0., &reversed, true, None), -1000.);
+        areas[2].align = Align::None;
+        assert_eq!(seek(850., &areas), 850.);
     }
 
     #[test]
