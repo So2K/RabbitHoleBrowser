@@ -2,6 +2,7 @@
 //! buffers (components in 0..=1), in sRGB.
 
 pub use super::ops::Pixels;
+use rabbithole_gfx::Color;
 use rabbithole_style::FilterOp;
 
 fn color_matrix(p: &mut Pixels, m: &[f32; 9], offset: f32) {
@@ -124,6 +125,10 @@ fn enlarge(small: &Pixels, f: usize, p: &mut Pixels) {
 /// Enlarge only the requested interior, keeping the sampling grid anchored
 /// at the origin of the entire padded surface.
 fn enlarge_inset(small: &Pixels, f: usize, p: &mut Pixels, inset: usize) {
+    enlarge_into(small, f, p, inset, |dest, src| *dest = src);
+}
+
+fn enlarge_into(small: &Pixels, f: usize, p: &mut Pixels, inset: usize, put: impl Fn(&mut [f32; 4], [f32; 4])) {
     let inv = 1.0 / f as f32;
     let (sw, sh) = (small.w, small.h);
     let xs: Vec<(usize, usize, f32)> = (0..p.w).map(|x| {
@@ -143,7 +148,7 @@ fn enlarge_inset(small: &Pixels, f: usize, p: &mut Pixels, inset: usize) {
                 let bot = r1[x0][k] + (r1[x1][k] - r1[x0][k]) * tx;
                 c[k] = top + (bot - top) * ty;
             }
-            p.px[y * p.w + x] = c;
+            put(&mut p.px[y * p.w + x], c);
         }
     }
 }
@@ -180,6 +185,68 @@ fn blur_reduced(p: &mut Pixels, sigma: f32, f: usize) {
         }
         for (i, c) in p.px.iter_mut().enumerate() {
             c[k] = ch[i];
+        }
+    }
+}
+
+/// Shift and tint the alpha channel directly onto the grid used for the
+/// first blur pass. Clip *before* reduction. Including pixels shifted out
+/// of the surface would bleed a shadow back in at the edges.
+fn drop_shadow(p: &mut Pixels, ox: i64, oy: i64, sigma: f32, color: Color) {
+    let (w, h) = (p.w, p.h);
+    if color.a == 0 || ox.unsigned_abs() >= w as u64 || oy.unsigned_abs() >= h as u64 {
+        return;
+    }
+    let f = blur_reduction(sigma);
+    let mut shadow = Pixels::new(w.div_ceil(f), h.div_ceil(f));
+    let norm = 1.0 / (f * f) as f32;
+    let ca = color.a as f32 / 255.0;
+    let (cr, cg, cb) = (color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0);
+    let (sx, sy) = ((-ox).max(0) as usize, (-oy).max(0) as usize);
+    let (dx, dy) = (ox.max(0) as usize, oy.max(0) as usize);
+    let (width, height) = (w - sx - dx, h - sy - dy);
+    for y in 0..height {
+        let start = (sy + y) * w + sx;
+        let offset = ((dy + y) / f) * shadow.w;
+        let row = &mut shadow.px[offset..offset + shadow.w];
+        let source = &p.px[start..start + width];
+        let tint = |a| {
+            let a = a * ca;
+            [cr * a, cg * a, cb * a, a]
+        };
+        if f == 1 {
+            for (dst, src) in row[dx..dx + width].iter_mut().zip(source) {
+                *dst = tint(src[3]);
+            }
+        } else {
+            // Same order and normalization as reduce(), including the
+            // partially filled blocks at the four edges.
+            let mut first = 0;
+            let mut end = (f - dx % f).min(width);
+            for dst in &mut row[dx / f..(dx + width).div_ceil(f)] {
+                for src in &source[first..end] {
+                    let sample = tint(src[3]);
+                    for k in 0..4 {
+                        dst[k] += sample[k] * norm;
+                    }
+                }
+                first = end;
+                end = (end + f).min(width);
+            }
+        }
+    }
+    blur(&mut shadow, sigma / f as f32);
+    let behind = |c: &mut [f32; 4], s: [f32; 4]| {
+        let inv = 1.0 - c[3];
+        for k in 0..4 {
+            c[k] += s[k] * inv;
+        }
+    };
+    if f > 1 {
+        enlarge_into(&shadow, f, p, 0, behind);
+    } else {
+        for (c, s) in p.px.iter_mut().zip(shadow.px) {
+            behind(c, s);
         }
     }
 }
@@ -249,28 +316,8 @@ pub fn apply(p: &mut Pixels, ops: &[FilterOp], scale: f32) {
             }
             FilterOp::Url(_) => {}
             FilterOp::DropShadow { x, y, blur: b, color, .. } => {
-                let (w, h) = (p.w, p.h);
                 let (ox, oy) = ((x * scale).round() as i64, (y * scale).round() as i64);
-                let ca = color.a as f32 / 255.0;
-                let (cr, cg, cb) = (color.r as f32 / 255.0, color.g as f32 / 255.0, color.b as f32 / 255.0);
-                let mut sh = Pixels { w, h, px: vec![[0.0; 4]; w * h] };
-                for yy in 0..h as i64 {
-                    for xx in 0..w as i64 {
-                        let (sx, sy) = (xx - ox, yy - oy);
-                        if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
-                            continue;
-                        }
-                        let a = p.px[(sy as usize) * w + sx as usize][3] * ca;
-                        sh.px[(yy as usize) * w + xx as usize] = [cr * a, cg * a, cb * a, a];
-                    }
-                }
-                blur(&mut sh, b * scale / 2.0);
-                for (c, s) in p.px.iter_mut().zip(sh.px.iter()) {
-                    let inv = 1.0 - c[3];
-                    for k in 0..4 {
-                        c[k] += s[k] * inv;
-                    }
-                }
+                drop_shadow(p, ox, oy, b * scale / 2.0, color);
             }
         }
     }
@@ -345,6 +392,42 @@ pub fn to_rgba(p: &Pixels) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_shadow_matches_full_surface_with_partial_blocks() {
+        let mut original = Pixels::new(73, 55);
+        for (i, c) in original.px.iter_mut().enumerate() {
+            let a = (i * 13 % 57) as f32 / 56.0;
+            *c = [a * 0.8, a, 0.0, a];
+        }
+        let color = Color::rgba(205, 18, 123, 177);
+        for (x, y) in [(0, 0), (3, -9), (-21, 13), (72, 54), (-73, -55)] {
+            let mut mask = Pixels::new(original.w, original.h);
+            for (i, c) in original.px.iter().enumerate() {
+                let xx = (i % original.w) as i64 + x;
+                let yy = (i / original.w) as i64 + y;
+                if (0..mask.w as i64).contains(&xx) && (0..mask.h as i64).contains(&yy) {
+                    let a = c[3] * (177.0 / 255.0);
+                    mask.px[yy as usize * mask.w + xx as usize] = [(205.0 / 255.0) * a, (18.0 / 255.0) * a, (123.0 / 255.0) * a, a];
+                }
+            }
+            for sigma in [0.0, 3.5, 7.99, 8.0, 17.0, 36.0, 68.5] {
+                let (mut expected, mut actual, mut shadow) = (original.clone(), original.clone(), mask.clone());
+                blur(&mut shadow, sigma);
+                for (c, s) in expected.px.iter_mut().zip(shadow.px) {
+                    let inv = 1.0 - c[3];
+                    for k in 0..4 {
+                        c[k] += inv * s[k];
+                    }
+                }
+                drop_shadow(&mut actual, x, y, sigma, color);
+                assert!(expected == actual, "offset {x},{y}, sigma {sigma}");
+            }
+        }
+        let mut outside = original.clone();
+        drop_shadow(&mut outside, i64::MIN, 0, 16.0, color);
+        assert!(outside == original);
+    }
 
     #[test]
     fn reduced_backdrop_is_the_exact_interior_of_a_full_blur() {
