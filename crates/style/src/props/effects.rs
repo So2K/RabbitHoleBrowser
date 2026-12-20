@@ -841,54 +841,8 @@ pub fn apply_corners(name: &str, comps: &[&[Token]], style: &mut ComputedStyle) 
 /// 3 bottom-left) a `corner-*-shape` property other than `corner-shape`
 /// sets, in order.
 pub fn corner_indices(name: &str, style: &ComputedStyle) -> Option<Vec<usize>> {
-    let mid = name.strip_prefix("corner-")?.strip_suffix("-shape")?;
-    let corner = |v: &str, h: &str| -> usize {
-        match (v, h) { ("top", "left") => 0, ("top", "right") => 1, ("bottom", "right") => 2, _ => 3 }
-    };
-    let vertical = style.writing_mode.is_vertical();
-    let rtl = style.direction == Direction::Rtl;
-    let block = |start: bool| -> &'static str {
-        match (style.writing_mode, start) {
-            (WritingMode::HorizontalTb, true) => "top",
-            (WritingMode::HorizontalTb, false) => "bottom",
-            (WritingMode::VerticalRl, true) => "right",
-            (WritingMode::VerticalRl, false) => "left",
-            (_, true) => "left",
-            (_, false) => "right",
-        }
-    };
-    let inline = |start: bool| -> &'static str {
-        match (vertical, start != rtl) {
-            (false, true) => "left",
-            (false, false) => "right",
-            (true, true) => "top",
-            (true, false) => "bottom",
-        }
-    };
-    // A corner from a block side and an inline side.
-    let logical = |b: bool, i: bool| {
-        let (bs, is) = (block(b), inline(i));
-        if matches!(bs, "top" | "bottom") { corner(bs, is) } else { corner(is, bs) }
-    };
-    Some(match mid {
-        "top" => vec![0, 1],
-        "right" => vec![1, 2],
-        "bottom" => vec![3, 2],
-        "left" => vec![0, 3],
-        "top-left" => vec![0],
-        "top-right" => vec![1],
-        "bottom-right" => vec![2],
-        "bottom-left" => vec![3],
-        "start-start" => vec![logical(true, true)],
-        "start-end" => vec![logical(true, false)],
-        "end-start" => vec![logical(false, true)],
-        "end-end" => vec![logical(false, false)],
-        "block-start" => vec![logical(true, true), logical(true, false)],
-        "block-end" => vec![logical(false, true), logical(false, false)],
-        "inline-start" => vec![logical(true, true), logical(false, true)],
-        "inline-end" => vec![logical(true, false), logical(false, false)],
-        _ => return None,
-    })
+    let group = super::corners::shorthand(name.strip_suffix("-shape")?)?;
+    group.shapes.then(|| group.indices(style).collect())
 }
 
 /// The computed `outline-width`: a width under 1px that is not zero rounds

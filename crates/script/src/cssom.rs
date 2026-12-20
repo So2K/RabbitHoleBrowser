@@ -9,7 +9,8 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
-mod corners;
+pub(crate) mod corners;
+use rabbithole_style::props::corners as corner_groups;
 mod effects;
 mod font_props;
 mod fonts;
@@ -522,6 +523,11 @@ fn specified_flex(name: &str, tokens: &[Token]) -> Option<String> {
 pub(crate) fn cssom_expand_place(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm,args,0)?;
     let value = arg_str(realm,args,1)?;
+    if let Some(group) = corner_groups::shorthand(&name) {
+        let Some(values) = corners::expand(group, &rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
+        let items = values.into_iter().flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
+        return Ok(realm.new_array_value(items));
+    }
     if box_longhands(&name).is_some() {
         let Some(values) = expand_box(&name, &value) else { return Ok(Value::Null) };
         let items = values.into_iter().flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
@@ -690,6 +696,16 @@ impl DeclList {
                 self.items.push((longhand.into(), value.clone(), important));
             }
             return;
+        }
+        if let Some(group) = corner_groups::shorthand(&name) {
+            if let Some(fields) = corners::expand(group, &rabbithole_css::Tokenizer::tokenize(&value)) {
+                for (k, v) in fields {
+                    if !important && self.direct(k).is_some_and(|(_, i)| i) { continue; }
+                    self.items.retain(|(n, _, _)| n != k);
+                    self.items.push((k.into(), v, important));
+                }
+                return;
+            }
         }
         if name == "flex" {
             if let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
@@ -922,6 +938,9 @@ impl DeclList {
             }
             return (v.into(),imp);
         }
+        if let Some(group) = corner_groups::shorthand(prop) {
+            return corners::value(self, group).unwrap_or_default();
+        }
         if rabbithole_style::props::grid_css::longhands(prop).is_some() {
             return self.grid_shorthand(prop).unwrap_or_default();
         }
@@ -976,6 +995,17 @@ impl DeclList {
             let mut property = name.as_str();
             let mut text = value.clone();
             if done.contains(&property) {
+                continue;
+            }
+            let at = self.items.len() - items.len() - 1;
+            if let Some((short, count, v)) = corners::contiguous(&self.items[at..]) {
+                for _ in 1..count { items.next(); }
+                if !out.is_empty() { out.push(' '); }
+                out.push_str(short);
+                out.push_str(": ");
+                out.push_str(&v);
+                if *important { out.push_str(" !important"); }
+                out.push(';');
                 continue;
             }
             // Border longhands: the whole border, else their side's
@@ -1104,6 +1134,10 @@ impl DeclList {
     }
 
     fn remove(&mut self, prop: &str) {
+        if let Some(group) = corner_groups::shorthand(prop) {
+            self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
+            return;
+        }
         if prop == "offset" {
             self.items.retain(|(k, _, _)| k != "offset" && !rabbithole_style::props::motion::OFFSET_LONGHANDS.iter().any(|(l, _)| l == k));
             return;
@@ -1240,7 +1274,7 @@ fn hyphenate_chars_css(v: [i32; 3]) -> String {
 }
 
 fn corner_shape_property(name: &str) -> bool {
-    name.starts_with("corner-") && name.ends_with("-shape")
+    name.strip_suffix("-shape").and_then(corner_groups::shorthand).is_some_and(|s| s.shapes)
 }
 
 fn scroll_edge_property(name: &str) -> bool {
@@ -1252,6 +1286,7 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || matches!(name, "d" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
         || rabbithole_style::cascade::svg_marker_property(name)
+        || name.starts_with("corner") || corner_groups::shorthand(name).is_some()
         || matches!(name, "page" | "page-orientation")
         || matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis")
         || rabbithole_style::cascade::svg_stroke_metric(name)
@@ -1262,7 +1297,7 @@ fn checked_property(name: &str) -> bool {
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
-        || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name) || corner_shape_property(name)
+        || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
         || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
@@ -1422,6 +1457,12 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if let Some(group) = corner_groups::shorthand(name) {
+        return corners::specified(group, tokens);
+    }
+    if name.starts_with("corner") && !corner_shape_property(name) {
+        return None;
+    }
     if name == "page-orientation" {
         return None; // A descriptor of @page only.
     }
@@ -3319,6 +3360,9 @@ fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbi
 /// A computed value from the style (and the border box `r` and the
 /// containing block `cb`, for values that depend on layout).
 fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, cb: rabbithole_gfx::Rect) -> String {
+    if let Some(group) = corner_groups::shorthand(prop) {
+        return corners::computed(group, s);
+    }
     // Border shorthands: their sides' width, style and color, when the
     // sides agree.
     if let Some(sides) = border_sides(prop) {
@@ -3676,7 +3720,6 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
             if parts.is_empty() { "none".into() } else { parts.join(" ") }
         }
-        "border-radius" => corners::radii(s, &[0, 1, 2, 3]),
         "corner-shape" => corners::shapes(s, &[0, 1, 2, 3]),
         name if corner_shape_property(name) => rabbithole_style::props::effects::corner_indices(name, s)
             .map(|indices| corners::shapes(s, &indices)).unwrap_or_default(),

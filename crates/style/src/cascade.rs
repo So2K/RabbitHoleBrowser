@@ -3615,6 +3615,16 @@ pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut Compute
 }
 
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
+    if let Some(group) = props::corners::shorthand(prop) {
+        for i in group.indices(to) {
+            to.border_radii[i] = from.border_radii[i];
+            if group.shapes {
+                to.corner_shape[i] = from.corner_shape[i];
+            }
+        }
+        to.border_radius = props::effects::max_px_radius(&to.border_radii, to.font_size);
+        return;
+    }
     match prop {
         "display" => {
             to.display = from.computed_display();
@@ -3689,10 +3699,6 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "border-color" => {
             to.border_color = from.border_color;
             to.border_color_is_current = from.border_color_is_current;
-        }
-        "border-radius" => {
-            to.border_radius = from.border_radius;
-            to.border_radii = from.border_radii;
         }
         "box-sizing" => to.box_sizing = from.box_sizing,
         "top" => to.inset.top = from.inset.top,
@@ -6459,6 +6465,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if wide_keyword(value).is_some() {
         return Some(recognizes_property(name));
+    }
+    if let Some(group) = props::corners::shorthand(name) {
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::corners::parse(group, &values::components(value), &values::calc_context()).is_some());
     }
     if matches!(name, "quotes" | "list-style" | "list-style-position" | "list-style-image" | "list-style-type") {
         return Some(crate::specified_math::pending_substitution(value)

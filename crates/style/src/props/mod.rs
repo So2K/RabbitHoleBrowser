@@ -8,6 +8,7 @@ pub mod anchor_length;
 pub mod background;
 pub mod clip_path;
 pub mod content;
+pub mod corners;
 pub mod effects;
 pub mod flex;
 pub mod gaps;
@@ -76,6 +77,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
 #[inline(never)]
 fn apply_rare(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     gaps::apply(name, comps, style, ctx) || misc::apply_rare(name, comps, style, ctx) || effects::apply_corners(name, comps, style)
+        || corners::apply(name, comps, style, ctx)
         || trigger::apply(name, comps, style, ctx)
         || keyword_props::apply(name, comps, style, &|c| px(c, ctx)) || timeline::apply(name, comps, style, ctx)
 }
