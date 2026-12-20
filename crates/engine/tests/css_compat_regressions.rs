@@ -769,3 +769,29 @@ fn light_dark_none_selects_an_image_without_exposing_a_text_marker() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "image(rgba(0, 0, 0, 0))|image(rgba(0, 0, 0, 0))|none");
 }
+
+#[test]
+fn list_attributes_supply_counter_hints_in_cascade_order() {
+    let (e, mut page) = load(r#"<!doctype html><ol id=o start="  +10xyz">
+        <li id=i value="-5e4">five</li><li id=j value="2">two</li></ol>"#);
+    let js = r#"
+        const r = () => getComputedStyle(o).counterReset;
+        const s = () => getComputedStyle(i).counterSet;
+        const values = [r(), s()];
+        o.reversed = true;
+        values.push(r());
+        o.setAttribute('start','x2');
+        i.setAttribute('value','+8x');
+        values.push(r(),s());
+        i.style.counterSet = 'none';
+        o.style.counterReset = 'custom 3';
+        values.push(r(),s());
+        i.removeAttribute('style');
+        o.removeAttribute('style');
+        i.removeAttribute('value');
+        values.push(r(),s());
+        values.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js),
+        "list-item 9|list-item -5|reversed(list-item) 11|reversed(list-item)|list-item 8|custom 3|none|reversed(list-item)|none");
+}
