@@ -451,7 +451,7 @@ impl<'a> Painter<'a> {
         if let Kind::Text(t) = &node.kind {
             // The parse-time estimate has neither the inherited font size
             // nor shaped advances. Use the same extents for text and spans.
-            return t.physical_bounds(self.text_bounds(Some(t), &layout_text(self.fonts, t, props, self.diag())));
+            return t.physical_bounds(self.text_bounds(Some(t), &layout_text(self.fonts, t, props, self.diag()), None));
         }
         match node.bbox {
             Some(b) => {
@@ -710,7 +710,7 @@ impl<'a> Painter<'a> {
             if props.stroke_width > 0.0 {
                 let (spec, space) = p.source(&props.stroke, local);
                 if let Some(paint) = p.make_paint(spec, props.stroke_opacity, space) {
-                    p.paint_stroke(path, props, &paint, &space.transform);
+                    p.paint_stroke(path, props, &paint, &space.transform, props.stroke_width);
                 }
             }
         };
@@ -761,8 +761,9 @@ impl<'a> Painter<'a> {
         self.use_depth -= 1;
     }
 
-    fn paint_stroke(&mut self, path: &[PathSeg], props: &Props, paint: &Paint, transform: &rabbithole_gfx::Matrix) {
-        let style = props.stroke_style(self.diag());
+    fn paint_stroke(&mut self, path: &[PathSeg], props: &Props, paint: &Paint, transform: &rabbithole_gfx::Matrix, width: f32) {
+        let mut style = props.stroke_style(self.diag());
+        style.width = width;
         if props.non_scaling_stroke {
             let Some(inv) = crate::units::invert(&self.host) else { return };
             let to_host = multiply(&inv, &self.canvas.surface_transform());
@@ -908,16 +909,25 @@ impl<'a> Painter<'a> {
         }
     }
 
+    fn text_stroke_width(&self, p: &Props, ink: Option<&crate::SelectedText>) -> f32 {
+        ink.and_then(|s| s.stroke_width).map_or(p.stroke_width, |w| w.resolve_or_zero(self.diag()).max(0.0))
+    }
+
     /// Include glyph overhangs and the outer side of stroked text. An
     /// unscaled stroke has its width in host units, not scaled font units.
-    fn text_bounds(&self, text: Option<&crate::text::TextNode>, runs: &[TextRun]) -> Rect {
+    fn text_bounds(&self, text: Option<&crate::text::TextNode>, runs: &[TextRun],
+        ink: Option<&crate::SelectedText>) -> Rect
+    {
         let mut host_radius = None;
         runs.iter().filter(|r| r.style.props.visible && !r.text.is_empty()).filter_map(|r| {
             let p = &r.style.props;
             let size = p.font_size.max(1.0);
             let mut pad = size;
-            if (p.stroke != PaintSpec::None || self.selection.is_some()) && p.stroke_width > 0.0 {
-                let mut stroke = p.stroke_width * p.stroke_miterlimit.max(2.0) / 2.0;
+            let selected = ink.or_else(|| self.selection?.sources.get(&text?.chunks[r.chunk].source));
+            // One layer can contain ordinary and selected glyphs.
+            let width = p.stroke_width.max(self.text_stroke_width(p, selected));
+            if (p.stroke != PaintSpec::None || selected.is_some()) && width > 0.0 {
+                let mut stroke = width * p.stroke_miterlimit.max(2.0) / 2.0;
                 if p.non_scaling_stroke {
                     stroke *= *host_radius.get_or_insert_with(|| {
                         let Some(inv) = crate::units::invert(&self.canvas.surface_transform()) else { return 1.0 };
@@ -998,7 +1008,7 @@ impl<'a> Painter<'a> {
             let mut groups = text.groups.iter().peekable();
             for run in &runs {
                 while let Some(group) = groups.next_if(|g| g.start == run.chunk) {
-                    painter.canvas.begin_layer(painter.text_bounds(Some(text), &runs[group.start..group.end]));
+                    painter.canvas.begin_layer(painter.text_bounds(Some(text), &runs[group.start..group.end], None));
                     active.push(group);
                 }
                 draw(painter, run);
@@ -1043,7 +1053,7 @@ impl<'a> Painter<'a> {
             right = right.max(run.x + x + width);
         });
         if left >= right { return self.paint_text_run(run, None); }
-        let bounds = self.text_bounds(None, std::slice::from_ref(run));
+        let bounds = self.text_bounds(None, std::slice::from_ref(run), Some(ink));
         if range.start == 0 { left = bounds.x; }
         if full_end { right = bounds.right(); }
         for (start, end, select) in [(bounds.x, left, None), (left, right, Some(ink)), (right, bounds.right(), None)] {
@@ -1088,11 +1098,12 @@ impl<'a> Painter<'a> {
         if !p.paint_order_stroke_first { fill(self); }
         let selected = ink.and_then(|s| s.stroke).map(PaintSpec::Color);
         let source = selected.as_ref().unwrap_or(&p.stroke);
-        if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && source != &PaintSpec::None {
+        let width = self.text_stroke_width(p, ink);
+        if width > 0.0 && p.stroke_opacity > 0.0 && source != &PaintSpec::None {
             let bbox = Rect::new(run.x, run.y - p.font_size, run.advance() / run.scale_x, p.font_size);
             let (spec, space) = self.source(source, self.space(p, bbox));
             if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
-                self.stroke_text(run, &stroke, &space.transform, cluster);
+                self.stroke_text(run, &stroke, &space.transform, cluster, width);
             }
         }
         if p.paint_order_stroke_first { fill(self); }
@@ -1102,7 +1113,7 @@ impl<'a> Painter<'a> {
     /// Only stroked text needs outlines. Batch whole glyphs so the
     /// temporary path and its expanded stroke stay bounded on long runs.
     fn stroke_text(&mut self, run: &TextRun, stroke: &Paint, transform: &rabbithole_gfx::Matrix,
-        cluster: Option<&[rabbithole_gfx::ShapedGlyph]>)
+        cluster: Option<&[rabbithole_gfx::ShapedGlyph]>, width: f32)
     {
         let size = run.style.props.font_size;
         let origin = Point::new(run.x, run.y);
@@ -1113,13 +1124,13 @@ impl<'a> Painter<'a> {
         } else {
             crate::units::invert(&self.canvas.transform()).map(|inv| {
                 let r = crate::units::transform_rect_bounds(&inv, self.canvas.clip().inset(-1.0, -1.0, -1.0, -1.0));
-                let pad = run.style.props.stroke_width.max(0.1) * run.style.props.stroke_miterlimit.max(2.0) / 2.0;
+                let pad = width.max(0.1) * run.style.props.stroke_miterlimit.max(2.0) / 2.0;
                 r.inset(-pad, -pad, -pad, -pad)
             })
         };
         let glyphs = cluster.map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(run.glyphs(self.fonts)));
         rabbithole_gfx::raster_fonts::glyph_paths(self.fonts, &glyphs, size, origin, clip, |path| {
-            self.paint_stroke(path, &run.style.props, stroke, transform);
+            self.paint_stroke(path, &run.style.props, stroke, transform, width);
         });
     }
 

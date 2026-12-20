@@ -60,3 +60,30 @@ fn custom_highlights_resolve_local_values_before_sharing() {
     assert_eq!(selected.by_element[&b].color, Some(Color::rgb(0, 255, 0)));
     assert_eq!(selected.by_element[&b].background, None);
 }
+
+#[test]
+fn svg_selection_inherits_width_without_changing_normal_text_defaults() {
+    use rabbithole_style::Length;
+    let doc = rabbithole_html::parse("<main id=m><svg><text id=t><tspan id=a>x</tspan><tspan id=b>y</tspan><tspan id=c>z</tspan></text></svg></main>");
+    let sheets = [parse_stylesheet(r#"
+        main::selection { stroke:currentcolor; stroke-width:calc(2% + 1px) }
+        #a::selection { color:lime }
+        #b::selection { stroke-width:initial }
+        #c { font-size:40px }
+        #c::selection { stroke-width:.25em }
+    "#)];
+    let env = MediaEnv { width: 800., height: 600., screen: true, scripting: true };
+    let mut engine = StyleEngine::new(&sheets, &env);
+    let opts = StyleOptions { state: &MatchState::default(), resolve_url: &|_, _| None, document_base: "" };
+    let tree = engine.full(&doc, &sheets, &opts);
+    let [m, t, a, b, c] = ["m", "t", "a", "b", "c"].map(|id| doc.element_by_id(id).unwrap());
+    let styles = engine.selection_styles(&doc, &opts, &tree, &[m, t, a, b, c]);
+    let ink = |n| styles.by_element[&n].svg.as_ref().unwrap();
+    assert!(styles.get(m).is_none());
+    assert_eq!(ink(t).stroke_width.unwrap().resolve(200.0), Some(5.0));
+    assert_eq!(ink(b).stroke_width, Some(Length::Px(1.0)));
+    assert_eq!(ink(c).stroke_width, Some(Length::Px(10.0)));
+    assert_eq!(ink(a).stroke, ink(b).stroke);
+    assert!(Rc::ptr_eq(ink(t), ink(a)));
+    assert!(!Rc::ptr_eq(ink(t), ink(b)));
+}

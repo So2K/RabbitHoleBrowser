@@ -2539,7 +2539,23 @@ impl StyleEngine {
                 let parent = doc.flat_parent(n).filter(|p| doc.element(*p).is_some());
                 let parent_resolved = parent.and_then(|p| out.by_element.get(&p));
                 let parent_raw = parent.and_then(|p| raw.get(&p));
-                let base = parent_raw.or_else(|| parent.and_then(|p| tree.get(p))).unwrap_or(&initial);
+                let base = parent_raw.or_else(|| parent.and_then(|p| tree.get(p))).unwrap_or(&initial).as_ref();
+                // Relative units on highlights use the originating
+                // element's metrics, even across a highlight inheritance
+                // boundary. Keep borrowing the parent in the common case.
+                let mut adjusted;
+                let base = if let Some(o) = tree.get(n).filter(|o| o.font_size != base.font_size
+                    || o.font_size_unadjusted != base.font_size_unadjusted || o.effective_zoom != base.effective_zoom
+                    || o.line_height != base.line_height || o.line_height_number != base.line_height_number)
+                {
+                    adjusted = base.clone();
+                    adjusted.font_size = o.font_size;
+                    adjusted.font_size_unadjusted = o.font_size_unadjusted;
+                    adjusted.effective_zoom = o.effective_zoom;
+                    adjusted.line_height = o.line_height;
+                    adjusted.line_height_number = o.line_height_number;
+                    &adjusted
+                } else { base };
                 let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
                 let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which);
                 let resolved = match (own.as_ref(), parent_resolved) {

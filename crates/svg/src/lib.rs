@@ -129,6 +129,7 @@ fn resolved_size((iw, ih, vb): (Option<f32>, Option<f32>, Option<ViewBox>),
 pub struct SelectedText {
     pub fill: Option<Color>,
     pub stroke: Option<Color>,
+    pub stroke_width: Option<rabbithole_style::Length>,
     pub range: Option<(u32, u32)>,
 }
 

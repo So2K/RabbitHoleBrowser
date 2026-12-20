@@ -16,7 +16,7 @@ pub(crate) type Selections = HashMap<NodeId, HashMap<NodeId, SelectedText>>;
 
 fn selected(doc: &Document, styles: &StyledTree, incr: &IncrementalState, highlights: &SelectionStyles) -> Selections {
     let mut roots = Selections::new();
-    if !highlights.by_element.values().any(|h| h.svg_fill.is_some() || h.svg_stroke.is_some()) { return roots; }
+    if !highlights.by_element.values().any(|h| h.svg.is_some()) { return roots; }
     let Some(selection) = doc.selection() else { return roots };
     for (node, start, end) in doc.text_in_range(selection.start, selection.end) {
         let Some(owner) = doc.parent(node) else { continue };
@@ -25,7 +25,7 @@ fn selected(doc: &Document, styles: &StyledTree, incr: &IncrementalState, highli
         let Some(style) = styles.get(owner) else { continue };
         if style.user_select == UserSelect::None { continue; }
         let Some(h) = highlights.by_element.get(&owner) else { continue };
-        if h.svg_fill.is_none() && h.svg_stroke.is_none() { continue; }
+        let Some(svg) = &h.svg else { continue };
         let Some(root) = doc.ancestor_or_self(owner, |n| incr.svg_trees.contains_key(&n)) else { continue };
         let resolve = |value| match value {
             ColorValue::Color(c) => c,
@@ -33,8 +33,9 @@ fn selected(doc: &Document, styles: &StyledTree, incr: &IncrementalState, highli
         };
         let partial = start != 0 || node == selection.end.node && doc.text(node).is_some_and(|s| end < s.encode_utf16().count());
         roots.entry(root).or_default().insert(node, SelectedText {
-            fill: h.svg_fill.map(resolve),
-            stroke: h.svg_stroke.map(resolve),
+            fill: svg.fill.map(resolve),
+            stroke: svg.stroke.map(resolve),
+            stroke_width: svg.stroke_width,
             range: partial.then_some((start as u32, end as u32)),
         });
     }

@@ -2135,3 +2135,65 @@ fn svg_text_edges_keep_the_first_bidi_control_at_the_start_of_the_shaped_run() {
     eval(&mut e, &mut p, "tp.textContent='cba'");
     assert!(initial.rgba == e.snapshot(&p).rgba);
 }
+
+#[test]
+fn svg_selection_width_alone_strokes_only_the_selected_text() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style id="rules">text::selection {{ stroke-width: 6px }}</style>
+        <svg width="240" height="100">
+          <text x="12" y="70" font-size="42" stroke="red" fill="none" stroke-width="0"><tspan id="part">MMM</tspan></text>
+        </svg>"#));
+    e.present(&mut p);
+    let initial = e.snapshot(&p);
+    assert_eq!(svg_ink_counts(&e, &p, 0..240), [0; 3]);
+    let edges = eval(&mut e, &mut p, r#"var t = document.getElementById('part'), r = document.createRange();
+        r.setStart(t.firstChild, 1); r.setEnd(t.firstChild, 2); getSelection().addRange(r);
+        [1,2].map(i => Math.round(t.getStartPositionOfChar(i).x)).join(',')"#);
+    let (a, b) = edges.split_once(',').unwrap();
+    let (a, b) = (a.parse::<u32>().unwrap(), b.parse::<u32>().unwrap());
+    e.present(&mut p);
+    let selected = e.snapshot(&p);
+    let wide = svg_ink_counts(&e, &p, a..b)[0];
+    assert!(wide > 100);
+    assert_eq!(svg_ink_counts(&e, &p, 0..a - 1), [0; 3]);
+    assert_eq!(svg_ink_counts(&e, &p, b + 1..240), [0; 3]);
+    eval(&mut e, &mut p, "var rules = document.getElementById('rules');
+        rules.textContent = 'text::selection{stroke-width:6px} tspan::selection{stroke-width:initial}'");
+    e.present(&mut p);
+    let thin = svg_ink_counts(&e, &p, a..b)[0];
+    assert!(thin > 0 && thin < wide);
+    eval(&mut e, &mut p, "rules.textContent = 'text::selection{stroke-width:0}'");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == initial.rgba);
+    eval(&mut e, &mut p, "rules.textContent = 'text::selection{stroke-width:6px}'");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == selected.rgba);
+    eval(&mut e, &mut p, "getSelection().removeAllRanges()");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == initial.rgba);
+}
+
+#[test]
+fn svg_selection_width_resolves_the_viewport_and_follows_the_path() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>text::selection {{ fill:blue; stroke:lime; stroke-width:calc(2% + 1px) }}</style>
+        <svg width="200" height="200">
+          <text id="t" opacity=".8" font-size="40" fill="red" stroke-width="0">
+            <textPath id="tp" path="M12 130Q90 10 180 130">Wave</textPath>
+          </text>
+        </svg>"#));
+    let before = e.snapshot(&p);
+    eval(&mut e, &mut p, "var r = document.createRange();
+        r.selectNodeContents(document.getElementById('tp')); getSelection().addRange(r)");
+    e.present(&mut p);
+    let selected = e.snapshot(&p);
+    assert!(svg_ink_counts(&e, &p, 0..200)[1] > 100);
+    eval(&mut e, &mut p, "getSelection().removeAllRanges()");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == before.rgba);
+    eval(&mut e, &mut p, "document.getElementById('t').style.cssText='fill:blue;stroke:lime;stroke-width:5px'");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == selected.rgba);
+}
