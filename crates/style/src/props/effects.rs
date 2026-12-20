@@ -677,17 +677,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 return true;
             }
             let Some(ops) = parse_filter_list(comps, current, ctx) else { return true };
-            // A lone opacity() is a plain opacity layer.
-            if ops.iter().all(|o| matches!(o, FilterOp::Opacity(_))) {
-                for o in &ops {
-                    if let FilterOp::Opacity(v) = o {
-                        style.opacity = (style.opacity * v).clamp(0.0, 1.0);
-                    }
-                }
-                style.filters.clear();
-            } else {
-                style.filters = ops;
-            }
+            // Even opacity(1) establishes a containing block. Keep
+            // filters independent of the opacity property's cascade.
+            style.filters = ops;
             style.creates_stacking_context = true;
         }
         "backdrop-filter" => {

@@ -2203,6 +2203,7 @@ fn apply_declarations(
     if in_flex_or_grid && style.z_index.is_some() && !matches!(style.position, Position::Absolute | Position::Fixed) {
         style.creates_stacking_context = true;
     }
+    style.document_element = !pseudo && doc.parent(node) == Some(Document::ROOT);
     // `will-change` naming a property that would create a stacking context
     // or a containing block does so already (CSS Will Change 1 §2).
     if let Some(list) = style.rare.as_ref().and_then(|r| r.will_change().cloned()) {

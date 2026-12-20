@@ -797,6 +797,18 @@ impl DisplayList {
     }
 }
 
+/// Only an all-opacity filter chain can share the element's opacity
+/// layer. Keep its computed value intact for layout, CSSOM and animation.
+fn paint_effects(style: &rabbithole_style::ComputedStyle) -> (f32, &[rabbithole_style::FilterOp]) {
+    let opacity = style.opacity.clamp(0.0, 1.0);
+    let mut alpha = opacity;
+    for op in &style.filters {
+        let rabbithole_style::FilterOp::Opacity(v) = op else { return (opacity, &style.filters) };
+        alpha *= v.clamp(0.0, 1.0);
+    }
+    (alpha, &[])
+}
+
 pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>) -> DisplayList {
     build_promoting(tree, ctx, highlights, filter_resources, None)
 }
@@ -850,7 +862,7 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
     // The root's opacity also fades the canvas background over the white
     // page backdrop (CSS Compositing 1 §4.1: the root group blends with
     // it).
-    let root_opacity = root.style.opacity.clamp(0.0, 1.0);
+    let (root_opacity, root_filters) = paint_effects(&root.style);
     if root_opacity < 1.0 && !bg.is_transparent() {
         let a = bg.a as f32 / 255.0 * root_opacity;
         let mix = |c: u8| (255.0 * (1.0 - a) + c as f32 * a + 0.5) as u8;
@@ -878,9 +890,9 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
     // neighbours, so the page-sized canvas is filtered alone (blurs and
     // shadows would smear its edges: left out).
     let colour_only = |f: &rabbithole_style::FilterOp| !matches!(f, rabbithole_style::FilterOp::Blur(_) | rabbithole_style::FilterOp::DropShadow { .. } | rabbithole_style::FilterOp::Url(_));
-    if list.items.len() > canvas_start && !root.style.filters.is_empty() && root.style.filters.iter().all(colour_only) {
+    if list.items.len() > canvas_start && !root_filters.is_empty() && root_filters.iter().all(colour_only) {
         let items: Vec<DisplayItem> = list.items.drain(canvas_start..).collect();
-        list.push(DisplayItem::Filtered { bounds, filters: root.style.filters.clone(), items, svg: None });
+        list.push(DisplayItem::Filtered { bounds, filters: root_filters.to_vec(), items, svg: None });
     }
     // The top layer (modal dialogs): painted after everything else, in
     // viewport coordinates, each over its `::backdrop`.
@@ -894,7 +906,7 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
     // Inline elements with opacity paint as groups; with an outline, their
     // fragments get one (both rare: one pass over the styles finds them).
     let (any_inline_opacity, any_inline_outline) = ctx.styles.styles.iter().flatten().filter(|s| s.display == rabbithole_style::Display::Inline).fold((false, false), |(o, l), s| {
-        (o || s.opacity < 1.0, l || (s.outline_width > 0.0 && s.outline_style.is_visible()))
+        (o || paint_effects(s).0 < 1.0, l || (s.outline_width > 0.0 && s.outline_style.is_visible()))
     });
     let mut p = Painter {
         list: &mut list,
@@ -1348,7 +1360,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let sticky_start = self.list.sticky.len();
         let mut pushed_transform = false;
         let sticky = root.style.position == rabbithole_style::Position::Sticky;
-        // A compositor animates this element's transform and opacity.
+        // A compositor patches the raw opacity property. Exclude even
+        // opacity-only filters so a patch cannot lose their multiplier.
         let promote = self.promoted.is_some_and(|p| root.node.is_some_and(|n| p.contains(&n)))
             && root.pseudo.is_none()
             && !std::ptr::eq(root, self.root)
@@ -1539,7 +1552,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             Some(cp) => self.push_clip_path(root, cp),
             None => false,
         };
-        let opacity = root.style.opacity.clamp(0.0, 1.0);
+        let (opacity, filters) = paint_effects(&root.style);
         let layer = opacity < 1.0 || root.style.mix_blend_mode != 0;
         if layer && opacity <= 0.0 && !promote {
             // Invisible but still hit-testable (transparent overlays,
@@ -1597,8 +1610,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         // A filter can bring painting from outside the painted area into
         // it (a drop-shadow offset, a blur): cull against the grown area.
-        if !root.style.filters.is_empty() {
-            let e = crate::filter::spread(&root.style.filters);
+        if !filters.is_empty() {
+            let e = crate::filter::spread(filters);
             let b = self.bounds;
             self.bounds = Rect::new(b.x - e, b.y - e, b.w + 2.0 * e, b.h + 2.0 * e);
         }
@@ -1609,12 +1622,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // `filter`: the painted items move into a filtered group (not
         // around sticky descendants, whose items are patched in place).
         // A `url()` that names no `<filter>` disables the whole list.
-        let url_filters = crate::filter::resolve_urls(root, &root.style.filters, self.ctx, &self.list.items[filter_start.0..], self.filter_resources);
-        if !root.style.filters.is_empty() && self.list.sticky.len() == filter_start.1 && !matches!(url_filters, Some(None)) {
+        let url_filters = crate::filter::resolve_urls(root, filters, self.ctx, &self.list.items[filter_start.0..], self.filter_resources);
+        if !filters.is_empty() && self.list.sticky.len() == filter_start.1 && !matches!(url_filters, Some(None)) {
             let items: Vec<DisplayItem> = self.list.items.drain(filter_start.0..).collect();
             self.forget_scrollers(filter_start.0);
             self.forget_runs(filter_start.0);
-            let e = crate::filter::spread(&root.style.filters);
+            let e = crate::filter::spread(filters);
             let mut b = group_bounds_of();
             // 3D-transformed descendants may project far outside the boxes.
             if items.iter().any(|it| matches!(it, DisplayItem::Transform3d(_))) {
@@ -1625,15 +1638,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             let svg = url_filters.flatten();
             let bounds = match &svg {
-                Some(u) => u.bounds(&root.style.filters, b),
+                Some(u) => u.bounds(filters, b),
                 None => Rect::new(b.x - e, b.y - e, b.w + 2.0 * e, b.h + 2.0 * e),
             };
-            self.list.push(DisplayItem::Filtered { bounds, filters: root.style.filters.clone(), items, svg });
+            self.list.push(DisplayItem::Filtered { bounds, filters: filters.to_vec(), items, svg });
         }
         // Blended descendants mix with this group only: isolate it (the
         // root element's group too, unless the page background painted
         // under it is the root element's: CSS Compositing 1 §4.1).
-        if root.style.filters.is_empty()
+        if filters.is_empty()
             && (!std::ptr::eq(root, self.root) || !self.canvas_bg)
             && self.list.sticky.len() == filter_start.1
             && self.blends > blends_before
@@ -1920,7 +1933,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Does `b` paint as one composited group of its own (where clips
     /// can move inside without changing the result)?
     fn forms_group(b: &LayoutBox) -> bool {
-        b.style.filters.is_empty() && b.style.backdrop_filters.is_empty() && (b.style.opacity < 1.0 || b.style.mix_blend_mode != 0)
+        let (opacity, filters) = paint_effects(&b.style);
+        filters.is_empty() && b.style.backdrop_filters.is_empty() && (opacity < 1.0 || b.style.mix_blend_mode != 0)
     }
 
     /// Has `b` absolutely positioned descendants whose containing block is
@@ -1977,7 +1991,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let visible = bs.display != rabbithole_style::Display::None && bs.visibility == Visibility::Visible;
             backdrop_hit = visible && bs.pointer_events != PointerEvents::None;
             if visible && !bs.background_color.is_transparent() {
-                self.list.push(DisplayItem::Rect { rect: vp, color: bs.background_color.scale_alpha(bs.opacity.clamp(0.0, 1.0)), radius: 0.0 });
+                self.list.push(DisplayItem::Rect { rect: vp, color: bs.background_color.scale_alpha(paint_effects(&bs).0), radius: 0.0 });
             }
         }
         if backdrop_hit { self.record_hit(vp, Some(node)); }
@@ -3346,7 +3360,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     break;
                 }
                 seen.push(n);
-                if self.ctx.styles.get(n).is_some_and(|st| st.opacity < 1.0 && st.display == rabbithole_style::Display::Inline && st.visibility != Visibility::Hidden) {
+                if self.ctx.styles.get(n).is_some_and(|st| st.display == rabbithole_style::Display::Inline && paint_effects(st).0 < 1.0 && st.visibility != Visibility::Hidden) {
                     roots.retain(|&r| !self.in_inline(Some(r), n, b));
                     if !roots.iter().any(|&r| self.in_inline(Some(n), r, b)) {
                         roots.push(n);
@@ -3435,13 +3449,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 grow(f.rect);
                 if f.node == Some(root) {
                     if let FragmentKind::InlineBox { style, .. } = &f.kind {
-                        opacity = style.opacity.clamp(0.0, 1.0);
+                        opacity = paint_effects(style).0;
                     }
                 }
             }
         }
         if let Some(st) = self.ctx.styles.get(root) {
-            opacity = st.opacity.clamp(0.0, 1.0);
+            opacity = paint_effects(st).0;
         }
         let floats: Vec<&'t LayoutBox> = b.children.iter().filter(|c| c.flow.is_float() && !Self::is_deferred(c) && !c.clamped && self.in_inline(c.node, root, b)).collect();
         for c in &floats {

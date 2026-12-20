@@ -1774,6 +1774,8 @@ impl<'a> Builder<'a> {
         inner.z_index = None;
         inner.transform.clear();
         inner.opacity = 1.0;
+        // The wrapper filters the table and caption as one group.
+        inner.filters.clear();
         let mut wrapper = LayoutBox::new(if table.kind == BoxKind::InlineBlock { BoxKind::InlineBlock } else { BoxKind::Block }, table.node, Rc::new(ws));
         wrapper.flow = table.flow;
         wrapper.bfc_root = true;
