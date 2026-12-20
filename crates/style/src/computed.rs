@@ -2683,8 +2683,6 @@ pub struct ComputedStyle {
     /// `outline-offset: inset` (CSS UI 4): the outline is drawn inside the
     /// border edge (an offset of minus the outline width).
     pub outline_offset_inset: bool,
-    /// `filter: opacity()/blur()/grayscale()` — only opacity is applied (multiplied into `opacity`).
-    pub backdrop: bool,
     /// SVG presentation properties declared for the element by the page
     /// (`fill`, `stroke`, ...), as specified tokens, for the SVG renderer.
     pub svg_props: Vec<(String, Vec<rabbithole_css::Token>)>,
@@ -3161,7 +3159,6 @@ impl ComputedStyle {
             outline_color: None,
             outline_offset: 0.0,
             outline_offset_inset: false,
-            backdrop: false,
             svg_props: Vec::new(),
             filters: Vec::new(),
             backdrop_filters: Vec::new(),

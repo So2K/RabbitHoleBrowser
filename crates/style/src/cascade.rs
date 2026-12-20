@@ -3852,7 +3852,6 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.creates_stacking_context = from.creates_stacking_context;
         }
         "backdrop-filter" | "-webkit-backdrop-filter" => {
-            to.backdrop = from.backdrop;
             to.backdrop_filters = from.backdrop_filters.clone();
         }
         "contain-intrinsic-size" => {

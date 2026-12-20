@@ -692,12 +692,10 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "backdrop-filter" => {
             if values::is_ident(c0, "none") && comps.len() == 1 {
-                style.backdrop = false;
                 style.backdrop_filters.clear();
                 return true;
             }
             let Some(ops) = parse_filter_list(comps, current, ctx) else { return true };
-            style.backdrop = true;
             style.backdrop_filters = ops;
             style.creates_stacking_context = true;
         }
