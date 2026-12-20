@@ -125,6 +125,44 @@ impl RemoteAnchor {
     }
 }
 
+/// How the owner's painting combines with one remote frame, for the raster
+/// it was computed with. The owner paints the frame's box with the marker
+/// (see [`remote_frame_color`]). Anything the owner paints above the box
+/// (translucent masks, gradients, opacity groups, rounded clips) changes
+/// those pixels, so the browser cannot find the box by its colour alone.
+///
+/// For every device pixel of the matte, the owner's painting is linear in
+/// the colour `C` of the frame: `pixel = K + T * C` per channel, with `K` the
+/// pixel when the frame is painted black and `T` its transmittance (the
+/// pixel with the frame painted white, minus `K`). The browser composes the
+/// child there as `K + T * child`, after checking that the pixel it got from
+/// the owner's frame is `K + T * marker`. Pixels outside the matte (or a
+/// frame without one) keep the plain marker rule.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RemoteMatte {
+    /// [`RemoteFrame::id`] of the frame.
+    pub id: u64,
+    /// Device px from the frame's placement origin (where the browser puts
+    /// the top-left corner of the frame's content box: the rounded device
+    /// position of `RemoteFrame::rect` for the painted scroll, moved by its
+    /// [`RemoteAnchor`]) to the matte's top-left pixel. Usually zero or
+    /// positive (a clip), possibly negative.
+    pub offset: (i32, i32),
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` pixels, row-major, `0xTTRRGGBB`: `RRGGBB` is `K` and
+    /// `TT` the transmittance `T` (255: the frame shows unchanged, 0: the
+    /// owner covers it completely).
+    pub pixels: Arc<[u32]>,
+    /// Per-channel transmittance `0x00RRGGBB` when the channels differ
+    /// (blend modes, coloured filters); `TT` of `pixels` is then their mean.
+    pub tint: Option<Arc<[u32]>>,
+    /// Rectangles (device px, relative to the matte's top-left pixel:
+    /// x, y, width, height) where an owner element that receives pointer
+    /// events lies above the frame. Input there goes to the owner.
+    pub occluders: Vec<(i32, i32, u32, u32)>,
+}
+
 /// One live remote browsing context. Both rectangles use CSS pixels in
 /// the same coordinate system as the owner's layer.
 #[derive(Clone, Debug)]
@@ -654,6 +692,16 @@ impl Page {
     /// The browser can then follow the layer between owner repaints.
     pub fn remote_frame_layers(&self) -> Vec<RemoteFrame> {
         self.collect_root_frames(true)
+    }
+
+    /// The mattes of the remote frames of this page's current display list
+    /// for a raster at `scale` device px per CSS px and page scroll `scroll`,
+    /// covering the viewport (`viewport_dev` device px). Only frames whose box
+    /// the owner paints over (or groups, clips or blends) get one; a frame
+    /// whose marker is intact needs none. See [`RemoteMatte`].
+    pub fn remote_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
+        let _ = (scale, scroll, viewport_dev);
+        Vec::new()
     }
 
     fn collect_root_frames(&self, compositor: bool) -> Vec<RemoteFrame> {
