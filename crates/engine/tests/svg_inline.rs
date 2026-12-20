@@ -630,3 +630,77 @@ fn svg_paint_order_applies_to_the_stroked_outlines_of_text_runs() {
     let (tail, _) = colors(&e, &p);
     assert!(tail > 100, "long runs must retain the final glyphs");
 }
+
+#[test]
+fn svg_shape_dimensions_resolve_in_the_nearest_user_space() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=300 height=160>
+        <svg id=nested x=20 width=120 height=80 viewBox='0 0 60 40'>
+          <g id=group width=200 style='width:30%'>
+            <rect id=r width=18 fill=red style='font-size:10px;width:calc(50% + 1em);height:50%'/>
+          </g>
+        </svg></svg>"));
+    let sizes = |e: &mut Engine, p: &mut Page| eval(e, p, "[cr.width, cr.height, cr.inlineSize, cr.blockSize].join('/')");
+    let other = eval(&mut e, &mut p, "var id = s => document.getElementById(s), r = id('r'), v = id('nested'), g = id('group');
+        var cr = getComputedStyle(r), cv = getComputedStyle(v), cg = getComputedStyle(g);
+        [getComputedStyle(id('s')).width, cv.width, cv.height, cg.width, cg.height].join('/')");
+    assert_eq!(other, "300px/auto/auto/30%/auto");
+    assert_eq!(sizes(&mut e, &mut p), "40px/20px/40px/20px");
+    let probe = |e: &mut Engine, p: &mut Page, x: u32, painted| {
+        let js = format!("document.elementFromPoint({x}, 10).id === 'r'");
+        assert_eq!(eval(e, p, &js), if painted { "true" } else { "false" });
+        e.present(p);
+        assert_eq!(rgb(e, p, x, 10), if painted { (255, 0, 0) } else { (255, 255, 255) });
+    };
+    probe(&mut e, &mut p, 96, true);
+    probe(&mut e, &mut p, 104, false);
+    eval(&mut e, &mut p, "v.setAttribute('viewBox','0 0 120 80')");
+    assert_eq!(sizes(&mut e, &mut p), "70px/40px/70px/40px");
+    probe(&mut e, &mut p, 85, true);
+    probe(&mut e, &mut p, 96, false);
+    eval(&mut e, &mut p, "g.style.display='none'");
+    assert_eq!(eval(&mut e, &mut p, "[cr.width,cr.height].join('/')"), "calc(50% + 10px)/50%");
+    eval(&mut e, &mut p, "g.style.display=''; r.style.width='auto'");
+    assert_eq!(sizes(&mut e, &mut p), "0px/40px/0px/40px");
+    probe(&mut e, &mut p, 32, false);
+    eval(&mut e, &mut p, "r.style.width=''");
+    assert_eq!(sizes(&mut e, &mut p), "18px/40px/18px/40px");
+    probe(&mut e, &mut p, 32, true);
+}
+
+#[test]
+fn svg_shape_dimensions_validate_attributes_and_follow_nested_viewports() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=root width=240 height=120>
+        <svg id=n width='50%' height='50%'>
+          <rect id=r width='-10%' height='-10px'/><image id=i width='50%'/><foreignObject id=f width='25%'/>
+        </svg></svg>"));
+    let sizes = |e: &mut Engine, p: &mut Page| eval(e, p, "[r.width.baseVal.value, r.height.baseVal.value, cr.width, cr.height, ci.width, cf.width].join('/')");
+    eval(&mut e, &mut p, "var id = s => document.getElementById(s), r = id('r');
+        var cr = getComputedStyle(r), ci = getComputedStyle(id('i')), cf = getComputedStyle(id('f'))");
+    assert_eq!(sizes(&mut e, &mut p), "0/0/0px/0px/60px/30px");
+    eval(&mut e, &mut p, "id('n').setAttribute('width','80'); r.setAttribute('width','50%'); r.setAttribute('height','25%')");
+    assert_eq!(sizes(&mut e, &mut p), "40/15/40px/15px/40px/20px");
+    eval(&mut e, &mut p, "r.style.display='none'");
+    assert_eq!(eval(&mut e, &mut p, "[cr.width,cr.height].join('/')"), "50%/25%");
+}
+
+#[test]
+fn svg_shape_dimensions_keep_cssom_bbox_and_paint_in_user_units() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=120 height=60 viewBox='0 0 120 60' style='zoom:2'>
+        <rect id=r width='2em' height='10' style='font-size:12px' fill='red'/>
+        </svg>"));
+    let dims = |e: &mut Engine, p: &mut Page| eval(e, p, "[cs.width, cr.width, cr.height, r.getBBox().width, r.getBBox().height, r.width.baseVal.value].join('/')");
+    eval(&mut e, &mut p, "var r = document.getElementById('r'), s = document.getElementById('s'), cr = getComputedStyle(r), cs = getComputedStyle(s)");
+    assert_eq!(dims(&mut e, &mut p), "120px/24px/10px/24/10/24");
+    assert_eq!(rgb(&e, &p, 46, 10), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 52, 10), (255, 255, 255));
+    eval(&mut e, &mut p, "r.style.width='calc(25% + 5px)'; r.style.height='calc(20% + 1px)'");
+    assert_eq!(dims(&mut e, &mut p), "120px/35px/13px/35/13/24");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 66, 22), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 76, 22), (255, 255, 255));
+    eval(&mut e, &mut p, "r.style.width='auto'; r.style.height='auto'");
+    assert_eq!(dims(&mut e, &mut p), "120px/0px/0px/0/0/24");
+}

@@ -1398,11 +1398,14 @@ pub struct SvgGeometry {
     pub ry: Length,
     pub x: Length,
     pub y: Length,
+    /// An explicit CSS auto overrides the corresponding SVG attribute.
+    pub width_auto: bool,
+    pub height_auto: bool,
 }
 
 impl Default for SvgGeometry {
     fn default() -> Self {
-        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0) }
+        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0), width_auto: false, height_auto: false }
     }
 }
 
@@ -1431,6 +1434,24 @@ impl SvgGeometry {
             "y" => self.y = v,
             _ => {}
         }
+    }
+}
+
+impl ComputedStyle {
+    /// Width or height in SVG user units. Absent CSS leaves the attribute
+    /// in effect without putting every shape's dimensions in its style.
+    pub fn svg_dimension(&self, name: &str) -> Option<Length> {
+        let size = match name { "width" => self.width, "height" => self.height, _ => return None };
+        if size.is_auto() {
+            let g = self.svg_geometry.as_deref()?;
+            let explicit = if name == "width" { g.width_auto } else { g.height_auto };
+            if !explicit { return None; }
+        }
+        Some(match size {
+            Length::Px(v) => Length::Px(v / self.effective_zoom),
+            Length::Calc(v, p) => Length::Calc(v / self.effective_zoom, p),
+            other => other,
+        })
     }
 }
 

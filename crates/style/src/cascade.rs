@@ -2039,6 +2039,18 @@ fn apply_declarations(
             let ctx = ApplyCtx { len, pseudo, base: matched.base, document_base: opts.document_base, resolve: opts.resolve_url };
             apply_property(name, value, &mut style, parent, &ctx);
         }
+        // A shape's presentation attributes are read directly to keep
+        // charts shareable. Only explicit CSS auto needs disambiguating.
+        if !pseudo && matches!(name, "width" | "height" | "inline-size" | "block-size")
+            && (values::is_ident(value, "auto") || wide_keyword(value).is_some())
+            && doc.element(node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg) {
+            let mapped = logical_to_physical(name, style.writing_mode, style.direction == Direction::Rtl);
+            match mapped.as_deref().unwrap_or(name) {
+                "width" if style.width.is_auto() => style.svg_geometry.get_or_insert_with(Default::default).width_auto = true,
+                "height" if style.height.is_auto() => style.svg_geometry.get_or_insert_with(Default::default).height_auto = true,
+                _ => {}
+            }
+        }
         if let Some(prop) = current_color_longhand(name) {
             track_current_color(&mut style, parent, prop, value);
         } else if name == "background" {
@@ -3091,15 +3103,16 @@ pub fn svg_transform_matrix(text: &str) -> Option<[f64; 6]> {
 }
 
 /// A non-negative CSS length with a unit, from the `width` / `height`
-/// attribute of an `<svg>` (`1em`, `2rem`, `10mm`, ...): the CSS text, or
+/// attribute of an SVG element (`1em`, `2rem`, `10mm`, ...): the CSS text, or
 /// `None` for a unitless number, a percentage or anything else.
-fn svg_length_attr(v: &str) -> Option<String> {
+fn svg_length_attr(v: &str, include_absolute: bool) -> Option<String> {
     let v = v.trim();
     let unit_at = v.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
     let (num, unit) = v.split_at(unit_at);
     let n: f32 = num.parse().ok().filter(|n: &f32| n.is_finite() && *n >= 0.0)?;
     let unit = unit.to_ascii_lowercase();
-    matches!(unit.as_str(), "em" | "rem" | "ex" | "ch" | "pt" | "pc" | "mm" | "cm" | "in" | "q" | "vw" | "vh" | "vmin" | "vmax").then(|| format!("{n}{unit}"))
+    (matches!(unit.as_str(), "em" | "rem" | "ex" | "ch" | "q" | "vw" | "vh" | "vmin" | "vmax")
+        || include_absolute && matches!(unit.as_str(), "pt" | "pc" | "mm" | "cm" | "in")).then(|| format!("{n}{unit}"))
 }
 
 /// The presentation attributes of an SVG element as declarations.
@@ -3112,9 +3125,13 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
         // (The SVG painting properties are not mapped either: the renderer
         // reads their attributes, and so does getComputedStyle. Mapping them
         // gave every shape of a chart its own declarations to apply.)
-        // Variables and calculated stroke metrics need the cascade's
-        // substitution and length context. Leave simple attributes alone.
-        let mapped = svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("))
+        // Variables, calculated lengths and relative units need the
+        // cascade's length context. Keep simple shape sizes shareable.
+        let contextual_size = matches!(name, "width" | "height")
+            && matches!(el.tag.as_str(), "rect" | "image" | "foreignObject")
+            && (value.contains('(') || (value.trim_end().ends_with(|c: char| c.is_ascii_alphabetic())
+                && !value.trim_end().ends_with("px") && svg_length_attr(value, false).is_some()));
+        let mapped = contextual_size || svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("))
             || (svg_stroke_metric(name) && value.contains('('));
         // (A value cannot add other declarations.)
         if !mapped || value.contains([';', '{', '}', '!']) || value.trim().is_empty() {
@@ -3150,7 +3167,10 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         let v = v.trim_end_matches("px");
         v.parse::<f32>().ok().map(|n| format!("{n}px"))
     };
+    let nested_svg = tag == "svg" && doc.parent(node).and_then(|p| doc.element(p)).is_some_and(|p| p.ns == rabbithole_dom::Namespace::Svg);
     match tag {
+        // Nested SVG attributes define a viewport, not a CSS box.
+        "svg" if nested_svg => {}
         // Only an image button maps its width and height (HTML §15.4.3).
         "input" if !el.attr("type").is_some_and(|t| t.trim().eq_ignore_ascii_case("image")) => {}
         // A canvas's width/height attributes set its bitmap (natural) size,
@@ -3158,7 +3178,7 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         "img" | "td" | "th" | "table" | "iframe" | "video" | "embed" | "object" | "hr" | "col" | "colgroup" | "svg" | "input" | "select" => {
             // The `width` / `height` of an `<svg>` are lengths (SVG 2 §8.2),
             // not HTML dimension values: `1em` is a font-relative size.
-            let dim = |v: &str| if tag == "svg" { svg_length_attr(v).or_else(|| dim(v)) } else { dim(v) };
+            let dim = |v: &str| if tag == "svg" { svg_length_attr(v, true).or_else(|| dim(v)) } else { dim(v) };
             if let Some(w) = el.attr("width").and_then(dim) {
                 css.push_str(&format!("width:{w};"));
             }
@@ -3174,7 +3194,7 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         svg_presentation_css(el, &mut css);
         // The transform attribute of an outermost <svg> transforms its CSS
         // box (as a matrix: the attribute's grammar differs from CSS).
-        if tag == "svg" && !doc.parent(node).and_then(|p| doc.element(p)).is_some_and(|p| p.ns == rabbithole_dom::Namespace::Svg) {
+        if tag == "svg" && !nested_svg {
             if let Some(m) = el.attr("transform").and_then(svg_transform_matrix) {
                 let r = |v: f64| (v * 1e6).round() / 1e6;
                 css.push_str(&format!("transform:matrix({}, {}, {}, {}, {}, {});", r(m[0]), r(m[1]), r(m[2]), r(m[3]), r(m[4]), r(m[5])));

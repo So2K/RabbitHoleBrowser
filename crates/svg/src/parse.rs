@@ -203,6 +203,65 @@ struct Builder<'a> {
     filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
 }
 
+/// The same user-space dimensions drive SVG geometry and CSSOM.
+#[derive(Clone, Copy)]
+struct Viewport {
+    width: Option<Length>,
+    height: Option<Length>,
+    viewbox: Option<ViewBox>,
+}
+
+impl Viewport {
+    fn read(doc: &Document, n: NodeId) -> Self {
+        Self {
+            width: doc.attr(n, "width").and_then(parse_length),
+            height: doc.attr(n, "height").and_then(parse_length),
+            viewbox: attr_ci(doc, n, "viewbox").and_then(parse_viewbox),
+        }
+    }
+
+    fn intrinsic(self) -> (Option<f32>, Option<f32>) {
+        let px = |l| match l { Some(Length::Px(v)) if v > 0.0 => Some(v), _ => None };
+        (px(self.width), px(self.height))
+    }
+
+    fn root(self, layout: Option<(f32, f32)>) -> (f32, f32) {
+        // With both intrinsic dimensions an image synthesizes a viewBox.
+        let (w, h) = self.intrinsic();
+        self.viewbox.map(|v| (v.w, v.h)).or(w.zip(h)).or(layout)
+            .unwrap_or((w.unwrap_or(300.0), h.unwrap_or(150.0)))
+    }
+
+    fn nested(self, parent: (f32, f32)) -> ((f32, f32), (f32, f32)) {
+        let w = self.width.map_or(parent.0, |l| l.resolve(parent.0));
+        let h = self.height.map_or(parent.1, |l| l.resolve(parent.1));
+        ((w, h), self.viewbox.map_or((w, h), |v| (v.w, v.h)))
+    }
+}
+
+/// Nearest viewport in user units for an SVG descendant. Only the outer
+/// SVG owns a layout box. Nested viewports can depend on its dimensions.
+pub fn element_viewport(doc: &Document, node: NodeId, layout: impl Fn(NodeId) -> Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let mut ancestors: Vec<Viewport> = Vec::new();
+    let mut current = node;
+    for _ in 0..MAX_DEPTH {
+        current = doc.parent(current)?;
+        let el = doc.element(current)?;
+        if el.ns != rabbithole_dom::Namespace::Svg { return None; }
+        if el.tag != "svg" { continue; }
+        let view = Viewport::read(doc, current);
+        if let Some(size) = layout(current) {
+            let mut size = view.root(Some(size));
+            for nested in ancestors.iter().rev() {
+                size = nested.nested(size).1;
+            }
+            return Some(size);
+        }
+        ancestors.push(view);
+    }
+    None
+}
+
 /// Build the tree for the `<svg>` element `root`.
 pub fn build(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>) -> Option<Built> {
     build_in(doc, root, style_of, None, None)
@@ -227,26 +286,13 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
         s.active_rules(&env, &mut rules);
     }
 
-    // Root viewport: width/height attributes (px), else viewBox, else 300×150.
-    let width = doc.attr(root, "width").and_then(parse_length).and_then(|l| match l {
-        Length::Px(v) if v > 0.0 => Some(v),
-        _ => None,
-    });
-    let height = doc.attr(root, "height").and_then(parse_length).and_then(|l| match l {
-        Length::Px(v) if v > 0.0 => Some(v),
-        _ => None,
-    });
-    // Zero `width` / `height` attributes: natural dimensions of zero.
-    let zero = |name: &str| doc.attr(root, name).and_then(parse_length).is_some_and(|l| matches!(l, Length::Px(v) if v == 0.0));
-    let zero_size = (zero("width"), zero("height"));
-    let viewbox = attr_ci(doc, root, "viewbox").and_then(parse_viewbox);
+    let view = Viewport::read(doc, root);
+    let (width, height) = view.intrinsic();
+    let viewbox = view.viewbox;
+    let zero = |l| matches!(l, Some(Length::Px(v)) if v == 0.0);
+    let zero_size = (zero(view.width), zero(view.height));
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
-    // Percentages resolve against the viewBox, else the intrinsic size when
-    // both dimensions are given (an image synthesizes that viewBox), else
-    // the concrete size of the image.
-    let both = width.zip(height);
-    let vw = viewbox.map(|v| v.w).or(both.map(|b| b.0)).or(viewport.map(|v| v.0)).or(width).unwrap_or(300.0);
-    let vh = viewbox.map(|v| v.h).or(both.map(|b| b.1)).or(viewport.map(|v| v.1)).or(height).unwrap_or(150.0);
+    let (vw, vh) = view.root(viewport);
 
     let mut b = Builder { doc, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
     let root_idx = b.build_node(root, 0, true)?;
@@ -289,6 +335,13 @@ impl<'a> Builder<'a> {
     /// value (CSS or the attribute), else the attribute.
     fn geo(&self, n: NodeId, name: &str) -> Option<String> {
         (self.style_of)(n, name).or_else(|| self.attr(n, name).map(str::to_string))
+    }
+
+    fn size(&self, n: NodeId, name: &str, reference: f32, default: f32) -> f32 {
+        if let Some(value) = (self.style_of)(n, name) {
+            return crate::units::css_len(&value, reference).unwrap_or(default).max(0.0);
+        }
+        length_or(self.attr(n, name), reference, default)
     }
 
     fn href(&self, n: NodeId) -> Option<String> {
@@ -427,12 +480,12 @@ impl<'a> Builder<'a> {
                 } else {
                     let x = length_or(self.attr(n, "x"), vw, 0.0);
                     let y = length_or(self.attr(n, "y"), vh, 0.0);
-                    let w = length_or(self.attr(n, "width"), vw, vw);
-                    let h = length_or(self.attr(n, "height"), vh, vh);
-                    let viewbox = self.attr(n, "viewbox").and_then(parse_viewbox);
+                    let view = Viewport::read(self.doc, n);
+                    let viewbox = view.viewbox;
                     let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                     let saved = self.viewport;
-                    self.viewport = (viewbox.map(|v| v.w).unwrap_or(w), viewbox.map(|v| v.h).unwrap_or(h));
+                    let ((w, h), child_view) = view.nested(saved);
+                    self.viewport = child_view;
                     let children = self.build_children(n, depth);
                     self.viewport = saved;
                     let overflow_visible = spec.overflow_visible.unwrap_or(false);
@@ -504,8 +557,8 @@ impl<'a> Builder<'a> {
             "rect" => {
                 let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
                 let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
-                let w = length_or(self.geo(n, "width").as_deref(), vw, 0.0);
-                let h = length_or(self.geo(n, "height").as_deref(), vh, 0.0);
+                let w = self.size(n, "width", vw, 0.0);
+                let h = self.size(n, "height", vh, 0.0);
                 if w <= 0.0 || h <= 0.0 {
                     return None;
                 }
@@ -572,8 +625,8 @@ impl<'a> Builder<'a> {
                 let image = decode_data_url(&href)?;
                 let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
                 let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
-                let w = self.geo(n, "width").as_deref().and_then(parse_length).map(|l| l.resolve(vw)).unwrap_or(image.natural_width as f32);
-                let h = self.geo(n, "height").as_deref().and_then(parse_length).map(|l| l.resolve(vh)).unwrap_or(image.natural_height as f32);
+                let w = self.size(n, "width", vw, image.natural_width as f32);
+                let h = self.size(n, "height", vh, image.natural_height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }
