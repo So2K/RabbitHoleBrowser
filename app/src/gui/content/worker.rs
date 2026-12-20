@@ -2713,6 +2713,7 @@ impl Worker {
             pp.head += &format!(" first_rect={:?}", page.display_list.items.get(1).map(|i| match i { DisplayItem::Rect { rect, color, .. } => format!("{}x{}@{},{} a={}", rect.w, rect.h, rect.x, rect.y, color.a), _ => "-".into() }));
         }
         pp.canvas = (w, h);
+        pp.whole_base = tiled::needs_whole_paint(&page.display_list.items[..base_end]);
         let mut partial: Option<Canvas> = None;
         let mut spare: Option<Canvas> = None;
         // How the base pixels were brought up to date: rows shifted and
@@ -3045,15 +3046,18 @@ impl Worker {
                 if kind == LayerKind::FixedBackdrop {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
+                    let bd_t = Instant::now();
                     let below = viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers);
                     let layer = PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below);
                     debug_time("fixed backdrop layer", t);
+                    pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
                 }
                 if let LayerKind::StickyBackdrop(n) = kind {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
+                    let bd_t = Instant::now();
                     let motion = LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll };
                     let layer = PageLayer::scrolling_backdrop_rows(items, w, h, s, &page.fonts, origin, fixed_origin, motion, |top, bottom| {
                         let from = top as usize * w as usize;
@@ -3063,6 +3067,7 @@ impl Worker {
                         below
                     });
                     debug_time("sticky backdrop layer", t);
+                    pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
                     if !layer.is_empty() { layers.push(Arc::new(layer)); }
                     continue;
                 }
@@ -5330,17 +5335,17 @@ fn paint_prof_level() -> u8 {
 #[derive(Default)]
 struct PaintProf {
     layout_us: u64, present_us: u64, base_us: u64, copy_us: u64, layers_us: u64, tail_us: u64, send_us: u64, total_us: u64,
-    head: String, fixed_pushes: u32, skipped: bool, items: u32, canvas: (u32, u32), reason: &'static str, dy: i64, area: u64, regions: u32, partial: bool, layers_n: u32,
+    head: String, fixed_pushes: u32, skipped: bool, items: u32, canvas: (u32, u32), reason: &'static str, dy: i64, area: u64, regions: u32, partial: bool, layers_n: u32, backdrop_us: u64, whole_base: bool,
     profile: Option<rabbithole_engine::layout::paint::ItemProfile>,
 }
 
 impl PaintProf {
     fn emit(&self) {
         let mut line = format!(
-            "rh-paintprof {}{} reason={} canvas={}x{} area={} regions={} dy={} items={} layers={} total={:.2} layout={:.2} present={:.2} base={:.2} copy={:.2} layers_ms={:.2} tail={:.2} send={:.2}",
+            "rh-paintprof {}{} reason={} canvas={}x{} area={} regions={} dy={} items={} layers={} total={:.2} layout={:.2} present={:.2} base={:.2} copy={:.2} layers_ms={:.2} backdrop_ms={:.2} whole_base={} tail={:.2} send={:.2}",
             if self.partial { "part" } else { "full" }, if self.skipped { "-skipped" } else { "" }, self.reason, self.canvas.0, self.canvas.1, self.area, self.regions, self.dy, self.items, self.layers_n,
             self.total_us as f64 / 1e3, self.layout_us as f64 / 1e3, self.present_us as f64 / 1e3, self.base_us as f64 / 1e3, self.copy_us as f64 / 1e3,
-            self.layers_us as f64 / 1e3, self.tail_us as f64 / 1e3, self.send_us as f64 / 1e3);
+            self.layers_us as f64 / 1e3, self.backdrop_us as f64 / 1e3, self.whole_base, self.tail_us as f64 / 1e3, self.send_us as f64 / 1e3);
         if !self.head.is_empty() { line += &format!(" head=[{}] pushfixed={}", self.head, self.fixed_pushes); }
         if let Some(p) = &self.profile {
             let mut v: Vec<_> = p.by_kind.iter().collect();
