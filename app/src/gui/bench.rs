@@ -430,7 +430,10 @@ fn threaded_run(url: Url, duration: Duration, shot: Option<String>, opts: Probe)
     }
     if let Some(path) = shot {
         match &frame {
-            Some(f) if embedded != 0 => {
+            // Compose like the window does: tile frames keep fixed-position
+            // and canvas layers outside the base canvas, so the flattened base
+            // alone misses them.
+            Some(f) if embedded != 0 || f.has_moving_layers() || !f.layers.is_empty() => {
                 let height = h - 120;
                 let mut viewport = Canvas::new(w, height);
                 viewport.clear(rabbithole_engine::gfx::Color::rgb(0xf1, 0xf3, 0xf4));
