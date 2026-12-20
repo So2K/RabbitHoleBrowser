@@ -458,11 +458,14 @@ impl Canvas {
         for y in b.y0..b.y1 {
             let row = y as usize * w;
             let py = y as f32 + 0.5;
+            // On a large circle the straight section can be empty. Use
+            // the ellipse to skip the interior and the empty corners too.
+            let (lo, hi) = outer.arc_span(y, false).map_or((b.x0, b.x1), |(l, r)| (b.x0.max(l), b.x1.min(r)));
             let (skip0, skip1) = match hole {
                 Some((top, bottom, x0, x1)) if y >= top && y < bottom && x1 > x0 => (x0, x1),
-                _ => (i32::MAX, i32::MAX),
+                _ => inner.and_then(|i| i.arc_span(y, true)).unwrap_or((hi, hi)),
             };
-            for x in (b.x0..b.x1.min(skip0)).chain(b.x0.max(skip1)..b.x1) {
+            for x in (lo..hi.min(skip0)).chain(lo.max(skip1)..hi) {
                 let cov_outer = outer.coverage(x, y);
                 if cov_outer <= 0.0 {
                     continue;

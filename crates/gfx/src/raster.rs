@@ -366,6 +366,32 @@ impl RoundedBox {
         }
     }
 
+    /// Row limits for a box with four equal, rounded corners. For an
+    /// outer edge, include every pixel touched by the ellipse. For an
+    /// inner edge, skip only pixels entirely covered. The two extremes
+    /// of the row bound all the 4x4 antialiasing samples within it.
+    pub(crate) fn arc_span(&self, y: i32, inner: bool) -> Option<(i32, i32)> {
+        let (rx, ry) = self.radii[0];
+        if rx < 8. || ry < 8. || !self.radii.iter().all(|r| *r == (rx, ry)) { return None; }
+        let (rx, ry) = (rx as f64, ry as f64);
+        let r = self.r;
+        let edge = (y as f64 - r.y as f64).min(r.y as f64 + r.h as f64 - y as f64 - 1.);
+        if edge >= ry || inner && edge < 0. { return None; }
+        let depth = (edge + if inner { 0. } else { 1. }).clamp(0., ry);
+        let v = 1. - depth / ry;
+        let inset = rx * (1. - (1. - v * v).sqrt());
+        if !inset.is_finite() { return None; }
+        // Keep a guard pixel at either end for rounding of the ellipse.
+        let (left, right) = (r.x as f64 + inset, r.x as f64 + r.w as f64 - inset);
+        if inner {
+            let a = (left + 1.).ceil() as i32;
+            let b = (right - 1.).floor() as i32;
+            (a < b).then_some((a, b))
+        } else {
+            Some(((left - 1.).floor() as i32, (right + 1.).ceil() as i32))
+        }
+    }
+
     /// Render the coverage into a mask limited to `limit` [x0,y0,x1,y1).
     pub fn mask(&self, limit: (i32, i32, i32, i32)) -> Mask {
         let r = self.r;
@@ -535,6 +561,34 @@ mod rounded_box_tests {
             }
         }
         hits as f32 / 16.0
+    }
+
+    #[test]
+    fn rounded_border_row_limits_exclude_only_untouched_pixels() {
+        let mut count = 0;
+        for (w, h) in [(93., 93.), (130.25, 45.75), (46.125, 172.375), (127., 92.)] {
+            for left in [-15., 0.2, 1.9375] {
+                for (rx, ry) in [(400., 400.), (w / 2., h / 2.), (15.75, 12.125), (12., 200.)] {
+                    let r = Rect::new(left, -3.25 + left / 2., w, h);
+                    let shape = RoundedBox::new(r, [(rx, ry); 4]);
+                    for y in r.y.floor() as i32..r.bottom().ceil() as i32 {
+                        let outer = shape.arc_span(y, false);
+                        let inner = shape.arc_span(y, true);
+                        for x in r.x.floor() as i32..r.right().ceil() as i32 {
+                            if outer.is_some_and(|(a, b)| x < a || x >= b) {
+                                assert_eq!(shape.coverage(x, y), 0.);
+                                count += 1;
+                            }
+                            if inner.is_some_and(|(a, b)| x >= a && x < b) {
+                                assert_eq!(shape.coverage(x, y), 1.);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(count > 50_000);
     }
 
     #[test]
