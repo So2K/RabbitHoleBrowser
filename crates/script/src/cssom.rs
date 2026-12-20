@@ -2834,13 +2834,14 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     }
     if n.doc == 0 && svg::handles(prop) {
         let mut chain = Vec::new();
+        let presentation = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
         let mut cur = Some(n.node);
         while let Some(node) = cur {
             if with_doc(0, |doc| doc.element(node).is_some()) {
                 // (The presentation attribute of an SVG element, except an
                 // animation element's own fill.)
                 let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
-                    && !(prop == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
+                    && !(presentation == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
                     .and_then(|e| {
                         if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
                         if prop == "path-length" {
@@ -2848,7 +2849,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
                             let n: f32 = raw.trim().parse().ok()?;
                             return (n >= 0.0 && n.is_finite()).then(|| raw.to_string());
                         }
-                        e.attr(prop).map(str::to_string)
+                        e.attr(presentation).map(str::to_string)
                     }));
                 match with_env(|env| env.computed_style(node)) {
                     Some(s) => chain.push((s, attribute)),
@@ -4217,6 +4218,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "empty-cells",
     "field-sizing",
     "fill",
+    "fill-color",
     "fill-opacity",
     "fill-rule",
     "filter",
@@ -4410,6 +4412,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "stop-color",
     "stop-opacity",
     "stroke",
+    "stroke-color",
     "stroke-dasharray",
     "stroke-dashoffset",
     "stroke-linecap",

@@ -1136,6 +1136,9 @@
     if (/var\(/i.test(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
     if (COMPOUND.has(property)) return opaque(text, property);
+    // Named paint colors are as opaque to Typed OM as functional colors.
+    if ((property === 'fill' || property === 'stroke' || property === 'fill-color' || property === 'stroke-color') &&
+        !/^(?:currentcolor|none|context-fill|context-stroke)$/i.test(text)) return opaque(text, property);
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
     if (tokens.length === 1 && tokens[0].type === 'ident') return new CSSKeywordValue(tokens[0].name);
     const numeric = parseNumeric(tokens);
@@ -1337,7 +1340,7 @@
         // declared value.)
         // (currentcolor stays a keyword for the SVG color properties, which
         // getComputedStyle resolves.)
-        read: (p) => (['stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || N.computedValue(el, p, true) || el.style.getPropertyValue(p),
+        read: (p) => (['fill-color', 'stroke-color', 'stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || N.computedValue(el, p, true) || el.style.getPropertyValue(p),
         names: () => {
           const cs = g.getComputedStyle(el);
           const names = [];

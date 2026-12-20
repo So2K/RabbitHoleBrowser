@@ -1246,3 +1246,103 @@ fn svg_paint_server_fallback_tracks_missing_and_reinserted_templates() {
     e.present(&mut p);
     check(&e, &p, (0, 255, 0));
 }
+
+#[test]
+fn svg_color_longhands_support_colors_and_resolve_on_the_paint_target() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <style>
+          #layer {{ fill-color: lime; stroke-color: currentColor }}
+          #box {{ color: blue; stroke-width: 10px }}
+        </style>
+        <svg width="100" height="100">
+          <g id="layer"><rect id="box" x="10" y="10" width="80" height="80"/></g>
+        </svg>"##));
+    assert_eq!(eval(&mut e, &mut p, "['stroke-color','fill-color'].every(k =>
+        CSS.supports(k,'green') && CSS.supports(k,'currentColor') && CSS.supports(k,'var(--c)') &&
+        !CSS.supports(k,'none') && !CSS.supports(k,'3px') && !CSS.supports(k,'url(#id) red'))"), "true");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 255, 0));
+    assert_eq!(rgb(&e, &p, 10, 50), (0, 0, 255));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box');
+        var colors=()=>['fill-color','stroke-color'].map(k=>getComputedStyle(b).getPropertyValue(k)).join('/');
+        colors()"), "rgb(0, 255, 0)/rgb(0, 0, 255)");
+    eval(&mut e, &mut p, "b.style.cssText='--c:red;stroke-color:var(--c);fill-color:blue;stroke-color:invalid'");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 10, 50), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "colors()"), "rgb(0, 0, 255)/rgb(255, 0, 0)");
+    eval(&mut e, &mut p, "b.style.cssText='fill-color:red;fill:lime;stroke-color:lime;stroke:red'");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 255, 0));
+    assert_eq!(rgb(&e, &p, 10, 50), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "colors()"), "rgb(0, 255, 0)/rgb(255, 0, 0)");
+}
+
+#[test]
+fn svg_color_longhands_change_url_fallbacks_without_replacing_the_paint_server() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <svg width="100" height="100">
+          <linearGradient id="lg"><stop stop-color="lime"/></linearGradient>
+          <g fill="url(#lg) red"><rect id="box" x="10" y="10" width="80" height="80"
+             stroke="url(#lg) red" stroke-width="10" style="fill-color:blue;stroke-color:blue"/></g>
+        </svg>"##));
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 255, 0));
+    assert_eq!(rgb(&e, &p, 10, 50), (0, 255, 0));
+    eval(&mut e, &mut p, "document.getElementById('lg').remove()");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 10, 50), (0, 0, 255));
+}
+
+#[test]
+fn animated_svg_color_longhands_paint_and_cancel_without_changing_the_declaration() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="100" height="100">
+          <rect id="box" x="10" y="10" width="80" height="80" stroke-width="10"
+             style="fill-color:red;stroke-color:blue"/>
+        </svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box');
+        var a=b.animate([{strokeColor:'blue',fillColor:'red'},{strokeColor:'red',fillColor:'blue'}],1000);
+        a.pause(); a.currentTime=500;
+        getComputedStyle(b).getPropertyValue('stroke-color')"), "rgb(128, 0, 128)");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 10, 50), (128, 0, 128));
+    assert_eq!(rgb(&e, &p, 50, 50), (128, 0, 128));
+    assert_eq!(eval(&mut e, &mut p, "a.cancel(); a.playState"), "idle");
+    // Run the frame's animation step without forcing a computed-style read.
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 10, 50), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 0, 0));
+}
+
+#[test]
+fn svg_color_longhands_preserve_typed_color_identity_and_url_serialization() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <svg width="100" height="100">
+          <rect id="box" style="fill:url('#lg') lime; fill-color:blue;stroke-color:red" width="100" height="100"/>
+        </svg>"##));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box');
+        var c=getComputedStyle(b); c.fill + '/' + c.getPropertyValue('fill-color')"),
+        "url(\"#lg\") rgb(0, 0, 255)/rgb(0, 0, 255)");
+    assert_eq!(eval(&mut e, &mut p, "[b.attributeStyleMap.get('stroke-color').constructor.name,
+        String(b.attributeStyleMap.get('stroke-color')), c.stroke].join('/')"),
+        "CSSStyleValue/red/rgb(255, 0, 0)");
+    assert_eq!(rgb(&e, &p, 50, 50), (0, 0, 255));
+}
+
+#[test]
+fn svg_color_longhands_transition_once_and_start_at_the_shorthand_color() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="100" height="100">
+          <rect id="box" x="10" y="10" width="80" height="80" stroke-width="10" style="stroke:blue;transition:all 100s linear"/>
+        </svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box'); getComputedStyle(b).stroke;
+        b.style.setProperty('stroke-color', 'red'); getComputedStyle(b).stroke;
+        var list=b.getAnimations(); list.map(a=>a.transitionProperty).join(',')"), "stroke-color");
+    assert_eq!(eval(&mut e, &mut p, "list[0].pause(); list[0].currentTime=50000;
+        getComputedStyle(b).getPropertyValue('stroke-color')"), "rgb(128, 0, 128)");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 10, 50), (128, 0, 128));
+}

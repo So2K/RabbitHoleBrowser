@@ -471,7 +471,7 @@ impl<'a> Builder<'a> {
             for (k, v) in &el.attrs {
                 if k.eq_ignore_ascii_case("pathLength") {
                     spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
-                } else if !matches!(k.as_str(), "path-length" | "d") && PRESENTATION_ATTRS.contains(&k.as_str()) {
+                } else if !matches!(k.as_str(), "path-length" | "d" | "fill-color" | "stroke-color") && PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
             }
@@ -554,7 +554,11 @@ impl<'a> Builder<'a> {
                 let page = PRESENTATION_ATTRS.iter().position(|p| *p == d.name).is_some_and(|i| from_page & (1 << i) != 0);
                 let shorthand = d.name == "marker" && PRESENTATION_ATTRS.iter().enumerate()
                     .any(|(i, name)| name.starts_with("marker-") && from_page & (1 << i) != 0);
-                if !page && !shorthand {
+                // A later fill or stroke can reset its longhand even
+                // though the longhand no longer has a separate entry.
+                let reset = rabbithole_style::cascade::svg_paint_for_color(&d.name).is_some_and(|paint|
+                    PRESENTATION_ATTRS.iter().position(|p| *p == paint).is_some_and(|i| from_page & (1 << i) != 0));
+                if !page && !shorthand && !reset {
                     apply(&d.name, &tokens_to_string(&d.value));
                 }
             }
@@ -1165,11 +1169,13 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
         ($($f:ident),*) => { $( if own.$f.is_some() { s.$f = own.$f.clone(); } )* };
     }
     take!(
-        fill, fill_opacity, fill_rule, clip_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
+        fill_opacity, fill_rule, clip_rule, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, font_size, font_family, font_weight,
         font_italic, text_anchor, text_transform, lang, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
     );
+    if let Some(v) = &own.fill { s.set_paint(true, v, own.fill_color_only); }
+    if let Some(v) = &own.stroke { s.set_paint(false, v, own.stroke_color_only); }
     s.display_none = base.display_none || own.display_none;
     s
 }
