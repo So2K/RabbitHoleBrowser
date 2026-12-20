@@ -475,11 +475,32 @@
     const out = [];
     let i = 0;
     const n = src.length;
-    const isIdentStart = (c) => /[A-Za-z_\u0080-￿]/.test(c) || c === '\\';
+    const escapeAt = (j) => src[j] === '\\' && !/[\n\r\f]/.test(src[j + 1] || '');
+    const nameStart = (j) => j < n && (/[A-Za-z_\u0080-￿]/.test(src[j]) || escapeAt(j));
+    const startsIdent = (j) => nameStart(j) || (src[j] === '-' && (nameStart(j + 1) || src[j + 1] === '-'));
     const identAt = (j) => {
-      let s = '';
-      while (j < n && /[A-Za-z0-9_\-\u0080-￿]/.test(src[j])) s += src[j++];
-      return [s, j];
+      let s = '', start = j;
+      while (j < n) {
+        if (/[A-Za-z0-9_\-\u0080-￿]/.test(src[j])) { j++; continue; }
+        if (!escapeAt(j)) break;
+        // An escaped name character may be punctuation. Decode it here
+        // without turning it into syntax or another token.
+        s += src.slice(start, j++);
+        const hex = j;
+        while (j < n && j - hex < 6 && /[0-9a-fA-F]/.test(src[j])) j++;
+        let cp;
+        if (j > hex) {
+          cp = parseInt(src.slice(hex, j), 16);
+          if (src[j] === '\r' && src[j + 1] === '\n') j += 2;
+          else if (j < n && /[ \t\r\n\f]/.test(src[j])) j++;
+        } else {
+          cp = src.codePointAt(j);
+          j += cp > 0xffff ? 2 : 1;
+        }
+        s += String.fromCodePoint(!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? 0xfffd : cp);
+        start = j;
+      }
+      return [s + src.slice(start, j), j];
     };
     while (i < n) {
       const c = src[i];
@@ -493,7 +514,7 @@
         let j = i + numMatch[0].length;
         let unit = 'number';
         if (src[j] === '%') { unit = 'percent'; j++; }
-        else if (j < n && (isIdentStart(src[j]) || (src[j] === '-' && isIdentStart(src[j + 1] || '')))) {
+        else if (startsIdent(j)) {
           const [u, k] = identAt(j);
           unit = u;
           j = k;
@@ -502,7 +523,7 @@
         i = j;
         continue;
       }
-      if (isIdentStart(c) || (c === '-' && (isIdentStart(src[i + 1] || '') || src[i + 1] === '-'))) {
+      if (startsIdent(i)) {
         const [id, j] = identAt(i);
         if (src[j] === '(') { out.push({ type: 'func', name: id.toLowerCase(), text: id + '(' }); i = j + 1; continue; }
         out.push({ type: 'ident', name: id, text: id });
@@ -519,7 +540,11 @@
       if (c === '(') { out.push({ type: '(', text: c }); i++; continue; }
       if (c === ')') { out.push({ type: ')', text: c }); i++; continue; }
       if (c === ',') { out.push({ type: 'comma', text: c }); i++; continue; }
-      out.push({ type: 'delim', text: c });
+      // Binary + and - need whitespace on both sides. A space
+      // consumed by a preceding hex escape belongs to the identifier.
+      const badSign = (c === '+' || c === '-') &&
+        (out[out.length - 1]?.type !== 'ws' || !/[ \t\r\n\f]/.test(src[i + 1] || ''));
+      out.push({ type: badSign ? 'other' : 'delim', text: c });
       i++;
     }
     return out;
@@ -637,6 +662,7 @@
 
   // ------------------------------------------------------------ other values
 
+  const escapeIdentifier = g.CSS.escape;
   class CSSKeywordValue extends CSSStyleValue {
     constructor(value) {
       super(INTERNAL);
@@ -650,7 +676,7 @@
       if (!v) throw new TypeError('A keyword cannot be empty');
       this[S].value = v;
     }
-    toString() { return this[S].value; }
+    toString() { return escapeIdentifier(this[S].value); }
   }
   tag(CSSKeywordValue, 'CSSKeywordValue');
 
@@ -1124,7 +1150,8 @@
     let depth = 0, start = 0, quote = null;
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
-      if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote) quote = null; continue; }
       if (c === '"' || c === "'") quote = c;
       else if (c === '(') depth++;
       else if (c === ')') depth--;

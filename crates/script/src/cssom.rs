@@ -1568,7 +1568,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 .iter()
                 .map(|item| match item.as_slice() {
                     [[Token::Ident(k)]] if k.eq_ignore_ascii_case("none") => "none".to_string(),
-                    [[Token::Ident(k)]] => k.clone(),
+                    [[Token::Ident(k)]] => escape_css_identifier(k),
                     [[Token::String(k)]] => animation_name_css(k),
                     other => other.iter().map(|c| tokens_to_css(c)).collect::<Vec<_>>().join(" "),
                 })

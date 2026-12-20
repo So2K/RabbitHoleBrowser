@@ -1327,3 +1327,51 @@ fn css_corners_round_trip_priority_and_keep_partial_cascade_order() {
     })()"#);
     assert_eq!(out, "bevel 5px|bevel|||superellipse(-infinity) 8px|superellipse(-infinity) 3px|var(--shape)|6px|2px 11%|scoop 2px / 11%");
 }
+
+#[test]
+fn typed_identifiers_decode_css_escapes_inside_one_token() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        for (const str of ['3\\70x', '3p\\78', '3\\000070x', '3\\70\r\nx', '3\\p\\x']) {
+            const n = CSSNumericValue.parse(str);
+            if (!(n instanceof CSSUnitValue) || n.value !== 3 || n.unit !== 'px') return 'unit ' + str;
+        }
+        const calc = CSSNumericValue.parse('\\63 alc(1p\\78  + 2\\70 x)');
+        if (!(calc instanceof CSSMathSum) || calc.to('px').value !== 3) return 'math';
+        const style = CSSStyleValue.parse('display', 'bl\\6F ck');
+        if (!(style instanceof CSSKeywordValue) || style.value !== 'block') return 'keyword';
+        for (const [source, expected] of [['a\\,b','a,b'], ['a\\+b','a+b'], ['a\\31 b','a1b'],
+                ['a\\1f41d b','a🐝b'], ['a\\0 b','a�b'], ['a\\d800 b','a�b'], ['a\\110000 b','a�b']]) {
+            const name = CSSStyleValue.parse('animation-name', source);
+            if (!(name instanceof CSSKeywordValue) || name.value !== expected) return source + ' => ' + name;
+        }
+        const names = CSSStyleValue.parseAll('animation-name', 'a\\,b, c\\(d, e');
+        if (names.map(v => v.value).join('|') !== 'a,b|c(d|e') return 'list';
+        for (const str of ['1\\\npx', '2p\\\rx', '3\\\fpx', '4p\\', '5\\70  x', 'calc(1p\\78 + 2px)', 'calc(1px+ 2px)', 'calc(1px +(2px))']) {
+            try { CSSNumericValue.parse(str); return 'accepted ' + str; }
+            catch (err) { if (err.name !== 'SyntaxError') return err.name; }
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_keyword_serializes_as_one_identifier_through_cssom() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const el = document.querySelector('div'), map = el.attributeStyleMap;
+        const key = new CSSKeywordValue('a');
+        for (const name of ['a,b', 'a b', 'a+b', 'a(b', '-', '3', '12px', '\\', '--0', '👉']) {
+            key.value = name;
+            const escaped = CSS.escape(name);
+            if (String(key) !== escaped) return 'keyword ' + name;
+            map.set('animation-name', key);
+            const items = map.getAll('animation-name');
+            if (items.length !== 1 || items[0].value !== name) return 'map ' + name + ' => ' + items;
+            if (el.style.animationName !== escaped) return 'CSSOM ' + name + ' => ' + el.style.animationName;
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
