@@ -1452,3 +1452,24 @@ fn abspos_static_position_falls_back_from_baseline_to_flex_start_and_last_baseli
     assert_near!(wf.rect.y - w.rect.y, 0.0);
     assert_near!(wl.rect.y - w.rect.y, 4.0);
 }
+
+#[test]
+fn row_container_intrinsic_width_uses_item_contents_when_the_flex_basis_is_definite() {
+    // CSS Flexbox 1 section 9.9.1 and 4.5: with a definite flex basis the
+    // item's `width` is not its preferred size, so the container's min-content
+    // size comes from the items' contents (each 100px wide here).
+    let css = "body { margin: 0 } .z { width: 0 } .c { display: flex; float: left } .c > div > div { width: 100px; height: 10px }";
+    let fx = Fx::new(
+        "<div class=z><div id=a class=c><div style='flex: 1 1 200px; width: 50px; min-width: 0'><div></div></div>
+             <div style='flex: 1 1 400px; width: 50px'><div></div></div></div></div>
+         <div class=z><div id=b class=c><div style='flex: 0 0 50px; width: 200px'><div></div></div>
+             <div style='flex: 0 0 50px; width: 200px'><div></div></div></div></div>
+         <div class=z><div id=w class=c style='flex-wrap: wrap'><div style='flex: 0 0 50px; width: 200px'><div></div></div>
+             <div style='flex: 0 0 50px; width: 50px'><div></div></div></div></div>",
+        css,
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 200.0);
+    assert_near!(fx.by_id(&t, "b").rect.w, 200.0);
+    assert_near!(fx.by_id(&t, "w").rect.w, 100.0);
+}

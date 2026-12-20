@@ -1467,11 +1467,18 @@ impl<'a> Layouter<'a> {
         let balanced_count = style.flex_line_count.filter(|_| row && wraps && style.flex_wrap_balance);
         let mut contributions: Vec<f32> = Vec::new();
         let mut fractions: Vec<FlexFraction> = Vec::new();
-        for c in &mut b.children {
+        for idx in 0..b.children.len() {
             // (Collapsed items take no main size, nor gaps.)
-            if !c.is_in_flow() || (row && c.style.visibility_collapse) {
+            if !b.children[idx].is_in_flow() || (row && b.children[idx].style.visibility_collapse) {
                 continue;
             }
+            // A definite flex basis replaces the preferred size: the item's
+            // min- and max-content sizes are those of its contents, whatever
+            // its `width` and `min-width` say (Flex §9.9.1, §4.5).
+            let content_sized = row && matches!(b.children[idx].style.computed_flex_basis(), Length::Px(_)) && b.children[idx].kind != BoxKind::Image
+                && (b.children[idx].style.width != Length::Auto || b.children[idx].style.min_width != Length::Auto || b.children[idx].style.max_width != Length::Auto);
+            let content_sizes = if content_sized { Some(self.flex_content_sizes(b, idx, Axis::Row, 0.0, None, None, false)) } else { None };
+            let c = &mut b.children[idx];
             let ex = crate::intrinsic::extras_px(&c.style);
             // Items stretched in a single line of a definite height are
             // measured with that height (it transfers through ratios and
@@ -1490,7 +1497,21 @@ impl<'a> Layouter<'a> {
                     self.intrinsic_forced_h = Some(inner);
                 }
             }
-            let (mut cmin, mut cmax) = self.intrinsic(c);
+            let (mut cmin, mut cmax) = match content_sizes {
+                Some((content_min, content_max)) => {
+                    // The preferred width still counts, but the item never
+                    // contributes less than its contents (it flexes below
+                    // them only through its used minimum size).
+                    let (border_box, pb) = (c.style.box_sizing == BoxSizing::BorderBox, crate::block::horizontal_extras(&c.style, 0.0));
+                    let preferred = resolve_size(c.style.width, None, border_box, pb);
+                    if is_scroll_container(&c.style) {
+                        (preferred.unwrap_or(content_min), preferred.unwrap_or(content_max))
+                    } else {
+                        (content_min.max(preferred.unwrap_or(0.0)), content_max.max(preferred.unwrap_or(0.0)))
+                    }
+                }
+                None => self.intrinsic(c),
+            };
             self.intrinsic_forced_h = None;
             let mut lo_hi = (0.0f32, f32::INFINITY);
             if row {
@@ -1500,8 +1521,16 @@ impl<'a> Layouter<'a> {
                 // The automatic minimum size (§4.5): the item's min-content
                 // (an item with a specified width also has the smaller of
                 // the two, which is not known here).
-                if c.style.min_width.is_auto() && c.style.width.is_auto() && !is_scroll_container(&c.style) {
-                    lo = cmin;
+                if c.style.min_width.is_auto() && !is_scroll_container(&c.style) {
+                    if c.style.width.is_auto() {
+                        lo = cmin;
+                    } else if let Some((content_min, _)) = content_sizes {
+                        // The smaller of the content size and the specified size.
+                        lo = match resolve_size(c.style.width, None, border_box, pb) {
+                            Some(specified) => content_min.min(specified),
+                            None => content_min,
+                        };
+                    }
                 }
                 let hi = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(lo);
                 let base = match c.style.computed_flex_basis() {
@@ -1514,8 +1543,15 @@ impl<'a> Layouter<'a> {
             if let Some(inner) = fractions.last().filter(|_| row).and_then(|f| f.base) {
                 let inner = inner.clamp(lo_hi.0, lo_hi.1);
                 cmax = cmax.max(inner);
-                // An item that cannot shrink keeps its flex basis.
-                cmin = if c.style.flex_shrink == 0.0 { cmin.max(inner) } else { cmin.min(inner) };
+                // An item that cannot shrink keeps its flex basis; one that
+                // cannot grow contributes no more than it (Flex §9.9.1).
+                cmin = if content_sizes.is_some() {
+                    fractions.last().map_or(cmin, |f| f.contribution(false))
+                } else if c.style.flex_shrink == 0.0 {
+                    cmin.max(inner)
+                } else {
+                    cmin.min(inner)
+                };
             }
             if balanced_count.is_some() {
                 contributions.push(cmax + ex);
@@ -1650,6 +1686,23 @@ struct FlexFraction {
     hi: f32,
 }
 
+impl FlexFraction {
+    /// The item's min- or max-content contribution to the container: the
+    /// content size, held to its flex basis when it cannot grow (floor when it
+    /// cannot shrink) and then clamped by its minimum and maximum size.
+    fn contribution(&self, use_max: bool) -> f32 {
+        let base = self.base.unwrap_or(self.max);
+        let mut contribution = if use_max { self.max } else { self.min };
+        if self.grow == 0.0 {
+            contribution = contribution.min(base);
+        }
+        if self.shrink == 0.0 {
+            contribution = contribution.max(base);
+        }
+        contribution.clamp(self.lo, self.hi)
+    }
+}
+
 /// Flex §9.9.1: the intrinsic main size of a row container from its items'
 /// min- or max-content contributions, flexed with the chosen flex fraction.
 fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
@@ -1664,14 +1717,7 @@ fn flex_fraction_size(items: &[FlexFraction], use_max: bool) -> f32 {
         .iter()
         .map(|f| {
             let base = f.base.unwrap_or(f.max);
-            let mut contribution = if use_max { f.max } else { f.min };
-            if f.grow == 0.0 {
-                contribution = contribution.min(base);
-            }
-            if f.shrink == 0.0 {
-                contribution = contribution.max(base);
-            }
-            let contribution = contribution.clamp(f.lo, f.hi);
+            let contribution = f.contribution(use_max);
             let diff = contribution - base;
             let scaled_shrink = f.shrink * base;
             let scale = |d: f32, factor: f32| if factor > 1.0 { d / factor } else { d * factor };
