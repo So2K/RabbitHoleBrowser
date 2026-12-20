@@ -3592,3 +3592,94 @@ fn empty_controls_match_the_baseline_of_their_first_character() {
         }
     }
 }
+
+#[test]
+fn transformed_scrollports_contribute_their_border_but_not_their_clipped_contents() {
+    let fx = Fixture::new("<div id=s><div id=i><div id=d></div></div></div>",
+        "html,body{margin:0} #s{width:100px;height:100px;overflow:auto}
+         #i{width:50px;height:50px;overflow:scroll;transform:translate(200px,300px)}
+         #d{width:600px;height:700px}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    assert_eq!(crate::scrolling_area(b), (250., 350.));
+    assert_eq!((b.scroll_width, b.scroll_height), (250., 350.));
+}
+
+#[test]
+fn transformed_boxes_wholly_before_the_scroll_origin_are_unreachable_on_both_axes() {
+    for (direction, x, y, expected) in [
+        ("ltr", 300, -300, (100., 100.)), ("ltr", -300, 300, (100., 100.)),
+        ("rtl", -300, -300, (100., 100.)), ("rtl", 300, 300, (100., 100.)),
+        ("ltr", 300, -90, (400., 100.)), ("rtl", -300, -90, (400., 100.)),
+    ] {
+        let fx = Fixture::new("<div id=s><div id=i></div></div>", &format!(
+            "html,body{{margin:0}} #s{{direction:{direction};width:100px;height:100px;overflow:scroll}}
+             #i{{width:100px;height:100px;transform:translate({x}px,{y}px)}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!(crate::scrolling_area(b), expected, "{direction} {x} {y}");
+        assert_eq!((b.scroll_width, b.scroll_height), expected, "{direction} {x} {y}");
+    }
+}
+
+#[test]
+fn nested_transforms_do_not_turn_the_intermediate_bounding_box_into_overflow() {
+    let fx = Fixture::new("<div id=s><div id=i><div id=d></div></div></div>",
+        "html,body{margin:0} #s{width:100px;height:100px;overflow:auto}
+         #i,#d{width:200px;height:200px} #i{transform:rotate(-45deg)} #d{transform:rotate(45deg)}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    let (w,h) = crate::scrolling_area(b);
+    assert_eq!((w.round(),h.round()), (241.,241.));
+    assert_eq!((b.scroll_width.round(),b.scroll_height.round()), (241.,241.));
+}
+
+#[test]
+fn transformed_descendants_are_checked_in_scroll_coordinates_before_union() {
+    for (inner, clip, expected) in [
+        ("translate(-300px, 300px)", "visible", (100., 100.)),
+        ("translate(-100px, 500px)", "visible", (300., 300.)),
+        ("translate(-100px, 500px)", "hidden", (100., 100.)),
+    ] {
+        let fx = Fixture::new("<div id=s><div id=p><div id=c></div></div></div>", &format!(
+            "html,body{{margin:0}} div{{width:100px;height:100px}} #s{{overflow:scroll}}
+             #p{{transform:translate(300px,-300px);overflow:{clip}}} #c{{transform:{inner}}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!(crate::scrolling_area(b), expected, "{inner} {clip}");
+        assert_eq!((b.scroll_width, b.scroll_height), expected, "{inner} {clip}");
+    }
+}
+
+#[test]
+fn a_scroll_offset_cannot_change_which_transformed_overflow_is_reachable() {
+    let mut fx = Fixture::new("<div id=s><div></div><div></div></div>",
+        "html,body{margin:0} div{width:100px;height:100px} #s{position:relative;overflow:auto}
+         #s>div{position:absolute;left:0;top:0;transform:translate(300px, -90px)}
+         #s>:last-child{transform:translate(700px, -300px)}");
+    let id = fx.doc.element_by_id("s").unwrap();
+    fx.scrolls.insert(id, (150., 0.));
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, id).unwrap();
+    assert_eq!(b.scroll_offset, (150., 0.));
+    assert_eq!(crate::scrolling_area(b), (400., 100.));
+    assert_eq!((b.scroll_width, b.scroll_height), (400., 100.));
+}
+
+#[test]
+fn excluding_unreachable_transforms_applies_to_scroll_containers_only() {
+    for (overflow, expected) in [("visible", 400.), ("clip", 400.), ("hidden", 100.), ("auto", 100.)] {
+        let fx = Fixture::new("<div id=s><div></div></div>", &format!(
+            "html,body{{margin:0}} div{{width:100px;height:100px}}
+             #s{{overflow:{overflow}}} #s>div{{transform:translate(300px,-300px)}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!(crate::scrolling_area(b), (expected, 100.), "{overflow}");
+        if b.clips {
+            assert_eq!(b.scroll_width, expected, "{overflow}");
+        }
+    }
+}

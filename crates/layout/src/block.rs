@@ -3568,7 +3568,7 @@ fn inline_containing_blocks(b: &LayoutBox) -> HashMap<rabbithole_dom::NodeId, Re
 /// Union of a box's border box, its fragments and its descendants
 /// (respecting clips) — the area it occupies for scroll-size purposes.
 pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
-    content_bounds_scoped(b, true, true, true, MarginArea::Exact)
+    content_bounds_scoped(b, true, true, true, MarginArea::Exact, OverflowProjection::default())
 }
 
 /// The areas a transformed child contributes to CSSOM scrolling bounds
@@ -3576,11 +3576,7 @@ pub(crate) fn content_bounds(b: &LayoutBox) -> Rect {
 /// for absolute and fixed descendants. The two walks account for the
 /// margins of deeper boxes differently.
 pub(crate) fn transformed_overflow(b: &LayoutBox) -> Rect {
-    // Keep the transformed border itself even for boxes that clip both
-    // axes and stop the overflow walk at their untransformed border.
-    b.transformed_bounds(b.rect)
-        .union(&content_bounds(b))
-        .union(&content_bounds_scoped(b, true, true, false, MarginArea::Exact))
+    content_bounds(b).union(&content_bounds_scoped(b, true, true, false, MarginArea::Exact, OverflowProjection::default()))
 }
 
 /// Is `c` in flow, or an out-of-flow box whose containing block is inside
@@ -3639,6 +3635,27 @@ impl MarginArea {
     }
 }
 
+/// Keep transformed boxes in the coordinate space where their bounds
+/// are needed. Bounding a rotated subtree before the next rotation would
+/// turn the empty corners of its bounding rectangle into extra overflow.
+#[derive(Clone, Copy, Default)]
+struct OverflowProjection<'a> {
+    transform: Option<&'a rabbithole_gfx::Matrix>,
+    scroller: Option<&'a ScrollBounds>,
+}
+
+impl<'a> OverflowProjection<'a> {
+    fn into_scroller(s: &'a ScrollBounds) -> Self {
+        Self { transform: None, scroller: s.scroll_container.then_some(s) }
+    }
+
+    fn map(self, r: Rect) -> Rect {
+        let Some(m) = self.transform else { return r };
+        let r = LayoutBox::mapped_bounds(*m, r);
+        if self.scroller.is_some_and(|s| !s.reachable(r)) { Rect::default() } else { r }
+    }
+}
+
 /// [`content_bounds`] of a descendant of a scroll container, leaving out
 /// out-of-flow boxes whose containing block is outside the container.
 ///
@@ -3646,7 +3663,9 @@ impl MarginArea {
 /// items do, as written; the children of a scroll container add theirs
 /// without ever shrinking their border box; those of deeper boxes collapse
 /// or stay inside their parent, unless `nested`).
-fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bool, margin: MarginArea) -> Rect {
+fn content_bounds_scoped(
+    b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bool, margin: MarginArea, space: OverflowProjection<'_>,
+) -> Rect {
     // A transformed box contributes its transformed border box (its auto
     // margins, turned, must not extend the overflow).
     let transformed = b.style.has_transform();
@@ -3656,17 +3675,29 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     if !shifted_empty && !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
         r.h = b.rect.bottom() + b.collapsed_bottom_margin - r.y;
     }
-    if b.flow == Flow::Absolute && b.fixed {
-        return r;
+    if b.flow == Flow::Absolute && b.fixed || b.wm_transform.is_some() {
+        return space.map(r);
     }
+    let matrix = if transformed {
+        b.transform_matrix().map(|m| space.transform.map_or(m, |outer| rabbithole_style::multiply_matrix(*outer, m)))
+    } else {
+        None
+    };
+    let projected = OverflowProjection { transform: matrix.as_ref().or(space.transform), ..space };
     let (clip_x, clip_y) = b.overflow_clip_axes();
-    if (clip_x && clip_y) || b.wm_transform.is_some() {
-        return r;
+    if clip_x && clip_y {
+        // The clip stops descendants, not the box's own transform.
+        return projected.map(r);
     }
+    let clamp = b.style.line_clamp.is_some() && b.children.iter().any(|c| c.clamped);
+    // A clip has to be applied in its own local space.
+    let local_clip = clip_x || clip_y || clamp;
+    let contents = if local_clip { OverflowProjection::default() } else { projected };
+    r = contents.map(r);
     for line in &b.lines {
         // Empty fragments (an empty inline, `content: ""`) add no overflow.
         for f in line.fragments.iter().filter(|f| f.rect.w > 0.0) {
-            r = r.union(&f.rect);
+            r = r.union(&contents.map(f.rect));
         }
     }
     let abs_in = abs_in || contains_absolutes(&b.style);
@@ -3674,17 +3705,20 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         // (A box that starts a new block formatting context keeps its descendants' margins inside.)
         let area = if nested { MarginArea::Exact } else { MarginArea::of_items(&b.style, if b.bfc_root { MarginArea::None } else { MarginArea::Union }) };
-        let cr = content_bounds_scoped(c, abs_in, fixed_in, nested, area);
+        let cr = content_bounds_scoped(c, abs_in, fixed_in, nested, area, contents);
         // A transformed empty box (nothing to draw) adds no overflow.
         if cr.w <= 0.0 && cr.h <= 0.0 || c.style.has_transform() && (cr.w <= 0.0 || cr.h <= 0.0) {
             continue;
         }
         r = r.union(&cr);
     }
+    if !local_clip {
+        return r;
+    }
     let outer = margin.of(b, transformed);
     // A clamped line-clamp container cuts its content's overflow at its
     // bottom edge (what is left after the clamp point is hidden).
-    if b.style.line_clamp.is_some() && b.children.iter().any(|c| c.clamped) && r.bottom() > outer.bottom() {
+    if clamp && r.bottom() > outer.bottom() {
         r.h = (outer.bottom() - r.y).max(0.0);
     }
     if clip_x {
@@ -3695,7 +3729,7 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
         r.y = outer.y;
         r.h = outer.h;
     }
-    b.transformed_bounds(r)
+    projected.map(r)
 }
 
 /// The block-end margin of the last in-flow child of a block container: CSS
@@ -3721,6 +3755,56 @@ fn shifted_empty_box(b: &LayoutBox) -> bool {
     b.rel_applied != (0., 0.) && b.rect.is_empty()
 }
 
+/// Both the CSSOM walk and the cached scroll extent measure distances
+/// into the same reachable quadrant of the unscrolled padding box.
+struct ScrollBounds {
+    x: f32,
+    y: f32,
+    right: bool,
+    bottom: bool,
+    scroll_container: bool,
+    size: (f32, f32),
+}
+
+impl ScrollBounds {
+    fn new(b: &LayoutBox, p: Rect) -> Self {
+        let (right, bottom) = scroll_origin_far_sides(&b.style);
+        // The children have already moved by the negative scroll offset.
+        let x = (if right { p.right() } else { p.x }) - b.scroll_offset.0;
+        let y = (if bottom { p.bottom() } else { p.y }) - b.scroll_offset.1;
+        Self { x, y, right, bottom, scroll_container: b.scroll_container, size: (p.w, p.h) }
+    }
+
+    fn extent(&self, r: Rect) -> (f32, f32) {
+        let w = if self.right { self.x - r.x } else { r.right() - self.x };
+        let h = if self.bottom { self.y - r.y } else { r.bottom() - self.y };
+        (w, h)
+    }
+
+    // A transformed box wholly before either start edge cannot
+    // become visible by scrolling, even along the other axis.
+    fn reachable(&self, r: Rect) -> bool {
+        let (w, h) = self.extent(r);
+        w > 0. && h > 0.
+    }
+
+    fn add(&mut self, r: Rect, extra: (f32, f32)) {
+        if r.w <= 0. && r.h <= 0. {
+            return;
+        }
+        let (w, h) = self.extent(r);
+        self.size.0 = self.size.0.max(w + extra.0);
+        self.size.1 = self.size.1.max(h + extra.1);
+    }
+
+    fn finish(mut self, b: &LayoutBox) -> (f32, f32) {
+        if let Some(end) = last_child_margin_end(b) {
+            self.size.1 = self.size.1.max(end - self.y);
+        }
+        self.size
+    }
+}
+
 /// The scrolling area of box `b` (CSSOM View "scrolling area"): its padding
 /// box united with the border boxes and line fragments of its content (the
 /// content of nested clipping boxes is clipped by them; fixed boxes do not
@@ -3729,25 +3813,12 @@ fn shifted_empty_box(b: &LayoutBox) -> bool {
 /// inline start, mirrored for `*-reverse` flex containers). Returns the
 /// (width, height) — `scrollWidth` / `scrollHeight`.
 pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
-    let p = b.padding_rect();
-    // Contents of a scrolled box are translated by -scroll_offset.
-    let (ox, oy) = b.scroll_offset;
-    let mut u = (p.x, p.y, p.x + p.w, p.y + p.h);
-    fn add(u: &mut (f32, f32, f32, f32), r: &Rect, dx: f32, dy: f32) {
-        if r.w <= 0.0 && r.h <= 0.0 {
-            return;
-        }
-        u.0 = u.0.min(r.x + dx);
-        u.1 = u.1.min(r.y + dy);
-        u.2 = u.2.max(r.x + r.w + dx);
-        u.3 = u.3.max(r.y + r.h + dy);
-    }
-    fn walk(bx: &LayoutBox, u: &mut (f32, f32, f32, f32), dx: f32, dy: f32, columns: bool, abs_in: bool, fixed_in: bool) {
+    fn walk(bx: &LayoutBox, u: &mut ScrollBounds, columns: bool, abs_in: bool, fixed_in: bool) {
         let abs_in = abs_in || contains_absolutes(&bx.style);
         let fixed_in = fixed_in || bx.style.establishes_fixed_containing_block();
         for line in &bx.lines {
             for f in &line.fragments {
-                add(u, &f.rect, dx, dy);
+                u.add(f.rect, (0., 0.));
             }
         }
         for c in &bx.children {
@@ -3758,36 +3829,29 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
             }
             // A transformed box counts with its transformed bounds.
             if c.style.has_transform() {
-                let b = content_bounds(c);
-                add(u, &b, dx, dy);
+                let r = content_bounds_scoped(c, true, true, true, MarginArea::Exact, OverflowProjection::into_scroller(u));
+                u.add(r, (0., 0.));
                 continue;
             }
             // Inside a box (not the multi-column container itself), a
             // descendant broken across columns counts unbroken.
             if let Some(r) = c.unfragmented_rect().filter(|_| !columns) {
-                add(u, &r, dx, dy);
+                u.add(r, (0., 0.));
                 continue;
             }
             if !shifted_empty_box(c) {
-                add(u, &c.rect, dx, dy);
+                u.add(c.rect, (0., 0.));
             }
             let clamp_cut = c.style.line_clamp.is_some() && c.children.iter().any(|x| x.clamped);
             if !c.clips_painted_contents() && !clamp_cut {
-                walk(c, u, dx, dy, columns || c.style.multicol, abs_in, fixed_in);
+                walk(c, u, columns || c.style.multicol, abs_in, fixed_in);
             }
         }
     }
-    walk(b, &mut u, ox, oy, b.style.multicol, false, false);
-    if let Some(end) = last_child_margin_end(b) {
-        u.3 = u.3.max(end + oy);
-    }
-    let s = &b.style;
-    let (from_right, from_bottom) = scroll_origin_far_sides(s);
-    let w = if from_right { p.x + p.w - u.0 } else { u.2 - p.x };
-    let h = if from_bottom { p.y + p.h - u.1 } else { u.3 - p.y };
-    (w.max(p.w), h.max(p.h))
+    let mut bounds = ScrollBounds::new(b, b.padding_rect());
+    walk(b, &mut bounds, b.style.multicol, false, false);
+    bounds.finish(b)
 }
-
 
 /// The origin sides in the coordinates of the laid-out box. A turned
 /// subtree is already in logical space: x is inline, y is block, and
@@ -3828,10 +3892,8 @@ pub(crate) fn extend_to_scrolling_area(b: &mut LayoutBox, offset: (f32, f32)) {
 /// at their unscrolled position.
 fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     let style = &b.style;
-    let (sx, sy) = b.scroll_offset;
     let pr = b.padding_rect();
-    let mut max_r = pr.right();
-    let mut max_b = pr.bottom();
+    let mut bounds = ScrollBounds::new(b, pr);
     // Boxes hidden after a line-clamp point add no scrollable overflow,
     // nor do out-of-flow boxes whose containing block is an ancestor
     // (CSS Overflow 3 §2.2: they are not scrolled by this box; they
@@ -3839,21 +3901,13 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     // geometry here would be whatever an earlier layout left).
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
-    let (right, bottom) = scroll_origin_far_sides(style);
     // The alignment subject must be able to reach the end padding
     // (CSS Overflow 3 §2.2). Overflow beyond it, e.g. a positioned
     // descendant, does not get another copy of that padding.
-    let pad_x = if right { b.content_rect.x - pr.x } else { pr.right() - b.content_rect.right() };
-    let pad_y = if bottom { b.content_rect.y - pr.y } else { pr.bottom() - b.content_rect.bottom() };
+    let pad_x = if bounds.right { b.content_rect.x - pr.x } else { pr.right() - b.content_rect.right() };
+    let pad_y = if bounds.bottom { b.content_rect.y - pr.y } else { pr.bottom() - b.content_rect.bottom() };
     let padding = (pad_x.max(0.), pad_y.max(0.));
     let padded = b.scroll_container && padding != (0., 0.);
-    // Measure to the reachable edge, including for a far-side origin.
-    let mut add = |r: Rect, extra: (f32, f32)| {
-        let x = if right { pr.right() + (pr.x - (r.x + sx)) } else { r.right() + sx };
-        let y = if bottom { pr.bottom() + (pr.y - (r.y + sy)) } else { r.bottom() + sy };
-        max_r = max_r.max(x + extra.0);
-        max_b = max_b.max(y + extra.1);
-    };
     // Overflow:clip may install a paint clip, but does not make the
     // alignment space after the children a scrollable margin.
     let margin = if b.scroll_container { MarginArea::of_items(style, MarginArea::Union) } else { MarginArea::None };
@@ -3861,7 +3915,7 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         // Relative offsets move the border box. The alignment margins
         // belong to the unshifted position below.
         let area = if c.rel_applied == (0., 0.) { margin } else { MarginArea::None };
-        let r = content_bounds_scoped(c, abs_in, fixed_in, false, area);
+        let r = content_bounds_scoped(c, abs_in, fixed_in, false, area, OverflowProjection::into_scroller(&bounds));
         // An empty box adds no overflow (as in `content_bounds`), nor do
         // the auto margins of one (moved by a relative offset).
         let empty = c.rect.w <= 0.0 && c.rect.h <= 0.0 && c.children.is_empty() && c.lines.is_empty();
@@ -3869,7 +3923,7 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
             continue;
         }
         if !(r.w <= 0.0 && r.h <= 0.0 || c.style.has_transform() && r.is_empty()) {
-            add(r, (0., 0.));
+            bounds.add(r, (0., 0.));
         }
         // If both the content and the item are empty there is no
         // alignment rectangle to extend. Its one-dimensional extent
@@ -3884,33 +3938,30 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
                 // An over-constrained width can replace the inline-end
                 // margin by a negative remainder for positioning. The
                 // alignment subject still includes the specified margin.
-                let extra = if right {
+                let extra = if bounds.right {
                     c.style.margin.left.resolve_or_zero(b.content_rect.w) - c.margin.left
                 } else {
                     c.style.margin.right.resolve_or_zero(b.content_rect.w) - c.margin.right
                 };
                 if extra > 0. {
                     item.w += extra;
-                    if right {
+                    if bounds.right {
                         item.x -= extra;
                     }
                 }
             }
-            add(item, padding);
+            bounds.add(item, padding);
         }
     }
     for line in &b.lines {
         for f in &line.fragments {
-            add(f.rect, (0., 0.));
+            bounds.add(f.rect, (0., 0.));
         }
         if padded {
-            add(line.rect, padding);
+            bounds.add(line.rect, padding);
         }
     }
-    if let Some(end) = last_child_margin_end(b) {
-        max_b = max_b.max(end + sy);
-    }
-    ((max_r - pr.x).max(pr.w), (max_b - pr.y).max(pr.h))
+    bounds.finish(b)
 }
 
 /// Move a scroll container's contents by its scroll offset change. Out-of-

@@ -761,6 +761,10 @@ impl LayoutBox {
             return r;
         }
         let Some(m) = self.transform_matrix() else { return r };
+        Self::mapped_bounds(m, r)
+    }
+
+    pub(crate) fn mapped_bounds(m: Matrix, r: Rect) -> Rect {
         let pts = [(r.x, r.y), (r.right(), r.y), (r.x, r.bottom()), (r.right(), r.bottom())].map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
         let (x0, x1) = pts.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
         let (y0, y1) = pts.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
