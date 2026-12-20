@@ -2227,16 +2227,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let collapsed_border_start = (table_scope.is_some() && Self::table_border_layer(b))
             .then_some(self.collapsed_cell_borders.len());
         if phase == Phase::Content {
-            if let Some(m) = &b.marker {
-                if let Some(img) = m.image.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
-                    self.list.push(DisplayItem::Image {
-                        rect: Rect::new(m.x, m.baseline - m.height, m.width, m.height),
-                        src: Rect::new(0.0, 0.0, img.width as f32, img.height as f32),
-                        image: img.clone(),
-                        opacity: 1.0,
-                        pixelated: b.style.image_rendering_pixelated,
-                    });
-                } else if b.style.visibility != Visibility::Hidden {
+            if let Some(m) = b.marker.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
+                if let Some(image) = b.style.list_style_image.as_deref().filter(|_| b.marker_image.is_some()) {
+                    let rect = Rect::new(m.x, m.baseline - m.height, m.width, m.height);
+                    background::paint_marker(self.list, rect, &b.style, image, self.ctx.background_images);
+                } else {
                     self.list.push(DisplayItem::Text {
                         x: m.x,
                         y: m.baseline,

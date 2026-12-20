@@ -860,9 +860,9 @@ impl<'a> Builder<'a> {
         // marker image; inside, an inline image before the contents.
         let mut inside_marker_image = None;
         if style.display == Display::ListItem {
-            match self.list_marker_image(&style) {
-                Some(img) if style.list_style_position == rabbithole_style::ListStylePosition::Inside => inside_marker_image = Some(img),
-                Some(img) => b.marker_image = Some(img),
+            match crate::background::marker_size(&style, self.ctx.background_images) {
+                Some(size) if style.list_style_position == rabbithole_style::ListStylePosition::Inside => inside_marker_image = Some(size),
+                Some(size) => b.marker_image = Some(size),
                 None => {
                     if let Some((t, raw)) = self.list_marker_text(node, &style) {
                         b.marker_text = Some(t);
@@ -883,11 +883,13 @@ impl<'a> Builder<'a> {
             _ => false,
         };
         let no_generated = no_generated || style.content_visibility_hidden || image_alt.is_some();
-        let marker_box = inside_marker_image.map(|img| {
-            let mut s = rabbithole_style::ComputedStyle::inherit_from(&style);
+        let marker_box = inside_marker_image.zip(style.list_style_image.as_deref()).map(|((w, h), image)| {
+            let mut s = ComputedStyle::inherit_from(&style);
             s.display = Display::Inline;
+            s.width = rabbithole_style::Length::Px(w);
+            s.height = rabbithole_style::Length::Px(h);
+            s.content = Content::Items(vec![ContentItem::Image(Box::new(image.clone()))]);
             let mut m = LayoutBox::new(BoxKind::Image, Some(node), Rc::new(s));
-            m.image = Some(img);
             m.bfc_root = true;
             m
         });
@@ -2034,18 +2036,6 @@ impl Builder<'_> {
             CounterStyleRef::Named(n) => rabbithole_style::counter_style::styled_counter_text(n, value, authored, context),
             CounterStyleRef::Symbols(system, symbols) => rabbithole_style::counter_style::symbols_text(system, symbols, value).unwrap_or_default(),
         }
-    }
-
-    /// The loaded image of a list item's `list-style-image` (URL images; at
-    /// their `image-set()` resolution).
-    fn list_marker_image(&self, style: &ComputedStyle) -> Option<std::sync::Arc<rabbithole_gfx::Image>> {
-        let (url, res) = match style.list_style_image.as_deref()? {
-            rabbithole_style::BackgroundImage::Url(u) => (u, 1.0),
-            rabbithole_style::BackgroundImage::ScaledUrl(u, r) => (u, *r),
-            _ => return None,
-        };
-        let img = self.ctx.background_images.get(url).filter(|i| !i.broken)?;
-        at_resolution(img, res).map(|i| crate::background::oriented(&i, style))
     }
 }
 
