@@ -922,7 +922,12 @@ impl<'a> Layouter<'a> {
         // `start`/`end` follow the writing mode, so flip with wrap-reverse;
         // `self-start`/`self-end` also follow the item's direction in the
         // (inline) cross axis of a column container.
-        let flip_self = axis == Axis::Column && child_style.direction != container.direction;
+        // (An item in a vertical writing mode inside a horizontal row is
+        // aligned along its own inline axis, which a right-to-left direction
+        // reverses.)
+        let orthogonal_rtl = axis == Axis::Row && !container.writing_mode.is_vertical() && b.children[idx].wm_wrapper
+            && b.children[idx].children.first().is_some_and(|inner| inner.style.direction == Direction::Rtl);
+        let flip_self = (axis == Axis::Column && child_style.direction != container.direction) || orthogonal_rtl;
         let align = match (mods.pos, align) {
             (AlignPos::Start | AlignPos::Left | AlignPos::Right, _) => if wrap_reverse { ItemAlign::FlexEnd } else { ItemAlign::FlexStart },
             (AlignPos::End, _) => if wrap_reverse { ItemAlign::FlexStart } else { ItemAlign::FlexEnd },

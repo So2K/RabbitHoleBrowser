@@ -2732,3 +2732,13 @@ fn computed_auto_minimum_size_is_a_keyword_only_for_flex_and_grid_items() {
     let js = "['a','b','c','d','e','f','g','h','i'].map(id => { const s = getComputedStyle(document.getElementById(id)); return s.minWidth + '/' + s.minHeight }).join(' ')";
     assert_eq!(eval(&e, &mut page, js), "auto/auto 0px/0px auto/auto 0px/0px auto/auto 0px/0px auto/auto auto/auto 0px/0px");
 }
+
+#[test]
+fn self_end_alignment_of_a_vertical_flex_item_follows_its_own_inline_direction() {
+    // CSS Box Alignment 3 section 6.1: `self-end` is the item's own inline-end
+    // side; in a vertical writing mode with `direction: rtl` that is the top.
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #c { display: flex; width: 200px; height: 100px }
+        #c > div { writing-mode: vertical-lr; align-self: self-end; width: 20px; height: 40px } #a { direction: rtl }</style>
+        <div id=c><div id=a></div><div id=b></div></div>");
+    assert_eq!(eval(&e, &mut page, "[a, b].map(e => e.getBoundingClientRect().top).join(' ')"), "0 60");
+}
