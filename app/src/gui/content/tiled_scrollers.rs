@@ -125,13 +125,13 @@ pub(super) fn shifted_eq(a: &DisplayItem, b: &DisplayItem, dx: f32, dy: f32) -> 
             D::Text { x: x1, y: y1, font: f1, size: z1, color: c1, text: t1, letter_spacing: l1, word_spacing: w1, shadows: h1, small_caps: s1, oblique: o1 },
             D::Text { x: x2, y: y2, font: f2, size: z2, color: c2, text: t2, letter_spacing: l2, word_spacing: w2, shadows: h2, small_caps: s2, oblique: o2 },
         ) => near(*x1, *x2, dx) && near(*y1, *y2, dy) && f1 == f2 && z1 == z2 && c1 == c2 && t1 == t2 && l1 == l2 && w1 == w2 && h1 == h2 && s1 == s2 && o1 == o2,
-        (D::Image { rect: r1, src: s1, image: i1, opacity: o1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, pixelated: p2 }) => {
-            rect(r1, r2) && s1 == s2 && std::sync::Arc::ptr_eq(i1, i2) && !i1.is_animated() && o1 == o2 && p1 == p2
+        (D::Image { rect: r1, src: s1, image: i1, opacity: o1, zoom: z1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, zoom: z2, pixelated: p2 }) => {
+            rect(r1, r2) && s1 == s2 && D::same_image_pixels(i1, *z1, i2, *z2) && o1 == o2 && p1 == p2
         }
         (
-            D::ImageTiled { image: i1, area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, pixelated: p1 },
-            D::ImageTiled { image: i2, area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, pixelated: p2 },
-        ) => std::sync::Arc::ptr_eq(i1, i2) && !i1.is_animated() && rect(a1, a2) && near(g1.x, g2.x, dx) && near(g1.y, g2.y, dy) && t1 == t2 && x1 == x2 && y1 == y2 && o1 == o2 && p1 == p2,
+            D::ImageTiled { image: i1, area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, zoom: z1, pixelated: p1 },
+            D::ImageTiled { image: i2, area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, zoom: z2, pixelated: p2 },
+        ) => D::same_image_pixels(i1, *z1, i2, *z2) && rect(a1, a2) && near(g1.x, g2.x, dx) && near(g1.y, g2.y, dy) && t1 == t2 && x1 == x2 && y1 == y2 && o1 == o2 && p1 == p2,
         (D::Line { x0: a0, y0: b0, x1: a1, y1: b1, width: w1, color: c1, style: s1 }, D::Line { x0: a2, y0: b2, x1: a3, y1: b3, width: w2, color: c2, style: s2 }) => {
             near(*a0, *a2, dx) && near(*b0, *b2, dy) && near(*a1, *a3, dx) && near(*b1, *b3, dy) && same(*w1, *w2) && c1 == c2 && s1 == s2
         }
@@ -400,6 +400,36 @@ pub(super) fn split_run<'a>(kind: LayerKind, items: &'a [DisplayItem], base: usi
 mod tests {
     use super::*;
     use rabbithole_engine::gfx::Color;
+
+    #[test]
+    fn shifted_tiles_reuse_static_pixels_but_check_vector_zoom() {
+        use rabbithole_engine::gfx::{image::{Vector, VectorRender}, Image, Point};
+        use std::sync::Arc;
+        struct Probe;
+        impl VectorRender for Probe {
+            fn render(&self, _: f32, _: f32, _: f32) -> Option<Image> { None }
+        }
+        let mut image = Image::new(1, 1, vec![0; 4]);
+        let raster = Arc::new(image.clone());
+        image.vector = Some(Arc::new(Vector::new(None, None, None, Box::new(Probe))));
+        let vector = Arc::new(image);
+        let items = |image: &Arc<Image>, zoom, y| {
+            let rect = Rect::new(10.0, y, 40.0, 20.0);
+            let src = Rect::new(0.0, 0.0, 1.0, 1.0);
+            [
+                DisplayItem::Image { rect, src, image: image.clone(), opacity: 1.0, zoom, pixelated: false },
+                DisplayItem::ImageTiled {
+                    image: image.clone(), area: rect, origin: Point { x: 10.0, y }, tile: (10.0, 10.0),
+                    repeat_x: true, repeat_y: true, opacity: 1.0, zoom, pixelated: false,
+                },
+            ]
+        };
+        for (image, zoom, reuse) in [(&vector, 1.0, true), (&vector, 2.0, false), (&raster, 2.0, true)] {
+            for (a, b) in items(image, 1.0, 20.0).iter().zip(items(image, zoom, 15.0)) {
+                assert_eq!(shifted_eq(a, &b, 0.0, -5.0), reuse);
+            }
+        }
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> DisplayItem {
         DisplayItem::Rect { rect: Rect::new(x, y, w, h), color: Color::rgb(200, 10, 10), radius: 0.0 }

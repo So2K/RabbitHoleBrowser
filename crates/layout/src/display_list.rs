@@ -64,6 +64,8 @@ pub enum DisplayItem {
         src: Rect,
         image: Arc<Image>,
         opacity: f32,
+        /// Effective CSS zoom included in the layout size.
+        zoom: f32,
         /// Nearest-neighbour scaling (`image-rendering: pixelated`).
         pixelated: bool,
     },
@@ -76,6 +78,8 @@ pub enum DisplayItem {
         repeat_x: bool,
         repeat_y: bool,
         opacity: f32,
+        /// Effective CSS zoom included in the layout size.
+        zoom: f32,
         /// Nearest-neighbour scaling (`image-rendering: pixelated`).
         pixelated: bool,
     },
@@ -156,6 +160,14 @@ pub enum DisplayItem {
     /// A box with a 3D transform, or a plane of a 3D rendering context
     /// (CSS Transforms 2): its painting mapped through a 4×4 matrix.
     Transform3d(Box<Group3d>),
+}
+
+impl DisplayItem {
+    /// Can an existing raster be reused for these images at the same
+    /// destination size? Only vectors have a viewport in pre-zoom units.
+    pub fn same_image_pixels(a: &Arc<Image>, za: f32, b: &Arc<Image>, zb: f32) -> bool {
+        Arc::ptr_eq(a, b) && !a.is_animated() && (a.vector.is_none() || za == zb)
+    }
 }
 
 /// The painting of a box under a 3D transform.
@@ -1798,7 +1810,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 // (An SVG mask is read by luminance unless mask-mode says alpha.)
                 Some(image) => {
                     let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
-                    (vec![DisplayItem::Image { rect: b.rect, src, image, opacity: 1.0, pixelated: false }], l.mask_composite, l.mask_mode != 1)
+                    (vec![DisplayItem::Image { rect: b.rect, src, image, opacity: 1.0, zoom: b.style.effective_zoom, pixelated: false }], l.mask_composite, l.mask_mode != 1)
                 }
                 None => {
                     let mut one = style.clone();
@@ -3297,6 +3309,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             src,
             image: img.clone(),
             opacity: 1.0,
+            zoom: b.style.effective_zoom,
             pixelated: b.style.image_rendering_pixelated,
         });
         if self.list.selection.is_some() {
