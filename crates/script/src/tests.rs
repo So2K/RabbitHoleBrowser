@@ -3165,3 +3165,68 @@ fn inner_size_is_integral_and_screen_falls_back_to_the_viewport() {
     env.screen = Some((412.0, 892.0));
     assert_eq!(run(&mut env, &mut host, probe), ["411,700,411,700,true,412,892,412,892"]);
 }
+
+#[test]
+fn message_channel_tasks_do_not_inherit_the_nested_timer_delay() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, r#"
+        window.events = [];
+        const {port1, port2} = new MessageChannel();
+        port1.onmessage = e => {
+            events.push(e.data);
+            if (e.data < 11) port2.postMessage(e.data + 1);
+            queueMicrotask(() => events.push('m'));
+        };
+        port2.postMessage(0);
+    "#);
+    assert_eq!(run(&mut env, &mut host, "console.log(events.length)")[0], "0");
+    env.now = 1100.0;
+    for _ in 0..15 { host.run_timers(&mut env, 1100.0); }
+    assert_eq!(run(&mut env, &mut host, "console.log(events.join(''))")[0], "0m1m2m3m4m5m6m7m8m9m10m11m");
+}
+
+#[test]
+fn message_channel_tasks_cannot_be_cancelled_by_clearing_timeout_ids() {
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, r#"
+        window.log = [];
+        const before = setTimeout(()=>log.push('timer'), 0);
+        const c = new MessageChannel();
+        c.port1.onmessage = ({ data }) => log.push(data);
+        c.port2.postMessage(42);
+        const after = setTimeout(()=>log.push('timer'), 0);
+        for(let id=before; id<=after; ++id) clearTimeout(id);
+    "#);
+    env.now = 1100.0;
+    host.run_timers(&mut env, 1100.0);
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join(','))")[0], "42");
+}
+
+#[test]
+fn page_timer_chains_keep_the_nested_delay_and_clear_timeout() {
+    // Control for the message task tests above: page timers still clamp
+    // from the sixth nesting level and clearTimeout still cancels them.
+    let (mut env, mut host) = setup("<div></div>");
+    host.document_ready(&mut env);
+    run(&mut env, &mut host, r#"
+        window.ticks = [];
+        const step = n => { ticks.push(n); if (n < 11) setTimeout(() => step(n + 1), 0); };
+        setTimeout(() => step(0), 0);
+        window.cancelled = [];
+        const id = setTimeout(() => cancelled.push('ran'), 0);
+        clearTimeout(id);
+    "#);
+    env.now = 1100.0;
+    for _ in 0..15 { host.run_timers(&mut env, 1100.0); }
+    let ticks = run(&mut env, &mut host, "console.log(ticks.length)")[0].parse::<u32>().unwrap();
+    assert!(ticks < 12, "a nested page timer chain must be clamped on a fixed clock, ran {ticks}");
+    assert_eq!(run(&mut env, &mut host, "console.log(cancelled.length)")[0], "0");
+    for i in 1..=40 {
+        let t = 1100.0 + 5.0 * i as f64;
+        env.now = t;
+        host.run_timers(&mut env, t);
+    }
+    assert_eq!(run(&mut env, &mut host, "console.log(ticks.length)")[0], "12");
+}

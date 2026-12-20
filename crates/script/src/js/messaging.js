@@ -19,7 +19,11 @@
   const knownPorts = new WeakSet();
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const domError = (msg, name) => new g.DOMException(msg, name);
-  const task = (f) => setTimeout(f, 0);
+  // Message, close and broadcast deliveries are host tasks: they keep
+  // their own queue position, do not take the nesting level of a timer
+  // chain (so they are not clamped to 4 ms) and clearTimeout ids cannot
+  // reach them.
+  const task = (f) => N.deferTask(f, 0);
   const origin = () => g.location.origin;
 
   function cloneWithPorts(data, transfer) {
