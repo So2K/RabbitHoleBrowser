@@ -3604,3 +3604,38 @@ fn excluding_unreachable_transforms_applies_to_scroll_containers_only() {
         }
     }
 }
+
+#[test]
+fn a_margin_collapsed_through_an_empty_child_is_consumed_once_for_scrolling() {
+    for (style, nested, expected) in [
+        ("", "", 150.),
+        ("", "<div style='margin-top:-20px'></div>", 130.),
+        ("height:1px", "", 161.),
+        ("display:flow-root", "", 160.),
+    ] {
+        let fx = Fixture::new(&format!("<div id=s><div></div><div>{nested}</div></div>"), &format!(
+            "html,body{{margin:0}} #s{{width:100px;height:100px;overflow:auto}}
+             #s>:first-child{{height:100px;margin-bottom:10px}}
+             #s>:last-child{{margin-bottom:50px;{style}}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!(crate::scrolling_area(b).1, expected, "{style} {nested}");
+        assert_eq!(b.scroll_height, expected, "{style} {nested}");
+    }
+}
+
+#[test]
+fn an_empty_inline_continuation_does_not_restore_a_shifted_blocks_old_overflow() {
+    let measure = |child: &str| {
+        let fx = Fixture::new(&format!("<div id=s><img>{child}</div>"),
+            "html,body{margin:0} #s{width:10px;height:10px} img{width:10px;height:200px;vertical-align:top}
+             #child{width:10px;height:500px;position:relative;bottom:300px}");
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        crate::scrolling_area(b).1
+    };
+    assert_eq!(measure("<div id=child></div>"), 400.);
+    assert_eq!(measure("<span><div id=child></div></span>"), 400.);
+    assert!(measure("<span><div id=child></div>x</span>") > 700.);
+}
