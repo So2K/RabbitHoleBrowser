@@ -13,6 +13,7 @@ use rabbithole_engine::gfx::Color;
 use rabbithole_engine::net::{Request, Url};
 
 mod animated_idle;
+mod backdrop_scroll;
 mod consent;
 mod editing;
 mod feeds;

@@ -235,6 +235,9 @@ struct PaintCache {
     /// the list). Its length, not an index: images arriving before it
     /// shift the index and leave the cached base pixels valid.
     fixed_tail: Option<usize>,
+    /// Where the base ends in the list and what runs follow it: while both are the same, a run
+    /// that gained or lost items (a fixed bar's contents changing) leaves the base pixels valid.
+    fixed_split: Option<(usize, Vec<LayerKind>)>,
     fixed_scroll: Option<(f32, f32)>,
     canvas: CacheCanvas,
     origin: (f32, f32),
@@ -2690,6 +2693,11 @@ impl Worker {
         let scroll_dependent = fixed && (!reusable || backdrop);
         let fixed_split = plan.as_ref().map(|p| p.base);
         let fixed_tail = fixed_split.map(|b| page.display_list.items.len().saturating_sub(b));
+        let split_kinds = plan.as_ref().map(|p| (p.base, p.layers.iter().map(|l| l.0).collect::<Vec<_>>()));
+        // The base pixels stay valid when the items after the base are as many as before (images
+        // arriving before the split shift it), or the split is where it was and the same runs
+        // follow it (the items of a run changed: the damage of the list holds what to paint again).
+        let same_split = |c: &PaintCache| c.fixed_tail == fixed_tail || (split_kinds.is_some() && c.fixed_split == split_kinds && !no_split_reuse());
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
@@ -2785,7 +2793,7 @@ impl Worker {
                 // Tiles that travel as tiles keep their pixels when the window changes its height (the
                 // margins change with the speed of the scroll); a canvas must keep its size to be reused.
                 let same_size = if transport { c.canvas.tiled_size().is_some_and(|(cw, ch)| cw == w && (ch == h || self.ahead_on)) } else { c.canvas.width() == w && c.canvas.height() == h };
-                let same = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
+                let same = same_split(&c) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
                     && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
                 if same {
@@ -2877,12 +2885,16 @@ impl Worker {
             // kept while the viewport stays where it was (a video frame, a timer or an
             // animation changed the page, not the scroll): the damage is then relative
             // to that same viewport, and the canvas has not moved.
-            let can_reuse = c.fixed_tail == fixed_tail && c.fixed_scroll == fixed_scroll
+            let can_reuse = same_split(&c) && c.fixed_scroll == fixed_scroll
                 && (fixed_scroll.is_none() || ((video_update || !no_fixed_scroll_reuse()) && c.origin == origin));
-            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width() == w && c.canvas.height() == h && c.origin.0 == origin.0;
+            // A canvas of another height (the margins follow the speed of the scroll) keeps the
+            // rows both canvases cover: only the rows it did not have are painted.
+            let old_h = c.canvas.height();
+            let compatible = can_reuse && s >= 1.0 && (c.scale - s).abs() < 1e-4 && c.canvas.width() == w && old_h > 0 && c.origin.0 == origin.0
+                && (old_h == h || !no_canvas_reshape());
             let shift = (origin.1 - c.origin.1) * s;
             let dy = shift.round() as i64;
-            let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h as u64;
+            let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h.min(old_h) as u64;
             let old_damage_origin = c.fixed_scroll.unwrap_or(c.origin);
             let damage = if compatible && exact { self.engine.paint_damage_since(page, old_damage_origin) } else { None };
             pp.reason = if !can_reuse { "no-reuse" } else if !compatible { "incompatible" } else if !exact { "inexact-shift" } else if damage.is_none() { "damage-none" } else { "damage" };
@@ -2890,7 +2902,7 @@ impl Worker {
             if scrollstats::on() {
                 scrollstats::trace(&format!("reuse depends_on_scroll={} layers_free={} scroll_free={scroll_free} reusable={reusable} backdrop={backdrop} fixed_scroll={} split_same={} can_reuse={can_reuse} compatible={compatible} exact={exact} dy={dy} canvas={}x{} want={w}x{h} scale_same={} origin_x_same={} damage={}",
                     page.layout.depends_on_page_scroll(), plan.as_ref().map_or(false, |p| layers_are_scroll_free(&page.display_list, p)),
-                    fixed_scroll.is_some(), c.fixed_tail == fixed_tail, c.canvas.width(), c.canvas.height(), (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
+                    fixed_scroll.is_some(), same_split(&c), c.canvas.width(), c.canvas.height(), (c.scale - s).abs() < 1e-4, c.origin.0 == origin.0, damage.as_ref().map_or("none".to_string(), |d| format!("{}r/{:.0}css2", d.len(), d.iter().map(|r| r.w * r.h).sum::<f32>()))));
             }
             if scrollstats::on() && damage.is_none() && compatible && exact {
                 scrollstats::trace(&format!("damage-none {}", self.engine.paint_damage_diag(page, old_damage_origin)));
@@ -2899,13 +2911,12 @@ impl Worker {
             match damage {
                 Some(damage) => {
                     let mut cv = cv.into_canvas();
-                    shift_rows(&mut cv, dy);
+                    let exposed = reshape_rows(&mut cv, dy, h);
                     // Damage (CSS px relative to the old origin) → device px now.
                     let mut regions: Vec<Rect> = damage.iter().map(|r| Rect::new(r.x * s, (r.y + old_damage_origin.1 - origin.1) * s, r.w * s, r.h * s)).collect();
-                    if dy > 0 {
-                        regions.push(Rect::new(0.0, (h as i64 - dy) as f32, w as f32, dy as f32));
-                    } else if dy < 0 {
-                        regions.push(Rect::new(0.0, 0.0, w as f32, (-dy) as f32));
+                    // The rows the old pixels do not reach.
+                    for (top, bottom) in exposed {
+                        regions.push(Rect::new(0.0, top as f32, w as f32, (bottom - top) as f32));
                     }
                     let full = Rect::new(0.0, 0.0, w as f32, h as f32);
                     let regions: Vec<Rect> = rabbithole_engine::layout::merge_damage(regions)
@@ -3280,7 +3291,7 @@ impl Worker {
             None if transport => CacheCanvas::Tiled { width: w, height: h },
             None => CacheCanvas::Own(cache_canvas),
         };
-        self.cache = Some(PaintCache { fixed_tail, fixed_scroll, canvas: cache_canvas, origin, scale: s });
+        self.cache = Some(PaintCache { fixed_tail, fixed_split: split_kinds, fixed_scroll, canvas: cache_canvas, origin, scale: s });
 
         let page = self.page.as_mut().expect("page");
         let mut buttons = Vec::new();
@@ -5232,6 +5243,80 @@ fn shift_rows(c: &mut Canvas, dy: i64) {
         let d = (-dy) as usize * w;
         let n = c.data.len() - d;
         c.data.copy_within(..n, d);
+    }
+}
+
+/// Reuse the pixels of a canvas for one of height `new_h` whose rows are the old ones moved up by
+/// `dy` device rows (down when negative): the rows both cover are kept, the device row ranges
+/// that are not covered (to be painted) are returned. `shift_rows` for an unchanged height.
+/// (`dy` must be less than both heights.)
+fn reshape_rows(c: &mut Canvas, dy: i64, new_h: u32) -> Vec<(u32, u32)> {
+    let (w, old_h) = (c.width as usize, c.height as i64);
+    let new_hi = new_h as i64;
+    if old_h == new_hi {
+        shift_rows(c, dy);
+        return match dy {
+            0 => Vec::new(),
+            d if d > 0 => vec![((new_hi - d) as u32, new_h)],
+            d => vec![(0, (-d) as u32)],
+        };
+    }
+    // New rows [from, to) show old rows [from + dy, to + dy).
+    let (from, to) = ((-dy).max(0), new_hi.min(old_h - dy));
+    if new_hi > old_h {
+        c.data.resize(w * new_h as usize, 0xffffff);
+    }
+    if to > from {
+        c.data.copy_within(((from + dy) as usize * w)..((to + dy) as usize * w), from as usize * w);
+    }
+    if new_hi < old_h {
+        c.data.truncate(w * new_h as usize);
+    }
+    c.height = new_h;
+    let mut exposed = Vec::new();
+    if from > 0 { exposed.push((0, from.min(new_hi) as u32)); }
+    if to < new_hi { exposed.push((to.max(0) as u32, new_h)); }
+    exposed
+}
+
+fn no_split_reuse() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_SPLIT_REUSE").is_some())
+}
+
+fn no_canvas_reshape() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_CANVAS_RESHAPE").is_some())
+}
+
+#[cfg(test)]
+mod reshape_tests {
+    use super::*;
+
+    fn canvas(h: u32) -> Canvas {
+        Canvas::from_pixels(3, h, (0..3 * h).map(|i| i / 3).collect())
+    }
+
+    /// Row `y` of the result is old row `y + dy` where the old canvas has one; the rest is exposed.
+    #[test]
+    fn reshaped_rows_are_the_old_rows_moved_and_the_rest_is_exposed() {
+        for old_h in [6u32, 10] {
+            for new_h in [4u32, 6, 10, 13] {
+                for dy in -(old_h.min(new_h) as i64 - 1)..old_h.min(new_h) as i64 {
+                    let mut c = canvas(old_h);
+                    let exposed = reshape_rows(&mut c, dy, new_h);
+                    assert_eq!((c.height, c.data.len()), (new_h, 3 * new_h as usize));
+                    for y in 0..new_h as i64 {
+                        let old = y + dy;
+                        let covered = !exposed.iter().any(|&(a, b)| (a as i64..b as i64).contains(&y));
+                        assert_eq!(covered, old >= 0 && old < old_h as i64, "old {old_h} new {new_h} dy {dy} row {y} exposed {exposed:?}");
+                        if covered {
+                            assert_eq!(&c.data[y as usize * 3..y as usize * 3 + 3], &[old as u32; 3], "old {old_h} new {new_h} dy {dy} row {y}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

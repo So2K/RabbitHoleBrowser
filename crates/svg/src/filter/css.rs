@@ -35,26 +35,56 @@ fn per_channel(p: &mut Pixels, f: impl Fn(f32) -> f32) {
 
 /// Box blur of one channel (`radius` px) along rows or columns.
 fn box_pass(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (n, lines) = if horizontal { (w, h) } else { (h, w) };
-    let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
+    if !horizontal {
+        return box_pass_columns(src, dst, w, h, r);
+    }
     // The running sum is kept in double precision: the single-precision one
     // drifts with where the buffer starts, so two buffers cut differently
     // from one surface (tiles) would differ in the last bit of a pixel.
     let norm = 1.0 / (2 * r + 1) as f64;
-    for line in 0..lines {
+    for (src, dst) in src.chunks_exact(w.max(1)).zip(dst.chunks_exact_mut(w.max(1))) {
         let mut acc = 0.0f64;
         // Transparent outside the buffer.
-        for i in 0..=r.min(n.saturating_sub(1)) {
-            acc += src[idx(line, i)] as f64;
+        for i in 0..=r.min(w.saturating_sub(1)) {
+            acc += src[i] as f64;
         }
-        for i in 0..n {
-            dst[idx(line, i)] = (acc * norm) as f32;
+        for i in 0..w {
+            dst[i] = (acc * norm) as f32;
             let add = i + r + 1;
-            if add < n {
-                acc += src[idx(line, add)] as f64;
+            if add < w {
+                acc += src[add] as f64;
             }
             if i >= r {
-                acc -= src[idx(line, i - r)] as f64;
+                acc -= src[i - r] as f64;
+            }
+        }
+    }
+}
+
+/// [`box_pass`] along columns, all of them at once row by row: each column has
+/// its own running sum and sees the same additions in the same order as when
+/// it is walked alone (the same pixels), but memory is read along rows.
+fn box_pass_columns(src: &[f32], dst: &mut [f32], w: usize, h: usize, r: usize) {
+    let norm = 1.0 / (2 * r + 1) as f64;
+    let mut acc = vec![0.0f64; w];
+    for i in 0..=r.min(h.saturating_sub(1)) {
+        for (a, s) in acc.iter_mut().zip(&src[i * w..(i + 1) * w]) {
+            *a += *s as f64;
+        }
+    }
+    for i in 0..h {
+        for (d, a) in dst[i * w..(i + 1) * w].iter_mut().zip(&acc) {
+            *d = (*a * norm) as f32;
+        }
+        let add = i + r + 1;
+        if add < h {
+            for (a, s) in acc.iter_mut().zip(&src[add * w..(add + 1) * w]) {
+                *a += *s as f64;
+            }
+        }
+        if i >= r {
+            for (a, s) in acc.iter_mut().zip(&src[(i - r) * w..(i - r + 1) * w]) {
+                *a -= *s as f64;
             }
         }
     }
@@ -173,21 +203,35 @@ fn blur_reduced(p: &mut Pixels, sigma: f32, f: usize) {
     let d = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor().max(1.0) as usize;
     let r = d / 2;
     let (w, h) = (p.w, p.h);
-    let mut ch: Vec<f32> = vec![0.0; w * h];
-    let mut tmp: Vec<f32> = vec![0.0; w * h];
-    for k in 0..4 {
-        for (i, c) in p.px.iter().enumerate() {
-            ch[i] = c[k];
-        }
+    // One channel through the three box blurs (channels never mix).
+    let channel = |k: usize| -> Vec<f32> {
+        let mut ch: Vec<f32> = p.px.iter().map(|c| c[k]).collect();
+        let mut tmp: Vec<f32> = vec![0.0; w * h];
         for _ in 0..3 {
             box_pass(&ch, &mut tmp, w, h, r, true);
             box_pass(&tmp, &mut ch, w, h, r, false);
         }
-        for (i, c) in p.px.iter_mut().enumerate() {
-            c[k] = ch[i];
+        ch
+    };
+    // A big surface takes the four channels on threads of their own: the same arithmetic, so the same pixels.
+    let planes: Vec<Vec<f32>> = if w * h >= PARALLEL_BLUR_PIXELS {
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = (1..4).map(|k| scope.spawn(move || channel(k))).collect();
+            let first = channel(0);
+            std::iter::once(first).chain(jobs.into_iter().map(|j| j.join().expect("blur channel"))).collect()
+        })
+    } else {
+        (0..4).map(channel).collect()
+    };
+    for (k, plane) in planes.iter().enumerate() {
+        for (c, v) in p.px.iter_mut().zip(plane) {
+            c[k] = *v;
         }
     }
 }
+
+/// Surfaces of at least this many pixels blur their channels on separate threads.
+const PARALLEL_BLUR_PIXELS: usize = 1 << 16;
 
 /// Shift and tint the alpha channel directly onto the grid used for the
 /// first blur pass. Clip *before* reduction. Including pixels shifted out
@@ -469,6 +513,55 @@ mod tests {
 #[cfg(test)]
 mod blur_tests {
     use super::*;
+
+    /// The blur as it was written first: one channel at a time, columns walked one by one.
+    fn reference_blur(p: &mut Pixels, sigma: f32) {
+        let d = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor().max(1.0) as usize;
+        let r = d / 2;
+        let (w, h) = (p.w, p.h);
+        let norm = 1.0 / (2 * r + 1) as f64;
+        let pass = |src: &[f32], dst: &mut [f32], horizontal: bool| {
+            let (n, lines) = if horizontal { (w, h) } else { (h, w) };
+            let idx = |line: usize, i: usize| if horizontal { line * w + i } else { i * w + line };
+            for line in 0..lines {
+                let mut acc = 0.0f64;
+                for i in 0..=r.min(n.saturating_sub(1)) { acc += src[idx(line, i)] as f64; }
+                for i in 0..n {
+                    dst[idx(line, i)] = (acc * norm) as f32;
+                    let add = i + r + 1;
+                    if add < n { acc += src[idx(line, add)] as f64; }
+                    if i >= r { acc -= src[idx(line, i - r)] as f64; }
+                }
+            }
+        };
+        let mut ch = vec![0.0f32; w * h];
+        let mut tmp = vec![0.0f32; w * h];
+        for k in 0..4 {
+            for (i, c) in p.px.iter().enumerate() { ch[i] = c[k]; }
+            for _ in 0..3 {
+                pass(&ch, &mut tmp, true);
+                pass(&tmp, &mut ch, false);
+            }
+            for (i, c) in p.px.iter_mut().enumerate() { c[k] = ch[i]; }
+        }
+    }
+
+    /// Reading columns row by row, and the channels on threads, give the very same pixels.
+    #[test]
+    fn small_blur_is_bit_identical_to_the_one_channel_at_a_time_blur() {
+        for (w, h, sigma) in [(1, 1, 4.0), (7, 3, 1.0), (60, 45, 4.0), (45, 60, 2.5), (301, 233, 4.0), (640, 480, 7.9), (130, 700, 3.0)] {
+            let mut a = Pixels::new(w, h);
+            for (i, c) in a.px.iter_mut().enumerate() {
+                let v = (i as u32).wrapping_mul(0x9e3779b9);
+                *c = [(v & 255) as f32 / 255.0, (v >> 8 & 255) as f32 / 255.0, (v >> 16 & 255) as f32 / 255.0, if i % 7 == 0 { 0.5 } else { 1.0 }];
+            }
+            let mut b = a.clone();
+            assert_eq!(blur_reduction(sigma), 1);
+            blur(&mut a, sigma);
+            reference_blur(&mut b, sigma);
+            assert!(a == b, "{w}x{h} sigma {sigma}");
+        }
+    }
 
     /// A wide blur computed on a reduced copy stays close to the exact one
     /// and keeps the total amount of light.
