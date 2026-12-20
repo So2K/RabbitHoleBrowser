@@ -13,6 +13,9 @@ struct Inst {
     /// the current element or one of its previous siblings when this
     /// equals the parent's frame index.
     parent: usize,
+    /// An implicit ordinal without a list or CSS reset belongs to the
+    /// nearest parent box, not to all of its descendants.
+    implicit_ordinal: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +46,9 @@ pub(crate) struct Counters {
 
 impl PartialEq for Counters {
     fn eq(&self, other: &Self) -> bool {
-        let resolve = |c: &Counters, depth: usize, ids: &[usize]| -> Vec<(String, i32, bool, usize, bool)> {
+        let resolve = |c: &Counters, depth: usize, ids: &[usize]| -> Vec<(String, i32, bool, usize, bool, bool)> {
             let barrier = c.barrier_below(depth);
-            ids.iter().map(|&i| (c.insts[i].name.clone(), c.insts[i].value, c.insts[i].reversed, c.insts[i].parent, i >= barrier)).collect()
+            ids.iter().map(|&i| (c.insts[i].name.clone(), c.insts[i].value, c.insts[i].reversed, c.insts[i].parent, c.insts[i].implicit_ordinal, i >= barrier)).collect()
         };
         self.frames.len() == other.frames.len()
             && self.frames.iter().zip(&other.frames).enumerate().all(|(d, (a, b))| {
@@ -70,7 +73,10 @@ impl Counters {
         let mut set = parent.set.clone();
         if let Some(sib) = &parent.sibling {
             for &id in sib {
-                if !set.contains(&id) && !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier) {
+                // A sibling may have started a local sequence inside a
+                // parent that inherited an outer implicit ordinal.
+                let local = self.insts[id].implicit_ordinal && self.insts[id].parent == self.frames.len() - 1;
+                if !set.contains(&id) && (local || !set.iter().any(|&s| self.insts[s].name == self.insts[id].name && s >= barrier)) {
                     set.push(id);
                 }
             }
@@ -139,7 +145,7 @@ impl Counters {
                 self.frames.last_mut().expect("frame").set.remove(pos);
             }
         }
-        self.insts.push(Inst { name: name.to_string(), value, reversed, parent });
+        self.insts.push(Inst { name: name.to_string(), value, reversed, parent, implicit_ordinal: false });
         let id = self.insts.len() - 1;
         self.frames.last_mut().expect("frame").set.push(id);
     }
@@ -150,6 +156,24 @@ impl Counters {
         }
         let pos = self.changeable(name).expect("instantiated");
         self.top().set[pos]
+    }
+
+    /// HTML list owners. Lists establish a normal `list-item` counter in
+    /// the UA sheet. Without one, or an author-defined counter, numbering
+    /// is shared by the items of the same parent box. Elements with
+    /// display:contents introduce no counter frame here.
+    pub fn increment_list_item(&mut self) {
+        let parent = self.frames.len().saturating_sub(2);
+        let fresh = self.changeable("list-item").is_none_or(|p| {
+            let inst = &self.insts[self.top().set[p]];
+            inst.implicit_ordinal && inst.parent != parent
+        });
+        if fresh {
+            self.reset("list-item", 0, false);
+            self.insts.last_mut().expect("new list counter").implicit_ordinal = true;
+        }
+        let by = if self.is_reversed("list-item") { -1 } else { 1 };
+        self.increment("list-item", by);
     }
 
     /// `counter-increment: name by`.

@@ -3455,3 +3455,28 @@ fn the_perspective_origin_in_a_turned_subtree_is_a_physical_position() {
         assert!((x / w - 30.).abs() < 0.001 && (y / w - 5.).abs() < 0.001, "{mode}: {x} {y} {w}");
     }
 }
+
+#[test]
+fn orphan_list_items_share_numbers_only_with_another_item_of_the_same_owner() {
+    fn check(html: &str, css: &str, want: &[&str]) {
+        let fx = Fixture::new(html, &format!("li{{list-style:decimal inside}} {css}"));
+        let t = fx.layout();
+        let actual: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
+        assert_eq!(actual, want, "{html}");
+    }
+    check("<div><li>a</li><li>b</li><div><li>c</li><li>d</li><span><li>e</li></span><li>f</li></div><li>g</li></div>",
+        "", &["1.", "2.", "1.", "2.", "1.", "3.", "3."]);
+    check("<div><li>a</li><div style='display:contents'><li>b</li></div><li>c</li></div>",
+        "", &["1.", "2.", "3."]);
+    check("<div class=list><li>a</li><div><li>b</li><li>c</li></div><li>d</li></div>",
+        ".list{counter-reset:list-item 6}", &["7.", "8.", "9.", "10."]);
+}
+
+#[test]
+fn dir_does_not_reset_an_ancestor_lists_numbering() {
+    let html = "<ol start=5><li>a</li><dir><li>b</li><li>c</li></dir><li>d</li></ol>";
+    let fx = Fixture::new(html, "li{list-style-type:decimal}");
+    let t = fx.layout();
+    let markers: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
+    assert_eq!(markers, ["5.", "6.", "7.", "8."]);
+}

@@ -115,8 +115,7 @@ impl<'a> Builder<'a> {
         }
         let mut c = self.counters.borrow_mut();
         if implicit_inc {
-            let by = if c.is_reversed("list-item") { -1 } else { 1 };
-            c.increment("list-item", by);
+            c.increment_list_item();
         }
         for (name, v) in &style.counter_increment {
             c.increment(name, *v);
