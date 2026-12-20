@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 pub(crate) mod editing_origin;
 #[path = "custom_functions.rs"]
 mod custom_functions;
+#[path = "attr_origin.rs"]
+mod attr_origin;
 #[path = "font_cycles.rs"]
 mod font_cycles;
 
@@ -1316,7 +1318,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
         };
         let layer = wide.get_or_insert_with(|| Vars::child_of(&vars));
         match target {
-            Some(v) => layer.insert(name, Rc::from(v)),
+            Some(v) => layer.insert_with_origin(name, Rc::from(v), parent_vars.from_attr(name)),
             None => layer.remove(name),
         }
     }
@@ -1335,24 +1337,36 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
                 None => reg.initial.clone(),
             }
         };
+        let mut from_attr = false;
         let target = if local.iter().any(|m| m.decl.name == *name) {
             let raw = current.unwrap_or(&[]);
             match wide_keyword(rabbithole_css::function::trim(raw)) {
-                Some(Wide::Inherit) => fallback(true),
-                Some(Wide::Initial) => fallback(false),
-                Some(Wide::Unset) => fallback(reg.inherits),
-                None => match substitute_vars(raw, &vars, 0).and_then(|v| {
-                    if reg.syntax.is_universal() || !custom_functions::random_values::has_numeric(&v) { return Some(v); }
-                    let decl = local.iter().rev().find(|m| m.decl.name == *name)?;
-                    functions?.evaluation(decl.tree, local, pseudo).for_property(name).numbers(v)
-                }) {
-                    Some(v) if crate::registered::matches(&reg.syntax, &v) => {
-                        pending.push(name.clone());
-                        Some(Rc::from(rabbithole_css::function::trim(&v)))
+                Some(kw) => {
+                    let inherit = matches!(kw, Wide::Inherit) || (matches!(kw, Wide::Unset) && reg.inherits);
+                    from_attr = inherit && parent_vars.from_attr(name);
+                    fallback(inherit)
+                }
+                None => {
+                    let reads = attr_origin::Reads::start();
+                    let value = substitute_vars(raw, &vars, 0).and_then(|v| {
+                        if reg.syntax.is_universal() || !custom_functions::random_values::has_numeric(&v) { return Some(v); }
+                        let decl = local.iter().rev().find(|m| m.decl.name == *name)?;
+                        functions?.evaluation(decl.tree, local, pseudo).for_property(name).numbers(v)
+                    });
+                    from_attr = vars.from_attr(name) || reads.changed();
+                    match value {
+                        Some(v) if crate::registered::matches(&reg.syntax, &v)
+                            && (reg.syntax.is_universal() || !from_attr || !attr_origin::has_url(&v)) => {
+                            pending.push(name.clone());
+                            Some(Rc::from(rabbithole_css::function::trim(&v)))
+                        }
+                        // Invalid at computed-value time: unset.
+                        _ => {
+                            from_attr = reg.inherits && parent_vars.from_attr(name);
+                            fallback(reg.inherits)
+                        }
                     }
-                    // Invalid at computed-value time: unset.
-                    _ => fallback(reg.inherits),
-                },
+                }
             }
         } else if reg.inherits {
             match current {
@@ -1366,12 +1380,12 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
         if reg.initial_relative && target.is_some() && target == reg.initial {
             pending.push(name.clone());
         }
-        if current == target.as_deref() {
+        if current == target.as_deref() && from_attr == vars.from_attr(name) {
             continue;
         }
         let layer = layer.get_or_insert_with(|| Vars::child_of(&vars));
         match target {
-            Some(v) => layer.insert(name, v),
+            Some(v) => layer.insert_with_origin(name, v, from_attr),
             None => layer.remove(name),
         }
     }
@@ -1392,7 +1406,7 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
         let (Some(reg), Some(value)) = (registry.get(name), vars.get(name)) else { continue };
         if let Some(computed) = crate::registered::compute(&reg.syntax, value, &ctx) {
             if computed[..] != *value {
-                out.insert(name, Rc::from(computed));
+                out.insert_with_origin(name, Rc::from(computed), vars.from_attr(name));
             }
         }
     }
@@ -1420,7 +1434,8 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
     for m in own.clone() {
         let current: &Vars = layer.as_ref().unwrap_or(parent_vars);
         // `attr()` refers to the declaring element: substitute it here.
-        let value = if attrs && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr"))) {
+        let from_attr = attrs && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")));
+        let value = if from_attr {
             let evaluation = functions.map(|site| site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name));
             let resolved = match evaluation {
                 Some(eval) => eval.property_attrs(&m.decl.value, current),
@@ -1439,9 +1454,9 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
             std::borrow::Cow::Borrowed(&m.decl.value)
         };
         // Redeclaring the inherited value keeps sharing the parent's map.
-        if current.get(&m.decl.name) != Some(&value[..]) {
+        if current.get(&m.decl.name) != Some(&value[..]) || current.from_attr(&m.decl.name) != from_attr {
             let value: Rc<[Token]> = Rc::from(value.into_owned());
-            layer.get_or_insert_with(|| Vars::child_of(parent_vars)).insert(&m.decl.name, value);
+            layer.get_or_insert_with(|| Vars::child_of(parent_vars)).insert_with_origin(&m.decl.name, value, from_attr);
         }
     }
     let vars = match layer {
@@ -1461,6 +1476,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
             let evaluate = |decl: &Matched, value: &[Token]| {
                 site.evaluation(decl.tree, local, pseudo).for_property(&decl.decl.name).property_value(value, &vars)
             };
+            let reads = attr_origin::Reads::start();
             let mut value = vars.get(name).and_then(|v| evaluate(&m, v));
             if let Some(kind) = value.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
                 let mut removed = vec![(m, kind)];
@@ -1480,10 +1496,11 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
                 }
             }
             match value {
-                Some(v) if wide_keyword(rabbithole_css::function::trim(&v)).is_none() => computed.insert(name, Rc::from(v)),
+                Some(v) if wide_keyword(rabbithole_css::function::trim(&v)).is_none() =>
+                    computed.insert_with_origin(name, Rc::from(v), vars.from_attr(name) || reads.changed()),
                 Some(v) if matches!(wide_keyword(rabbithole_css::function::trim(&v)), Some(Wide::Inherit | Wide::Unset)) => {
                     match parent_vars.get(name) {
-                        Some(v) => computed.insert(name, Rc::from(v)),
+                        Some(v) => computed.insert_with_origin(name, Rc::from(v), parent_vars.from_attr(name)),
                         None => computed.remove(name),
                     }
                 }
@@ -1855,7 +1872,7 @@ fn apply_declarations(
             || (attrs && uses_attr(m.decl) && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type"))))
             || (vars.has_random && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))))) {
             let evaluation = site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name);
-            let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
+            let value = substitute_property(&m.decl.value, vars, Some(evaluation))
                 .and_then(|v| evaluation.numbers(v))
                 .filter(|value| {
                     // An identifier assembled at computed-value time may
@@ -1873,7 +1890,7 @@ fn apply_declarations(
             // earlier declaration (CSS Variables 1 §3.1).
             let unset = || vec![Token::Ident("unset".into())];
             let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
-            let value = match substitute_vars(&m.decl.value, vars, 0) {
+            let value = match substitute_property(&m.decl.value, vars, None) {
                 Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
                 None if uses_var => unset(),
@@ -2369,7 +2386,7 @@ pub(crate) fn resolve_keyframe_functions(
         let mut decl = decl.clone();
         if has_call(&decl.value) {
             let property = evaluation.for_property(&decl.name);
-            let tokens = substitute_value(&decl.value, vars, 0, Some(property))?;
+            let tokens = substitute_property(&decl.value, vars, Some(property))?;
             decl.value = if !decl.name.starts_with("--") || crate::registered::lookup(&decl.name).is_some_and(|r| !r.syntax.is_universal()) {
                 property.numbers(tokens)?
             } else { tokens };
@@ -2800,6 +2817,7 @@ fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]
 /// §7.7); `None` when it is invalid at computed-value time.
 fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
     let (name, kind, fallback) = attr_descriptor(inner)?;
+    attr_origin::note();
     if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
     let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
     let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
@@ -2820,7 +2838,7 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
                 evaluation.and_then(|scope| scope.attribute(&name, &toks, vars, depth)).filter(|value| {
                     // Attribute substitution must not introduce network URLs.
                     value.iter().all(|t| match t {
-                        Token::Url(_) | Token::BadUrl | Token::String(_) | Token::BadString => false,
+                        Token::Url(_) | Token::BadUrl | Token::BadString => false,
                         Token::Function(f) => ["calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "rgb", "rgba", "hsl", "hsla"]
                             .iter().any(|name| f.eq_ignore_ascii_case(name)),
                         _ => true,
@@ -2913,6 +2931,19 @@ const MAX_VAR_DEPTH: u32 = 32;
 const MAX_VAR_TOKENS: usize = 16 * 1024;
 
 fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    substitute_impl(value, vars, depth, evaluation, false)
+}
+
+/// At the receiving property, check the range produced by *each* arbitrary
+/// substitution. An unrelated URL beside an attr() remains valid. Nested
+/// substitutions propagate their provenance to the enclosing one.
+fn substitute_property<'a>(value: &[Token], vars: &'a Vars, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    substitute_impl(value, vars, 0, evaluation, true)
+}
+
+fn substitute_impl<'a>(
+    value: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>, check_urls: bool,
+) -> Option<Vec<Token>> {
     if let Some(evaluate) = evaluation {
         if depth > 32 {
             return None;
@@ -2925,11 +2956,14 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
     // A cycle was met: keep scanning for the others, but nothing comes out.
     let mut poisoned = false;
     let mut i = 0;
+    let mut urls = attr_origin::UrlContext::default();
     let mut draw_index = 0;
     while i < value.len() {
         if evaluation.is_none() && out.len() > MAX_VAR_TOKENS {
             return None;
         }
+        let start_out = out.len();
+        let checkpoint = (check_urls && matches!(value[i], Token::Function(_))).then(attr_origin::Reads::start);
         match &value[i] {
             Token::Function(f) if (f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")) && attrs_active() => {
                 // No arguments: `sibling-index()` / `sibling-count()`.
@@ -3032,11 +3066,14 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                         // A variable that does not resolve is invalid: its
                         // fallback applies; but the members of a cycle are
                         // invalid for everything in it, fallbacks included.
-                        Some(value) => match resolve_variable(&name, value, vars, depth) {
-                            Resolved::Value(v) => Some(v),
-                            Resolved::Invalid => None,
-                            Resolved::Cycle => { poisoned = true; None }
-                        },
+                        Some(value) => {
+                            if vars.from_attr(&name) { attr_origin::note(); }
+                            match resolve_variable(&name, value, vars, depth) {
+                                Resolved::Value(v) => Some(v),
+                                Resolved::Invalid => None,
+                                Resolved::Cycle => { poisoned = true; None }
+                            }
+                        }
                         None => None,
                     },
                 };
@@ -3100,6 +3137,9 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 out.push(t.clone());
                 i += 1;
             }
+        }
+        if check_urls && !urls.append(&out[start_out..], checkpoint.is_some_and(attr_origin::Reads::changed)) {
+            return Some(vec![Token::Ident("unset".into())]);
         }
     }
     if poisoned {

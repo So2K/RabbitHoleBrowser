@@ -22,6 +22,9 @@ pub(crate) struct Vars {
     depth: u16,
     /// An inherited untyped value can still contain unevaluated math.
     pub(crate) has_random: bool,
+    /// Sparse, shared set of custom properties derived from attr(). Equal
+    /// token text does not imply equal provenance during incremental restyle.
+    attrs: Option<Rc<std::collections::HashSet<Rc<str>>>>,
 }
 
 impl Vars {
@@ -40,9 +43,9 @@ impl Vars {
             return Self::default();
         }
         if parent.depth >= MAX_DEPTH {
-            return Vars { own: parent.flatten(), parent: None, depth: 0, has_random: parent.has_random };
+            return Vars { own: parent.flatten(), parent: None, depth: 0, has_random: parent.has_random, attrs: parent.attrs.clone() };
         }
-        Vars { own: HashMap::new(), parent: Some(parent.clone()), depth: parent.depth + 1, has_random: parent.has_random }
+        Vars { own: HashMap::new(), parent: Some(parent.clone()), depth: parent.depth + 1, has_random: parent.has_random, attrs: parent.attrs.clone() }
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&[Token]> {
@@ -57,12 +60,33 @@ impl Vars {
         }
     }
 
+    pub(crate) fn from_attr(&self, name: &str) -> bool {
+        self.attrs.as_ref().is_some_and(|set| set.contains(name))
+    }
+
+    fn set_attr(&mut self, name: &str, marked: bool) {
+        if self.from_attr(name) == marked { return; }
+        let set = Rc::make_mut(self.attrs.get_or_insert_with(Default::default));
+        if marked {
+            set.insert(Rc::from(name));
+        } else {
+            set.remove(name);
+            if set.is_empty() { self.attrs = None; }
+        }
+    }
+
     pub(crate) fn insert(&mut self, name: &str, value: Rc<[Token]>) {
+        self.insert_with_origin(name, value, false);
+    }
+
+    pub(crate) fn insert_with_origin(&mut self, name: &str, value: Rc<[Token]>, from_attr: bool) {
+        self.set_attr(name, from_attr);
         self.has_random |= value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random")));
         self.own.insert(Rc::from(name), Some(value));
     }
 
     pub(crate) fn remove(&mut self, name: &str) {
+        self.set_attr(name, false);
         if self.parent.as_ref().map(|p| p.get(name).is_some()).unwrap_or(false) {
             self.own.insert(Rc::from(name), None);
         } else {
@@ -123,6 +147,7 @@ fn same_layers(a: &Vars, b: &Vars) -> bool {
 
 impl PartialEq for Vars {
     fn eq(&self, other: &Self) -> bool {
+        if self.attrs != other.attrs { return false; }
         if same_layers(self, other) {
             return true;
         }

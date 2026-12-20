@@ -1804,3 +1804,44 @@ fn css_attribute_cycle_in_if_conditions_poison_the_property_not_unselected_branc
     })()"#);
     assert_eq!(out, "||||no|final");
 }
+
+#[test]
+fn css_attribute_data_in_custom_functions_is_not_a_resource_reference() {
+    let (e, mut page) = load(r##"<style>
+        @function --badge() { result:attr(data-badge type(*)); }
+        @function --choice(--a:attr(data-badge type(*))) returns <url> { result:var(--a); }
+        main{list-style-image:url(#inherited)}
+        a{list-style-image:--badge()}
+        b{list-style-image:--choice()}
+        i{list-style-image:attr(data-badge type(*))}
+        strong{list-style-image:url(#authored)}
+    </style><main><a data-badge='url(#first)'></a><b data-badge='url("#second")'></b>
+        <i data-badge='url(#third)'></i><strong></strong></main>"##);
+    let out = eval(&e, &mut page, r##"(() => {
+        let c=d=>getComputedStyle(d).listStyleImage, main=document.querySelector('main');
+        return [c(main).includes('#inherited'),...Array.from(main.children,d=>c(d)===c(main))].join('/');
+    })()"##);
+    assert_eq!(out, "true/true/true/true/false");
+}
+
+#[test]
+fn css_attribute_data_inherited_through_variables_remains_text_only() {
+    let (e, mut page) = load(r##"<style>
+        @property --label {syntax:"<string>"; inherits:true; initial-value:"initial"}
+        main{--label:attr(title);--plain:attr(title);--copy:var(--plain)}
+        div{background-image:image-set(var(--copy) 1x)}
+        em{background-image:image-set(var(--label) 1x)}
+        u{background-image:image-set(attr(title) 1x)}
+        i{background-image:image-set("#fixed" 1x)}
+        main::before{content:var(--plain)}
+    </style><main title='#label'><div></div><em></em><u title='#another'></u><i></i></main>"##);
+    let out = eval(&e, &mut page, r##"(() => {
+        const main=document.querySelector('main'),c=d=>getComputedStyle(d);
+        const snapshot=()=>Array.from(main.children,d=>c(d).backgroundImage==='none').join('/');
+        const begin=snapshot(), content=getComputedStyle(main,'::before').content;
+        main.style.setProperty('--label','"#label"');
+        main.style.setProperty('--plain','"#label"');
+        return [begin,content,snapshot()].join('|');
+    })()"##);
+    assert_eq!(out, r##"true/true/true/false|"#label"|false/false/true/false"##);
+}
