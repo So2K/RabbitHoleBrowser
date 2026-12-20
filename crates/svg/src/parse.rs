@@ -31,13 +31,14 @@ pub struct Gradient {
     pub cx: Option<Length>,
     pub cy: Option<Length>,
     pub r: Option<Length>,
+    pub fr: Option<Length>,
     pub fx: Option<Length>,
     pub fy: Option<Length>,
     pub units_bbox: Option<bool>,
     pub transform: Option<Matrix>,
     pub spread: Option<Spread>,
     pub stops: Vec<ColorStop>,
-    pub href: Option<String>,
+    pub href: Option<Box<str>>,
 }
 
 impl Default for Gradient {
@@ -51,6 +52,7 @@ impl Default for Gradient {
             cx: None,
             cy: None,
             r: None,
+            fr: None,
             fx: None,
             fy: None,
             units_bbox: None,
@@ -939,6 +941,7 @@ impl<'a> Builder<'a> {
         g.cx = l("cx");
         g.cy = l("cy");
         g.r = l("r");
+        g.fr = l("fr").filter(|radius| matches!(radius, Length::Px(v) | Length::Percent(v) if *v >= 0.0));
         g.fx = l("fx");
         g.fy = l("fy");
         let _ = (vw, vh);
@@ -948,7 +951,7 @@ impl<'a> Builder<'a> {
             "repeat" => Spread::Repeat,
             _ => Spread::Pad,
         });
-        g.href = self.reference_id(n);
+        g.href = self.reference_id(n).map(String::into_boxed_str);
         // Stops
         let mut last_offset = 0.0f32;
         for c in self.element_children(n) {
@@ -1018,7 +1021,7 @@ impl<'a> Builder<'a> {
             let mut cur = i;
             let mut guard = 0;
             while let Kind::Gradient(g) = &self.nodes[cur].kind {
-                let Some(h) = &g.href else { break };
+                let Some(h) = g.href.as_deref() else { break };
                 let Some(&next) = self.ids.get(h) else { break };
                 if chain.contains(&next) || next == i || guard > 16 {
                     break;
@@ -1053,6 +1056,7 @@ impl<'a> Builder<'a> {
                         g.cx = g.cx.or(p.cx);
                         g.cy = g.cy.or(p.cy);
                         g.r = g.r.or(p.r);
+                        g.fr = g.fr.or(p.fr);
                         g.fx = g.fx.or(p.fx);
                         g.fy = g.fy.or(p.fy);
                     }

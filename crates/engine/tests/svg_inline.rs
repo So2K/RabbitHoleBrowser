@@ -1346,3 +1346,22 @@ fn svg_color_longhands_transition_once_and_start_at_the_shorthand_color() {
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 10, 50), (128, 0, 128));
 }
+
+#[test]
+fn svg_radial_focal_radius_changes_repaint_existing_references() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <svg width="100" height="100">
+          <radialGradient id="base" gradientUnits="userSpaceOnUse" cx="50" cy="50" r="50">
+            <stop stop-color="lime"/><stop offset="1" stop-color="blue"/>
+          </radialGradient>
+          <radialGradient id="g" href="#base"/>
+          <rect width="100" height="100" fill="url(#g)"/>
+        </svg>"##));
+    let before = rgb(&e, &p, 70, 50);
+    assert!(before.2 > 80);
+    eval(&mut e, &mut p, "var g=document.getElementById('base'); g.fr.baseVal.value=25");
+    assert_eq!(rgb(&e, &p, 70, 50), (0, 255, 0));
+    eval(&mut e, &mut p, "g.removeAttribute('fr')");
+    assert_eq!(rgb(&e, &p, 70, 50), before);
+}
