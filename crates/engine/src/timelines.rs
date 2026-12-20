@@ -4,8 +4,7 @@
 //! of a view progress timeline. Everything here reads the layout tree;
 //! nothing mutates the page.
 //!
-//! Offsets are measured the way the engine stores them: from the
-//! scroller's physical top / left edge (`scroll_offsets`, `page_scroll`).
+//! Offsets measure distance from the scroll origin in physical axes.
 
 use crate::Page;
 use rabbithole_dom::NodeId;
@@ -76,6 +75,8 @@ pub struct ScrollState {
     pub port: f32,
     /// The axis is horizontal (physical x).
     pub horizontal: bool,
+    /// The start edge is on the physical right or bottom.
+    pub reversed: bool,
 }
 
 impl ScrollState {
@@ -116,18 +117,19 @@ pub fn scroll_state(page: &Page, scroller: Scroller, axis: Axis) -> Option<Scrol
             let vp = (page.viewport.width, page.viewport.height);
             let size = (page.layout.width.max(vp.0), page.layout.height.max(vp.1));
             let max = (pick(size.0, size.1) - pick(vp.0, vp.1)).max(0.0);
-            Some(ScrollState { offset: pick(page.page_scroll.0, page.page_scroll.1).clamp(0.0, max.max(0.0)), max, port: pick(vp.0, vp.1), horizontal })
+            Some(ScrollState { offset: pick(page.page_scroll.0, page.page_scroll.1).clamp(0.0, max.max(0.0)), max, port: pick(vp.0, vp.1), horizontal, reversed: false })
         }
         Scroller::Node(n) => {
             if !is_scroll_container(page, n) {
                 return None;
             }
-            let b = page.layout.box_of(&page.doc, n)?;
-            let pr = b.padding_rect();
+            let (b, pr, axes) = page.layout.scrollport(&page.doc, n)?;
             let area = crate::scrolling_area(b);
-            let size = (area.0.max(b.scroll_width), area.1.max(b.scroll_height));
-            let max = (pick(size.0, size.1) - pick(pr.w, pr.h)).max(0.0);
-            Some(ScrollState { offset: pick(b.scroll_offset.0, b.scroll_offset.1).clamp(0.0, max), max, port: pick(pr.w, pr.h), horizontal })
+            let end = axes.to_physical(b.scroll_end((area.0.max(b.scroll_width), area.1.max(b.scroll_height))));
+            let limit = pick(end.0, end.1);
+            let (x, y) = axes.to_physical(b.scroll_offset);
+            let offset = pick(x, y).abs().min(limit.abs());
+            Some(ScrollState { offset, max: limit.abs(), port: pick(pr.w, pr.h), horizontal, reversed: limit.is_sign_negative() })
         }
     }
 }
@@ -216,19 +218,19 @@ pub fn subject_extent(page: &Page, subject: NodeId, scroller: Scroller, axis: Ax
         // Document coordinates already include the page scroll origin.
         Scroller::Root => Some((s_start, size)),
         Scroller::Node(n) => {
-            let (b, br) = page.layout.box_in_document(&page.doc, n)?;
-            let port = b.padding_rect();
-            let port_start = if horizontal { br.x + (port.x - b.rect.x) } else { br.y + (port.y - b.rect.y) };
-            let offset = if horizontal { b.scroll_offset.0 } else { b.scroll_offset.1 };
-            // The subject has moved by the scroll offset already.
-            Some((s_start - port_start + offset, size))
+            let (b, port, axes) = page.layout.scrollport(&page.doc, n)?;
+            let (x, y) = axes.to_physical(b.scroll_offset);
+            let end = axes.to_physical(b.scroll_end((b.scroll_width, b.scroll_height)));
+            let (offset, start, span, limit) = if horizontal { (x, port.x, port.w, end.0) } else { (y, port.y, port.h, end.1) };
+            // The subject has moved by the signed scroll offset already.
+            let position = s_start - start + offset;
+            Some((if limit.is_sign_negative() { span - position - size } else { position }, size))
         }
     }
 }
 
 /// The `scroll-padding` (start, end) of `scroller` along the axis of
-/// `scroll`, in px (`auto` is 0; engine offsets run from the physical top /
-/// left).
+/// `scroll`, in px (`auto` is 0).
 fn scroll_padding(page: &Page, scroller: Scroller, scroll: ScrollState) -> (f32, f32) {
     let node = match scroller {
         Scroller::Root => page.doc.html_element(),
@@ -239,6 +241,7 @@ fn scroll_padding(page: &Page, scroller: Scroller, scroll: ScrollState) -> (f32,
     };
     // [top, right, bottom, left]
     let (a, b) = if scroll.horizontal { (3, 1) } else { (0, 2) };
+    let (a, b) = if scroll.reversed { (b, a) } else { (a, b) };
     (edges.padding[a].resolve(scroll.port).unwrap_or(0.0), edges.padding[b].resolve(scroll.port).unwrap_or(0.0))
 }
 
@@ -443,7 +446,7 @@ mod tests {
 
     #[test]
     fn scroll_state_progress() {
-        let s = ScrollState { offset: 50.0, max: 200.0, port: 100.0, horizontal: false };
+        let s = ScrollState { offset: 50.0, max: 200.0, port: 100.0, horizontal: false, reversed: false };
         assert_eq!(s.progress(), Some(0.25));
         assert_eq!(ScrollState { max: 0.0, ..s }.progress(), None);
     }

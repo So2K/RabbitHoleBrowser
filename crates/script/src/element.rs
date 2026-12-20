@@ -1763,13 +1763,18 @@ pub(crate) fn exact(v: f32) -> f64 {
     format!("{v}").parse().unwrap_or(v as f64)
 }
 
+/// The scroll origin is +0 in CSSOM even on a reversed physical axis.
+fn unzoomed_scroll_offset(n: NodeRef, value: f32) -> f64 {
+    if value == 0.0 { 0.0 } else { (value / element_zoom(n)) as f64 }
+}
+
 fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     if is_document_scroller(n) {
         return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().1))));
     }
     if let Some((_, y)) = element_scroll_offset(n) {
-        return Ok(Value::Number((y / element_zoom(n)) as f64));
+        return Ok(Value::Number(unzoomed_scroll_offset(n, y)));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollTop");
@@ -1796,7 +1801,7 @@ fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
         return Ok(Value::Number(exact(with_env(|env| env.scroll_settled().0))));
     }
     if let Some((x, _)) = element_scroll_offset(n) {
-        return Ok(Value::Number((x / element_zoom(n)) as f64));
+        return Ok(Value::Number(unzoomed_scroll_offset(n, x)));
     }
     let V::Object(w) = this.v() else { unreachable!() };
     let v = get_hidden(realm, w, "__scrollLeft");
@@ -1922,7 +1927,7 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
                 let flip_y = vertical && (rtl != (s.writing_mode == rabbithole_style::WritingMode::SidewaysLr));
                 let nx = aligned(sx, lo_x, lo_x + cw, t.x, t.x + t.w, bx, flip_x);
                 let ny = aligned(sy, lo_y, lo_y + ch, t.y, t.y + t.h, by, flip_y);
-                with_env(|env| env.set_element_scroll(p, nx.max(0.0), ny.max(0.0)));
+                with_env(|env| env.set_element_scroll(p, nx, ny));
             }
         }
         cur = with_doc(0, |doc| doc.flat_parent(p));

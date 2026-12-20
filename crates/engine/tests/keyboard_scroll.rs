@@ -169,3 +169,37 @@ fn a_container_clipping_the_key_axis_passes_the_scroll_on() {
     press(&e, &mut page, "ArrowRight", 1);
     assert_eq!(offset(&e, &page, "x").0, 40.0);
 }
+
+#[test]
+fn signed_wheel_and_keyboard_steps_respect_hidden_axes_and_nested_limits() {
+    let html = r#"<!doctype html><style>
+          body { margin:0 }
+          #parent { width:220px; height:180px; overflow:auto }
+          #rail { writing-mode:vertical-rl; width:160px; height:100px; overflow-x:auto; overflow-y:hidden }
+        </style>
+        <div id=parent><div style="width:200px;height:520px">
+          <div id=rail><div style="width:330px;height:310px"></div></div>
+        </div></div>"#;
+    for scale in [1.0, 1.5, 2.0] {
+        let (mut e, mut page) = load(false, html);
+        e.device_pixel_ratio = scale;
+        set(&e, &mut page, "rail", (-10., 24.));
+        assert!(e.scroll_at(&mut page, 20., 20., -26.25, 30.));
+        let rail = offset(&e, &page, "rail");
+        assert!((rail.0 + 36.25).abs() <= 0.51 / scale, "scale={scale}: {rail:?}");
+        assert_eq!(rail.1, 24.);
+        assert_eq!(offset(&e, &page, "parent"), (0., 0.));
+        assert!(e.scroll_at(&mut page, 20., 20., 0., 40.));
+        assert_eq!(offset(&e, &page, "parent"), (0., 40.));
+        assert_eq!(offset(&e, &page, "rail"), rail);
+        assert!(e.scroll_at(&mut page, 20., 20., -1000., 0.));
+        assert_eq!(offset(&e, &page, "rail"), (-170., 24.));
+        assert!(!e.scroll_at(&mut page, 20., 20., -10., 0.));
+        e.pointer_down(&mut page, 20., 20., 0, Modifiers::default());
+        press(&e, &mut page, "ArrowRight", 1);
+        assert_eq!(offset(&e, &page, "rail"), (-130., 24.));
+        press(&e, &mut page, "ArrowDown", 1);
+        assert_eq!(offset(&e, &page, "parent"), (0., 80.));
+        assert_eq!(offset(&e, &page, "rail"), (-130., 24.));
+    }
+}
