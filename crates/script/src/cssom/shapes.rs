@@ -2,7 +2,6 @@
 //! their authored units. Computed positions resolve to length-percentage pairs.
 use super::{position_css, quad, tokens_to_css};
 use rabbithole_css::Token;
-use rabbithole_gfx::{PathSeg, Point};
 use rabbithole_style::{BasicShape, ClipPath, ControlAnchor, ControlPoint, Length, ShapeBox, ShapeCommand, ShapeRadius};
 use rabbithole_style::values::{components, ident};
 
@@ -171,23 +170,26 @@ pub(super) fn specified(tokens: &[Token], default_box: &str) -> String {
 /// SVG path data as the serialization of `path()`: commands as written
 /// (`z` as `Z`), numbers in their shortest form, single spaces. None when
 /// the data does not scan.
-fn normalize_path_data(data: &str) -> Option<String> {
+pub(super) fn normalize_path_data(data: &str) -> Option<String> {
     let b = data.as_bytes();
     let mut i = 0;
-    let mut out: Vec<String> = Vec::new();
+    let mut out = String::with_capacity(data.len());
     let mut cmd: Option<u8> = None;
     let mut index = 0usize;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() || c == b',' {
             i += 1;
-        } else if c.is_ascii_alphabetic() {
+            continue;
+        }
+        if !out.is_empty() { out.push(' '); }
+        if c.is_ascii_alphabetic() {
             if !b"MmLlHhVvCcSsQqTtAaZz".contains(&c) {
                 return None;
             }
             cmd = Some(c);
             index = 0;
-            out.push(if c == b'z' { "Z".into() } else { (c as char).to_string() });
+            out.push(if c == b'z' { 'Z' } else { c as char });
             i += 1;
         } else {
             let command = cmd?;
@@ -199,7 +201,7 @@ fn normalize_path_data(data: &str) -> Option<String> {
                 if c != b'0' && c != b'1' {
                     return None;
                 }
-                out.push((c as char).to_string());
+                out.push(c as char);
                 i += 1;
             } else {
                 let start = i;
@@ -233,12 +235,12 @@ fn normalize_path_data(data: &str) -> Option<String> {
                     }
                 }
                 let n: f64 = data[start..i].parse().ok()?;
-                out.push(rabbithole_style::color_calc::fmt_number(n));
+                out.push_str(&rabbithole_style::color_calc::fmt_number(n));
             }
             index += 1;
         }
     }
-    (!out.is_empty()).then(|| out.join(" "))
+    (!out.is_empty()).then_some(out)
 }
 
 fn pair(x: &Length, y: &Length) -> String { format!("{} {}", length(x), length(y)) }
@@ -268,18 +270,16 @@ fn radial(name: &str, radii: &[&ShapeRadius], at: &(Length,Length), explicit: bo
     format!("{name}({})",out.join(" "))
 }
 
-fn point(p: &Point) -> String { format!("{} {}",p.x,p.y) }
-
-fn segment(s: &PathSeg) -> String {
-    match s {
-        PathSeg::MoveTo(p) => format!("M {}",point(p)),
-        PathSeg::LineTo(p) => format!("L {}",point(p)),
-        PathSeg::QuadTo(a,b) => format!("Q {} {}",point(a),point(b)),
-        PathSeg::CubicTo(a,b,c) => format!("C {} {} {}",point(a),point(b),point(c)),
-        PathSeg::ArcTo{rx,ry,rotation,large_arc,sweep,to} =>
-            format!("A {rx} {ry} {} {} {} {}",rotation.to_degrees(),u8::from(*large_arc),u8::from(*sweep),point(to)),
-        PathSeg::Close => "Z".into(),
-    }
+/// Raw attributes retain every complete segment before a syntax error.
+pub(super) fn computed_path(data: &str) -> String {
+    let mut out = String::new();
+    let _ = rabbithole_gfx::path::visit_svg_path(data, |cmd| {
+        if out.is_empty() { out.push_str("path(\""); } else { out.push(' '); }
+        cmd.append_absolute(&mut out);
+    });
+    if out.is_empty() { return "none".into(); }
+    out.push_str("\")");
+    out
 }
 
 fn control(c: &ControlPoint, by: bool) -> String {
@@ -353,7 +353,13 @@ fn basic(shape: &BasicShape, explicit: bool) -> String {
         }
         Path{evenodd,path,..} => {
             let rule = if *evenodd { "evenodd, " } else { "" };
-            format!("path({rule}\"{}\")",path.iter().map(segment).collect::<Vec<_>>().join(" "))
+            let mut out = format!("path({rule}\"");
+            for (i, segment) in path.iter().enumerate() {
+                if i != 0 { out.push(' '); }
+                rabbithole_gfx::path::append_svg_segment(&mut out, segment);
+            }
+            out.push_str("\")");
+            out
         }
         Shape{evenodd,from,cmds} => {
             let rule = if *evenodd { "evenodd " } else { "" };

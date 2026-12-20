@@ -527,3 +527,23 @@ fn thin_strokes_paint_and_hit_in_transformed_user_units() {
         assert_eq!(!hit.is_empty(), inside, "hit at {y}");
     }
 }
+
+#[test]
+fn css_paths_override_raw_d_and_keep_attribute_error_recovery() {
+    let tree = SvgTree::parse(r#"<svg width="100" height="80">
+      <style>
+        .route { d: path('M10 10H80'); }
+        .route { d: path('M10 30H90V'); }
+        .parent { d: path('M20 50H70'); }
+      </style>
+      <g stroke="red" stroke-width="4" fill="none">
+        <path class="route" d="M10 20H80"/>
+        <path d="M10 30H80V"/>
+        <path d="M10 40H80" style="d:none"/>
+        <g class="parent"><path d="M10 60H80" style="d:inherit"/></g>
+      </g>
+    </svg>"#).unwrap();
+    let image = tree.rasterize(&fonts(), 100, 80);
+    for y in [10, 30, 50] { assert_eq!(image.pixel(40, y), [255, 0, 0, 255], "paint at {y}"); }
+    for y in [20, 40, 60] { assert_eq!(image.pixel(40, y)[3], 0, "empty at {y}"); }
+}

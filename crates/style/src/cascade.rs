@@ -5198,12 +5198,32 @@ const SVG_INHERITED: &[&str] = &[
 
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
-    "marker-start", "marker-mid", "marker-end",
+    "d", "marker-start", "marker-mid", "marker-end",
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
     "color-interpolation", "path-length",
 ];
+
+/// The CSS d property accepts none (an empty path) or path(<string>).
+/// Extract the string here so renderers can parse directly into geometry.
+pub fn svg_path_string(value: &[Token]) -> Option<&str> {
+    let value = rabbithole_css::function::trim(value);
+    if values::is_ident(value, "none") { return Some(""); }
+    let [Token::Function(f), args @ ..] = value else { return None };
+    if !f.eq_ignore_ascii_case("path") { return None; }
+    let inner = args.strip_suffix(&[Token::CloseParen]).unwrap_or(args);
+    let [Token::String(data)] = rabbithole_css::function::trim(inner) else { return None };
+    (!data.is_empty()).then_some(data)
+}
+
+/// Unlike a raw SVG attribute, a syntax error anywhere invalidates
+/// the entire CSS declaration.
+pub fn svg_path_data(value: &[Token]) -> Option<&str> {
+    let d = svg_path_string(value)?;
+    if !d.is_empty() { rabbithole_gfx::path::visit_svg_path(d, |_| {})?; }
+    Some(d)
+}
 
 /// Extract one SVG paint URL from CSS tokens. Quoted fragment names can
 /// contain closing parentheses, and request modifiers belong to the URL.
@@ -5386,10 +5406,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 return;
             }
         }
+        if name == "d" && wide_keyword(value).is_none() && svg_path_data(value).is_none() {
+            return;
+        }
         if name == "paint-order" && wide_keyword(value).is_none() && svg_paint_order(value).is_none() {
             return;
         }
-        let v = if name == "path-length" && values::is_ident(value, "inherit") {
+        let v = if matches!(name, "path-length" | "d") && values::is_ident(value, "inherit") {
             parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
                 .unwrap_or_else(|| vec![Token::Ident("none".into())])
         } else if svg_marker_property(name) && wide_keyword(value).is_none() {
@@ -6399,6 +6422,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if name == "d" {
+        return Some(crate::specified_math::pending_substitution(value) || svg_path_data(value).is_some());
     }
     if svg_marker_property(name) {
         return Some(crate::specified_math::pending_substitution(value) || svg_marker_value(value).is_some());

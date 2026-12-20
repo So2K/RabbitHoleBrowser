@@ -10,6 +10,7 @@ use rabbithole_style::ComputedStyle;
 
 /// (property, inherited, initial computed value).
 const PROPS: &[(&str, bool, &str)] = &[
+    ("d", false, "none"),
     ("fill", true, "rgb(0, 0, 0)"),
     ("fill-opacity", true, "1"),
     ("fill-rule", true, "nonzero"),
@@ -41,7 +42,7 @@ const PROPS: &[(&str, bool, &str)] = &[
 /// Whether `prop` is one of these properties.
 pub(super) fn handles(prop: &str) -> bool {
     // (Cheap rejection: every name starts with one of these letters.)
-    matches!(prop.as_bytes().first(), Some(b'f' | b's' | b't' | b'p' | b'c' | b'v' | b'l' | b'm')) && PROPS.iter().any(|p| p.0 == prop)
+    matches!(prop.as_bytes().first(), Some(b'd' | b'f' | b's' | b't' | b'p' | b'c' | b'v' | b'l' | b'm')) && PROPS.iter().any(|p| p.0 == prop)
 }
 
 /// The computed value of `prop` for an element whose style is `chain[0]`,
@@ -56,6 +57,7 @@ pub(super) fn computed(prop: &str, chain: &[(std::rc::Rc<ComputedStyle>, Option<
         let tokens = match s.svg_props.iter().find(|(n, _)| n == prop) {
             Some((_, t)) => t.as_slice(),
             None => match attribute {
+                Some(a) if prop == "d" => return Some(super::shapes::computed_path(a)),
                 Some(a) => {
                     attr_tokens = rabbithole_css::Tokenizer::tokenize(a);
                     match serialize(prop, &attr_tokens, s) {
@@ -121,6 +123,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         _ => None,
     };
     match prop {
+        "d" => rabbithole_style::cascade::svg_path_string(tokens).map(super::shapes::computed_path),
         "fill" | "stroke" => {
             if let Some(value) = one(&["none", "context-fill", "context-stroke"]) {
                 return Some(value);

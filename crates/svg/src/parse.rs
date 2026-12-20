@@ -207,6 +207,31 @@ struct Builder<'a> {
     filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
 }
 
+/// Only path nodes need this temporary. Keep the final segments in
+/// Kind::Shape and avoid storing the input string on every SVG node.
+enum StyledPath {
+    Attribute,
+    Inherit,
+    Data(Vec<PathSeg>),
+}
+
+impl StyledPath {
+    fn apply(&mut self, value: &str) {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("inherit") {
+            *self = Self::Inherit;
+        } else if value.eq_ignore_ascii_case("initial") || value.eq_ignore_ascii_case("unset") {
+            *self = Self::Data(Vec::new());
+        } else if let Some(data) = rabbithole_style::cascade::svg_path_string(&rabbithole_css::Tokenizer::tokenize(value)) {
+            if data.is_empty() {
+                *self = Self::Data(Vec::new());
+            } else if let Some(segments) = rabbithole_gfx::path::parse_css_path(data) {
+                *self = Self::Data(segments);
+            }
+        }
+    }
+}
+
 /// The same user-space dimensions drive SVG geometry and CSSOM.
 #[derive(Clone, Copy)]
 struct Viewport {
@@ -426,17 +451,39 @@ impl<'a> Builder<'a> {
 
     /// Collect the specified presentation properties of an element.
     fn specified(&self, n: NodeId) -> Specified {
+        self.specified_with_path(n, None)
+    }
+
+    fn specified_with_path(&self, n: NodeId, mut path: Option<&mut StyledPath>) -> Specified {
         let mut spec = Specified::default();
         // 1. presentation attributes
         if let Some(el) = self.doc.element(n) {
             for (k, v) in &el.attrs {
                 if k.eq_ignore_ascii_case("pathLength") {
                     spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
-                } else if k != "path-length" && PRESENTATION_ATTRS.contains(&k.as_str()) {
+                } else if !matches!(k.as_str(), "path-length" | "d") && PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
             }
         }
+        // The page cascade already validated the winning path, including
+        // substitutions and animations. Avoid serializing and tokenizing it.
+        if path.is_some() {
+            if let Some((_, tokens)) = self.styles.and_then(|styles| styles.get(n))
+                .and_then(|s| s.svg_props.iter().find(|(k, _)| k == "d"))
+            {
+                let d = rabbithole_style::cascade::svg_path_string(tokens).unwrap_or("");
+                if let Some(path) = path.take() { *path = StyledPath::Data(parse_svg_path(d)); }
+            }
+        }
+        let is_path = path.is_some();
+        let mut apply = |name: &str, value: &str| {
+            if name == "d" {
+                if let Some(path) = path.as_deref_mut() { path.apply(value); }
+            } else {
+                spec.apply(name, value);
+            }
+        };
         // 2. internal stylesheets, by specificity then order
         let mut matched: Vec<(Specificity, usize, &StyleRule)> = Vec::new();
         for (order, rule) in self.rules.iter().enumerate() {
@@ -460,11 +507,12 @@ impl<'a> Builder<'a> {
         let mut important: Vec<(&str, String)> = Vec::new();
         for (_, _, rule) in &matched {
             for d in rule.declarations.iter() {
+                if d.name == "d" && !is_path { continue; }
                 let v = tokens_to_string(&d.value);
                 if d.important {
                     important.push((d.name.as_str(), v));
                 } else {
-                    spec.apply(&d.name, &v);
+                    apply(&d.name, &v);
                 }
             }
         }
@@ -472,8 +520,9 @@ impl<'a> Builder<'a> {
         // (Bit i: PRESENTATION_ATTRS[i] came from the page.)
         let mut from_page = 0u64;
         for (i, prop) in PRESENTATION_ATTRS.iter().enumerate() {
+            if *prop == "d" && !is_path { continue; }
             if let Some(v) = (self.style_of)(n, prop) {
-                spec.apply(prop, &v);
+                apply(prop, &v);
                 from_page |= 1 << i;
             }
         }
@@ -485,12 +534,12 @@ impl<'a> Builder<'a> {
                 let shorthand = d.name == "marker" && PRESENTATION_ATTRS.iter().enumerate()
                     .any(|(i, name)| name.starts_with("marker-") && from_page & (1 << i) != 0);
                 if !page && !shorthand {
-                    spec.apply(&d.name, &tokens_to_string(&d.value));
+                    apply(&d.name, &tokens_to_string(&d.value));
                 }
             }
         }
         for (k, v) in important {
-            spec.apply(k, &v);
+            apply(k, &v);
         }
         spec
     }
@@ -533,7 +582,8 @@ impl<'a> Builder<'a> {
         }
         // SVG element names are matched lower-cased (`linearGradient`).
         let tag = self.doc.tag(n)?.to_ascii_lowercase();
-        let spec = self.specified(n);
+        let mut data = StyledPath::Attribute;
+        let spec = self.specified_with_path(n, (tag == "path").then_some(&mut data));
         let transform = self.attr(n, "transform").map(parse_transform).unwrap_or(IDENTITY);
         let id = self.attr(n, "id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let (vw, vh) = self.viewport;
@@ -631,8 +681,19 @@ impl<'a> Builder<'a> {
                 mk(Kind::Use { href, x, y, width, height }, Vec::new())
             }
             "path" => {
-                let d = self.attr(n, "d").unwrap_or("");
-                let path = parse_svg_path(d);
+                // Standalone SVG has no page cascade to resolve explicit
+                // inheritance. The raw attribute accepts a valid prefix.
+                let mut source = n;
+                while matches!(data, StyledPath::Inherit) {
+                    source = self.doc.parent(source)?;
+                    data = StyledPath::Attribute;
+                    self.specified_with_path(source, Some(&mut data));
+                }
+                let path = match data {
+                    StyledPath::Data(path) => path,
+                    StyledPath::Attribute if self.doc.tag(source).is_some_and(|tag| tag.eq_ignore_ascii_case("path")) => parse_svg_path(self.attr(source, "d")?),
+                    _ => return None,
+                };
                 if path.is_empty() {
                     return None;
                 }

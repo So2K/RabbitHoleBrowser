@@ -902,3 +902,62 @@ fn svg_markers_inherit_and_resolve_variables_after_the_cascade() {
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 75, 15), (255, 255, 255));
 }
+
+#[test]
+fn svg_css_path_overrides_attributes_in_geometry_hits_and_repaints() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>.route {{ d: path('m 10 5 h 35') }}</style>
+        <svg id='canvas' width='120' height='80'>
+          <marker id='flag' markerWidth='10' markerHeight='10' markerUnits='userSpaceOnUse'>
+            <rect width='10' height='10' fill='blue'/>
+          </marker>
+          <path id='route' class='route' d='M10 60H100' fill='none' stroke='red' stroke-width='4' marker-end='url(#flag)'/>
+        </svg>"));
+    eval(&mut e, &mut p, "var route = document.getElementById('route'), s = route.style, cs = getComputedStyle(route)");
+    let geom = |e: &mut Engine, p: &mut Page| eval(e, p, "[cs.d,route.getTotalLength(),route.getBBox().y,route.getAttribute('d')].join('/')");
+    assert_eq!(geom(&mut e, &mut p), r#"path("M 10 5 H 45")/35/5/M10 60H100"#);
+    assert_eq!(rgb(&e, &p, 50, 10), (0, 0, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(22,5).id"), "route");
+    assert_eq!(rgb(&e, &p, 22, 60), (255, 255, 255));
+    let specified = eval(&mut e, &mut p, r#"s.d = "path('m20,30  h50.00')"; s.d = "path('M0 0 L40')"; s.d"#);
+    assert_eq!(specified, r#"path("m 20 30 h 50")"#);
+    assert_eq!(geom(&mut e, &mut p), r#"path("M 20 30 H 70")/50/30/M10 60H100"#);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 75, 35), (0, 0, 255));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(22,5).id"), "canvas");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(22,30).id"), "route");
+    eval(&mut e, &mut p, "s.d = 'none'");
+    assert_eq!(eval(&mut e, &mut p, "cs.d"), "none");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 30), (255, 255, 255));
+    eval(&mut e, &mut p, "s.removeProperty('d'); route.removeAttribute('class')");
+    assert_eq!(geom(&mut e, &mut p), r#"path("M 10 60 H 100")/90/60/M10 60H100"#);
+}
+
+#[test]
+fn svg_css_path_validates_complete_commands_and_resolves_inheritance() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="120" height="80">
+          <g id="g" style="d:path('m10 30 h40')" stroke="red" stroke-width="4">
+            <path id="a" d="M0 10 H60" style="d:inherit"/>
+            <path id="b"/>
+          </g>
+        </svg>"#));
+    let probe = |e: &mut Engine, p: &mut Page| eval(e, p, "[getComputedStyle(a).d, getComputedStyle(b).d, a.getTotalLength()].join('/')");
+    eval(&mut e, &mut p, "var a = document.getElementById('a'), b = document.getElementById('b'), g = document.getElementById('g')");
+    assert_eq!(probe(&mut e, &mut p), r#"path("M 10 30 H 50")/none/40"#);
+    assert_eq!(rgb(&e, &p, 30, 30), (255, 0, 0));
+    let valid = eval(&mut e, &mut p, r#"CSS.supports('d', "path('M0 0L10 20')") && CSS.supports('d','none') && !['auto','M0 0',"path('')","path('M0 0L')","path('L0 0')","path(evenodd, 'M0 0')","path('M0 0') none"].some(v => CSS.supports('d', v))"#);
+    assert_eq!(valid, "true");
+    eval(&mut e, &mut p, r#"g.style.setProperty('--route', "path('m10 50 h80')"); g.style.d='var(--route)'"#);
+    assert_eq!(probe(&mut e, &mut p), r#"path("M 10 50 H 90")/none/80"#);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 30, 50), (255, 0, 0));
+    let arc = eval(&mut e, &mut p, r#"a.style.d = "path('m5 7a10 15 30 019 3')"; getComputedStyle(a).d"#);
+    assert_eq!(arc, r#"path("M 5 7 A 10 15 30 0 1 14 10")"#);
+    eval(&mut e, &mut p, "a.style.d = 'initial'");
+    assert_eq!(eval(&mut e, &mut p, "getComputedStyle(a).d"), "none");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 30, 10), (255, 255, 255));
+}

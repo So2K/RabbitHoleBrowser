@@ -1130,7 +1130,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
-        || matches!(name, "object-position" | "paint-order")
+        || matches!(name, "object-position" | "paint-order" | "d")
         || rabbithole_style::cascade::svg_marker_property(name)
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
@@ -1320,6 +1320,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if name == "d" && !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
+            let data = rabbithole_style::cascade::svg_path_data(tokens)?;
+            if data.is_empty() { return Some("none".into()); }
+            return Some(format!("path(\"{}\")", shapes::normalize_path_data(data)?));
+        }
         if rabbithole_style::cascade::svg_marker_property(name) && !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
             return svg::marker(tokens);
         }
@@ -2837,6 +2842,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
                 let attribute = with_doc(0, |doc| doc.element(node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg
                     && !(prop == "fill" && matches!(e.tag.as_str(), "animate" | "animateMotion" | "animateTransform" | "set")))
                     .and_then(|e| {
+                        if prop == "d" && !e.tag.eq_ignore_ascii_case("path") { return None; }
                         if prop == "path-length" {
                             let raw = e.attr("pathLength").or_else(|| e.attr("pathlength"))?;
                             let n: f32 = raw.trim().parse().ok()?;
@@ -2850,6 +2856,8 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
                     None => break,
                 }
             }
+            // The page cascade already resolved explicit d inheritance.
+            if prop == "d" { break; }
             cur = with_doc(0, |doc| doc.flat_parent(node));
         }
         return svg::computed(prop, &chain);
@@ -3968,6 +3976,15 @@ pub(crate) fn computed_value_native(realm: &mut Realm, _: Value, args: &[Value])
     let prop = arg_str(realm, args, 1)?;
     let stage = if args.get(2).is_some_and(|v| realm.to_boolean(v)) { ValueStage::Computed } else { ValueStage::Resolved };
     read_style_value(realm, ComputedReference { node: n, pseudo: None }, &prop, stage)
+}
+
+/// Undefined leaves the raw d attribute in effect. An explicit none
+/// overrides the attribute with an empty path.
+pub(crate) fn svg_style_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Undefined) };
+    let Some(s) = with_env(|env| env.computed_style(n.node)) else { return Ok(Value::Undefined) };
+    let Some((_, tokens)) = s.svg_props.iter().find(|(k, _)| k == "d") else { return Ok(Value::Undefined) };
+    Ok(Value::str(rabbithole_style::cascade::svg_path_string(tokens).unwrap_or("")))
 }
 
 /// SVG geometry uses unrounded CSS dimensions. Leave plain attributes

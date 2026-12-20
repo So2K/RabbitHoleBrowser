@@ -709,10 +709,11 @@
     const r = parseLength(el.getAttribute(attr));
     return r && r.num >= 0 ? r.num * unitFactor(r.unit, el, dir) : null;
   }
+  const pathData = (el) => N.svgStylePath(el) ?? el.getAttribute('d');
   function geometryPath(el) {
     switch (el.localName) {
       // (Path data up to its first error, re-serialized.)
-      case 'path': return parsePathData(el.getAttribute('d')).map((sg) => sg.type + ' ' + sg.values.join(' ')).join(' ');
+      case 'path': return parsePathData(pathData(el)).map((sg) => sg.type + ' ' + sg.values.join(' ')).join(' ');
       case 'rect': {
         const [x, y, w, h, cssRx, cssRy] = geometryBox(el);
         if (w <= 0 || h <= 0) return '';
@@ -879,7 +880,7 @@
       if (arguments.length < 1) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': 1 argument required, but only 0 present.");
       const dist = +distance;
       if (!Number.isFinite(dist)) throw new TypeError("Failed to execute 'getPathSegmentAtLength' on 'SVGPathElement': The provided float value is non-finite.");
-      const segs = parsePathData(this.getAttribute('d'));
+      const segs = parsePathData(pathData(this));
       if (!segs.length) return null;
       // Each segment's length, from its normalized pieces.
       let x = 0, y = 0, sx = 0, sy = 0;
