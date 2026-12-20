@@ -153,6 +153,13 @@
     'view-timeline', 'view-timeline-name', 'view-timeline-axis', 'view-timeline-inset', 'timeline-scope']);
   const markerLonghands = ['marker-start', 'marker-mid', 'marker-end'];
   const flexLonghands = ['flex-grow', 'flex-shrink', 'flex-basis'];
+  const sideLonghands = new Map();
+  const topSides = new Map();
+  for (const name of ['margin', 'padding', 'inset', 'scroll-margin', 'scroll-padding']) {
+    const sides = ['top', 'right', 'bottom', 'left'].map(k => name === 'inset' ? k : name + '-' + k);
+    sideLonghands.set(name, sides);
+    topSides.set(sides[0], name);
+  }
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['position-try',['position-try-order','position-try-fallbacks']],
@@ -167,7 +174,7 @@
       for (const k of markerLonghands) list.push([k,value,important]);
       return;
     }
-    const parts = (name === 'flex' || pairedLonghands.has(name)) && N.cssomExpandPlace(name,value);
+    const parts = (name === 'flex' || sideLonghands.has(name) || pairedLonghands.has(name)) && N.cssomExpandPlace(name,value);
     if (parts) {
       for (let i=0; i<parts.length; i+=2) list.push([parts[i],parts[i+1],important]);
     }
@@ -175,7 +182,7 @@
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : pairedLonghands.get(name);
+    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : sideLonghands.get(name) || pairedLonghands.get(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function declarationValue(list,name) {
@@ -202,6 +209,17 @@
         if (parts.every(p => p[1] === parts[0][1])) return [name, parts[0][1], parts[0][2]];
       }
     }
+    const sides = sideLonghands.get(name);
+    if (sides) {
+      const parts = sides.map(direct);
+      if (parts.every(p => p && p[2] === parts[0][2])) {
+        const [a,b,c,d] = parts.map(p => p[1]);
+        if (a === b && b === c && c === d) return [name,a,parts[0][2]];
+        if (parts.every(p => !cssWide.has(p[1]))) {
+          return [name,(b !== d ? [a,b,c,d] : a !== c ? [a,b,c] : [a,b]).join(' '),parts[0][2]];
+        }
+      }
+    }
     const pair = pairedLonghands.get(name);
     if (pair) {
       const a=direct(pair[0]), b=direct(pair[1]);
@@ -218,6 +236,11 @@
     for (let i=0; i<list.length; i++) {
       let [name,value,priority] = list[i];
       const other = list[i+1];
+      const shorthand = topSides.get(name);
+      if (shorthand && sideLonghands.get(shorthand).every((k, j) => list[i+j]?.[0] === k)) {
+        const all = declarationValue(list.slice(i,i+4), shorthand);
+        if (all[1]) { name = shorthand; value = all[1]; i += 3; }
+      }
       if (name === 'flex-grow' && other?.[0] === 'flex-shrink' && list[i+2]?.[0] === 'flex-basis') {
         const flex = declarationValue(list.slice(i,i+3), 'flex');
         if (flex[1]) { name = 'flex'; value = flex[1]; i += 2; }
@@ -324,6 +347,17 @@
       i++;
     }
     flush(n);
+    if (kind === 'page' || kind === 'margin') {
+      // Declarations can be interleaved with margin rules. Keep the last
+      // occurrence at its own position, respecting important declarations.
+      const winners = new Map();
+      for (const d of out) {
+        if (winners.get(d[0])?.[2] && !d[2]) continue;
+        winners.delete(d[0]);
+        winners.set(d[0], d);
+      }
+      return Array.from(winners.values());
+    }
     return out;
   }
 
@@ -437,7 +471,7 @@
         if (k === 'cssText') return cssText();
         if (k === 'length') return st.decls.length;
         if (k === 'parentRule') return st.rule || null;
-        if (k === 'cssFloat' && !allowed) return get('float');
+        if (k === 'cssFloat' && !allowed) return kind === 'page' || kind === 'face' ? undefined : get('float');
         if (isDigits(k)) return methods.item(+k);
         if (k in Object.prototype || k === 'constructor') return t[k];
         if (allowed && !allowed.has(kebab(k))) return t[k];
@@ -645,11 +679,13 @@
       touch(this);
     }
     get style() { return this[S].style; }
+    set style(v) { this[S].style.cssText = v; }
   }
   tag(CSSPageRule, 'CSSPageRule');
   class CSSMarginRule extends CSSRule {
     get name() { return this[S].condition; }
     get style() { return this[S].style; }
+    set style(v) { this[S].style.cssText = v; }
   }
   tag(CSSMarginRule, 'CSSMarginRule');
   // Web IDL names the two accessors after the exposed attribute, including
@@ -1188,11 +1224,39 @@
     + (i.media ? ' ' + i.media : '') + ';';
 
   // Build a rule object from a split chunk.
+  // The sixteen margin boxes are only legal as children of @page.
+  const marginBox = /^@((?:top|bottom)-(?:left(?:-corner)?|center|right(?:-corner)?)|(?:left|right)-(?:top|middle|bottom))$/i;
+  function pageBody(rule, text) {
+    const st = rule[S];
+    let declarations = '';
+    for (const chunk of splitRules(text, true)) {
+      if (chunk.block === null && chunk.prelude[0] !== '@') {
+        declarations += chunk.prelude + ';';
+      } else {
+        const margin = parseChunk(chunk, st.sheet, rule, false);
+        if (margin) st.children.push(margin);
+      }
+    }
+    st.style = makeDecl(rule, declarations, undefined, null, 'page');
+    st.text = () => {
+      const body = [st.style.cssText, ...st.children.map(c => c.cssText)].filter(Boolean).join(' ');
+      return `@page ${st.selector ? st.selector + ' ' : ''}${braced(body)}`;
+    };
+  }
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
     const inFunction = inFunctionBody(parent);
     const context = { sheet, parentRule: parent || null, inFunction };
     let r;
+    if (parent instanceof CSSPageRule) {
+      const match = block !== null && marginBox.exec(prelude);
+      if (!match) return null;
+      const condition = match[1].toLowerCase();
+      r = newRule(CSSMarginRule, TYPES.MARGIN_RULE, { ...context, condition });
+      r[S].style = makeDecl(r, block, undefined, null, 'margin');
+      r[S].text = () => `@${condition} ${braced(r[S].style.cssText)}`;
+      return r;
+    }
     if (inKeyframes) {
       const selector = normKey(prelude);
       if (block === null || selector === null) return null;
@@ -1287,9 +1351,9 @@
           r[S].text = () => `@font-face ${braced(r[S].style.cssText)}`;
           break;
         case 'page': {
-          r = newRule(CSSPageRule, TYPES.PAGE_RULE, { selector: rest });
-          r[S].style = makeDecl(r, block, undefined, null, 'page');
-          r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}${braced(r[S].style.cssText)}`;
+          if (block === null) return null;
+          r = newRule(CSSPageRule, TYPES.PAGE_RULE, { ...context, selector: rest });
+          pageBody(r, block);
           break;
         }
         case 'property': {
@@ -1369,14 +1433,8 @@
         case 'charset;':
           return null;
         default:
-          if (/^(top|bottom|left|right)-/.test(name) && parent && parent instanceof CSSPageRule) {
-            r = newRule(CSSMarginRule, TYPES.MARGIN_RULE, { condition: name });
-            r[S].style = makeDecl(r, block);
-            r[S].text = () => `@${name} { ${r[S].style.cssText} }`;
-          } else {
-            // Unknown at-rules are dropped, as by a real CSS parser.
-            return null;
-          }
+          // Unknown at-rules are dropped.
+          return null;
       }
     } else {
       if (!prelude || block === null || inFunction) return null;

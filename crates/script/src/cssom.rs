@@ -514,6 +514,11 @@ fn specified_flex(name: &str, tokens: &[Token]) -> Option<String> {
 pub(crate) fn cssom_expand_place(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm,args,0)?;
     let value = arg_str(realm,args,1)?;
+    if box_longhands(&name).is_some() {
+        let Some(values) = expand_box(&name, &value) else { return Ok(Value::Null) };
+        let items = values.into_iter().flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
+        return Ok(realm.new_array_value(items));
+    }
     if name == "flex" {
         let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
         let items = FLEX.iter().zip(values).flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
