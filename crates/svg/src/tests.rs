@@ -353,3 +353,162 @@ fn text_position_in_percent_and_dominant_baseline() {
     assert!(ink(&plain, 0..200, 8..30) > 50);
     assert_eq!(ink(&plain, 0..200, 32..60), 0);
 }
+
+#[test]
+fn markers_use_path_vertices_and_inherit_from_the_definition() {
+    let svg = r##"<svg width="100" height="60">
+      <defs fill="blue"><marker id="dot" markerWidth="8" markerHeight="8" refX="4" refY="4" markerUnits="userSpaceOnUse">
+        <rect width="100%" height="100%"/>
+      </marker></defs>
+      <g fill="red" style="marker:url(#dot)">
+        <path d="M10 10 H30 M50 10 H70" marker-end="none"/>
+        <polygon points="10,40 30,40 30,50" marker-mid="none" fill="none"/>
+        <rect x="60" y="40" width="10" height="10"/>
+      </g>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 60);
+    for (x, y) in [(10, 10), (30, 10), (50, 10), (10, 40)] {
+        assert_eq!(image.pixel(x, y), [0, 0, 255, 255], "{x},{y}");
+    }
+    assert_eq!(image.pixel(70, 10)[3], 0);
+    assert_eq!(image.pixel(30, 40)[3], 0);
+    assert_eq!(image.pixel(60, 40), [255, 0, 0, 255]);
+}
+
+#[test]
+fn markers_orient_and_clip_in_their_own_viewport() {
+    let svg = r##"<svg width="80" height="60">
+      <marker id="arm" refX="10" refY="12" viewBox="10 10 12 4"
+              markerWidth="12" markerHeight="4" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+        <rect x="10" y="10" width="40" height="4" fill="lime"/>
+      </marker>
+      <path d="M20 20 H40 V40" style="marker:url(#arm)" fill="none"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 80, 60);
+    for (x, y) in [(10, 20), (46, 26), (40, 49)] {
+        assert_eq!(image.pixel(x, y), [0, 255, 0, 255], "{x},{y}");
+    }
+    for (x, y) in [(5, 20), (30, 20), (50, 30), (40, 55)] {
+        assert_eq!(image.pixel(x, y)[3], 0, "{x},{y}");
+    }
+}
+
+#[test]
+fn markers_respect_paint_order_and_break_reference_cycles() {
+    let svg = r##"<svg width="60" height="60">
+      <marker id="m" markerWidth="4" markerHeight="4" refY="2">
+        <path d="M0 2H1" marker-start="url(#m)"/>
+        <rect width="4" height="4" fill="red"/>
+      </marker>
+      <g stroke="blue" stroke-width="4" marker-start="url(#m)">
+        <line x1="10" x2="40" y1="15" y2="15"/>
+        <line x1="10" x2="40" y1="40" y2="40" paint-order="markers"/>
+      </g>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 60, 60);
+    assert_eq!(image.pixel(20, 15), [255, 0, 0, 255]);
+    assert_eq!(image.pixel(20, 40), [0, 0, 255, 255]);
+    assert_eq!(image.pixel(20, 45), [255, 0, 0, 255]);
+    assert_eq!(image.pixel(30, 45)[3], 0);
+}
+
+#[test]
+fn marker_context_paint_tracks_use_instances_and_current_color() {
+    let svg = r##"<svg width="80" height="40">
+      <defs>
+        <rect id="square" width="12" height="12" color="purple" fill="context-stroke" stroke="context-fill" stroke-width="4"/>
+        <marker id="m" markerUnits="userSpaceOnUse" overflow="visible">
+          <use href="#square" fill="context-fill" stroke="context-stroke"/>
+        </marker>
+      </defs>
+      <path d="M10 10H30" color="red" fill="currentColor" stroke="lime" marker-start="url(#m)"/>
+      <use href="#square" x="45" y="10" fill="blue" stroke="none"/>
+      <rect x="65" y="10" width="10" height="10" fill="context-fill"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 80, 40);
+    assert_eq!(image.pixel(15, 15), [0, 255, 0, 255]);
+    assert_eq!(image.pixel(10, 15), [128, 0, 128, 255], "currentColor resolves on the receiving shape");
+    assert_eq!(image.pixel(45, 15), [0, 0, 255, 255]);
+    assert_eq!(image.pixel(50, 15)[3], 0);
+    assert_eq!(image.pixel(70, 15)[3], 0);
+}
+
+#[test]
+fn marker_context_gradient_uses_the_referencing_shapes_transform_and_bounds() {
+    let svg = r##"<svg width="100" height="70">
+      <linearGradient id="lg"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+      <marker id="m" markerUnits="userSpaceOnUse" overflow="visible">
+        <rect width="20" height="20" transform="translate(40 5) rotate(90)" fill="context-fill"/>
+      </marker>
+      <g transform="translate(5 10) scale(1.5 .75)">
+        <path d="M0 0H60V40H0Z" marker-start="url(#m)" fill="url(#lg)"/>
+      </g>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 70);
+    for x in 37..62 {
+        assert_eq!(image.pixel(x, 20), image.pixel(x, 35), "the gradient must continue through the marker at {x}");
+    }
+}
+
+#[test]
+fn markers_outside_the_path_box_share_its_opacity_layer() {
+    let svg = r##"<svg width="100" height="70">
+      <marker id="cap" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20">
+        <rect width="20" height="20" fill="blue"/>
+      </marker>
+      <path d="M10 5H30" marker-end="url(#cap)" opacity="0.5"/>
+      <g opacity="0.5"><path d="M10 40H30" marker-end="url(#cap)"/></g>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 70);
+    for y in [20, 55] {
+        assert!((127..=128).contains(&image.pixel(45, y)[3]), "marker alpha at {y}");
+    }
+}
+
+#[test]
+fn marker_context_gradient_survives_filtered_offscreen_rendering() {
+    let svg = r##"<svg width="100" height="70">
+      <linearGradient id="lg"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+      <marker id="m" markerUnits="userSpaceOnUse" overflow="visible">
+        <rect x="30" y="5" width="25" height="15" filter="brightness(1)" fill="context-fill"/>
+      </marker>
+      <path d="M10 15H90V55H10Z" fill="url(#lg)" marker-start="url(#m)"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 70);
+    for x in 41..63 {
+        assert_eq!(image.pixel(x, 25), image.pixel(x, 45), "the filtered marker keeps the original paint at {x}");
+    }
+}
+
+#[test]
+fn marker_context_pattern_repeats_outside_the_shape_box() {
+    let svg = r##"<svg width="100" height="70">
+      <pattern id="grid" width="0.5" height="1" patternContentUnits="objectBoundingBox">
+        <rect width="0.25" height="1" fill="blue"/>
+      </pattern>
+      <marker id="m" markerUnits="userSpaceOnUse" overflow="visible">
+        <rect x="20" width="20" height="10" fill="context-fill"/>
+      </marker>
+      <path d="M10 10H30V20H10Z" fill="url(#grid)" marker-start="url(#m)"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 70);
+    for x in [12, 22, 32, 42] {
+        assert_eq!(image.pixel(x, 15), [0, 0, 255, 255], "the pattern continues at {x}");
+        assert_eq!(image.pixel(x + 5, 15)[3], 0);
+    }
+}
+
+#[test]
+fn svg_context_paint_keeps_quoted_reference_and_color_fallback() {
+    let svg = r##"<svg width="100" height="70">
+      <linearGradient id="lg)"><stop stop-color="red"/></linearGradient>
+      <marker id="m" markerUnits="userSpaceOnUse" overflow="visible">
+        <rect width="15" height="15" fill="context-fill"/>
+        <rect x="20" width="15" height="15" fill="context-stroke" color="blue"/>
+      </marker>
+      <path d="M10 10H60" fill="url('#lg)') lime" stroke="url('#absent)') currentColor" marker-start="url(#m)"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 70);
+    assert_eq!(image.pixel(15, 15), [255, 0, 0, 255]);
+    assert_eq!(image.pixel(35, 15), [0, 0, 255, 255]);
+}

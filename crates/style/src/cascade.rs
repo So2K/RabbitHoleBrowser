@@ -5190,6 +5190,7 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
 
 /// The inherited ones of [`SVG_PROPS`].
 const SVG_INHERITED: &[&str] = &[
+    "marker-start", "marker-mid", "marker-end",
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "clip-rule",
     "color-interpolation-filters", "color-interpolation",
@@ -5197,11 +5198,28 @@ const SVG_INHERITED: &[&str] = &[
 
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
+    "marker-start", "marker-mid", "marker-end",
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
     "color-interpolation", "path-length",
 ];
+
+/// Extract one SVG paint URL from CSS tokens. Quoted fragment names can
+/// contain closing parentheses, and request modifiers belong to the URL.
+pub fn svg_paint_url(value: &[Token]) -> Option<&str> {
+    let value = rabbithole_css::function::trim(value);
+    match value {
+        [Token::Url(url)] => Some(url),
+        [Token::Function(f), Token::String(url), rest @ ..] if f.eq_ignore_ascii_case("url") => {
+            if !matches!(rest, [] | [Token::CloseParen]) {
+                crate::specified_math::url_css(value, &|_| String::new())?;
+            }
+            Some(url)
+        }
+        _ => None,
+    }
+}
 
 /// Canonical CSS and relative fill/stroke order for an SVG paint-order.
 /// Missing operations follow in their default order: fill, stroke, markers.
@@ -5327,6 +5345,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     } else {
         value
     };
+    if name == "marker" {
+        for longhand in ["marker-start", "marker-mid", "marker-end"] {
+            apply_property(longhand, value, style, parent, ctx);
+        }
+        return;
+    }
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
         // `inherit` takes the parent's declared value (with none, the
         // property inherits through the ancestors' declarations anyway).

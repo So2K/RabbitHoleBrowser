@@ -5,6 +5,7 @@ use crate::units::{parse_length, parse_number, parse_number_list, Length};
 use rabbithole_css::Token;
 use rabbithole_style::Length as StrokeLength;
 use rabbithole_gfx::{Color, Family, FillRule, LineCap, LineJoin};
+use std::sync::Arc;
 
 const LENGTH_CONTEXT: rabbithole_style::values::LengthContext = rabbithole_style::values::LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 0.0, viewport_h: 0.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
 
@@ -23,8 +24,25 @@ pub enum PaintSpec {
     None,
     Color(Color),
     CurrentColor,
-    /// `url(#id)` with an optional fallback.
-    Url(String, Option<Box<PaintSpec>>),
+    ContextFill,
+    ContextStroke,
+    /// Share the id and fallback across inherited and contextual paints.
+    Url(Arc<PaintServer>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintServer {
+    pub id: Box<str>,
+    fallback: Option<ColorSpec>,
+}
+
+impl PaintServer {
+    pub fn fallback(&self, current: Color) -> Option<Color> {
+        self.fallback.map(|spec| match spec {
+            ColorSpec::Color(c) => c,
+            ColorSpec::CurrentColor => current,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +91,8 @@ pub struct Specified {
     pub visibility: Option<bool>,
     pub display_none: bool,
     pub paint_order_stroke_first: Option<bool>,
+    pub marker_order: u8,
+    pub markers: Option<crate::marker::Refs>,
     pub non_scaling_stroke: Option<bool>,
     pub clip_path: Option<ClipRef>,
     pub stop_color: Option<ColorSpec>,
@@ -114,6 +134,8 @@ pub struct Props {
     pub dominant_baseline: DominantBaseline,
     pub visible: bool,
     pub paint_order_stroke_first: bool,
+    pub marker_order: u8,
+    pub markers: Option<crate::marker::Refs>,
     pub non_scaling_stroke: bool,
     pub pointer_events: rabbithole_style::PointerEvents,
 }
@@ -142,6 +164,8 @@ impl Default for Props {
             dominant_baseline: DominantBaseline::Alphabetic,
             visible: true,
             paint_order_stroke_first: false,
+            marker_order: 2,
+            markers: None,
             non_scaling_stroke: false,
             pointer_events: rabbithole_style::PointerEvents::Auto,
         }
@@ -218,6 +242,10 @@ impl Props {
         }
         if let Some(v) = spec.paint_order_stroke_first {
             p.paint_order_stroke_first = v;
+            p.marker_order = spec.marker_order;
+        }
+        if let Some(refs) = &spec.markers {
+            crate::marker::inherit(&mut p.markers, refs);
         }
         if let Some(v) = spec.non_scaling_stroke {
             p.non_scaling_stroke = v;
@@ -241,33 +269,29 @@ impl Props {
             path_length: self.path_length,
         }
     }
-
-    /// Resolve a paint spec's color (`currentColor`).
-    pub fn paint_color(&self, spec: &PaintSpec) -> Option<Color> {
-        match spec {
-            PaintSpec::None => None,
-            PaintSpec::Color(c) => Some(*c),
-            PaintSpec::CurrentColor => Some(self.color),
-            PaintSpec::Url(_, fallback) => fallback.as_ref().and_then(|f| self.paint_color(f)),
-        }
-    }
 }
 
 /// Parse a `fill`/`stroke` value.
 pub fn parse_paint(s: &str) -> Option<PaintSpec> {
     let s = s.trim();
-    let lower = s.to_ascii_lowercase();
-    if lower == "none" {
-        return Some(PaintSpec::None);
-    }
-    if lower.starts_with("url(") {
-        // Ids are case-sensitive: slice the original text.
-        let rest = &s[4..];
-        let close = rest.find(')')?;
-        let id = rest[..close].trim().trim_matches(|c| c == '"' || c == '\'').trim_start_matches('#').to_string();
-        let fallback = rest[close + 1..].trim();
-        let fb = if fallback.is_empty() { None } else { parse_paint(fallback).map(Box::new) };
-        return Some(PaintSpec::Url(id, fb));
+    if s.eq_ignore_ascii_case("none") { return Some(PaintSpec::None); }
+    if s.eq_ignore_ascii_case("context-fill") { return Some(PaintSpec::ContextFill); }
+    if s.eq_ignore_ascii_case("context-stroke") { return Some(PaintSpec::ContextStroke); }
+    if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
+        use rabbithole_style::values;
+        let tokens = rabbithole_css::Tokenizer::tokenize(s);
+        let parts = values::components(&tokens);
+        let (url, rest) = parts.split_first()?;
+        let url = rabbithole_style::cascade::svg_paint_url(url)?;
+        let id = url.strip_prefix('#').unwrap_or(url).into();
+        // A fallback may be a color or none, never a chain of paint servers.
+        let fallback = match rest {
+            [] => None,
+            [c] if values::is_ident(c, "none") => None,
+            [c] => Some(values::parse_color_component(c)?),
+            _ => return None,
+        };
+        return Some(PaintSpec::Url(Arc::new(PaintServer { id, fallback })));
     }
     match parse_color(s)? {
         ColorSpec::Color(c) => Some(PaintSpec::Color(c)),
@@ -508,11 +532,14 @@ impl Specified {
                     self.pointer_events = Some(pe);
                 }
             }
+            "marker" | "marker-start" | "marker-mid" | "marker-end" => crate::marker::set(&mut self.markers, name, v),
             "paint-order" => {
                 if v.eq_ignore_ascii_case("initial") {
                     self.paint_order_stroke_first = Some(false);
-                } else if let Some((_, first)) = rabbithole_style::cascade::svg_paint_order(&rabbithole_css::Tokenizer::tokenize(v)) {
+                    self.marker_order = 2;
+                } else if let Some((order, first)) = rabbithole_style::cascade::svg_paint_order(&rabbithole_css::Tokenizer::tokenize(v)) {
                     self.paint_order_stroke_first = Some(first);
+                    self.marker_order = order.split_whitespace().position(|v| v == "markers").unwrap_or(2) as u8;
                 }
             }
             "vector-effect" => self.non_scaling_stroke = Some(v.eq_ignore_ascii_case("non-scaling-stroke")),
@@ -589,7 +616,7 @@ pub const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
-    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length",
+    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length", "marker-start", "marker-mid", "marker-end",
 ];
 
 /// Serialize CSS tokens back to text (so declaration values can reuse the
@@ -669,8 +696,15 @@ mod tests {
     #[test]
     fn paint_and_props() {
         assert_eq!(parse_paint("none"), Some(PaintSpec::None));
-        assert_eq!(parse_paint("url(#g) red"), Some(PaintSpec::Url("g".into(), Some(Box::new(PaintSpec::Color(Color::rgb(255, 0, 0)))))));
-        assert_eq!(parse_paint("url(#coloredBoxes)"), Some(PaintSpec::Url("coloredBoxes".into(), None)));
+        let Some(PaintSpec::Url(url)) = parse_paint("url(#g) red") else { panic!() };
+        assert_eq!(url.id.as_ref(), "g");
+        assert_eq!(url.fallback(Color::BLACK), Some(Color::rgb(255, 0, 0)));
+        let Some(PaintSpec::Url(url)) = parse_paint("url(#coloredBoxes)") else { panic!() };
+        assert_eq!(url.id.as_ref(), "coloredBoxes");
+        assert_eq!(url.fallback(Color::BLACK), None);
+        let Some(PaintSpec::Url(url)) = parse_paint("url(#unknown) currentColor") else { panic!() };
+        assert_eq!(url.fallback(Color::WHITE), Some(Color::WHITE));
+        assert!(parse_paint("url(#g) url(#nested)").is_none());
         assert_eq!(parse_paint("currentColor"), Some(PaintSpec::CurrentColor));
         let mut s = Specified::default();
         s.apply("stroke-width", "2.5");

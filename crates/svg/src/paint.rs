@@ -1,11 +1,14 @@
 //! Rendering of the tree onto a gfx `Canvas`.
 
-use crate::parse::{Built, Gradient, Kind, Node, Pattern, Spread};
+use crate::parse::{Built, Gradient, Kind, Node, Spread};
 use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FontContext, Paint, PathSeg, Point, Rect};
 
 const MAX_USE_DEPTH: usize = 16;
+// Markers multiply the definition's cost by the vertex count, and can
+// themselves contain marked paths. Bound both depth and aggregate work.
+const MAX_MARKER_VISITS: usize = 65_536;
 
 rabbithole_tls::thread_local! {
     /// Nesting of filtered painting (feImage can reach filtered content).
@@ -76,6 +79,22 @@ pub(crate) fn render_mask(tree: &Built, fonts: &FontContext, id: &str, bbox: Rec
     Some(crate::filter::css::from_black_white(&black, &white, pw, ph))
 }
 
+/// The coordinate system and bounding box belong to the element
+/// providing the paint, not necessarily the shape receiving it.
+#[derive(Clone, Copy)]
+struct PaintSpace {
+    bbox: Rect,
+    viewport: (f32, f32),
+    transform: rabbithole_gfx::Matrix,
+    color: Color,
+}
+
+struct Context {
+    fill: PaintSpec,
+    stroke: PaintSpec,
+    space: PaintSpace,
+}
+
 pub struct Painter<'a> {
     pub tree: &'a Built,
     pub canvas: &'a mut Canvas,
@@ -85,11 +104,14 @@ pub struct Painter<'a> {
     /// Transform from the outer SVG viewport to the raster surface.
     host: rabbithole_gfx::Matrix,
     use_depth: usize,
+    active_markers: Vec<usize>,
+    contexts: Vec<Context>,
+    marker_budget: usize,
 }
 
 impl<'a> Painter<'a> {
     pub fn new(tree: &'a Built, canvas: &'a mut Canvas, fonts: &'a FontContext, viewport: (f32, f32), host: rabbithole_gfx::Matrix) -> Self {
-        Painter { tree, canvas, fonts, viewport, host, use_depth: 0 }
+        Painter { tree, canvas, fonts, viewport, host, use_depth: 0, active_markers: Vec::new(), contexts: Vec::new(), marker_budget: MAX_MARKER_VISITS }
     }
 
     fn diag(&self) -> f32 {
@@ -108,12 +130,24 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_node(&mut self, idx: usize, parent: &Props) {
-        let node: &Node = &self.tree.nodes[idx];
+        let node = &self.tree.nodes[idx];
+        if !self.active_markers.is_empty() {
+            let cost = match &node.kind {
+                Kind::Shape { path, .. } => path.len(),
+                Kind::Text(t) => t.chunks.iter().map(|c| c.text.len()).sum(),
+                _ => 1,
+            }.max(1);
+            let Some(left) = self.marker_budget.checked_sub(cost) else {
+                self.marker_budget = 0;
+                return;
+            };
+            self.marker_budget = left;
+        }
         if node.spec.display_none {
             return;
         }
         match node.kind {
-            Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => return,
+            Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => return,
             _ => {}
         }
         let props = parent.inherit(&node.spec, self.diag());
@@ -159,12 +193,10 @@ impl<'a> Painter<'a> {
     /// clip or filter).
     fn paint_content(&mut self, idx: usize, props: &Props) {
         let node: &Node = &self.tree.nodes[idx];
-        let props = props.clone();
         match &node.kind {
             Kind::Root | Kind::Group => {
-                let children = node.children.clone();
-                for c in children {
-                    self.paint_node(c, &props);
+                for &c in &node.children {
+                    self.paint_node(c, props);
                 }
             }
             Kind::Svg { rect, viewbox, par, overflow_visible } => {
@@ -173,21 +205,18 @@ impl<'a> Painter<'a> {
                 if rect.w <= 0.0 || rect.h <= 0.0 {
                     // nothing
                 } else {
-                    let children = node.children.clone();
-                    self.paint_viewport(rect, viewbox, par, overflow_visible, &props, &children);
+                    self.paint_viewport(rect, viewbox, par, overflow_visible, props, &node.children);
                 }
             }
-            Kind::Shape(path) => {
+            Kind::Shape { path, markable } => {
                 if props.visible {
-                    let path = path.clone();
                     let bbox = node.bbox.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
-                    self.paint_shape(&path, &props, bbox);
+                    self.paint_shape(path, props, bbox, *markable);
                 }
             }
             Kind::Text(text) => {
                 if props.visible {
-                    let text = text.clone();
-                    self.paint_text(&text, &props);
+                    self.paint_text(text, props);
                 }
             }
             Kind::Image { image, rect, par } => {
@@ -204,12 +233,15 @@ impl<'a> Painter<'a> {
                 }
             }
             Kind::Use { href, x, y, width, height } => {
-                let (href, x, y, width, height) = (href.clone(), *x, *y, *width, *height);
-                self.paint_use(&href, x, y, width, height, &props);
+                if self.tree.context_paint {
+                    let bbox = node.bbox.unwrap_or(Rect::new(*x, *y, 0.0, 0.0));
+                    self.push_context(props, bbox);
+                }
+                self.paint_use(href, *x, *y, *width, *height, props);
+                if self.tree.context_paint { self.contexts.pop(); }
             }
-            Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => {}
+            Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => {}
         }
-
     }
 
     /// `filter`: paint the element offscreen (over black and over white to
@@ -233,18 +265,32 @@ impl<'a> Painter<'a> {
 
     /// What `f` paints, rendered through `m` into a transparent `w`×`h`
     /// buffer (over black and over white to recover the alpha).
-    fn render_offscreen(&mut self, w: usize, h: usize, m: rabbithole_gfx::Matrix, f: &mut dyn FnMut(&mut Self)) -> crate::filter::Pixels {
+    fn render_offscreen(&mut self, w: usize, h: usize, (x0, y0): (i32, i32), m: rabbithole_gfx::Matrix, f: &mut dyn FnMut(&mut Self)) -> crate::filter::Pixels {
         let mut render = |bg: Color, me: &mut Self| {
             let mut c = Canvas::new(w as u32, h as u32);
             c.clear(bg);
+            // Context paints may be defined outside this offscreen area.
+            // Keep their surface origin even for nested masks and filters.
+            if !me.contexts.is_empty() {
+                let (ox, oy) = me.canvas.origin;
+                c.origin = (ox.saturating_add(x0), oy.saturating_add(y0));
+            }
             c.push_transform(m);
             std::mem::swap(me.canvas, &mut c);
             f(me);
             std::mem::swap(me.canvas, &mut c);
             c.data
         };
+        // Alpha reconstruction requires two identical passes. Split the
+        // remaining marker budget equally and charge both passes.
+        let allowance = self.marker_budget / 2;
+        let spare = self.marker_budget % 2;
+        self.marker_budget = allowance;
         let black = render(Color::BLACK, self);
+        let remaining = self.marker_budget + spare;
+        self.marker_budget = allowance;
         let white = render(Color::WHITE, self);
+        self.marker_budget += remaining;
         crate::filter::css::from_black_white(&black, &white, w, h)
     }
 
@@ -297,11 +343,11 @@ impl<'a> Painter<'a> {
             return;
         }
         let Some((x0, y0, pw, ph, m)) = self.offscreen_geometry(region) else { return };
-        let mut content = self.render_offscreen(pw, ph, m, &mut |me: &mut Self| me.paint_effects(idx, props));
+        let mut content = self.render_offscreen(pw, ph, (x0, y0), m, &mut |me: &mut Self| me.paint_effects(idx, props));
         let mprops = Props::default().inherit(&tree.nodes[mask].spec, self.diag());
         let children = tree.nodes[mask].children.clone();
         let cm = if content_bbox { [bbox.w, 0.0, 0.0, bbox.h, bbox.x, bbox.y] } else { rabbithole_gfx::IDENTITY };
-        let lum = self.render_offscreen(pw, ph, multiply(&m, &cm), &mut |me: &mut Self| {
+        let lum = self.render_offscreen(pw, ph, (x0, y0), multiply(&m, &cm), &mut |me: &mut Self| {
             for &c in &children {
                 me.paint_node(c, &mprops);
             }
@@ -342,7 +388,7 @@ impl<'a> Painter<'a> {
         let area = crate::filter::chain_bounds(items, &defs, bbox, painted, self.viewport);
         let Some((x0, y0, w, h, m)) = self.offscreen_geometry(area) else { return };
         FILTER_DEPTH.with(|d| d.set(depth + 1));
-        let src = self.render_offscreen(w, h, m, &mut |me: &mut Self| me.paint_content(idx, props));
+        let src = self.render_offscreen(w, h, (x0, y0), m, &mut |me: &mut Self| me.paint_content(idx, props));
         let (fonts, viewport) = (self.fonts, self.viewport);
         let element = |id: &str, m: &rabbithole_gfx::Matrix, w: usize, h: usize| render_element(tree, fonts, viewport, id, m, w, h);
         let env = FilterEnv { m, bbox, viewport: self.viewport, element: Some(&element), fonts: Some(fonts) };
@@ -352,10 +398,59 @@ impl<'a> Painter<'a> {
         self.draw_device(&out, x0, y0);
     }
 
+    fn marker_unit(&self, marker: &crate::marker::Marker, props: &Props, transform: &rabbithole_gfx::Matrix) -> Option<f32> {
+        if !marker.stroke_units { return Some(1.0); }
+        let mut unit = props.stroke_width;
+        if props.non_scaling_stroke {
+            let inv = crate::units::invert(&self.host)?;
+            unit /= scale_factor(&multiply(&inv, transform));
+        }
+        (unit > 0.0 && unit.is_finite()).then_some(unit)
+    }
+
+    /// The geometry box excludes marker decorations, but the offscreen
+    /// layer for a shape or group must include them. Only visit a marked
+    /// tree when preparing a layer, without allocating per-node bounds.
+    fn marker_outset(&self, node: &Node, props: &Props, m: rabbithole_gfx::Matrix, depth: usize, work: &mut usize) -> f32 {
+        if *work == 0 || depth > 64 { return 0.0; }
+        *work -= 1;
+        let children = match &node.kind {
+            Kind::Shape { markable: true, .. } => {
+                let Some(refs) = &props.markers else { return 0.0 };
+                let transform = multiply(&self.canvas.surface_transform(), &m);
+                let scale = m[0].hypot(m[2]).max(m[1].hypot(m[3]));
+                return refs.iter().flatten().filter_map(|id| {
+                    let &idx = self.tree.ids.get(id.as_ref())?;
+                    let Kind::Marker(marker) = &self.tree.nodes[idx].kind else { return None };
+                    Some(marker.radius * scale * self.marker_unit(marker, props, &transform)?)
+                }).fold(0.0, f32::max);
+            }
+            Kind::Root | Kind::Group | Kind::Svg { .. } | Kind::Symbol { .. } => node.children.as_slice(),
+            Kind::Use { href, .. } => {
+                let Some(target) = self.tree.ids.get(href) else { return 0.0 };
+                std::slice::from_ref(target)
+            }
+            _ => return 0.0,
+        };
+        let mut outset = 0.0f32;
+        for &idx in children {
+            if *work == 0 { break; }
+            let child = &self.tree.nodes[idx];
+            let props = props.inherit(&child.spec, self.diag());
+            outset = outset.max(self.marker_outset(child, &props, multiply(&m, &child.transform), depth + 1, work));
+        }
+        outset
+    }
+
     fn layer_bounds(&self, node: &Node, props: &Props) -> Rect {
         match node.bbox {
             Some(b) => {
-                let pad = props.stroke_width.max(1.0) * 2.0 + 2.0;
+                let mut pad = props.stroke_width.max(1.0) * 2.0;
+                if self.tree.has_markers {
+                    let mut work = MAX_MARKER_VISITS;
+                    pad = pad.max(self.marker_outset(node, props, rabbithole_gfx::IDENTITY, 0, &mut work));
+                }
+                pad += 2.0;
                 Rect::new(b.x - pad, b.y - pad, b.w + 2.0 * pad, b.h + 2.0 * pad)
             }
             None => {
@@ -434,16 +529,15 @@ impl<'a> Painter<'a> {
 
     /// The `<pattern>` a paint refers to, if any.
     fn pattern_of(&self, spec: &PaintSpec) -> Option<usize> {
-        let PaintSpec::Url(id, _) = spec else { return None };
-        let &idx = self.tree.ids.get(id)?;
+        let PaintSpec::Url(url) = spec else { return None };
+        let &idx = self.tree.ids.get(url.id.as_ref())?;
         matches!(self.tree.nodes[idx].kind, Kind::Pattern(_)).then_some(idx)
     }
 
     /// Fill the current clip with the tiles of pattern `idx` for a shape
     /// with bounding box `bbox` (SVG 1.1 §13.3).
-    fn paint_pattern(&mut self, idx: usize, bbox: Rect, opacity: f32) {
+    fn paint_pattern(&mut self, idx: usize, bbox: Rect, coverage: Rect, opacity: f32) {
         let Kind::Pattern(pat) = &self.tree.nodes[idx].kind else { return };
-        let pat: Pattern = pat.clone();
         if self.use_depth >= MAX_USE_DEPTH {
             return;
         }
@@ -482,18 +576,18 @@ impl<'a> Painter<'a> {
         let pt = pat.transform.unwrap_or(rabbithole_gfx::IDENTITY);
         // The tiles covering the shape's box, in pattern space.
         let Some(inv) = crate::units::invert(&pt) else { return };
-        let area = crate::units::transform_rect_bounds(&inv, bbox);
+        let area = crate::units::transform_rect_bounds(&inv, coverage);
         let (i0, i1) = (((area.x - tx) / tw).floor() as i64, ((area.x + area.w - tx) / tw).ceil() as i64);
         let (j0, j1) = (((area.y - ty) / th).floor() as i64, ((area.y + area.h - ty) / th).ceil() as i64);
-        if (i1 - i0).saturating_mul(j1 - j0) > 4096 {
+        if i1 <= i0 || j1 <= j0 || i1.saturating_sub(i0).saturating_mul(j1.saturating_sub(j0)) > 4096 {
             return;
         }
         let layered = opacity < 1.0;
         if layered {
-            self.canvas.begin_layer(bbox);
+            self.canvas.begin_layer(coverage);
         }
         let props = Props::default().inherit(&self.tree.nodes[idx].spec, self.diag());
-        let children = self.tree.nodes[idx].children.clone();
+        let children = &self.tree.nodes[idx].children;
         self.use_depth += 1;
         self.canvas.push_transform(pt);
         for j in j0..j1 {
@@ -502,7 +596,7 @@ impl<'a> Painter<'a> {
                 self.canvas.push_transform(translate(ox, oy));
                 self.canvas.push_clip(Rect::new(0.0, 0.0, tw, th));
                 self.canvas.push_transform(content);
-                for &c in &children {
+                for &c in children {
                     self.paint_node(c, &props);
                 }
                 self.canvas.pop_transform();
@@ -517,81 +611,151 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_shape(&mut self, path: &[PathSeg], props: &Props, bbox: Rect) {
-        if let Some(idx) = self.pattern_of(&props.fill) {
-            // Pattern fill: the tiles clipped to the shape, then the stroke.
-            if !props.paint_order_stroke_first {
-                self.canvas.push_clip_path(path, props.fill_rule);
-                self.paint_pattern(idx, bbox, props.fill_opacity);
-                self.canvas.pop_clip();
-            }
-            let mut rest = props.clone();
-            rest.fill = PaintSpec::None;
-            self.paint_shape(path, &rest, bbox);
-            if props.paint_order_stroke_first {
-                self.canvas.push_clip_path(path, props.fill_rule);
-                self.paint_pattern(idx, bbox, props.fill_opacity);
-                self.canvas.pop_clip();
-            }
-            return;
-        }
-        let fill = self.make_paint(&props.fill, props.fill_opacity, props, bbox);
-        let stroke = if props.stroke_width > 0.0 { self.make_paint(&props.stroke, props.stroke_opacity, props, bbox) } else { None };
-        let do_fill = |p: &mut Self| {
-            if let Some(paint) = &fill {
-                p.canvas.fill_path(path, props.fill_rule, paint);
-            }
-        };
-        let do_stroke = |p: &mut Self| {
-            if let Some(paint) = &stroke {
-                p.paint_stroke(path, props, paint);
-            }
-        };
-        if props.paint_order_stroke_first {
-            do_stroke(self);
-            do_fill(self);
-        } else {
-            do_fill(self);
-            do_stroke(self);
-        }
+    fn space(&self, props: &Props, bbox: Rect) -> PaintSpace {
+        PaintSpace { bbox, viewport: self.viewport, transform: self.canvas.surface_transform(), color: props.color }
     }
 
-    fn paint_stroke(&mut self, path: &[PathSeg], props: &Props, paint: &Paint) {
+    fn push_context(&mut self, props: &Props, bbox: Rect) {
+        self.contexts.push(Context { fill: props.fill.clone(), stroke: props.stroke.clone(), space: self.space(props, bbox) });
+    }
+
+    /// Nested markers and use instances may themselves refer to an
+    /// enclosing context. Walk only those ancestors referenced by spec.
+    fn source<'b>(&'b self, mut spec: &'b PaintSpec, mut space: PaintSpace) -> (&'b PaintSpec, PaintSpace) {
+        for context in self.contexts.iter().rev() {
+            spec = match spec {
+                PaintSpec::ContextFill => &context.fill,
+                PaintSpec::ContextStroke => &context.stroke,
+                _ => break,
+            };
+            // The context supplies the paint server and its coordinate
+            // system. currentColor still resolves on the receiving shape.
+            space = PaintSpace { color: space.color, ..context.space };
+        }
+        (spec, space)
+    }
+
+    fn paint_shape(&mut self, path: &[PathSeg], props: &Props, bbox: Rect, markable: bool) {
+        let local = self.space(props, bbox);
+        let fill = |p: &mut Self| {
+            // A line has no interior, but its fill can still supply a marker.
+            if matches!(path, [PathSeg::MoveTo(_), PathSeg::LineTo(_)]) { return; }
+            let (spec, space) = p.source(&props.fill, local);
+            if let Some(idx) = p.pattern_of(spec) {
+                let changed = space.transform != local.transform;
+                let transform = if changed {
+                    let Some(inv) = crate::units::invert(&local.transform) else { return };
+                    multiply(&inv, &space.transform)
+                } else {
+                    rabbithole_gfx::IDENTITY
+                };
+                // Pattern units belong to the context. Tile across the
+                // receiving geometry, including any parts outside its box.
+                let coverage = if changed {
+                    let Some(inv) = crate::units::invert(&transform) else { return };
+                    crate::units::transform_rect_bounds(&inv, bbox)
+                } else {
+                    bbox
+                };
+                p.canvas.push_clip_path(path, props.fill_rule);
+                if changed { p.canvas.push_transform(transform); }
+                p.viewport = space.viewport;
+                p.paint_pattern(idx, space.bbox, coverage, props.fill_opacity);
+                p.viewport = local.viewport;
+                if changed { p.canvas.pop_transform(); }
+                p.canvas.pop_clip();
+            } else if let Some(paint) = p.make_paint(spec, props.fill_opacity, space) {
+                p.canvas.fill_path_with_paint_transform(path, props.fill_rule, &paint, &space.transform);
+            }
+        };
+        let stroke = |p: &mut Self| {
+            if props.stroke_width > 0.0 {
+                let (spec, space) = p.source(&props.stroke, local);
+                if let Some(paint) = p.make_paint(spec, props.stroke_opacity, space) {
+                    p.paint_stroke(path, props, &paint, &space.transform);
+                }
+            }
+        };
+        let markers = |p: &mut Self, slot| {
+            if markable && props.marker_order == slot {
+                if let Some(refs) = &props.markers {
+                    if p.tree.context_paint { p.push_context(props, bbox); }
+                    p.paint_markers(path, props, refs);
+                    if p.tree.context_paint { p.contexts.pop(); }
+                }
+            }
+        };
+        markers(self, 0);
+        if props.paint_order_stroke_first { stroke(self); } else { fill(self); }
+        markers(self, 1);
+        if props.paint_order_stroke_first { fill(self); } else { stroke(self); }
+        markers(self, 2);
+    }
+
+    fn paint_markers(&mut self, path: &[PathSeg], props: &Props, refs: &crate::marker::Refs) {
+        if self.use_depth >= MAX_USE_DEPTH || self.marker_budget == 0 { return; }
+        let tree = self.tree;
+        let targets = refs.each_ref().map(|id| {
+            let &idx = tree.ids.get(id.as_deref()?)?;
+            let node = &tree.nodes[idx];
+            let Kind::Marker(marker) = &node.kind else { return None };
+            if self.active_markers.contains(&idx) { return None; }
+            let unit = self.marker_unit(marker, props, &self.canvas.surface_transform())?;
+            Some((idx, node, marker, unit))
+        });
+        if targets.iter().all(Option::is_none) { return; }
+        self.use_depth += 1;
+        crate::marker::positions(path, |slot, point, angle| {
+            if let Some((idx, node, marker, unit)) = targets[slot] {
+                self.marker_budget -= 1;
+                self.active_markers.push(idx);
+                self.canvas.push_transform(marker.placement(slot == 0, point, angle, unit));
+                if let Some(rect) = &marker.clip {
+                    self.canvas.push_clip_path(rect, rabbithole_gfx::FillRule::NonZero);
+                }
+                self.paint_viewport(marker.viewport, marker.viewbox, marker.par, true, &marker.props, &node.children);
+                if marker.clip.is_some() { self.canvas.pop_clip(); }
+                self.canvas.pop_transform();
+                self.active_markers.pop();
+            }
+            self.marker_budget != 0
+        });
+        self.use_depth -= 1;
+    }
+
+    fn paint_stroke(&mut self, path: &[PathSeg], props: &Props, paint: &Paint, transform: &rabbithole_gfx::Matrix) {
         let style = props.stroke_style(self.diag());
         if props.non_scaling_stroke {
             let Some(inv) = crate::units::invert(&self.host) else { return };
             let to_host = multiply(&inv, &self.canvas.surface_transform());
             if crate::units::invert(&to_host).is_none() { return; }
-            self.canvas.stroke_path_in_space(path, &style, paint, &to_host, &self.host);
+            self.canvas.stroke_path_with_paint_transform(path, &style, paint, &to_host, &self.host, transform);
         } else {
-            self.canvas.stroke_path(path, &style, paint);
+            self.canvas.stroke_path_with_paint_transform(path, &style, paint, &rabbithole_gfx::IDENTITY, &self.canvas.surface_transform(), transform);
         }
     }
 
-    /// Resolve a paint spec into a gfx paint for a shape with `bbox`.
-    fn make_paint(&self, spec: &PaintSpec, opacity: f32, props: &Props, bbox: Rect) -> Option<Paint> {
+    fn make_paint(&self, spec: &PaintSpec, opacity: f32, space: PaintSpace) -> Option<Paint> {
         match spec {
-            PaintSpec::None => None,
+            PaintSpec::None | PaintSpec::ContextFill | PaintSpec::ContextStroke => None,
             PaintSpec::Color(c) => Some(Paint::Solid(c.scale_alpha(opacity))),
-            PaintSpec::CurrentColor => Some(Paint::Solid(props.color.scale_alpha(opacity))),
-            PaintSpec::Url(id, fallback) => {
-                if let Some(&idx) = self.tree.ids.get(id) {
+            PaintSpec::CurrentColor => Some(Paint::Solid(space.color.scale_alpha(opacity))),
+            PaintSpec::Url(url) => {
+                if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
                     match &self.tree.nodes[idx].kind {
-                        Kind::Gradient(g) => return self.gradient_paint(g, opacity, bbox),
+                        Kind::Gradient(g) => return self.gradient_paint(g, opacity, space),
                         // Pattern strokes are not supported: no paint.
                         Kind::Pattern(_) => return None,
                         _ => {}
                     }
                 }
-                match fallback {
-                    Some(fb) => self.make_paint(fb, opacity, props, bbox),
-                    None => None,
-                }
+                url.fallback(space.color).map(|c| Paint::Solid(c.scale_alpha(opacity)))
             }
         }
     }
 
-    fn gradient_paint(&self, g: &Gradient, opacity: f32, bbox: Rect) -> Option<Paint> {
+    fn gradient_paint(&self, g: &Gradient, opacity: f32, space: PaintSpace) -> Option<Paint> {
+        let bbox = space.bbox;
         if g.stops.is_empty() {
             return None;
         }
@@ -632,7 +796,7 @@ impl<'a> Painter<'a> {
                 }
             }
         };
-        let (vw, vh) = self.viewport;
+        let (vw, vh) = space.viewport;
         // Map a gradient-space point to user space.
         let to_user = |x: f32, y: f32| -> Point {
             let p = transform_point(&gt, Point { x, y });
@@ -702,8 +866,9 @@ impl<'a> Painter<'a> {
             if !p.paint_order_stroke_first { fill(self); }
             if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
                 let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
-                if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, bbox) {
-                    self.stroke_text(&run, &c.text, &stroke);
+                let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
+                if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
+                    self.stroke_text(&run, &c.text, &stroke, &space.transform);
                 }
             }
             if p.paint_order_stroke_first { fill(self); }
@@ -712,7 +877,7 @@ impl<'a> Painter<'a> {
 
     /// Only stroked text needs outlines. Batch whole glyphs so the
     /// temporary path and its expanded stroke stay bounded on long runs.
-    fn stroke_text(&mut self, run: &TextRun, text: &str, stroke: &Paint) {
+    fn stroke_text(&mut self, run: &TextRun, text: &str, stroke: &Paint, transform: &rabbithole_gfx::Matrix) {
         const MAX_SEGMENTS: usize = 8192;
         let size = run.props.font_size;
         let origin = Point::new(run.x, run.y);
@@ -732,7 +897,7 @@ impl<'a> Painter<'a> {
             let mut start = path.len();
             if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, MAX_SEGMENTS) {
                 if start == 0 { continue; }
-                self.paint_stroke(&path, &run.props, stroke);
+                self.paint_stroke(&path, &run.props, stroke, transform);
                 path.clear();
                 start = 0;
                 // A glyph larger than the entire budget omits its stroke.
@@ -742,23 +907,24 @@ impl<'a> Painter<'a> {
                 path.truncate(start);
             }
         }
-        if !path.is_empty() { self.paint_stroke(&path, &run.props, stroke); }
+        if !path.is_empty() { self.paint_stroke(&path, &run.props, stroke, transform); }
     }
 
     fn text_color(&self, p: &Props) -> Option<Color> {
-        match &p.fill {
-            PaintSpec::None => None,
+        let (spec, space) = self.source(&p.fill, self.space(p, Rect::new(0.0, 0.0, 0.0, 0.0)));
+        match spec {
+            PaintSpec::None | PaintSpec::ContextFill | PaintSpec::ContextStroke => None,
             PaintSpec::Color(c) => Some(c.scale_alpha(p.fill_opacity)),
-            PaintSpec::CurrentColor => Some(p.color.scale_alpha(p.fill_opacity)),
-            PaintSpec::Url(id, fb) => {
-                if let Some(&idx) = self.tree.ids.get(id) {
+            PaintSpec::CurrentColor => Some(space.color.scale_alpha(p.fill_opacity)),
+            PaintSpec::Url(url) => {
+                if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
                     if let Kind::Gradient(g) = &self.tree.nodes[idx].kind {
                         if let Some(s) = g.stops.first() {
                             return Some(s.color.scale_alpha(p.fill_opacity));
                         }
                     }
                 }
-                fb.as_ref().and_then(|f| p.paint_color(f)).map(|c| c.scale_alpha(p.fill_opacity))
+                url.fallback(space.color).map(|c| c.scale_alpha(p.fill_opacity))
             }
         }
     }

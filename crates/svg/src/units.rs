@@ -373,7 +373,7 @@ pub(crate) fn css_len(s: &str, reference: f32) -> Option<f32> {
 }
 
 /// An angle (`rad`, `deg`, `grad`, `turn`; bare numbers are degrees).
-fn css_angle(s: &str) -> Option<f32> {
+pub(crate) fn css_angle(s: &str) -> Option<f32> {
     let s = s.trim();
     for (u, f) in [("deg", std::f32::consts::PI / 180.0), ("grad", std::f32::consts::PI / 200.0), ("rad", 1.0), ("turn", std::f32::consts::TAU)] {
         if let Some(v) = s.strip_suffix(u) {
