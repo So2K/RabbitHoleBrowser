@@ -235,19 +235,24 @@ public class MainActivity extends RendererActivity {
     }
 
     /**
-     * Match the system bar icons to the chrome theme, which may differ from
-     * the system theme. Called by the native side when the theme changes.
+     * Match the system bars to the chrome theme, which may differ from the
+     * system theme: icon colour (light flags) and an opaque navigation bar
+     * in the bottom toolbar's colour, so the platform does not tint the
+     * icons for a different background. Called by the native side when the
+     * theme changes.
      */
-    public void setLightSystemBars(boolean light) {
+    public void setLightSystemBars(boolean light, int navigationBarColor) {
         lightBars = light;
         runOnUiThread(() -> {
-            android.view.View decor = getWindow().getDecorView();
-            int keep = decor.getSystemUiVisibility()
-                    & ~(android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                        | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-            int barFlags = lightBarFlags() & (android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-                    | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-            decor.setSystemUiVisibility(keep | barFlags);
+            android.view.Window window = getWindow();
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setNavigationBarColor(navigationBarColor);
+            android.view.View decor = window.getDecorView();
+            int both = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            int keep = decor.getSystemUiVisibility() & ~both;
+            decor.setSystemUiVisibility(keep | (lightBarFlags() & both));
         });
     }
 

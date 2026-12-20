@@ -980,10 +980,14 @@ pub fn set_immersive(on: bool) {
     with_activity(|env, a| env.call_method(a, jni_str!("setImmersive"), jni_sig!("(Z)V"), &[JValue::Bool(on)]).map(|_| ()));
 }
 
-/// Dark system bar icons over a light chrome, light icons over a dark one.
-/// Follows the chrome theme (which may differ from the system theme).
-pub fn set_light_system_bars(light: bool) {
-    with_activity(|env, a| env.call_method(a, jni_str!("setLightSystemBars"), jni_sig!("(Z)V"), &[JValue::Bool(light)]).map(|_| ()));
+/// Dark system bar icons over a light chrome, light icons over a dark one,
+/// and a navigation bar in the colour of the bottom toolbar. Follows the
+/// chrome theme (which may differ from the system theme).
+pub fn set_light_system_bars(light: bool, bar: rabbithole_engine::gfx::Color) {
+    let argb = i32::from_be_bytes([0xff, bar.r, bar.g, bar.b]);
+    with_activity(|env, a| {
+        env.call_method(a, jni_str!("setLightSystemBars"), jni_sig!("(ZI)V"), &[JValue::Bool(light), JValue::Int(argb)]).map(|_| ())
+    });
 }
 
 /// Lock the screen orientation a fullscreen page asked for (None: the
