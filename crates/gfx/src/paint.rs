@@ -7,6 +7,7 @@ const LUT_SIZE: usize = 1024;
 /// A gradient's color table over its offset domain.
 pub struct Lut {
     colors: Vec<Color>,
+    sparse: bool,
     lo: f64,
     /// 1 / (hi - lo); 0 for a degenerate domain.
     inv_span: f64,
@@ -17,7 +18,30 @@ impl Lut {
         let (lo, hi) = crate::canvas::gradient_domain(stops, repeat);
         let span = hi - lo;
         let inv_span = if span > 1e-9 && span.is_finite() { 1.0 / span } else { 0.0 };
-        Lut { colors: build_lut_range(stops, lo, hi), lo: lo as f64, inv_span: inv_span as f64 }
+        let colors = build_lut_range(stops, lo, hi);
+        let sparse = !repeat && Self::few_shades(&colors);
+        Lut { colors, sparse, lo: lo as f64, inv_span: inv_span as f64 }
+    }
+
+    /// Check the final 8-bit table, including rounding, sharp stops and
+    /// transparent endpoints. Equality of travelled and endpoint distances
+    /// means no channel ever reverses direction.
+    fn few_shades(colors: &[Color]) -> bool {
+        let distance = |a: Color, b: Color| {
+            u32::from(a.r.abs_diff(b.r)) + u32::from(a.g.abs_diff(b.g))
+                + u32::from(a.b.abs_diff(b.b)) + u32::from(a.a.abs_diff(b.a))
+        };
+        let mut last = colors[0];
+        let (mut steps, mut travelled) = (0, 0);
+        for &c in colors {
+            if c != last {
+                steps += 1;
+                if steps > 48 { return false; }
+                travelled += distance(c, last);
+                last = c;
+            }
+        }
+        travelled == distance(colors[0], last)
     }
 
     #[inline]
@@ -194,20 +218,68 @@ impl Shader {
                 *out = blend(*out, color, a);
             }
         }
+        // A monotone table evaluated over a monotone parameter cannot
+        // change colour between two equal endpoints. Reuse those colours
+        // for low-contrast or mostly transparent spans. Keep the original
+        // mask multiplication, including rounding at both edges.
+        #[inline(always)]
+        fn gradient(
+            dst: &mut [u32], coverage: &[u8], clip: Option<&[u8]>, sparse: bool,
+            sample: impl Fn(usize) -> Color, continuous: impl Fn(usize, usize) -> bool,
+        ) {
+            if !sparse || dst.len() < 32 {
+                return draw(dst, coverage, clip, sample);
+            }
+            blocks(dst, coverage, clip, sample, continuous)
+        }
+
+        #[inline(never)]
+        fn blocks(
+            dst: &mut [u32], coverage: &[u8], clip: Option<&[u8]>,
+            sample: impl Fn(usize) -> Color, continuous: impl Fn(usize, usize) -> bool,
+        ) {
+            const BLOCK: usize = 32;
+            for (j, span) in dst.chunks_mut(BLOCK).enumerate() {
+                let i = BLOCK * j;
+                let end = i + span.len();
+                let cov = &coverage[i..end];
+                let mask = clip.map(|c| &c[i..end]);
+                if continuous(i, end - 1) {
+                    let color = sample(i);
+                    if color == sample(end - 1) {
+                        if color.a == 0 { continue; }
+                        if let Some(mask) = mask {
+                            for ((p, &a), &m) in span.iter_mut().zip(cov).zip(mask) {
+                                let alpha = (u32::from(color.a) * u32::from(a) + 127) / 255;
+                                *p = blend(*p, color, (alpha * u32::from(m) + 127) / 255);
+                            }
+                        } else {
+                            for (p, &a) in span.iter_mut().zip(cov) {
+                                *p = blend(*p, color, (u32::from(color.a) * u32::from(a) + 127) / 255);
+                            }
+                        }
+                        continue;
+                    }
+                }
+                draw(span, cov, mask, |j| sample(i + j));
+            }
+        }
         let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
         match self {
             Self::Shifted(inner, sx, sy) => inner.composite_row(x + sx, y + sy, dst, coverage, clip),
             Self::Linear { coef, lut, repeat } => {
                 let v = coef.1 * py;
-                draw(dst, coverage, clip, |i| lut.lookup(coef.0 * (px + i as f64) + v + coef.2, *repeat));
+                gradient(dst, coverage, clip, lut.sparse && !*repeat,
+                    |i| lut.lookup(coef.0 * (px + i as f64) + v + coef.2, *repeat), |_, _| true);
             }
             Self::Radial { inv, center, rx, ry, lut, repeat } if inv[1] == 0. => {
                 let dy = (inv[3] * py + inv[5] - center.1) / ry;
                 let v = inv[2] * py;
-                draw(dst, coverage, clip, |i| {
-                    let dx = (inv[0] * (px + i as f64) + v + inv[4] - center.0) / rx;
+                let dx = |i| (inv[0] * (px + i as f64) + v + inv[4] - center.0) / rx;
+                gradient(dst, coverage, clip, lut.sparse && !*repeat, |i| {
+                    let dx = dx(i);
                     lut.lookup((dx * dx + dy * dy).sqrt(), *repeat)
-                });
+                }, |i, j| dx(i).is_sign_negative() == dx(j).is_sign_negative());
             }
             Self::Tiled { inv, inner, origin, size, step, repeat_x, repeat_y, .. }
                 if inv[1] == 0. && matches!(**inner, Self::Linear { .. } | Self::Radial { .. }) =>
@@ -221,22 +293,54 @@ impl Shader {
                 if y < 0. || y >= size.1 { return; }
                 let y = origin.1 + y;
                 let v = inv[2] * py;
+                let pos = |i| inv[0] * (px + i as f64) + v + inv[4] - origin.0;
+                let interior = |i| {
+                    let x = pos(i);
+                    x >= 0. && x < size.0 && (!repeat_x || x < step.0)
+                };
                 let tile = |i| {
-                    let x = wrap(inv[0] * (px + i as f64) + v + inv[4] - origin.0, step.0, *repeat_x);
+                    let x = wrap(pos(i), step.0, *repeat_x);
                     if x < 0. || x >= size.0 { None } else { Some(origin.0 + x) }
+                };
+                // Most CSS backgrounds have just a few border pixels outside
+                // the first tile. Split those pixels off once per row.
+                let run = || {
+                    let mut start = 0;
+                    let mut end = dst.len();
+                    while start < 16.min(end) && !interior(start) { start += 1; }
+                    while end > start.max(dst.len().saturating_sub(16)) && !interior(end - 1) { end -= 1; }
+                    (start < end && interior(start) && interior(end - 1)).then_some((start, end))
                 };
                 match &**inner {
                     Self::Linear { coef, lut, repeat } => {
                         let vy = coef.1 * y;
-                        draw(dst, coverage, clip, |i| tile(i).map_or(Color::TRANSPARENT, |x|
-                            lut.lookup(coef.0 * x + vy + coef.2, *repeat)));
+                        let shade = |x| lut.lookup(coef.0 * x + vy + coef.2, *repeat);
+                        let exact = |i| tile(i).map_or(Color::TRANSPARENT, shade);
+                        if let Some((a, b)) = (lut.sparse && !*repeat && dst.len() >= 32).then(run).flatten() {
+                            draw(&mut dst[..a], &coverage[..a], clip, exact);
+                            blocks(&mut dst[a..b], &coverage[a..b], clip.map(|c| &c[a..b]),
+                                |i| shade(origin.0 + pos(a + i)), |_, _| true);
+                            draw(&mut dst[b..], &coverage[b..], clip.map(|c| &c[b..]), |i| exact(i + b));
+                        } else {
+                            draw(dst, coverage, clip, exact);
+                        }
                     }
                     Self::Radial { center, rx, ry, lut, repeat, .. } => {
                         let dy = (y - center.1) / ry;
-                        draw(dst, coverage, clip, |i| tile(i).map_or(Color::TRANSPARENT, |x| {
+                        let shade = |x: f64| {
                             let dx = (x - center.0) / rx;
                             lut.lookup((dx * dx + dy * dy).sqrt(), *repeat)
-                        }));
+                        };
+                        let exact = |i| tile(i).map_or(Color::TRANSPARENT, shade);
+                        if let Some((a, b)) = (lut.sparse && !*repeat && dst.len() >= 32).then(run).flatten() {
+                            let x = |i| origin.0 + pos(a + i);
+                            draw(&mut dst[..a], &coverage[..a], clip, exact);
+                            blocks(&mut dst[a..b], &coverage[a..b], clip.map(|c| &c[a..b]),
+                                |i| shade(x(i)), |i, j| (x(i) < center.0) == (x(j) < center.0));
+                            draw(&mut dst[b..], &coverage[b..], clip.map(|c| &c[b..]), |i| exact(i + b));
+                        } else {
+                            draw(dst, coverage, clip, exact);
+                        }
                     }
                     _ => unreachable!(),
                 }

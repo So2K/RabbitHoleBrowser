@@ -824,6 +824,43 @@ mod tests {
     }
 
     #[test]
+    fn gradient_blocks_respect_turns_tile_edges_and_non_monotone_stops() {
+        let start = Point { x: 0.5, y: 0. };
+        let center = Point { x: 16., y: 0.5 };
+        let end = Point { x: 31.5, y: 0. };
+        let low = Color::rgba(255, 255, 255, 3);
+        let high = Color::rgba(255, 255, 255, 13);
+        let stops = vec![ColorStop { offset: 0., color: low }, ColorStop { offset: 1., color: high }];
+        let returning = vec![stops[0], ColorStop { offset: 0.5, color: high }, ColorStop { offset: 1., color: low }];
+        for repeat in [false, true] {
+            let line = Paint::Linear { start, end, stops: stops.clone(), repeat };
+            let radial = Paint::Radial { center, rx: 15.5, ry: 5., stops: stops.clone(), repeat };
+            let reversal = Paint::Linear { start, end, stops: returning.clone(), repeat };
+            let tile = |inner, w| Paint::Tiled { paint: Box::new(inner), origin: start,
+                size: (w, 8.), step: (w + 1., 8.), repeat_x: true, repeat_y: true };
+            for paint in [reversal, tile(line.clone(), 263.), tile(radial.clone(), 263.), tile(line.clone(), 30.), line, radial] {
+                for matrix in [IDENTITY, [-1., 0., 0., 1., 256., 0.], [1.1, 0., 0.25, 1.5, -2., 0.]] {
+                    let shader = Shader::on_surface(&paint, &matrix, (0, 0));
+                    let mask: Vec<_> = (0..259).map(|i| (231 + i * 7) as u8).collect();
+                    let clip: Vec<_> = (0..259).map(|i| (241 + i * 3) as u8).collect();
+                    for c in [None, Some(clip.as_slice())] {
+                        for y in 0..10 {
+                            let mut pixels = vec![0x173560; 259];
+                            shader.composite_row(0, y, &mut pixels, &mask, c);
+                            for (i, &pixel) in pixels.iter().enumerate() {
+                                let color = shader.color_at(i as i32, y);
+                                let mut a = (u32::from(mask[i]) * u32::from(color.a) + 127) / 255;
+                                if let Some(c) = c { a = (a * u32::from(c[i]) + 127) / 255; }
+                                assert_eq!(pixel, blend(0x173560, color, a), "at {i},{y}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn gradient_rows_match_point_sampling_through_clips_and_tile_offsets() {
         let stops = vec![
             ColorStop { offset: -0.07, color: Color::rgba(30, 240, 20, 181) },
