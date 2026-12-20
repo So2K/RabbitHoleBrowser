@@ -5,7 +5,7 @@
 
 use crate::{Engine, Page};
 use rabbithole_gfx::Canvas;
-use rabbithole_layout::paint::{needs_whole_paint, compare, item_kinds_in, items_at, raster_grid, PixelDiff, TileView, TILE_SIZE};
+use rabbithole_layout::paint::{needs_whole_paint_base, compare, item_kinds_in, items_at, raster_grid, PixelDiff, TileView, TILE_SIZE};
 
 /// The result for one page at one scale.
 #[derive(Debug, Clone)]
@@ -42,7 +42,7 @@ pub fn compare_page(engine: &Engine, page: &Page, scale: f32, max_height: f32, t
     engine.render_scaled(page, &mut whole, 0.0, 0.0, scale);
     let list = engine.display_list_to_paint(page);
     let view = TileView { scale, scroll: (0.0, 0.0), fixed_origin: (0.0, 0.0), background: page.background, layer_shift: None };
-    let whole_fallback = needs_whole_paint(&list.items);
+    let whole_fallback = needs_whole_paint_base(&list.items);
     let tiled = if whole_fallback {
         let mut again = Canvas::new(w, h);
         engine.render_scaled(page, &mut again, 0.0, 0.0, scale);

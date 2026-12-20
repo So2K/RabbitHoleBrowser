@@ -246,7 +246,7 @@ fn visible_local(d: &Mat4, local: Rect, region: Rect) -> Option<Rect> {
 
 const MAX_TEXELS: f32 = 16.0e6;
 
-fn render_plane(items: &[&DisplayItem], d: &Mat4, region: Rect, fonts: &dyn TextRaster, st: &State, under: Option<&Canvas>) -> Option<Texture> {
+fn render_plane(items: &[&DisplayItem], d: &Mat4, ds: &Mat4, origin: (i32, i32), region: Rect, fonts: &dyn TextRaster, st: &State, under: Option<&Canvas>) -> Option<Texture> {
     let e = extent(items.iter().copied())?.translate(st.dx, st.dy);
     // A margin keeps the sampling at the edges smooth.
     let e = Rect::new(e.x - 1.0, e.y - 1.0, e.w + 2.0, e.h + 2.0);
@@ -254,7 +254,9 @@ fn render_plane(items: &[&DisplayItem], d: &Mat4, region: Rect, fonts: &dyn Text
     if local.w <= 0.0 || local.h <= 0.0 {
         return None;
     }
-    let (map, tw, th) = match device_grid(d, local, region) {
+    // The device grid is the surface's: its texels are the same ones in every window.
+    let region_s = region.translate(origin.0 as f32, origin.1 as f32);
+    let (map, tw, th) = match device_grid(ds, local, region_s) {
         Some(g) => g,
         None => {
             let (x0, y0, sx, sy) = match aligned_grid(d, local) {
@@ -542,6 +544,31 @@ impl Compositor {
     }
 }
 
+/// Where a group paints on the surface (device px): the union of its planes'
+/// projected extents under the canvas matrix `surface` and the painter's
+/// translation (`dx`, `dy`). An empty rect when nothing of it can show.
+pub(crate) fn group_bounds(g: &Group3d, surface: &Matrix, dx: f32, dy: f32) -> Option<Rect> {
+    let mut planes = Vec::new();
+    collect(g, &mat4::IDENTITY4, &[], &mut planes);
+    let c = mat4::from_2d(surface);
+    let t = mat4::translate(dx, dy, 0.0);
+    let ti = mat4::translate(-dx, -dy, 0.0);
+    let mut out: Option<Rect> = None;
+    for p in &planes {
+        let Some(e) = extent(p.items.iter().copied()) else { continue };
+        let e = e.translate(dx, dy);
+        let e = Rect::new(e.x - 1.0, e.y - 1.0, e.w + 2.0, e.h + 2.0);
+        let d = mat4::mul(&c, &mat4::mul(&t, &mat4::mul(&p.m, &ti)));
+        if let Some(b) = project_rect(&d, e) {
+            out = Some(match out {
+                Some(o) => Rect::new(o.x.min(b.x), o.y.min(b.y), o.right().max(b.right()) - o.x.min(b.x), o.bottom().max(b.bottom()) - o.y.min(b.y)),
+                None => b,
+            });
+        }
+    }
+    Some(out.unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)))
+}
+
 /// Paint a 3D group onto the canvas.
 pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRaster, st: &State, device_view: Rect) {
     let region = canvas.clip().intersect(&device_view).intersect(&Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32));
@@ -553,7 +580,12 @@ pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRast
     // Canvas-local coordinates (items + the painter's translation) to
     // device: the canvas matrix after the plane's, conjugated by the
     // translation.
-    let c = mat4::from_2d(&canvas.transform());
+    // Planes map to the surface first (the same matrices whichever window of
+    // the surface the canvas is) and to the canvas by its integer origin in
+    // f64: a tile maps the planes to the same device pixels as the whole
+    // surface, not to ones that differ by a rounding in f32.
+    let c = mat4::from_2d(&canvas.surface_transform());
+    let to_canvas = mat4::translate(-(canvas.origin.0 as f32), -(canvas.origin.1 as f32), 0.0);
     let t = mat4::translate(st.dx, st.dy, 0.0);
     let ti = mat4::translate(-st.dx, -st.dy, 0.0);
     let Some(mut comp) = Compositor::new(region) else { return };
@@ -561,12 +593,13 @@ pub(crate) fn paint_group(g: &Group3d, canvas: &mut Canvas, fonts: &dyn TextRast
         if p.backface_hidden && mat4::backface_showing(&p.m) {
             continue;
         }
-        let d = mat4::mul(&c, &mat4::mul(&t, &mat4::mul(&p.m, &ti)));
+        let ds = mat4::mul(&c, &mat4::mul(&t, &mat4::mul(&p.m, &ti)));
+        let d = mat4::mul(&to_canvas, &ds);
         if mat4::invert3(&mat4::plane_homography(&d)).is_none() {
             // Seen edge-on: nothing shows.
             continue;
         }
-        if let Some(tex) = render_plane(&p.items, &d, region, fonts, st, Some(&*canvas)) {
+        if let Some(tex) = render_plane(&p.items, &d, &ds, canvas.origin, region, fonts, st, Some(&*canvas)) {
             comp.draw(&tex, &d);
         }
     }

@@ -16,6 +16,8 @@ mod prepass;
 pub use prepass::prepare_raster_fonts;
 pub use solid::{SolidBand, SolidBudget};
 mod tile;
+mod reach;
+pub use reach::{census, has_reach, needs_whole_paint_base, reaches, Reach, ReachKind, MAX_REACH_AREA};
 pub mod pool;
 pub mod parallel;
 pub use tile::needs_whole_paint;

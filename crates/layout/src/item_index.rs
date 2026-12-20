@@ -181,6 +181,8 @@ pub struct ItemIndex {
     always: Vec<u32>,
     /// `position: fixed` groups (viewport space).
     fixed: Vec<u32>,
+    /// The items hold a backdrop filter or a 3D group (see `paint::reach`).
+    reach: bool,
 }
 
 /// Summary of an index, for diagnostics and measurements.
@@ -311,7 +313,9 @@ impl ItemIndex {
         if let Some(first) = stack.first() {
             push_unit(&mut units, first.start, items.len(), Bounds::Infinite, false);
         }
-        ItemIndex::from_units(items.len(), units)
+        let mut idx = ItemIndex::from_units(items.len(), units);
+        idx.reach = crate::paint::has_reach(items);
+        idx
     }
 
     fn from_units(len: usize, units: Vec<Unit>) -> ItemIndex {
@@ -320,7 +324,7 @@ impl ItemIndex {
             max_bottom = max_bottom.max(u.rect.bottom());
         }
         let nb = ((max_bottom / BUCKET).floor().max(0.0) as usize + 1).min(MAX_BUCKETS);
-        let mut idx = ItemIndex { len, units: Vec::new(), buckets: vec![Vec::new(); nb], tall: Vec::new(), always: Vec::new(), fixed: Vec::new() };
+        let mut idx = ItemIndex { len, units: Vec::new(), buckets: vec![Vec::new(); nb], tall: Vec::new(), always: Vec::new(), fixed: Vec::new(), reach: false };
         for (n, u) in units.iter().enumerate() {
             let n = n as u32;
             if u.infinite {
@@ -352,6 +356,11 @@ impl ItemIndex {
     }
 
     /// Number of display items the index was built over.
+    /// Do the items hold a backdrop filter or a 3D group?
+    pub fn has_reach(&self) -> bool {
+        self.reach
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }

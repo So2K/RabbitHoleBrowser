@@ -88,6 +88,24 @@ pub fn raster_tile_indexed(items: &[DisplayItem], index: &crate::item_index::Ite
 }
 
 fn raster_tile_with(items: &[DisplayItem], index: Option<&crate::item_index::ItemIndex>, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
+    if view.layer_shift.is_none() && index.map_or(true, |i| i.has_reach()) {
+        // Backdrop filters and 3D groups read and paint beyond the tile:
+        // raster a window that holds the ones it meets entirely, then crop.
+        let reaches = super::reach::reaches(items, view.scale, view.scroll, view.fixed_origin);
+        if let Some((x, y, w, h)) = super::reach::grown_window(((tile.x), tile.y, tile.w, tile.h), &reaches) {
+            let big = raster_tile_plain(items, index, TileRect::new(x, y, w, h), view, fonts);
+            let mut canvas = base_canvas(tile.w, tile.h, (tile.x, tile.y), view.background);
+            for row in 0..tile.h as usize {
+                let src = ((tile.y - y) as usize + row) * w as usize + (tile.x - x) as usize;
+                canvas.data[row * tile.w as usize..(row + 1) * tile.w as usize].copy_from_slice(&big.data[src..src + tile.w as usize]);
+            }
+            return canvas;
+        }
+    }
+    raster_tile_plain(items, index, tile, view, fonts)
+}
+
+fn raster_tile_plain(items: &[DisplayItem], index: Option<&crate::item_index::ItemIndex>, tile: TileRect, view: &TileView, fonts: &dyn TextRaster) -> Canvas {
     if view.layer_shift.is_some() {
         let mut canvas = Canvas::new(tile.w, tile.h);
         canvas.data = raster_layer_pixels(items, index, tile, view, fonts);
@@ -371,6 +389,7 @@ pub fn items_at(items: &[DisplayItem], x: u32, y: u32, view: &TileView) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::reach::needs_whole_paint_base;
     use rabbithole_gfx::{FontContext, FontId};
     use rabbithole_style::Shadow;
 
@@ -528,6 +547,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Busy content under the effects: stripes, blocks and text.
+    fn busy_backdrop() -> Vec<DisplayItem> {
+        let mut items = Vec::new();
+        for i in 0..24 {
+            let x = 4.0 + i as f32 * 9.25;
+            items.push(DisplayItem::Rect { rect: Rect::new(x, 3.25, 4.5, 180.0), color: Color::rgb((i * 40 % 256) as u8, (255 - i * 9) as u8, (i * 17 % 256) as u8), radius: 0.0 });
+        }
+        for j in 0..9 {
+            items.push(DisplayItem::Rect { rect: Rect::new(2.0, 8.25 + j as f32 * 21.75, 216.0, 5.5), color: Color::rgb(20, (j * 28) as u8, 200), radius: 0.0 });
+        }
+        items.push(text(31.25, 70.25, Vec::new()));
+        items.push(text(120.75, 128.5, Vec::new()));
+        items
+    }
+
+    fn backdrop(rect: Rect, radius: f32, filters: Vec<rabbithole_style::FilterOp>) -> DisplayItem {
+        DisplayItem::BackdropFilter { rect, radii: [(radius, radius); 4], filters, svg: None }
+    }
+
+    /// Every case against the whole paint, at several scales and tile sizes;
+    /// the failures named. `effect` names what must differ from the paint
+    /// without the effect (the case is not vacuous).
+    fn tiles_like_whole(cases: Vec<(String, Vec<DisplayItem>)>, scales: &[f32], tiles: &[u32]) {
+        let fonts = FontContext::new();
+        let mut failed: Vec<String> = Vec::new();
+        for (name, items) in cases {
+            for &scale in scales {
+                let view = TileView::new(scale);
+                let (w, h) = ((220.0 * scale) as u32, (190.0 * scale) as u32);
+                let whole = raster_whole(&items, w, h, &view, &fonts);
+                let without: Vec<DisplayItem> = items.iter().filter(|i| !matches!(i, DisplayItem::BackdropFilter { .. })).cloned().collect();
+                if !items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. })) || compare(&whole, &raster_whole(&without, w, h, &view, &fonts)) == PixelDiff::default() {
+                    // 3D cases have no backdrop to remove: they only need ink.
+                    assert!(inked(&whole) > 0, "{name}: nothing painted");
+                }
+                for &tile in tiles {
+                    let grid = raster_grid(&items, w, h, tile, &view, &fonts);
+                    let d = compare(&whole, &grid);
+                    if d != PixelDiff::default() {
+                        failed.push(format!("{name}, scale {scale}, tile {tile}: {} px, delta {}, bounds {:?}, samples {:x?}", d.pixels, d.max_delta, d.bounds, &d.samples[..d.samples.len().min(3)]));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    const SCALES: [f32; 4] = [1.0, 1.5, 2.625, 3.0];
+    const TILE_SIZES: [u32; 4] = [37, 64, 100, 256];
+
+    #[test]
+    fn a_backdrop_filter_tiles_like_the_whole_paint() {
+        use rabbithole_style::FilterOp as F;
+        let mut cases: Vec<(String, Vec<DisplayItem>)> = Vec::new();
+        cases.push(("no effect".into(), busy_backdrop()));
+        for sigma in [0.5, 2.0, 6.0, 12.0, 25.0] {
+            for radius in [0.0, 14.0] {
+                let mut items = busy_backdrop();
+                items.push(backdrop(Rect::new(41.25, 36.75, 113.5, 91.25), radius, vec![F::Blur(sigma)]));
+                items.push(DisplayItem::Rect { rect: Rect::new(60.0, 60.0, 40.0, 20.0), color: Color::rgba(255, 255, 255, 90), radius: 0.0 });
+                cases.push((format!("blur {sigma} radius {radius}"), items));
+            }
+        }
+        let mut items = busy_backdrop();
+        items.push(backdrop(Rect::new(30.0, 20.0, 150.0, 110.0), 10.0, vec![F::Blur(8.0), F::Saturate(1.8), F::Brightness(1.1)]));
+        cases.push(("blur and saturate".into(), items));
+        let mut items = busy_backdrop();
+        items.push(backdrop(Rect::new(30.0, 20.0, 150.0, 110.0), 0.0, vec![F::Grayscale(1.0), F::Contrast(1.3)]));
+        cases.push(("pixel filters".into(), items));
+        // A box at the surface's edges.
+        let mut items = busy_backdrop();
+        items.push(backdrop(Rect::new(0.0, 0.0, 70.0, 40.0), 0.0, vec![F::Blur(6.0)]));
+        items.push(backdrop(Rect::new(146.0, 146.0, 70.0, 40.0), 0.0, vec![F::Blur(6.0)]));
+        cases.push(("at the corners".into(), items));
+        // Two boxes whose backdrops overlap: the second reads the first.
+        let mut items = busy_backdrop();
+        items.push(backdrop(Rect::new(20.5, 20.5, 90.0, 80.0), 0.0, vec![F::Blur(5.0)]));
+        items.push(backdrop(Rect::new(70.25, 60.25, 120.0, 100.0), 8.0, vec![F::Blur(9.0)]));
+        cases.push(("chained".into(), items));
+        // Under a translation and a rotation, in a fixed group.
+        let mut items = busy_backdrop();
+        items.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 13.3, 9.9]));
+        items.push(backdrop(Rect::new(10.0, 10.0, 100.0, 70.0), 6.0, vec![F::Blur(7.0)]));
+        items.push(DisplayItem::PopTransform);
+        items.push(DisplayItem::PushTransform([0.94, 0.34, -0.34, 0.94, 50.0, 0.0]));
+        items.push(backdrop(Rect::new(30.0, 60.0, 80.0, 60.0), 0.0, vec![F::Blur(5.0)]));
+        items.push(DisplayItem::PopTransform);
+        cases.push(("translated and rotated".into(), items));
+        let mut items = busy_backdrop();
+        items.push(DisplayItem::PushFixed);
+        items.push(backdrop(Rect::new(0.0, 0.0, 216.0, 46.25), 0.0, vec![F::Blur(10.0)]));
+        items.push(DisplayItem::PopFixed);
+        cases.push(("fixed bar".into(), items));
+        tiles_like_whole(cases, &SCALES, &TILE_SIZES);
+    }
+
+    #[test]
+    fn a_backdrop_filter_inside_groups_tiles_like_the_whole_paint() {
+        use rabbithole_style::FilterOp as F;
+        let mut cases: Vec<(String, Vec<DisplayItem>)> = Vec::new();
+        let card = |bounds: Rect, filters: Vec<F>, blur: f32| {
+            let mut items = busy_backdrop();
+            items.push(DisplayItem::Filtered {
+                bounds,
+                filters,
+                items: vec![
+                    DisplayItem::Rect { rect: Rect::new(50.0, 40.0, 120.0, 100.0), color: Color::rgb(240, 200, 60), radius: 0.0 },
+                    backdrop(Rect::new(70.5, 55.25, 90.0, 70.0), 12.0, vec![F::Blur(blur)]),
+                    text(80.0, 90.0, Vec::new()),
+                ],
+                svg: None,
+            });
+            items
+        };
+        cases.push(("in opacity".into(), card(Rect::new(40.0, 30.0, 140.0, 120.0), vec![F::Opacity(0.7)], 6.0)));
+        cases.push(("in a blur group".into(), card(Rect::new(10.0, 0.0, 200.0, 190.0), vec![F::Blur(3.0)], 6.0)));
+        cases.push(("in a wide blur group".into(), card(Rect::new(0.0, 0.0, 220.0, 190.0), vec![F::Blur(14.0)], 10.0)));
+        let mut items = busy_backdrop();
+        items.push(DisplayItem::Isolated { bounds: Rect::new(30.0, 20.0, 160.0, 140.0), items: vec![
+            DisplayItem::Rect { rect: Rect::new(40.0, 30.0, 100.0, 90.0), color: Color::rgb(30, 200, 90), radius: 0.0 },
+            backdrop(Rect::new(60.25, 50.25, 100.0, 80.0), 0.0, vec![F::Blur(4.0)]),
+        ] });
+        cases.push(("isolated".into(), items));
+        let mut items = busy_backdrop();
+        items.push(DisplayItem::Blended { bounds: Rect::new(30.0, 20.0, 160.0, 140.0), mode: 1, opacity: 0.8, items: vec![
+            DisplayItem::Rect { rect: Rect::new(40.0, 30.0, 100.0, 90.0), color: Color::rgb(230, 30, 90), radius: 0.0 },
+            backdrop(Rect::new(60.25, 50.25, 100.0, 80.0), 0.0, vec![F::Blur(4.0)]),
+        ] });
+        cases.push(("blended".into(), items));
+        tiles_like_whole(cases, &[1.0, 2.625], &[37, 100, 256]);
+    }
+
+    fn group3d(matrix: rabbithole_gfx::mat4::Mat4, preserve: bool, items: Vec<DisplayItem>) -> DisplayItem {
+        DisplayItem::Transform3d(Box::new(crate::display_list::Group3d { matrix, backface_hidden: false, preserve, blend: 0, items }))
+    }
+
+    /// `matrix` applied about the centre (cx, cy) of the box, after `perspective`.
+    fn about(cx: f32, cy: f32, perspective: Option<f32>, m: rabbithole_gfx::mat4::Mat4) -> rabbithole_gfx::mat4::Mat4 {
+        use rabbithole_gfx::mat4::{mul, perspective as p, translate};
+        mul(&translate(cx, cy, 0.0), &mul(&p(perspective), &mul(&m, &translate(-cx, -cy, 0.0))))
+    }
+
+    fn card_items() -> Vec<DisplayItem> {
+        vec![
+            DisplayItem::Rect { rect: Rect::new(50.25, 40.75, 120.0, 90.0), color: Color::rgb(240, 120, 60), radius: 8.0 },
+            DisplayItem::Rect { rect: Rect::new(60.0, 50.0, 30.0, 20.0), color: Color::rgb(20, 60, 200), radius: 0.0 },
+            text(64.25, 104.5, Vec::new()),
+        ]
+    }
+
+    #[test]
+    fn a_3d_transform_tiles_like_the_whole_paint() {
+        use rabbithole_gfx::mat4::{mul, rotate, translate};
+        let (cx, cy) = (110.0, 85.0);
+        let mut cases: Vec<(String, Vec<DisplayItem>)> = Vec::new();
+        let mut put = |name: &str, m| {
+            let mut items = busy_backdrop();
+            items.push(group3d(m, false, card_items()));
+            cases.push((name.to_string(), items));
+        };
+        put("translate3d", translate(10.5, 7.3, 30.0));
+        put("translate3d with perspective", about(cx, cy, Some(400.0), translate(10.5, 7.3, 60.0)));
+        put("rotateX", about(cx, cy, Some(500.0), rotate(1.0, 0.0, 0.0, 0.6)));
+        put("rotateY", about(cx, cy, Some(300.0), rotate(0.0, 1.0, 0.0, -0.7)));
+        put("rotateZ", about(cx, cy, None, rotate(0.0, 0.0, 1.0, 0.4)));
+        put("rotate3d", about(cx, cy, Some(450.0), mul(&translate(6.0, -4.0, 20.0), &rotate(1.0, 1.0, 0.3, 0.5))));
+        put("scale3d", about(cx, cy, Some(600.0), rabbithole_gfx::mat4::scale(1.2, 0.8, 1.0)));
+        // Preserve-3d: two planes crossing.
+        let mut items = busy_backdrop();
+        items.push(group3d(about(cx, cy, Some(500.0), rotate(0.0, 1.0, 0.0, 0.5)), true, {
+            let mut v = card_items();
+            v.push(group3d(rotate(1.0, 0.0, 0.0, 0.7), true, vec![DisplayItem::Rect { rect: Rect::new(70.0, 30.0, 80.0, 110.0), color: Color::rgb(30, 160, 80), radius: 0.0 }]));
+            v
+        }));
+        cases.push(("preserve-3d".into(), items));
+        // A backdrop filter inside the plane, and a group inside a clip.
+        let mut items = busy_backdrop();
+        let mut inner = card_items();
+        inner.push(backdrop(Rect::new(60.0, 60.0, 90.0, 60.0), 6.0, vec![rabbithole_style::FilterOp::Blur(4.0)]));
+        items.push(group3d(about(cx, cy, Some(500.0), rotate(1.0, 0.0, 0.0, 0.5)), false, inner));
+        cases.push(("backdrop in the plane".into(), items));
+        let mut items = busy_backdrop();
+        items.push(DisplayItem::PushClip(Rect::new(20.5, 25.5, 170.0, 120.0)));
+        items.push(group3d(about(cx, cy, Some(400.0), rotate(0.0, 1.0, 0.0, 0.5)), false, card_items()));
+        items.push(DisplayItem::PopClip);
+        cases.push(("in a clip".into(), items));
+        tiles_like_whole(cases, &SCALES, &TILE_SIZES);
+    }
+
+    #[test]
+    fn needs_whole_paint_base_keeps_only_what_tiles_cannot_repeat() {
+        use rabbithole_style::FilterOp as F;
+        assert!(!needs_whole_paint_base(&busy_backdrop()));
+        let mut small = busy_backdrop();
+        small.push(backdrop(Rect::new(40.0, 40.0, 200.0, 100.0), 4.0, vec![F::Blur(8.0)]));
+        small.push(group3d(about(100.0, 100.0, Some(500.0), rabbithole_gfx::mat4::rotate(1.0, 0.0, 0.0, 0.5)), false, card_items()));
+        assert!(!needs_whole_paint_base(&small), "a card and a 3D plane are tiled");
+        let mut big = busy_backdrop();
+        big.push(backdrop(Rect::new(0.0, 0.0, 1200.0, 900.0), 0.0, vec![F::Blur(8.0)]));
+        assert!(needs_whole_paint_base(&big), "a page-sized backdrop is painted whole");
     }
 }
 

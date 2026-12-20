@@ -841,7 +841,7 @@ fn blit(canvas: &mut Canvas, tile: &Tile, tile_at: (i32, i32), origin: (i32, i32
     }
 }
 
-pub(super) use rabbithole_engine::layout::paint::needs_whole_paint;
+pub(super) use rabbithole_engine::layout::paint::{needs_whole_paint, needs_whole_paint_base};
 
 static NO_WIRE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

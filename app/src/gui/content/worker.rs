@@ -2725,7 +2725,17 @@ impl Worker {
             pp.head += &format!(" first_rect={:?}", page.display_list.items.get(1).map(|i| match i { DisplayItem::Rect { rect, color, .. } => format!("{}x{}@{},{} a={}", rect.w, rect.h, rect.x, rect.y, color.a), _ => "-".into() }));
         }
         pp.canvas = (w, h);
-        pp.whole_base = tiled::needs_whole_paint(&page.display_list.items[..base_end]);
+        pp.whole_base = tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
+        if std::env::var_os("RH_TILE_CENSUS").is_some() && tiled::needs_whole_paint(&page.display_list.items[..base_end]) {
+            static LAST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+            let line = rabbithole_engine::layout::paint::census(&page.display_list.items[..base_end]);
+            if let Ok(mut last) = LAST.lock() {
+                if *last != line {
+                    eprintln!("rh-census {line}");
+                    *last = line;
+                }
+            }
+        }
         let mut partial: Option<Canvas> = None;
         let mut spare: Option<Canvas> = None;
         // How the base pixels were brought up to date: rows shifted and
@@ -2737,7 +2747,7 @@ impl Worker {
         let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
         if let Some(p) = plan.as_ref().filter(|_| self.tiled_layers_on && self.tiled_base && reusable && !backdrop && !nested_sticky && whole_origin) {
             // The base must come as tiles too, or the frame cannot carry layers a compositor moves.
-            let animated = (want_layers && !tiled::needs_whole_paint(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
+            let animated = (want_layers && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end])).then_some(&page.display_list.animated[..]);
             let input = tiled_layer_input(page, &p.layers, s, (w, self.view.height), (w, h), origin, animated);
             if self.layer_tiles.check(&input).is_ok() {
                 let mut work = tiled_layers::LayerWork::default();
@@ -2765,7 +2775,7 @@ impl Worker {
         // scroll, that need nothing a tile cannot see, at a whole device origin.
         let tiled_ok = reusable && self.tiled_base && (base_end > 0 || tile_layers.is_some())
             && ((origin.0 * s) - (origin.0 * s).round()).abs() < 1e-3
-            && !tiled::needs_whole_paint(&page.display_list.items[..base_end]);
+            && !tiled::needs_whole_paint_base(&page.display_list.items[..base_end]);
         let mut fresh_tiled: Option<Canvas> = None;
         // Nothing is painted over the page's pixels but layers (the UI's
         // highlights, rings and carets are layers with a plan; without one,
