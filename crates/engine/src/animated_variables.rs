@@ -282,9 +282,12 @@ pub(super) fn append_frames(
         let Some(reg) = engine.registrations().get(&d.name) else { continue };
         if out.iter().any(|(p, _)| p.name() == d.name) { continue; }
         let ctx = registered::context(style, root_fs, viewport);
-        let computed = registered::compute(&reg.syntax, &d.value, &ctx);
-        if let Some(tokens) = computed.as_deref().or(reg.initial.as_deref()) {
-            out.push((key(&d.name, reg), typed(reg, tokens, &ctx, style.color)));
+        // A value invalid at computed-value time (an unresolved var(), a
+        // mismatch) is a discrete value of its own: it never interpolates
+        // and does not become an additive base for later effects.
+        match registered::compute(&reg.syntax, &d.value, &ctx) {
+            Some(tokens) => out.push((key(&d.name, reg), typed(reg, &tokens, &ctx, style.color))),
+            None => out.push((key(&d.name, reg), Val::Custom(Rc::new(Value::Discrete(Rc::from(d.value.as_slice())))))),
         }
     }
 }

@@ -2554,3 +2554,20 @@ fn css_registered_animation_accumulates_colors_without_clamping_each_iteration()
     })()"#);
     assert_eq!(out, "rgb(250, 250, 250)|rgb(125, 125, 125), rgb(250, 250, 250)|rgb(125, 125, 125) rgb(250, 250, 250)");
 }
+
+#[test]
+fn css_registered_animation_replaces_a_discrete_invalid_value_when_stacking_an_additive_transform_list() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        CSS.registerProperty({name:'--tl',syntax:'<transform-list>',inherits:false,initialValue:'translateX(100px) scale(2)'});
+        const base=d.animate({'--tl':['var(--invalid, invalid)','var(--invalid, invalid)']},{duration:1000});
+        base.pause(); base.currentTime=500;
+        const add=d.animate({'--tl':['translateX(200px) scale(3)','translateX(300px) scale(4)']},{duration:1000,composite:'add'});
+        add.pause(); add.currentTime=500;
+        const stacked=c.getPropertyValue('--tl');
+        add.cancel(); base.cancel();
+        return [stacked,c.getPropertyValue('--tl')].join('|');
+    })()"#);
+    assert_eq!(out, "translateX(250px) scale(3.5)|translateX(100px) scale(2)");
+}
